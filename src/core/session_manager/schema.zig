@@ -173,11 +173,25 @@ pub const Body = union(Kind) {
         snapshot_sha256: []const u8,
     };
 
+    /// A subagent mention the person picked in the prompt: the agent's id,
+    /// its name, how it relates to the session's agent (`child`, `sibling`,
+    /// or `parent`), and where its `@name` starts in `text`. Read back only
+    /// to bind the same text again; never interpreted here.
+    pub const InputAcceptedMention = struct {
+        id: []const u8,
+        name: []const u8,
+        relation: []const u8,
+        at: u64,
+    };
+
     pub const InputAccepted = struct {
         id: u64,
         text: []const u8,
         blobs: []const []const u8 = &.{},
         images: []const InputAcceptedImage = &.{},
+        /// Optional, added after `images`. An older fx ignores it and reads
+        /// the prompt as plain text, as before (R3.5).
+        mentions: []const InputAcceptedMention = &.{},
     };
     pub const InputRef = struct { id: u64 };
 
@@ -302,6 +316,21 @@ pub fn appendBody(gpa: std.mem.Allocator, out: *std.ArrayList(u8), body: Body) e
                 }
                 try out.append(gpa, ']');
             }
+            if (a.mentions.len > 0) {
+                try w.key("mentions");
+                try out.append(gpa, '[');
+                for (a.mentions, 0..) |mention, i| {
+                    if (i > 0) try out.append(gpa, ',');
+                    try out.appendSlice(gpa, "{\"id\":");
+                    try appendJsonString(gpa, out, mention.id);
+                    try out.appendSlice(gpa, ",\"name\":");
+                    try appendJsonString(gpa, out, mention.name);
+                    try out.appendSlice(gpa, ",\"relation\":");
+                    try appendJsonString(gpa, out, mention.relation);
+                    try out.print(gpa, ",\"at\":{d}}}", .{mention.at});
+                }
+                try out.append(gpa, ']');
+            }
         },
         .input_delivered, .input_withdrawn => |r| try w.number("id", r.id),
     }
@@ -384,10 +413,21 @@ fn bodyOf(kind: Kind, f: Fields) BodyError!Body {
             .text = try f.req([]const u8, "text"),
             .blobs = try f.opt([]const []const u8, "blobs") orelse &.{},
             .images = try f.opt([]const Body.InputAcceptedImage, "images") orelse &.{},
+            .mentions = try optionalMentions(f),
         } },
         .input_delivered => .{ .input_delivered = .{ .id = try f.req(u64, "id") } },
         .input_withdrawn => .{ .input_withdrawn = .{ .id = try f.req(u64, "id") } },
     };
+}
+
+/// The mentions of an `input_accepted` line. A value fx cannot read costs the
+/// prompt only its mentions, never the prompt.
+fn optionalMentions(f: Fields) error{OutOfMemory}![]const Body.InputAcceptedMention {
+    const mentions = f.opt([]const Body.InputAcceptedMention, "mentions") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadBody => return &.{},
+    };
+    return mentions orelse &.{};
 }
 
 /// The top-level fields of a JSON object fragment, as raw value slices.
@@ -2149,4 +2189,40 @@ test "a line whose seq or turn has no next value is refused (R3.1)" {
     try testing.expectError(error.BadBody, parseBody(arena, .turn_started, ",\"turn\":18446744073709551615"));
     const body = try parseBody(arena, .turn_started, ",\"turn\":18446744073709551614");
     try testing.expectEqual(@as(u64, std.math.maxInt(u64) - 1), body.turn_started.turn);
+}
+
+test "subagent mention input_accepted mentions read back, and a broken value costs only the mentions" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fields = ",\"id\":3,\"text\":\"ask @reviewer\",\"mentions\":[{\"id\":\"child-1\",\"name\":\"reviewer\",\"relation\":\"child\",\"at\":4}]";
+    const body = try parseBody(arena, .input_accepted, fields);
+    try std.testing.expectEqualStrings("ask @reviewer", body.input_accepted.text);
+    try std.testing.expectEqual(@as(usize, 1), body.input_accepted.mentions.len);
+    try std.testing.expectEqualStrings("child-1", body.input_accepted.mentions[0].id);
+    const broken = try parseBody(arena, .input_accepted, ",\"id\":3,\"text\":\"ask @reviewer\",\"mentions\":\"oops\"");
+    try std.testing.expectEqualStrings("ask @reviewer", broken.input_accepted.text);
+    try std.testing.expectEqual(@as(usize, 0), broken.input_accepted.mentions.len);
+    // A line with no mentions, as an older fx writes, reads as before.
+    const old = try parseBody(arena, .input_accepted, ",\"id\":3,\"text\":\"ask @reviewer\"");
+    try std.testing.expectEqual(@as(usize, 0), old.input_accepted.mentions.len);
+}
+
+test "subagent mention input_accepted mentions round trip through the writer" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    const mentions = [_]Body.InputAcceptedMention{.{ .id = "child \"1\"", .name = "reviewer", .relation = "sibling", .at = 4 }};
+    try appendBody(arena, &out, .{ .input_accepted = .{ .id = 9, .text = "ask @reviewer", .mentions = &mentions } });
+    const body = try parseBody(arena, .input_accepted, out.items);
+    try std.testing.expectEqual(@as(usize, 1), body.input_accepted.mentions.len);
+    try std.testing.expectEqualStrings("child \"1\"", body.input_accepted.mentions[0].id);
+    try std.testing.expectEqualStrings("sibling", body.input_accepted.mentions[0].relation);
+    try std.testing.expectEqual(@as(u64, 4), body.input_accepted.mentions[0].at);
+
+    // A prompt without mentions writes the same bytes as before.
+    var plain: std.ArrayList(u8) = .empty;
+    try appendBody(arena, &plain, .{ .input_accepted = .{ .id = 9, .text = "ask @reviewer" } });
+    try std.testing.expect(std.mem.find(u8, plain.items, "mentions") == null);
 }

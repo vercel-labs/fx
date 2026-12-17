@@ -230,6 +230,9 @@ jobs:
       - name: Check child environment boundary
         run: ./scripts/check-child-env-boundary.sh
 
+      - name: Check agent mentions boundary
+        run: ./scripts/check-agent-mentions-boundary.sh
+
       - name: Check team readiness boundary
         run: ./scripts/check-team-readiness-boundary.sh
 
@@ -2112,6 +2115,7 @@ jobs:
         run: |
           scripts=(
             benchmarks/startup.sh
+            scripts/check-agent-mentions-boundary.sh
             scripts/check-agents-boundary.sh
             scripts/check-architecture-lane.sh
             scripts/check-architecture-ratchet.sh

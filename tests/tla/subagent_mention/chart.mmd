@@ -1,0 +1,55 @@
+%% SubagentMention.tla as the person sees it. The main flow is TLC's
+%% design-b-chart graph (928 states, one prompt and one mention), merged into
+%% named states. The mid-turn branch and the broken states come from the
+%% counterexamples of design-a-steer, current-name, mutant-resolve-at-submit,
+%% mutant-bind-by-name, and mutant-restore-unbinds in check.sh.
+stateDiagram-v2
+    [*] --> Empty
+    Empty: Composer empty
+    Bound: Draft holds a bound @mention
+    Plain: Draft holds plain @text
+    Waiting: Prompt waiting for the agent
+    Live: Agent got the prompt with a live reference
+    Gone: Agent told the reference is unavailable
+    AsText: Agent got the prompt, mention as plain text
+    HandedOff: Running turn ended for the mention (design A)
+    WrongAgent: BROKEN StableIdentity, the name reached the replacement
+    StaleLive: BROKEN HonestStatus, told live after the close
+
+    Empty --> Bound: you pick an agent row
+    Empty --> Plain: you type or paste a name
+    Bound --> Plain: you edit inside the mention
+    Empty --> Bound: you recall a prompt with a mention
+    Bound --> Waiting: you send
+    Waiting --> Bound: fx dies first, the resume puts it back unsent
+    Plain --> Waiting: you send
+    Waiting --> Live: a turn starts or steering joins, agent still open
+    Waiting --> Gone: a turn starts or steering joins, agent closed
+    Waiting --> AsText: a turn starts, no binding
+    Waiting --> HandedOff: design A, you sent during a turn
+    HandedOff --> Live: its own turn starts, agent still open
+    HandedOff --> Gone: its own turn starts, agent closed
+    Waiting --> WrongAgent: today, reviewer closed and a new reviewer started
+    Waiting --> StaleLive: resolved when sent, then reviewer closed
+
+    note right of WrongAgent
+        Shortest path (current-name): pick reviewer,
+        reviewer closes, you send, a new reviewer starts,
+        a turn starts. Also mutant-bind-by-name, and
+        mutant-restore-unbinds: fx dies before the turn,
+        the resume keeps only the text.
+    end note
+    note right of StaleLive
+        Shortest path (mutant-resolve-at-submit):
+        pick reviewer, you send, reviewer closes,
+        a turn starts.
+    end note
+    note left of HandedOff
+        Shortest path (design-a-steer): a turn runs,
+        you recall a prompt with a mention and send it,
+        steering refuses it and ends the turn.
+    end note
+%% Left out: opening the list, closes and replacements that change nothing
+%% visible, a turn ending on its own, and the planted resend, paste-binding,
+%% message-on-pick, and drop-unavailable bugs, which break DeliveredOnce,
+%% OnlyPickerBinds, NoSideEffect, and TextPreserved.

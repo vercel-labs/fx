@@ -12,6 +12,7 @@ const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
 const session_usage = @import("../../session_usage/session_usage.zig");
 const worker_runtime = @import("../worker_runtime.zig");
+const agent_mentions = @import("../../agent_mentions/agent_mentions.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
@@ -364,6 +365,15 @@ pub const AgentRuntimeDeps = struct {
         turn_id: u64,
         kind: worker_runtime.SteeringBoundaryKind,
     ) anyerror!worker_runtime.SteeringBoundaryResult = null,
+    /// Writes whether each mentioned subagent in `refs` is still open into
+    /// `statuses`, matched by id only, as the prompt enters model context.
+    /// Called on the worker thread with no lock held. Null on hosts whose
+    /// prompts carry no mentions; a mention then reads as unavailable.
+    resolve_agent_mentions: ?*const fn (
+        ctx: *anyopaque,
+        refs: []const agent_mentions.AgentRef,
+        statuses: []agent_mentions.Status,
+    ) void = null,
     /// Asked once as each of the turn's model requests is about to leave (`WorkerRuntime.admitModelRequest`).
     /// False refuses it, and the turn ends as cancelled: the exit counted the steering it would carry as unsent.
     admit_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,

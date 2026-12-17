@@ -2178,8 +2178,9 @@ test "surface footer measurement reserves capped picker rows for active list pic
     var file_ctx = surfaceTestContext(&file_input);
     file_ctx.file_query_active = true;
     file_ctx.file_completions = &.{.{ .path = "src/main.zig", .kind = .file, .matched_spans = &.{} }};
-    // The file picker grows to ten rows on a 24-row terminal.
-    const file_rows: u16 = 10;
+    // The file picker grows to its tabs, a blank row, and ten result rows
+    // on a 24-row terminal.
+    const file_rows: u16 = 12;
     try expectMeasuredPickerRows(alloc, &file_shell, approval.projection(), file_ctx, .file, file_rows);
 
     var file_empty_shell = surfaceTestShell(24, 80);

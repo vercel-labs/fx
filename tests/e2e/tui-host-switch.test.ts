@@ -27,7 +27,7 @@ import { catalogMenuItemCount } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { startFakeHerdr } from "./fake-herdr";
-import { endedLogLines, logLines, parseCompleteJsonlLines, rootSessionIds } from "./saved-sessions";
+import { endedLogLines, logLines, parseCompleteJsonlLines, rebuildLog, rootSessionIds } from "./saved-sessions";
 import { bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
 import { showsStatusPanel } from "./info-panel";
@@ -635,8 +635,9 @@ function sessionsHolding(home: string, marker: string): string[] {
 interface Run {
   workspace: string;
   home: string;
-  /// Starts another fx with the same profile, such as `--resume <id>`.
-  launch: (args?: string) => Promise<TmuxSession>;
+  /// Starts another fx with the same profile, such as `--resume <id>`, and
+  /// waits for an empty composer, or for `ready` when the box comes back full.
+  launch: (args?: string, ready?: (pane: string) => boolean) => Promise<TmuxSession>;
   /// The first fx's terminal recording, when `withFx` was asked to record.
   tape: string;
   /// Every request the fake gateway answered, in order, with its headers: the
@@ -678,7 +679,7 @@ async function withFx(
     switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
     const activeHome = home;
     const activeWorkspace = workspace;
-    const launch = async (args = "") => {
+    const launch = async (args = "", ready: (pane: string) => boolean = hasEmptyComposer) => {
       const session = await TmuxSession.create({
         cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : shellQuote(FX_BIN),
         cwd: activeWorkspace,
@@ -705,7 +706,7 @@ async function withFx(
         remainOnExit,
       });
       sessions.push(session);
-      await session.waitForComposer(30_000);
+      await session.waitForPane(ready, 30_000);
       return session;
     };
     await run(await launch(launchArgs), {
@@ -1101,6 +1102,330 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       } finally {
         mainTurn1Done.release();
       }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Up from the first file of a scrolling @ list moves to the agent row above it, and Down comes back",
+    async () => {
+      let mainCalls = 0;
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) return text("child_answer", "NAV_CHILD_ANSWER");
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", { request: { action: "message", agent: "reviewer", message: "NAV_TASK review" } });
+        }
+        return text(`main_${mainCalls}`, `NAV_MAIN_${mainCalls}`);
+      }, async (session, { workspace }) => {
+        // More files than the list shows, so moving through them scrolls.
+        for (let index = 1; index <= 20; index += 1) writeFileSync(join(workspace, `review-${String(index).padStart(2, "0")}.md`), "x");
+        await session.sendText("SWITCH_USER start");
+        await waitForSent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("reviewer finished") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+
+        // The highlighted row is the one drawn bright and bold, apart from
+        // the active tab.
+        const highlighted = (escapes: string): string | undefined => escapes.split("\n")
+          .filter((line) => /\x1b\[[0-9;]*\b1[;m]/.test(line) && line.includes("38;5;255") && !line.includes("[All]"))
+          .map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").trim())
+          .find((line) => line.startsWith("∴") || line.startsWith("review-"));
+        const expectHighlight = async (want: RegExp) => {
+          await session.waitForEscapes((escapes) => want.test(highlighted(escapes) ?? ""), 10_000);
+        };
+
+        await session.sendLiteral("SWITCH_USER compare @rev");
+        await session.waitForPane((pane) => /∴ reviewer\s+agent/.test(pane) && pane.includes("review-01.md"), 15_000);
+        // The agent ranks above the files and starts highlighted.
+        await expectHighlight(/^∴ reviewer\b/);
+        await session.sendKeys("Down");
+        await expectHighlight(/^review-01\.md$/);
+        // Down past the visible files scrolls them; Up comes back to the first.
+        for (let step = 0; step < 12; step += 1) await session.sendKeys("Down");
+        await expectHighlight(/^review-13\.md$/);
+        for (let step = 0; step < 12; step += 1) await session.sendKeys("Up");
+        await expectHighlight(/^review-01\.md$/);
+        // Up from the first file lands on the agent right above it.
+        await session.sendKeys("Up");
+        await expectHighlight(/^∴ reviewer\b/);
+        await session.waitForPane((pane) => /∴ reviewer\s+agent/.test(pane) && pane.includes("review-01.md"), 10_000);
+        // And Down goes back to the first file.
+        await session.sendKeys("Down");
+        await expectHighlight(/^review-01\.md$/);
+        expect(await session.capturePane()).toMatch(/┃ SWITCH_USER compare @rev\s*$/m);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the @ list mentions an existing subagent by its id, Tab cycles its kinds, and a typed name stays plain",
+    async () => {
+      let mainCalls = 0;
+      const bodies = await withFx(async (body) => {
+        if (!isMainRequest(body)) return text("child_answer", "MENTION_CHILD_ANSWER");
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", {
+            request: { action: "message", agent: "reviewer", message: "MENTION_TASK review the parser" },
+          });
+        }
+        return text(`main_${mainCalls}`, `MENTION_MAIN_${mainCalls}`);
+      }, async (session) => {
+        await session.sendText("SWITCH_USER start");
+        await waitForSent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("reviewer finished") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+
+        // Agents list as soon as `@` is typed, under the All tab, marked
+        // with the agent list's mark.
+        await session.sendLiteral("SWITCH_USER compare with @rev");
+        const listed = await session.waitForPane((pane) => pane.includes("[All]  Agents  Files") && /∴ reviewer\s+agent\s+\S/.test(pane), 15_000);
+        expect(listed).not.toContain("No subagents");
+        // The highlighted agent row is bright and bold, with no fill.
+        const colored = await session.waitForEscapes((escapes) => escapes.split("\n").some((line) => line.includes("reviewer") && line.includes("agent")), 10_000);
+        const selectedLine = colored.split("\n").find((line) => line.includes("reviewer") && line.includes("agent"))!;
+        expect(selectedLine).toMatch(/\x1b\[[0-9;]*\b1[;m]/);
+        expect(selectedLine).toContain("38;5;255");
+        expect(selectedLine).not.toMatch(/48;5;\d+/);
+
+        // Tab moves forward through the tabs and Shift+Tab back, both wrap,
+        // and the prompt stays as typed.
+        const tabs = (label: string) => async () => {
+          const pane = await session.waitForPane((text) => text.includes(label), 10_000);
+          expect(pane).toMatch(/┃ SWITCH_USER compare with @rev\s*$/m);
+        };
+        await session.sendKeys("BTab");
+        await tabs("All  Agents  [Files]")();
+        expect(/∴ reviewer\s+agent/.test(await session.capturePane())).toBe(false);
+        await session.sendKeys("BTab");
+        await tabs("All  [Agents]  Files")();
+        await session.sendKeys("Tab");
+        await tabs("All  Agents  [Files]")();
+        await session.sendKeys("Tab");
+        await session.waitForPane((pane) => pane.includes("[All]  Agents  Files") && /∴ reviewer\s+agent/.test(pane), 10_000);
+
+        // On a narrow terminal the list stays under the `@`, as file rows do:
+        // its tabs, one blank row, and the agent row under the tabs, too
+        // narrow to indent, cut at the edge, wrapping nothing onto the next
+        // row.
+        await session.resizeWindow(40, 40);
+        const narrow = await session.waitForPane((pane) => {
+          const lines = pane.split("\n");
+          const at = lines.findIndex((line) => line.trimStart().startsWith("∴ reviewer"));
+          return at > 1 && lines[at - 2]!.trimStart().startsWith("[All]") && lines[at - 1]!.trim() === "" && [...lines[at]!.trimEnd()].length <= 40;
+        }, 10_000);
+        const narrowLines = narrow.split("\n");
+        const agentLine = narrowLines.findIndex((line) => line.trimStart().startsWith("∴ reviewer"));
+        const indent = (line: string) => line.length - line.trimStart().length;
+        expect(indent(narrowLines[agentLine]!)).toBe(indent(narrowLines[agentLine - 2]!));
+        expect(narrowLines[agentLine + 1]!.startsWith(" ") || narrowLines[agentLine + 1]!.startsWith("─")).toBe(true);
+        await session.resizeWindow(120, 40);
+        await session.waitForPane((pane) => pane.includes("[All]  Agents  Files") && /∴ reviewer\s+agent/.test(pane), 10_000);
+
+        // Enter binds the highlighted agent row; it sends nothing yet.
+        const before = mainCalls;
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => /SWITCH_USER compare with @reviewer\s*$/m.test(pane) && !/∴ reviewer\s+agent/.test(pane), 10_000);
+        expect(mainCalls).toBe(before);
+        await session.sendLiteral("now");
+        await session.sendKeys("Enter");
+        await session.waitForText(`MENTION_MAIN_${before + 1}`, 30_000);
+        await session.waitForPane((pane) => hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+
+        // A typed name, never picked from the list, stays plain text: the
+        // space after it closes the list and binds nothing.
+        await session.sendLiteral("SWITCH_USER typed @reviewer plain");
+        await session.waitForPane((pane) => /typed @reviewer plain\s*$/m.test(pane) && !/∴ reviewer\s+agent/.test(pane), 10_000);
+        await session.sendKeys("Enter");
+        await session.waitForText(`MENTION_MAIN_${before + 2}`, 30_000);
+      });
+
+      const mainBodies = bodies.filter(isMainRequest);
+      const picked = mainBodies.find((body) => userTexts(body).some((t) => t.includes("compare with @reviewer now")));
+      expect(picked).toBeDefined();
+      // The note names the picked agent as open and carries no part of its transcript.
+      expect(picked!).toContain("<agent_mentions>");
+      expect(picked!).toContain("- @reviewer: a subagent you started, open.");
+      const note = picked!.slice(picked!.indexOf("<agent_mentions>"), picked!.indexOf("</agent_mentions>"));
+      expect(note).not.toContain("MENTION_CHILD_ANSWER");
+      expect(note).not.toContain("MENTION_TASK");
+      const typed = mainBodies.find((body) => userTexts(body).some((t) => t.includes("typed @reviewer plain")));
+      expect(typed).toBeDefined();
+      // Only the earlier turn's saved note: the typed prompt added none.
+      expect(typed!.split("<agent_mentions>").length - 1).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  // The session in the profile at `home` whose `file` holds `marker`. Only the
+  // main session keeps a draft or accepts a prompt with a mention; a child's
+  // session also holds the child's answer, and fx refuses to resume it.
+  const sessionWhoseFileHolds = (home: string, file: string, marker: string): string | undefined => {
+    const sessions = join(home, ".fx", "sessions", "v2");
+    if (!existsSync(sessions)) return undefined;
+    return readdirSync(sessions).find((id) => {
+      const path = join(sessions, id, file);
+      return !id.startsWith(".") && existsSync(path) && readFileSync(path, "latin1").includes(marker);
+    });
+  };
+  const waitForSessionWhoseFileHolds = async (home: string, file: string, marker: string): Promise<string> => {
+    let found: string | undefined;
+    expect(await waitForCondition(() => (found = sessionWhoseFileHolds(home, file, marker)) !== undefined, 20_000)).toBe(true);
+    return found!;
+  };
+  const killHard = async (session: TmuxSession) => {
+    const pid = session.processPid();
+    process.kill(pid, "SIGKILL");
+    expect(await waitForCondition(() => !processAlive(pid), 10_000)).toBe(true);
+    await session.kill();
+  };
+  // Starts main's reviewer and waits until main settles, then picks
+  // `@reviewer` from the @ list after `prefix`.
+  const startReviewerAndPick = async (session: TmuxSession, prefix: string) => {
+    await session.sendText("SWITCH_USER start");
+    await waitForSent(session, "reviewer");
+    await session.waitForPane((pane) => pane.includes("reviewer finished") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+    await session.sendLiteral(`${prefix} @rev`);
+    await session.waitForPane((pane) => /∴ reviewer\s+agent\s+\S/.test(pane), 15_000);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => new RegExp(`${prefix} @reviewer\\s*$`, "m").test(pane) && !/∴ reviewer\s+agent/.test(pane), 10_000);
+  };
+  const reviewerNote = "- @reviewer: a subagent you started, open.";
+
+  test(
+    "a picked mention in the unsent draft is bound again after fx dies and the session resumes",
+    async () => {
+      let mainCalls = 0;
+      const bodies = await withFx(async (body) => {
+        if (!isMainRequest(body)) return text("child_answer", "DRAFT_CHILD_ANSWER");
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", { request: { action: "message", agent: "reviewer", message: "DRAFT_TASK review" } });
+        }
+        return text(`main_${mainCalls}`, `DRAFT_MAIN_${mainCalls}`);
+      }, async (session, { home, launch, requests }) => {
+        await startReviewerAndPick(session, "SWITCH_USER from the draft");
+        // The saver keeps the box once it is still, with the mention.
+        const sessionId = await waitForSessionWhoseFileHolds(home, "draft.json", "\"mentions\":[{\"id\"");
+        await killHard(session);
+
+        // The draft comes back in the box, so the composer is never empty.
+        const resumed = await launch(`--resume ${sessionId}`, (pane) => /SWITCH_USER from the draft @reviewer\s*$/m.test(pane));
+        await resumed.sendLiteral("now");
+        await resumed.waitForPane((pane) => /from the draft @reviewer now\s*$/m.test(pane), 10_000);
+        // Nothing was sent for the draft before Enter.
+        expect(requests.filter((request) => isMainRequest(request.body) && latestUserText(request.body).includes("from the draft @reviewer"))).toHaveLength(0);
+        await resumed.sendKeys("Enter");
+        await resumed.waitForPane((pane) => pane.includes("from the draft @reviewer now") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+      });
+      const sent = bodies.filter(isMainRequest).find((body) => userTexts(body).some((t) => t.includes("from the draft @reviewer now")));
+      expect(sent).toBeDefined();
+      expect(sent!).toContain("<agent_mentions>");
+      expect(sent!).toContain(reviewerNote);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a picked mention steered into a turn that a crash cut off is sent once more with its note when the turn resumes",
+    async () => {
+      let mainCalls = 0;
+      let resumed = false;
+      const never = new Promise<Response>(() => {});
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) return text("child_answer", "CRASH_CHILD_ANSWER");
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", { request: { action: "message", agent: "reviewer", message: "CRASH_TASK review" } });
+        }
+        // Main's turn for CRASH_HOLD never answers before the crash, also
+        // after the mentioned prompt typed during it steers into it.
+        if (!resumed && userTexts(body).some((t) => t.includes("CRASH_HOLD"))) return never;
+        return text(`main_${mainCalls}`, `CRASH_MAIN_${mainCalls}`);
+      }, async (session, { home, launch, requests }) => {
+        await session.sendText("SWITCH_USER start");
+        await waitForSent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("reviewer finished") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+        await session.sendText("SWITCH_USER CRASH_HOLD keep working");
+        await session.waitForPane((pane) => !hasEmptyComposer(pane) || !turnSettled(pane), 15_000);
+        await session.sendLiteral("SWITCH_USER from the queue @rev");
+        await session.waitForPane((pane) => /∴ reviewer\s+agent\s+\S/.test(pane), 15_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => /from the queue @reviewer\s*$/m.test(pane) && !/∴ reviewer\s+agent/.test(pane), 10_000);
+        await session.sendLiteral("now");
+        await session.sendKeys("Enter");
+        const steered = (from: number) => requests.slice(from).filter((r) => isMainRequest(r.body) && userTexts(r.body).some((t) => t.includes("from the queue @reviewer now")));
+        // The steer reaches the held turn with its note, and fx dies there.
+        expect(await waitForCondition(() => steered(0).length > 0, 20_000)).toBe(true);
+        expect(steered(0)[0]!.body).toContain(reviewerNote);
+        const sessionId = await waitForSessionWhoseFileHolds(home, "log.jsonl", "\"mentions\":[{\"id\"");
+        await killHard(session);
+        const beforeResume = requests.length;
+        resumed = true;
+
+        // The resume sends the cut-off turn again, steer and note included,
+        // once; the steered prompt does not come back in the box.
+        const back = await launch(`--resume ${sessionId}`, (pane) => /Resuming the interrupted request[\s\S]*CRASH_MAIN_/.test(pane) && hasEmptyComposer(pane) && turnSettled(pane));
+        const again = steered(beforeResume);
+        expect(again).toHaveLength(1);
+        expect(again[0]!.body).toContain(reviewerNote);
+        expect(again[0]!.body.split("<agent_mentions>").length - 1).toBe(1);
+        expect(hasEmptyComposer(await back.capturePane())).toBe(true);
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "accepted prompts that never reached main come back unsent after a crash, the picked mention bound, a typed one plain, and a gone one not moved to a new agent",
+    async () => {
+      let mainCalls = 0;
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) return text("child_answer", "KEPT_CHILD_ANSWER");
+        mainCalls += 1;
+        if (mainCalls === 1) {
+          return toolCall("main_sub", "subagent", { request: { action: "message", agent: "reviewer", message: "KEPT_TASK review" } });
+        }
+        return text(`main_${mainCalls}`, `KEPT_MAIN_${mainCalls}`);
+      }, async (session, { home, launch, requests }) => {
+        await session.sendText("SWITCH_USER start");
+        await waitForSent(session, "reviewer");
+        await session.waitForPane((pane) => pane.includes("reviewer finished") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+        await killHard(session);
+        const [sessionId] = rootSessionIds(home);
+        const childId = endedLogLines(home, sessionId!).find((line) => line.kind === "child_spawned")!.child as string;
+        // As fx keeps prompts it accepted and had not delivered when it died:
+        // one with a picked mention, one an older fx wrote, without mentions,
+        // and one whose picked agent is gone.
+        const picked = "SWITCH_USER ask @reviewer first";
+        const accepted = [
+          { kind: "input_accepted", id: 1001, text: picked, mentions: [{ id: childId, name: "reviewer", relation: "child", at: picked.indexOf("@") }] },
+          { kind: "input_accepted", id: 1002, text: "typed @reviewer plain" },
+          { kind: "input_accepted", id: 1003, text: "and @reviewer gone", mentions: [{ id: "gone-child-0001", name: "reviewer", relation: "child", at: 4 }] },
+        ];
+        const lineCount = endedLogLines(home, sessionId!).filter((line) => line.kind !== "snapshot").length;
+        let index = 0;
+        rebuildLog(home, sessionId!, (line) => {
+          index++;
+          if (index !== lineCount) return line;
+          return [line, ...accepted.map((fields) => ({ v: 1, seq: 0, ts: line.ts, ...fields }))];
+        });
+        const beforeResume = requests.length;
+        const sent = () => requests.slice(beforeResume).filter((r) => isMainRequest(r.body) && latestUserText(r.body).includes("ask @reviewer first"));
+
+        const back = await launch(`--resume ${sessionId}`, (pane) => /and @reviewer gone\s*$/m.test(pane));
+        // Nothing sends the restored prompts until Enter.
+        expect(sent()).toHaveLength(0);
+        await back.sendKeys("Enter");
+        await back.waitForPane((pane) => pane.includes("and @reviewer gone") && hasEmptyComposer(pane) && turnSettled(pane), 30_000);
+        expect(sent()).toHaveLength(1);
+        const body = sent()[0]!.body;
+        expect(latestUserText(body)).toContain("ask @reviewer first\n\ntyped @reviewer plain\n\nand @reviewer gone");
+        expect(body.split("<agent_mentions>").length - 1).toBe(1);
+        expect(body).toContain(reviewerNote);
+        // The gone agent stays the one the person picked, reported gone.
+        expect(body).toContain("- @reviewer: a subagent you started, no longer available");
+      });
     },
     TIMEOUT,
   );
@@ -8050,7 +8375,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
   // Each list highlights only what the person did on that draft.
   const S1D_LISTS = [
     { list: "slash", typed: "/h", take: "Tab", row: (line: string) => line.startsWith("/") },
-    { list: "file", typed: "@s1d", take: "Tab", row: (line: string) => line.startsWith("s1d-") },
+    { list: "file", typed: "@s1d", take: "Enter", row: (line: string) => line.startsWith("s1d-") },
     { list: "model", typed: "/model ", take: "Enter", row: (line: string) => /^[a-z]+\/[a-z0-9.-]+\b/.test(line) },
     // The subagent's wait card takes Enter on its screen, and no other key
     // takes a `$` row, so main's Enter takes it once main's card closed.

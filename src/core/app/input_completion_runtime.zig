@@ -6,6 +6,7 @@ const file_picker_path = @import("../input/file_picker_path.zig");
 const file_completion_state = @import("../input/file_completion_state.zig");
 const horizontal_navigation = @import("../input/horizontal_navigation.zig");
 const picker_state = @import("../input/picker_state.zig");
+const mention_picker = @import("../input/mention_picker.zig");
 const composer_text_replacement = @import("../input/composer_text_replacement.zig");
 const recent_files = @import("../input/recent_files.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
@@ -433,6 +434,13 @@ pub fn CompletionRuntime(comptime App: type) type {
             return true;
         }
 
+        /// The conversation a mention picked on `agent`'s screen belongs to:
+        /// its session's id, or empty before it has one.
+        pub fn mentionOrigin(agent: *AppAgent) []const u8 {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return "";
+            return app_session_runtime.Runtime(App).activeSessionId(agent) orelse "";
+        }
+
         pub fn navigatePromptHistory(app: *App, agent: *AppAgent, delta: i32) !void {
             const has_image_id_owner =
                 @hasDecl(App, "peekNextImageId") and @hasDecl(App, "nextImageId");
@@ -492,6 +500,8 @@ pub fn CompletionRuntime(comptime App: type) type {
                 ),
                 .moved => |image_count| {
                     app.input_runtime.historyBoundary(app.alloc);
+                    // A recalled mention binds only in the conversation it was picked in.
+                    if (comptime runtime_profile.allows(App, .subagents)) app.input_runtime.entities.keepAgentTokensFrom(app.alloc, mentionOrigin(agent));
                     if (comptime has_image_id_owner) {
                         for (0..image_count) |offset| {
                             const committed_id = app.nextImageId(agent);
@@ -1136,6 +1146,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 break :blk fileCompletionsDependOnIndex(app, decoded);
             } else true;
             if (picker.draft.file_completion.reconcile(query, fileScopeEpoch(app), indexed)) picker.resetFilePickerIndex();
+            picker.reconcileMentionList(if (query) |q| q.at_offset else null);
             const eligible = filePickerEligible(app, agent);
             if (!eligible) picker.draft.file_completion.distrust();
             if (comptime @hasDecl(App, "reconcileDirectoryCompletion")) app.reconcileDirectoryCompletion(eligible);
@@ -1309,7 +1320,136 @@ pub fn CompletionRuntime(comptime App: type) type {
             reconcileFilePicker(app, agent);
             if (!filePickerEligible(app, agent)) return;
             const picker = &app.input_runtime.picker;
-            picker.draft.file_completion.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, delta);
+            const files = &picker.draft.file_completion;
+            const view = mentionPickerView(app, agent);
+            if (view.order.count() == 0) {
+                picker.draft.mention_highlight = .files;
+                files.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, delta);
+                return;
+            }
+            const file_count = if (view.filter.showsFiles()) filePickerView(app).items.len else 0;
+            switch (mention_picker.step(view.order, file_count, view.highlighted, picker.draft.file_completion_index, delta)) {
+                .agent => |place| {
+                    picker.draft.mention_highlight = if (mention_picker.AgentKey.of(view.rows[view.order.at(place)])) |key| .{ .agent = key } else .files;
+                },
+                .within_files => {
+                    picker.draft.mention_highlight = .files;
+                    files.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, delta);
+                },
+                // A missing selection makes the file rows start from their
+                // first row going down and their last going up.
+                .first_file, .last_file => {
+                    picker.draft.mention_highlight = .files;
+                    files.rejectSelection();
+                    files.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, delta);
+                },
+            }
+        }
+
+        /// What the open `@` list shows of agents: the rows it can list, the
+        /// order it lists them in for its filter and query, and the row its
+        /// highlight is on. Rebuilt from the agents now, on the main loop;
+        /// the rows borrow their agents' strings until the loop changes them.
+        pub const MentionView = struct {
+            filter: mention_picker.Filter = .all,
+            rows: []const mention_picker.AgentRow = &.{},
+            order: mention_picker.Order = .{ .before = &.{}, .after = &.{} },
+            /// The highlighted agent row's place in `order`; null when the
+            /// highlight is on the file rows.
+            highlighted: ?usize = null,
+            /// The highlight names an agent that is no longer listed.
+            stale_agent: bool = false,
+            /// The screen agent has agents it could mention at all.
+            has_agents: bool = false,
+        };
+
+        pub fn mentionPickerView(app: *App, agent: *AppAgent) MentionView {
+            if (comptime !runtime_profile.allows(App, .file_index) or !@hasField(App, "child_agents")) return .{};
+            const picker = &app.input_runtime.picker;
+            const query = picker.activeFilePickerQuery(&app.input_runtime.edit_state) orelse return .{};
+            if (!filePickerEligible(app, agent)) return .{};
+            const filter = picker.draft.mention_filter;
+            app_agents_runtime.Runtime(App).mentionRows(app, agent, &picker.agent_rows) catch |err| {
+                debug_trace.logf("input", "agent rows unavailable err={s}", .{@errorName(err)});
+                picker.agent_rows.clearRetainingCapacity();
+            };
+            const rows = picker.agent_rows.items;
+            picker.agent_order.resize(app.alloc, rows.len) catch return .{ .filter = filter };
+            var decoded_storage: [file_index.max_path_len]u8 = undefined;
+            const typed = query.decoded_query(&decoded_storage) catch query.query;
+            var path_storage: [file_completion_state.capacity][]const u8 = undefined;
+            const file_items = filePickerView(app).items;
+            const shown_files = file_items[0..@min(file_items.len, path_storage.len)];
+            for (shown_files, path_storage[0..shown_files.len]) |item, *path| path.* = item.path;
+            const best_file_class = if (filter.showsFiles()) mention_picker.bestFileClass(path_storage[0..shown_files.len], typed) else .none;
+            const listed = mention_picker.order(rows, typed, filter, best_file_class, picker.agent_order.items);
+            var view: MentionView = .{ .filter = filter, .rows = rows, .order = listed, .has_agents = rows.len > 0 };
+            switch (picker.draft.mention_highlight) {
+                .top => view.highlighted = if (listed.before.len > 0 or (!filter.showsFiles() and listed.count() > 0)) 0 else null,
+                .files => view.highlighted = if (!filter.showsFiles() and listed.count() > 0) 0 else null,
+                .agent => |key| {
+                    view.highlighted = listed.placeOf(rows, &key);
+                    view.stale_agent = view.highlighted == null;
+                },
+            }
+            return view;
+        }
+
+        /// The agent rows and filter the footer draws beside the `@` list's
+        /// file rows, from `mentionPickerView`. Borrows the picker's storage
+        /// until the next call.
+        pub fn mentionFooterRows(app: *App, agent: *AppAgent) picker_presentation.MentionRows {
+            const view = mentionPickerView(app, agent);
+            const picker = &app.input_runtime.picker;
+            const shown = &picker.agent_rows_shown;
+            shown.clearRetainingCapacity();
+            shown.ensureTotalCapacity(app.alloc, view.order.count()) catch return .{ .filter = view.filter };
+            for (0..view.order.count()) |place| shown.appendAssumeCapacity(view.rows[view.order.at(place)]);
+            const before = view.order.before.len;
+            const notice: ?[]const u8 = if (view.filter.showsFiles() or view.order.count() > 0)
+                null
+            else if (view.has_agents)
+                "No matching subagents"
+            else
+                "No subagents in this conversation";
+            return .{
+                .agents_before = shown.items[0..before],
+                .agents_after = shown.items[before..],
+                .agent_selected = view.highlighted,
+                .filter = view.filter,
+                .agents_notice = notice,
+            };
+        }
+
+        /// Tab (`delta` 1) moves the open `@` list's tab forward through
+        /// All, Agents, and Files, and Shift+Tab (-1) back; both wrap. The
+        /// highlight goes back on the first row, and the prompt is not
+        /// changed.
+        pub fn cycleMentionFilter(app: *App, delta: i32) void {
+            const picker = &app.input_runtime.picker;
+            const filter = picker.draft.mention_filter;
+            picker.draft.mention_filter = if (delta < 0) filter.prev() else filter.next();
+            picker.draft.mention_highlight = .top;
+            picker.resetFilePickerIndex();
+            debug_trace.logf("input", "mention filter cycled filter={s}", .{@tagName(picker.draft.mention_filter)});
+            app.shell.render_requests.request(.footer);
+        }
+
+        fn bindAgentRow(app: *App, agent: *AppAgent, row: mention_picker.AgentRow, max_input_len: usize) !edit_contract.InsertResult {
+            const query = app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) orelse return .inactive;
+            const inserted_len = 2 + row.mention.len;
+            if (!app.input_runtime.insertionState().canReplaceRange(query.at_offset, query.replace_end, inserted_len, max_input_len)) {
+                return .limit_exceeded;
+            }
+            try app.input_runtime.skillBindingState().bindAgentToken(app.alloc, query.at_offset, query.replace_end, .{
+                .child_id = row.child_id,
+                .name = row.mention,
+                .relation = row.relation,
+                .origin = mentionOrigin(agent),
+            });
+            app.input_runtime.picker.resetInlinePickerEpisode();
+            debug_trace.logf("input", "agent mention picked relation={s} name_bytes={d}", .{ @tagName(row.relation), row.mention.len });
+            return .inserted;
         }
 
         pub fn autocompleteFilePickerSelection(app: *App, agent: *AppAgent, max_input_len: usize) !edit_contract.InsertResult {
@@ -1403,8 +1543,23 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .file_index)) return null;
             reconcileFilePicker(app, agent);
             if (!filePickerOwnsSurface(app, agent)) return null;
+            const view = mentionPickerView(app, agent);
+            if (view.stale_agent) {
+                // The highlighted agent closed or left the list: Enter binds
+                // nothing and the draft stays as it is.
+                debug_trace.logf("input", "agent mention refused reason=row_gone", .{});
+                app.input_runtime.picker.draft.mention_highlight = .top;
+                return .inactive;
+            }
+            if (view.highlighted) |place| return try bindAgentRow(app, agent, view.rows[view.order.at(place)], max_input_len);
+            // Agents only, and none to pick: Enter sends the text as typed.
+            if (!view.filter.showsFiles()) return null;
             const selection = resolveFilePickerSelection(app) orelse {
-                if (app.input_runtime.picker.draft.file_completion.acceptedEmpty()) return null;
+                const files = &app.input_runtime.picker.draft.file_completion;
+                if (files.acceptedEmpty()) return null;
+                // No row to pick: Enter retries a lookup that failed or went stale.
+                const status = filePickerView(app).status;
+                if (status != .loading and (status == .unavailable or status == .stale or files.selection_missing)) files.retry();
                 return .inactive;
             };
             const result = try applyFilePickerSelection(app, agent, selection, max_input_len, .select);

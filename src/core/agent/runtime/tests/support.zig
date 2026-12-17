@@ -11,6 +11,7 @@ const session_usage = @import("../../../session_usage/session_usage.zig");
 const cache_warmer = @import("../cache_warmer.zig");
 const permissions = @import("../../../permissions/permissions.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
+const agent_mentions = @import("../../../agent_mentions/agent_mentions.zig");
 const builtin_context = @import("../../../../builtins/context.zig");
 const builtin_gateway = @import("../../../../builtins/gateway.zig");
 const gateway_client = @import("../../../../gateway/client.zig");
@@ -1010,6 +1011,13 @@ pub const FakeAgentRuntimeDeps = struct {
     /// comes while fx inspects the workspace does.
     cancel_on_runtime_context: ?*std.atomic.Value(bool) = null,
     immediate_steering_messages: []const []const u8 = &.{},
+    /// The subagent mentions every steer this fake hands the turn carries.
+    steering_agent_refs: []const agent_mentions.AgentRef = &.{},
+    /// The ids of the subagents still open when the turn resolves a mention;
+    /// null leaves the host without a resolver.
+    open_mention_ids: ?[]const []const u8 = null,
+    /// How many mentions the turn resolved.
+    mention_resolutions: usize = 0,
     /// The steering that a second cancel brings, as a person who steers
     /// again does; none by default, so a second cancel interrupts.
     second_immediate_steering_messages: []const []const u8 = &.{},
@@ -1288,6 +1296,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 takeSteeringBoundary
             else
                 null,
+            .resolve_agent_mentions = if (self.open_mention_ids != null) resolveAgentMentions else null,
             .wait_for_handoff_mail = if (self.handoff_wait != null) waitForHandoffMail else null,
             .format_tool_execution_error = formatError,
             .record_tool_call_rejected = recordRejected,
@@ -1494,8 +1503,23 @@ pub const FakeAgentRuntimeDeps = struct {
         if (source.len == 0) return if (kind == .cancelled) .interrupt else .none;
         self.texts_at_steering_take = self.texts.items.len;
         const messages = try arena.alloc(worker_runtime.SteeringMessage, source.len);
-        for (source, messages) |text, *copy| copy.* = .{ .text = try arena.dupe(u8, text), .author = self.steering_author };
+        for (source, messages) |text, *copy| copy.* = .{
+            .text = try arena.dupe(u8, text),
+            .author = self.steering_author,
+            .agent_refs = try agent_mentions.dupeRefs(arena, self.steering_agent_refs),
+        };
         return .{ .continue_turn = messages };
+    }
+
+    fn resolveAgentMentions(raw: *anyopaque, refs: []const agent_mentions.AgentRef, statuses: []agent_mentions.Status) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        for (refs, statuses) |ref, *status| {
+            self.mention_resolutions += 1;
+            status.* = .unavailable;
+            for (self.open_mention_ids.?) |id| {
+                if (std.mem.eql(u8, id, ref.child_id)) status.* = .available;
+            }
+        }
     }
 
     /// Asks `steering_worker` whether the request may leave, as the app's callback does, after the exit's close

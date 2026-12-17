@@ -1084,6 +1084,16 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             globals=True,
         ),
     ),
+    "agent-mentions": (
+        FrontDoor("src/core/agent_mentions", "agent_mentions.zig", "Only src/core/agent_mentions/agent_mentions.zig may be imported from outside the agent mentions module:"),
+        OwnImports("src/core/agent_mentions", "The agent mentions module may import only std and its own files:"),
+        Scan(
+            "src/core/agent_mentions",
+            SESSION_USAGE_ACTS,
+            "The agent mentions module is pure: no I/O, clocks, threads, heaps of its own, or mutable globals outside its tests:",
+            globals=True,
+        ),
+    ),
     "team-readiness": (
         FrontDoor("src/core/team_readiness", "team_readiness.zig", "Only src/core/team_readiness/team_readiness.zig may be imported from outside the team readiness module:"),
         OwnImports("src/core/team_readiness", "The team readiness module may import only std and its own files:"),

@@ -145,7 +145,12 @@ function pickerRows(grid: string[]): string[] {
     index > composer && /^─+$/.test(line.trim()) ? [index] : []
   );
   if (composer < 0 || rules.length < 2) return [];
-  return grid.slice(rules[0]! + 1, rules[1]!).map((line) => line.trim()).filter(Boolean);
+  return grid.slice(rules[0]! + 1, rules[1]!).map((line) => line.trim()).filter((row) => row.length > 0 && !isMentionTabsRow(row));
+}
+
+// The @ list's tabs row, such as `[All]  Agents  Files`: chrome, not a choice.
+function isMentionTabsRow(row: string): boolean {
+  return /^\[?All\]?\s+\[?Agents\]?\s+\[?Files\]?$/.test(row);
 }
 
 // The @ menu rows without the notice of a stale selection.
@@ -444,7 +449,7 @@ async function replayTape(current: Fixture): Promise<void> {
 
 describe("@ file picker", () => {
   tmuxTest(
-    "Tab opens a folder that lists itself first, and Enter selects a folder",
+    "a typed slash opens a folder that lists itself first, and Enter selects a folder",
     async () => {
       const current = createFixture("fx-file-picker-folder-");
       mkdirSync(join(current.workspace, "notes", "drafts"), { recursive: true });
@@ -454,7 +459,7 @@ describe("@ file picker", () => {
 
       await active.sendLiteral("Review @notes");
       await active.waitForText("notes/", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendLiteral("/");
       await active.waitForText("notes/todo.md", TIMEOUT);
       expect(await composerPlainText(active)).toBe("Review @notes/");
       expect(pickerRows(await active.capturePaneGrid())).toEqual(["notes/", "notes/drafts/", "notes/todo.md"]);
@@ -484,6 +489,54 @@ describe("@ file picker", () => {
   );
 
   tmuxTest(
+    "Tab and Shift+Tab move between the All, Agents, and Files tabs without changing the draft, and Agents says when there are none",
+    async () => {
+      const current = createFixture("fx-file-picker-filter-");
+      mkdirSync(join(current.workspace, "notes"), { recursive: true });
+      writeFileSync(join(current.workspace, "notes", "todo.md"), "todo");
+      const active = await startMockFx(current, [], 1000);
+
+      await active.sendLiteral("Review @notes");
+      await active.waitForText("notes/", TIMEOUT);
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => pane.includes("All  [Agents]  Files") && pane.includes("No subagents in this conversation"), TIMEOUT);
+      expect(await composerPlainText(active)).toBe("Review @notes");
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => pane.includes("All  Agents  [Files]") && pickerRows(pane.split("\n")).includes("notes/"), TIMEOUT);
+      expect(await composerPlainText(active)).toBe("Review @notes");
+      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => pane.includes("[All]  Agents  Files") && pickerRows(pane.split("\n")).includes("notes/"), TIMEOUT);
+      expect(await composerPlainText(active)).toBe("Review @notes");
+      // Shift+Tab walks back and wraps: All, Files, Agents.
+      await active.sendKeys("BTab");
+      await active.waitForPane((pane) => pane.includes("All  Agents  [Files]"), TIMEOUT);
+      await active.sendKeys("BTab");
+      await active.waitForPane((pane) => pane.includes("All  [Agents]  Files"), TIMEOUT);
+      expect(await composerPlainText(active)).toBe("Review @notes");
+      await active.sendKeys("BTab");
+      await active.waitForPane((pane) => pane.includes("[All]  Agents  Files") && pickerRows(pane.split("\n")).includes("notes/"), TIMEOUT);
+      expect(await composerPlainText(active)).toBe("Review @notes");
+      // The filter ends with the list: a new `@` shows both kinds again.
+      await clearComposer(active);
+      await active.sendLiteral("@notes");
+      await active.waitForText("notes/", TIMEOUT);
+      await active.sendKeys("Tab Tab");
+      await active.waitForText("All  Agents  [Files]", TIMEOUT);
+      await active.sendKeys("Escape");
+      await clearComposer(active);
+      await active.sendLiteral("@notes");
+      await active.waitForPane((pane) => pane.includes("[All]  Agents  Files") && pickerRows(pane.split("\n")).includes("notes/"), TIMEOUT);
+      expect(gateway?.requests ?? []).toHaveLength(0);
+      expectCleanRuntime(current, active);
+      await clearComposer(active);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TIMEOUT,
+  );
+
+  tmuxTest(
     "shows ten rows when the terminal has room and scrolls the rows it shows",
     async () => {
       const current = createFixture("fx-file-picker-rows-");
@@ -499,16 +552,24 @@ describe("@ file picker", () => {
       await active.sendLiteral("@item-");
       await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === names.slice(0, 10).join("|"), TIMEOUT);
 
-      // A short terminal keeps six rows, and navigation scrolls those six:
-      // moving back up leaves the window in place until the selection passes
-      // its top row.
+      // Results sit two cells in from the tabs, one blank row under them.
+      const grid = (await active.capturePane()).split("\n");
+      const tabsAt = grid.findIndex((line) => line.trimStart().startsWith("[All]"));
+      expect(grid[tabsAt + 1]!.trim()).toBe("");
+      const firstResult = grid[tabsAt + 2]!;
+      expect(firstResult.trim()).toBe(names[0]);
+      expect(firstResult.length - firstResult.trimStart().length).toBe(grid[tabsAt]!.length - grid[tabsAt]!.trimStart().length + 2);
+
+      // A short terminal keeps six rows, the tabs, the blank row, and four
+      // results, and navigation scrolls those four: moving back up leaves the
+      // window in place until the selection passes its top row.
       await active.resizeWindow(112, 16);
-      await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === names.slice(0, 6).join("|"), TIMEOUT);
+      await active.waitForPane((pane) => pane.includes("[All]  Agents  Files") && pickerRows(pane.split("\n")).join("|") === names.slice(0, 4).join("|"), TIMEOUT);
       for (let i = 0; i < 7; i++) await active.sendKeys("Down");
-      await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === names.slice(2, 8).join("|"), TIMEOUT);
+      await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === names.slice(4, 8).join("|"), TIMEOUT);
       for (let i = 0; i < 6; i++) await active.sendKeys("Up");
-      await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === names.slice(1, 7).join("|"), TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === names.slice(1, 5).join("|"), TIMEOUT);
+      await active.sendKeys("Enter");
       await active.waitForPane((pane) => composerTextFromPane(pane) === "@item-01.txt", TIMEOUT);
       expect(gateway.requests).toHaveLength(0);
       expectCleanRuntime(current, active);
@@ -532,8 +593,8 @@ describe("@ file picker", () => {
 
       await active.sendLiteral("@./tree/");
       await active.waitForText("./tree/top.txt", TIMEOUT);
-      await active.sendKeys("Down");
-      await active.sendKeys("Tab");
+      // Typing the folder's name and a slash opens it.
+      await active.sendLiteral("inner/");
       await active.waitForText("./tree/inner/leaf-a.txt", TIMEOUT);
       await active.sendLiteral("leaf-b");
       await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === "./tree/inner/leaf-b.txt", TIMEOUT);
@@ -1268,7 +1329,7 @@ describe("@ file picker", () => {
         await clearComposer(active);
         await active.sendLiteral("Review @nested/deep");
         await active.waitForText("nested/deep/", TIMEOUT);
-        await active.sendKeys("Tab");
+        await active.sendLiteral("/");
         // A file index adoption can hold the input pass, so the key may land
         // after a fixed pause. Wait for the frame that shows its result.
         await active.waitForPane(
@@ -1375,7 +1436,7 @@ describe("@ file picker", () => {
         await clearComposer(active);
         await active.sendLiteral("Review @nested/deep");
         await active.waitForText("nested/deep/", TIMEOUT);
-        await active.sendKeys("Tab");
+        await active.sendLiteral("/");
         await active.sendLiteral(" inspect");
         await active.sendKeys("Enter");
         await active.waitForText("PART4_PROFILE_PROMPT_OK", TIMEOUT);
@@ -1741,7 +1802,7 @@ describe("@ file picker", () => {
       await clearComposer(active);
       await active.sendLiteral("@added-root-directory");
       await active.waitForText("added-root-directory/", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await active.waitForPane(
         (pane) => composerTextFromPane(pane).replace(/\s/g, "") === `@${addedDirectory}/`,
         TIMEOUT,
@@ -1971,9 +2032,10 @@ describe("@ file picker", () => {
       await active.waitForText("nested/deep/", TIMEOUT);
       const escaped = await active.capturePaneEscapes();
       expect(escaped).toMatch(/\x1b\[1m[nstdp]\x1b\[0m/);
-      await active.sendKeys("Tab");
+      // Enter takes the fuzzy match's folder and the space after it.
+      await active.sendKeys("Enter");
       await active.waitForText("Review @nested/deep/", TIMEOUT);
-      await active.sendLiteral(" now");
+      await active.sendLiteral("now");
       await active.sendKeys("Enter");
       await active.waitForReplyAndTurnEnd("TYPED_PATH_PROMPT_OK", TIMEOUT);
       expect(gateway?.requests).toHaveLength(1);
@@ -2000,7 +2062,7 @@ describe("@ file picker", () => {
       await active.waitForText("Selection unavailable", TIMEOUT);
       expect(await composerPlainText(active)).toBe(fileDraft);
       const refreshedFileAdoption = nextFileIndexAdoption(current.tracePath);
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await waitForFileText(current.tracePath, refreshedFileAdoption);
       await active.waitForText("flip-file.txt/", TIMEOUT);
       await active.sendKeys("Enter");
@@ -2034,7 +2096,7 @@ describe("@ file picker", () => {
       await active.waitForText("Selection unavailable", TIMEOUT);
       expect(await composerPlainText(active)).toBe(directoryDraft);
       const refreshedDirectoryAdoption = nextFileIndexAdoption(current.tracePath);
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await waitForFileText(current.tracePath, refreshedDirectoryAdoption);
       // The adopted index reaches the picker only at the next frame commit, and
       // a Down sent before it acts on the old flip-dir/ rows. Wait until the
@@ -2095,7 +2157,7 @@ describe("@ file picker", () => {
       expect(starts()).toBe(2);
       expect(gateway.requests).toHaveLength(0);
       // The first row is the opened folder itself; its file follows.
-      await active.sendKeys("Down Tab");
+      await active.sendKeys("Down Enter");
       await active.waitForPane((pane) => composerTextFromPane(pane) === "@./second/beta.txt", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@./second/beta.txt");
       await clearComposer(active);
@@ -2144,7 +2206,7 @@ describe("@ file picker", () => {
       await active.sendKeys("Up Down");
       expect(prepared()).toBe(before);
       writeFileSync(join(current.workspace, "a.txt"), "a");
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await active.waitForPane((pane) => composerTextFromPane(pane) === "@./c.txt", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@./c.txt");
       expect(prepared()).toBe(before);
@@ -2161,7 +2223,7 @@ describe("@ file picker", () => {
       await active.sendKeys("Enter");
       await active.waitForText("Selection unavailable", TIMEOUT);
       const retryOffset = readFileSync(current.tracePath, "utf8").length;
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await waitForFileSlice(current.tracePath, retryOffset, ["file picker prepared revision="]);
       await active.waitForPane(pane => pane.includes("./retry/b.txt") && !pane.includes("./retry/c.txt"), TIMEOUT);
       await active.sendKeys("Enter");
@@ -2181,11 +2243,11 @@ describe("@ file picker", () => {
       expect(gateway?.requests).toHaveLength(0);
       mkdirSync(join(current.workspace, "missing"));
       writeFileSync(join(current.workspace, "missing", "recovered.txt"), "recovered");
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await active.waitForText("./missing/recovered.txt", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@./missing/");
       // The recovered folder lists itself first; its file follows.
-      await active.sendKeys("Down Tab");
+      await active.sendKeys("Down Enter");
       await active.waitForPane((pane) => composerTextFromPane(pane) === "@./missing/recovered.txt", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@./missing/recovered.txt");
       await active.sendLiteral(" Reply with the words PRESENTED, PICKER, and OK joined by underscores.");
@@ -2233,14 +2295,15 @@ describe("@ file picker", () => {
         await active.sendLiteral(query);
         await active.waitForText("~/Desktop/", TIMEOUT);
         expect(await active.capturePane()).not.toContain("ktop.txt");
-        await active.sendKeys("Tab");
+        await active.sendKeys("Enter");
         await active.waitForPane((pane) => composerTextFromPane(pane) === "@~/Desktop/", TIMEOUT);
         expect(await composerPlainText(active)).toBe("@~/Desktop/");
         expect(gateway.requests).toHaveLength(0);
       }
-      await active.sendLiteral("ote");
+      await clearComposer(active);
+      await active.sendLiteral("@~/Desktop/ote");
       await active.waitForText("~/Desktop/note.txt", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await active.waitForPane((pane) => composerTextFromPane(pane) === "@~/Desktop/note.txt", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@~/Desktop/note.txt");
       await active.sendLiteral(" Reply briefly.");
@@ -2304,7 +2367,7 @@ describe("@ file picker", () => {
       await clearComposer(active);
       await active.sendLiteral("@.gitig");
       await active.waitForText(".gitignore", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await active.waitForPane((pane) => composerTextFromPane(pane) === "@.gitignore", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@.gitignore");
       await clearComposer(active);
@@ -2388,7 +2451,7 @@ describe("@ file picker", () => {
 
       await active.sendLiteral("@empty-workspace");
       await active.waitForText("empty-workspace/", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendLiteral("/");
       await active.waitForPane((pane) => composerTextFromPane(pane) === "@empty-workspace/", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@empty-workspace/");
       // An opened empty folder still lists itself, so it can be selected.
@@ -2406,39 +2469,41 @@ describe("@ file picker", () => {
       await clearComposer(active);
       await active.sendLiteral("@./filled");
       await active.waitForText("./filled-dir/", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendLiteral("-dir/");
       await active.sendLiteral("inside");
       await active.waitForText("./filled-dir/inside.txt", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await active.waitForPane((pane) => composerTextFromPane(pane) === "@./filled-dir/inside.txt", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@./filled-dir/inside.txt");
 
       await clearComposer(active);
       await active.sendLiteral("@./scoped/@t");
       await active.waitForText("./scoped/@types/", TIMEOUT);
-      await active.sendKeys("Tab");
+      // A path with an `@` in it is typed quoted to browse it.
+      await clearComposer(active);
+      await active.sendLiteral('@"./scoped/@types/');
       await active.waitForPane((pane) => composerTextFromPane(pane) === '@"./scoped/@types/', TIMEOUT);
       expect(await composerPlainText(active)).toBe('@"./scoped/@types/');
       await active.sendLiteral("index");
       await active.waitForText("./scoped/@types/index.d.ts", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await active.waitForPane((pane) => composerTextFromPane(pane) === '@"./scoped/@types/index.d.ts"', TIMEOUT);
       expect(await composerPlainText(active)).toBe('@"./scoped/@types/index.d.ts"');
 
       await clearComposer(active);
       await active.sendLiteral("@../parent");
       await active.waitForText("../parent-target.txt", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await active.waitForPane((pane) => composerTextFromPane(pane) === "@../parent-target.txt", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@../parent-target.txt");
 
       await clearComposer(active);
       await active.sendLiteral("@~/home");
       await active.waitForText("~/home-folder/", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendLiteral("-folder/");
       await active.sendLiteral("home-target");
       await active.waitForText("~/home-folder/home-target.txt", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await active.waitForPane((pane) => composerTextFromPane(pane) === "@~/home-folder/home-target.txt", TIMEOUT);
       expect(await composerPlainText(active)).toBe("@~/home-folder/home-target.txt");
 
@@ -2446,17 +2511,17 @@ describe("@ file picker", () => {
       const absolutePrefix = join(current.root, "absolute-dir");
       await active.sendLiteral(`@${absolutePrefix}/ab`);
       await active.waitForText("absolute.txt", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await active.waitForPane((pane) => composerTextFromPane(pane) === `@${absolutePrefix}/absolute.txt`, TIMEOUT);
       expect(await composerPlainText(active)).toBe(`@${absolutePrefix}/absolute.txt`);
 
       await clearComposer(active);
       await active.sendLiteral('@"~/space');
       await active.waitForText("~/space dir/", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendLiteral(" dir/");
       await active.sendLiteral("item");
       await active.waitForText("~/space dir/item.txt", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await active.waitForPane((pane) => composerTextFromPane(pane) === '@"~/space dir/item.txt"', TIMEOUT);
       expect(await composerPlainText(active)).toBe('@"~/space dir/item.txt"');
       await active.sendLiteral(" Reply with FILESYSTEM_PATH_PROMPT_OK.");
@@ -2568,7 +2633,7 @@ describe("@ file picker", () => {
       );
       await active.sendLiteral("Remember @resume-context");
       await active.waitForText("resume-context.txt", TIMEOUT);
-      await active.sendKeys("Tab");
+      await active.sendKeys("Enter");
       await active.sendLiteral(" exactly");
       await active.sendKeys("Enter");
       await active.waitForText(responses[0]!, TIMEOUT);
@@ -2684,7 +2749,7 @@ describe("@ file picker", () => {
       await session.sendLiteral('@"~');
       await session.waitForText("~/live space/", TIMEOUT);
       expect(await composerPlainText(session)).toBe('@"~');
-      await session.sendKeys("Down Tab");
+      await session.sendLiteral("/live space/");
       await session.waitForPane((pane) => composerTextFromPane(pane) === '@"~/live space/', TIMEOUT);
       expect(await composerPlainText(session)).toBe('@"~/live space/');
       await session.sendLiteral("live-context");

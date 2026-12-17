@@ -4108,7 +4108,9 @@ pub const Runtime = struct {
     }
 
     /// Whether `child_id` is one of this host's children and not closing.
-    fn childOpen(self: *Runtime, child_id: []const u8) bool {
+    /// Takes `admission_mutex`, then the registry's lock; call it with no
+    /// other lock held.
+    pub fn childOpen(self: *Runtime, child_id: []const u8) bool {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         if (self.closingIndexLocked(child_id) != null) return false;

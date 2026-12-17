@@ -7,6 +7,7 @@ const paste_blocks = @import("pasted_blocks.zig");
 const editor_state = @import("editor_state.zig");
 const text_boundaries = @import("text_boundaries.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -19,10 +20,53 @@ pub const SkillTokenSpan = struct {
     owns_trailing_separator: bool = false,
 };
 
+/// A subagent mention picked from the `@` list: `@name` in the text, bound
+/// to the agent's stable id. Only a picked row makes one (R4.4); typed or
+/// pasted `@name` stays plain text.
+pub const AgentTokenSpan = struct {
+    raw_start: usize,
+    raw_end: usize,
+    child_id: []const u8,
+    name: []const u8,
+    relation: agent_mentions.Relation,
+    /// The conversation the row was picked in. A recalled mention binds only
+    /// there; elsewhere it is plain text. Empty before that conversation
+    /// has a session.
+    origin: []const u8,
+    owns_trailing_separator: bool = false,
+
+    /// The mention `ref` names, as a span of its text at `ref.at`, picked in
+    /// conversation `origin`. Borrows `ref` and `origin`.
+    pub fn at(ref_value: agent_mentions.AgentRef, origin: []const u8) AgentTokenSpan {
+        return .{
+            .raw_start = ref_value.at,
+            .raw_end = ref_value.at + 1 + ref_value.name.len,
+            .child_id = ref_value.child_id,
+            .name = ref_value.name,
+            .relation = ref_value.relation,
+            .origin = origin,
+        };
+    }
+
+    pub fn ref(self: AgentTokenSpan) agent_mentions.AgentRef {
+        return .{ .child_id = self.child_id, .name = self.name, .relation = self.relation, .at = self.raw_start };
+    }
+};
+
+/// What a picked agent row binds, borrowed for the bind call.
+pub const AgentPick = struct {
+    child_id: []const u8,
+    /// The name the mention shows after `@`.
+    name: []const u8,
+    relation: agent_mentions.Relation,
+    origin: []const u8,
+};
+
 pub const Kind = enum {
     paste,
     image,
     skill,
+    agent,
 };
 
 pub const Entity = struct {
@@ -35,6 +79,7 @@ pub const Entity = struct {
 const AutoSeparatorOwner = union(enum) {
     file,
     skill: usize,
+    agent: usize,
 };
 
 const PendingAutoSeparator = struct {
@@ -54,6 +99,7 @@ pub const State = struct {
     pasted_blocks: std.ArrayList(paste_blocks.PastedBlock) = .empty,
     image_tokens: std.ArrayList(entity_spans.ImageTokenSpan) = .empty,
     skill_tokens: std.ArrayList(SkillTokenSpan) = .empty,
+    agent_tokens: std.ArrayList(AgentTokenSpan) = .empty,
     pending_auto_separator: ?PendingAutoSeparator = null,
     next_paste_id: usize = 1,
 
@@ -62,12 +108,15 @@ pub const State = struct {
         self.image_tokens.deinit(alloc);
         self.clearSkillTokens(alloc);
         self.skill_tokens.deinit(alloc);
+        self.clearAgentTokens(alloc);
+        self.agent_tokens.deinit(alloc);
         self.* = .{};
     }
 
     pub fn clearImageAndSkillTokens(self: *State, alloc: Allocator) void {
         self.image_tokens.clearRetainingCapacity();
         self.clearSkillTokens(alloc);
+        self.clearAgentTokens(alloc);
     }
 
     pub fn resetForSession(self: *State, alloc: Allocator) void {
@@ -165,6 +214,9 @@ pub const State = struct {
         next_image_tokens.* = .empty;
         self.skill_tokens = next_skill_tokens.*;
         next_skill_tokens.* = .empty;
+        // The replacing text carries no agent mentions; any mention text in
+        // it is plain.
+        self.clearAgentTokens(alloc);
         self.pending_auto_separator = null;
     }
 
@@ -206,6 +258,11 @@ pub const State = struct {
                 .span = .{ .raw_start = token.raw_start, .raw_end = token.raw_end },
             };
         }
+        for (self.agent_tokens.items, 0..) |token, index| {
+            if (token.raw_start != raw_start) continue;
+            if (!validAgentToken(input, token)) return null;
+            return .{ .kind = .agent, .index = index, .span = agentSpan(token) };
+        }
         return null;
     }
 
@@ -237,6 +294,11 @@ pub const State = struct {
                 .span = .{ .raw_start = token.raw_start, .raw_end = token.raw_end },
             };
         }
+        for (self.agent_tokens.items, 0..) |token, index| {
+            if (token.raw_end != raw_end) continue;
+            if (!validAgentToken(input, token)) return null;
+            return .{ .kind = .agent, .index = index, .span = agentSpan(token) };
+        }
         return null;
     }
 
@@ -265,6 +327,11 @@ pub const State = struct {
             if (!validSkillToken(input, token)) return null;
             return .{ .kind = .skill, .index = index, .span = span };
         }
+        for (self.agent_tokens.items, 0..) |token, index| {
+            if (!agentSpan(token).contains(raw_offset)) continue;
+            if (!validAgentToken(input, token)) return null;
+            return .{ .kind = .agent, .index = index, .span = agentSpan(token) };
+        }
         return null;
     }
 
@@ -286,6 +353,10 @@ pub const State = struct {
             const span = entity_spans.Span{ .raw_start = token.raw_start, .raw_end = token.raw_end };
             if (!entity_spans.overlaps(span, edit_span)) continue;
             return .{ .kind = .skill, .index = index, .span = span };
+        }
+        for (self.agent_tokens.items, 0..) |token, index| {
+            if (!entity_spans.overlaps(agentSpan(token), edit_span)) continue;
+            return .{ .kind = .agent, .index = index, .span = agentSpan(token) };
         }
         return null;
     }
@@ -333,6 +404,10 @@ pub const State = struct {
                 self.removeSkillTokenAt(alloc, entity.index);
                 return null;
             },
+            .agent => {
+                self.removeAgentTokenAt(alloc, entity.index);
+                return null;
+            },
         }
     }
 
@@ -343,6 +418,9 @@ pub const State = struct {
     ) void {
         if (self.skillTokenIndexContaining(raw_offset)) |index| {
             self.removeSkillTokenAt(alloc, index);
+        }
+        if (self.agentTokenIndexContaining(raw_offset)) |index| {
+            self.removeAgentTokenAt(alloc, index);
         }
     }
 
@@ -370,6 +448,20 @@ pub const State = struct {
             token.raw_start = projected.raw_start;
             token.raw_end = projected.raw_end;
             skill_index += 1;
+        }
+
+        // Typing inside a mention turns it back into plain text.
+        var agent_index: usize = 0;
+        while (agent_index < self.agent_tokens.items.len) {
+            const token = &self.agent_tokens.items[agent_index];
+            if (insertSplitsSeparator(token.raw_end, raw_offset)) token.owns_trailing_separator = false;
+            const projected = entity_spans.afterInsert(agentSpan(token.*), raw_offset, byte_len) orelse {
+                self.removeAgentTokenAt(alloc, agent_index);
+                continue;
+            };
+            token.raw_start = projected.raw_start;
+            token.raw_end = projected.raw_end;
+            agent_index += 1;
         }
 
         var paste_index: usize = 0;
@@ -431,6 +523,19 @@ pub const State = struct {
             token.raw_start = projected.raw_start;
             token.raw_end = projected.raw_end;
             skill_index += 1;
+        }
+
+        var agent_index: usize = 0;
+        while (agent_index < self.agent_tokens.items.len) {
+            const token = &self.agent_tokens.items[agent_index];
+            if (deleteTakesSeparator(token.raw_end, start, end)) token.owns_trailing_separator = false;
+            const projected = entity_spans.afterDelete(agentSpan(token.*), start, end) orelse {
+                self.removeAgentTokenAt(alloc, agent_index);
+                continue;
+            };
+            token.raw_start = projected.raw_start;
+            token.raw_end = projected.raw_end;
+            agent_index += 1;
         }
 
         var paste_index: usize = 0;
@@ -551,6 +656,113 @@ pub const State = struct {
         );
     }
 
+    /// Replaces `replace_start..replace_end` with `@name` for a picked agent
+    /// row, plus a space when the text after it would touch it, and binds it
+    /// to the row's agent. Changes nothing on error.
+    pub fn bindAgentToken(
+        self: *State,
+        alloc: Allocator,
+        editor: *editor_state.State,
+        replace_start: usize,
+        replace_end: usize,
+        pick: AgentPick,
+    ) BindError!void {
+        if (replace_start > replace_end or replace_end > editor.input.items.len) return error.InvalidSkillTokenRange;
+        const append_separator = replace_end >= editor.input.items.len or editor.input.items[replace_end] != ' ';
+        const token_len = try std.math.add(usize, 1, pick.name.len);
+        const inserted_len = try std.math.add(usize, token_len, @intFromBool(append_separator));
+        const retained_len = editor.input.items.len - (replace_end - replace_start);
+        const final_len = try std.math.add(usize, retained_len, inserted_len);
+        const raw = try alloc.print("@{s}{s}", .{ pick.name, if (append_separator) " " else "" });
+        defer alloc.free(raw);
+
+        const child_id = try alloc.dupe(u8, pick.child_id);
+        errdefer alloc.free(child_id);
+        const name = try alloc.dupe(u8, pick.name);
+        errdefer alloc.free(name);
+        const origin = try alloc.dupe(u8, pick.origin);
+        errdefer alloc.free(origin);
+        try editor.input.ensureTotalCapacity(alloc, final_len);
+        try self.agent_tokens.ensureTotalCapacity(alloc, try std.math.add(usize, self.agent_tokens.items.len, 1));
+
+        self.pending_auto_separator = null;
+        if (replace_start < replace_end) {
+            self.adjustForDelete(alloc, replace_start, replace_end);
+            std.debug.assert(editor.deleteTextRange(replace_start, replace_end));
+        }
+        _ = editor.setCursor(replace_start);
+        self.convertSkillTokenContaining(alloc, replace_start);
+        editor.insertSliceAssumeCapacity(raw);
+        self.shiftForInsert(alloc, replace_start, raw.len);
+        var index: usize = 0;
+        while (index < self.agent_tokens.items.len and self.agent_tokens.items[index].raw_start < replace_start) : (index += 1) {}
+        self.agent_tokens.insertAssumeCapacity(index, .{
+            .raw_start = replace_start,
+            .raw_end = replace_start + token_len,
+            .child_id = child_id,
+            .name = name,
+            .relation = pick.relation,
+            .origin = origin,
+            .owns_trailing_separator = append_separator,
+        });
+        _ = editor.setCursor(replace_start + inserted_len);
+        if (append_separator) {
+            self.pending_auto_separator = .{ .raw_offset = replace_start + token_len, .owner = .{ .agent = replace_start } };
+        }
+    }
+
+    /// The agent mentions whose text is still intact in `input`, in order,
+    /// picked in conversation `origin`, at most
+    /// `agent_mentions.max_refs_per_prompt`, each with where it starts in
+    /// `input`. Borrows this state's storage.
+    pub fn agentRefsFor(
+        self: *const State,
+        input: []const u8,
+        origin: []const u8,
+        out: *[agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef,
+    ) []const agent_mentions.AgentRef {
+        return agentRefsIn(self.agent_tokens.items, input, origin, out);
+    }
+
+    /// Binds the mention `ref` names at `ref.at` in `input` again, as a saved
+    /// draft or prompt kept it, picked in conversation `origin`. Text that no
+    /// longer reads `@name` there, or that another entity holds, stays plain.
+    /// Copies every string.
+    pub fn restoreAgentToken(self: *State, alloc: Allocator, input: []const u8, ref_value: agent_mentions.AgentRef, origin: []const u8) Allocator.Error!void {
+        if (!agent_mentions.savedRefFits(ref_value, input)) return;
+        const end = ref_value.at + 1 + ref_value.name.len;
+        if (self.entityOverlapping(ref_value.at, end) != null) return;
+        var copies = try dupeAgentTokens(alloc, &.{AgentTokenSpan.at(ref_value, origin)});
+        defer copies.deinit(alloc);
+        errdefer for (copies.items) |token| freeAgentToken(alloc, token);
+        try self.agent_tokens.ensureUnusedCapacity(alloc, 1);
+        var index: usize = 0;
+        while (index < self.agent_tokens.items.len and self.agent_tokens.items[index].raw_start < ref_value.at) : (index += 1) {}
+        self.agent_tokens.insertAssumeCapacity(index, copies.items[0]);
+    }
+
+    /// Takes `tokens` as this composer's agent mentions, freeing any it held,
+    /// and leaves `tokens` empty. Never fails.
+    pub fn adoptAgentTokens(self: *State, alloc: Allocator, tokens: *std.ArrayList(AgentTokenSpan)) void {
+        self.clearAgentTokens(alloc);
+        self.agent_tokens.deinit(alloc);
+        self.agent_tokens = tokens.*;
+        tokens.* = .empty;
+    }
+
+    /// Turns the agent mentions picked in another conversation back into
+    /// plain text, so a recalled mention binds only where it was picked.
+    pub fn keepAgentTokensFrom(self: *State, alloc: Allocator, origin: []const u8) void {
+        var index: usize = 0;
+        while (index < self.agent_tokens.items.len) {
+            if (std.mem.eql(u8, self.agent_tokens.items[index].origin, origin)) {
+                index += 1;
+            } else {
+                self.removeAgentTokenAt(alloc, index);
+            }
+        }
+    }
+
     pub fn markFileCompletionSeparator(
         self: *State,
         input: []const u8,
@@ -646,6 +858,17 @@ pub const State = struct {
                 }
                 token.owns_trailing_separator = false;
             },
+            .agent => |raw_start| {
+                const token = self.agentTokenStartingAt(raw_start) orelse {
+                    self.pending_auto_separator = null;
+                    return false;
+                };
+                if (token.raw_end != pending.raw_offset or !token.owns_trailing_separator) {
+                    self.pending_auto_separator = null;
+                    return false;
+                }
+                token.owns_trailing_separator = false;
+            },
         }
 
         self.pending_auto_separator = null;
@@ -686,6 +909,7 @@ pub const State = struct {
         for (self.pasted_blocks.items) |block| last = laterEntityEnding(self, input, lower, upper, block.span.raw_end, last);
         for (self.image_tokens.items) |token| last = laterEntityEnding(self, input, lower, upper, token.span.raw_end, last);
         for (self.skill_tokens.items) |token| last = laterEntityEnding(self, input, lower, upper, token.raw_end, last);
+        for (self.agent_tokens.items) |token| last = laterEntityEnding(self, input, lower, upper, token.raw_end, last);
         return last;
     }
 
@@ -704,6 +928,8 @@ pub const State = struct {
             .paste => false,
             .skill => cursor == entity.span.raw_start and
                 self.skill_tokens.items[entity.index].owns_trailing_separator,
+            .agent => cursor == entity.span.raw_start and
+                self.agent_tokens.items[entity.index].owns_trailing_separator,
             .image => self.image_tokens.items[entity.index].owns_trailing_separator and
                 !(textTouchesBefore(input, entity.span.raw_start) and textTouchesAfter(input, entity.span.raw_end + 1)),
         };
@@ -746,6 +972,30 @@ pub const State = struct {
         return null;
     }
 
+    fn clearAgentTokens(self: *State, alloc: Allocator) void {
+        for (self.agent_tokens.items) |token| freeAgentToken(alloc, token);
+        self.agent_tokens.clearRetainingCapacity();
+        if (self.pending_auto_separator) |pending| if (pending.owner == .agent) {
+            self.pending_auto_separator = null;
+        };
+    }
+
+    fn removeAgentTokenAt(self: *State, alloc: Allocator, index: usize) void {
+        freeAgentToken(alloc, self.agent_tokens.orderedRemove(index));
+    }
+
+    fn agentTokenStartingAt(self: *State, raw_start: usize) ?*AgentTokenSpan {
+        for (self.agent_tokens.items) |*token| if (token.raw_start == raw_start) return token;
+        return null;
+    }
+
+    fn agentTokenIndexContaining(self: *const State, raw_offset: usize) ?usize {
+        for (self.agent_tokens.items, 0..) |token, index| {
+            if (token.raw_start < raw_offset and raw_offset < token.raw_end) return index;
+        }
+        return null;
+    }
+
     fn skillTokenIndexContaining(self: *const State, raw_offset: usize) ?usize {
         for (self.skill_tokens.items, 0..) |token, index| {
             if (token.raw_start < raw_offset and raw_offset < token.raw_end) return index;
@@ -776,6 +1026,67 @@ fn validImageToken(input: []const u8, token: entity_spans.ImageTokenSpan) bool {
     ) orelse return false;
     return match.id == token.id and
         token.span.raw_start + match.length == token.span.raw_end;
+}
+
+fn agentSpan(token: AgentTokenSpan) entity_spans.Span {
+    return .{ .raw_start = token.raw_start, .raw_end = token.raw_end };
+}
+
+fn validAgentToken(input: []const u8, token: AgentTokenSpan) bool {
+    if (token.raw_start >= token.raw_end or token.raw_end > input.len) return false;
+    const raw = input[token.raw_start..token.raw_end];
+    return raw.len == token.name.len + 1 and raw[0] == '@' and std.mem.eql(u8, raw[1..], token.name);
+}
+
+fn freeAgentToken(alloc: Allocator, token: AgentTokenSpan) void {
+    alloc.free(token.child_id);
+    alloc.free(token.name);
+    alloc.free(token.origin);
+}
+
+/// The mentions `tokens` hold that still read `@name` in `input` and were
+/// picked in conversation `origin`, as `State.agentRefsFor` reads the
+/// composer's own. For a composer a menu or history browsing set aside.
+pub fn agentRefsIn(
+    tokens: []const AgentTokenSpan,
+    input: []const u8,
+    origin: []const u8,
+    out: *[agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef,
+) []const agent_mentions.AgentRef {
+    var count: usize = 0;
+    for (tokens) |token| {
+        if (count == out.len) break;
+        if (!validAgentToken(input, token) or !std.mem.eql(u8, token.origin, origin)) continue;
+        out[count] = token.ref();
+        count += 1;
+    }
+    return out[0..count];
+}
+
+/// Owned copies of `tokens`, each string its own. Free with
+/// `freeAgentTokenList`.
+pub fn dupeAgentTokens(alloc: Allocator, tokens: []const AgentTokenSpan) Allocator.Error!std.ArrayList(AgentTokenSpan) {
+    var copies: std.ArrayList(AgentTokenSpan) = .empty;
+    errdefer freeAgentTokenList(alloc, &copies);
+    try copies.ensureTotalCapacity(alloc, tokens.len);
+    for (tokens) |token| {
+        const child_id = try alloc.dupe(u8, token.child_id);
+        errdefer alloc.free(child_id);
+        const name = try alloc.dupe(u8, token.name);
+        errdefer alloc.free(name);
+        const origin = try alloc.dupe(u8, token.origin);
+        var copy = token;
+        copy.child_id = child_id;
+        copy.name = name;
+        copy.origin = origin;
+        copies.appendAssumeCapacity(copy);
+    }
+    return copies;
+}
+
+pub fn freeAgentTokenList(alloc: Allocator, tokens: *std.ArrayList(AgentTokenSpan)) void {
+    for (tokens.items) |token| freeAgentToken(alloc, token);
+    tokens.deinit(alloc);
 }
 
 fn validSkillToken(input: []const u8, token: SkillTokenSpan) bool {
@@ -980,4 +1291,133 @@ test "deleting an image after text takes its separator when only whitespace or n
         try std.testing.expectEqual(entity.span.raw_end + 1, state.atomicDeleteEnd(input, entity.span.raw_start, entity));
         try std.testing.expectEqual(entity.span.raw_end + 1, state.atomicDeleteEnd(input, entity.span.raw_end, entity));
     }
+}
+
+const reviewer_pick: AgentPick = .{ .child_id = "child-1", .name = "reviewer", .relation = .child, .origin = "main-session" };
+
+fn bindReviewer(alloc: Allocator, state: *State, editor: *editor_state.State, text: []const u8, query_start: usize) !void {
+    try editor.setText(alloc, text);
+    _ = editor.setCursor(text.len);
+    try state.bindAgentToken(alloc, editor, query_start, text.len, reviewer_pick);
+}
+
+test "subagent mention picked row inserts one bound @name unit and a space" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+
+    try bindReviewer(alloc, &state, &editor, "Compare with @rev", "Compare with ".len);
+
+    try std.testing.expectEqualStrings("Compare with @reviewer ", editor.input.items);
+    try std.testing.expectEqual(editor.input.items.len, editor.cursor);
+    const entity = state.entityEndingAt(editor.input.items, "Compare with @reviewer".len).?;
+    try std.testing.expectEqual(Kind.agent, entity.kind);
+    var refs_storage: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
+    const refs = state.agentRefsFor(editor.input.items, "main-session", &refs_storage);
+    try std.testing.expectEqual(@as(usize, 1), refs.len);
+    try std.testing.expectEqualStrings("child-1", refs[0].child_id);
+}
+
+test "subagent mention Backspace at its end removes the whole unit and its binding" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    try bindReviewer(alloc, &state, &editor, "@re", 0);
+
+    const entity = state.entityEndingAt(editor.input.items, "@reviewer".len).?;
+    state.adjustForDelete(alloc, entity.span.raw_start, entity.span.raw_end);
+    try std.testing.expectEqual(@as(usize, 0), state.agent_tokens.items.len);
+}
+
+test "subagent mention typing inside it turns it back into plain text" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    try bindReviewer(alloc, &state, &editor, "@re", 0);
+
+    state.shiftForInsert(alloc, "@rev".len, 1);
+    try std.testing.expectEqual(@as(usize, 0), state.agent_tokens.items.len);
+}
+
+test "subagent mention typing before it keeps the binding" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    try bindReviewer(alloc, &state, &editor, "@re", 0);
+
+    state.shiftForInsert(alloc, 0, 2);
+    try std.testing.expectEqual(@as(usize, 1), state.agent_tokens.items.len);
+    try std.testing.expectEqual(@as(usize, 2), state.agent_tokens.items[0].raw_start);
+}
+
+test "subagent mention text that no longer reads @name gives no reference" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    try bindReviewer(alloc, &state, &editor, "@re", 0);
+
+    var refs_storage: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
+    try std.testing.expectEqual(@as(usize, 0), state.agentRefsFor("@renamed ", "main-session", &refs_storage).len);
+}
+
+test "subagent mention picked in another conversation gives no reference there" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    try bindReviewer(alloc, &state, &editor, "@re", 0);
+
+    var refs_storage: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
+    try std.testing.expectEqual(@as(usize, 0), state.agentRefsFor(editor.input.items, "child-session", &refs_storage).len);
+    state.keepAgentTokensFrom(alloc, "child-session");
+    try std.testing.expectEqual(@as(usize, 0), state.agent_tokens.items.len);
+}
+
+test "subagent mention twice of one agent keeps both places" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    try bindReviewer(alloc, &state, &editor, "@re", 0);
+    const end = editor.input.items.len;
+    try editor.input.appendSlice(alloc, "and @rev");
+    _ = editor.setCursor(editor.input.items.len);
+    try state.bindAgentToken(alloc, &editor, end + "and ".len, editor.input.items.len, reviewer_pick);
+
+    try std.testing.expectEqualStrings("@reviewer and @reviewer ", editor.input.items);
+    try std.testing.expectEqual(@as(usize, 2), state.agent_tokens.items.len);
+    var refs_storage: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
+    const refs = state.agentRefsFor(editor.input.items, "main-session", &refs_storage);
+    try std.testing.expectEqual(@as(usize, 2), refs.len);
+    try std.testing.expectEqual(@as(usize, 0), refs[0].at);
+    try std.testing.expectEqual(@as(usize, "@reviewer and ".len), refs[1].at);
+}
+
+test "subagent mention bind is atomic across allocation failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: Allocator) !void {
+            var state: State = .{};
+            defer state.deinit(alloc);
+            var editor: editor_state.State = .{};
+            defer editor.deinit(alloc);
+            try editor.setText(alloc, "ask @re");
+            state.bindAgentToken(alloc, &editor, "ask ".len, editor.input.items.len, reviewer_pick) catch |err| {
+                try std.testing.expectEqualStrings("ask @re", editor.input.items);
+                try std.testing.expectEqual(@as(usize, 0), state.agent_tokens.items.len);
+                return err;
+            };
+        }
+    }.run, .{});
 }

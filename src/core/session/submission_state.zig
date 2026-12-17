@@ -6,6 +6,7 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const Wait = @import("../wait/wait.zig").Wait;
 
@@ -30,6 +31,8 @@ pub const PendingPromptDraft = struct {
     prompt: []u8,
     images: []types.ImageAttachment,
     skill_display_spans: []worker_runtime.SkillDisplaySpan,
+    /// The subagents the prompt mentions, which go on with it to the worker. Owned.
+    agent_refs: []const agent_mentions.AgentRef = &.{},
     /// The id of the prompt's `input_accepted` line in the session log, written when the prompt left the composer
     /// (`WorkerRuntime.acceptUserInput`), or null when the session keeps no log. The draft holds it until the
     /// worker takes the prompt with it, and withdraws it if the prompt leaves first.
@@ -39,6 +42,7 @@ pub const PendingPromptDraft = struct {
         alloc.free(self.prompt);
         types.freeImageAttachmentSlice(alloc, self.images);
         worker_runtime.freeSkillDisplaySpans(alloc, self.skill_display_spans);
+        agent_mentions.freeRefs(alloc, self.agent_refs);
     }
 };
 

@@ -10128,13 +10128,24 @@ test "file picker shifts all results left only as far as the widest visible path
         .{ .path = folder, .kind = .directory, .matched_spans = &.{} },
     };
     try h.shell.initViewport(&h.metrics, 15);
-    for ([_]u16{ 44, 56, 55, 120, 44 }) |cols| {
+    // The `@` list's tabs sit under `@` (column index 31) and its results
+    // two cells in while each keeps 40 cells; narrower, the results stay
+    // under the tabs, and the list moves left only as far as the widest
+    // path, `folder_cols` with its slash, needs.
+    for ([_]struct { cols: u16, indent: usize }{
+        .{ .cols = 44, .indent = 44 - folder_cols },
+        .{ .cols = 56, .indent = 2 + prefix.len },
+        .{ .cols = 55, .indent = 55 - folder_cols },
+        .{ .cols = 120, .indent = 2 + prefix.len + 2 },
+        .{ .cols = 44, .indent = 44 - folder_cols },
+    }) |size| {
+        const cols = size.cols;
         try h.driveResize(cols, 24, 4, true);
         var frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
         try h.flush();
         try expectGridContains(&h, prefix ++ "@sources");
-        const indent = @min(2 + prefix.len, cols - folder_cols);
+        const indent = size.indent;
         for ([_][]const u8{ folder ++ "/", "sources.js" }) |path| {
             const row = try findRowContaining(&h, path);
             var text: std.ArrayList(u8) = .empty;
@@ -10172,15 +10183,23 @@ test "file picker moves its status row and results left together so the status i
     ctx.file_completion_status = status;
     ctx.file_completions = &.{.{ .path = "sources.js", .kind = .file, .matched_spans = &.{} }};
     try h.shell.initViewport(&h.metrics, 15);
-    for ([_]u16{ 80, 70, 120, 87, 86 }) |cols| {
-        try h.driveResize(cols, 24, 4, true);
+    // The results, the status among them, sit two cells right of the tabs,
+    // which stay under `@` until the status would be cut; then the whole
+    // list moves left as far as the status needs.
+    for ([_]struct { cols: u16, indent: usize }{
+        .{ .cols = 80, .indent = 80 - status.len },
+        .{ .cols = 70, .indent = 70 - status.len },
+        .{ .cols = 120, .indent = 2 + prefix.len + 2 },
+        .{ .cols = 87, .indent = 87 - status.len },
+        .{ .cols = 86, .indent = 86 - status.len },
+    }) |size| {
+        try h.driveResize(size.cols, 24, 4, true);
         var frame_redraw = true;
         try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
         try h.flush();
         try expectGridContains(&h, prefix ++ "@sources");
-        const indent = @min(2 + prefix.len, cols - status.len);
-        try expectFilePickerTextAt(&h, status, indent);
-        try expectFilePickerTextAt(&h, "sources.js", indent);
+        try expectFilePickerTextAt(&h, status, size.indent);
+        try expectFilePickerTextAt(&h, "sources.js", size.indent);
     }
 }
 
@@ -10204,12 +10223,15 @@ test "file picker with room for one row hides its status and keeps results under
     ctx.file_completions = &.{.{ .path = "sources.js", .kind = .file, .matched_spans = &.{} }};
     try h.shell.initViewport(&h.metrics, 1);
     const anchored = 2 + prefix.len;
-    // Six rows leave one picker row, so the status is hidden; seven rows
-    // leave two, so the status shows and moves the results left with it.
+    // Six rows leave one picker row, so the list has no tabs and the status
+    // is hidden; seven leave two, the tabs and one result, so the status is
+    // still hidden; nine leave four, the tabs, a blank row, the status, and
+    // a result, so the status shows and moves the results left with it.
     for ([_]struct { cols: u16, rows: u16 }{
         .{ .cols = 80, .rows = 6 },
         .{ .cols = 44, .rows = 6 },
         .{ .cols = 80, .rows = 7 },
+        .{ .cols = 80, .rows = 9 },
         .{ .cols = 120, .rows = 6 },
     }) |size| {
         try h.driveResize(size.cols, size.rows, 4, true);
@@ -10217,13 +10239,20 @@ test "file picker with room for one row hides its status and keeps results under
         try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
         try h.flush();
         try expectGridContains(&h, prefix ++ "@sources");
-        if (size.rows == 6) {
-            try expectGridNotContains(&h, status);
-            try expectFilePickerTextAt(&h, "sources.js", anchored);
-        } else {
-            const indent = size.cols - status.len;
-            try expectFilePickerTextAt(&h, status, indent);
-            try expectFilePickerTextAt(&h, "sources.js", indent);
+        switch (size.rows) {
+            6 => {
+                try expectGridNotContains(&h, status);
+                try expectFilePickerTextAt(&h, "sources.js", anchored);
+            },
+            7 => {
+                try expectGridNotContains(&h, status);
+                try expectFilePickerTextAt(&h, "sources.js", anchored + 2);
+            },
+            else => {
+                const indent = size.cols - status.len;
+                try expectFilePickerTextAt(&h, status, indent);
+                try expectFilePickerTextAt(&h, "sources.js", indent);
+            },
         }
     }
 }
@@ -10261,7 +10290,11 @@ test "file picker status rows without results move left instead of being cut off
             try renderTestFooterWithContext(&h, &approval, &frame_redraw, ctx);
             try h.flush();
             try expectGridContains(&h, prefix ++ "@sources");
-            try expectFilePickerTextAt(&h, case.text, @min(2 + prefix.len, cols - case.text.len));
+            // With room the status sits two cells right of the tabs under
+            // `@`; at 44 columns the list moves left until both its tabs,
+            // twenty cells, and the status fit, with no indent.
+            const indent = if (cols >= 120) 2 + prefix.len + 2 else cols - @max(@as(usize, 20), case.text.len);
+            try expectFilePickerTextAt(&h, case.text, indent);
         }
     }
 }

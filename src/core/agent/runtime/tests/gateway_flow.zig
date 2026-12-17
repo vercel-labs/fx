@@ -10,6 +10,7 @@ const token_estimate = @import("../../../shared/token_estimate.zig");
 const result_store = @import("../../../session/result_store.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
+const agent_mentions = @import("../../../agent_mentions/agent_mentions.zig");
 const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session_codec.zig");
 const model_capabilities = @import("../../../config/model_capabilities.zig");
@@ -19207,4 +19208,104 @@ test "processQueuedPrompt clears sign_in_detail across resend retry so subsequen
     try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Backend exploded") != null);
     try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Sign in with Google again") == null);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+const picked_reviewer = [_]agent_mentions.AgentRef{.{ .child_id = "child-first", .name = "reviewer", .relation = .child }};
+
+/// Runs a turn that a steer mentioning `picked_reviewer` stops after its
+/// first reply, with `open_ids` the subagents still open as it joins.
+fn runMentionedSteer(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, fixture: *PromptFixture, open_ids: []const []const u8) !void {
+    const steering = [_][]const u8{"COMPARE_WITH_REVIEWER"};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    hooks.steering_agent_refs = &picked_reviewer;
+    hooks.open_mention_ids = open_ids;
+    var config = fixture.config();
+    config.agent_step_limit = 2;
+    try runFakePrompt(gateway, hooks, config, fixture.job());
+}
+
+fn countIn(haystack: []const u8, needle: []const u8) usize {
+    return std.mem.count(u8, haystack, needle);
+}
+
+test "subagent mention steer joins the running turn with a note that the agent is open" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"FIRST_REPLY_DONE"}, .content = "FIRST_REPLY_DONE", .cancel_after_chunks = true },
+        steered_reply,
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runMentionedSteer(&gateway, &hooks, &fixture, &.{"child-first"});
+
+    // One turn: the steer joined it, as a plain steer does, and did not hand off.
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    // The note joins at the steer's boundary, before the reply the steer
+    // follows, where the saved turn restores a boundary's notes (D93).
+    try expectBodyContainsInOrder(&gateway, 1, &.{ agent_mentions.note_heading, "- @reviewer: a subagent you started, open.", "FIRST_REPLY_DONE", "COMPARE_WITH_REVIEWER" });
+    try expectBodyNotContains(&gateway, 0, agent_mentions.note_heading);
+    try std.testing.expectEqual(@as(usize, 1), hooks.mention_resolutions);
+    try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+}
+
+test "subagent mention steer for an agent closed before it joins says unavailable, keeps the text, and sends once" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"FIRST_REPLY_DONE"}, .content = "FIRST_REPLY_DONE", .cancel_after_chunks = true },
+        steered_reply,
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    // A replacement holds the name now; the picked id is gone.
+    try runMentionedSteer(&gateway, &hooks, &fixture, &.{"child-replacement"});
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    const body = gateway.request_bodies.items[1];
+    try expectBodyContains(&gateway, 1, "- @reviewer: a subagent you started, no longer available");
+    try expectBodyNotContains(&gateway, 1, "child-replacement");
+    try std.testing.expectEqual(@as(usize, 1), countIn(body, "COMPARE_WITH_REVIEWER"));
+}
+
+test "subagent mention in the turn's own prompt is resolved by id at turn start" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "Final" }});
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.open_mention_ids = &.{"child-first"};
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.prompt = @constCast("Compare these findings with @reviewer");
+    job.agent_refs = &picked_reviewer;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "Compare these findings with @reviewer");
+    try expectBodyContains(&gateway, 0, "- @reviewer: a subagent you started, open.");
+    try std.testing.expectEqual(@as(usize, 1), hooks.mention_resolutions);
+}
+
+test "subagent mention leaves a prompt without mentions unchanged" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "Final" }});
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.open_mention_ids = &.{"child-first"};
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try expectBodyNotContains(&gateway, 0, agent_mentions.note_heading);
+    try std.testing.expectEqual(@as(usize, 0), hooks.mention_resolutions);
 }

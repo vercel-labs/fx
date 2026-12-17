@@ -94,6 +94,7 @@ const app_session_runtime = @import("core/app/app_session_runtime.zig");
 const app_upgrade_runtime = @import("core/app/app_upgrade_runtime.zig");
 const app_worker_runtime = @import("core/app/app_worker_runtime.zig");
 const app_agents_runtime = @import("core/app/app_agents_runtime.zig");
+const agent_mentions = @import("core/agent_mentions/agent_mentions.zig");
 const app_monitor_runtime = @import("core/app/app_monitor_runtime.zig");
 const monitor_mod = @import("core/monitor/monitor.zig");
 const render_input = @import("ui/footer/render_input.zig");
@@ -2351,15 +2352,25 @@ const App = struct {
     }
 
     pub fn enqueuePromptWithSkillBindings(self: *App, agent: *agents.Agent, prompt: []const u8, skill_tokens: []const registered_entities.SkillTokenSpan) !bool {
+        return self.enqueuePromptWithMentions(agent, prompt, skill_tokens, &.{});
+    }
+
+    pub fn enqueuePromptWithMentions(
+        self: *App,
+        agent: *agents.Agent,
+        prompt: []const u8,
+        skill_tokens: []const registered_entities.SkillTokenSpan,
+        agent_refs: []const agent_mentions.AgentRef,
+    ) !bool {
         // The user typed it, on this agent's screen.
-        return self.enqueueAuthoredPrompt(agent, prompt, skill_tokens, .user);
+        return self.enqueueAuthoredPrompt(agent, prompt, skill_tokens, agent_refs, .user);
     }
 
     /// Queues the message a subagent's parent sent to start its run. The
     /// parent wrote it, so the turn trusts only the user's words the run
     /// carries from the parent, never this text (R4.4).
     pub fn enqueueParentMessage(self: *App, agent: *agents.Agent, message: []const u8) !bool {
-        return self.enqueueAuthoredPrompt(agent, message, &.{}, .parent);
+        return self.enqueueAuthoredPrompt(agent, message, &.{}, &.{}, .parent);
     }
 
     fn enqueueAuthoredPrompt(
@@ -2367,6 +2378,7 @@ const App = struct {
         agent: *agents.Agent,
         prompt: []const u8,
         skill_tokens: []const registered_entities.SkillTokenSpan,
+        agent_refs: []const agent_mentions.AgentRef,
         author: types.MessageAuthor,
     ) !bool {
         try AgentAppRuntime.refreshProjectContext(self, agent);
@@ -2389,6 +2401,7 @@ const App = struct {
             agent,
             prompt,
             skill_tokens,
+            agent_refs,
             author,
         )) return false;
         WorkerAppRuntime.syncState(
@@ -2439,6 +2452,7 @@ const App = struct {
             agent,
             draft.prompt,
             skill_tokens,
+            draft.agent_refs,
             null,
             draft.images,
             draft.turn_id,
@@ -2480,6 +2494,7 @@ const App = struct {
         // The record the submit gate wrote goes on with the prompt.
         queued.input_id = draft.input_id;
         errdefer releaseUnadmittedPrompt(agent, queued);
+        if (comptime selected_host_profile.subagents) queued.agent_refs = try agent_mentions.dupeRefs(std.heap.c_allocator, draft.agent_refs);
         try self.startWorkerForWork(agent);
         try agent.worker.admitInteractivePrompt(std.heap.c_allocator, queued);
         WorkerAppRuntime.syncState(
@@ -2728,9 +2743,10 @@ const App = struct {
         agent: *agents.Agent,
         prompt: []const u8,
         skill_tokens: []const registered_entities.SkillTokenSpan,
+        agent_refs: []const agent_mentions.AgentRef,
         author: types.MessageAuthor,
     ) !bool {
-        const queued = try self.snapshotPrompt(
+        var queued = try self.snapshotPrompt(
             agent,
             prompt,
             author,
@@ -2741,6 +2757,7 @@ const App = struct {
             false,
         );
         errdefer releaseUnadmittedPrompt(agent, queued);
+        if (comptime selected_host_profile.subagents) queued.agent_refs = try agent_mentions.dupeRefs(std.heap.c_allocator, agent_refs);
         try self.startWorkerForWork(agent);
         try agent.worker.admitInteractivePrompt(std.heap.c_allocator, queued);
         return true;
@@ -2751,6 +2768,7 @@ const App = struct {
         agent: *agents.Agent,
         prompt: []const u8,
         skill_tokens: []const registered_entities.SkillTokenSpan,
+        agent_refs: []const agent_mentions.AgentRef,
         recovery_checkpoint: ?*const session_codec.RecoveryCheckpoint,
         prompt_images: ?[]const types.ImageAttachment,
         turn_id: u64,
@@ -2771,6 +2789,7 @@ const App = struct {
         );
         queued.input_id = input_id;
         errdefer releaseUnadmittedPrompt(agent, queued);
+        if (comptime selected_host_profile.subagents) queued.agent_refs = try agent_mentions.dupeRefs(std.heap.c_allocator, agent_refs);
         try self.startWorkerForWork(agent);
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
         return true;
@@ -8865,6 +8884,7 @@ test {
     _ = @import("core/quiesce/quiesce.zig");
     _ = @import("core/continuation/continuation.zig");
     _ = @import("core/team_readiness/team_readiness.zig");
+    _ = @import("core/agent_mentions/agent_mentions.zig");
     _ = @import("napi_fetch_state.zig");
     _ = @import("core/config/model_provider.zig");
     _ = @import("core/config/configured_provider.zig");

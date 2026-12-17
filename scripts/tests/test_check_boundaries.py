@@ -29,6 +29,7 @@ HOSTILE = "src/;touch pwned_marker|"
 # Each boundary with a front door: its folder and the front door that code
 # outside may import.
 FRONT_DOORS = {
+    "agent-mentions": ("src/core/agent_mentions", "agent_mentions.zig"),
     "agents": ("src/core/agents", "agents.zig"),
     "child-env": ("src/core/child_env", "child_env.zig"),
     "compactor": ("src/core/compactor", "compactor.zig"),

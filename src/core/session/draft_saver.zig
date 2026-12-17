@@ -13,6 +13,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const draft_file = @import("draft_file.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -49,8 +50,8 @@ const Task = struct {
     job: Job,
     /// After an open: the folder's lock, when its kind takes one.
     lock: ?io_mod.TimedAdvisoryLock = null,
-    /// After an open: the draft read back. Owned.
-    loaded: ?[]u8 = null,
+    /// After an open: the draft read back, with its mentions. Owned.
+    loaded: ?draft_file.OwnedDraft = null,
     failure: ?anyerror = null,
     max_bytes: usize,
     now_ms: i64,
@@ -60,10 +61,12 @@ const Task = struct {
         open: Open,
     };
 
-    /// Text to keep in a folder, empty to remove its draft. Owned.
+    /// Text to keep in a folder, empty to remove its draft, and the
+    /// subagent mentions picked in it. Owned.
     const Write = struct {
         place: Place,
         text: []const u8,
+        mentions: []const agent_mentions.AgentRef = &.{},
         /// Whether the saver holds the folder's lock already.
         locked: bool,
     };
@@ -94,7 +97,10 @@ const Task = struct {
             .save => |write| {
                 const place = try copyPlace(alloc, write.place);
                 errdefer alloc.free(place.folder);
-                task.job = .{ .save = .{ .place = place, .text = try alloc.dupe(u8, write.text), .locked = write.locked } };
+                const text = try alloc.dupe(u8, write.text);
+                errdefer alloc.free(text);
+                const mentions = try agent_mentions.dupeRefs(alloc, write.mentions);
+                task.job = .{ .save = .{ .place = place, .text = text, .mentions = mentions, .locked = write.locked } };
             },
             .open => |open| {
                 const place = try copyPlace(alloc, open.place);
@@ -109,7 +115,7 @@ const Task = struct {
     fn run(self: *Task) void {
         defer self.done.store(true, .release);
         switch (self.job) {
-            .save => |write| save(self.alloc, write.place, write.locked, &self.lock, write.text, self.max_bytes, self.now_ms) catch |err| {
+            .save => |write| save(self.alloc, write.place, write.locked, &self.lock, .{ .text = write.text, .mentions = write.mentions }, self.max_bytes, self.now_ms) catch |err| {
                 self.failure = err;
             },
             .open => |*open| self.openFolder(open) catch |err| {
@@ -126,7 +132,7 @@ const Task = struct {
             // Only a folder this process wrote, so it holds its lock, is removed from.
             if (old.remove) {
                 var taken: ?io_mod.TimedAdvisoryLock = null;
-                save(self.alloc, old.place, old.lock != null, &taken, "", self.max_bytes, self.now_ms) catch |err| {
+                save(self.alloc, old.place, old.lock != null, &taken, .{ .text = "" }, self.max_bytes, self.now_ms) catch |err| {
                     debug_trace.logf("draft", "event=old_remove_failed err={s}", .{@errorName(err)});
                 };
                 if (taken) |*lock| lock.release();
@@ -149,6 +155,7 @@ const Task = struct {
             .save => |write| {
                 self.alloc.free(write.place.folder);
                 self.alloc.free(write.text);
+                agent_mentions.freeRefs(self.alloc, write.mentions);
             },
             .open => |*open| {
                 self.alloc.free(open.place.folder);
@@ -159,7 +166,7 @@ const Task = struct {
             },
         }
         if (self.lock) |*lock| lock.release();
-        if (self.loaded) |text| self.alloc.free(text);
+        if (self.loaded) |draft| draft.deinit(self.alloc);
         self.alloc.destroy(self);
     }
 };
@@ -172,29 +179,30 @@ fn samePlace(a: Place, b: Place) bool {
     return a.kind == b.kind and std.mem.eql(u8, a.folder, b.folder);
 }
 
-/// Writes `text` as the draft in `place`, or removes the draft when `text`
-/// is empty. A new session's folder is written only under its lock: when
-/// not `locked`, this takes it into `taken`, and fails with
+/// Writes `draft` as the draft in `place`, or removes the draft when its
+/// text is empty. A new session's folder is written only under its lock:
+/// when not `locked`, this takes it into `taken`, and fails with
 /// `error.LockBusy` while another process keeps the folder.
-fn save(alloc: Allocator, place: Place, locked: bool, taken: *?io_mod.TimedAdvisoryLock, text: []const u8, max_bytes: usize, now_ms: i64) !void {
-    const mode: OpenMode = if (text.len == 0) .existing else .create;
+fn save(alloc: Allocator, place: Place, locked: bool, taken: *?io_mod.TimedAdvisoryLock, draft: draft_file.Draft, max_bytes: usize, now_ms: i64) !void {
+    const mode: OpenMode = if (draft.text.len == 0) .existing else .create;
     // A folder that does not exist holds no draft to remove.
     var dir = (try openPlace(place, mode)) orelse return;
     defer dir.close();
     if (place.kind == .new_session and !locked) taken.* = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
-    try draft_file.store(alloc, io_mod.getIo(), &dir, text, max_bytes, now_ms);
+    try draft_file.storeDraft(alloc, io_mod.getIo(), &dir, draft, max_bytes, now_ms);
 }
 
-/// The draft in `dir`, read on an open task. Caller owns the text.
-fn load(alloc: Allocator, dir: *io_mod.VerifiedDir, max_bytes: usize, now_ms: i64) ?[]u8 {
-    const loaded = draft_file.load(alloc, io_mod.getIo(), dir, max_bytes, now_ms) catch |err| {
+/// The draft in `dir`, with its mentions, read on an open task. Caller owns
+/// it.
+fn load(alloc: Allocator, dir: *io_mod.VerifiedDir, max_bytes: usize, now_ms: i64) ?draft_file.OwnedDraft {
+    const loaded = draft_file.loadDraft(alloc, io_mod.getIo(), dir, max_bytes, now_ms) catch |err| {
         debug_trace.logf("draft", "event=load_failed err={s}", .{@errorName(err)});
         return null;
     };
     switch (loaded) {
-        .text => |text| {
-            debug_trace.logf("draft", "event=loaded bytes={d}", .{text.len});
-            return text;
+        .draft => |draft| {
+            debug_trace.logf("draft", "event=loaded bytes={d} mentions={d}", .{ draft.text.len, draft.mentions.len });
+            return draft;
         },
         .none => return null,
         .expired, .refused => {
@@ -261,8 +269,9 @@ pub const DraftSaver = struct {
     bound_key: u64 = 0,
     /// Whether the folder's open task finished, so this process may write.
     ready: bool = false,
-    /// Owned: the draft read back, until the box takes it (`takeOffered`).
-    offered: ?[]u8 = null,
+    /// Owned: the draft read back, with its mentions, until the box takes it
+    /// (`takeOffered`, `takeOfferedDraft`).
+    offered: ?draft_file.OwnedDraft = null,
     /// The folder's lock, for a kind that takes one.
     lock: ?io_mod.TimedAdvisoryLock = null,
     /// The box's revision at the last `note` (`own_draft.revision`).
@@ -283,8 +292,23 @@ pub const DraftSaver = struct {
     const task_check_ms: i32 = 8;
 
     fn hashOf(text: []const u8) u64 {
-        if (text.len == 0) return empty_hash;
-        return std.hash.Wyhash.hash(1, text) | 2;
+        return hashOfDraft(.{ .text = text });
+    }
+
+    /// The draft's text and mentions, so a mention picked or dropped is a
+    /// change to write as a typed key is.
+    fn hashOfDraft(draft: draft_file.Draft) u64 {
+        if (draft.text.len == 0) return empty_hash;
+        if (draft.mentions.len == 0) return std.hash.Wyhash.hash(1, draft.text) | 2;
+        var hasher = std.hash.Wyhash.init(1);
+        hasher.update(draft.text);
+        for (draft.mentions) |mention| {
+            hasher.update(mention.child_id);
+            hasher.update(mention.name);
+            hasher.update(std.mem.asBytes(&mention.at));
+            hasher.update(@tagName(mention.relation));
+        }
+        return hasher.final() | 2;
     }
 
     /// Takes a task that ended. Never waits for one that runs.
@@ -307,8 +331,13 @@ pub const DraftSaver = struct {
 
     /// Notes what the box holds now: `text` at `box_revision`.
     pub fn note(self: *DraftSaver, box_revision: u64, text: []const u8, now_ms: i64) void {
+        self.noteDraft(box_revision, .{ .text = text }, now_ms);
+    }
+
+    /// As `note`, with the subagent mentions picked in the box.
+    pub fn noteDraft(self: *DraftSaver, box_revision: u64, draft: draft_file.Draft, now_ms: i64) void {
         self.noted_revision = box_revision;
-        const hash = hashOf(text);
+        const hash = hashOfDraft(draft);
         if (hash == self.seen_hash) return;
         self.seen_hash = hash;
         // A sent or cleared box removes the draft at once, so a crash right
@@ -341,30 +370,40 @@ pub const DraftSaver = struct {
     /// Starts writing `text`, the box's text at its last note, on a task.
     /// `text` is copied. A write that cannot start waits for the next change.
     pub fn startSave(self: *DraftSaver, text: []const u8, max_bytes: usize, now_ms: i64) void {
-        if (!self.writeWaits() or hashOf(text) != self.seen_hash) return;
+        self.startSaveDraft(.{ .text = text }, max_bytes, now_ms);
+    }
+
+    /// As `startSave`, with the subagent mentions picked in the box.
+    pub fn startSaveDraft(self: *DraftSaver, draft: draft_file.Draft, max_bytes: usize, now_ms: i64) void {
+        if (!self.writeWaits() or hashOfDraft(draft) != self.seen_hash) return;
         const place = self.place orelse return;
-        self.startTask(.{ .save = .{ .place = place, .text = text, .locked = self.lock != null } }, max_bytes, now_ms) catch |err| {
-            debug_trace.logf("draft", "event=save_not_started bytes={d} err={s}", .{ text.len, @errorName(err) });
+        self.startTask(.{ .save = .{ .place = place, .text = draft.text, .mentions = draft.mentions, .locked = self.lock != null } }, max_bytes, now_ms) catch |err| {
+            debug_trace.logf("draft", "event=save_not_started bytes={d} err={s}", .{ draft.text.len, @errorName(err) });
             self.failed_hash = self.seen_hash;
             return;
         };
         self.kept_hash = self.seen_hash;
-        debug_trace.logf("draft", "event=save_started bytes={d}", .{text.len});
+        debug_trace.logf("draft", "event=save_started bytes={d} mentions={d}", .{ draft.text.len, draft.mentions.len });
     }
 
     /// The exit's own write: waits for a task that runs, then keeps `text`
     /// on this thread, so the last words typed survive the exit. Null
     /// `text` leaves the file as it is.
     pub fn flushForExit(self: *DraftSaver, text: ?[]const u8, max_bytes: usize, now_ms: i64) void {
+        self.flushDraftForExit(if (text) |last| .{ .text = last } else null, max_bytes, now_ms);
+    }
+
+    /// As `flushForExit`, with the subagent mentions picked in the box.
+    pub fn flushDraftForExit(self: *DraftSaver, draft: ?draft_file.Draft, max_bytes: usize, now_ms: i64) void {
         if (self.task) |task| self.finish(task);
-        const last = text orelse return;
+        const last = draft orelse return;
         const place = self.place orelse return;
-        if (!self.ready or hashOf(last) == self.kept_hash) return;
+        if (!self.ready or hashOfDraft(last) == self.kept_hash) return;
         save(self.alloc, place, self.lock != null, &self.lock, last, max_bytes, now_ms) catch |err| {
-            debug_trace.logf("draft", "event=exit_save_failed bytes={d} err={s}", .{ last.len, @errorName(err) });
+            debug_trace.logf("draft", "event=exit_save_failed bytes={d} err={s}", .{ last.text.len, @errorName(err) });
             return;
         };
-        self.kept_hash = hashOf(last);
+        self.kept_hash = hashOfDraft(last);
     }
 
     /// Whether the box now belongs to another session, or the same session
@@ -405,9 +444,17 @@ pub const DraftSaver = struct {
 
     /// The draft read back for the box, once. Caller owns it, from `alloc`.
     pub fn takeOffered(self: *DraftSaver) ?[]u8 {
-        const text = self.offered orelse return null;
+        const draft = self.takeOfferedDraft() orelse return null;
+        agent_mentions.freeRefs(self.alloc, draft.mentions);
+        return draft.text;
+    }
+
+    /// The draft read back for the box, with its mentions, once. Caller owns
+    /// it; free with `OwnedDraft.deinit` and `alloc`.
+    pub fn takeOfferedDraft(self: *DraftSaver) ?draft_file.OwnedDraft {
+        const draft = self.offered orelse return null;
         self.offered = null;
-        return text;
+        return draft;
     }
 
     /// Waits for a task that runs. For the session's close.
@@ -420,7 +467,7 @@ pub const DraftSaver = struct {
     /// Frees what the saver owns besides a task.
     fn release(self: *DraftSaver) void {
         if (self.place) |place| self.alloc.free(place.folder);
-        if (self.offered) |text| self.alloc.free(text);
+        if (self.offered) |draft| draft.deinit(self.alloc);
         if (self.lock) |*lock| lock.release();
         self.place = null;
         self.offered = null;
@@ -453,7 +500,7 @@ pub const DraftSaver = struct {
                     if (err == error.LockBusy) self.ready = false;
                     // The next change, or the exit, writes again.
                     self.kept_hash = unknown_hash;
-                    self.failed_hash = hashOf(write.text);
+                    self.failed_hash = hashOfDraft(.{ .text = write.text, .mentions = write.mentions });
                 } else {
                     self.failed_hash = null;
                 }
@@ -466,9 +513,9 @@ pub const DraftSaver = struct {
                 self.ready = true;
                 self.lock = task.lock;
                 task.lock = null;
-                if (task.loaded) |text| {
-                    self.offered = text;
-                    self.kept_hash = hashOf(text);
+                if (task.loaded) |draft| {
+                    self.offered = draft;
+                    self.kept_hash = hashOfDraft(.{ .text = draft.text, .mentions = draft.mentions });
                     task.loaded = null;
                 }
             },
@@ -524,13 +571,15 @@ fn settle(saver: *DraftSaver) void {
 fn readDraft(place: Place) !?[]u8 {
     var dir = (try openPlace(place, .existing)) orelse return null;
     defer dir.close();
-    return load(testing.allocator, &dir, test_max_bytes, 0);
+    const draft = load(testing.allocator, &dir, test_max_bytes, 0) orelse return null;
+    agent_mentions.freeRefs(testing.allocator, draft.mentions);
+    return draft.text;
 }
 
 /// Writes a draft into a saved session's folder, as an earlier run did.
 fn saveForTest(place: Place, text: []const u8) !void {
     var taken: ?io_mod.TimedAdvisoryLock = null;
-    try save(testing.allocator, place, true, &taken, text, test_max_bytes, 0);
+    try save(testing.allocator, place, true, &taken, .{ .text = text }, test_max_bytes, 0);
 }
 
 fn expectDraft(expected: ?[]const u8, place: Place) !void {
@@ -681,6 +730,46 @@ test "a kept draft is neither removed nor overwritten before the box takes it" {
     try testing.expect(!saver.saveDue(20_000));
     saver.flushForExit(offered, test_max_bytes, 20_000);
     try expectDraft("kept words", place);
+}
+
+test "subagent mention picked in the box is a change to write, and comes back with the draft" {
+    var root = try TestRoot.init();
+    defer root.deinit();
+    const folder = try root.sessionFolder("session");
+    defer testing.allocator.free(folder);
+    const place: Place = .{ .folder = folder, .kind = .saved_session };
+    const refs = [_]agent_mentions.AgentRef{.{ .child_id = "child-1", .name = "reviewer", .relation = .child, .at = 4 }};
+
+    var saver: DraftSaver = .{ .alloc = testing.allocator };
+    defer saver.deinit();
+    try saver.rebind(1, place, test_max_bytes, 0);
+    settle(&saver);
+    // The same text, first typed, then with the mention picked, is two
+    // drafts: the pick alone is written.
+    saver.note(1, "ask @reviewer", 1_000);
+    saver.startSave("ask @reviewer", test_max_bytes, 1_000 + quiet_ms);
+    settle(&saver);
+    saver.noteDraft(2, .{ .text = "ask @reviewer", .mentions = &refs }, 2_000);
+    try testing.expect(saver.saveDue(2_000 + quiet_ms));
+    saver.startSaveDraft(.{ .text = "ask @reviewer", .mentions = &refs }, test_max_bytes, 2_000 + quiet_ms);
+    settle(&saver);
+
+    // The next window offers it back with its mention.
+    var next: DraftSaver = .{ .alloc = testing.allocator };
+    defer next.deinit();
+    try next.rebind(1, place, test_max_bytes, 3_000);
+    settle(&next);
+    const kept = next.takeOfferedDraft().?;
+    defer kept.deinit(testing.allocator);
+    try testing.expectEqualStrings("ask @reviewer", kept.text);
+    try testing.expectEqual(@as(usize, 1), kept.mentions.len);
+    try testing.expectEqualStrings("child-1", kept.mentions[0].child_id);
+    try testing.expectEqual(@as(usize, 4), kept.mentions[0].at);
+
+    // The exit keeps a mention too, and a text-only reader reads the text.
+    next.noteDraft(2, .{ .text = kept.text, .mentions = kept.mentions }, 3_100);
+    next.flushDraftForExit(.{ .text = "ask @reviewer now", .mentions = &refs }, test_max_bytes, 4_000);
+    try expectDraft("ask @reviewer now", place);
 }
 
 test "a move keeps the box's last text in the folder it leaves before it opens the next one" {

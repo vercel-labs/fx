@@ -2,6 +2,8 @@ const std = @import("std");
 const experiment_build = @import("../config/experiment_build.zig");
 const collections = @import("../shared/collections.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
+const draft_file = @import("../session/draft_file.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -1265,6 +1267,7 @@ pub fn Runtime(comptime App: type) type {
                     .ctx = &agent.session_persistence,
                     .record_accepted = recordAcceptedInputHook,
                     .record_withdrawn = recordWithdrawnInputHook,
+                    .record_accepted_with_mentions = recordMentionedInputHook,
                 });
             } else {
                 agent.worker.setAcceptedInputHooks(null);
@@ -1291,6 +1294,20 @@ pub fn Runtime(comptime App: type) type {
                 return null;
             };
             return v2.recordInputAcceptedWithImages(text, images) catch |err| {
+                debug_trace.logf("session", "event=input_accepted_write_failed kind=user bytes={d} err={s}", .{ text.len, @errorName(err) });
+                return null;
+            };
+        }
+
+        fn recordMentionedInputHook(ctx: *anyopaque, text: []const u8, images: []const types.ImageAttachment, mentions: []const agent_mentions.AgentRef) ?u64 {
+            const persistence: *Persistence = @ptrCast(@alignCast(ctx));
+            persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = persistence.v2 orelse {
+                debug_trace.logf("session", "event=input_accepted_write_failed kind=user bytes={d} reason=no_session", .{text.len});
+                return null;
+            };
+            return v2.recordInputAcceptedWithMentions(text, images, mentions) catch |err| {
                 debug_trace.logf("session", "event=input_accepted_write_failed kind=user bytes={d} err={s}", .{ text.len, @errorName(err) });
                 return null;
             };
@@ -3485,22 +3502,23 @@ pub fn Runtime(comptime App: type) type {
             if (saver.offered != null) {
                 const holder = ownDraftHolder(app) orelse return;
                 if (own_draft.boxIsOwn(holder)) {
-                    const text = saver.takeOffered().?;
-                    defer saver.alloc.free(text);
-                    restoreDraft(app, text) catch |err| {
-                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ text.len, @errorName(err) });
+                    const draft = saver.takeOfferedDraft().?;
+                    defer draft.deinit(saver.alloc);
+                    restoreKeptDraft(app, agent, draft.text, draft.mentions) catch |err| {
+                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ draft.text.len, @errorName(err) });
                     };
                 }
             }
             const holder = ownDraftHolder(app) orelse return;
             const revision = own_draft.revision(holder);
+            var mention_storage: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
             if (saver.needsNote(revision)) {
                 const text = own_draft.text(app.alloc, holder) catch |err| {
                     debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
                     return;
                 };
                 defer app.alloc.free(text);
-                saver.note(revision, text, now_ms);
+                saver.noteDraft(revision, .{ .text = text, .mentions = ownDraftMentions(agent, holder, text, &mention_storage) }, now_ms);
             }
             if (!saver.saveDue(now_ms)) return;
             const text = own_draft.text(app.alloc, holder) catch |err| {
@@ -3508,7 +3526,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer app.alloc.free(text);
-            saver.startSave(text, max_bytes, now_ms);
+            saver.startSaveDraft(.{ .text = text, .mentions = ownDraftMentions(agent, holder, text, &mention_storage) }, max_bytes, now_ms);
         }
 
         fn keepsDrafts() bool {
@@ -3522,6 +3540,22 @@ pub fn Runtime(comptime App: type) type {
             if (provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) return null;
             const menu_holds_box = input_paste_runtime.PasteEditRuntime(App).composerBorrowedAsQuery(app);
             return app.input_runtime.ownDraft(menu_holds_box);
+        }
+
+        /// The subagent mentions picked in the person's own text, at their
+        /// places in `text` (`own_draft.text`): the box's, or those of a
+        /// draft a menu or history browsing set aside, each still bound to
+        /// the agent picked in this conversation (`own_draft.mentions`).
+        /// Borrows the composer's storage.
+        fn ownDraftMentions(
+            agent: *AppAgent,
+            holder: own_draft.Holder,
+            text: []const u8,
+            out: *[agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef,
+        ) []const agent_mentions.AgentRef {
+            if (comptime !runtime_profile.allows(App, .subagents)) return &.{};
+            const origin = activeSessionId(agent) orelse return &.{};
+            return own_draft.mentions(holder, text, origin, out);
         }
 
         /// The box now belongs to another session, or its session reached
@@ -3543,28 +3577,52 @@ pub fn Runtime(comptime App: type) type {
         /// both do not fit in the box, the person's typing stays and a note
         /// says the kept draft did not come back (R3.8).
         pub fn restoreDraft(app: *App, text: []const u8) !void {
+            _ = try placeKeptDraft(app, text);
+        }
+
+        /// As `restoreDraft`, and binds the subagent mentions picked in the
+        /// draft again, in `agent`'s conversation. A mention whose text no
+        /// longer reads `@name` at its place stays plain text.
+        fn restoreKeptDraft(app: *App, agent: *AppAgent, text: []const u8, mentions: []const agent_mentions.AgentRef) !void {
+            const base = try placeKeptDraft(app, text) orelse return;
+            const origin = activeSessionId(agent) orelse return;
+            for (mentions) |mention| {
+                var placed = mention;
+                placed.at = std.math.add(usize, base, mention.at) catch continue;
+                try app.input_runtime.entities.restoreAgentToken(app.alloc, app.input_runtime.edit_state.input.items, placed, origin);
+            }
+        }
+
+        /// Puts `text` in the box as `restoreDraft` says, and returns where it
+        /// starts in the box, or null when it did not fit.
+        fn placeKeptDraft(app: *App, text: []const u8) !?usize {
             const input = &app.input_runtime;
             const existing_len = input.edit_state.input.items.len;
+            var base: usize = 0;
             if (existing_len == 0 and input.entities.pasted_blocks.items.len == 0) {
                 try input.textReplacementState().replace(app.alloc, text);
             } else {
                 _ = input.edit_state.setCursor(existing_len);
                 const suffix = try std.mem.concat(app.alloc, u8, &.{ own_draft.separator, text });
                 defer app.alloc.free(suffix);
-                const inserted = try input.insertionState().insertSliceBounded(app.alloc, suffix, App.input_limits.composer_bytes);
+                const limit = if (comptime @hasDecl(App, "input_limits")) App.input_limits.composer_bytes else std.math.maxInt(usize);
+                const inserted = try input.insertionState().insertSliceBounded(app.alloc, suffix, limit);
                 if (inserted == .limit_exceeded) {
                     debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
                     try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
-                    return;
+                    return null;
                 }
+                base = existing_len + own_draft.separator.len;
             }
             if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
             debug_trace.logf("draft", "event=restored bytes={d} appended={}", .{ text.len, existing_len > 0 });
+            return base;
         }
 
         /// The exit keeps the person's last text itself, after any write
         /// that runs, so the words typed just before a quit survive it. A
-        /// kept draft that the box has not taken yet stays with it.
+        /// kept draft that the box has not taken yet stays with it, its
+        /// mentions too.
         pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
             if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
@@ -3576,12 +3634,32 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer app.alloc.free(own);
-            const last = own_draft.join(app.alloc, own, saver.offered orelse "") catch |err| {
+            const offered: draft_file.Draft = if (saver.offered) |kept| .{ .text = kept.text, .mentions = kept.mentions } else .{ .text = "" };
+            const last = own_draft.join(app.alloc, own, offered.text) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
             defer app.alloc.free(last);
-            saver.flushForExit(last, App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            var own_storage: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
+            var mentions: [agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef = undefined;
+            var count: usize = 0;
+            for (ownDraftMentions(agent, holder, own, &own_storage)) |mention| {
+                if (count == mentions.len) break;
+                mentions[count] = mention;
+                count += 1;
+            }
+            // The kept draft follows the person's text, after the separator
+            // `own_draft.join` puts between them.
+            const kept_base: usize = if (own.len > 0 and offered.text.len > 0) own.len + own_draft.separator.len else own.len;
+            for (offered.mentions) |mention| {
+                if (count == mentions.len) break;
+                var moved = mention;
+                moved.at = std.math.add(usize, kept_base, mention.at) catch continue;
+                if (!moved.readsIn(last)) continue;
+                mentions[count] = moved;
+                count += 1;
+            }
+            saver.flushDraftForExit(.{ .text = last, .mentions = mentions[0..count] }, App.input_limits.composer_bytes, io_mod.milliTimestamp());
         }
 
         fn applyPendingInputRestore(
@@ -3630,6 +3708,10 @@ pub fn Runtime(comptime App: type) type {
                 for (staged_attachments.items) |image| types.freeImageAttachment(app.alloc, image);
                 staged_attachments.deinit(app.alloc);
             }
+            // Each restored prompt's mentions, at their places in the
+            // composer; borrows `task`.
+            var staged_mentions: std.ArrayList(agent_mentions.AgentRef) = .empty;
+            defer staged_mentions.deinit(app.alloc);
 
             const has_composer = comptime @hasField(App, "input_runtime");
             const has_images_owner = comptime agents.hasAgentField(App, "pending_images") and
@@ -3661,6 +3743,7 @@ pub fn Runtime(comptime App: type) type {
                         prompt_text,
                         prompt_images,
                         prompt_verified,
+                        if (prompt_index < pending.mentions.len) pending.mentions[prompt_index] else &.{},
                         base_offset,
                         has_composer and has_images_owner,
                         &next_image_id,
@@ -3668,6 +3751,7 @@ pub fn Runtime(comptime App: type) type {
                         &combined_text,
                         &staged_tokens,
                         &staged_attachments,
+                        &staged_mentions,
                     );
                 }
 
@@ -3693,6 +3777,11 @@ pub fn Runtime(comptime App: type) type {
                             _ = image_attachments.allocateImageId(&agent.next_image_id);
                         }
                         staged_attachments.clearRetainingCapacity();
+                    }
+                    // A restored prompt binds its picked mentions again, in
+                    // the conversation it was sent in (`origin`).
+                    for (staged_mentions.items) |mention| {
+                        try app.input_runtime.entities.restoreAgentToken(app.alloc, app.input_runtime.edit_state.input.items, mention, active_id);
                     }
                     if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
                     if (comptime @hasField(App, "shell")) {
@@ -3758,6 +3847,7 @@ pub fn Runtime(comptime App: type) type {
             prompt_text: []const u8,
             prompt_images: []const session_adapter.Session.PendingAcceptedImage,
             prompt_verified: []const bool,
+            prompt_mentions: []const agent_mentions.AgentRef,
             base_offset: usize,
             attach_images: bool,
             next_image_id: *usize,
@@ -3765,9 +3855,12 @@ pub fn Runtime(comptime App: type) type {
             combined_text: *std.ArrayList(u8),
             staged_tokens: *std.ArrayList(entity_spans.ImageTokenSpan),
             staged_attachments: *std.ArrayList(types.ImageAttachment),
+            staged_mentions: *std.ArrayList(agent_mentions.AgentRef),
         ) !void {
+            const prompt_start = combined_text.items.len;
             if (prompt_images.len == 0) {
                 try combined_text.appendSlice(alloc, prompt_text);
+                try stageMentions(alloc, prompt_mentions, base_offset + prompt_start, null, staged_mentions);
                 return;
             }
             var mapped: std.ArrayList(MappedAcceptedImage) = .empty;
@@ -3790,11 +3883,20 @@ pub fn Runtime(comptime App: type) type {
 
             if (mapped.items.len == 0) {
                 try combined_text.appendSlice(alloc, prompt_text);
+                try stageMentions(alloc, prompt_mentions, base_offset + prompt_start, null, staged_mentions);
                 return;
             }
 
+            // Renumbered placeholders move the text after them, so each
+            // mention takes the place its `@` lands on.
+            const moved = try alloc.alloc(?usize, prompt_mentions.len);
+            defer alloc.free(moved);
+            @memset(moved, null);
             var cursor: usize = 0;
             while (cursor < prompt_text.len) {
+                for (prompt_mentions, moved) |mention, *place| {
+                    if (mention.at == cursor) place.* = base_offset + combined_text.items.len;
+                }
                 if (image_attachments.matchImagePlaceholder(prompt_text, cursor)) |match| {
                     if (claimMappedImageId(mapped.items, match.id)) |new_id| {
                         var ph_buf: [32]u8 = undefined;
@@ -3812,6 +3914,7 @@ pub fn Runtime(comptime App: type) type {
                 try combined_text.append(alloc, prompt_text[cursor]);
                 cursor += 1;
             }
+            try stageMentions(alloc, prompt_mentions, 0, moved, staged_mentions);
             for (mapped.items) |*entry| {
                 if (entry.used) continue;
                 entry.used = true;
@@ -3826,6 +3929,27 @@ pub fn Runtime(comptime App: type) type {
                     .id = entry.new_id,
                     .span = .{ .raw_start = rel_start, .raw_end = rel_start + ph.len },
                 });
+            }
+        }
+
+        /// Stages `mentions` at their places in the composer: `base` past
+        /// their places in their prompt, or, with `moved`, where each `@`
+        /// landed (null for one that did not).
+        fn stageMentions(
+            alloc: Allocator,
+            mentions: []const agent_mentions.AgentRef,
+            base: usize,
+            moved: ?[]const ?usize,
+            staged: *std.ArrayList(agent_mentions.AgentRef),
+        ) !void {
+            for (mentions, 0..) |mention, index| {
+                var placed = mention;
+                if (moved) |places| {
+                    placed.at = places[index] orelse continue;
+                } else {
+                    placed.at = std.math.add(usize, base, mention.at) catch continue;
+                }
+                try staged.append(alloc, placed);
             }
         }
 
@@ -18212,6 +18336,110 @@ test "eb03: restore on resume appends to non-empty composer and emits plural not
     try std.testing.expectEqual(@as(usize, 1), restore_notices);
 }
 
+test "subagent mention prompts restored after a crash bind the same agents again, after a draft typed meanwhile" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var writer = try TestApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(TestApp).initializePersistence(&writer, (&writer).agent(), true);
+    try Runtime(TestApp).beginFresh(&writer, (&writer).agent(), .later, null);
+    const v2 = writer.agent().session_persistence.v2.?;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    const reviewer = [_]agent_mentions.AgentRef{.{ .child_id = "child-1", .name = "reviewer", .relation = .child, .at = 4 }};
+    const scout = [_]agent_mentions.AgentRef{.{ .child_id = "child-2", .name = "scout", .relation = .sibling, .at = 0 }};
+    _ = try v2.recordInputAcceptedWithMentions("ask @reviewer", &.{}, &reviewer);
+    _ = try v2.recordInputAccepted("typed @reviewer");
+    _ = try v2.recordInputAcceptedWithMentions("@scout too", &.{}, &scout);
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&writer, (&writer).agent());
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "meanwhile");
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
+    try eb03DrainPendingInputRestore(&app, (&app).agent());
+
+    const text = app.input_runtime.edit_state.input.items;
+    try std.testing.expectEqualStrings("meanwhile\n\nask @reviewer\n\ntyped @reviewer\n\n@scout too", text);
+    const tokens = app.input_runtime.entities.agent_tokens.items;
+    // The picked mentions bind again; the typed one stays plain (R4.4).
+    try std.testing.expectEqual(@as(usize, 2), tokens.len);
+    try std.testing.expectEqualStrings("@reviewer", text[tokens[0].raw_start..tokens[0].raw_end]);
+    try std.testing.expectEqual(@as(usize, "meanwhile\n\nask ".len), tokens[0].raw_start);
+    try std.testing.expectEqualStrings("child-1", tokens[0].child_id);
+    try std.testing.expectEqualStrings("@scout", text[tokens[1].raw_start..tokens[1].raw_end]);
+    try std.testing.expectEqual(agent_mentions.Relation.sibling, tokens[1].relation);
+    try std.testing.expectEqualStrings(sid, tokens[0].origin);
+}
+
+fn dropTestAgentTokens(app: *TestApp) void {
+    var none: @TypeOf(app.input_runtime.entities.agent_tokens) = .empty;
+    app.input_runtime.entities.adoptAgentTokens(app.alloc, &none);
+}
+
+test "subagent mention in a kept draft binds again in its session, after text typed meanwhile" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    const sid = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    const kept = [_]agent_mentions.AgentRef{.{ .child_id = "child-1", .name = "reviewer", .relation = .child, .at = 4 }};
+
+    // In place of an empty box.
+    try Runtime(TestApp).restoreKeptDraft(&app, (&app).agent(), "ask @reviewer", &kept);
+    try std.testing.expectEqualStrings("ask @reviewer", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.agent_tokens.items.len);
+    const first = app.input_runtime.entities.agent_tokens.items[0];
+    try std.testing.expectEqual(@as(usize, 4), first.raw_start);
+    try std.testing.expectEqualStrings("child-1", first.child_id);
+    try std.testing.expectEqualStrings(sid, first.origin);
+
+    // After what the person typed meanwhile, the mention moves with its text.
+    try app.input_runtime.textReplacementState().replace(alloc, "meanwhile");
+    dropTestAgentTokens(&app);
+    try Runtime(TestApp).restoreKeptDraft(&app, (&app).agent(), "ask @reviewer", &kept);
+    const text = app.input_runtime.edit_state.input.items;
+    try std.testing.expectEqualStrings("meanwhile\n\nask @reviewer", text);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.agent_tokens.items.len);
+    const moved = app.input_runtime.entities.agent_tokens.items[0];
+    try std.testing.expectEqualStrings("@reviewer", text[moved.raw_start..moved.raw_end]);
+
+    // A kept mention whose text changed under it stays plain text.
+    try app.input_runtime.textReplacementState().replace(alloc, "");
+    dropTestAgentTokens(&app);
+    const stale = [_]agent_mentions.AgentRef{.{ .child_id = "child-1", .name = "reviewer", .relation = .child, .at = 0 }};
+    try Runtime(TestApp).restoreKeptDraft(&app, (&app).agent(), "ask @reviewer", &stale);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.agent_tokens.items.len);
+}
+
 test "eb03: no restore on a second resume" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -18600,6 +18828,58 @@ test "eb03-b4a2: restore with matching image file attaches image and token to co
     for (app.notices.items) |notice| {
         try std.testing.expect(std.mem.find(u8, notice, "could not be restored") == null);
     }
+}
+
+test "subagent mention in a queued prompt with an image is restored bound at its place after the image" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    const raw_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(raw_root);
+    const att = try eb03WriteImageSnapshot(alloc, tmp.dir, raw_root, "pic.png", 1, "\x89PNG\r\n\x1a\nMENTION_IMAGE");
+    defer types.freeImageAttachment(alloc, att);
+
+    var writer = try Eb03SwitchApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(Eb03SwitchApp).initializePersistence(&writer, writer.agent(), true);
+    try Runtime(Eb03SwitchApp).beginFresh(&writer, writer.agent(), .later, null);
+    Runtime(Eb03SwitchApp).enableSessionStores(&writer, writer.agent());
+    const v2 = writer.agent().session_persistence.v2.?;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+
+    // The worker's own admission keeps the prompt and its mention.
+    const text = "describe [Image #1] with @reviewer";
+    var queued = try eb03MakeImageQueuedPrompt(std.heap.c_allocator, text, &.{att});
+    queued.agent_refs = try agent_mentions.dupeRefs(std.heap.c_allocator, &.{.{ .child_id = "child-1", .name = "reviewer", .relation = .child, .at = "describe [Image #1] with ".len }});
+    try writer.agent().worker.admitInteractivePrompt(std.heap.c_allocator, queued);
+    Runtime(Eb03SwitchApp).closeWritableSession(&writer, writer.agent());
+
+    var app = try Eb03SwitchApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try Runtime(Eb03SwitchApp).initializePersistence(&app, app.agent(), true);
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(Eb03SwitchApp).installResumedV2Session(&app, app.agent(), reopened, .session);
+    try eb03DrainPendingInputRestore(&app, app.agent());
+
+    const restored = app.input_runtime.edit_state.input.items;
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
+    const tokens = app.input_runtime.entities.agent_tokens.items;
+    try std.testing.expectEqual(@as(usize, 1), tokens.len);
+    try std.testing.expectEqualStrings("@reviewer", restored[tokens[0].raw_start..tokens[0].raw_end]);
+    try std.testing.expectEqualStrings("child-1", tokens[0].child_id);
 }
 
 test "eb03-b4a2: restore with missing image file leaves image out and adds missing-image sentence" {

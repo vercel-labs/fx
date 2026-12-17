@@ -42,6 +42,8 @@ const core_input_runtime = @import("../input/runtime.zig");
 const input_limit_rejection = @import("../input/input_limit_rejection.zig");
 const input_reset = @import("../input/input_reset.zig");
 const picker_state = @import("../input/picker_state.zig");
+const mention_picker = @import("../input/mention_picker.zig");
+const agent_mentions = @import("../agent_mentions/agent_mentions.zig");
 const paste_framing = @import("../input/paste_framing.zig");
 const text_scalar = @import("../input/text_scalar.zig");
 const io_mod = @import("../shared/io.zig");
@@ -2651,11 +2653,6 @@ pub fn Runtime(comptime App: type) type {
                         try completion_rt.openCurrentEffortPicker(app);
                     } else if (completion_rt.hasCopyQuery(app)) {
                         _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
-                    } else if (completion_rt.hasFileQuery(app)) {
-                        if ((try completion_rt.autocompleteFilePickerSelection(app, agent, max_input_len)) == .limit_exceeded) {
-                            try input_limit_feedback.report(App, app, .composer, 1);
-                        }
-                        app.shell.render_requests.request(.footer);
                     } else if (!commandSkillsMenuActive(app) and provider_picker_rt.hasQuery(app)) {
                         if (completion_rt.providerPickerTakesKeys(app, agent)) try provider_picker_rt.autocomplete(app);
                     } else if (!commandSkillsMenuActive(app) and completion_rt.hasModelQuery(app)) {
@@ -4929,6 +4926,15 @@ pub fn Runtime(comptime App: type) type {
             }
             if (cycleSkillsMenuSource(app, delta)) {
                 app.shell.render_requests.request(.footer);
+                return true;
+            }
+            // The `@` list's tabs: Tab forward, Shift+Tab back. A typed `/`
+            // opens a folder and Enter picks a row. `/copy` keeps its own Tab.
+            if (completion_rt.hasFileQuery(app) and !completion_rt.hasCopyQuery(app) and
+                !picker_state.isBareModelCommandAtCursor(&app.input_runtime.edit_state) and
+                !picker_state.isBareEffortCommandAtCursor(&app.input_runtime.edit_state))
+            {
+                completion_rt.cycleMentionFilter(app, delta);
                 return true;
             }
             if (delta < 0 and forkMenuActive(agent)) {
@@ -11071,7 +11077,7 @@ fn presentRoutingFilePicker(app: *RoutingFakeApp) void {
     if (rt.filePickerView(app).receipt) |receipt| rt.acknowledgeFilePicker(app, agents.screenAgentOf(app), receipt);
 }
 
-test "app_input_runtime file picker replaces only the active query for Tab and Enter" {
+test "app_input_runtime file picker replaces only the active query for Enter, and Tab only cycles the list's kinds" {
     const alloc = std.testing.allocator;
     const completions = [_]file_index.Candidate{.{ .path = "src/main.zig", .kind = .file }};
     const before_suffix = "prefix @mai";
@@ -11079,20 +11085,66 @@ test "app_input_runtime file picker replaces only the active query for Tab and E
     const expected = "prefix @src/main.zig /suffix";
     const expected_cursor = "prefix @src/main.zig ".len;
 
-    for ([_]u8{ '\t', '\r' }) |byte| {
-        var app = try RoutingFakeApp.init(alloc);
-        defer app.deinit();
-        app.file_completion_values = &completions;
-        try app.input_runtime.textReplacementState().replace(alloc, input);
-        app.input_runtime.edit_state.cursor = before_suffix.len;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.file_completion_values = &completions;
+    try app.input_runtime.textReplacementState().replace(alloc, input);
+    app.input_runtime.edit_state.cursor = before_suffix.len;
+    presentRoutingFilePicker(&app);
 
-        presentRoutingFilePicker(&app);
-        try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
-
-        try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
-        try std.testing.expectEqual(expected_cursor, app.input_runtime.edit_state.cursor);
-        try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+    // Tab cycles All, Agents, Files, and back, and never edits the text.
+    for ([_]mention_picker.Filter{ .agents, .files, .all }) |filter| {
+        try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
+        try std.testing.expectEqual(filter, app.input_runtime.picker.draft.mention_filter);
+        try std.testing.expectEqualStrings(input, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(before_suffix.len, app.input_runtime.edit_state.cursor);
     }
+
+    presentRoutingFilePicker(&app);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(expected_cursor, app.input_runtime.edit_state.cursor);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+}
+
+test "subagent mention list: Shift+Tab walks the tabs back and Tab forward, both wrap, and the prompt stays as typed" {
+    const alloc = std.testing.allocator;
+    const completions = [_]file_index.Candidate{.{ .path = "src/main.zig", .kind = .file }};
+    const input = "ask @mai";
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.file_completion_values = &completions;
+    try app.input_runtime.textReplacementState().replace(alloc, input);
+    app.input_runtime.edit_state.cursor = input.len;
+    presentRoutingFilePicker(&app);
+    const mode = app.permission_engine.mode;
+
+    // Back from All wraps to Files, then Agents, then All again.
+    for ([_]mention_picker.Filter{ .files, .agents, .all }) |filter| {
+        try feedRoutingBytes(&app, "\x1b[Z");
+        try std.testing.expectEqual(filter, app.input_runtime.picker.draft.mention_filter);
+        try std.testing.expectEqualStrings(input, app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(input.len, app.input_runtime.edit_state.cursor);
+    }
+    // The list took Shift+Tab, so the permission mode did not change.
+    try std.testing.expectEqual(mode, app.permission_engine.mode);
+
+    // Forward and back again land where they started.
+    try feedRoutingBytes(&app, "\t");
+    try feedRoutingBytes(&app, "\t");
+    try std.testing.expectEqual(mention_picker.Filter.files, app.input_runtime.picker.draft.mention_filter);
+    try feedRoutingBytes(&app, "\x1b[Z");
+    try std.testing.expectEqual(mention_picker.Filter.agents, app.input_runtime.picker.draft.mention_filter);
+    try feedRoutingBytes(&app, "\t");
+    try feedRoutingBytes(&app, "\t");
+    try std.testing.expectEqual(mention_picker.Filter.all, app.input_runtime.picker.draft.mention_filter);
+    try std.testing.expectEqualStrings(input, app.input_runtime.edit_state.input.items);
+
+    // Enter still picks the file row in All.
+    presentRoutingFilePicker(&app);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expectEqualStrings("ask @src/main.zig ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
 }
 
 test "app_input_runtime file completion preserves a selected skill binding" {
@@ -11113,7 +11165,7 @@ test "app_input_runtime file completion preserves a selected skill binding" {
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
 
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("$review @target.txt ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
@@ -11164,37 +11216,31 @@ test "app_input_runtime file picker reuses one existing terminator and preserves
     }
 }
 
-test "app_input_runtime opens typed directories with Tab and selects them with Enter" {
+test "app_input_runtime selects typed directories with Enter, and Tab leaves them as typed" {
     const alloc = std.testing.allocator;
     const completions = [_]file_index.Candidate{.{ .path = "src/nested", .kind = .directory }};
     const cases = [_]struct {
         input: []const u8,
         cursor: usize,
-        opened: []const u8,
-        opened_cursor: usize,
         selected: []const u8,
         selected_cursor: usize,
     }{
         .{
             .input = "@srcn",
             .cursor = "@srcn".len,
-            .opened = "@src/nested/",
-            .opened_cursor = "@src/nested/".len,
             .selected = "@src/nested/ ",
             .selected_cursor = "@src/nested/ ".len,
         },
         .{
             .input = "before @srcn tail",
             .cursor = "before @srcn".len,
-            .opened = "before @src/nested/ tail",
-            .opened_cursor = "before @src/nested/".len,
             .selected = "before @src/nested/ tail",
             .selected_cursor = "before @src/nested/ ".len,
         },
     };
 
     for ([_]u8{ '\t', '\r' }) |byte| {
-        const opens = byte == '\t';
+        const cycles = byte == '\t';
         for (cases) |case| {
             var app = try RoutingFakeApp.init(alloc);
             defer app.deinit();
@@ -11206,10 +11252,10 @@ test "app_input_runtime opens typed directories with Tab and selects them with E
             presentRoutingFilePicker(&app);
             try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
 
-            try std.testing.expectEqualStrings(if (opens) case.opened else case.selected, app.input_runtime.edit_state.input.items);
-            try std.testing.expectEqual(if (opens) case.opened_cursor else case.selected_cursor, app.input_runtime.edit_state.cursor);
-            try std.testing.expectEqual(file_index.CandidateKind.directory, app.validated_file_completion_kind.?);
-            try std.testing.expectEqual(opens, app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) != null);
+            try std.testing.expectEqualStrings(if (cycles) case.input else case.selected, app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(if (cycles) case.cursor else case.selected_cursor, app.input_runtime.edit_state.cursor);
+            if (!cycles) try std.testing.expectEqual(file_index.CandidateKind.directory, app.validated_file_completion_kind.?);
+            try std.testing.expectEqual(cycles, app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) != null);
             try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
         }
     }
@@ -11224,7 +11270,7 @@ test "app_input_runtime counts the directory slash against the input limit" {
     try app.input_runtime.textReplacementState().replace(alloc, "@s");
 
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', "@src/".len - 1, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', "@src/ ".len - 1, 100);
 
     try std.testing.expectEqualStrings("@s", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
@@ -11240,13 +11286,16 @@ test "app_input_runtime quotes whitespace paths only while they are active" {
     try app.input_runtime.textReplacementState().replace(alloc, "@space");
 
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
-    try std.testing.expectEqualStrings("@\"space dir/", app.input_runtime.edit_state.input.items);
-    try std.testing.expect(app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) != null);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expectEqualStrings("@\"space dir/\" ", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) == null);
 
+    // A folder is browsed by typing its quoted path with a trailing slash.
+    try app.input_runtime.textReplacementState().replace(alloc, "@\"space dir/i");
     app.file_completion_values = &file;
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) != null);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("@\"space dir/item.txt\" ", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) == null);
 }
@@ -11260,8 +11309,8 @@ test "app_input_runtime file completion escapes quotes inside whitespace paths" 
     try app.input_runtime.textReplacementState().replace(alloc, "@space");
 
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
-    try std.testing.expectEqualStrings("@\"space\\\" dir/", app.input_runtime.edit_state.input.items);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expectEqualStrings("@\"space\\\" dir/\" ", app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime rejects kind-changed selections and preserves the query" {
@@ -20529,7 +20578,7 @@ test "app_input_runtime rejects yank and file completion before owner mutation" 
         try app.input_runtime.textReplacementState().replace(alloc, "@l");
         presentRoutingFilePicker(&app);
 
-        try Runtime(RoutingFakeApp).handleByte(&app, '\t', 2, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', 2, 100);
 
         try std.testing.expectEqualStrings("@l", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 2), app.input_runtime.edit_state.cursor);
@@ -24253,6 +24302,9 @@ const FakeSubmitApp = struct {
     last_prompt: ?[]u8 = null,
     last_images: []types.ImageAttachment = &.{},
     last_skill_tokens: std.ArrayList(registered_entities.SkillTokenSpan) = .empty,
+    /// The agent mentions the last queued prompt carried, at their places
+    /// in its text. Owned.
+    last_agent_refs: []const agent_mentions.AgentRef = &.{},
     notice_topic: std.ArrayList(u8) = .empty,
     notice_body: std.ArrayList(u8) = .empty,
     notice_tone: types.NoticeTone = .information,
@@ -24328,6 +24380,7 @@ const FakeSubmitApp = struct {
         self.notice_body.deinit(self.alloc);
         if (self.last_command) |text| self.alloc.free(text);
         if (self.last_prompt) |text| self.alloc.free(text);
+        agent_mentions.freeRefs(self.alloc, self.last_agent_refs);
         types.freeImageAttachmentSlice(self.alloc, self.last_images);
         self.clearLastSkillTokens();
         self.last_skill_tokens.deinit(self.alloc);
@@ -24472,6 +24525,24 @@ const FakeSubmitApp = struct {
             appended = true;
         }
         self.queue_accept_count += 1;
+        return true;
+    }
+
+    pub fn enqueuePromptWithMentions(
+        self: *FakeSubmitApp,
+        target: anytype,
+        text: []const u8,
+        skill_tokens: []const registered_entities.SkillTokenSpan,
+        agent_refs: []const agent_mentions.AgentRef,
+    ) !bool {
+        const refs = try agent_mentions.dupeRefs(self.alloc, agent_refs);
+        errdefer agent_mentions.freeRefs(self.alloc, refs);
+        if (!try self.enqueuePromptWithSkillBindings(target, text, skill_tokens)) {
+            agent_mentions.freeRefs(self.alloc, refs);
+            return false;
+        }
+        agent_mentions.freeRefs(self.alloc, self.last_agent_refs);
+        self.last_agent_refs = refs;
         return true;
     }
 
@@ -26374,6 +26445,84 @@ test "app_input_runtime recalled image and skill resubmit with fresh provenance"
         std.math.maxInt(usize),
         app.next_image_id_counter,
     );
+}
+
+fn bindTestMention(app: *FakeSubmitApp, start: usize) !void {
+    try app.input_runtime.entities.agent_tokens.append(app.alloc, .{
+        .raw_start = start,
+        .raw_end = start + "@reviewer".len,
+        .child_id = try app.alloc.dupe(u8, "child-1"),
+        .name = try app.alloc.dupe(u8, "reviewer"),
+        .relation = .child,
+        .origin = try app.alloc.dupe(u8, ""),
+    });
+}
+
+test "subagent mention recalled with an image keeps its binding and its place" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestImage(&tmp, "mention-image.png");
+    const image_path = try realTmpPath(alloc, &tmp, "mention-image.png");
+    defer alloc.free(image_path);
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
+    defer alloc.free(snapshot_dir);
+
+    var app = FakeSubmitApp{ .alloc = alloc, .snapshot_dir = snapshot_dir };
+    defer app.deinit();
+    const input = try alloc.print("{s} ask @reviewer", .{image_path});
+    defer alloc.free(input);
+    try app.input_runtime.edit_state.input.appendSlice(alloc, input);
+    app.input_runtime.edit_state.cursor = input.len;
+    try bindTestMention(&app, image_path.len + " ask ".len);
+
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try std.testing.expectEqualStrings("[Image #1] ask @reviewer", app.last_prompt.?);
+    try std.testing.expectEqual(@as(usize, 1), app.last_agent_refs.len);
+    try std.testing.expectEqual(@as(usize, "[Image #1] ask ".len), app.last_agent_refs[0].at);
+
+    // The recalled image gets a wider placeholder, which moves the mention.
+    app.next_image_id_counter = 10;
+    try input_completion_runtime.CompletionRuntime(FakeSubmitApp).navigatePromptHistory(&app, (&app).agent(), -1);
+    try std.testing.expectEqualStrings("[Image #10] ask @reviewer", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.agent_tokens.items.len);
+    const recalled = app.input_runtime.entities.agent_tokens.items[0];
+    try std.testing.expectEqual(@as(usize, "[Image #10] ask ".len), recalled.raw_start);
+    try std.testing.expectEqualStrings("@reviewer", app.input_runtime.edit_state.input.items[recalled.raw_start..recalled.raw_end]);
+
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try std.testing.expectEqual(@as(usize, 1), app.last_agent_refs.len);
+    try std.testing.expectEqualStrings("child-1", app.last_agent_refs[0].child_id);
+}
+
+test "subagent mention after an expanded paste goes with the prompt at its place in the text sent" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    const placeholder = "[Pasted text #1, 2 lines]";
+    const input = placeholder ++ " ask @reviewer";
+    try app.input_runtime.edit_state.input.appendSlice(alloc, input);
+    app.input_runtime.edit_state.cursor = input.len;
+    try app.input_runtime.entities.pasted_blocks.append(alloc, .{
+        .id = 1,
+        .text = try alloc.dupe(u8, "first\nsecond"),
+        .line_count = 2,
+        .span = .{ .raw_start = 0, .raw_end = placeholder.len },
+    });
+    try bindTestMention(&app, placeholder.len + " ask ".len);
+
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+    try std.testing.expectEqualStrings("first\nsecond ask @reviewer", app.last_prompt.?);
+    try std.testing.expectEqual(@as(usize, 1), app.last_agent_refs.len);
+    try std.testing.expectEqual(@as(usize, "first\nsecond ask ".len), app.last_agent_refs[0].at);
+    try std.testing.expect(app.last_agent_refs[0].readsIn(app.last_prompt.?));
+
+    try input_completion_runtime.CompletionRuntime(FakeSubmitApp).navigatePromptHistory(&app, (&app).agent(), -1);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.agent_tokens.items.len);
+    const token = app.input_runtime.entities.agent_tokens.items[0];
+    try std.testing.expectEqualStrings("@reviewer", app.input_runtime.edit_state.input.items[token.raw_start..token.raw_end]);
 }
 
 test "app_input_runtime recalls image after post-ack finalization failure" {
@@ -28610,6 +28759,45 @@ test "app input bridge loads the most recent durable history in chronological or
     try std.testing.expectEqual(@as(usize, 100), app.input_runtime.composer_history.count());
     try std.testing.expectEqualStrings("prompt-1", app.input_runtime.composer_history.entryText(0).?);
     try std.testing.expectEqualStrings("prompt-100", app.input_runtime.composer_history.entryText(99).?);
+}
+
+test "subagent mention recalled in a later launch is the visible text, plain, as a file mention" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    {
+        var sender = FakeSubmitApp{ .alloc = alloc };
+        defer sender.deinit();
+        _ = try sender.prompt_history.initialize(alloc, home, true, true);
+        const input = "ask @reviewer";
+        try sender.input_runtime.edit_state.input.appendSlice(alloc, input);
+        sender.input_runtime.edit_state.cursor = input.len;
+        try bindTestMention(&sender, "ask ".len);
+        try Runtime(FakeSubmitApp).submit(&sender, 100);
+        try std.testing.expectEqual(@as(usize, 1), sender.last_agent_refs.len);
+
+        // The history file keeps the text only, never the agent's id.
+        const entries = try sender.prompt_history.loadRecent(alloc, sender.workspace_root, 100);
+        defer prompt_history_store.freeLoadedEntries(alloc, entries);
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        try std.testing.expectEqualStrings(input, entries[0].text);
+    }
+
+    var later = FakeSubmitApp{ .alloc = alloc };
+    defer later.deinit();
+    _ = try later.prompt_history.initialize(alloc, home, true, true);
+    try Runtime(FakeSubmitApp).loadAndInstallPromptHistory(&later);
+    try input_completion_runtime.CompletionRuntime(FakeSubmitApp).navigatePromptHistory(&later, (&later).agent(), -1);
+    try std.testing.expectEqualStrings("ask @reviewer", later.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), later.input_runtime.entities.agent_tokens.items.len);
+
+    // Sent again, it carries no mention: the name stays plain text.
+    try Runtime(FakeSubmitApp).submit(&later, 100);
+    try std.testing.expectEqualStrings("ask @reviewer", later.last_prompt.?);
+    try std.testing.expectEqual(@as(usize, 0), later.last_agent_refs.len);
 }
 
 fn pendingManualCodeDecodedTestPoll(
