@@ -4,7 +4,7 @@
 //! file that reaches `max_file_bytes` becomes `<monitor-id>.log.1`, replacing
 //! the one before it, so a monitor keeps its newest output in at most twice
 //! that size. Each session folder keeps at most `max_session_logs` distinct
-//! `mon-N` log sets (pruning the lowest-numbered ones) and is removed when its
+//! `mon-N` log sets (pruning the oldest ended ones) and is removed when its
 //! saved record is cleared with no live monitors running or when the session
 //! closes with no active monitors or pending restart note (R3.7).
 
@@ -14,6 +14,7 @@ const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
 const saved = @import("saved.zig");
+const monitor = @import("monitor.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -23,7 +24,7 @@ const folder_name = "monitors";
 pub const max_file_bytes: u64 = 4 * 1024 * 1024;
 
 /// The most distinct `mon-N` log sets kept in one session folder at once (R3.7).
-pub const max_session_logs: usize = 16;
+pub const max_session_logs = monitor.max_monitors;
 
 /// Whether `name` is a plain session or monitor id, so it can never name
 /// another folder.
@@ -49,32 +50,76 @@ pub fn filePath(alloc: Allocator, home: []const u8, session_id: []const u8, moni
     return profile_paths.rootPath(alloc, home, &.{ folder_name, session_id, name });
 }
 
-/// Adds `bytes` to the monitor's file, which only its owner can read.
-pub fn append(alloc: Allocator, home: []const u8, session_id: []const u8, monitor_id: []const u8, bytes: []const u8) !void {
-    if (bytes.len == 0) return;
-    const folder = try folderPath(alloc, home, session_id);
-    defer alloc.free(folder);
-    try io_mod.makeDirRecursive(folder);
-    const path = try filePath(alloc, home, session_id, monitor_id);
-    defer alloc.free(path);
-    const io = io_mod.getIo();
-    var opened = try openForAppend(path);
-    const created_empty = opened.size == 0;
-    if (opened.size >= max_file_bytes) {
-        opened.file.close(io);
-        const older = try fmt_rt.allocPrint(alloc, "{s}.1", .{path});
-        defer alloc.free(older);
-        try std.Io.Dir.renameAbsolute(path, older, io);
-        opened = try openForAppend(path);
+/// One writer per command. Only its worker touches the file and the offset.
+pub const Writer = struct {
+    alloc: Allocator,
+    registry: ?*monitor.Registry,
+    session: []const u8,
+    id: []const u8,
+    folder: []const u8,
+    path: []const u8,
+    older: []const u8,
+    opened: ?Opened = null,
+
+    pub fn init(arena: Allocator, home: []const u8, session: []const u8, id: []const u8, registry: ?*monitor.Registry) !Writer {
+        const folder = try folderPath(arena, home, session);
+        const path = try filePath(arena, home, session, id);
+        const older = try fmt_rt.allocPrint(arena, "{s}.1", .{path});
+        const owned_session = try arena.dupe(u8, session);
+        const owned_id = try arena.dupe(u8, id);
+        return .{ .alloc = arena, .registry = registry, .id = owned_id, .session = owned_session, .folder = folder, .path = path, .older = older };
     }
-    defer opened.file.close(io);
-    try opened.file.writePositionalAll(io, bytes, opened.size);
-    if (created_empty) pruneSessionLogs(alloc, folder, monitor_id);
+
+    pub fn close(self: *Writer) void {
+        if (self.opened) |o| o.file.close(io_mod.getIo());
+        self.opened = null;
+    }
+
+    pub fn write(self: *Writer, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        const first = self.opened == null;
+        if (first) {
+            try io_mod.makeDirRecursive(self.folder);
+            self.opened = try openForAppend(self.path);
+        }
+        const created = first and self.opened.?.size == 0;
+        const io = io_mod.getIo();
+        var rest = bytes;
+        while (rest.len > 0) {
+            if (self.opened.?.size >= max_file_bytes) {
+                self.close();
+                try std.Io.Dir.renameAbsolute(self.path, self.older, io);
+                self.opened = try openForAppend(self.path);
+            }
+            const dest = &self.opened.?;
+            const n = @min(rest.len, max_file_bytes - dest.size);
+            try dest.file.writePositionalAll(io, rest[0..n], dest.size);
+            dest.size += n;
+            rest = rest[n..];
+        }
+        if (first) {
+            if (self.registry) |registry| registry.noteSessionLogWritten(self.session, self.id);
+            if (created) pruneSessionLogs(self.alloc, self.folder, self.session, self.id, self.registry);
+        }
+    }
+};
+
+pub fn append(alloc: Allocator, home: []const u8, session_id: []const u8, monitor_id: []const u8, bytes: []const u8) !void {
+    return appendForRegistry(alloc, home, session_id, monitor_id, bytes, null);
+}
+
+pub fn appendForRegistry(alloc: Allocator, home: []const u8, session_id: []const u8, monitor_id: []const u8, bytes: []const u8, registry: ?*monitor.Registry) !void {
+    if (bytes.len == 0) return;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var writer = try Writer.init(arena.allocator(), home, session_id, monitor_id, registry);
+    defer writer.close();
+    try writer.write(bytes);
 }
 
 /// Bounds a session's log folder to `max_session_logs` distinct `mon-N` log
-/// sets by removing the lowest-numbered ones (never `keep_id` itself).
-fn pruneSessionLogs(alloc: Allocator, folder: []const u8, keep_id: []const u8) void {
+/// sets. A late final write may itself be the only ended log.
+fn pruneSessionLogs(alloc: Allocator, folder: []const u8, session: []const u8, keep_id: []const u8, registry: ?*monitor.Registry) void {
     const keep_num = saved.parseMonitorNumber(keep_id);
     const io = io_mod.getIo();
     var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return;
@@ -90,21 +135,28 @@ fn pruneSessionLogs(alloc: Allocator, folder: []const u8, keep_id: []const u8) v
         }
     }
 
+    if (numbers.items.len <= max_session_logs) return;
+    const protected: [max_session_logs]u64 = if (registry) |r| r.protectedLogIds(session) orelse return else @splat(0);
     var remaining = numbers.items.len;
     while (remaining > max_session_logs) : (remaining -= 1) {
         var min_index: ?usize = null;
+        var final_write: ?usize = null;
         for (numbers.items, 0..) |num, idx| {
-            if (num == 0) continue;
-            if (keep_num != null and num == keep_num.?) continue;
+            if (num == 0 or std.mem.findScalar(u64, &protected, num) != null) continue;
+            if (num == keep_num) {
+                final_write = idx;
+                continue;
+            }
             if (min_index == null or num < numbers.items[min_index.?]) min_index = idx;
         }
-        const evict_idx = min_index orelse break;
+        const evict_idx = min_index orelse final_write orelse break;
         const evict_num = numbers.items[evict_idx];
         numbers.items[evict_idx] = 0;
 
         var name_buf: [32]u8 = undefined;
         if (std.mem.print(&name_buf, "mon-{d}.log", .{evict_num})) |log_name| {
-            dir.deleteFile(io, log_name) catch {}; // already gone or raced is fine
+            dir.deleteFile(io, log_name) catch |err| if (err != error.FileNotFound) continue;
+            if (registry) |r| r.noteLogEvicted(session, evict_num);
         } else |_| {}
         if (std.mem.print(&name_buf, "mon-{d}.log.1", .{evict_num})) |rolled_name| {
             dir.deleteFile(io, rolled_name) catch {}; // rolled file may not exist

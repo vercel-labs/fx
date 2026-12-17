@@ -89,7 +89,7 @@ export function authPath(home: string, provider: SharedProvider = "fx"): string 
 
 /** The generation the saved login holds, or -1 when there is none or it can't be read. */
 export function savedGeneration(home: string, provider: SharedProvider = "fx"): number {
-  // A new fx moves the old record into the login store on its first read.
+  // The login is in the login store, or in the old record, which fx reads in place.
   const keyed = provider === "fx" ? storedKeyedFxLogin(home) : null;
   if (keyed) return generationOf(keyed.access_token);
   try {
@@ -113,8 +113,8 @@ export function writeSharedLogin(
   provider: SharedProvider = "fx",
   refreshGeneration = generation,
 ): void {
-  // Once a new fx moved the login into the login store, another fx's
-  // refresh saves its credential there.
+  // When the login is in the login store, another fx's refresh saves its
+  // credential there; else it renews the old record in place.
   if (provider === "fx" && storedKeyedFxLogin(home)) {
     renewKeyedFxLogin(home, {
       access_token: sharedAccess(generation),

@@ -1478,11 +1478,11 @@ fn pushLiveOutputChunk(
     text: []const u8,
 ) anyerror!void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveEvent(.{ .command_output = .{
-        .lifecycle_id = lifecycle_id,
-        .stream = stream,
-        .text = @constCast(text),
-    } });
+    context.turn.appendLiveEvent(.{ .command_output = worker_runtime.CommandOutputChunk.init(
+        lifecycle_id,
+        stream,
+        @constCast(text),
+    ) });
 }
 
 test "a child's system prompt names it and who started it, then wraps the run's overlay" {

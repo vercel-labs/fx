@@ -127,7 +127,19 @@ pub const ProvisionalToolStatuses = struct {
 
     tracked: std.ArrayList(TrackedStatus) = .empty,
     terminal_ids: std.ArrayList([]u8) = .empty,
+    step_id: u64 = 0,
     presentation_group_id: ?types.ToolPresentationGroupId = null,
+
+    fn lifecycleId(self: *const ProvisionalToolStatuses, turn_id: u64, call_id: []const u8) types.ToolLifecycleId {
+        return .{ .turn_id = turn_id, .step_id = self.step_id, .call_id = call_id };
+    }
+
+    fn withStepId(self: *const ProvisionalToolStatuses, call: ToolCall) ToolCall {
+        if (call.step_order != null or self.step_id == 0) return call;
+        var scoped = call;
+        scoped.step_order = .{ .step_id = self.step_id, .ordinal = 0 };
+        return scoped;
+    }
 
     pub const StartPreflight = struct {
         action_label: []const u8,
@@ -385,9 +397,14 @@ pub const ProvisionalToolStatuses = struct {
         if (provisional_arguments != null) self.tracked.items[index].arguments_sent = true;
         const tracked = self.tracked.items[index];
         const provider_executed = !is_toolbox and streamStartMayHaveExecutedAtProvider(hooks.tool_registry, shown_tool_name);
+        const lifecycle_id: types.ToolLifecycleId = .{
+            .turn_id = turn_id,
+            .step_id = if (self.step_id != 0) self.step_id else if (tracked.step_order) |order| order.step_id else 0,
+            .call_id = tool_id,
+        };
         hooks.push_tool_lifecycle(hooks.ctx, .{
             .provisional = .{
-                .id = .{ .turn_id = turn_id, .call_id = tool_id },
+                .id = lifecycle_id,
                 .presentation_group_id = self.presentation_group_id,
                 .tool_name = shown_tool_name,
                 .activity_kind = observed_kind,
@@ -402,7 +419,7 @@ pub const ProvisionalToolStatuses = struct {
         };
         hooks.push_tool_lifecycle(hooks.ctx, .{
             .progress = .{
-                .id = .{ .turn_id = turn_id, .call_id = tool_id },
+                .id = lifecycle_id,
                 .text = label,
             },
         }) catch |err| {
@@ -501,7 +518,7 @@ pub const ProvisionalToolStatuses = struct {
         );
         try hooks.push_tool_lifecycle(hooks.ctx, .{
             .terminal = .{
-                .id = .{ .turn_id = turn_id, .call_id = call_id },
+                .id = self.lifecycleId(turn_id, call_id),
                 .outcome = .{ .kind = .failed, .summary = summary },
             },
         });
@@ -534,7 +551,7 @@ pub const ProvisionalToolStatuses = struct {
                 hooks,
                 arena,
                 turn_id,
-                call,
+                self.withStepId(call),
                 true,
                 null,
                 "Failed",
@@ -754,7 +771,7 @@ pub const ProvisionalToolStatuses = struct {
             errdefer self.forgetTerminal(alloc, status.id);
             const summary = try trackedCancelledSummary(arena, hooks.tool_registry, status.*);
             try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
-                .id = .{ .turn_id = turn_id, .call_id = status.id },
+                .id = self.lifecycleId(turn_id, status.id),
                 .outcome = .{ .kind = .cancelled, .summary = summary },
             } });
             self.forget(alloc, status.id);
@@ -825,7 +842,7 @@ pub const ProvisionalToolStatuses = struct {
             );
             const summary = try arena.print(summary_format, .{encoded.bytes});
             try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
-                .id = .{ .turn_id = turn_id, .call_id = status.id },
+                .id = self.lifecycleId(turn_id, status.id),
                 .outcome = .{ .kind = .failed, .summary = summary },
             } });
             self.forget(alloc, status.id);
@@ -936,12 +953,13 @@ pub const ProvisionalToolStatuses = struct {
         call: ToolCall,
         authoritative_started: bool,
     ) ?TerminalTarget {
-        const visible_id = self.visibleId(call);
+        const scoped_call = self.withStepId(call);
+        const visible_id = self.visibleId(scoped_call);
         if (authoritative_started) {
-            return .{ .call = call, .tracked_id = visible_id };
+            return .{ .call = scoped_call, .tracked_id = visible_id };
         }
         const provisional_id = visible_id orelse return null;
-        var visible_call = call;
+        var visible_call = scoped_call;
         visible_call.id = provisional_id;
         return .{ .call = visible_call, .tracked_id = provisional_id };
     }
@@ -956,18 +974,19 @@ pub const ProvisionalToolStatuses = struct {
         display_target: ?[]const u8,
         advertised_dynamic_tool_names: []const []const u8,
     ) !?TerminalTarget {
-        if (self.terminalTarget(call, authoritative_started)) |target| return target;
+        const scoped_call = self.withStepId(call);
+        if (self.terminalTarget(scoped_call, authoritative_started)) |target| return target;
         const started = try startToolVisibleLifecycle(
             hooks,
             arena,
             turn_id,
             self.presentation_group_id,
-            call,
+            scoped_call,
             display_target,
             advertised_dynamic_tool_names,
         );
         if (!started) return null;
-        return .{ .call = call, .tracked_id = null };
+        return .{ .call = scoped_call, .tracked_id = null };
     }
 
     fn forget(self: *ProvisionalToolStatuses, alloc: Allocator, id: []const u8) void {
@@ -1459,6 +1478,14 @@ pub fn commandPlacementFromAuthority(
     };
 }
 
+fn callLifecycleId(turn_id: u64, call: ToolCall) types.ToolLifecycleId {
+    return .{
+        .turn_id = turn_id,
+        .step_id = if (call.step_order) |order| order.step_id else 0,
+        .call_id = call.id,
+    };
+}
+
 pub noinline fn startToolVisibleLifecycle(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -1488,8 +1515,9 @@ pub noinline fn startToolVisibleLifecycle(
         try cancelledLabel(call),
         advertised_dynamic_tool_names,
     );
+    const lifecycle_id = callLifecycleId(turn_id, call);
     try hooks.push_tool_lifecycle(hooks.ctx, .{ .authoritative_started = .{
-        .id = .{ .turn_id = turn_id, .call_id = call.id },
+        .id = lifecycle_id,
         .presentation_group_id = presentation_group_id,
         .reconciles_provisional_call_id = call.provisional_id,
         .tool_name = call.name,
@@ -1507,7 +1535,7 @@ pub noinline fn startToolVisibleLifecycle(
     } });
     if (activity_line) |line| {
         try hooks.push_tool_lifecycle(hooks.ctx, .{ .progress = .{
-            .id = .{ .turn_id = turn_id, .call_id = call.id },
+            .id = lifecycle_id,
             .text = line,
         } });
     }
@@ -1555,7 +1583,7 @@ fn finishDeferredToolStatus(
         advertised_dynamic_tool_names,
     );
     try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
-        .id = .{ .turn_id = turn_id, .call_id = call.id },
+        .id = callLifecycleId(turn_id, call),
         .outcome = .{
             .kind = .deferred,
             .summary = line,
@@ -1596,7 +1624,7 @@ fn finishDeniedToolStatusInternal(
     } else null;
     try hooks.push_tool_lifecycle(hooks.ctx, .{
         .terminal = .{
-            .id = .{ .turn_id = turn_id, .call_id = call.id },
+            .id = callLifecycleId(turn_id, call),
             .outcome = .{
                 .kind = if (std.mem.eql(u8, label, "Cancelled"))
                     .cancelled
@@ -1647,7 +1675,7 @@ pub fn finishCancelledToolStatus(
         break :blk memory;
     } else null;
     try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
-        .id = .{ .turn_id = turn_id, .call_id = call.id },
+        .id = callLifecycleId(turn_id, call),
         .outcome = .{
             .kind = .cancelled,
             .summary = line,
@@ -1738,7 +1766,7 @@ pub fn publishSubagentCompletionPreview(
     else
         base_line;
     try hooks.push_tool_lifecycle(hooks.ctx, .{ .progress = .{
-        .id = .{ .turn_id = turn_id, .call_id = call.id },
+        .id = callLifecycleId(turn_id, call),
         .text = line,
     } });
     return true;
@@ -1876,7 +1904,7 @@ pub fn finishExecutedToolStatus(
         null;
     try hooks.push_tool_lifecycle(hooks.ctx, .{
         .terminal = .{
-            .id = .{ .turn_id = turn_id, .call_id = call.id },
+            .id = callLifecycleId(turn_id, call),
             .outcome = .{
                 .kind = if (outcome_decision) |decision|
                     decision.outcome
@@ -2666,7 +2694,7 @@ pub fn finishCommittedFileStatus(
     );
     try hooks.push_tool_lifecycle(hooks.ctx, .{
         .terminal = .{
-            .id = .{ .turn_id = turn_id, .call_id = call.id },
+            .id = callLifecycleId(turn_id, call),
             .outcome = .{
                 .kind = .completed,
                 .summary = line,
@@ -4093,6 +4121,128 @@ test "malformed final settlement retains diagnostics and consumes identity once"
         };
         try std.testing.expectEqual(@as(usize, 1), terminal_count);
     }
+}
+
+test "ProvisionalToolStatuses scopes repeated call lifecycle ids by step_id" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+
+    var step1 = ProvisionalToolStatuses{ .step_id = 11 };
+    defer step1.deinit(alloc);
+    try step1.publish(&hooks, alloc, 1, "same", "read_file", .read, "Reading", "p0", null);
+    const call1 = ToolCall{
+        .id = "same",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"p0\"}",
+        .step_order = .{ .step_id = 11, .ordinal = 0 },
+    };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 1, null, call1, null, &.{}));
+    try std.testing.expect(try step1.finishExecutedCall(&hooks, alloc, arena, 1, call1, true, null, .{ .status = .success, .model_output = "ok" }, "ok", .{}, null, &.{}));
+
+    var step2 = ProvisionalToolStatuses{ .step_id = 12 };
+    defer step2.deinit(alloc);
+    try step2.publish(&hooks, alloc, 1, "fx_stream_1", "read_file", .read, "Reading", "p0", null);
+    const call2 = ToolCall{
+        .id = "same",
+        .provisional_id = "fx_stream_1",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"p0\"}",
+        .step_order = .{ .step_id = 12, .ordinal = 0 },
+    };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 1, null, call2, null, &.{}));
+    try std.testing.expect(try step2.finishExecutedCall(&hooks, alloc, arena, 1, call2, true, null, .{ .status = .success, .model_output = "ok" }, "ok", .{}, null, &.{}));
+
+    var saw_step1_auth = false;
+    var saw_step2_prov = false;
+    var saw_step2_auth = false;
+    var saw_step2_term = false;
+    for (capture.events.items) |event| switch (event) {
+        .provisional => |started| if (started.id.step_id == 12 and std.mem.eql(u8, started.id.call_id, "fx_stream_1")) {
+            saw_step2_prov = true;
+        },
+        .authoritative_started => |started| {
+            if (started.id.step_id == 11 and std.mem.eql(u8, started.id.call_id, "same")) saw_step1_auth = true;
+            if (started.id.step_id == 12 and std.mem.eql(u8, started.id.call_id, "same") and
+                started.reconciles_provisional_call_id != null and
+                std.mem.eql(u8, started.reconciles_provisional_call_id.?, "fx_stream_1")) saw_step2_auth = true;
+        },
+        .terminal => |terminal| if (terminal.id.step_id == 12 and std.mem.eql(u8, terminal.id.call_id, "same")) {
+            saw_step2_term = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_step1_auth);
+    try std.testing.expect(saw_step2_prov);
+    try std.testing.expect(saw_step2_auth);
+    try std.testing.expect(saw_step2_term);
+}
+
+test "finishCommittedFileStatus scopes lifecycle ids by step_order across repeated steps" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+
+    const step1_call = ToolCall{
+        .id = "same",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"hello.txt\",\"content\":\"v1\\n\"}",
+        .step_order = .{ .step_id = 21, .ordinal = 0 },
+    };
+    const step2_call = ToolCall{
+        .id = "same",
+        .provisional_id = "fx_stream_1",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"hello.txt\",\"content\":\"v2\\n\"}",
+        .step_order = .{ .step_id = 22, .ordinal = 0 },
+    };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 1, null, step1_call, null, &.{}));
+    try finishCommittedFileStatus(&hooks, arena, 1, step1_call, true, null, .{
+        .path = "hello.txt",
+        .lines = &.{},
+        .additions = 1,
+        .deletions = 0,
+        .truncated = false,
+    }, "/Users/example/hello.txt", &.{});
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 1, null, step2_call, null, &.{}));
+    try finishCommittedFileStatus(&hooks, arena, 1, step2_call, true, null, .{
+        .path = "hello.txt",
+        .lines = &.{},
+        .additions = 1,
+        .deletions = 1,
+        .truncated = false,
+    }, "/Users/example/hello.txt", &.{});
+
+    var step1_auth = false;
+    var step1_term = false;
+    var step2_auth = false;
+    var step2_term = false;
+    for (capture.events.items) |event| switch (event) {
+        .authoritative_started => |started| {
+            if (started.id.step_id == 21 and std.mem.eql(u8, started.id.call_id, "same")) step1_auth = true;
+            if (started.id.step_id == 22 and std.mem.eql(u8, started.id.call_id, "same") and
+                started.reconciles_provisional_call_id != null and
+                std.mem.eql(u8, started.reconciles_provisional_call_id.?, "fx_stream_1")) step2_auth = true;
+        },
+        .terminal => |terminal| {
+            if (terminal.id.step_id == 21 and std.mem.eql(u8, terminal.id.call_id, "same")) step1_term = true;
+            if (terminal.id.step_id == 22 and std.mem.eql(u8, terminal.id.call_id, "same")) step2_term = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(step1_auth);
+    try std.testing.expect(step1_term);
+    try std.testing.expect(step2_auth);
+    try std.testing.expect(step2_term);
 }
 
 test "failed admitted settlement keeps identity when terminal publication fails" {

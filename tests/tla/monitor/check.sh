@@ -23,11 +23,21 @@ tlc_verdicts "$@" <<VERDICTS
 Monitor design -
 Monitor current-no-until UntilEnds
 Monitor current-no-cap EventCapHeld
+Monitor current-bounded-delta FirstMatchKept
 Monitor mutant-ignore-gap GapKept
 Monitor mutant-wake-quiet NoQuietWake
+Monitor mutant-wake-fragment NoQuietWake
 Monitor mutant-no-dedupe NoRepeatWake
 Monitor mutant-until-waits-gap UntilNotDelayed
 Monitor mutant-until-deduped UntilEnds
+Monitor mutant-until-gap-false UntilMatchesRealLine
+Monitor mutant-until-skip-clipped UntilEnds
+Monitor mutant-cancel-drops-match FirstMatchKept
+Monitor mutant-overwrite-match FirstMatchKept
+Monitor mutant-poll-double-log NoDoubleLogWrite
+Monitor mutant-async-log-queue BackpressureBounded
+Monitor mutant-log-err-silent LogFailureVisibleOnce
+Monitor mutant-log-err-spam LogFailureVisibleOnce
 Monitor mutant-cap-missed EventCapHeld
 Monitor mutant-tie-wrong UntilWinsTie
 Monitor mutant-stop-sends-end StopSilent
@@ -52,4 +62,29 @@ MonitorSchedule schedule-mutant-drop-until-on-full NoDroppedTerminalOnQueueFull
 MonitorSchedule schedule-mutant-burst-after-sleep SingleCatchUpAfterSleep
 MonitorSchedule schedule-mutant-reminder-dedup ReminderNeverSuppressed
 MonitorSchedule schedule-simulate simulate $sim
+MonitorRecovery recovery-current SafeWorkRestoredOnReopen
+MonitorRecovery recovery-design-a -
+MonitorRecovery recovery-design-b -
+MonitorRecovery recovery-mutant-launch-before-record PendingRecordedBeforeLaunch
+MonitorRecovery recovery-mutant-ack-stop-before-durable StopConfirmedBeforeAck
+MonitorRecovery recovery-mutant-a-clobber-on-fail FailedWriteKeepsLastValid
+MonitorRecovery recovery-mutant-b-compact-drops-journal FailedWriteKeepsLastValid
+MonitorRecovery recovery-mutant-b-journal-overflow StorageBounded
+MonitorRecovery recovery-mutant-restart-unknown-inflight NoUnknownInFlightRestart
+MonitorRecovery recovery-mutant-write-without-owner OneOwnerWrites
+MonitorRecovery recovery-mutant-fork-restores ForkStartsClean
+MonitorRecovery recovery-mutant-run-denied-or-uncertain DeniedOrUncertainPaused
+MonitorRecovery recovery-mutant-legacy-auto-restore OldRecordsAsDataOnly
+MonitorRecovery recovery-mutant-reminder-fires-on-restore RemindersAreQuiet
+MonitorRecovery recovery-mutant-reopen-resumes-off PausedStoppedRemainOff
+MonitorRecovery recovery-mutant-accept-stale-delivery NoDuplicateCheckOrEvent
+MonitorRecovery recovery-mutant-duplicate-check SingleActiveRun
+MonitorRecovery recovery-mutant-overdue-burst OverdueCoalesced
+MonitorRecovery recovery-mutant-upgrade-during-busy AutoUpgradeSafe
+MonitorRecovery recovery-mutant-upgrade-during-inflight AutoUpgradeSafe
+MonitorRecovery recovery-mutant-upgrade-unsafe-stream AutoUpgradeSafe
+MonitorRecovery recovery-simulate-a-ideal simulate $sim
+MonitorRecovery recovery-simulate-a-nonideal simulate $sim
+MonitorRecovery recovery-simulate-b-ideal simulate $sim
+MonitorRecovery recovery-simulate-b-nonideal simulate $sim
 VERDICTS
