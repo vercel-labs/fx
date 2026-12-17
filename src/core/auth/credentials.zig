@@ -343,7 +343,30 @@ pub const google_login_options = "fx login google, fx login google --api-key, or
 pub const missing_google_credential_message = "fx needs a Google login or Gemini API key for this model. Run " ++ google_login_options ++ ".";
 pub const missing_google_interactive_credential_message = "Run /provider google to sign in with your Google AI Ultra plan or enter a Gemini API key, or set GEMINI_API_KEY.";
 pub const google_sign_in_required_message = "Sign in with Google again: run fx login google.";
+pub const no_active_google_account_message = "No Google account is active. Run fx login google to choose the Google account to use.";
+pub const no_active_google_account_interactive_message = "No Google account is active. Run /login google to choose the Google account to use.";
+/// Said after a sign-out, or a sign-out with nothing to sign out of, while
+/// other Google accounts stay saved and none is active.
+pub const google_others_saved_message = "No Google account is active. Your other Google accounts stay saved on this device; run fx login google to choose one.";
+pub const google_others_saved_interactive_message = "No Google account is active. Your other Google accounts stay saved on this device; run /login google to choose one.";
 pub const google_session_damaged_message = "Your saved Google sign-in is damaged. Run fx login google to sign in again.";
+/// The text for a Google model with no usable credential: that no Google
+/// account is active when accounts are saved but none is, else
+/// `missing_google_credential_message`.
+pub fn missingGoogleCredentialMessage(alloc: std.mem.Allocator) []const u8 {
+    if (google_oauth.savedWithoutActive(alloc)) return no_active_google_account_message;
+    return missing_google_credential_message;
+}
+
+pub const missing_google_interactive_message = "Google authentication is unavailable.";
+
+/// The TUI's text for a Google model with no usable credential, as
+/// `missingGoogleCredentialMessage` decides it.
+pub fn missingGoogleInteractiveMessage(alloc: std.mem.Allocator) []const u8 {
+    if (google_oauth.savedWithoutActive(alloc)) return no_active_google_account_interactive_message;
+    return missing_google_interactive_message;
+}
+
 pub const host_managed_auth_message = "Authentication is managed by the host.";
 
 test "public credential guidance spells fx lowercase" {
@@ -837,6 +860,15 @@ pub fn sourcePresence(
     };
 }
 
+/// `sourcePresence`, except that Google accounts saved with none active read
+/// as missing: there is no Google plan login to use until the person picks
+/// one by signing in.
+pub fn credentialPresence(alloc: std.mem.Allocator, secret_store: host.SecretStore, source: Source) host.SecretStorePresence {
+    const presence = sourcePresence(secret_store, source);
+    if (source == .google_subscription and presence == .present and google_oauth.savedWithoutActive(alloc)) return .missing;
+    return presence;
+}
+
 pub fn geminiApiKeyEnvPresent() bool {
     return nonEmptyEnvValue("GEMINI_API_KEY") != null;
 }
@@ -1171,7 +1203,7 @@ fn refreshFxLoginCredentialSteps(
 ) !?Credential {
     try requireSourceStorage(.fx_login);
     step.* = .lock;
-    var mutation = (try oauth_session.beginExistingMutation()) orelse {
+    var mutation = (try oauth_session.beginExistingMutation(alloc)) orelse {
         sign_in_trace.record(.refresh, true, "mode={t} outcome=no_saved_login step=lock", .{mode});
         return null;
     };
@@ -1295,6 +1327,8 @@ fn refreshFxSessionSteps(
         .token_type = refreshed.token_type,
         .team_slug = session.team_slug,
         .team_id = session.team_id,
+        // The account the login was saved under; a renewal never moves it.
+        .account_id = session.account_id,
     };
     mutation.save(alloc, replacement) catch |err| {
         debug_trace.logf("auth", "fx login refresh save failed err={s}", .{@errorName(err)});
@@ -1415,9 +1449,14 @@ fn takeCredentialFromSession(session: *oauth_session.Session, refreshed_at_ms: ?
     session.team_id = null;
     const team_slug = session.team_slug;
     session.team_slug = null;
+    // The Vercel account the login was saved under, when the sign-in named
+    // one: a login of another account is another authority.
+    const account_id = session.account_id;
+    session.account_id = null;
     return .{
         .token = token,
         .source = .fx_login,
+        .account_id = account_id,
         .team_id = team_id,
         .team_slug = team_slug,
         .refresh_after_ms = credentialRefreshAfterMs(session.expires_at_ms, refreshed_at_ms),
@@ -2125,7 +2164,9 @@ const SavedLoginFixture = struct {
         errdefer tmp.cleanup();
         const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
         errdefer alloc.free(home);
-        try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+        const relative_path = try std.Io.Dir.path.join(alloc, &.{ ".fx", file_name });
+        defer alloc.free(relative_path);
+        try tmp.dir.createDirPath(io_mod.getIo(), std.Io.Dir.path.dirname(relative_path).?);
         const auth_path = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", file_name });
         errdefer alloc.free(auth_path);
 
@@ -2143,6 +2184,16 @@ const SavedLoginFixture = struct {
         return .{ .alloc = alloc, .tmp = tmp, .env = env, .home = home, .auth_path = auth_path };
     }
 
+    /// Writes `text` at `relative_path` under the profile, making its folder.
+    fn writeProfileFile(self: *const SavedLoginFixture, relative_path: []const u8, text: []const u8) !void {
+        const path = try std.Io.Dir.path.join(self.alloc, &.{ self.home, ".fx", relative_path });
+        defer self.alloc.free(path);
+        try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), std.Io.Dir.path.dirname(path).?);
+        var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), text);
+    }
+
     fn readSaved(self: *const SavedLoginFixture) ![]u8 {
         var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.auth_path, .{});
         defer file.close(io_mod.getIo());
@@ -2157,10 +2208,12 @@ const SavedLoginFixture = struct {
     }
 };
 
-/// An fx login whose saved tokens and expiry the test chooses.
+/// An fx login whose saved tokens and expiry the test chooses, in the login
+/// store as the last key: the entry `team-id` names the credential
+/// `cfixture`, and `auth_path` is that credential, which holds the tokens.
 fn savedFxLogin(alloc: std.mem.Allocator, access_token: []const u8, refresh_token: []const u8, expires_at_ms: i64) !SavedLoginFixture {
-    return SavedLoginFixture.install(alloc, profile_paths.auth_file_name, .{
-        .version = 1,
+    var fixture = try SavedLoginFixture.install(alloc, "credentials/cfixture.json", .{
+        .version = 2,
         .issuer = "https://vercel.com",
         .client_id = "client",
         .access_token = access_token,
@@ -2168,9 +2221,11 @@ fn savedFxLogin(alloc: std.mem.Allocator, access_token: []const u8, refresh_toke
         .expires_at_ms = expires_at_ms,
         .scope = "openid offline_access",
         .token_type = "Bearer",
-        .team_slug = "team-slug",
-        .team_id = "team-id",
     });
+    errdefer fixture.deinit();
+    try fixture.writeProfileFile("logins/team-id.json", "{\"version\":2,\"team_id\":\"team-id\",\"team_slug\":\"team-slug\",\"credential\":\"cfixture\"}\n");
+    try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"team-id\",\"keys\":[\"team-id\"]}\n");
+    return fixture;
 }
 
 const rotated_fx_login_body = "{\"access_token\":\"rotated-access\",\"refresh_token\":\"rotated-refresh\",\"expires_in\":3600,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}";
@@ -3132,6 +3187,47 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
         try std.testing.expect(res.credential == null);
         try std.testing.expect(res.failure == null);
     }
+
+    // 6. After a sign-out of the active account of two, no Google account is
+    // active: the plan login resolves to none, never to the other account, and
+    // the missing-credential text says so.
+    try std.testing.expectEqualStrings(missing_google_credential_message, missingGoogleCredentialMessage(alloc));
+    try std.testing.expectEqualStrings(missing_google_interactive_message, missingGoogleInteractiveMessage(alloc));
+    {
+        var mutation = try google_session.beginMutation(alloc);
+        defer mutation.deinit(alloc);
+        var record = google_session.Record{};
+        defer record.deinit(alloc);
+        for ([_][]const u8{ "sub-a", "sub-b" }) |sub| try record.upsertAccount(alloc, .{
+            .subject = sub,
+            .email = "user@example.com",
+            .client_id = "test-client-id",
+            .refresh_token = "1//saved-refresh",
+            .refresh_token_expires_at_s = now_s + 86400,
+            .access_token = "ya29.live",
+            .access_token_expires_at_s = now_s + 3600,
+            .dpop_private_key = dpop_key,
+            .granted_scopes = &.{google_oauth.required_scope},
+        }, true);
+        try mutation.save(alloc, record);
+    }
+    try std.testing.expect(try google_session.signOutOnDevice(alloc, "sub-b"));
+    {
+        var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, .google_subscription);
+        defer if (res.credential) |*c| c.deinit(alloc);
+        try std.testing.expect(res.credential == null);
+    }
+    {
+        var res = try resolveForProvider(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, .refresh_if_needed, .google, null);
+        defer if (res.credential) |*c| c.deinit(alloc);
+        try std.testing.expectEqual(Source.gemini_api_key, res.credential.?.source);
+    }
+    try std.testing.expectEqualStrings(no_active_google_account_message, missingGoogleCredentialMessage(alloc));
+    try std.testing.expectEqualStrings(no_active_google_account_interactive_message, missingGoogleInteractiveMessage(alloc));
+    // The file is there, but no Google plan login is ready to use.
+    try std.testing.expectEqual(host.SecretStorePresence.present, sourcePresence(host.unavailable_secret_store, .google_subscription));
+    try std.testing.expectEqual(host.SecretStorePresence.missing, credentialPresence(alloc, host.unavailable_secret_store, .google_subscription));
+    try std.testing.expect(!(try sourceExists(alloc, host.unavailable_secret_store, .google_subscription)));
 }
 
 test "the gateway endpoint setting beats every Gateway source and has no stand-in when it cannot be used" {

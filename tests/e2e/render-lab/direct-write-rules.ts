@@ -43,7 +43,7 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/ask_presentation.zig", "init", /fixed_descriptor/, "terminal_probe", "ask stdout geometry probe"),
   rule("src/ui/ask_presentation.zig", "init", /stdio_acquisition/, "interactive_terminal_owner", "stored ask presenter stdout handle"),
   rule("src/ui/ask_presentation.zig", "giveBackTerminal", /fixed_fd_write/, "crash_recovery", "async-signal-safe ask terminal give-back on a close signal or a suspend"),
-  rule("src/ui/ask_presentation.zig", "(?:initBare|initConfigured|publishColors|restoreTerminal)", /fixed_descriptor/, "initialization_teardown", "ask presenter arms and disarms the signal give-back only when its stdout is fd 1"),
+  rule("src/ui/ask_presentation.zig", "(?:initBare|initConfigured|publishColors|publishEnd|restoreTerminal)", /fixed_descriptor/, "initialization_teardown", "ask presenter arms and disarms the signal give-back only when its stdout is fd 1"),
   rule("src/ui/ask_presentation.zig", "settleOpenPasteAtExitOn", /fixed_descriptor/, "initialization_teardown", "ask exit reads a paste or a line it read part of to its end, and says what it waits for on its terminal, before the shell gets the terminal"),
   rule("src/ui/ask_presentation.zig", "readPromptPasteToEnd", /fixed_descriptor/, "initialization_teardown", "a [y/N] prompt outside fx ask reads a paste or a line it read part of to its end, and says what it waits for on its terminal, before the shell gets the terminal"),
   rule("src/acp/jsonrpc.zig", ".+", /stdio_(?:acquisition|write)/, "acp_protocol_transport", "ACP JSON-RPC transport"),
