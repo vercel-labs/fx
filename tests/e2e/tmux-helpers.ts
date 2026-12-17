@@ -36,9 +36,9 @@ export const FAKE_GATEWAY_MODEL = "openai/gpt-5";
 const TMUX_CAPTURE_MAX_BUFFER = 32 * 1024 * 1024;
 const TMUX_HEX_CHUNK_BYTES = 256;
 // While a list that filters on the composer is open, fx draws ≣ in the bar's
-// place and "search options" in an empty composer (src/ui/footer/input_presentation.zig).
+// place and "search" in an empty composer (src/ui/footer/input_presentation.zig).
 const COMPOSER_LINE = /^[ \t]*(?:┃|≣|❯|>)(?:[ \t]|$)/;
-const EMPTY_FILTER_COMPOSER = /^[ \t]*≣ search options[ \t]*$/;
+const EMPTY_FILTER_COMPOSER = /^[ \t]*≣ search[ \t]*$/;
 /// Names a pane takes from this process when the test does not set them.
 /// A name on `DEFAULT_UNSET_ENV_KEYS` never belongs here.
 export const MIRRORED_ENV_KEYS = [

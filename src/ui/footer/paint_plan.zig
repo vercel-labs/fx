@@ -1851,7 +1851,7 @@ test "a composer that filters an open list shows the filter marker and its place
         ui_render.initTheme(light, null);
         var empty = try composeFilterComposerTestFrame(alloc, "", true);
         defer empty.frame.deinit(alloc);
-        try expectFrameRowTextTrimmed(&empty.frame, empty.input_row, cols, "≣ search options");
+        try expectFrameRowTextTrimmed(&empty.frame, empty.input_row, cols, "≣ search");
         try expectFrameMarkerOneCell(&empty.frame, empty.input_row, cols);
         try expectFrameCellForeground(&empty.frame, empty.input_row, cols, 1, .{ .indexed = if (light) 235 else 255 });
         try expectFrameCellForeground(&empty.frame, empty.input_row, cols, 3, .{ .indexed = if (light) 250 else 240 });

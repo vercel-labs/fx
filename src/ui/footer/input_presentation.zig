@@ -1139,7 +1139,7 @@ pub const ComposerRole = enum { message, filter };
 /// U+2263 avoids the terminal-dependent width of U+2630, which became wide
 /// in Unicode 16 and can misalign the composer cursor.
 pub const filter_marker = "≣";
-const filter_placeholder = "search options";
+const filter_placeholder = "search";
 
 test "the composer's filter marker is one cell, as the bar it replaces is" {
     try std.testing.expectEqual(@as(usize, 1), display_width.visibleWidth(filter_marker));
