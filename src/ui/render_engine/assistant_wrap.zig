@@ -355,24 +355,43 @@ fn wrapAssistantTextFromRow(
         if (row_limit) |limit| if (row_starts.count > limit) break;
         try build_checkpoint.tick(checkpoint);
         if (!row_has_content and !literal_command and at_line_marker) {
-            if (infeasibleMarkerEnd(text, i, base_gutter, cols)) |marker_end| {
-                // The marker goes in one step, so its bytes count as work,
-                // past the first, which the loop's tick took (R2.1).
-                try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(i + 1, marker_end));
-                i = marker_end;
-                at_line_marker = false;
-                // The row draws no marker, so its text starts the row, and
-                // the blanks that start it make no row (FXC-3993). When the
-                // text there finds none, as for a tab that the row holds
-                // before a mark, the blanks that the line's start found
-                // still go, so the mark draws on no blank cell and starts
-                // no row.
-                if (col == base_gutter + 1) {
-                    const marker_drop = lineStartBlankDrop(text, .{ .index = i, .width = 0 }, col, cols, content_cols, too_wide);
-                    if (marker_drop.until > marker_drop.from) drop_blank = marker_drop;
-                }
-                continue;
-            }
+            if (try markerFit(text, i, base_gutter, cols, checkpoint)) |marker| switch (marker.fit) {
+                .with_run => {},
+                // When a mark comes among them, the line's start drops them
+                // already.
+                .without_run => if (!drop_blank.holds(marker.end)) {
+                    drop_blank = .{ .from = marker.end, .until = marker.run_end };
+                },
+                .none => {
+                    // The marker goes in one step, so its bytes count as work,
+                    // past the first, which the loop's tick took (R2.1).
+                    try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(i + 1, marker.end));
+                    i = marker.end;
+                    at_line_marker = false;
+                    // The row draws no marker, so its text starts the row, and
+                    // the blanks that start it make no row (FXC-3993). When
+                    // the text there finds none, as for a tab that the row
+                    // holds before a mark, the blanks that the line's start
+                    // found still go, so the mark draws on no blank cell and
+                    // starts no row.
+                    if (col == base_gutter + 1) {
+                        const marker_drop = lineStartBlankDrop(text, .{ .index = i, .width = 0 }, col, cols, content_cols, too_wide);
+                        if (marker_drop.until > marker_drop.from) {
+                            drop_blank = marker_drop;
+                        } else if (!drop_blank.holds(i)) {
+                            // Tabs with no mark among them keep their row
+                            // there, but when they leave the next cell no room
+                            // on it, they would make a row of only blanks. A
+                            // tab draws no cell of the line's own, so they go
+                            // (FXC-4440).
+                            const cell = cellAfterRun(text, i, col, cols);
+                            try build_checkpoint.consume(checkpoint, cell.run_end - i);
+                            if (!cell.fitsAt(cell.column, cols)) drop_blank = .{ .from = i, .until = cell.run_end };
+                        }
+                    }
+                    continue;
+                },
+            };
         }
         if (marker_text_start) |text_start| if (i >= text_start) {
             marker_text_start = null;
@@ -1343,6 +1362,39 @@ fn tabAndMarkRunEnd(text: []const u8, start: usize) usize {
     return end;
 }
 
+/// The tabs and zero-width characters at `start` (`tabAndMarkRunEnd`), the
+/// one-based column where the first cell after them lands when they start
+/// at `col`, and that cell's width. Each tab moves to its stop, and none
+/// moves past the row's last column. With no cell after them, a 1-column one
+/// stands in.
+const CellAfterRun = struct {
+    run_end: usize,
+    column: usize,
+    width: usize,
+
+    fn fitsAt(self: CellAfterRun, column: usize, cols: u16) bool {
+        return column + self.width <= @as(usize, cols) + 1;
+    }
+};
+
+fn cellAfterRun(text: []const u8, start: usize, col: usize, cols: u16) CellAfterRun {
+    var at = col;
+    var end = start;
+    var i = start;
+    while (i < text.len) {
+        if (text[i] == '\t') {
+            if (at < cols) at = display_width.nextTabStopColumn(@intCast(at), cols);
+            i += 1;
+            end = i;
+            continue;
+        }
+        const step = noCellStep(text, i) orelse break;
+        i = step.end;
+        if (step.marks) end = i;
+    }
+    return .{ .run_end = end, .column = at, .width = firstVisibleWidth(text[end..]) orelse 1 };
+}
+
 /// How many steps the scans for a rest of a line that draws no cell have
 /// taken in tests, so a test can pin how much work a wrap does without
 /// reading a clock (`RULES.md` R7.3).
@@ -1866,13 +1918,45 @@ fn leftOutMarker(text: []const u8, start: usize) ?MarkerPrefix {
     return null;
 }
 
-/// Returns the end of a row-leading footnote or definition marker that cannot
-/// fit within `cols` together with the next visible rune.
-fn infeasibleMarkerEnd(text: []const u8, start: usize, base_gutter: u16, cols: u16) ?usize {
+/// A row-leading footnote or definition marker, the end of the tabs and
+/// marks after it, and how it fits its row with the next visible rune. The
+/// tabs and marks draw no cell of the line's own, so that rune is the first
+/// cell after them (FXC-4440).
+const MarkerFit = struct {
+    end: usize,
+    run_end: usize,
+    fit: enum {
+        /// The rune fits where the tabs move it.
+        with_run,
+        /// The tabs would move the rune off the row, but it fits right after
+        /// the marker, so the tabs and marks go, as the line's start drops
+        /// them when a mark comes among them (`zeroWidthLineStartEnd`).
+        without_run,
+        /// The rune does not fit after the marker, so the row leaves the
+        /// marker out, and the marker never wraps.
+        none,
+    },
+};
+
+/// The marker at `start` (`leftOutMarker`), and how it fits within `cols`.
+/// A mark takes no column, so the text without its marks gets the same fit.
+/// The scan of the tabs and marks counts as work (R2.1).
+fn markerFit(
+    text: []const u8,
+    start: usize,
+    base_gutter: u16,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !?MarkerFit {
     const marker = leftOutMarker(text, start) orelse return null;
-    const next_width = firstVisibleWidth(text[marker.end..]) orelse 1;
-    if (@as(usize, base_gutter) + marker.indent + next_width <= cols) return null;
-    return marker.end;
+    const marker_end_col = @as(usize, base_gutter) + marker.indent + 1;
+    const cell = cellAfterRun(text, marker.end, marker_end_col, cols);
+    try build_checkpoint.consume(checkpoint, cell.run_end - marker.end);
+    return .{
+        .end = marker.end,
+        .run_end = cell.run_end,
+        .fit = if (cell.fitsAt(cell.column, cols)) .with_run else if (cell.fitsAt(marker_end_col, cols)) .without_run else .none,
+    };
 }
 
 /// How the orphan rule wrapped at a space that did not fit.
@@ -5636,6 +5720,136 @@ test "a line whose marker does not fit makes no row of only the zero-width chara
     }) |case| {
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
         try expectMarksCase(case);
+    }
+}
+
+// From #6164's deep review (FXC-4440): the check that leaves out a footnote or
+// definition marker measured the tab after it as one column, so the marker
+// stayed, and the wide letter after the tab wrapped, which left the marker
+// alone on its row. A tab that draws spaces after the marker pushed the
+// letter off the row too, and a left-out marker's tabs drew a row of only
+// blanks. Now the tabs go when they would push the letter off the row, as
+// the line's start drops them when a mark comes among them, and the marker
+// goes too only when the letter does not fit right after it.
+test "a footnote or definition marker that the tabs after it would leave alone on its row keeps its letter" {
+    const link = "\x1b]8;;https://f.example\x1b\\";
+    const unlink = "\x1b]8;;\x1b\\";
+    for ([_]MarksCase{
+        // The review's three cases at 7 columns: with no tab the marker is
+        // left out, and so it is with a tab, which goes with it.
+        .{ .text = "\x1b[2m[1] \x1b[22m" ++ link ++ "\u{4e16}" ++ unlink, .cols = 7, .want = "  " ++ link ++ "\u{4e16}" ++ unlink },
+        .{ .text = "\x1b[2m[1] \x1b[22m" ++ link ++ "\t\u{4e16}" ++ unlink, .cols = 7, .want = "  " ++ link ++ "\u{4e16}" ++ unlink },
+        .{ .text = "\x1b[2m[1] \x1b[22m\u{200b}\t\u{4e16}abc", .cols = 7, .want = "  \u{4e16}abc" },
+        // The letter fits right after the marker, so the tab goes and the
+        // marker stays, with a mark or without.
+        .{ .text = "\x1b[2m[1] \x1b[22m\u{200b}\t\u{4e16}abc", .cols = 8, .want = "  \x1b[2m[1] \x1b[22m\u{4e16}\n      ab\n      c" },
+        .{ .text = "\x1b[2m[1] \x1b[22m\t\u{4e16}abc", .cols = 8, .want = "  \x1b[2m[1] \x1b[22m\u{4e16}\n      ab\n      c" },
+        .{ .text = "\x1b[2m[1] \x1b[22m\t\u{4e16}abc", .cols = 9, .want = "  \x1b[2m[1] \x1b[22m\u{4e16}a\n      bc" },
+        .{ .text = "\x1b[2m  \x1b[22m\t\u{4e16}abc", .cols = 7, .want = "  \x1b[2m  \x1b[22m\u{4e16}a\n    bc" },
+        // The letter fits after the tab's spaces, so the tab stays.
+        .{ .text = "\x1b[2m[1] \x1b[22m\t\u{4e16}abc", .cols = 10, .want = "  \x1b[2m[1] \x1b[22m  \u{4e16}\n      abc" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        try expectMarksCase(case);
+    }
+
+    // Each first row holds a cell of the line's text, after the marker when
+    // the row keeps it, from the width where a row's text has 2 columns. The
+    // marks make no row that the text without them does not have.
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var markless: std.ArrayList(u8) = .empty;
+    defer markless.deinit(alloc);
+    const Run = struct { bytes: []const u8, markless: []const u8 };
+    for ([_][]const u8{ "\x1b[2m[1] \x1b[22m", "\x1b[2m[12] \x1b[22m", "\x1b[2m  \x1b[22m" }) |marker| {
+        for ([_]Run{
+            .{ .bytes = "", .markless = "" },
+            .{ .bytes = "\t", .markless = "\t" },
+            .{ .bytes = "\t\t", .markless = "\t\t" },
+            .{ .bytes = "\u{200b}\t", .markless = "\t" },
+            .{ .bytes = "\t\u{301}", .markless = "\t" },
+            .{ .bytes = "\u{200b}  \u{302}", .markless = "  " },
+            .{ .bytes = link ++ "\t", .markless = link ++ "\t" },
+            .{ .bytes = "\t" ++ link, .markless = "\t" ++ link },
+        }) |run| for ([_][]const u8{ "\u{4e16}", "x" }) |letter| {
+            text.clearRetainingCapacity();
+            markless.clearRetainingCapacity();
+            for ([_]*std.ArrayList(u8){ &text, &markless }, [_][]const u8{ run.bytes, run.markless }) |line, run_bytes| {
+                try line.appendSlice(alloc, marker);
+                try line.appendSlice(alloc, run_bytes);
+                try line.appendSlice(alloc, letter);
+                try line.appendSlice(alloc, "abc");
+            }
+            var cols: u16 = 2;
+            while (cols <= 24) : (cols += 1) for ([_]bool{ false, true }) |transcript| {
+                if (transcript and cols < 4) continue;
+                const out = if (transcript)
+                    try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null)
+                else
+                    try wrapAssistantText(alloc, text.items, cols);
+                defer alloc.free(out);
+                const markless_out = if (transcript)
+                    try wrapTranscriptAssistantTextInterruptible(alloc, markless.items, cols, null)
+                else
+                    try wrapAssistantText(alloc, markless.items, cols);
+                defer alloc.free(markless_out);
+                errdefer std.debug.print("{s} at {d} columns: {f} wraps as {f}, and without its marks as {f}\n", .{ if (transcript) "transcript" else "prose", cols, std.zig.fmtString(text.items), std.zig.fmtString(out), std.zig.fmtString(markless_out) });
+                try std.testing.expect(std.mem.count(u8, out, "\n") <= std.mem.count(u8, markless_out, "\n"));
+                // A space is a cell of the line's own: the marker's row can
+                // hold it alone, and a mark after it marks it.
+                if (std.mem.findScalar(u8, run.bytes, ' ') != null) continue;
+                const first_row = out[0 .. std.mem.findScalar(u8, out, '\n') orelse out.len];
+                var visible: std.ArrayList(u8) = .empty;
+                defer visible.deinit(alloc);
+                var at: usize = 0;
+                while (at < first_row.len) {
+                    if (first_row[at] == 0x1b) {
+                        at = @max(display_width.ansiSequenceEnd(first_row, at), at + 1);
+                        continue;
+                    }
+                    try visible.append(alloc, first_row[at]);
+                    at += 1;
+                }
+                const cells = if (std.mem.find(u8, visible.items, "]")) |end| visible.items[end + 1 ..] else visible.items;
+                try std.testing.expect(std.mem.trim(u8, cells, " ").len > 0);
+                try expectNoMarkOnRowBlanks(out, cols);
+            };
+        };
+    }
+}
+
+// FXC-4440: the check that leaves out a line's marker reads the tabs and
+// marks after it, and a left-out marker's text reads them again, so each
+// read counts as work (R2.1), and a key pressed stops the wrap after it.
+test "a pending key stops a prose wrap after one read of a long run of tabs after a footnote marker" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        fn pending(context: *anyopaque) bool {
+            _ = context;
+            return true;
+        }
+    };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var context: u8 = 0;
+    // The letter fits after the run, which keeps the marker, and the read
+    // of the run takes more than the checkpoint's work between two polls.
+    // Or it does not fit even right after the marker, which leaves the
+    // marker out, and the run takes less, so only its second read, for the
+    // marker's text, ends that work.
+    for ([_]struct { letter: []const u8, tabs: usize, cols: u16 }{
+        .{ .letter = "x", .tabs = 3 * 4096, .cols = 20 },
+        .{ .letter = "\u{4e16}", .tabs = 3000, .cols = 7 },
+    }) |case| {
+        text.clearRetainingCapacity();
+        try text.appendSlice(alloc, "\x1b[2m[1] \x1b[22m");
+        try text.appendNTimes(alloc, '\t', case.tabs);
+        try text.appendSlice(alloc, case.letter);
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+        const steps_before = test_wrap_steps;
+        try std.testing.expectError(error.InputPending, wrapTranscriptAssistantTextInterruptible(alloc, text.items, case.cols, &checkpoint));
+        try std.testing.expectEqual(@as(usize, 1), test_wrap_steps - steps_before);
     }
 }
 
