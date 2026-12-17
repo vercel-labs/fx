@@ -71,6 +71,10 @@ pub const NetworkCall = struct {
     /// (`types.classifyProviderCompletion`); null for a call that returned
     /// no reply, which `status` and `error` describe.
     disposition: ?types.ProviderCompletionDisposition = null,
+    /// How the gateway classed the provider's error, such as `non_retryable`,
+    /// which decides whether fx sends the request again; null when the reply
+    /// carried no provider error.
+    failure_cause: ?types.ProviderFailureCause = null,
     /// Steering cancelled the call and the turn went on with it
     /// (`markReplacedBySteering`): the call was replaced, not failed.
     replaced_by_steering: bool = false,

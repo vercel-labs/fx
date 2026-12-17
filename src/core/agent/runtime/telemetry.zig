@@ -64,6 +64,8 @@ pub const GatewayCallFacts = struct {
     /// How the reply classifies (`types.classifyProviderCompletion`), or null
     /// for a call that returned no reply.
     disposition: ?types.ProviderCompletionDisposition = null,
+    /// How the gateway classed the provider's error (`NetworkCall.failure_cause`).
+    failure_cause: ?types.ProviderFailureCause = null,
 };
 
 pub fn recordGatewayCallMetricWithDiagnostics(
@@ -95,6 +97,7 @@ pub fn recordGatewayCallMetricWithDiagnostics(
         .chat = ctx.chat,
         .try_number = ctx.try_number,
         .disposition = facts.disposition,
+        .failure_cause = facts.failure_cause,
     };
     call.setModel(model);
     if (provider.len > 0) call.setProvider(provider);

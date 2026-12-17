@@ -2128,6 +2128,11 @@ pub const ModelCallRecord = struct {
     finish: ?[]const u8 = null,
     /// The failure kind's name for a failed call.
     failure: ?[]const u8 = null,
+    /// Beside `failure`: what the provider said, masked and cut to one line
+    /// of `validModelCallText`, such as `cyber_policy: This content was
+    /// flagged...`. Null when the provider said nothing, and in records an
+    /// older fx saved.
+    failure_detail: ?[]const u8 = null,
     retry_after_s: ?u32 = null,
     /// For a failed call shown live: the try fx sends the request again as,
     /// on its own. Null when fx does not send it again by itself, so the
@@ -2184,13 +2189,15 @@ pub fn validModelCallText(text: []const u8) bool {
     return validCallRecordText(text, model_call_text_max_bytes);
 }
 
-/// `record` without a `retry_cause` or `resent_cause` that is not
-/// `validModelCallText`. Those words only name a failure for Ctrl+O, so
-/// unsafe ones are left out and the line names the failure instead; the
-/// record and its tries are kept. Borrows `record`'s strings and frees
-/// nothing.
-pub fn withShowableRetryCauses(record: ModelCallRecord) ModelCallRecord {
+/// `record` without a `failure_detail`, `retry_cause`, or `resent_cause`
+/// that is not `validModelCallText`. Those words only describe a failure, so
+/// unsafe ones are left out and `failure` names it instead; the record and
+/// its tries are kept. Borrows `record`'s strings and frees nothing.
+pub fn withShowableFailureWords(record: ModelCallRecord) ModelCallRecord {
     var kept = record;
+    if (kept.failure_detail) |text| if (!validModelCallText(text)) {
+        kept.failure_detail = null;
+    };
     if (kept.retry_cause) |text| if (!validModelCallText(text)) {
         kept.retry_cause = null;
     };
@@ -2248,6 +2255,8 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     errdefer if (copy.finish) |text| alloc.free(text);
     copy.failure = try dupeOptionalText(alloc, record.failure);
     errdefer if (copy.failure) |text| alloc.free(text);
+    copy.failure_detail = try dupeOptionalText(alloc, record.failure_detail);
+    errdefer if (copy.failure_detail) |text| alloc.free(text);
     copy.retry_cause = try dupeOptionalText(alloc, record.retry_cause);
     errdefer if (copy.retry_cause) |text| alloc.free(text);
     copy.resent_cause = try dupeOptionalText(alloc, record.resent_cause);
@@ -2261,7 +2270,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.failure_detail, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| alloc.free(value);
     }
 }

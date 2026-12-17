@@ -17409,6 +17409,41 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 30_000);
 
+  test("a provider's refusal is saved on the failed call's record in the provider's words", async () => {
+    const root = createFixtureRoot("provider-refusal-saved");
+    const tracePath = join(root.root, "trace.log");
+    const gateway = startGateway(() =>
+      sse(
+        `data: ${JSON.stringify({ type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } })}\n\n` +
+          'data: {"type":"finish","finishReason":{"unified":"error"}}\n\n' +
+          "data: [DONE]\n\n",
+      )
+    );
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "Review this code."], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      });
+      expect(result.code).toBe(1);
+      expect(gateway.requestCount()).toBe(1);
+      const lines = parseCompleteJsonlLines<{ type?: string; data?: Record<string, unknown> }>(
+        readFileSync(join(sessionDir(root.home, onlySessionId(root.home)), "log.jsonl"), "utf8"),
+      );
+      const calls = lines.filter((line) => line.type === "model_call").map((line) => line.data!);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.outcome).toBe("failed");
+      expect(calls[0]!.failure).toBe("provider_error");
+      const detail = calls[0]!.failure_detail as string;
+      expect(detail.startsWith(`cyber_policy: ${CYBER_POLICY_REFUSAL.slice(0, 40)}`)).toBe(true);
+      expect(Buffer.byteLength(detail)).toBeLessThanOrEqual(256);
+      expect(detail).not.toContain("fake-gateway-lifecycle-key");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   test("a non-retryable error code without a finish ends fx ask after one request", async () => {
     const root = createFixtureRoot("invalid-request-no-finish");
     const tracePath = join(root.root, "trace.log");
