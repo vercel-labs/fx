@@ -110,9 +110,8 @@
 (*   launch resumes it (tests/tla/recovery/HeadlessClose.tla CloseResumes).*)
 (* - ChildrenStopped: once fx ended after a KeyExit, no child it started  *)
 (*   still runs (tests/tla/recovery/HeadlessClose.tla ChildrenStopped).   *)
-(* - LineClean: the line "Stopping fx" that a slow exit shows where the    *)
-(*   footer was is never written after the last words, and no end leaves  *)
-(*   it on the screen: every end erases it before its last words.         *)
+(* - LineClean: an exit never writes a temporary status line, even when  *)
+(*   it takes longer than the old timer's grace period.                  *)
 (* - LastWords: once fx ended after its exit began, it said the exit's     *)
 (*   last words in full, the resume line of the instance the person quit  *)
 (*   from included, on every end: main's own, a cut, a close signal after *)
@@ -156,10 +155,8 @@ Designs == {"current", "a", "b", "c"}
 \* close_during_exit (the closer cuts an exit that a close on its own thread
 \* took, as when `close_taken` was a signal's number), and
 \* finish_claims_first (finishExit from `open` claims the end before its save).
-\* The stopping line's defects: line_after_words (the closer's timer writes
-\* the line without the check that the last words were taken, so it can land
-\* after the resume line) and end_keeps_line (an end writes its last words
-\* without erasing the line).
+\* Only the two planted defects can write a temporary line. One leaves it
+\* on the screen during shutdown; the other writes it after the final words.
 Bugs == {"none", "no_tty", "int_uninstall", "no_once", "cancel", "no_guard", "early_uninstall", "minimal_handler",
          "no_deadline", "cut_skips_save", "two_enders", "main_gives_up", "late_signal_ends", "no_closer",
          "begin_before_words", "main_only_intent", "close_during_exit", "finish_claims_first",
@@ -216,10 +213,8 @@ VARIABLES
     said,        \* what fx said as it ended: "none", "full", "no_resume",
                  \* or "nothing"
     hstage,      \* the steps of a close on its own thread: "none", "save", "end"
-    line,        \* the line "Stopping fx" where the footer was: "none",
-                 \* "firing" (the timer decided to write it), "shown",
-                 \* "erased", or "late" (written after the last words)
-    taken        \* an end took the last words (`app_lifecycle.takeExitLines`)
+    line,        \* a planted defect wrote a temporary exit status
+    taken        \* an end took the last words (`app_lifecycle.claimExitLines`)
 
 lastVars == <<inExit, holder, words, said, hstage, line, taken>>
 
@@ -254,9 +249,6 @@ TimedOn == TRUE
 Deadline == 5
 Handover == 3
 CutTime == 4
-\* The grace after which a still-running exit shows its line
-\* (`wait.wait_grace_ms`, 300 ms): the first tick at or after it.
-LineTime == 2
 MaxClock == Deadline + 1
 
 \* Main waits on another thread, a hook, or a revocation: each wait ends
@@ -300,12 +292,9 @@ Say(w) == IF w = "none" THEN "nothing" ELSE w
 \* outside it, nothing of an exit.
 CloseSays == IF inExit /\ ~taken THEN Say(words) ELSE said
 
-\* An end takes the last words, under the exit screen's lock: from then on
-\* the timer writes no line, and the end erases a line that is shown before
-\* its words (end_keeps_line skips the erase).
-TakeWords ==
-    /\ taken' = TRUE
-    /\ line' = IF line = "shown" /\ Bug # "end_keeps_line" THEN "erased" ELSE line
+\* Only one writer claims the final lines, even if a signal races main.
+TakeWords == /\ taken' = TRUE
+             /\ UNCHANGED line
 
 -----------------------------------------------------------------------------
 (* Initial state and types.                                                *)
@@ -324,7 +313,7 @@ Init ==
     /\ worker = "none" /\ turn = "none" /\ kids = "none" /\ blocked = FALSE
     /\ saved = FALSE /\ sessOpen = TRUE /\ cstage = "none"
     /\ inExit = FALSE /\ holder = "none" /\ words = "none" /\ said = "none"
-    /\ hstage = "none" /\ line = "none" /\ taken = FALSE
+    /\ hstage = "none" /\ line = FALSE /\ taken = FALSE
 
 TypeOK ==
     /\ phase \in {"setup", "run", "shut", "errshut", "exit", "ended"}
@@ -355,7 +344,7 @@ TypeOK ==
     /\ words \in {"none", "full", "no_resume"}
     /\ said \in {"none", "full", "no_resume", "nothing"}
     /\ hstage \in {"none", "save", "end"}
-    /\ line \in {"none", "firing", "shown", "erased", "late"} /\ taken \in BOOLEAN
+    /\ line \in BOOLEAN /\ taken \in BOOLEAN
 
 -----------------------------------------------------------------------------
 (* Startup. The current design runs raw mode before its handlers exist (the *)
@@ -850,8 +839,7 @@ Claimed ==
                    sessOpen, cstage, lastVars>>
 
 \* Main takes the last words and says its own: its close names the session
-\* of the instance that holds the resume request. Then it still runs until
-\* MainEnd, so a late timer can come between the two.
+\* of the instance that holds the resume request.
 MainWords ==
     /\ Design = "c" /\ phase = "exit" /\ stage = "c_end"
     /\ stage' = "c_said"
@@ -869,30 +857,14 @@ MainEnd ==
                    clock, exitOn, claim, enders, worker, turn, kids, blocked,
                    saved, sessOpen, cstage, lastVars>>
 
-\* The closer's timer, past the grace of a still-running exit whose terminal
-\* is back. It runs only while the exit runs on main (`closer.exitStillRuns`):
-\* a cut runs on the closer thread itself, and a close or a claimed exit
-\* writes its words next. Its check and its write are two steps, so an end
-\* can take the last words between them.
-LineFire ==
-    /\ Design = "c" /\ phase = "exit" /\ exitOn /\ closerUp /\ clock >= LineTime
+\* Reintroduce the old status output while the terminal belongs to the
+\* shell, either during shutdown or after the resume command.
+WriteTemporaryLine ==
+    /\ Design = "c" /\ phase = "exit" /\ exitOn /\ ~line
     /\ tty = "cooked" /\ screen = "normal"
-    /\ stage \notin {"c_words", "c_begin", "c_release"}
-    /\ claim \in {"running", "finishing"} /\ cstage = "none" /\ line = "none"
-    /\ line' = "firing"
-    /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, stage, endCause,
-                   clock, exitOn, claim, enders, worker, turn, kids, blocked,
-                   saved, sessOpen, cstage, inExit, holder, words, said, hstage,
-                   taken>>
-
-\* The write, under the exit screen's lock: the line only while no end took
-\* the last words (`app_lifecycle.showStoppingLine`); line_after_words skips
-\* that check and writes it after them.
-LineWrite ==
-    /\ Design = "c" /\ phase = "exit" /\ line = "firing"
-    /\ line' = CASE ~taken -> "shown"
-                  [] Bug = "line_after_words" -> "late"
-                  [] OTHER -> "none"
+    /\ \/ Bug = "end_keeps_line" /\ ~taken /\ clock >= 2
+       \/ Bug = "line_after_words" /\ taken
+    /\ line' = TRUE
     /\ UNCHANGED <<fixed, phase, tty, screen, req, rec, closeSig, stage, endCause,
                    clock, exitOn, claim, enders, worker, turn, kids, blocked,
                    saved, sessOpen, cstage, inExit, holder, words, said, hstage,
@@ -1062,7 +1034,7 @@ Next ==
     \/ MainRelease \/ MainWait \/ MainCutExit \/ MainCommit \/ MainClose
     \/ MainBlock \/ MainUnblock \/ MainAuth \/ MainHooks
     \/ MainKeep \/ MainBegin \/ MainSkipBegin
-    \/ FinishStart \/ MainSave \/ Claimed \/ MainWords \/ MainEnd \/ LineFire \/ LineWrite
+    \/ FinishStart \/ MainSave \/ Claimed \/ MainWords \/ MainEnd \/ WriteTemporaryLine
     \/ ClaimClose \/ ClaimCloseSave \/ ClaimCloseEnd
     \/ Watchdog \/ CutSave \/ CutEnd
     \/ \E s \in Sigs : SignalCut(s) \/ SignalAfterClaim(s) \/ LateSignalEnds(s)
@@ -1108,12 +1080,5 @@ ChildrenStopped == (phase = "ended" /\ (exitOn \/ inExit)) => kids # "running"
 \* The exit's last words, in full, on every end once the exit began.
 LastWords == (phase = "ended" /\ exitOn /\ inExit) => said = "full"
 
-\* The stopping line is never written after the last words, and no end
-\* leaves it on the screen. The line needs no width here: fx writes only a
-\* form narrower than the terminal, or none (`ui_render.stoppingLineForm`),
-\* with the cursor back on its first column, and the erase clears from there
-\* to the end of the screen. That clears every row a pane narrowed later
-\* rewraps it onto, and never a row above it.
-LineClean == /\ line # "late"
-             /\ (phase = "ended" => line # "shown")
+LineClean == ~line
 =============================================================================

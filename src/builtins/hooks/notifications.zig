@@ -155,19 +155,20 @@ fn Runtime(comptime App: type) type {
             return app.notifications.maxEnabled();
         }
 
-        /// A run of turns, and the subagents they started, ends with one cue
-        /// once the whole run on screen is done, whichever of its agents the
-        /// person looks at.
+        /// A run of turns, and the subagents and active monitors they started,
+        /// ends with one cue once the whole run on screen is done, whichever
+        /// of its agents the person looks at.
         fn turnEndHeld(app: *App) bool {
             if (app.pacer.hasPending()) return true;
             if (comptime !@hasDecl(App, "runWorkGoing")) return false;
             return app.runWorkGoing();
         }
 
-        /// While any monitor still runs, fx goes on with the run when its
-        /// next event comes, so a turn that answered only monitors' events
-        /// ends without a cue. Once the last monitor has stopped, the turn of
-        /// its last event plays one.
+        /// While the run on screen still has an active non-reminder monitor,
+        /// fx goes on with the run when its next event comes, so a turn that
+        /// answered only monitors' events ends without a cue. Once the run's
+        /// last active monitor has stopped, the turn of its last event plays
+        /// one.
         fn monitorKeepsRunGoing(app: *App, notification: Notification) bool {
             if (notification.kind != .turn_end or !notification.monitor_events_only) return false;
             if (comptime !@hasDecl(App, "monitorsRunning")) return false;
@@ -455,4 +456,66 @@ test "max gate requires both sound on and max selected" {
     // Sound off suppresses max even if the flag lingers.
     state.setPreferences(.{ .turn_end = false, .attention_required = false, .max = true });
     try std.testing.expect(!state.maxEnabled());
+}
+
+test "monitor activity: active run monitors hold turn-end cues, drop monitor-only cues, and keep attention immediate" {
+    const FakeApp = struct {
+        notifications: State = .{},
+        pacer: struct {
+            pending: bool = false,
+            pub fn hasPending(self: *const @This()) bool {
+                return self.pending;
+            }
+        } = .{},
+        shell: struct {
+            render_requests: struct {
+                notified: usize = 0,
+                pub fn request(self: *@This(), comptime reason: anytype) void {
+                    if (reason == .notification) self.notified += 1;
+                }
+            } = .{},
+        } = .{},
+        run_monitors_active: bool = false,
+        run_work_going: bool = false,
+
+        pub fn monitorsRunning(self: *@This()) bool {
+            return self.run_monitors_active;
+        }
+
+        pub fn runWorkGoing(self: *@This()) bool {
+            return self.run_work_going or self.run_monitors_active;
+        }
+    };
+
+    const RT = Runtime(FakeApp);
+    var app: FakeApp = .{ .run_monitors_active = true };
+    app.notifications.setPreferences(.{ .turn_end = true, .attention_required = true });
+
+    // A user turn that started a live monitor holds its turn-end cue instead of playing early.
+    RT.queue(&app, .{ .kind = .turn_end, .cue = .success, .monitor_events_only = false });
+    try std.testing.expectEqual(@as(usize, 0), app.shell.render_requests.notified);
+    try std.testing.expect(app.notifications.presentationFinished());
+
+    // An intermediate monitor-event turn while the run's monitor still runs drops its cue.
+    RT.queue(&app, .{ .kind = .turn_end, .cue = .success, .monitor_events_only = true });
+    try std.testing.expectEqual(@as(usize, 0), app.shell.render_requests.notified);
+
+    // Attention-required cues stay immediate even while monitoring.
+    RT.queue(&app, .{ .kind = .attention_required });
+    try std.testing.expectEqual(@as(usize, 1), app.shell.render_requests.notified);
+    const attention = app.notifications.takeReady(true);
+    try std.testing.expectEqual(@as(usize, 1), attention.attention_required);
+    try std.testing.expectEqual(@as(usize, 0), attention.turn_end_success);
+
+    // Once the last active monitor stops, the held cue releases as a single run-end cue.
+    app.run_monitors_active = false;
+    RT.presentationFinished(&app);
+    try std.testing.expectEqual(@as(usize, 2), app.shell.render_requests.notified);
+    const done = app.notifications.takeReady(false);
+    try std.testing.expectEqual(@as(usize, 1), done.turn_end_success);
+
+    // With no active non-reminder watch (such as reminder-only), cues play immediately.
+    RT.queue(&app, .{ .kind = .turn_end, .cue = .success, .monitor_events_only = true });
+    try std.testing.expectEqual(@as(usize, 3), app.shell.render_requests.notified);
+    try std.testing.expectEqual(@as(usize, 1), app.notifications.takeReady(false).turn_end_success);
 }

@@ -1010,6 +1010,10 @@ class ScanTests(unittest.TestCase):
                     "        const detail = self.toolDetailPtr(id) orelse return;\n"
                     "        detail.x = 2;\n"
                     "    }\n"
+                    "    fn sealFullToolGroup(self: *T, id: u32) void {\n"
+                    "        const detail = self.toolDetailPtr(id) orelse return;\n"
+                    "        detail.compact_sealed_group = id;\n"
+                    "    }\n"
                     "};\n"
                     'test "t" {\n'
                     "    try runtime.notebook.entries.append(alloc, entry);\n"

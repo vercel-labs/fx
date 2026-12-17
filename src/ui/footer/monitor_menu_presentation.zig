@@ -1,14 +1,14 @@
 //! Draws the inline `/monitor` menu using fx's shared `menu_frame` and `row_text`
-//! primitives: a titled single-line list of running monitors, an empty state
-//! inside the menu, and a detail screen with full wrapped command/prompt and a
-//! stop action.
+//! primitives: active/recent lists and a scrollable detail view.
 
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
+const mem_utils = @import("../../core/shared/mem_utils.zig");
 const menu = @import("../../core/monitor/menu.zig");
 const monitor = @import("../../core/monitor/monitor.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const vt_emulator = @import("../../core/terminal/engine.zig");
 const menu_frame = @import("menu_frame.zig");
 const row_text = @import("row_text.zig");
 const ui_render = @import("../render.zig");
@@ -16,30 +16,46 @@ const ui_render = @import("../render.zig");
 const Allocator = std.mem.Allocator;
 const Row = std.ArrayList(u8);
 
-/// Title row and blank row below it.
 const title_rows: u16 = 2;
 /// Maximum inline rows the monitor menu reserves before the terminal's own cap.
-pub const max_inline_rows: u16 = 14;
+pub const max_inline_rows: u16 = 18;
 const row_indent: usize = 2;
-/// Where detail fact values start after `kind`, `every`, `until`, `events`, `log`.
-const fact_col: usize = 12;
+const row_indent_spaces = text_utils.repeat(" ", row_indent);
+/// Where detail fact values start after `kind`, `state`, `warning`, `started`, `every`, `last`, `until`, `events`, `log`.
+const fact_col: usize = 11;
+
+fn bodyCols(width: u16) usize {
+    return @max(@as(usize, width) -| (row_indent + 1), 1);
+}
 
 pub const Projection = struct {
     state: menu.State = .{},
     filter: []const u8 = "",
 
     pub fn active(self: Projection) bool {
-        return self.state.active;
+        return monitor.supported and self.state.active;
     }
 
-    fn filtered(self: Projection, buf: *[monitor.max_monitors]menu.Row) []const menu.Row {
-        return menu.filterRows(self.state.rows, self.filter, buf);
+    fn filtered(self: Projection, buf: *[monitor.max_menu_rows]menu.Row) []const menu.Row {
+        return menu.filterTabRows(self.state.rows, self.state.tab, self.filter, buf);
     }
+};
+
+pub const DetailViewport = struct {
+    total_lines: usize = 0,
+    visible_lines: usize = 0,
+    max_scroll: usize = 0,
+    scroll: usize = 0,
+    action_line_start: ?usize = null,
+    selected_action_line: ?usize = null,
+    selected_action_visible: bool = false,
+    feedback_first_line: ?usize = null,
 };
 
 const ListCellCtx = struct {
     rows: []const menu.Row,
     label_cap: usize,
+    now_ms: i64,
 };
 
 fn maxLabelWidth(width: u16) usize {
@@ -54,14 +70,12 @@ fn listCell(ctx_ptr: *const anyopaque, item: usize, column: usize, buf: []u8) []
     return switch (column) {
         0 => row.id,
         1 => fitLabelCell(buf, row.label, ctx.label_cap),
-        2 => menu.formatSummary(buf, row),
+        2 => menu.formatListSummary(buf, row, ctx.now_ms),
         3 => menu.kindLabel(row.kind),
         else => "",
     };
 }
 
-/// Flattens, escapes, and ellipsizes a label cell through `row_text` so an
-/// overlong label ends with `…` and never starves the summary column (`break-ui`).
 fn fitLabelCell(buf: []u8, label: []const u8, max_cols: usize) []const u8 {
     var scratch: [16 * 1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
@@ -74,14 +88,36 @@ fn fitLabelCell(buf: []u8, label: []const u8, max_cols: usize) []const u8 {
     return buf[0..len];
 }
 
-fn listSpec(p: Projection, title: []const u8, cell_ctx: *const ListCellCtx) menu_frame.Spec {
+fn listSpec(p: *const Projection, title_buf: *[48]u8, cell_ctx: *const ListCellCtx) menu_frame.Spec {
+    const prefix = switch (p.state.tab) {
+        .active => "Monitors",
+        .recent => "Recent monitors",
+    };
+    const title = if (cell_ctx.rows.len == 0)
+        prefix
+    else
+        fmt_rt.bufPrint(title_buf, "{s} {d}", .{ prefix, cell_ctx.rows.len }) catch prefix;
     const has_filter = std.mem.trim(u8, p.filter, " \t\r\n").len > 0;
+    const show_tabs = p.state.hasRecentRows() or p.state.tab == .recent;
+    const active_tab: ?[]const u8 = if (show_tabs) switch (p.state.tab) {
+        .active => "Active",
+        .recent => "Recent",
+    } else null;
+    const empty_message = switch (p.state.tab) {
+        .active => if (has_filter) "No matching monitors." else "No monitors are running.",
+        .recent => if (has_filter) "No matching ended monitors." else "No recently ended monitors.",
+    };
+    const empty_hint = if (p.state.tab == .active and !has_filter and p.state.hasRecentRows())
+        "Press Tab to view recent ended monitors."
+    else
+        "";
     const cap: u16 = if (cell_ctx.rows.len == 0)
-        1
+        (if (empty_hint.len > 0) 2 else 1)
     else
         @intCast(@min(cell_ctx.rows.len, menu.max_list_rows));
     return .{
         .title = title,
+        .active_tab = active_tab,
         .ctx = cell_ctx,
         .item_count = cell_ctx.rows.len,
         .column_count = 4,
@@ -90,54 +126,166 @@ fn listSpec(p: Projection, title: []const u8, cell_ctx: *const ListCellCtx) menu
         .selected = p.state.selected,
         .window_start = p.state.window_start,
         .list_cap = cap,
-        .empty_message = if (has_filter) "No matching monitors." else "No monitors are running.",
+        .empty_message = empty_message,
+        .empty_hint = empty_hint,
     };
-}
-
-fn formatListTitle(buf: *[32]u8, total: usize) []const u8 {
-    if (total == 0) return "Monitors";
-    return std.mem.print(buf, "Monitors {d}", .{total}) catch "Monitors";
 }
 
 const DetailLine = union(enum) {
     blank,
-    fact: struct { label: []const u8, value: []const u8 },
-    section: []const u8,
+    fact: struct {
+        label: []const u8,
+        value: []const u8,
+        warning: bool = false,
+        middle_ellipsize: bool = false,
+    },
+    dim_line: []const u8,
     body_line: []const u8,
-    stop_action: []const u8,
+    feedback_line: struct { text: []const u8, is_error: bool },
 };
 
-fn buildDetailLines(arena: Allocator, r: menu.Row, width: u16) ![]const DetailLine {
-    var lines: std.ArrayList(DetailLine) = .empty;
-    try lines.append(arena, .{ .fact = .{ .label = "kind", .value = menu.kindLabel(r.kind) } });
-    if (r.every) |every| {
-        if (every.len > 0) try lines.append(arena, .{ .fact = .{ .label = "every", .value = every } });
-    }
-    if (r.until) |until| {
-        if (until.len > 0) try lines.append(arena, .{ .fact = .{ .label = "until", .value = until } });
-    }
-    const events_text = try fmt_rt.allocPrint(arena, "{d}/{d}", .{ r.events_emitted, monitor.max_events });
-    try lines.append(arena, .{ .fact = .{ .label = "events", .value = events_text } });
-    if (r.log_path) |path| {
-        if (path.len > 0) try lines.append(arena, .{ .fact = .{ .label = "log", .value = path } });
-    }
-    try lines.append(arena, .blank);
-    try lines.append(arena, .{ .section = if (r.kind == .reminder) "prompt" else "command" });
+const BuiltDetail = struct {
+    body_lines: []const DetailLine,
+    feedback_lines: []const DetailLine,
+    actions: []const menu.Action = &.{},
+};
 
-    const body_cols = @max(@as(usize, width) -| (row_indent + 1), 1);
-    const wrapped = try wrapTerminalSafeText(arena, r.body, body_cols);
-    for (wrapped) |line| {
-        try lines.append(arena, .{ .body_line = line });
-    }
-    try lines.append(arena, .blank);
-    try lines.append(arena, .{ .stop_action = r.id });
-    return lines.items;
+noinline fn appendDetailLine(lines: *std.ArrayList(DetailLine), arena: Allocator, line: DetailLine) Allocator.Error!void {
+    try lines.append(arena, line);
 }
 
-/// Encodes untrusted text (escaping ESC/control bytes while keeping explicit
-/// line breaks) and wraps each line strictly to `cols` terminal columns without
-/// splitting a grapheme or an escape sequence like `\x1b`.
-fn wrapTerminalSafeText(arena: Allocator, text: []const u8, cols: usize) ![]const []const u8 {
+noinline fn appendFact(lines: *std.ArrayList(DetailLine), arena: Allocator, label: []const u8, value: []const u8, warning: bool) Allocator.Error!void {
+    try appendDetailLine(lines, arena, .{ .fact = .{ .label = label, .value = value, .warning = warning } });
+}
+
+noinline fn appendFactDupe(lines: *std.ArrayList(DetailLine), arena: Allocator, label: []const u8, value: []const u8, warning: bool) Allocator.Error!void {
+    const owned = try arena.dupe(u8, value);
+    try appendFact(lines, arena, label, owned, warning);
+}
+
+fn appendWrappedBody(lines: *std.ArrayList(DetailLine), arena: Allocator, text: []const u8, cols: usize) Allocator.Error!void {
+    const wrapped = try wrapTerminalSafeText(arena, text, cols);
+    for (wrapped) |line| try appendDetailLine(lines, arena, .{ .body_line = line });
+}
+
+fn appendWrappedFeedback(lines: *std.ArrayList(DetailLine), arena: Allocator, text: []const u8, cols: usize, is_error: bool) Allocator.Error!void {
+    const wrapped = try wrapTerminalSafeText(arena, text, cols);
+    for (wrapped) |line| try appendDetailLine(lines, arena, .{ .feedback_line = .{ .text = line, .is_error = is_error } });
+}
+
+fn buildDetail(arena: Allocator, p: *const Projection, r: *const menu.Row, width: u16) Allocator.Error!BuiltDetail {
+    var body: std.ArrayList(DetailLine) = .empty;
+    const compact = width <= 44;
+    const now_ms = p.state.now_ms;
+
+    const status_suffix = switch (r.status) {
+        .running => if (r.run_active) "running (check active)" else "running",
+        .stopping => "stopping",
+        .paused => "paused",
+        .ended => "ended",
+    };
+    const kind_value = try fmt_rt.allocPrint(arena, "{s} · {s}", .{ menu.kindLabel(r.kind), status_suffix });
+    try appendFact(&body, arena, "kind", kind_value, false);
+
+    switch (r.status) {
+        .ended => {
+            var reason_buf: [128]u8 = undefined;
+            try appendFactDupe(&body, arena, "reason", menu.formatStopReason(&reason_buf, r.*), false);
+        },
+        .paused => {
+            if (r.stop_detail) |reason| {
+                if (!std.mem.eql(u8, reason, "paused")) try appendFact(&body, arena, "reason", reason, false);
+            }
+        },
+        .stopping => {
+            if (r.stop_detail) |detail| {
+                if (detail.len > 0) try appendFact(&body, arena, "error", detail, false);
+            }
+        },
+        .running => {
+            const live_state = menu.effectiveLiveState(r.*);
+            const state_value = if (r.kind == .reminder)
+                menu.liveStateLabel(live_state)
+            else
+                try fmt_rt.allocPrint(arena, "{s} · {s}", .{ menu.liveStateLabel(live_state), menu.kindLabel(r.kind) });
+            try appendFact(&body, arena, "state", state_value, false);
+
+            var warn_buf: [96]u8 = undefined;
+            const warn_text = menu.formatWarning(&warn_buf, r.*, compact);
+            if (warn_text.len > 0) try appendFactDupe(&body, arena, "warning", warn_text, true);
+        },
+    }
+
+    if (r.started_at_ms > 0) {
+        var started_buf: [64]u8 = undefined;
+        const started_text = menu.formatStarted(&started_buf, r.started_at_ms, now_ms);
+        if (started_text.len > 0) try appendFactDupe(&body, arena, "started", started_text, false);
+    }
+
+    var cd_buf: [40]u8 = undefined;
+    const countdown_text: []const u8 = if (r.status == .running) blk: {
+        const next_ms = r.next_run_ms orelse break :blk "";
+        break :blk menu.formatCountdown(&cd_buf, next_ms, now_ms);
+    } else "";
+    const every = r.every orelse "";
+    if (every.len > 0) {
+        const every_value = if (countdown_text.len > 0)
+            try fmt_rt.allocPrint(arena, "{s} · next {s}", .{ every, countdown_text })
+        else
+            every;
+        try appendFact(&body, arena, "every", every_value, false);
+    } else if (countdown_text.len > 0) {
+        try appendFactDupe(&body, arena, "next", countdown_text, false);
+    }
+
+    if (r.status == .running or r.last_check_ms != null) {
+        var last_buf: [96]u8 = undefined;
+        const last_text = menu.formatLastCheck(&last_buf, r.*, now_ms, compact);
+        const last_warn = r.status == .running and (r.last_timed_out or (r.last_exit_code != null and r.last_exit_code.? != 0));
+        try appendFactDupe(&body, arena, "last", last_text, last_warn);
+    }
+
+    if (r.until) |until| {
+        if (until.len > 0) try appendFact(&body, arena, "until", until, false);
+    }
+
+    const remaining = menu.remainingEvents(r.events_emitted);
+    const events_text = try fmt_rt.allocPrint(arena, "{d}/{d} ({d} left)", .{ r.events_emitted, monitor.max_events, remaining });
+    try appendFact(&body, arena, "events", events_text, r.status == .running and remaining <= monitor.low_events_warning_remaining);
+
+    if (r.log_path) |path| {
+        if (path.len > 0) {
+            try appendDetailLine(&body, arena, .{ .fact = .{ .label = "log", .value = path, .middle_ellipsize = true } });
+        }
+    }
+
+    try appendDetailLine(&body, arena, .{ .dim_line = if (r.kind == .reminder) "prompt" else "command" });
+
+    const body_cols = bodyCols(width);
+    try appendWrappedBody(&body, arena, r.body, body_cols);
+
+    if (r.latest_output) |latest| {
+        if (latest.len > 0) {
+            try appendDetailLine(&body, arena, .blank);
+            try appendDetailLine(&body, arena, .{ .dim_line = "latest output" });
+            try appendWrappedBody(&body, arena, latest, body_cols);
+        }
+    }
+
+    var feedback: std.ArrayList(DetailLine) = .empty;
+    if (p.state.feedback) |fb| {
+        if (fb.len > 0) try appendWrappedFeedback(&feedback, arena, fb, body_cols, p.state.feedback_is_error);
+    }
+
+    var out: BuiltDetail = .{
+        .body_lines = body.items,
+        .feedback_lines = feedback.items,
+    };
+    out.actions = menu.actionsFor(r.*);
+    return out;
+}
+
+fn wrapTerminalSafeText(arena: Allocator, text: []const u8, cols: usize) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var raw_lines = std.mem.splitScalar(u8, text, '\n');
     while (raw_lines.next()) |raw_line| {
@@ -178,50 +326,247 @@ fn escapeStartBefore(text: []const u8, cut: usize) usize {
     return cut;
 }
 
-pub fn detailLineCount(alloc: Allocator, r: menu.Row, width: u16) !usize {
-    var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer arena_state.deinit();
-    return (try buildDetailLines(arena_state.allocator(), r, width)).len;
+const DetailLayout = struct {
+    row_count: u16 = 0,
+    header: u16 = 0,
+    visible_body: usize = 0,
+    spacer: bool = false,
+    pin_feedback: bool = false,
+    feedback_slot: usize = 0,
+    action_slot: usize = 0,
+    show_all_actions: bool = false,
+    scrollable_total: usize = 0,
+    max_scroll: usize = 0,
+    scroll: usize = 0,
+    selected_action_visible: bool = false,
+};
+
+fn detailTotalContentRows(built: *const BuiltDetail) usize {
+    const spacer: usize = if (built.actions.len > 0 and built.feedback_lines.len == 0) 1 else 0;
+    return built.body_lines.len + spacer + built.feedback_lines.len + built.actions.len;
 }
 
-pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, row_budget: u16) !u16 {
+/// The smallest detail has one line of context and one selected action.
+pub fn detailActionsFit(row_budget: u16) bool {
+    return row_budget >= 2;
+}
+
+fn layoutDetail(built: *const BuiltDetail, row: *const menu.Row, selected_action: ?menu.Action, detail_scroll: usize, row_budget: u16) DetailLayout {
+    if (row_budget == 0) return .{};
+    const total_content = detailTotalContentRows(built);
+    const row_count: u16 = @intCast(@min(@as(usize, row_budget), @as(usize, title_rows) + total_content));
+    // Full 2-row header (title + blank) at >= 4 rows; compact 1-row title at 3 rows;
+    // at 2 rows (80x12), skip header so 1 readable content/feedback line + 1 pinned action fit.
+    const header: u16 = if (row_count >= title_rows + 2)
+        title_rows
+    else if (row_count == title_rows + 1)
+        1
+    else
+        0;
+    const content_rows: usize = @as(usize, row_count - header);
+
+    // Reserve at least one visible selected action whenever >= 2 content rows fit
+    // (1 readable content/feedback line + 1 action row). At <= 1 row, no action fits.
+    const can_show_actions = detailActionsFit(row_count) and built.actions.len > 0;
+    const pin_feedback = built.feedback_lines.len > 0 and content_rows >= built.feedback_lines.len + 5;
+    const feedback_slot: usize = if (pin_feedback) built.feedback_lines.len else 0;
+    const scrollable_total: usize = built.body_lines.len + (if (pin_feedback) @as(usize, 0) else built.feedback_lines.len);
+    const remaining_after_fb: usize = content_rows -| feedback_slot;
+    // On a short screen, pin just the selection rather than hide the
+    // end of the command to make room for extra controls.
+    const show_all_actions = can_show_actions and (total_content <= content_rows or row_count >= max_inline_rows);
+    const action_slot: usize = if (!can_show_actions or remaining_after_fb == 0)
+        0
+    else if (show_all_actions)
+        built.actions.len
+    else
+        1;
+    const body_area: usize = remaining_after_fb -| action_slot;
+    const spacer = action_slot > 0 and feedback_slot == 0 and scrollable_total + 1 <= body_area;
+    const visible_body: usize = body_area -| @intFromBool(spacer);
+    const max_scroll = scrollable_total -| visible_body;
+    const scroll = @min(detail_scroll, max_scroll);
+    const selected_action_visible = action_slot > 0 and menu.actionIndex(row.*, selected_action) != null;
+
+    return .{
+        .row_count = row_count,
+        .header = header,
+        .visible_body = visible_body,
+        .spacer = spacer,
+        .pin_feedback = pin_feedback,
+        .feedback_slot = feedback_slot,
+        .action_slot = action_slot,
+        .show_all_actions = show_all_actions,
+        .scrollable_total = scrollable_total,
+        .max_scroll = max_scroll,
+        .scroll = scroll,
+        .selected_action_visible = selected_action_visible,
+    };
+}
+
+pub fn inspectDetailViewport(alloc: Allocator, p: Projection, width: u16, row_budget: u16) Allocator.Error!DetailViewport {
+    if (!p.active() or p.state.screen != .detail or width == 0 or row_budget == 0) return .{};
+    const r = p.state.openRow() orelse return .{};
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer mem_utils.deinit_arena(arena_state);
+    const built = try buildDetail(arena_state.allocator(), &p, &r, width);
+    const lay = layoutDetail(&built, &r, p.state.selected_action, p.state.detail_scroll, row_budget);
+    return .{
+        .total_lines = lay.scrollable_total,
+        .visible_lines = lay.visible_body,
+        .max_scroll = lay.max_scroll,
+        .scroll = lay.scroll,
+        .action_line_start = if (lay.action_slot > 0) lay.scrollable_total else null,
+        .selected_action_line = if (lay.selected_action_visible) lay.scrollable_total else null,
+        .selected_action_visible = lay.selected_action_visible,
+        .feedback_first_line = if (built.feedback_lines.len > 0)
+            (if (lay.pin_feedback) lay.scrollable_total else @as(usize, 0))
+        else
+            null,
+    };
+}
+
+/// Steps detail action selection and fact scrolling symmetrically: Down moves
+/// through actions first (starting by explicitly selecting actions[0] after a
+/// stale-selection reset) and then scrolls facts to the bottom; Up reverses
+/// scroll back to 0 and then steps back through actions.
+pub fn stepDetailNavigation(
+    alloc: Allocator,
+    state: *menu.State,
+    filter: []const u8,
+    width: u16,
+    row_budget: u16,
+    delta: i32,
+) Allocator.Error!bool {
+    if (!state.active or state.screen != .detail or delta == 0) return false;
+    const r = state.openRow() orelse {
+        if (delta < 0) state.detail_scroll -|= @intCast(-delta) else state.detail_scroll +|= @intCast(delta);
+        return true;
+    };
+    const vp = try inspectDetailViewport(alloc, .{ .state = state.*, .filter = filter }, width, row_budget);
+    state.detail_scroll = vp.scroll;
+    const actions = menu.actionsFor(r);
+    if (actions.len == 0) state.selected_action = null;
+
+    if (delta > 0) {
+        var remaining: usize = @intCast(delta);
+        if (actions.len > 0) {
+            if (state.selected_action == null) {
+                state.selected_action = actions[0];
+                remaining -|= 1;
+            }
+            if (remaining > 0) {
+                const cur_idx = menu.actionIndex(r, state.selected_action) orelse 0;
+                const room = (actions.len - 1) -| cur_idx;
+                const take = @min(remaining, room);
+                state.selected_action = actions[cur_idx + take];
+                remaining -= take;
+            }
+        }
+        if (remaining > 0) {
+            state.detail_scroll = @min(vp.max_scroll, vp.scroll +| remaining);
+        }
+        return true;
+    }
+
+    var remaining: usize = @intCast(-delta);
+    if (vp.scroll > 0) {
+        const take = @min(remaining, vp.scroll);
+        state.detail_scroll = vp.scroll - take;
+        remaining -= take;
+    }
+    if (remaining > 0 and actions.len > 0) {
+        if (state.selected_action) |sel| {
+            const cur_idx = menu.actionIndex(r, sel) orelse 0;
+            state.selected_action = actions[cur_idx -| remaining];
+        }
+    }
+    return true;
+}
+
+/// Ensures newly set feedback is immediately visible: on tall screens feedback
+/// stays pinned above actions; on short screens (such as 80x12) where feedback
+/// is prepended to the scrollable body, resets scroll to 0 so line 0 shows.
+pub fn scrollDetailToFeedback(
+    alloc: Allocator,
+    state: *menu.State,
+    filter: []const u8,
+    width: u16,
+    row_budget: u16,
+) Allocator.Error!void {
+    const vp = try inspectDetailViewport(alloc, .{ .state = state.*, .filter = filter }, width, row_budget);
+    if (vp.feedback_first_line) |fb_line| {
+        if (fb_line == 0) state.detail_scroll = 0;
+    }
+}
+
+pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, row_budget: u16) Allocator.Error!u16 {
     if (!p.active() or row_budget == 0) return 0;
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer mem_utils.deinit_arena(arena_state);
+    const arena = arena_state.allocator();
     switch (p.state.screen) {
         .list => {
-            var buf: [monitor.max_monitors]menu.Row = undefined;
+            var buf: [monitor.max_menu_rows]menu.Row = undefined;
             const rows = p.filtered(&buf);
-            var title_buf: [32]u8 = undefined;
-            const cell_ctx = ListCellCtx{ .rows = rows, .label_cap = maxLabelWidth(width) };
-            const spec = listSpec(p, formatListTitle(&title_buf, rows.len), &cell_ctx);
+            var title_buf: [48]u8 = undefined;
+            const cell_ctx = ListCellCtx{ .rows = rows, .label_cap = maxLabelWidth(width), .now_ms = p.state.now_ms };
+            const spec = listSpec(&p, &title_buf, &cell_ctx);
             return menu_frame.layout(spec, row_budget).row_count;
         },
         .detail => {
             const r = p.state.openRow() orelse return @min(row_budget, title_rows + 1);
-            const lines = try detailLineCount(alloc, r, width);
-            const total = @as(usize, title_rows) + lines;
+            const built = try buildDetail(arena, &p, &r, width);
+            const total = @as(usize, title_rows) + detailTotalContentRows(&built);
             return @intCast(@min(@as(usize, row_budget), total));
         },
     }
 }
 
-pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) ![]Row {
+noinline fn deinitRows(alloc: Allocator, rows: []Row, made: u16) void {
+    for (rows[0..made]) |*r| mem_utils.deinitList(alloc, r);
+    mem_utils.free(alloc, rows);
+}
+
+noinline fn fillHeaderRows(alloc: Allocator, out: []Row, made: *u16, header: u16, title: []const u8, width: u16) Allocator.Error!void {
+    if (header >= 1 and made.* < out.len) {
+        out[made.*] = try menu_frame.composeTitleRow(alloc, title, null, width);
+        made.* += 1;
+    }
+    if (header >= 2 and made.* < out.len) {
+        out[made.*] = .empty;
+        made.* += 1;
+    }
+}
+
+noinline fn fillUnavailableRows(alloc: Allocator, out: []Row, made: *u16, width: u16) Allocator.Error!void {
+    while (made.* < out.len) : (made.* += 1) {
+        out[made.*] = switch (made.*) {
+            0 => try menu_frame.composeTitleRow(alloc, "Monitor", null, width),
+            2 => try menu_frame.composeMessageRow(alloc, "This monitor is no longer available.", width),
+            else => .empty,
+        };
+    }
+}
+
+pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) Allocator.Error![]Row {
     const out = try alloc.alloc(Row, row_count);
     var made: u16 = 0;
-    errdefer {
-        for (out[0..made]) |*r| r.deinit(alloc);
-        alloc.free(out);
-    }
+    errdefer deinitRows(alloc, out, made);
     if (!p.active() or width == 0 or row_count == 0) {
         while (made < row_count) : (made += 1) out[made] = .empty;
         return out;
     }
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer mem_utils.deinit_arena(arena_state);
+    const arena = arena_state.allocator();
     switch (p.state.screen) {
         .list => {
-            var buf: [monitor.max_monitors]menu.Row = undefined;
+            var buf: [monitor.max_menu_rows]menu.Row = undefined;
             const rows = p.filtered(&buf);
-            var title_buf: [32]u8 = undefined;
-            const cell_ctx = ListCellCtx{ .rows = rows, .label_cap = maxLabelWidth(width) };
-            const spec = listSpec(p, formatListTitle(&title_buf, rows.len), &cell_ctx);
+            var title_buf: [48]u8 = undefined;
+            const cell_ctx = ListCellCtx{ .rows = rows, .label_cap = maxLabelWidth(width), .now_ms = p.state.now_ms };
+            const spec = listSpec(&p, &title_buf, &cell_ctx);
             const prepared = menu_frame.prepare(spec, width, row_count);
             while (made < row_count) : (made += 1) {
                 out[made] = try menu_frame.composePreparedRow(alloc, spec, prepared, made);
@@ -229,93 +574,166 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
             return out;
         },
         .detail => {
-            var arena_state: std.heap.ArenaAllocator = .init(alloc);
-            defer arena_state.deinit();
-            const arena = arena_state.allocator();
             const r = p.state.openRow() orelse {
-                while (made < row_count) : (made += 1) {
-                    out[made] = switch (made) {
-                        0 => try menu_frame.composeTitleRow(alloc, "Monitor", null, width),
-                        1 => .empty,
-                        2 => try menu_frame.composeMessageRow(alloc, "This monitor is no longer running.", width),
-                        else => .empty,
-                    };
-                }
+                try fillUnavailableRows(alloc, out, &made, width);
                 return out;
             };
             const title = try fmt_rt.allocPrint(arena, "{s} · {s}", .{ r.id, r.label });
-            const lines = try buildDetailLines(arena, r, width);
-            const show_header = row_count > title_rows;
-            const header: u16 = if (show_header) title_rows else 0;
-            const visible = @as(usize, row_count - header);
-            const max_scroll = lines.len -| visible;
-            const scroll = @min(p.state.detail_scroll, max_scroll);
+            const built = try buildDetail(arena, &p, &r, width);
+            const lay = layoutDetail(&built, &r, p.state.selected_action, p.state.detail_scroll, row_count);
+            const actions_start_row: usize = @as(usize, row_count) -| lay.action_slot;
+            const feedback_start_row: usize = actions_start_row -| lay.feedback_slot;
+            try fillHeaderRows(alloc, out, &made, lay.header, title, width);
             while (made < row_count) : (made += 1) {
-                if (show_header and made == 0) {
-                    out[made] = try menu_frame.composeTitleRow(alloc, title, null, width);
+                const row_idx: usize = made;
+                if (lay.action_slot > 0 and row_idx >= actions_start_row) {
+                    const act = if (lay.show_all_actions)
+                        built.actions[row_idx - actions_start_row]
+                    else if (menu.actionIndex(r, p.state.selected_action) != null)
+                        p.state.selected_action.?
+                    else
+                        built.actions[0];
+                    out[made] = try composeActionRow(alloc, arena, act, r.id, r.run_active, p.state.selected_action == act, width);
                     continue;
                 }
-                if (show_header and made == 1) {
+                if (lay.feedback_slot > 0 and row_idx >= feedback_start_row) {
+                    out[made] = try composeDetailLine(alloc, built.feedback_lines[row_idx - feedback_start_row], width);
+                    continue;
+                }
+                const rel: usize = @as(usize, made - lay.header);
+                const line_idx = lay.scroll + rel;
+                if (rel >= lay.visible_body or line_idx >= lay.scrollable_total) {
                     out[made] = .empty;
                     continue;
                 }
-                const line_idx = scroll + (made - header);
-                if (line_idx >= lines.len) {
-                    out[made] = .empty;
-                    continue;
-                }
-                out[made] = try composeDetailLine(alloc, arena, lines[line_idx], width);
+                const fb_prefix: usize = if (lay.pin_feedback) 0 else built.feedback_lines.len;
+                const line = if (line_idx < fb_prefix)
+                    built.feedback_lines[line_idx]
+                else
+                    built.body_lines[line_idx - fb_prefix];
+                out[made] = try composeDetailLine(alloc, line, width);
             }
             return out;
         },
     }
 }
 
-fn composeDetailLine(alloc: Allocator, arena: Allocator, line: DetailLine, width: u16) !Row {
+fn actionAnnotation(arena: Allocator, act: menu.Action, id: []const u8, run_active: bool) Allocator.Error![]const u8 {
+    return switch (act) {
+        .stop => fmt_rt.allocPrint(arena, "/monitor stop {s}", .{id}),
+        .pause => "stops active run",
+        .@"resume" => "needs permission",
+        .check_now => if (run_active) "run in progress" else "keeps next due",
+    };
+}
+
+noinline fn appendBytes(alloc: Allocator, row: *Row, bytes: []const u8) Allocator.Error!void {
+    if (bytes.len == 0) return;
+    try row.appendSlice(alloc, bytes);
+}
+
+fn appendStyledPrefix(alloc: Allocator, row: *Row, style: []const u8, text: []const u8, width: u16) Allocator.Error!void {
     const budget = @as(usize, width) -| 1;
     const indent = if (budget > row_indent) row_indent else 0;
-    const room = budget -| indent;
+    try appendBytes(alloc, row, style);
+    try appendBytes(alloc, row, row_indent_spaces[0..indent]);
+    try row_text.appendSingleLineEllipsized(alloc, row, text, budget -| indent);
+}
+
+fn composeStyledLine(alloc: Allocator, style: []const u8, text: []const u8, width: u16) Allocator.Error!Row {
+    var row: Row = .empty;
+    errdefer mem_utils.deinitList(alloc, &row);
+    try appendStyledPrefix(alloc, &row, style, text, width);
+    if (style.len > 0) try appendBytes(alloc, &row, ui_render.reset_style);
+    return row;
+}
+
+fn composeActionRow(
+    alloc: Allocator,
+    arena: Allocator,
+    act: menu.Action,
+    id: []const u8,
+    run_active: bool,
+    selected: bool,
+    width: u16,
+) Allocator.Error!Row {
+    var row: Row = .empty;
+    errdefer mem_utils.deinitList(alloc, &row);
+    const style = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
+    try appendStyledPrefix(alloc, &row, style, act.label(), width);
+    if (width >= 56) {
+        const cmd_col: usize = 22;
+        try row_text.appendSpacesToColumn(alloc, &row, cmd_col);
+        try appendBytes(alloc, &row, ui_render.reset_style);
+        try appendBytes(alloc, &row, ui_render.dim_style);
+        const annotation = try actionAnnotation(arena, act, id, run_active);
+        try row_text.appendTerminalSafeSingleLine(alloc, &row, annotation, (@as(usize, width) -| 1) -| cmd_col);
+    }
+    try appendBytes(alloc, &row, ui_render.reset_style);
+    return row;
+}
+
+fn composeMiddleEllipsizedFactRow(alloc: Allocator, label: []const u8, value: []const u8, width: u16, style: []const u8) Allocator.Error!Row {
+    var row: Row = .empty;
+    errdefer mem_utils.deinitList(alloc, &row);
+    try appendBytes(alloc, &row, ui_render.dim_style);
+    if (width > 4) try appendBytes(alloc, &row, row_indent_spaces);
+    const col = @min(fact_col, width);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, label, col -| row_indent);
+    try row_text.appendSpacesToColumn(alloc, &row, col);
+    try appendBytes(alloc, &row, ui_render.reset_style);
+    try appendBytes(alloc, &row, style);
+    try row_text.appendTerminalSafeSingleLineMiddleEllipsized(alloc, &row, value, @as(usize, width) -| col);
+    try appendBytes(alloc, &row, ui_render.reset_style);
+    return row;
+}
+
+fn composeDetailLine(alloc: Allocator, line: DetailLine, width: u16) Allocator.Error!Row {
     switch (line) {
         .blank => return .empty,
         .fact => |f| {
-            // Leave the last cell empty so a fact row never wraps.
             const safe_width: u16 = if (width > 1) width - 1 else width;
-            return row_text.composeFactRow(alloc, f.label, f.value, safe_width, fact_col, "", row_indent);
-        },
-        .section => |label| return menu_frame.composeMessageRowAt(alloc, label, width, row_indent),
-        .body_line => |text| {
-            var row: Row = .empty;
-            errdefer row.deinit(alloc);
-            try row.appendNTimes(alloc, ' ', indent);
-            try row_text.appendSingleLineEllipsized(alloc, &row, text, room);
-            return row;
-        },
-        .stop_action => |id| {
-            var row: Row = .empty;
-            errdefer row.deinit(alloc);
-            try row.appendSlice(alloc, ui_render.selected_completion_style);
-            try row.appendNTimes(alloc, ' ', indent);
-            try row_text.appendSingleLineEllipsized(alloc, &row, "Stop monitor", room);
-            if (width >= 56) {
-                const cmd_col: usize = 20;
-                try row_text.appendSpacesToColumn(alloc, &row, cmd_col);
-                try row.appendSlice(alloc, ui_render.reset_style);
-                try row.appendSlice(alloc, ui_render.dim_style);
-                const typed = try fmt_rt.allocPrint(arena, "/monitor stop {s}", .{id});
-                try row_text.appendTerminalSafeSingleLine(alloc, &row, typed, budget -| cmd_col);
+            const style = if (f.warning) ui_render.warning_style else "";
+            if (f.middle_ellipsize) {
+                return composeMiddleEllipsizedFactRow(alloc, f.label, f.value, safe_width, style);
             }
-            try row.appendSlice(alloc, ui_render.reset_style);
-            return row;
+            return row_text.composeFactRow(alloc, f.label, f.value, safe_width, fact_col, style, row_indent);
         },
+        .dim_line => |text| return menu_frame.composeMessageRow(alloc, text, width),
+        .body_line => |text| return composeStyledLine(alloc, "", text, width),
+        .feedback_line => |fb| return composeStyledLine(alloc, if (fb.is_error) ui_render.selected_completion_style else ui_render.dim_style, fb.text, width),
     }
 }
 
 pub fn hintVariants(p: Projection) []const []const u8 {
+    if (comptime !monitor.supported) return &.{};
     return switch (p.state.screen) {
         .list => blk: {
-            var buf: [monitor.max_monitors]menu.Row = undefined;
-            const rows = p.filtered(&buf);
-            if (rows.len == 0) break :blk &.{"esc close"};
+            var first: [1]menu.Row = undefined;
+            const has_rows = menu.filterTabRows(p.state.rows, p.state.tab, p.filter, &first).len > 0;
+            const show_tabs = p.state.hasRecentRows() or p.state.tab == .recent;
+            if (!has_rows) {
+                if (show_tabs) {
+                    break :blk if (p.state.tab == .active)
+                        &.{ "tab recent     esc close", "tab  esc" }
+                    else
+                        &.{ "tab active     esc close", "tab  esc" };
+                }
+                break :blk &.{"esc close"};
+            }
+            if (show_tabs) {
+                break :blk if (p.state.tab == .active) &.{
+                    "↑↓ navigate     enter open     tab recent     esc close",
+                    "↑↓ move  enter open  tab  esc",
+                    "enter open  tab  esc",
+                    "enter esc",
+                } else &.{
+                    "↑↓ navigate     enter open     tab active     esc close",
+                    "↑↓ move  enter open  tab  esc",
+                    "enter open  tab  esc",
+                    "enter esc",
+                };
+            }
             break :blk &.{
                 "↑↓ navigate     enter open     esc close",
                 "↑↓ move  enter open  esc",
@@ -323,11 +741,30 @@ pub fn hintVariants(p: Projection) []const []const u8 {
                 "enter esc",
             };
         },
-        .detail => &.{
-            "↑↓ scroll     enter stop monitor     esc back",
-            "enter stop monitor  esc back",
-            "enter stop  esc back",
-            "enter esc",
+        .detail => blk: {
+            const open_row = p.state.openRow();
+            const has_actions = if (open_row) |row| menu.hasActions(row) else false;
+            const can_run = has_actions and
+                p.state.selected_action != null and
+                p.state.detail_action_visible and
+                menu.actionIndex(open_row.?, p.state.selected_action) != null;
+            if (!can_run) {
+                break :blk if (!has_actions or !p.state.detail_action_visible) &.{
+                    "↑↓ scroll     esc back",
+                    "↑↓ scroll  esc back",
+                    "esc back",
+                } else &.{
+                    "↑↓ scroll / select     esc back",
+                    "↑↓ scroll  esc back",
+                    "esc back",
+                };
+            }
+            break :blk &.{
+                "↑↓ action     enter run     esc back",
+                "↑↓ move  enter run  esc back",
+                "enter run  esc back",
+                "enter esc",
+            };
         },
     };
 }
@@ -343,6 +780,30 @@ fn plainRowText(alloc: Allocator, ansi: []const u8) ![]u8 {
         }
         try out.append(alloc, ansi[i]);
         i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn renderToVtText(alloc: Allocator, p: Projection, width: u16, row_budget: u16) ![]u8 {
+    const count = try menuRowCount(alloc, p, width, row_budget);
+    const rows = try composeRows(alloc, p, width, count);
+    defer {
+        for (rows) |*r| r.deinit(alloc);
+        alloc.free(rows);
+    }
+    var grid = try vt_emulator.Grid.init(alloc, @max(width, 1), @max(count, 1));
+    defer grid.deinit();
+    for (rows, 0..) |r, idx| {
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(r.items) < width);
+        var pos_buf: [32]u8 = undefined;
+        try grid.feed(try std.mem.print(&pos_buf, "\x1b[{d};1H", .{idx + 1}));
+        try grid.feed(r.items);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (0..count) |idx| {
+        try grid.rowTextTrimmed(@intCast(idx + 1), &out);
+        try out.append(alloc, '\n');
     }
     return out.toOwnedSlice(alloc);
 }
@@ -429,32 +890,21 @@ test "empty state and detail view render inside the menu within terminal width" 
             .active = true,
             .screen = .detail,
             .open_id = @constCast("mon-1"),
+            .selected_action = .stop,
             .rows = @constCast(&detail_rows_data),
         },
     };
     const detail_count = try menuRowCount(alloc, detail_p, 60, 16);
     try std.testing.expect(detail_count >= 8);
-    const detail_rows = try composeRows(alloc, detail_p, 60, detail_count);
-    defer {
-        for (detail_rows) |*r| r.deinit(alloc);
-        alloc.free(detail_rows);
-    }
-    var joined: std.ArrayList(u8) = .empty;
-    defer joined.deinit(alloc);
-    for (detail_rows) |r| {
-        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(r.items) < 60);
-        const plain = try plainRowText(alloc, r.items);
-        defer alloc.free(plain);
-        try joined.appendSlice(alloc, plain);
-        try joined.append(alloc, '\n');
-    }
-    try std.testing.expect(std.mem.find(u8, joined.items, "schedule") != null);
-    try std.testing.expect(std.mem.find(u8, joined.items, "5m") != null);
-    try std.testing.expect(std.mem.find(u8, joined.items, "^MAIN GREEN$") != null);
-    try std.testing.expect(std.mem.find(u8, joined.items, "4/100") != null);
-    try std.testing.expect(std.mem.find(u8, joined.items, "mon-1.log") != null);
-    try std.testing.expect(std.mem.find(u8, joined.items, "--paginate") != null);
-    try std.testing.expect(std.mem.find(u8, joined.items, "Stop monitor") != null);
+    const joined = try renderToVtText(alloc, detail_p, 60, 16);
+    defer alloc.free(joined);
+    try std.testing.expect(std.mem.find(u8, joined, "schedule") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "5m") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "^MAIN GREEN$") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "4/100") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "mon-1.log") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "--paginate") != null);
+    try std.testing.expect(std.mem.find(u8, joined, "Stop monitor") != null);
 }
 
 test "a 200-char label ends with an ellipsis at 120 and 40 columns" {
@@ -480,7 +930,434 @@ test "a 200-char label ends with an ellipsis at 120 and 40 columns" {
         const plain = try plainRowText(alloc, rows[2].items);
         defer alloc.free(plain);
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(rows[2].items) < width);
-        // The cut label must end with an ellipsis (followed by space before summary).
         try std.testing.expect(std.mem.find(u8, plain, "aaa…  ") != null);
+    }
+}
+
+test "monitor controls: VT proof of narrow short detail scroll to both ends with pinned selected action and invisible action guard" {
+    const alloc = std.testing.allocator;
+    const long_cmd = "step1\nstep2\nstep3\nstep4\nstep5\nstep6\nstep7\nstep8\nstep9\nstep10";
+    const rows_data = [_]menu.Row{.{
+        .id = @constCast("mon-1"),
+        .label = @constCast("long job"),
+        .kind = .scheduled_command,
+        .body = @constCast(long_cmd),
+        .every = @constCast("5m"),
+        .events_emitted = 1,
+    }};
+    var state: menu.State = .{
+        .active = true,
+        .screen = .detail,
+        .open_id = @constCast("mon-1"),
+        .open_status = .running,
+        .selected_action = .stop,
+        .rows = @constCast(&rows_data),
+    };
+
+    // At 40 cols x 8 rows (6 content lines), top facts are visible at scroll 0 and one selected action stays pinned at the bottom.
+    const top_vp = try inspectDetailViewport(alloc, .{ .state = state }, 40, 8);
+    try std.testing.expect(top_vp.selected_action_visible);
+    const top_vt = try renderToVtText(alloc, .{ .state = state }, 40, 8);
+    defer alloc.free(top_vt);
+    try std.testing.expect(std.mem.find(u8, top_vt, "schedule") != null);
+    try std.testing.expect(std.mem.find(u8, top_vt, "Stop monitor") != null);
+
+    // At 40 cols x 1 row (no room for both context and action), selected_action_visible is false so Enter cannot fire blindly.
+    const tiny_vp = try inspectDetailViewport(alloc, .{ .state = state }, 40, 1);
+    try std.testing.expect(!tiny_vp.selected_action_visible);
+
+    // Step Down all the way to the bottom -> Check now becomes selected and pinned on the VT grid alongside step10.
+    for (0..40) |_| {
+        _ = try stepDetailNavigation(alloc, &state, "", 40, 8, 1);
+    }
+    const bot_vp = try inspectDetailViewport(alloc, .{ .state = state }, 40, 8);
+    try std.testing.expect(bot_vp.selected_action_visible);
+    try std.testing.expectEqual(@as(?menu.Action, .check_now), state.selected_action);
+    const bot_vt = try renderToVtText(alloc, .{ .state = state }, 40, 8);
+    defer alloc.free(bot_vt);
+    try std.testing.expect(std.mem.find(u8, bot_vt, "step10") != null);
+    try std.testing.expect(std.mem.find(u8, bot_vt, "Check now") != null);
+    try std.testing.expect(std.mem.find(u8, bot_vt, "Change interval") == null);
+
+    // Step Up all the way back to the top -> scroll reaches 0, top facts return, and Stop monitor is selected again.
+    for (0..40) |_| {
+        _ = try stepDetailNavigation(alloc, &state, "", 40, 8, -1);
+    }
+    try std.testing.expectEqual(@as(usize, 0), state.detail_scroll);
+    try std.testing.expectEqual(@as(?menu.Action, .stop), state.selected_action);
+    const back_vp = try inspectDetailViewport(alloc, .{ .state = state }, 40, 8);
+    try std.testing.expect(back_vp.selected_action_visible);
+    const back_vt = try renderToVtText(alloc, .{ .state = state }, 40, 8);
+    defer alloc.free(back_vt);
+    try std.testing.expect(std.mem.find(u8, back_vt, "schedule") != null);
+    try std.testing.expect(std.mem.find(u8, back_vt, "Stop monitor") != null);
+}
+
+test "monitor controls: presentation renders tabs, paused controls with plain permission wording, and read-only ended details within width" {
+    const alloc = std.testing.allocator;
+    const rows_data = [_]menu.Row{
+        .{
+            .id = @constCast("mon-1"),
+            .label = @constCast("health"),
+            .kind = .scheduled_command,
+            .body = @constCast("echo ok"),
+            .every = @constCast("5m"),
+            .events_emitted = 1,
+            .status = .paused,
+            .has_log_file = true,
+        },
+        .{
+            .id = @constCast("mon-2"),
+            .label = @constCast("watch"),
+            .kind = .stream,
+            .body = @constCast("tail -f log"),
+            .events_emitted = 2,
+            .status = .ended,
+            .stop_reason = .user_stopped,
+            .log_path = @constCast("/Users/example/.fx/monitors/sess-1/mon-2.log"),
+            .latest_output = @constCast("final output line"),
+            .has_log_file = true,
+        },
+    };
+
+    const recent_vt = try renderToVtText(alloc, .{
+        .state = .{ .active = true, .screen = .list, .tab = .recent, .rows = @constCast(&rows_data) },
+    }, 100, 14);
+    defer alloc.free(recent_vt);
+    try std.testing.expect(std.mem.find(u8, recent_vt, "Recent") != null);
+    try std.testing.expect(std.mem.find(u8, recent_vt, "mon-2") != null);
+    try std.testing.expect(std.mem.find(u8, recent_vt, "stopped") != null);
+
+    const paused_vt = try renderToVtText(alloc, .{
+        .state = .{
+            .active = true,
+            .screen = .detail,
+            .open_id = @constCast("mon-1"),
+            .open_status = .paused,
+            .selected_action = .@"resume",
+            .feedback = @constCast("Resuming this monitor needs a new permission check."),
+            .feedback_is_error = true,
+            .rows = @constCast(&rows_data),
+        },
+    }, 80, 16);
+    defer alloc.free(paused_vt);
+    try std.testing.expect(std.mem.find(u8, paused_vt, "Resume monitor") != null);
+    try std.testing.expect(std.mem.find(u8, paused_vt, "Stop monitor") != null);
+    try std.testing.expect(std.mem.find(u8, paused_vt, "needs permission") != null);
+    try std.testing.expect(std.mem.find(u8, paused_vt, "fresh admission") == null);
+    try std.testing.expect(std.mem.find(u8, paused_vt, "Change interval") == null);
+    try std.testing.expect(std.mem.find(u8, paused_vt, "View log") == null);
+
+    const ended_state: menu.State = .{
+        .active = true,
+        .screen = .detail,
+        .tab = .recent,
+        .open_id = @constCast("mon-2"),
+        .open_status = .ended,
+        .selected_action = null,
+        .detail_action_visible = false,
+        .rows = @constCast(&rows_data),
+    };
+    const ended_vp = try inspectDetailViewport(alloc, .{ .state = ended_state }, 80, 16);
+    try std.testing.expect(!ended_vp.selected_action_visible);
+    try std.testing.expectEqual(@as(?usize, null), ended_vp.action_line_start);
+    const ended_vt = try renderToVtText(alloc, .{ .state = ended_state }, 80, 16);
+    defer alloc.free(ended_vt);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "stopped") != null);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "mon-2.log") != null);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "final output line") != null);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "Restart") == null);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "Stop monitor") == null);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "Resume monitor") == null);
+    try std.testing.expect(std.mem.find(u8, ended_vt, "View log") == null);
+    for (hintVariants(.{ .state = ended_state })) |variant| {
+        try std.testing.expect(std.mem.find(u8, variant, "enter") == null);
+        try std.testing.expect(std.mem.find(u8, variant, "select") == null);
+    }
+}
+
+fn renderToVtGrid(alloc: Allocator, p: Projection, width: u16, row_budget: u16) !vt_emulator.Grid {
+    const count = try menuRowCount(alloc, p, width, row_budget);
+    const rows = try composeRows(alloc, p, width, count);
+    defer {
+        for (rows) |*r| r.deinit(alloc);
+        alloc.free(rows);
+    }
+    var grid = try vt_emulator.Grid.init(alloc, width, @max(count, 1));
+    errdefer grid.deinit();
+    for (rows, 0..) |r, idx| {
+        if (idx > 0) try grid.feed("\r\n");
+        try grid.feed(r.items);
+    }
+    return grid;
+}
+
+fn gridRowText(alloc: Allocator, grid: vt_emulator.Grid, row: u16) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try grid.rowTextTrimmed(row, &out);
+    return out.toOwnedSlice(alloc);
+}
+
+test "monitor details: VT grid renders live list, detail, warnings, and pinned stop across 100, 60, and 40 columns" {
+    const alloc = std.testing.allocator;
+    const now_ms: i64 = 1_765_890_125_000; // 2025-12-16 13:02:05 UTC
+    const rows_data = [_]menu.Row{
+        .{
+            .id = @constCast("mon-1"),
+            .label = @constCast("ci 日本語 café\xcc\x81 \x1b[31mcheck"),
+            .kind = .scheduled_command,
+            .live_state = .waiting,
+            .body = @constCast("gh api repos/vercel-labs/fx/commits/main --paginate && echo done"),
+            .every = @constCast("5m"),
+            .until = @constCast("^MAIN GREEN$"),
+            .events_emitted = 90,
+            .started_at_ms = now_ms - 125_000,
+            .last_check_ms = now_ms - 12_000,
+            .last_exit_code = 7,
+            .last_timed_out = true,
+            .next_run_ms = now_ms + 45_000,
+            .latest_output = @constCast("line-a\nline-b \x1b[32mgreen\x1b[0m\nline-c"),
+            .log_path = @constCast("/Users/example/very/deep/profile/path/.fx/monitors/session-12345/mon-1.log"),
+        },
+        .{
+            .id = @constCast("mon-2"),
+            .label = @constCast("daily reminder"),
+            .kind = .reminder,
+            .live_state = .reminder,
+            .body = @constCast("Check open PRs"),
+            .every = @constCast("1d"),
+            .events_emitted = 1,
+            .started_at_ms = now_ms - 60_000,
+            .next_run_ms = now_ms + 3600_000,
+        },
+    };
+
+    // 1. List view across 100, 60, and 40 columns.
+    const list_p = Projection{
+        .state = .{
+            .active = true,
+            .screen = .list,
+            .now_ms = now_ms,
+            .rows = @constCast(&rows_data),
+        },
+    };
+    for ([_]u16{ 100, 60, 40 }) |width| {
+        var grid = try renderToVtGrid(alloc, list_p, width, 12);
+        defer grid.deinit();
+        const title = try gridRowText(alloc, grid, 1);
+        defer alloc.free(title);
+        try std.testing.expectEqualStrings("Monitors 2", title);
+        const r1 = try gridRowText(alloc, grid, 3);
+        defer alloc.free(r1);
+        const r2 = try gridRowText(alloc, grid, 4);
+        defer alloc.free(r2);
+        try std.testing.expect(std.mem.find(u8, r1, "mon-1") != null);
+        try std.testing.expect(std.mem.find(u8, r2, "mon-2") != null);
+        try std.testing.expect(std.mem.findScalar(u8, r1, 0x1b) == null);
+        if (width >= 60) {
+            // Timeout warning beats failure and low_events in priority on list row.
+            try std.testing.expect(std.mem.find(u8, r1, "! timed out") != null);
+            try std.testing.expect(std.mem.find(u8, r2, "in 1h") != null);
+        }
+    }
+
+    // 2. Detail view across 100, 60, and 40 columns with scroll=0 and scroll=8:
+    //    Stop monitor stays pinned on the bottom row and log filename stays readable at 40 cols.
+    for ([_]u16{ 100, 60, 40 }) |width| {
+        for ([_]usize{ 0, 8 }) |scroll| {
+            const detail_p = Projection{
+                .state = .{
+                    .active = true,
+                    .screen = .detail,
+                    .open_id = @constCast("mon-1"),
+                    .detail_scroll = scroll,
+                    .now_ms = now_ms,
+                    .rows = @constCast(&rows_data),
+                },
+            };
+            const row_count = try menuRowCount(alloc, detail_p, width, 14);
+            var grid = try renderToVtGrid(alloc, detail_p, width, 14);
+            defer grid.deinit();
+
+            var all_text: std.ArrayList(u8) = .empty;
+            defer all_text.deinit(alloc);
+            for (1..row_count + 1) |row_1b| {
+                const line = try gridRowText(alloc, grid, @intCast(row_1b));
+                defer alloc.free(line);
+                try std.testing.expect(display_width.visibleWidth(line) < width);
+                try std.testing.expect(std.mem.findScalar(u8, line, 0x1b) == null);
+                try all_text.appendSlice(alloc, line);
+                try all_text.append(alloc, '\n');
+            }
+
+            // Bottom row is always the pinned Stop monitor action.
+            const bottom = try gridRowText(alloc, grid, row_count);
+            defer alloc.free(bottom);
+            try std.testing.expect(std.mem.find(u8, bottom, "Stop monitor") != null);
+
+            if (scroll == 0) {
+                try std.testing.expect(std.mem.find(u8, all_text.items, "waiting · schedule") != null);
+                if (width <= 44) {
+                    try std.testing.expect(std.mem.find(u8, all_text.items, "timed out · 10 left") != null);
+                } else {
+                    try std.testing.expect(std.mem.find(u8, all_text.items, "last check timed out (retrying) · 10 left") != null);
+                }
+                try std.testing.expect(std.mem.find(u8, all_text.items, "13:00:00 · 2m 5s") != null);
+                try std.testing.expect(std.mem.find(u8, all_text.items, "5m · next in 45s") != null);
+                try std.testing.expect(std.mem.find(u8, all_text.items, "90/100 (10 left)") != null);
+                try std.testing.expect(std.mem.find(u8, all_text.items, "mon-1.log") != null);
+            } else {
+                try std.testing.expect(std.mem.find(u8, all_text.items, "latest output") != null);
+                try std.testing.expect(std.mem.find(u8, all_text.items, "line-c") != null);
+                try std.testing.expect(std.mem.find(u8, all_text.items, "\\x1b") != null);
+            }
+        }
+    }
+}
+
+test "monitor details: ended monitor renders read-only stop reason, log path, and escaped preview with zero actions and full two-end scrolling" {
+    const alloc = std.testing.allocator;
+    const rows_data = [_]menu.Row{.{
+        .id = @constCast("mon-1"),
+        .label = @constCast("app-logs"),
+        .kind = .stream,
+        .body = @constCast("step1\nstep2\nstep3\nstep4\nstep5"),
+        .status = .ended,
+        .stop_reason = .command_ended,
+        .stop_detail = @constCast("exit 2"),
+        .log_path = @constCast("/Users/example/very/deep/profile/path/.fx/monitors/session-12345/mon-1.log"),
+        .latest_output = @constCast("out-1\nout-2 \x1b[31mRED\x1b[0m\nout-3\nout-4"),
+        .has_log_file = true,
+    }};
+    var state: menu.State = .{
+        .active = true,
+        .screen = .detail,
+        .tab = .recent,
+        .open_id = @constCast("mon-1"),
+        .open_status = .ended,
+        // Even if a stale action or flag is present, zero-action ended rows never expose or retain it.
+        .selected_action = .stop,
+        .detail_action_visible = true,
+        .rows = @constCast(&rows_data),
+    };
+
+    for ([_]struct { w: u16, h: u16 }{
+        .{ .w = 100, .h = 12 },
+        .{ .w = 40, .h = 8 },
+        .{ .w = 80, .h = 2 },
+        .{ .w = 80, .h = 1 },
+    }) |dim| {
+        const vp = try inspectDetailViewport(alloc, .{ .state = state }, dim.w, dim.h);
+        try std.testing.expect(!vp.selected_action_visible);
+        try std.testing.expectEqual(@as(?usize, null), vp.action_line_start);
+        try std.testing.expectEqual(@as(?usize, null), vp.selected_action_line);
+        try std.testing.expect(vp.max_scroll > 0);
+    }
+
+    for (hintVariants(.{ .state = state })) |variant| {
+        try std.testing.expect(std.mem.find(u8, variant, "enter") == null);
+        try std.testing.expect(std.mem.find(u8, variant, "select") == null);
+    }
+
+    for ([_]u16{ 100, 40 }) |width| {
+        const top_vt = try renderToVtText(alloc, .{ .state = state }, width, 8);
+        defer alloc.free(top_vt);
+        try std.testing.expect(std.mem.find(u8, top_vt, "command ended (exit 2)") != null);
+        try std.testing.expect(std.mem.find(u8, top_vt, "mon-1.log") != null);
+        try std.testing.expect(std.mem.find(u8, top_vt, "Stop monitor") == null);
+        try std.testing.expect(std.mem.find(u8, top_vt, "Pause monitor") == null);
+        try std.testing.expect(std.mem.find(u8, top_vt, "Resume monitor") == null);
+        try std.testing.expect(std.mem.find(u8, top_vt, "Check now") == null);
+    }
+
+    // Scrolling Down clears any stale selected_action and reaches the escaped preview tail.
+    for (0..30) |_| {
+        _ = try stepDetailNavigation(alloc, &state, "", 40, 8, 1);
+    }
+    try std.testing.expectEqual(@as(?menu.Action, null), state.selected_action);
+    try std.testing.expect(state.detail_scroll > 0);
+    const bot_vt = try renderToVtText(alloc, .{ .state = state }, 40, 8);
+    defer alloc.free(bot_vt);
+    try std.testing.expect(std.mem.find(u8, bot_vt, "latest output") != null);
+    try std.testing.expect(std.mem.find(u8, bot_vt, "\\x1b") != null);
+    try std.testing.expect(std.mem.find(u8, bot_vt, "out-4") != null);
+    try std.testing.expect(std.mem.findScalar(u8, bot_vt, 0x1b) == null);
+
+    // At 80x2 (row_budget == 2), both rows carry scrollable content with no action slot reserved.
+    const short_vp = try inspectDetailViewport(alloc, .{ .state = state }, 80, 2);
+    try std.testing.expectEqual(@as(usize, 2), short_vp.visible_lines);
+    try std.testing.expect(!short_vp.selected_action_visible);
+    for (0..30) |_| {
+        _ = try stepDetailNavigation(alloc, &state, "", 80, 2, 1);
+    }
+    const short_bot = try renderToVtText(alloc, .{ .state = state }, 80, 2);
+    defer alloc.free(short_bot);
+    try std.testing.expect(std.mem.find(u8, short_bot, "out-3") != null);
+    try std.testing.expect(std.mem.find(u8, short_bot, "out-4") != null);
+
+    // Stepping Up returns to scroll 0 with top facts visible and selected_action still null.
+    for (0..30) |_| {
+        _ = try stepDetailNavigation(alloc, &state, "", 40, 8, -1);
+    }
+    try std.testing.expectEqual(@as(usize, 0), state.detail_scroll);
+    try std.testing.expectEqual(@as(?menu.Action, null), state.selected_action);
+    const back_vt = try renderToVtText(alloc, .{ .state = state }, 40, 8);
+    defer alloc.free(back_vt);
+    try std.testing.expect(std.mem.find(u8, back_vt, "command ended (exit 2)") != null);
+}
+
+test "short monitor: 80x12 detail with feedback keeps one visible selected action pinned, feedback readable, and drops enter hint when row_budget <= 1" {
+    const alloc = std.testing.allocator;
+    const rows_data = [_]menu.Row{.{
+        .id = @constCast("mon-1"),
+        .label = @constCast("health check"),
+        .kind = .scheduled_command,
+        .body = @constCast("echo ok"),
+        .every = @constCast("5m"),
+        .events_emitted = 1,
+        .has_log_file = true,
+    }};
+    var state: menu.State = .{
+        .active = true,
+        .screen = .detail,
+        .open_id = @constCast("mon-1"),
+        .open_status = .running,
+        .selected_action = .pause,
+        .feedback = @constCast("A check for mon-1 is already running in the background. Wait for the current check to finish, then try again."),
+        .feedback_is_error = true,
+        .rows = @constCast(&rows_data),
+    };
+
+    // 80x12 gives inlinePickerRowBudgetCapped(12, 0, 0, 18) == 2 rows.
+    const vp2 = try inspectDetailViewport(alloc, .{ .state = state }, 80, 2);
+    try std.testing.expect(vp2.selected_action_visible);
+    const vt2 = try renderToVtText(alloc, .{ .state = state }, 80, 2);
+    defer alloc.free(vt2);
+    try std.testing.expect(std.mem.find(u8, vt2, "A check for mon-1 is already running") != null);
+    try std.testing.expect(std.mem.find(u8, vt2, "Pause monitor") != null);
+
+    // Stepping Down past the last action keeps one action pinned and scrolls the rest of feedback into view.
+    for (0..2) |_| {
+        _ = try stepDetailNavigation(alloc, &state, "", 80, 2, 1);
+    }
+    try std.testing.expectEqual(@as(?menu.Action, .check_now), state.selected_action);
+    try std.testing.expect(state.detail_scroll > 0);
+    const vt2_scrolled = try renderToVtText(alloc, .{ .state = state }, 80, 2);
+    defer alloc.free(vt2_scrolled);
+    try std.testing.expect(std.mem.find(u8, vt2_scrolled, "then try again.") != null);
+    try std.testing.expect(std.mem.find(u8, vt2_scrolled, "Check now") != null);
+
+    // Newly shown feedback on a short screen scrolls back to line 0.
+    try scrollDetailToFeedback(alloc, &state, "", 80, 2);
+    try std.testing.expectEqual(@as(usize, 0), state.detail_scroll);
+
+    // At row_budget == 1 (80x11 or smaller), truly no action fits alongside context; hint must not advertise Enter.
+    const vp1 = try inspectDetailViewport(alloc, .{ .state = state }, 80, 1);
+    try std.testing.expect(!vp1.selected_action_visible);
+    var tiny_state = state;
+    tiny_state.detail_action_visible = vp1.selected_action_visible;
+    for (hintVariants(.{ .state = tiny_state })) |variant| {
+        try std.testing.expect(std.mem.find(u8, variant, "enter") == null);
     }
 }

@@ -6170,7 +6170,7 @@ test "gateway_system_prompt: explain tool work and meaningful progress on both h
         try expectContains(prompt, "Before the first tool call, always send one short update stating the goal and next step.");
         try expectContains(prompt, "When a finding changes the plan or you start a new phase of longer work");
         try expectContains(prompt, "Don't narrate routine tool calls.");
-        try expectContains(prompt, "Skip updates when the user asks for the result only.");
+        try expectNotContains(prompt, "Skip updates when the user asks for the result only.");
         try expectNotContains(prompt, "before another call. Retry only with new evidence");
     }
 }

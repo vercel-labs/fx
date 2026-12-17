@@ -14,6 +14,7 @@ pub fn fromCatalogEntry(entry: model_catalog.ModelCatalogEntry) model_capabiliti
         .supports_fast_mode = entry.supports_fast_mode,
         .supports_ultrafast_mode = entry.supports_ultrafast_mode,
         .supports_tool_use = entry.has_tool_use,
+        .refuses_tools = entry.refuses_tools,
         .supports_vision = entry.has_vision,
         .supports_file_input = entry.has_file_input,
         .supports_web_search = entry.has_web_search,

@@ -44,6 +44,9 @@ pub const ModelChange = struct {
     to: []const u8,
     announce: bool,
     picker: ?PickerChoice,
+    /// Captured before any deferred PreModelSwitch hook runs so a late hook
+    /// finish can only resume the exact missing-model wait it started against.
+    expected_missing_model_wait_gen: u64 = 0,
 };
 
 /// A model change that already applied, for its PostModelSwitch hooks. The check is observe-only: nothing applies when it ends.
@@ -90,6 +93,7 @@ pub const Change = union(enum) {
                 .to = try alloc.dupe(u8, change.to),
                 .announce = change.announce,
                 .picker = change.picker,
+                .expected_missing_model_wait_gen = change.expected_missing_model_wait_gen,
             } },
             .model_switched => |switched| .{ .model_switched = .{
                 .from = try alloc.dupe(u8, switched.from),
@@ -111,6 +115,7 @@ fn dupeSetting(alloc: std.mem.Allocator, setting: setting_change.SettingChange) 
             .fast_mode = picked.fast_mode,
             .ultrafast_mode = picked.ultrafast_mode,
             .effort_stands = picked.effort_stands,
+            .expected_missing_model_wait_gen = picked.expected_missing_model_wait_gen,
         };
     }
     return copy;
