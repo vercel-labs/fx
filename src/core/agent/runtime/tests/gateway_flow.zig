@@ -8068,6 +8068,198 @@ test "processQueuedPrompt prints no effort notice on Google, Codex, or Grok" {
     }
 }
 
+const toolless_overrides = [_]ModelCapabilityOverride{.{
+    .model = "lab/html-only",
+    .capabilities = .{ .catalog_listed = true, .refuses_tools = true, .context_window = 32_000 },
+}};
+
+const toolless_notice = "lab/html-only can't use tools, so it replies in text only.";
+
+/// Counts the session notices about the tools, and fails when the notice also
+/// reached the turn's own text, which repeats in every turn.
+fn toollessNoticeCount(hooks: *const FakeAgentRuntimeDeps) !usize {
+    for (hooks.texts.items) |text| try std.testing.expect(std.mem.find(u8, text, toolless_notice) == null);
+    var count: usize = 0;
+    for (hooks.session_notices.items, hooks.session_notice_topics.items) |text, topic| {
+        if (std.mem.find(u8, text, toolless_notice) == null) continue;
+        try std.testing.expectEqualStrings("model", topic);
+        count += 1;
+    }
+    return count;
+}
+
+test "processQueuedPrompt sends no tools to a model whose catalog entry refuses them" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "<!DOCTYPE html>" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &toolless_overrides;
+    hooks.available_capability_overrides = &toolless_overrides;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.provider_capabilities = .{ .vision_fallback = true };
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+    var job = fixture.job();
+    job.model = @constCast("lab/html-only");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"tools\":[]");
+    try expectBodyContains(&gateway, 0, "\"toolChoice\":{\"type\":\"none\"}");
+    try expectBodyNotContains(&gateway, 0, "\"name\":\"shell\"");
+    try std.testing.expectEqual(@as(usize, 1), try toollessNoticeCount(&hooks));
+}
+
+test "processQueuedPrompt sends earlier tool calls as text to a model that refuses tools" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "It logs the user name." }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &toolless_overrides;
+    hooks.available_capability_overrides = &toolless_overrides;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+    var job = fixture.job();
+    job.model = @constCast("lab/html-only");
+    // Another model read a file earlier in this chat.
+    var earlier_calls = [_]ToolCall{toolCall("call_read_1", "read_file", "{\"path\":\"main.js\"}")};
+    var earlier_results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_read_1"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("console.log(user.name);"),
+        .output_bytes = 23,
+        .stored_output_bytes = 23,
+    }};
+    var earlier_steps = [_]types.ToolExecutionStep{.{
+        .assistant = @constCast("Reading main.js."),
+        .tool_calls = &earlier_calls,
+        .tool_results = &earlier_results,
+    }};
+    var history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("Read main.js") },
+        .assistant = @constCast("It logs a name."),
+        .execution = .{ .tool_steps = &earlier_steps },
+    } }};
+    job.history = &history;
+    job.prompt = @constCast("What does it log?");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try expectBodyNotContains(&gateway, 0, "\"role\":\"tool\"");
+    try expectBodyNotContains(&gateway, 0, "\"type\":\"tool-call\"");
+    try expectBodyNotContains(&gateway, 0, "\"type\":\"tool-result\"");
+    try expectBodyContains(&gateway, 0, "[called read_file {\\\"path\\\":\\\"main.js\\\"}]");
+    try expectBodyContains(&gateway, 0, "[result of read_file]");
+    try expectBodyContains(&gateway, 0, "console.log(user.name);");
+    try expectBodyContains(&gateway, 0, "\"tools\":[]");
+}
+
+test "processQueuedPrompt says why it holds an image back from a model without tools or image input" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image_path = try writeTestImagePath(alloc, &tmp);
+    defer alloc.free(image_path);
+    const image = try testCapturedImage(alloc, &tmp, image_path, 1);
+    defer types.freeImageAttachment(alloc, image);
+    var images = [_]types.ImageAttachment{image};
+    const text_only = [_]ModelCapabilityOverride{.{
+        .model = "lab/html-only",
+        .capabilities = .{ .catalog_listed = true, .refuses_tools = true, .image_input_support = .non_native, .context_window = 32_000 },
+    }};
+    var gateway = FakeGateway.init(alloc, &.{});
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &text_only;
+    hooks.available_capability_overrides = &text_only;
+    hooks.tool_registry = .{ .tools = test_support.vision_agent_test_tools[0..] };
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("lab/html-only");
+    job.prompt = @constCast("Describe the attached image.");
+    job.images = &images;
+    job.authorized_image_catalog = &images;
+    var config = fixture.config();
+    config.provider_capabilities = .{ .vision_fallback = true };
+
+    try std.testing.expectError(error.SubscriptionNativeImageUnavailable, runFakePrompt(&gateway, &hooks, config, job));
+
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    var said_why = false;
+    for (hooks.texts.items) |text| {
+        if (std.mem.find(u8, text, "lab/html-only can't read images or use tools") != null) said_why = true;
+    }
+    try std.testing.expect(said_why);
+}
+
+test "processQueuedPrompt keeps tools for a model listed without the tool-use tag or a parameter list" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    // As SDK and test catalogs list models: a few tags and no parameters.
+    const tagged = [_]ModelCapabilityOverride{.{
+        .model = "lab/html-only",
+        .capabilities = .{ .catalog_listed = true, .supports_tool_use = false, .supports_vision = true, .context_window = 32_000 },
+    }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &tagged;
+    hooks.available_capability_overrides = &tagged;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.provider_capabilities = .{ .authoritative_model_catalog = true };
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+    var job = fixture.job();
+    job.model = @constCast("lab/html-only");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try expectBodyContains(&gateway, 0, "\"name\":\"shell\"");
+    try expectBodyContains(&gateway, 0, "\"toolChoice\":{\"type\":\"auto\"}");
+    try std.testing.expectEqual(@as(usize, 0), try toollessNoticeCount(&hooks));
+}
+
+test "processQueuedPrompt keeps tools for a model the catalog lists with tool use" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    const tool_use = [_]ModelCapabilityOverride{.{
+        .model = "lab/html-only",
+        .capabilities = .{ .catalog_listed = true, .supports_tool_use = true, .context_window = 32_000 },
+    }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &tool_use;
+    hooks.available_capability_overrides = &tool_use;
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.provider_capabilities = .{ .authoritative_model_catalog = true };
+    config.advertised_tool_names = &terminal_advertised_names;
+    config.advertised_functions = &terminal_advertised_functions;
+    var job = fixture.job();
+    job.model = @constCast("lab/html-only");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try expectBodyContains(&gateway, 0, "\"name\":\"shell\"");
+    try expectBodyContains(&gateway, 0, "\"toolChoice\":{\"type\":\"auto\"}");
+    try std.testing.expectEqual(@as(usize, 0), try toollessNoticeCount(&hooks));
+}
+
 test "processQueuedPrompt notifies once when fast mode drops on a failed catalog" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};
