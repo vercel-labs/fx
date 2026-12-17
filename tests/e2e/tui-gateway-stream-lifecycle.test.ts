@@ -2244,6 +2244,65 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     }, TIMEOUT * 2);
   }
 
+  test("/trace names a refusal's words and the cause that ended it without a resend", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refusal-trace-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    // The provider refuses inside a stream that started with status 200.
+    const refusal = fakeGatewaySse([
+      { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+      { type: "finish", finishReason: { unified: "error" } },
+    ]);
+    const queuedGateway = startFakeGateway([refusal], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = queuedGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refusal-trace-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Review this code.");
+    await session.waitForPane((pane) => pane.replace(/\s+/g, " ").includes(`The provider refused the request to ${MODEL}.`), TIMEOUT);
+    expect(queuedGateway.requests).toHaveLength(1);
+
+    // The refused prompt comes back to the composer; clear it before the command.
+    await session.sendKeys("C-u");
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/trace");
+    const report = await waitForNewTraceReport(root);
+    const failed = report.all("failed_network_call");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.status).toBe(200);
+    expect(failed[0]!.outcome).toBe("provider_failure");
+    expect(failed[0]!.failure_cause).toBe("non_retryable");
+    expect(String(failed[0]!.gateway_error).startsWith("cyber_policy: This content was flagged for possible cybersecurity risk.")).toBe(true);
+    expect(String(failed[0]!.gateway_error)).not.toContain("fake-refusal-trace-key");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
   test("two empty replies that stop for another reason show the stop and its reason instead of Done.", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-empty-other-")));
     const home = join(root, "home");

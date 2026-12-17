@@ -214,7 +214,13 @@
 //!   cancelled. Web search calls have none of the three.
 //!   A reply that came back with status 200 but did not answer its request
 //!   has `outcome`: `interrupted` (it stopped before its finish),
-//!   `provider_failure`, or `invalid_completion`; it is a failed call. A call
+//!   `provider_failure`, or `invalid_completion`; it is a failed call. A reply
+//!   that a provider error ended has the provider's masked words in
+//!   `gateway_error`, also when its status was 200, and `failure_cause`, the
+//!   gateway's class of that error (`gateway_stream_timeout`,
+//!   `non_retryable`, `rate_limited`, `uncoded_error`, or
+//!   `unexplained_error_finish`), which decides whether fx sends the request
+//!   again: `non_retryable` ends the try with no resend. A call
 //!   that steering cancelled, when the turn went on with the steering, has
 //!   `outcome` `replaced_by_steering` and keeps its `error` (`Cancelled`); it
 //!   is not a failed call, and the `network` record and its `session` count
@@ -2527,6 +2533,7 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .@"error" = optText(call.errorName()),
         .status = nzU64(call.status),
         .outcome = maybeText(if (call.replaced_by_steering) "replaced_by_steering" else if (call.unanswered()) |disposition| @tagName(disposition) else null),
+        .failure_cause = maybeText(if (call.failure_cause) |cause| @tagName(cause) else null),
         .@"try" = nzU64(call.try_number),
         .recovered_on_try = nzU64(recoveredOnTry(call, window) orelse 0),
         .duration_ms = call.duration_ms,
@@ -8429,6 +8436,35 @@ test "a request that steering replaced is not a failed call, and the network rec
     try std.testing.expect(replaced.get("recovered_on_try") == null);
     try std.testing.expectEqual(@as(usize, 0), trace.count("failed_network_call"));
     try std.testing.expectEqual(@as(usize, 0), trace.count("problem"));
+}
+
+test "a reply a provider error event ended names the provider's words and the cause that decided its retry" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var refused: diagnostics.NetworkCall = .{
+        .started_at_ms = 1_000,
+        .status = 200,
+        .turn_id = 2,
+        .step_id = 4,
+        .try_number = 1,
+        .disposition = .provider_failure,
+        .failure_cause = .non_retryable,
+    };
+    refused.setGatewayErrorMessage("cyber_policy: This content was flagged for possible cybersecurity risk.");
+    diagnostics.recordNetworkCall(refused);
+    // A reply that answered has no cause.
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 2_000, .status = 200, .turn_id = 2, .step_id = 5, .try_number = 1, .disposition = .completed });
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0, false);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const failed = try trace.one("failed_network_call");
+    try std.testing.expectEqualStrings("provider_failure", try testString(failed, "outcome"));
+    try std.testing.expectEqualStrings("non_retryable", try testString(failed, "failure_cause"));
+    try std.testing.expectEqualStrings("cyber_policy: This content was flagged for possible cybersecurity risk.", try testString(failed, "gateway_error"));
+    try std.testing.expect((try trace.nth("network_call", 1)).get("failure_cause") == null);
 }
 
 test "a reply cut off with status 200 is a failed try, and names the later try that answered" {
