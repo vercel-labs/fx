@@ -5098,10 +5098,74 @@ const non_retryable_error_codes = [_][]const u8{
 
 /// Error codes for a used-up quota or spend cap. Providers send them with
 /// HTTP 429, but waiting does not restore the quota, so they end the turn like
-/// any other code a resend cannot fix.
+/// any other code a resend cannot fix. The Codex client names the last two
+/// with `insufficient_quota` as one used-up quota (openai/codex
+/// `codex-rs/codex-api/src/api_bridge.rs`).
 const quota_error_codes = [_][]const u8{
     "insufficient_quota",
+    "credit_balance_exhausted",
+    "organization_usage_limit_exceeded",
 };
+
+/// Codes of a plan's usage limit that resets by itself: Codex's
+/// `usage_limit_reached` (its spend form `spend_limit_reached`) and
+/// `usage_not_included` (openai/codex `codex-rs/codex-api/src/api_bridge.rs`),
+/// and Grok's free usage in its rolling window (xai-org/grok-build
+/// `crates/codegen/xai-grok-shell/src/sampling/error.rs`). A resend before the
+/// reset gets the same answer, so fx waits for the reset instead of retrying
+/// a rate limit.
+const plan_limit_codes = [_][]const u8{
+    "usage_limit_reached",
+    "spend_limit_reached",
+    "usage_not_included",
+    "subscription:free-usage-exhausted",
+};
+
+/// A 429 read as a plan's usage limit: the failure's kind and the seconds
+/// until the limit resets, from the body's `resets_in_seconds` or else the
+/// response's Retry-After.
+pub const PlanLimit = struct {
+    reset_seconds: ?u64,
+};
+
+/// The plan limit an HTTP error names, or null when it names none. Only a
+/// 429 can. Every direct subscription adapter (Codex, Grok) calls this.
+pub fn httpPlanLimit(
+    alloc: std.mem.Allocator,
+    kind: agent_stream_provider.FailureKind,
+    body: ?[]const u8,
+    retry_after_seconds: ?u64,
+) ?PlanLimit {
+    if (kind != .rate_limited) return null;
+    const text = body orelse return null;
+    // The body can quote the key it refused, and the parse decodes copies of it.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), text, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const root = parsed.value.object;
+    var named = false;
+    if (root.get("code")) |value| named = named or isPlanLimitCode(jsonValueString(value));
+    var reset: ?u64 = null;
+    if (root.get("error")) |value| if (value == .object) {
+        const err = value.object;
+        if (err.get("code")) |code| named = named or isPlanLimitCode(jsonValueString(code));
+        if (err.get("type")) |code| named = named or isPlanLimitCode(jsonValueString(code));
+        if (err.get("resets_in_seconds")) |seconds| {
+            if (seconds == .integer and seconds.integer >= 0) reset = @intCast(seconds.integer);
+        }
+    };
+    if (!named) return null;
+    return .{ .reset_seconds = reset orelse retry_after_seconds };
+}
+
+fn isPlanLimitCode(code: ?[]const u8) bool {
+    const value = code orelse return false;
+    for (plan_limit_codes) |limit| {
+        if (std.mem.eql(u8, value, limit)) return true;
+    }
+    return false;
+}
 
 /// `type` values that name a kind of error rather than the error: the generic
 /// wrapper a provider body nests its real error under, and the AI SDK's error
@@ -7472,6 +7536,45 @@ test "httpFailureKind ends the turn only for a 429 that names a used-up quota" {
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
         try std.testing.expectEqual(case.expected, httpFailureKind(alloc, case.kind, case.body));
+    }
+}
+
+test "httpPlanLimit reads the Codex and Grok plan limits, and only those, as limits that reset" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, body: []const u8, retry_after: ?u64 = null, reset: ??u64 };
+    const cases = [_]Case{
+        .{ .name = "Codex usage limit with its reset", .body = "{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"plan_type\":\"plus\",\"resets_at\":1797330000,\"resets_in_seconds\":7200}}", .reset = @as(?u64, 7200) },
+        .{ .name = "Codex spend limit, its code under the usage type", .body = "{\"error\":{\"type\":\"usage_limit_reached\",\"code\":\"spend_limit_reached\",\"message\":\"You've reached your spend limit.\"}}", .retry_after = 60, .reset = @as(?u64, 60) },
+        .{ .name = "Codex plan without usage", .body = "{\"error\":{\"type\":\"usage_not_included\",\"message\":\"usage not included\"}}", .reset = @as(?u64, null) },
+        .{ .name = "Grok free usage, its code at the top", .body = "{\"code\":\"subscription:free-usage-exhausted\",\"error\":\"You've used all the included free usage for a rolling 24-hour window.\"}", .reset = @as(?u64, null) },
+        .{ .name = "a plain rate limit", .body = "{\"code\":\"rate_limit\",\"error\":\"slow down\"}", .reset = null },
+        .{ .name = "a used-up quota", .body = "{\"error\":{\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}", .reset = null },
+        .{ .name = "a body that is not JSON", .body = "Too Many Requests", .reset = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const got = httpPlanLimit(alloc, .rate_limited, case.body, case.retry_after);
+        if (case.reset) |reset| {
+            try std.testing.expect(got != null);
+            try std.testing.expectEqual(reset, got.?.reset_seconds);
+        } else {
+            try std.testing.expect(got == null);
+        }
+    }
+    // Only a 429 names a plan limit.
+    const codex = "{\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":5}}";
+    try std.testing.expect(httpPlanLimit(alloc, .forbidden, codex, null) == null);
+    try std.testing.expect(httpPlanLimit(alloc, .rate_limited, null, null) == null);
+}
+
+test "httpFailureKind reads the Codex client's used-up quota codes as a used-up quota" {
+    const alloc = std.testing.allocator;
+    const Kind = agent_stream_provider.FailureKind;
+    for ([_][]const u8{
+        "{\"error\":{\"code\":\"credit_balance_exhausted\",\"message\":\"no credits\"}}",
+        "{\"error\":{\"code\":\"organization_usage_limit_exceeded\",\"message\":\"org limit\"}}",
+    }) |body| {
+        try std.testing.expectEqual(Kind.quota_exhausted, httpFailureKind(alloc, .rate_limited, body));
     }
 }
 

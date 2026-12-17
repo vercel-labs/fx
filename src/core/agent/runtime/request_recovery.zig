@@ -45,6 +45,14 @@ const agent_stream_provider = @import("../stream_provider.zig");
 const runtime_deps = @import("deps.zig");
 
 pub const Failure = recovery.Failure;
+
+/// `FX_TEST_BILLING_POLL_MS` shortens the wait of a limit that resets by
+/// itself, for tests; null keeps `recovery.billing_poll_ms`.
+fn testBillingPollMs() ?u64 {
+    const text = io_mod.getenv("FX_TEST_BILLING_POLL_MS") orelse return null;
+    const ms = std.fmt.parseInt(u64, text, 10) catch return null;
+    return if (ms >= 100) ms else null;
+}
 pub const Send = recovery.Send;
 /// The longest `Failure.cause_text` the status line shows.
 pub const max_cause_text_bytes = recovery.max_cause_text_bytes;
@@ -189,6 +197,11 @@ pub const RequestRecovery = struct {
     /// fx's own inside it, such as after a compaction, is none, and the
     /// send's failure, answer or cancel drops one no send took.
     own_resend: ?types.OwnResend = null,
+    /// The wait that fx's own resend on the wire heals, at its reset or on
+    /// its poll: set when a tick sends it, and cleared by the next step that
+    /// is not a tick or the first byte. Its refusal the same way shows as
+    /// the same wait again (`RouteRecoveryStatus.repeat`).
+    heal_send: ?recovery.Status.Need = null,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
     last_failure: ?Failure.Kind = null,
     /// The module took a model the person picked, so the request's next send
@@ -286,6 +299,7 @@ pub const RequestRecovery = struct {
             .crashes = from.crashes,
             .continues = from.continues,
             .retry_budget_ms = self.retry_budget_ms,
+            .billing_poll_ms = testBillingPollMs(),
         } });
     }
 
@@ -621,6 +635,16 @@ pub const RequestRecovery = struct {
 
     /// Whether the request waits, for time or for the user, with no send on
     /// the wire (`recovery.waitsToResend`).
+    /// How long until a wait for a limit that resets by itself sends again
+    /// on its own, or null when the request does not wait on one. The
+    /// person's picker for the wait wakes then (`recovery.healsInMs`).
+    pub fn healsInMs(self: *RequestRecovery) ?u64 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return recovery.healsInMs(&self.state, self.nowMs());
+    }
+
     pub fn waitsToResend(self: *RequestRecovery) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -1041,7 +1065,18 @@ pub const RequestRecovery = struct {
         // fx is exiting with the clean record saved; nothing replaces it.
         if (self.closed) return null;
         const now_ms = self.nowMs();
+        // A tick that sends a wait that heals by itself is fx's own resend
+        // of that wait. Its refusal the same way is the same wait again.
+        const heals: ?recovery.Status.Need = if (value == .tick and recovery.healsInMs(&self.state, now_ms) != null) self.state.need else null;
+        const repeat_of: ?recovery.Status.Need = if (value == .failed) self.heal_send else null;
+        switch (value) {
+            .tick, .responding => {},
+            else => self.heal_send = null,
+        }
         const plan = recovery.step(&self.state, value, now_ms);
+        if (plan.send != null) if (heals) |need| {
+            self.heal_send = need;
+        };
         // Only a step changes the phase (a yield's restore puts back the phase
         // it closed with), so the worker hears of every wait here. An exit
         // during one then leaves the turn's start capture running until the
@@ -1086,7 +1121,7 @@ pub const RequestRecovery = struct {
             // A save with a send travels in the write before that send.
             if (plan.send == null) self.writeRecordLocked();
         }
-        if (plan.status) |status| try self.showLocked(status);
+        if (plan.status) |status| try self.showLocked(status, repeat_of);
         if (plan.finish) |finish| switch (finish) {
             // A response that never reached `responseRecord` clears here.
             .succeeded => if (self.record_live) {
@@ -1144,7 +1179,8 @@ pub const RequestRecovery = struct {
         return written;
     }
 
-    fn showLocked(self: *RequestRecovery, status: recovery.Status) !void {
+    /// `repeat_of` is the wait whose own resend this status answers, if any.
+    fn showLocked(self: *RequestRecovery, status: recovery.Status, repeat_of: ?recovery.Status.Need) !void {
         // After a content filter's last resend, a host that cannot ask has
         // nobody to answer the question, and the turn loop ends the request
         // on fx's own content-filter status next, so the question never
@@ -1159,6 +1195,9 @@ pub const RequestRecovery = struct {
             var shown = converted;
             shown.failure = self.last_failure;
             shown.own_resend = shown.kind == .retrying and self.own_resend != null;
+            if (repeat_of) |need| if (status.need) |asked| {
+                shown.repeat = shown.kind == .need_user and asked == need;
+            };
             self.recovery_shown = true;
             self.host_showing = true;
             defer self.saveStatusLocked(shown);
@@ -1268,6 +1307,43 @@ test "a transient failure waits with the module's status, then resends" {
     const retrying = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, retrying.kind);
     try std.testing.expect(std.mem.startsWith(u8, retrying.text.slice(), "Connection lost · retrying (try 2)"));
+}
+
+fn lastStatusRepeats(fake: *const support.FakeAgentRuntimeDeps) !bool {
+    const items = fake.route_recovery_statuses.items;
+    if (items.len == 0) return error.TestExpectedStatus;
+    const last = items[items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.need_user, last.kind);
+    return last.repeat;
+}
+
+test "fx's own resend of a limit's wait refused the same way is the same wait again, and the person's try or another refusal is not" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var picked = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.model_pick_flag = &picked;
+    defer request.deinit();
+    const limit: Failure = .{ .kind = .daily_limit, .retry_after_ms = 60_000, .heals = true };
+
+    _ = try request.start(false, null);
+    _ = try request.failed(limit);
+    try std.testing.expect(!try lastStatusRepeats(&fake));
+    // Nobody answers: the reset sends it again, and it is refused the same way.
+    _ = (try request.waitForSend()) orelse return error.TestExpectedSend;
+    _ = try request.failed(limit);
+    try std.testing.expect(try lastStatusRepeats(&fake));
+    // The person picks another model, and that is refused the same way.
+    picked.store(true, .seq_cst);
+    _ = (try request.waitForSend()) orelse return error.TestExpectedSend;
+    _ = try request.failed(limit);
+    try std.testing.expect(!try lastStatusRepeats(&fake));
+    // The reset's resend needs a sign-in instead: a new wait.
+    _ = (try request.waitForSend()) orelse return error.TestExpectedSend;
+    _ = try request.failed(.{ .kind = .sign_in });
+    try std.testing.expect(!try lastStatusRepeats(&fake));
 }
 
 test "a custom connection's longest words for a first response that ran out fit the status line" {

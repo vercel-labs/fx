@@ -202,6 +202,22 @@ pub const DailyLimitChoice = enum {
     switch_provider,
     /// "Cancel this turn", or Esc.
     cancel,
+    /// Nobody answered, and the limit's own reset came: the picker closed,
+    /// and fx sends the request again (`DailyLimitAsk.heals_in_ms`;
+    /// `tests/tla/billing_wait/BillingWait.tla` TimerFires).
+    woke,
+};
+
+/// What the picker for a provider's daily limit asks about.
+pub const DailyLimitAsk = struct {
+    model: []const u8,
+    on_google_plan: bool = false,
+    /// The limit resets by itself and fx sends the request again on its own
+    /// in this many milliseconds, so the picker wakes then (`woke`). Null for
+    /// a limit that waits for the person, as a Gemini daily limit does.
+    heals_in_ms: ?u64 = null,
+    /// The provider named when the limit resets, so the question can say it.
+    reset_named: bool = false,
 };
 
 pub const CredentialRefreshMode = auth_runtime.CredentialRefreshMode;
@@ -563,8 +579,9 @@ pub const AgentRuntimeDeps = struct {
     /// blocks until they answer. Only the TUI sets it.
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,
     /// Asks the user what to do when a provider's daily limit is reached, and
-    /// blocks until they answer. Only the TUI sets it.
-    ask_daily_limit: ?*const fn (ctx: *anyopaque, model: []const u8, on_google_plan: bool) anyerror!DailyLimitChoice = null,
+    /// blocks until they answer, or until a limit that heals resets
+    /// (`DailyLimitChoice.woke`). Only the TUI sets it.
+    ask_daily_limit: ?*const fn (ctx: *anyopaque, ask: DailyLimitAsk) anyerror!DailyLimitChoice = null,
     /// The provider and model a waiting request continues with, taken once
     /// from the worker's own copy so the worker thread never touches the
     /// view's strings. Null: the request keeps the job's model.

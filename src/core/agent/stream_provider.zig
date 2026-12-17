@@ -748,6 +748,11 @@ pub const Completed = struct {
 pub const Failure = struct {
     kind: FailureKind,
     daily_limit: bool = false,
+    /// With `daily_limit`: the limit resets by itself, as a Codex or Grok
+    /// plan limit does, so fx sends the request again on its own at the reset
+    /// (`retry_after_seconds`), or on a slow schedule when none is named,
+    /// while the person's picker waits (`recovery.Failure.heals`).
+    heals: bool = false,
     /// No request on this credential can work until the person changes the
     /// account or credential, as `detail` says, such as a plan the account
     /// lacks. A wait to resend cannot help and would block the `/provider`

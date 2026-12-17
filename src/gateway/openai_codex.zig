@@ -354,14 +354,20 @@ pub fn streamPrepared(
             else => return err,
         };
         const kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(response.head.status), body);
+        // A plan's usage limit resets by itself: fx waits for the reset and
+        // sends again on its own, as for a Gemini daily limit, instead of
+        // retrying a rate limit every few seconds.
+        const plan_limit = gateway_client.httpPlanLimit(alloc, kind, body, retry_after);
         return .{
             .failed = .{
-                .kind = kind,
+                .kind = if (plan_limit != null) .quota_exhausted else kind,
+                .daily_limit = plan_limit != null,
+                .heals = plan_limit != null,
                 .http_status = response.head.status,
                 // The body can quote the token this request sent, and the detail
                 // reaches the transcript and the trace.
                 .detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()),
-                .retry_after_seconds = retry_after,
+                .retry_after_seconds = if (plan_limit) |limit| limit.reset_seconds else retry_after,
                 .ownership = .owned,
             },
         };

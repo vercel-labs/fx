@@ -5277,6 +5277,11 @@ pub fn Runtime(comptime App: type) type {
             // The view's copy is ordered by this stamp, so a newer wait can
             // never take an older one's place.
             notePromptAsked(app, agent, .wait);
+            // fx's own resend of the wait was refused the same way: the parent
+            // heard of this wait already, and another note would start a turn
+            // of its own for nothing (`tests/tla/billing_wait/BillingWait.tla`
+            // ParentToldOnce).
+            if (status.repeat) return;
             const host = hostOf(app, child) orelse return;
             const first = if (agent.child_run) |*run| first: {
                 run.waits +|= 1;

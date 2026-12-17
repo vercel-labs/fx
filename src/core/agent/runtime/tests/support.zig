@@ -860,6 +860,7 @@ pub const FakeAgentRuntimeDeps = struct {
     daily_limit_index: usize = 0,
     daily_limit_count: usize = 0,
     daily_limit_last_offer_api_key: ?bool = null,
+    daily_limit_last_heals_in_ms: ?u64 = null,
     default_model_capabilities: model_capabilities.Capabilities = .{
         .image_input_support = .non_native,
         .context_window = 1_000_000,
@@ -1649,10 +1650,11 @@ pub const FakeAgentRuntimeDeps = struct {
         return .cancel;
     }
 
-    fn askDailyLimit(raw: *anyopaque, _: []const u8, offer_api_key: bool) !runtime_deps.DailyLimitChoice {
+    fn askDailyLimit(raw: *anyopaque, ask: runtime_deps.DailyLimitAsk) !runtime_deps.DailyLimitChoice {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.daily_limit_count += 1;
-        self.daily_limit_last_offer_api_key = offer_api_key;
+        self.daily_limit_last_offer_api_key = ask.on_google_plan;
+        self.daily_limit_last_heals_in_ms = ask.heals_in_ms;
         if (self.daily_limit_index < self.daily_limit_choices.len) {
             const choice = self.daily_limit_choices[self.daily_limit_index];
             self.daily_limit_index += 1;

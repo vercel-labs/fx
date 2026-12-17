@@ -5526,7 +5526,33 @@ pub const WorkerRuntime = struct {
     }
 
     pub fn requestRouteRecoveryAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
-        return self.requestQuestionBatchAnswerBlockingWithSource(alloc, entries, .route_recovery);
+        return switch (try self.requestQuestionBatchAnswerUntil(alloc, entries, .route_recovery, null)) {
+            .answered => |labels| labels,
+            .cancelled, .woke => null,
+        };
+    }
+
+    /// What a route-recovery picker that may wake by itself got.
+    pub const RouteRecoveryAnswer = union(enum) {
+        /// The person's labels; the caller owns them.
+        answered: [][]u8,
+        /// Esc, a stop, or the worker's end.
+        cancelled,
+        /// Nobody answered before `wake_after_ms`: the question went back, so
+        /// the view closed it, and the request's own time came
+        /// (`tests/tla/billing_wait/BillingWait.tla` TimerFires).
+        woke,
+    };
+
+    /// As `requestRouteRecoveryAnswerBlocking`, but a wait for a limit that
+    /// resets by itself wakes after `wake_after_ms`; null waits for an answer.
+    pub fn requestRouteRecoveryAnswerUntil(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        entries: []const types.QuestionBatchEntry,
+        wake_after_ms: ?u64,
+    ) !RouteRecoveryAnswer {
+        return self.requestQuestionBatchAnswerUntil(alloc, entries, .route_recovery, wake_after_ms);
     }
 
     pub fn requestMcpElicitationAnswerBlocking(self: *WorkerRuntime, alloc: std.mem.Allocator, entries: []const types.QuestionBatchEntry) !?[][]u8 {
@@ -5539,6 +5565,19 @@ pub const WorkerRuntime = struct {
         entries: []const types.QuestionBatchEntry,
         source: QuestionPromptSource,
     ) !?[][]u8 {
+        return switch (try self.requestQuestionBatchAnswerUntil(alloc, entries, source, null)) {
+            .answered => |labels| labels,
+            .cancelled, .woke => null,
+        };
+    }
+
+    fn requestQuestionBatchAnswerUntil(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        entries: []const types.QuestionBatchEntry,
+        source: QuestionPromptSource,
+        wake_after_ms: ?u64,
+    ) !RouteRecoveryAnswer {
         const owned = try dupeOwnedQuestionBatch(alloc, entries, source);
         var owns_pending_question = true;
         errdefer if (owns_pending_question) freeOwnedQuestionBatch(alloc, owned);
@@ -5563,11 +5602,30 @@ pub const WorkerRuntime = struct {
         self.worker_cond.broadcast(io_mod.getIo());
 
         _ = self.question_waits.fetchAdd(1, .release);
+        const wake_at_ms: ?i64 = if (wake_after_ms) |ms|
+            io_mod.milliTimestamp() +| @as(i64, @intCast(@min(ms, std.math.maxInt(i32))))
+        else
+            null;
+        var woke = false;
         while (self.pending_question_response == .pending and !self.worker_stop_requested) {
-            self.waitForChange() catch break;
+            const at = wake_at_ms orelse {
+                self.waitForChange() catch break;
+                continue;
+            };
+            const now = io_mod.milliTimestamp();
+            if (now >= at) {
+                woke = true;
+                break;
+            }
+            self.waitForChangeTimeout(.{ .duration = .{ .raw = .fromMilliseconds(at - now), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => {},
+                else => break,
+            };
         }
         _ = self.question_waits.fetchSub(1, .release);
 
+        // The question goes back in every case; the view discards its copy
+        // once the worker holds none (`app_worker_runtime.zig`).
         if (self.pending_question_shared) |pending| {
             freeOwnedQuestionBatch(alloc, pending);
             self.pending_question_shared = null;
@@ -5576,8 +5634,9 @@ pub const WorkerRuntime = struct {
         const response = self.pending_question_response;
         self.pending_question_response = .pending;
         return switch (response) {
-            .answered => |labels| labels,
-            .cancelled, .pending => null,
+            .answered => |labels| .{ .answered = labels },
+            .cancelled => .cancelled,
+            .pending => if (woke) .woke else .cancelled,
         };
     }
 
