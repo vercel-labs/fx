@@ -4791,3 +4791,241 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 2,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "streamed write_file and edit_file preserve step_order across single, repeated, denied, cancelled, and resumed flows",
+  async () => {
+    type FileMode =
+      | "single-write"
+      | "single-edit"
+      | "repeat-write"
+      | "repeat-edit"
+      | "deny-write"
+      | "deny-edit"
+      | "cancel-edit";
+    const piece = (index: number, id: string | undefined, name: string | undefined, args: string) => ({
+      index,
+      ...(id !== undefined ? { id } : {}),
+      type: "function",
+      function: { ...(name !== undefined ? { name } : {}), arguments: args },
+    });
+    const sse = (model: string, op: number, chunks: unknown[][]) => {
+      const f = (delta: unknown, finish_reason: string | null = null) =>
+        `data: ${JSON.stringify({ id: `chat-${op}`, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+      const body = chunks.map((tool_calls) => f({ tool_calls })).join("") + f({}, "tool_calls") + "data: [DONE]\n\n";
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    };
+
+    const runFileCase = async (mode: FileMode) => {
+      let op = 0;
+      const fixture = createConfiguredProviderFixture((body: any) => {
+        const hasPrompt = (t: string) =>
+          (body.messages ?? []).some((m: any) => m.role === "user" && JSON.stringify(m.content).includes(t));
+        if (!hasPrompt("FILE_PROBE")) return chatCompletion(body.model, "TITLE");
+        op += 1;
+        if (mode === "single-write") {
+          if (op === 1) {
+            const args = JSON.stringify({ path: "hello.txt", content: "line 1\nline 2\n" });
+            return sse(body.model, op, [[piece(0, "call-1", "write_file", args)]]);
+          }
+          return chatCompletion(body.model, "FILE_DONE");
+        }
+        if (mode === "deny-write") {
+          if (op === 1) {
+            const args = JSON.stringify({ path: "created.txt", content: "must not be written\n" });
+            return sse(body.model, op, [[piece(0, "call-1", "write_file", args)]]);
+          }
+          return chatCompletion(body.model, "FILE_DONE");
+        }
+        if (mode === "single-edit" || mode === "deny-edit" || mode === "cancel-edit") {
+          if (op === 1) {
+            const args = JSON.stringify({ path: "hello.txt", old_string: "old", new_string: "new" });
+            return sse(body.model, op, [[piece(0, "call-1", "edit_file", args)]]);
+          }
+          return chatCompletion(body.model, "FILE_DONE");
+        }
+        if (mode === "repeat-write") {
+          if (op === 1) {
+            const args1 = JSON.stringify({ path: "hello.txt", content: "step 1\n" });
+            return sse(body.model, op, [[piece(0, "same", "write_file", args1)]]);
+          }
+          if (op === 2) {
+            const args2 = JSON.stringify({ path: "hello.txt", content: "step 2\n" });
+            return sse(body.model, op, [
+              [piece(0, undefined, "write_file", args2.slice(0, 18))],
+              [piece(0, "same", undefined, args2.slice(18))],
+            ]);
+          }
+          return chatCompletion(body.model, "FILE_DONE");
+        }
+        if (op === 1) {
+          const args1 = JSON.stringify({ path: "hello.txt", old_string: "old", new_string: "mid" });
+          return sse(body.model, op, [[piece(0, "same", "edit_file", args1)]]);
+        }
+        if (op === 2) {
+          const args2 = JSON.stringify({ path: "hello.txt", old_string: "mid", new_string: "final" });
+          return sse(body.model, op, [
+            [piece(0, undefined, "edit_file", args2.slice(0, 18))],
+            [piece(0, "same", undefined, args2.slice(18))],
+          ]);
+        }
+        return chatCompletion(body.model, "FILE_DONE");
+      });
+
+      try {
+        writeFileSync(join(fixture.workspace, "hello.txt"), "old\n");
+        const fxHome = join(fixture.home, ".fx");
+        const tracePath = join(fixture.home, "trace.log");
+        const stderrPath = join(fixture.home, "err.log");
+        const needsPrompt = mode === "deny-write" || mode === "deny-edit" || mode === "cancel-edit";
+        const env: Record<string, string | undefined> = {
+          ...fixture.env,
+          AI_GATEWAY_API_KEY: undefined,
+          FX_TEST_PROVIDER_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_HOME: fxHome,
+          FX_SOUND: "0",
+          FX_PERMISSION_MODE: needsPrompt ? "ask" : "full-access",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "ui_activity",
+        };
+
+        const pane = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: fixture.workspace,
+          env,
+          isolated: true,
+          width: 118,
+          height: 36,
+          startupWaitMs: 90,
+          stderrPath,
+        });
+        sessions.push(pane);
+        await pane.waitForComposer(TIMEOUT);
+        await pane.sendText("FILE_PROBE");
+
+        if (mode === "deny-write" || mode === "deny-edit") {
+          await pane.waitForText("Don't apply", TIMEOUT);
+          await pane.sendKeys("3");
+          await pane.waitForReplyAndTurnEnd("FILE_DONE", TIMEOUT);
+        } else if (mode === "cancel-edit") {
+          await pane.waitForText("Don't apply", TIMEOUT);
+          await pane.sendKeys("Escape");
+          await pane.waitForText("Cancelled", TIMEOUT);
+          await pane.waitForComposer(TIMEOUT);
+        } else {
+          await pane.waitForReplyAndTurnEnd("FILE_DONE", TIMEOUT);
+        }
+
+        const liveScreen = await pane.captureFullScrollback();
+        await pane.sendKeys("C-o");
+        const liveFull = await pane.waitForText("esc close", TIMEOUT);
+        await pane.sendKeys("Escape");
+        await pane.waitForComposer(TIMEOUT);
+
+        await pane.sendText("/exit");
+        await pane.waitForSessionEnd(TIMEOUT);
+
+        const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        const stderrText = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+        expect(stderrText).not.toContain("lifecycle reconciliation collision");
+        expect(traceText).not.toContain("LifecycleReconciliationCollision");
+        expect(traceText).not.toContain("late lifecycle event ignored");
+        expect(liveFull).not.toContain("Tool was not executed");
+        expect(liveFull).not.toContain("Tool completion was not reported");
+
+        const fileContent = readFileSync(join(fixture.workspace, "hello.txt"), "utf8");
+        if (mode === "single-write") {
+          expect(liveScreen).not.toMatch(/· 2 writes/);
+          expect(traceText).not.toContain("kind=authoritative_started turn_id=1 records=2");
+          expect(liveFull).toContain("+ line 1");
+          expect(fileContent).toBe("line 1\nline 2\n");
+        } else if (mode === "single-edit") {
+          expect(liveScreen).not.toMatch(/· 2 edits/);
+          expect(traceText).not.toContain("kind=authoritative_started turn_id=1 records=2");
+          expect(liveFull).toContain("+ new");
+          expect(fileContent).toBe("new\n");
+        } else if (mode === "repeat-write") {
+          expect(liveScreen).not.toMatch(/· [34] writes/);
+          expect(traceText).not.toContain("kind=authoritative_started turn_id=1 records=3");
+          expect(liveFull).toContain("+ step 1");
+          expect(liveFull).toContain("+ step 2");
+          expect(fileContent).toBe("step 2\n");
+        } else if (mode === "repeat-edit") {
+          expect(liveScreen).not.toMatch(/· [34] edits/);
+          expect(traceText).not.toContain("kind=authoritative_started turn_id=1 records=3");
+          expect(liveFull).toContain("+ mid");
+          expect(liveFull).toContain("+ final");
+          expect(fileContent).toBe("final\n");
+        } else if (mode === "deny-write") {
+          expect(liveScreen).not.toMatch(/· 2 writes/);
+          expect(traceText).not.toContain("kind=authoritative_started turn_id=1 records=2");
+          expect(existsSync(join(fixture.workspace, "created.txt"))).toBe(false);
+        } else {
+          expect(liveScreen).not.toMatch(/· 2 edits/);
+          expect(traceText).not.toContain("kind=authoritative_started turn_id=1 records=2");
+          expect(fileContent).toBe("old\n");
+        }
+
+        const sessionId = rootSessionIds(fixture.home)[0];
+        expect(sessionId).toBeDefined();
+        const resumed = await TmuxSession.create({
+          cmd: [FX_BIN, "--resume", sessionId!].map(shellQuote).join(" "),
+          cwd: fixture.workspace,
+          env,
+          isolated: true,
+          width: 118,
+          height: 36,
+          startupWaitMs: 90,
+          stderrPath: join(fixture.home, "err-resume.log"),
+        });
+        sessions.push(resumed);
+        await resumed.waitForComposer(TIMEOUT);
+        const resumedScreen = await resumed.captureFullScrollback();
+        await resumed.sendKeys("C-o");
+        const resumedFull = await resumed.waitForText("esc close", TIMEOUT);
+        await resumed.sendKeys("Escape");
+        await resumed.waitForComposer(TIMEOUT);
+        await resumed.sendText("/exit");
+        await resumed.waitForSessionEnd(TIMEOUT);
+
+        expect(resumedFull).not.toContain("Tool was not executed");
+        expect(resumedFull).not.toContain("Tool completion was not reported");
+        if (mode === "single-write") {
+          expect(resumedScreen).not.toMatch(/· 2 writes/);
+          expect(resumedFull).toContain("+ line 1");
+        } else if (mode === "single-edit") {
+          expect(resumedScreen).not.toMatch(/· 2 edits/);
+          expect(resumedFull).toContain("+ new");
+        } else if (mode === "repeat-write") {
+          expect(resumedScreen).not.toMatch(/· [34] writes/);
+          expect(resumedFull).toContain("+ step 1");
+          expect(resumedFull).toContain("+ step 2");
+        } else if (mode === "repeat-edit") {
+          expect(resumedScreen).not.toMatch(/· [34] edits/);
+          expect(resumedFull).toContain("+ mid");
+          expect(resumedFull).toContain("+ final");
+        } else if (mode === "deny-write") {
+          expect(resumedScreen).not.toMatch(/· 2 writes/);
+        } else {
+          expect(resumedScreen).not.toMatch(/· 2 edits/);
+        }
+      } finally {
+        fixture.close();
+      }
+    };
+
+    for (const mode of [
+      "single-write",
+      "single-edit",
+      "repeat-write",
+      "repeat-edit",
+      "deny-write",
+      "deny-edit",
+      "cancel-edit",
+    ] as const) {
+      await runFileCase(mode);
+    }
+  },
+  TIMEOUT * 7,
+);

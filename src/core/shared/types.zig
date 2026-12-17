@@ -5242,6 +5242,7 @@ test "dupeToolCall drops action scoped bindings" {
         .toolbox_lookup = .{ .permission = "skill", .target = "workflow" },
         .resolved_display_target = "more output from zig build test",
         .command_placement = .remote,
+        .step_order = .{ .step_id = 3, .ordinal = 1 },
         .mcp_tool = .{ .server = "fixture", .tool = "echo" },
     };
     const copy = try dupeToolCall(std.testing.allocator, source);
@@ -5249,6 +5250,7 @@ test "dupeToolCall drops action scoped bindings" {
     try std.testing.expect(copy.toolbox_lookup == null);
     try std.testing.expect(copy.resolved_display_target == null);
     try std.testing.expect(copy.command_placement == null);
+    try std.testing.expect(copy.step_order == null);
     try std.testing.expect(copy.mcp_tool == null);
     try std.testing.expectEqualStrings(source.arguments_json, copy.arguments_json);
 }

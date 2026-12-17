@@ -4182,6 +4182,69 @@ test "ProvisionalToolStatuses scopes repeated call lifecycle ids by step_id" {
     try std.testing.expect(saw_step2_term);
 }
 
+test "finishCommittedFileStatus scopes lifecycle ids by step_order across repeated steps" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+
+    const step1_call = ToolCall{
+        .id = "same",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"hello.txt\",\"content\":\"v1\\n\"}",
+        .step_order = .{ .step_id = 21, .ordinal = 0 },
+    };
+    const step2_call = ToolCall{
+        .id = "same",
+        .provisional_id = "fx_stream_1",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"hello.txt\",\"content\":\"v2\\n\"}",
+        .step_order = .{ .step_id = 22, .ordinal = 0 },
+    };
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 1, null, step1_call, null, &.{}));
+    try finishCommittedFileStatus(&hooks, arena, 1, step1_call, true, null, .{
+        .path = "hello.txt",
+        .lines = &.{},
+        .additions = 1,
+        .deletions = 0,
+        .truncated = false,
+    }, "/Users/example/hello.txt", &.{});
+    try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 1, null, step2_call, null, &.{}));
+    try finishCommittedFileStatus(&hooks, arena, 1, step2_call, true, null, .{
+        .path = "hello.txt",
+        .lines = &.{},
+        .additions = 1,
+        .deletions = 1,
+        .truncated = false,
+    }, "/Users/example/hello.txt", &.{});
+
+    var step1_auth = false;
+    var step1_term = false;
+    var step2_auth = false;
+    var step2_term = false;
+    for (capture.events.items) |event| switch (event) {
+        .authoritative_started => |started| {
+            if (started.id.step_id == 21 and std.mem.eql(u8, started.id.call_id, "same")) step1_auth = true;
+            if (started.id.step_id == 22 and std.mem.eql(u8, started.id.call_id, "same") and
+                started.reconciles_provisional_call_id != null and
+                std.mem.eql(u8, started.reconciles_provisional_call_id.?, "fx_stream_1")) step2_auth = true;
+        },
+        .terminal => |terminal| {
+            if (terminal.id.step_id == 21 and std.mem.eql(u8, terminal.id.call_id, "same")) step1_term = true;
+            if (terminal.id.step_id == 22 and std.mem.eql(u8, terminal.id.call_id, "same")) step2_term = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(step1_auth);
+    try std.testing.expect(step1_term);
+    try std.testing.expect(step2_auth);
+    try std.testing.expect(step2_term);
+}
+
 test "failed admitted settlement keeps identity when terminal publication fails" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
