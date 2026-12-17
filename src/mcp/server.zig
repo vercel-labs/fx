@@ -334,6 +334,9 @@ pub const Server = struct {
     catalog: catalog.Catalog,
     /// Its `check_headers` is set for each page from the session's era, and its `judge` from `Options.judge`.
     store: tools.Store = .{},
+    /// How many listings fx started (`listingsStarted`), and which of them brought the list `store` holds (`listListing`).
+    listings_started: u64 = 0,
+    list_listing: u64 = 0,
     logicals: [32]Logical = undefined,
     next_handle: Handle = 1,
     timers: std.ArrayList(Timer) = .empty,
@@ -480,6 +483,19 @@ pub const Server = struct {
     /// stop and a restart until the next one.
     pub fn hasToolList(r: *const Server) bool {
         return r.catalog.cache != .none;
+    }
+
+    /// How many listings of the server's tools fx started: each first page it asked for counts, also a listing's
+    /// restart.
+    pub fn listingsStarted(r: *const Server) u64 {
+        return r.listings_started;
+    }
+
+    /// Which listing, counted as `listingsStarted` counts them, brought the list `toolList` returns; 0 before the
+    /// first. A host tells by it a list asked for after some moment from one asked for before, which may end later
+    /// and hold the same tools.
+    pub fn listListing(r: *const Server) u64 {
+        return r.list_listing;
     }
 
     /// How many tools of the list `toolList` returns fx left out, by reason; empty for a list that kept every tool and
@@ -2382,6 +2398,8 @@ pub const Server = struct {
     /// The listing ended with a list: the gathered tools and what the pages left out become the published ones.
     fn publishStore(r: *Server) void {
         r.store.publish();
+        // One listing runs at a time, so the list comes from the last one started.
+        r.list_listing = r.listings_started;
         r.dropped = r.gathering_dropped;
         r.gathering_dropped = .{};
     }
@@ -2404,7 +2422,8 @@ pub const Server = struct {
         const changed = r.catalog.generation != generation and (r.catalog.cache != .none or r.catalog.listing);
         if (changed or (was_fresh and r.catalog.cache != .fresh)) r.emit(.tools_stale);
         for (out.effects()) |effect| switch (effect) {
-            .send_page => {
+            .send_page => |page| {
+                if (page == .first) r.listings_started += 1;
                 const l = try r.newLogical(.list, .idempotent);
                 try r.start(l);
             },

@@ -62,7 +62,11 @@ pub fn load(alloc: Allocator, path: []const u8, roots: []const []const u8) Alloc
 
 fn readAdmitted(arena: Allocator, path: []const u8) ![]const u8 {
     const io = io_mod.getIo();
-    var file = try std.Io.Dir.openFileAbsolute(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+    // A symlink, a hardlink, or a fifo, which an open would wait on for a writer, is refused before it opens.
+    var file = io_mod.openExistingRegularFile(.cwd(), path, .read_only) catch |err| switch (err) {
+        error.DurablePathUnsafe => return error.InvalidSnapshot,
+        else => return err,
+    };
     defer file.close(io);
     const stat = try file.stat(io);
     if (stat.kind != .file or stat.nlink != 1 or (stat.permissions.toMode() & 0o077) != 0 or stat.size > max_bytes) return error.InvalidSnapshot;
@@ -378,6 +382,22 @@ test "snapshot round trips, rejects tampering, other scopes and v1 files, and an
     try save(alloc, path, &.{ testTree("/w", &.{}), testTree("/extra", &.{}) });
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, path, .{}));
 }
+
+// Before, the open waited for a writer of the fifo, so `@` hung at launch.
+test "a fifo in the snapshot's place is ignored at once, and nothing waits for a writer to open it" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const path = try alloc.printSentinel("{s}/scope.idx", .{home}, 0);
+    defer alloc.free(path);
+    if (mkfifo(path, 0o600) != 0) return error.SkipZigTest;
+    try std.testing.expect((try load(alloc, path, &.{"/w"})) == null);
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 test "snapshot decoding rejects every truncation and malformed fields" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
