@@ -199,7 +199,11 @@ const malformed_tool_call_retry_notice = std.fmt.comptimePrint(
 );
 
 /// What fx shows once in a chat for a model that takes no tools, with the model id.
-const toolless_notice_format = "{s} can't use tools, so it replies in text only. Choose another model with /model to read or edit files.";
+const toolless_notice_format = "{s} can't use tools, so it replies in text only. Choose a model that supports tools to read or edit files.";
+
+/// What fx shows when it cannot send images to a model that takes no tools
+/// and has no image input, with the model id.
+const toolless_image_line_format = "{s} can't read images or use tools, so fx didn't send this message. Choose a model that supports images.";
 
 /// What fx shows once the feedback is spent: the turn failed, and the next
 /// step is the user's.
@@ -13435,6 +13439,12 @@ fn processQueuedPromptLoop(
                 },
                 .no_native_image => {
                     diagnostics.recordModelCatalogEvent(true, .image_gate, "model={s} image_support=non_native err=SubscriptionNativeImageUnavailable", .{gateway_model});
+                    // A model that takes no tools cannot call the vision tool
+                    // either, so the reason is the model, not the provider.
+                    if (!model_capabilities.takesTools(request_capabilities, config.provider_capabilities.authoritative_model_catalog)) {
+                        try deps.push_text(deps.ctx, .{ .turn_failure = try overlay_arena.print(toolless_image_line_format, .{gateway_model}) });
+                        try deps.push_text(deps.ctx, .{ .turn_failure = "\n" });
+                    }
                     return error.SubscriptionNativeImageUnavailable;
                 },
             };

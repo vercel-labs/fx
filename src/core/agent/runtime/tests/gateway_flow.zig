@@ -8114,6 +8114,45 @@ test "processQueuedPrompt sends no tools to a model the authoritative catalog li
     try std.testing.expectEqual(@as(usize, 1), try toollessNoticeCount(&hooks));
 }
 
+test "processQueuedPrompt says why it holds an image back from a model without tools or image input" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image_path = try writeTestImagePath(alloc, &tmp);
+    defer alloc.free(image_path);
+    const image = try testCapturedImage(alloc, &tmp, image_path, 1);
+    defer types.freeImageAttachment(alloc, image);
+    var images = [_]types.ImageAttachment{image};
+    const text_only = [_]ModelCapabilityOverride{.{
+        .model = "lab/html-only",
+        .capabilities = .{ .catalog_listed = true, .supports_tool_use = false, .image_input_support = .non_native, .context_window = 32_000 },
+    }};
+    var gateway = FakeGateway.init(alloc, &.{});
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    hooks.capability_overrides = &text_only;
+    hooks.available_capability_overrides = &text_only;
+    hooks.tool_registry = .{ .tools = test_support.vision_agent_test_tools[0..] };
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("lab/html-only");
+    job.prompt = @constCast("Describe the attached image.");
+    job.images = &images;
+    job.authorized_image_catalog = &images;
+    var config = fixture.config();
+    config.provider_capabilities = .{ .authoritative_model_catalog = true, .vision_fallback = true };
+
+    try std.testing.expectError(error.SubscriptionNativeImageUnavailable, runFakePrompt(&gateway, &hooks, config, job));
+
+    try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    var said_why = false;
+    for (hooks.texts.items) |text| {
+        if (std.mem.find(u8, text, "lab/html-only can't read images or use tools") != null) said_why = true;
+    }
+    try std.testing.expect(said_why);
+}
+
 test "processQueuedPrompt keeps tools when a catalog that is not authoritative lists a model without tool use" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Done" }};
