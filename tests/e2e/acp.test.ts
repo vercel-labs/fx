@@ -26463,9 +26463,9 @@ describe("acp: model-independent", () => {
         }
       }
       // A cancel leaves the writer waiting: nothing finished, and the list names it as still going. (The
-      // hook that says it asks comes just before its phase turns to waiting for an approval, so the list
+      // hook that says it asks comes just before its phase turns to waiting for your approval, so the list
       // may still say working.)
-      const going = /^- writer: (working|waiting for an approval)\. For: Write the file\.$/;
+      const going = /^- writer: (working|waiting for your approval)\. For: Write the file\.$/;
       expect(seen["session/cancel"]!.outcomesBefore).toEqual([]);
       expect(seen["session/cancel"]!.note).toMatch(going);
       // A reload ends the wait: the work ended interrupted, and the next prompt needs no cancel.

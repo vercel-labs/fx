@@ -44,6 +44,7 @@ const subagent_reports = @import("../subagent/reports.zig");
 const subagent_delivery_test_controls = @import("../subagent/delivery_test_controls.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const permission_prompter = @import("../permissions/permission_prompter.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const io_mod = @import("../shared/io.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
@@ -138,8 +139,32 @@ pub const ChildAgent = struct {
     /// Whether it may hold that record on this pass
     /// (`reportSubagentStatus`). Main loop only.
     status_slot: bool = false,
+    /// Backs `ChildRun.own_approval_prompter` while this heap-allocated agent
+    /// lives, so turns its parent did not start still route tool approvals to
+    /// its parent host. Written on the main loop in `installChildRun`.
+    own_approval: OwnApproval = .{},
     /// Backs `footerLabel`.
     label_buf: [160]u8 = undefined,
+
+    const OwnApproval = struct {
+        host: ?*subagent_tool_host.Runtime = null,
+        child_id: []const u8 = &.{},
+        worker: ?*worker_runtime.WorkerRuntime = null,
+
+        fn request(
+            raw: *anyopaque,
+            alloc: Allocator,
+            req: permission_request.PermissionRequest,
+            call: types.ToolCall,
+            review: ?*const @import("../output/diff.zig").FileReview,
+            grant_offer: ?[]const types.PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *OwnApproval = @ptrCast(@alignCast(raw));
+            const host = self.host orelse return error.ChildNotAttached;
+            const worker = self.worker orelse return error.ChildNotAttached;
+            return host.requestTurnApproval(alloc, self.child_id, worker, req, call, review, grant_offer);
+        }
+    };
 
     /// How fx names the agent to the user: its name, or its id without one.
     pub fn displayName(self: *const ChildAgent) []const u8 {
@@ -3664,16 +3689,18 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Whether `child`'s waiting approval came from a run main started. Main
-        /// answers those, so no instance's screen lends one and the footer and
-        /// the agent list never say the child needs the person
-        /// (`tests/tla/subagent/TuiParentApproval.tla` NoPersonPromptForParentRouted).
+        /// Whether `child`'s waiting approval is routed to its parent host.
+        /// Every subagent tool approval routes to its parent (including turns
+        /// the user typed on the child's screen), so no instance's screen lends
+        /// one and the footer and agent list never say the child needs the
+        /// person (`tests/tla/subagent/TuiParentApproval.tla`
+        /// NoPersonPromptForParentRouted).
         fn parentRoutedApproval(app: *App, child: *ChildAgent) bool {
             const run = if (child.agent.child_run) |*value| value else return false;
             // A command's `fx mcp call` asks the person on the subagent's
             // own worker, turn or not, and never main. Its prompt may be lent.
             if (subagentApproval(app, child).any_time) return false;
-            return run.turn != null and run.startedByParent();
+            return run.turn != null or run.own_approval_prompter != null;
         }
 
         /// Whether `agent`'s approval waits on the person as it opens: an
@@ -5392,6 +5419,23 @@ pub fn Runtime(comptime App: type) type {
             var owned = run;
             // Its tool calls and hooks name it, as a subagent turn's do.
             if (owned.subagent_id == 0) owned.subagent_id = debug_trace.nextSubagentId();
+            if (child.agent.role == .subagent) {
+                if (hostOf(app, child)) |host| {
+                    child.own_approval = .{
+                        .host = host,
+                        .child_id = child.id,
+                        .worker = &child.agent.worker,
+                    };
+                    if (owned.own_approval_prompter == null) {
+                        owned.own_approval_prompter = .{
+                            .context = @ptrCast(&child.own_approval),
+                            .request_fn = ChildAgent.OwnApproval.request,
+                            .parent_checks = true,
+                            .person_at_root = host.personAtRoot(),
+                        };
+                    }
+                }
+            }
             setProgramIdentity(app, child, &owned);
             child.agent.child_run = owned;
         }
@@ -6279,7 +6323,7 @@ test "the confirmation of /permissions remember on a subagent's screen gives no 
 }
 
 test "only an approval main is to answer waits for main before the person hears of it" {
-    // A turn the person typed on the subagent's screen.
+    // A turn the person typed on the subagent's screen routes through main too.
     {
         var t: ApprovalAttentionTest = undefined;
         try t.init(.user);
@@ -6287,8 +6331,8 @@ test "only an approval main is to answer waits for main before the person hears 
         try t.register(1);
         try t.markNoted(1);
         try t.ask(1);
-        try std.testing.expect(ApprovalAttentionTest.Agents.approvalWaitsOnPerson(&t.app, &t.child.agent));
-        try std.testing.expectEqual(@as(usize, 0), t.announce());
+        try std.testing.expect(!ApprovalAttentionTest.Agents.approvalWaitsOnPerson(&t.app, &t.child.agent));
+        try std.testing.expectEqual(@as(usize, 1), t.announce());
     }
     // A command's `fx mcp call` in a run main started.
     {
@@ -6299,6 +6343,32 @@ test "only an approval main is to answer waits for main before the person hears 
         t.child.agent.approval_prompt.any_time = true;
         try std.testing.expect(ApprovalAttentionTest.Agents.approvalWaitsOnPerson(&t.app, &t.child.agent));
         try std.testing.expectEqual(@as(usize, 0), t.announce());
+    }
+    // A turn without a slot turn that uses own_approval_prompter also routes through main.
+    {
+        var t: ApprovalAttentionTest = undefined;
+        try t.init(.user);
+        defer t.deinit();
+        const Stub = struct {
+            fn request(
+                _: *anyopaque,
+                _: Allocator,
+                _: permission_request.PermissionRequest,
+                _: types.ToolCall,
+                _: ?*const @import("../output/diff.zig").FileReview,
+                _: ?[]const types.PermissionGrant,
+            ) anyerror!permission_request.OwnedPermissionResponse {
+                return error.Cancelled;
+            }
+        };
+        var marker: u8 = 0;
+        t.child.agent.child_run.?.turn = null;
+        t.child.agent.child_run.?.own_approval_prompter = .{ .context = @ptrCast(&marker), .request_fn = Stub.request, .parent_checks = true };
+        try t.register(1);
+        try t.markNoted(1);
+        try t.ask(1);
+        try std.testing.expect(!ApprovalAttentionTest.Agents.approvalWaitsOnPerson(&t.app, &t.child.agent));
+        try std.testing.expectEqual(@as(usize, 1), t.announce());
     }
     // An approval main is to answer, and main's own.
     {

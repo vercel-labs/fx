@@ -5691,10 +5691,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText(rootPrompt);
-      // The person types the task on helper's own screen, so the turn is
-      // theirs, and returns to main, where the request is lent to them.
+      // Answer the prompt directly on helper's screen; its approval also routes to main,
+      // which leaves it unanswered here so the person's denial runs.
       await typeTaskOnSubagent(activeSession, "helper", "HELPER_CHILD_READY", childPrompt);
-      await showAgent(activeSession, "main");
       releaseTask();
       const approvalPane = await activeSession.waitForText(
         COMMAND_APPROVAL_PROMPT,

@@ -578,30 +578,61 @@ pub const TurnContext = struct {
         return .{ .context = self, .request_fn = requestChildPermission, .parent_checks = true, .person_at_root = self.person_at_root };
     }
 
-    fn requestChildPermission(
-        raw: *anyopaque,
+    /// Everything needed to register one subagent tool approval on its parent host,
+    /// notify the parent, wait on the child's worker, and clear the wait on exit.
+    pub const ApprovalRoute = struct {
+        alloc: Allocator,
+        worker: *worker_runtime.WorkerRuntime,
+        live_authority: ?*authority_mod.Resolver = null,
+        approval_registry: ?*approval_registry_mod.Registry = null,
+        worker_route: ?approval_registry_mod.WorkerRoute = null,
+        child_id: []const u8,
+        child_name: ?[]const u8 = null,
+        work_id: []const u8,
+        phase_context: ?*anyopaque = null,
+        phase_fn: ?*const fn (
+            *anyopaque,
+            []const u8,
+            []const u8,
+            child_state.Phase,
+        ) anyerror!void = null,
+        /// False only when an own-turn work has not opened in the parent's state
+        /// store yet, so `phase_fn` would reject it with `StaleWork`.
+        update_phase: bool = true,
+        approval_note_context: ?*anyopaque = null,
+        approval_note_fn: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) bool = null,
+    };
+
+    /// Registers a subagent tool approval on `route`, waits on `route.worker`, and
+    /// unconditionally withdraws the registry entry and resets `child.phase` back
+    /// to `.running` before returning.
+    pub fn requestRoutedPermission(
+        route: ApprovalRoute,
         alloc: Allocator,
         request: permission_request.PermissionRequest,
         call: types.ToolCall,
         review: ?*const @import("../output/diff.zig").FileReview,
         grant_offer: ?[]const types.PermissionGrant,
     ) !permission_request.OwnedPermissionResponse {
-        const self: *TurnContext = @ptrCast(@alignCast(raw));
-        const child_id = self.child_id orelse return error.ChildNotAttached;
-        const work_id = self.active_work_id orelse return error.StaleRequest;
         const prepared = approval_registry_mod.preparedRequestFingerprint(request);
         const grant = offeredChildGrant(call.name, request.command orelse call.name);
         var context = PermissionObservation{
-            .turn = self,
+            .route = route,
             .stable_id = approval_registry_mod.stableApprovalId(
-                child_id,
-                work_id,
+                route.child_id,
+                route.work_id,
                 prepared,
             ),
             .call = call,
             .grants = grant_offer orelse &.{grant},
         };
-        return self.workerRuntime().requestPermissionBlockingObserved(
+        defer {
+            if (context.registered) {
+                if (route.approval_registry) |registry| registry.withdraw(&context.stable_id);
+            }
+            if (context.phase_entered) clearApprovalPhase(route);
+        }
+        return route.worker.requestPermissionBlockingObserved(
             alloc,
             request,
             review,
@@ -620,13 +651,15 @@ pub const TurnContext = struct {
     }
 
     const PermissionObservation = struct {
-        turn: *TurnContext,
+        route: ApprovalRoute,
         stable_id: [64]u8,
         /// The exact call the request is for, which the parent's answer checks.
         call: types.ToolCall,
         /// Set when the note to the parent could not be posted, so the refusal
         /// names that reason instead of a request fx could not hold.
         note_failed: bool = false,
+        registered: bool = false,
+        phase_entered: bool = false,
         grants: []const types.PermissionGrant,
 
         fn observe(
@@ -639,37 +672,141 @@ pub const TurnContext = struct {
             PermissionCapacityExceeded,
         }!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.turn.registerApproval(
-                self.turn.alloc,
+            registerRoutedApproval(
+                self.route,
+                self.route.alloc,
                 &self.stable_id,
                 request,
                 self.call,
                 self.grants,
+                &self.phase_entered,
             ) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.CapacityExceeded => error.PermissionCapacityExceeded,
                 else => error.PermissionRegistrationFailed,
             };
+            self.registered = true;
             // The request is registered first, so the parent's answer finds it.
             // Only a posted note counts as noted (`ParentApproval.tla` `Note`),
             // and a note that could not be posted refuses the request at once
             // (RULES.md R4.2), so the subagent never waits on a note nobody got.
-            if (self.turn.approval_note_fn) |note| {
-                const child_id = self.turn.child_id orelse return;
-                const context = self.turn.approval_note_context orelse return;
-                if (!note(context, child_id, self.turn.child_name orelse child_id, request.label)) {
+            if (self.route.approval_note_fn) |note| {
+                const context = self.route.approval_note_context orelse return;
+                if (!note(context, self.route.child_id, self.route.child_name orelse self.route.child_id, request.label)) {
                     // Not `resolve` here: withdrawing and failing clears the
                     // worker's request before it waits, and
-                    // `requestChildPermission` answers it with the refusal the
+                    // `requestRoutedPermission` answers it with the refusal the
                     // subagent reads.
                     self.note_failed = true;
-                    if (self.turn.approval_registry) |registry| registry.withdraw(&self.stable_id);
+                    self.registered = false;
+                    if (self.route.approval_registry) |registry| registry.withdraw(&self.stable_id);
                     return error.PermissionRegistrationFailed;
                 }
-                if (self.turn.approval_registry) |registry| registry.markNoted(&self.stable_id);
+                if (self.route.approval_registry) |registry| registry.markNoted(&self.stable_id);
             }
         }
     };
+
+    fn registerRoutedApproval(
+        route: ApprovalRoute,
+        alloc: Allocator,
+        stable_request_id: []const u8,
+        request: permission_request.PermissionRequest,
+        call: types.ToolCall,
+        grants: []const types.PermissionGrant,
+        phase_entered: ?*bool,
+    ) (approval_registry_mod.Error || authority_mod.Error)!void {
+        const registry = route.approval_registry orelse
+            return error.RegistryClosed;
+        const worker_route = route.worker_route orelse
+            return error.RegistryClosed;
+        const resolver = route.live_authority orelse
+            return error.HostAuthorityUnavailable;
+        var authority = if (route.update_phase)
+            try resolver.resolve(alloc, route.child_id)
+        else
+            try resolver.resolveForUser(alloc, route.child_id, .ask);
+        defer authority.deinit(alloc);
+        if (route.update_phase) {
+            try applyPhaseTransition(route, .awaiting_approval);
+            if (phase_entered) |entered| entered.* = true;
+        }
+        registry.registerTool(
+            stable_request_id,
+            route.child_id,
+            authority.root_id,
+            route.work_id,
+            request,
+            call,
+            grants,
+            worker_route,
+            io_mod.milliTimestamp(),
+        ) catch |err| {
+            if (route.update_phase) {
+                if (phase_entered) |entered| entered.* = false;
+                try applyPhaseTransition(route, .running);
+            }
+            return err;
+        };
+        debug_trace.eventf("subagent", "approval_wait_registered", .{}, "child={s} work_id={s}", .{ route.child_id, route.work_id });
+    }
+
+    fn applyPhaseTransition(
+        route: ApprovalRoute,
+        phase: child_state.Phase,
+    ) approval_registry_mod.Error!void {
+        const apply = route.phase_fn orelse return error.CommitFailed;
+        apply(
+            route.phase_context orelse return error.CommitFailed,
+            route.child_id,
+            route.work_id,
+            phase,
+        ) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.CommitFailed,
+        };
+    }
+
+    fn clearApprovalPhase(route: ApprovalRoute) void {
+        const apply = route.phase_fn orelse return;
+        const context = route.phase_context orelse return;
+        apply(context, route.child_id, route.work_id, .running) catch |err| {
+            // The turn already finished or the child closed; its final phase is already stored.
+            if (err == error.StaleWork or err == error.ChildUnavailable) return;
+            debug_trace.logf("subagent", "approval phase reset failed child={s} work_id={s} err={s}", .{ route.child_id, route.work_id, @errorName(err) });
+        };
+    }
+
+    fn approvalRoute(self: *TurnContext, child_id: []const u8, work_id: []const u8) ApprovalRoute {
+        return .{
+            .alloc = self.alloc,
+            .worker = self.workerRuntime(),
+            .live_authority = self.live_authority,
+            .approval_registry = self.approval_registry,
+            .worker_route = self.approval_worker_route,
+            .child_id = child_id,
+            .child_name = self.child_name,
+            .work_id = work_id,
+            .phase_context = self.phase_context,
+            .phase_fn = self.phase_fn,
+            .approval_note_context = self.approval_note_context,
+            .approval_note_fn = self.approval_note_fn,
+        };
+    }
+
+    fn requestChildPermission(
+        raw: *anyopaque,
+        alloc: Allocator,
+        request: permission_request.PermissionRequest,
+        call: types.ToolCall,
+        review: ?*const @import("../output/diff.zig").FileReview,
+        grant_offer: ?[]const types.PermissionGrant,
+    ) !permission_request.OwnedPermissionResponse {
+        const self: *TurnContext = @ptrCast(@alignCast(raw));
+        const child_id = self.child_id orelse return error.ChildNotAttached;
+        const work_id = self.active_work_id orelse return error.StaleRequest;
+        return requestRoutedPermission(self.approvalRoute(child_id, work_id), alloc, request, call, review, grant_offer);
+    }
 
     fn resolveLiveToolAction(
         raw: *anyopaque,
@@ -708,47 +845,9 @@ pub const TurnContext = struct {
         call: types.ToolCall,
         grants: []const types.PermissionGrant,
     ) (approval_registry_mod.Error || authority_mod.Error)!void {
-        const registry = self.approval_registry orelse
-            return error.RegistryClosed;
-        const worker_route = self.approval_worker_route orelse
-            return error.RegistryClosed;
         const child_id = self.child_id orelse return error.ChildNotAttached;
         const work_id = self.active_work_id orelse return error.StaleRequest;
-        var authority = try self.resolveLiveAuthority(alloc);
-        defer authority.deinit(alloc);
-        try self.transitionPhase(work_id, .awaiting_approval);
-        registry.registerTool(
-            stable_request_id,
-            child_id,
-            authority.root_id,
-            work_id,
-            request,
-            call,
-            grants,
-            worker_route,
-            io_mod.milliTimestamp(),
-        ) catch |err| {
-            try self.transitionPhase(work_id, .running);
-            return err;
-        };
-        debug_trace.eventf("subagent", "approval_wait_registered", .{}, "child={s} work_id={s}", .{ child_id, work_id });
-    }
-
-    fn transitionPhase(
-        self: *TurnContext,
-        work_id: []const u8,
-        phase: child_state.Phase,
-    ) approval_registry_mod.Error!void {
-        const apply = self.phase_fn orelse return error.CommitFailed;
-        apply(
-            self.phase_context orelse return error.CommitFailed,
-            self.child_id orelse return error.CommitFailed,
-            work_id,
-            phase,
-        ) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => error.CommitFailed,
-        };
+        return registerRoutedApproval(self.approvalRoute(child_id, work_id), alloc, stable_request_id, request, call, grants, null);
     }
 
     pub fn commit(self: *TurnContext, work_id: []const u8, turn: types.HistoryTurn) CommitError!void {
@@ -1497,6 +1596,204 @@ test "a refused stop answer ends a child's permission wait with the reason" {
     defer answered.deinit();
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, answered.decision);
     try std.testing.expect(std.mem.find(u8, answered.feedback.?, "Your parent stopped you before answering this request") != null);
+}
+
+test "subagent approval resets phase to running after answer and after note failure" {
+    const alloc = std.testing.allocator;
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(a, &.{"shell"}, &.{}, .{}, &.{}) catch return error.OutOfMemory;
+        }
+    };
+    const Route = struct {
+        fn submit(
+            raw: *anyopaque,
+            request_id: u64,
+            response: permission_request.OwnedPermissionResponse,
+            commit: ?worker_runtime.WorkerRuntime.PermissionCommit,
+        ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+            const worker: *worker_runtime.WorkerRuntime = @ptrCast(@alignCast(raw));
+            return worker.submitPermissionResponseAfterCommit(request_id, response, commit);
+        }
+        fn cancel(_: *anyopaque) void {}
+        fn pin(_: *anyopaque) bool {
+            return true;
+        }
+        fn release(_: *anyopaque) void {}
+    };
+    const PhaseLog = struct {
+        last: child_state.Phase = .running,
+        count: usize = 0,
+        fn apply(raw: *anyopaque, _: []const u8, _: []const u8, phase: child_state.Phase) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last = phase;
+            self.count += 1;
+        }
+    };
+    const Note = struct {
+        allow_post: bool,
+        registered: ?*std.Io.Event = null,
+        fn post(raw: *anyopaque, _: []const u8, _: []const u8, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.registered) |ev| ev.set(io_mod.getIo());
+            return self.allow_post;
+        }
+    };
+
+    // Case 1: note fails to post -> denied, withdrawn, phase returns to running.
+    {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+        defer child_registry.deinit(alloc);
+        var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "task"), .permission_mode = .ask, .created_at_ms = 1 };
+        defer work.deinit(alloc);
+        try child_registry.appendPersistent(alloc, "child-1", "worker", "", work);
+        try parent.stateStore().save(alloc, child_registry);
+        var resolver = authority_mod.Resolver{ .children = &parent.children, .root_id = parent.parent.id(), .host = .{ .resolve_fn = Host.resolve } };
+        var approvals = approval_registry_mod.Registry{ .alloc = alloc };
+        defer approvals.deinit();
+        var phase_log = PhaseLog{};
+        var note = Note{ .allow_post = false };
+        var turn = TurnContext{
+            .alloc = alloc,
+            .runtime = undefined,
+            .managed_executions = undefined,
+            .child = null,
+            .child_id = "child-1",
+            .active_work_id = "work-1",
+            .approval_registry = &approvals,
+            .live_authority = &resolver,
+            .phase_context = &phase_log,
+            .phase_fn = PhaseLog.apply,
+            .approval_note_context = &note,
+            .approval_note_fn = Note.post,
+        };
+        turn.approval_worker_route = .{ .context = &turn.worker, .submit_fn = Route.submit, .cancel_fn = Route.cancel, .pin_fn = Route.pin, .release_fn = Route.release };
+        _ = turn.worker.beginDirectProcessing(1);
+        defer turn.worker.finishProcessing();
+
+        var response = try turn.permissionPrompter().request(alloc, .{ .label = "Allow?" }, .{ .id = "call-1", .name = "shell", .arguments_json = "{}" }, null, null);
+        defer response.deinit();
+        try std.testing.expectEqual(types.ToolPermissionDecision.deny, response.decision);
+        try std.testing.expectEqual(child_state.Phase.running, phase_log.last);
+        try std.testing.expectEqual(@as(usize, 2), phase_log.count);
+        try std.testing.expect((try approvals.firstPendingForChild(alloc, "child-1")) == null);
+    }
+
+    // Case 2: answered directly on worker (e.g. user on child screen) -> withdrawn, phase returns to running.
+    {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+        defer child_registry.deinit(alloc);
+        var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "task"), .permission_mode = .ask, .created_at_ms = 1 };
+        defer work.deinit(alloc);
+        try child_registry.appendPersistent(alloc, "child-1", "worker", "", work);
+        try parent.stateStore().save(alloc, child_registry);
+        var resolver = authority_mod.Resolver{ .children = &parent.children, .root_id = parent.parent.id(), .host = .{ .resolve_fn = Host.resolve } };
+        var approvals = approval_registry_mod.Registry{ .alloc = alloc };
+        defer approvals.deinit();
+        var phase_log = PhaseLog{};
+        var registered: std.Io.Event = .unset;
+        var note = Note{ .allow_post = true, .registered = &registered };
+        var turn = TurnContext{
+            .alloc = alloc,
+            .runtime = undefined,
+            .managed_executions = undefined,
+            .child = null,
+            .child_id = "child-1",
+            .active_work_id = "work-1",
+            .approval_registry = &approvals,
+            .live_authority = &resolver,
+            .phase_context = &phase_log,
+            .phase_fn = PhaseLog.apply,
+            .approval_note_context = &note,
+            .approval_note_fn = Note.post,
+        };
+        turn.approval_worker_route = .{ .context = &turn.worker, .submit_fn = Route.submit, .cancel_fn = Route.cancel, .pin_fn = Route.pin, .release_fn = Route.release };
+        _ = turn.worker.beginDirectProcessing(1);
+        defer turn.worker.finishProcessing();
+
+        const Runner = struct {
+            fn run(prompter: permission_prompter.Prompter, out: *?permission_request.OwnedPermissionResponse, done: *std.Io.Event) void {
+                out.* = prompter.request(std.testing.allocator, .{ .label = "Allow?" }, .{ .id = "call-1", .name = "shell", .arguments_json = "{}" }, null, null) catch null;
+                done.set(io_mod.getIo());
+            }
+        };
+        var response: ?permission_request.OwnedPermissionResponse = null;
+        var done: std.Io.Event = .unset;
+        const thread = try std.Thread.spawn(.{}, Runner.run, .{ turn.permissionPrompter(), &response, &done });
+        registered.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
+            turn.worker.requestCancel();
+            thread.join();
+            return error.Timeout;
+        };
+        const req_id = turn.worker.awaitedPermissionRequestId() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(worker_runtime.PermissionSubmissionResult.accepted, turn.worker.submitPermissionResponse(req_id, permission_request.OwnedPermissionResponse.init(alloc, .once, null)));
+        done.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
+            turn.worker.requestCancel();
+            thread.join();
+            return error.Timeout;
+        };
+        thread.join();
+        var answered = response orelse return error.TestUnexpectedResult;
+        defer answered.deinit();
+        try std.testing.expectEqual(types.ToolPermissionDecision.once, answered.decision);
+        try std.testing.expectEqual(child_state.Phase.running, phase_log.last);
+        try std.testing.expectEqual(@as(usize, 2), phase_log.count);
+        try std.testing.expect((try approvals.firstPendingForChild(alloc, "child-1")) == null);
+    }
+
+    // Case 3: StaleWork returned on exit (turn already ended) is ignored without failing.
+    {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+        defer child_registry.deinit(alloc);
+        var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "task"), .permission_mode = .ask, .created_at_ms = 1 };
+        defer work.deinit(alloc);
+        try child_registry.appendPersistent(alloc, "child-1", "worker", "", work);
+        try parent.stateStore().save(alloc, child_registry);
+        var resolver = authority_mod.Resolver{ .children = &parent.children, .root_id = parent.parent.id(), .host = .{ .resolve_fn = Host.resolve } };
+        var approvals = approval_registry_mod.Registry{ .alloc = alloc };
+        defer approvals.deinit();
+        const StaleOnReset = struct {
+            resets: usize = 0,
+            fn apply(raw: *anyopaque, _: []const u8, _: []const u8, phase: child_state.Phase) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                if (phase == .running) {
+                    self.resets += 1;
+                    return error.StaleWork;
+                }
+            }
+        };
+        var stale = StaleOnReset{};
+        var note = Note{ .allow_post = false };
+        var worker = worker_runtime.WorkerRuntime{};
+        defer worker.deinit(alloc);
+        _ = worker.beginDirectProcessing(2);
+        defer worker.finishProcessing();
+        var response = try TurnContext.requestRoutedPermission(.{
+            .alloc = alloc,
+            .worker = &worker,
+            .live_authority = &resolver,
+            .approval_registry = &approvals,
+            .worker_route = .{ .context = &worker, .submit_fn = Route.submit, .cancel_fn = Route.cancel, .pin_fn = Route.pin, .release_fn = Route.release },
+            .child_id = "child-1",
+            .work_id = "work-1",
+            .phase_context = &stale,
+            .phase_fn = StaleOnReset.apply,
+            .approval_note_context = &note,
+            .approval_note_fn = Note.post,
+        }, alloc, .{ .label = "Allow?" }, .{ .id = "call-1", .name = "shell", .arguments_json = "{}" }, null, null);
+        defer response.deinit();
+        try std.testing.expectEqual(types.ToolPermissionDecision.deny, response.decision);
+        try std.testing.expectEqual(@as(usize, 1), stale.resets);
+    }
 }
 
 test "a subagent's approval offer records the shell epoch it was made under" {

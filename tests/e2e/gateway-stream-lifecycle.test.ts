@@ -12711,16 +12711,15 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       });
       await session.waitForStableComposer(15_000);
       await session.sendText("Delegate the prepared search.");
-      // The person types the searcher's task on its own screen, so the turn is
-      // theirs, and returns to main, where the request is lent to them.
+      // Answer the prompt directly on searcher's screen.
       await typeTaskOnSubagent(session, "searcher", "SEARCHER_CHILD_READY", "Search the fixture, then read notes.txt.");
-      await showAgent(session, "main");
       releaseTask();
       await session.waitForPane(pane => pane.includes("APPROVAL_SEARCH") && pane.includes("esc cancel"), 15_000);
       expect(existsSync(join(target, "match.txt"))).toBe(true);
       renameSync(target, join(root.workspace, "moved-target"));
       await session.sendKeys("Enter");
       await within(childReadBack.promise, 15_000, "the child to read notes.txt back");
+      await showAgent(session, "main");
       // The reply's last words show before its turn ends, so the wait also
       // holds for the turn's end before the composer and trace reads below.
       await session.waitForReplyAndTurnEnd("MAIN_SAW_SEARCHER_READY", 15_000);

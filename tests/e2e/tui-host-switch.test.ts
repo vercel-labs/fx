@@ -3240,7 +3240,6 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       }, async (session, { workspace }) => {
         await session.sendText("SWITCH_USER");
         await typeTaskOnSubagent(session, "writer", "SWITCH_CJ_WRITER_READY", "SWITCH_CJ_WRITE_TASK");
-        await showAgent(session, "main");
         await session.waitForText("Apply this change?", 30_000);
         // Either Ctrl+J used to allow the write once, the highlighted choice.
         await session.sendKeys("C-j");
@@ -3353,7 +3352,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         writeDone.release();
         await until("main's second status", () => statuses.length === 2, 60_000);
       }, writeSpikeWriter);
-      expect(statuses[0]).toContain("writer: waiting for an approval");
+      expect(statuses[0]).toContain("writer: waiting for your approval");
       expect(statuses[0]).not.toContain("writer: working");
       expect(statuses[1]).toContain("writer: idle");
       expect(statuses[1]).not.toContain("waiting for");
@@ -3403,7 +3402,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(pane).not.toContain("writer needs approval");
         expect(pane).not.toContain("needs permission");
       }, writeSpikeWriter);
-      expect(statuses[0]).toContain("writer: waiting for an approval");
+      expect(statuses[0]).toContain("writer: waiting for your approval");
       expect(statuses[1]).toContain("writer: idle");
       expect(statuses[1]).not.toContain("waiting for");
     },
@@ -3770,13 +3769,13 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // must be read from a later turn.
         await session.waitForText("SWITCH_MAIN_READY2", 30_000);
         await typeTaskOnSubagent(session, "writer", "SWITCH_WRITER_READY", "SWITCH_WRITE_TASK");
-        await showAgent(session, "main");
         await session.waitForText("Subagent writer needs permission", 30_000);
         // Now the helper reports: a fresh turn starts while the writer waits,
         // and its note carries the wait.
         promptShows.release();
         await until("the row of the turn the wait began in", () => rows.start !== undefined, 60_000);
         await session.sendKeys("1");
+        await showAgent(session, "main");
         // The writer's file shows fx took the answer, so main's status that
         // follows reads a writer that works, not one that still waits.
         await until("the writer's approved write", () => existsSync(join(workspace, "switch-row.txt")));
@@ -3792,7 +3791,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       }, writeSpikeWriter);
 
       // A typed turn has no named work, so the row names the last completed one.
-      expect(rows.start).toContain("- writer: waiting for an approval when this turn started, last work completed. For: SWITCH_READY_TASK");
+      expect(rows.start).toContain("- writer: waiting for your approval when this turn started, last work completed. For: SWITCH_READY_TASK");
       expect(rows.later).toBe(rows.start);
       expect(statusDuring).toContain("writer: working");
       expect(statusDuring).not.toContain("waiting for");
@@ -3853,9 +3852,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(pane).not.toContain("needs permission");
         expect(writerRecords().filter((record) => record.state === "blocked")).toEqual([]);
       }, writeSpikeWriter, true);
-      // The registry still says the writer waits for the approval, since main
-      // started its turn and answers it.
-      expect(waitingRow).toContain("- writer: waiting for an approval when this turn started.");
+      // The registry says the writer waits for the parent's approval.
+      expect(waitingRow).toContain("- writer: waiting for your approval when this turn started.");
     },
     TIMEOUT,
   );
@@ -7490,12 +7488,15 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
   );
 
   test(
-    "a turn the person typed on the subagent's screen keeps its approval, lent as before",
+    "a turn the person typed on the subagent's screen routes its approval to main instead of lending it",
     async () => {
       let childCalls = 0;
       let mainSawNote = false;
       await withFx((body) => {
-        if (SPIKE_MAIN(body) && body.includes(SPIKE_NOTE)) mainSawNote = true;
+        if (SPIKE_MAIN(body) && latestUserText(body).includes(SPIKE_NOTE) && !body.includes('"main_e4_approve"')) {
+          mainSawNote = true;
+          return toolCall("main_e4_approve", "subagent", { action: "approve", agent: "writer" });
+        }
         if (!SPIKE_MAIN(body)) {
           childCalls += 1;
           if (childCalls === 1) return text("child_e4_ready", "SPIKE_E4_READY");
@@ -7515,13 +7516,11 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
         await session.waitForPane((pane) => pane.includes("SPIKE_E4_FIRST"), 20_000);
         // A turn the person types on the subagent's own screen.
         await session.sendText("SPIKE_E4_TYPED");
-        await session.waitForPane((pane) => pane.includes("Apply this change?"), 30_000);
+        await until("the write", () => existsSync(join(workspace, "spike-e4.txt")), 30_000);
+        expect(mainSawNote).toBe(true);
         await showAgent(session, "main");
-        // Its approval is lent to main's screen, as it was before Part 2.
-        await session.waitForPane((pane) => pane.includes("Subagent writer needs permission"), 30_000);
-        await session.sendKeys("1");
-        await until("the write", () => existsSync(join(workspace, "spike-e4.txt")));
-        expect(mainSawNote).toBe(false);
+        const mainPane = await session.capturePane();
+        expect(mainPane).not.toContain("Subagent writer needs permission");
       }, writeSpikeWriter);
     },
     TIMEOUT,
