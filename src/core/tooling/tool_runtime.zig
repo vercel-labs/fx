@@ -427,7 +427,9 @@ pub const Context = struct {
         return input;
     }
 
-    fn admissionAutoClassifier(self: Context) permission_auto_classifier.Classifier {
+    /// The safety reviewer this context's admission uses. Its provider input
+    /// borrows the context's sign-in and settings.
+    pub fn admissionAutoClassifier(self: Context) permission_auto_classifier.Classifier {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
         const reviewer = self.permission_reviewer_provider orelse
             return permission_auto_classifier.Classifier.disabled();

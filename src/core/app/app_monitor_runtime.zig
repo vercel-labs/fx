@@ -161,6 +161,9 @@ pub fn Runtime(comptime App: type) type {
                 var arena = std.heap.ArenaAllocator.init(app.alloc);
                 defer arena.deinit();
                 var config: ?monitor.RunConfigInput = null;
+                // Auto mode with no rule: the safety review decides, after the
+                // first frame and off the loop (`app_monitor_actions.startReview`).
+                var review_decides = false;
                 const hold: ?saved.PauseKind = switch (plan) {
                     .skip_exhausted, .skip_invalid, .route_to_agent => {
                         self.changed = true;
@@ -169,7 +172,10 @@ pub fn Runtime(comptime App: type) type {
                     },
                     .keep_paused => |why| why,
                     .needs_admission => switch (app_monitor_actions.Runtime(App).admit(app, agent, arena.allocator(), entry)) {
-                        .refused => |denial| denial.reason,
+                        .refused => |denial| refused: {
+                            review_decides = denial.review_may_decide;
+                            break :refused denial.reason;
+                        },
                         .reminder => null,
                         .command => |cfg| blk: {
                             config = cfg;
@@ -178,11 +184,14 @@ pub fn Runtime(comptime App: type) type {
                     },
                 };
                 if (hold) |why| {
-                    const reason = if (why == .already_paused) entry.pause_reason orelse "paused" else saved.defaultPauseReason(why, entry.kind);
+                    const reason = if (review_decides)
+                        app_monitor_actions.review_pending_reason
+                    else if (why == .already_paused) entry.pause_reason orelse "paused" else saved.defaultPauseReason(why, entry.kind);
                     try registry.restoreEntry(entry, null, reason);
                     if (!entry.paused) self.changed = true;
                     self.notePause(reason);
-                    debug_trace.logf("monitor", "event=restore_paused id={s} reason={s}", .{ monitor.traceId(entry.id), @tagName(why) });
+                    debug_trace.logf("monitor", "event=restore_paused id={s} reason={s}", .{ monitor.traceId(entry.id), if (review_decides) "review" else @tagName(why) });
+                    if (review_decides) queueReview(app, registry, entry.id, why, entry.kind);
                 } else if (entry.kind == .stream) {
                     if (self.count == self.pending.len) return error.TooManyMonitors;
                     var owned = try monitor.StoredRunConfig.cloneFrom(app.alloc, config orelse return error.MissingRunConfig);
@@ -194,6 +203,19 @@ pub fn Runtime(comptime App: type) type {
                     try registry.restoreEntry(entry, config, null);
                     self.noteRestored(entry);
                 }
+            }
+
+            /// Queues the review of restored monitor `id` for the owner's next
+            /// tick; one that cannot queue keeps the usual reason.
+            fn queueReview(app: *App, registry: *monitor.Registry, id: []const u8, why: saved.PauseKind, kind: ?saved.EntryKind) void {
+                const queued = queued: {
+                    const req = (registry.pausedRequest(app.alloc, id) catch break :queued false) orelse break :queued false;
+                    defer req.deinit(app.alloc);
+                    break :queued registry.enqueueDeferredAction(.{ .review = req }) catch false;
+                };
+                if (queued) return;
+                debug_trace.logf("monitor", "event=review_not_queued id={s}", .{monitor.traceId(id)});
+                registry.pauseItem(id, saved.defaultPauseReason(why, kind), false);
             }
 
             fn noteRestored(self: *RestoreBatch, entry: saved.Entry) void {
@@ -339,6 +361,7 @@ pub fn Runtime(comptime App: type) type {
             const home = io_mod.homeDir() orelse return;
             const registry = &agent.monitors;
             defer registry.releaseSession(session_id);
+            registry.cancelReviews("session_closed");
             if (registry.isReadOnlyRecord()) return;
 
             const active_execs = registry.snapshotActiveExecsForClose(app.alloc) catch &.{};

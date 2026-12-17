@@ -1241,17 +1241,24 @@ pub fn Runtime(comptime App: type) type {
                 app.keepLentApproval(agent, pending_request)
             else
                 false;
-            const management_active = if (comptime @hasField(
-                @TypeOf(agent.approval_prompt),
-                "rule_management",
-            ))
-                agent.approval_prompt.rule_management != null
+            // A prompt fx asks itself stays until the worker asks its own.
+            const host_prompt = if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "isHostPrompt"))
+                agent.approval_prompt.isHostPrompt()
             else
                 false;
-            const approval_changed = if (keep_lent or (management_active and pending_request == null))
+            const resume_shown: ?u64 = if (comptime @hasField(@TypeOf(agent.approval_prompt), "monitor_resume"))
+                if (agent.approval_prompt.monitor_resume) agent.approval_prompt.request.?.id else null
+            else
+                null;
+            const approval_changed = if (keep_lent or (host_prompt and pending_request == null))
                 false
             else
                 agent.approval_prompt.syncRequest(app.alloc, pending_request) catch false;
+            if (resume_shown) |request_id| {
+                if (comptime @hasDecl(App, "dropMonitorResumeApproval")) {
+                    if (!agent.approval_prompt.monitor_resume) app.dropMonitorResumeApproval(agent, request_id, .replaced);
+                }
+            }
             // A command's `fx mcp call` asks the person, never main, so its
             // prompt is lent and named for the subagent even in a run main
             // started (`app_agents_runtime` parentRoutedApproval).

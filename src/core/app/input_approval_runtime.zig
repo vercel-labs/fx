@@ -11,7 +11,6 @@ const types = @import("../shared/types.zig");
 const input_interrupt_runtime = @import("input_interrupt_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
-const session_permission_state = @import("../permissions/session_permission_state.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
@@ -289,6 +288,10 @@ pub fn ApprovalRuntime(comptime App: type) type {
                 try submitRuleManagementChoice(app, agent, decision);
                 return .submitted;
             }
+            if (agent.approval_prompt.monitor_resume) {
+                try submitMonitorResumeChoice(app, agent, decision);
+                return .submitted;
+            }
             var response = try agent.approval_prompt.decision.materializeResponse(
                 app.alloc,
                 decision,
@@ -347,23 +350,8 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     return;
                 }
                 const managed = agent.approval_prompt.rule_management orelse return;
-                var current = try agent.session.snapshotPermissionState(app.alloc);
-                defer current.deinit(app.alloc);
-                const result = try session_permission_state.apply(
-                    app.alloc,
-                    current,
-                    managed.event,
-                );
-                switch (result) {
-                    .applied => |next_value| {
-                        var next = next_value;
-                        defer next.deinit(app.alloc);
-                        try app_session_runtime.Runtime(App).commitPermissionState(
-                            app,
-                            agent,
-                            next,
-                        );
-                        agent.session.replacePermissionStateOwned(app.alloc, &next);
+                switch (try app_session_runtime.Runtime(App).applyPermissionRuleEvent(app, agent, managed.event)) {
+                    .applied => {
                         clearApprovalPromptAfterSubmission(app, agent);
                         try app.writeDomainNotice(.{
                             .topic = "permissions",
@@ -400,12 +388,47 @@ pub fn ApprovalRuntime(comptime App: type) type {
             }
         }
 
+        /// A monitor's Resume question is fx's, not a worker's: its answer
+        /// goes to the monitor runtime, which holds what it runs. The prompt
+        /// closes first; the answer keeps its own copy of what it showed.
+        fn submitMonitorResumeChoice(
+            app: *App,
+            agent: *AppAgent,
+            decision: ToolPermissionDecision,
+        ) !void {
+            if (comptime !@hasDecl(App, "answerMonitorResumeApproval")) {
+                return error.MonitorResumeUnavailable;
+            } else {
+                var shown_storage = std.heap.ArenaAllocator.init(app.alloc);
+                defer shown_storage.deinit();
+                const request = agent.approval_prompt.request.?;
+                const shown = try permission_request.OwnedPermissionRequest.dupe(shown_storage.allocator(), request.view());
+                clearApprovalPromptAfterSubmission(app, agent);
+                app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
+                app.answerMonitorResumeApproval(agent, shown.id, decision, shown.view());
+                requestActiveSurfaceFrame(app);
+            }
+        }
+
+        /// Esc on a monitor's Resume question keeps the monitor paused and
+        /// leaves the agent's turn alone: no worker waits on it.
+        fn cancelMonitorResume(app: *App, agent: *AppAgent) void {
+            const request_id = agent.approval_prompt.request.?.id;
+            clearApprovalPrompt(app, agent, "monitor_resume_cancelled");
+            app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
+            if (comptime @hasDecl(App, "dropMonitorResumeApproval")) {
+                app.dropMonitorResumeApproval(agent, request_id, .cancelled);
+            }
+            requestActiveSurfaceFrame(app);
+        }
+
         fn subagentIdOf(app: *App, agent: *AppAgent) ?[]const u8 {
             if (comptime !@hasDecl(App, "subagentIdOf")) return null;
             return app.subagentIdOf(agent);
         }
 
         pub fn cancelApprovalOperation(app: *App, agent: *AppAgent) !void {
+            if (agent.approval_prompt.monitor_resume) return cancelMonitorResume(app, agent);
             // A subagent's approval main's screen shows is cancelled in that
             // subagent's context, as its own screen would cancel it.
             if (comptime @hasDecl(App, "answerLentApproval")) {

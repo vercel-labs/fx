@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { Profile } from "./shell-sessions";
-import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
+import { type FakeGatewayOptions, fakeGatewayFinalText, fakeGatewayHeldDecision, fakeGatewayPermissionDecision, fakeGatewayToolCall, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
 
 const TIMEOUT = 120_000;
 // A poller that records its pid and prints one line a second.
@@ -25,9 +25,9 @@ function openGate(profile: Profile) {
   writeFileSync(join(profile.workspace, "go"), "");
 }
 
-function scenario(name: string, body: (profile: Profile) => Promise<void>, bin: string = FX_BIN) {
+function scenario(name: string, body: (profile: Profile) => Promise<void>, bin: string = FX_BIN, gatewayOptions: FakeGatewayOptions = {}) {
   test.skipIf(!tmuxAvailable())(name, async () => {
-    const profile = new Profile(name.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 32), bin);
+    const profile = new Profile(name.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 32), bin, gatewayOptions);
     let passed = false;
     try {
       profile.settings(ON);
@@ -2831,7 +2831,8 @@ scenario("monitor controls: denied or missing permission preserves prior state a
   const watchPid = await pidWrittenTo(watchPidFile);
   expect(processAlive(watchPid)).toBe(true);
 
-  // 1. Pause mon-1 and attempt Resume without a remembered rule: must hold, preserve paused 5m, and not leak command text.
+  // 1. Pause mon-1 and Resume without a remembered rule: Resume asks the start's
+  // question, and No keeps it paused at 5m without leaking command text.
   await shell.session.sendText("/monitor");
   await shell.session.waitForText("Monitors 2", 30_000);
   await shell.session.sendKeys("Enter");
@@ -2841,7 +2842,10 @@ scenario("monitor controls: denied or missing permission preserves prior state a
   await shell.session.waitForText("Monitor mon-1 paused.", 15_000);
   await shell.session.waitForText("Resume monitor", 15_000);
   await shell.session.sendKeys("Enter");
-  await shell.session.waitForText("Permission required.", 15_000);
+  await waitFor(() => monitorTrace(profile, "event=resume_approval_shown id=mon-1").length === 1, "the resume question for mon-1");
+  await shell.session.waitForPane((pane) => pane.includes("Would you like to run the following command every 5m?") && pane.includes("don't ask again for this scheduled command"), 15_000);
+  await shell.session.sendKeys("3");
+  await shell.session.waitForText("Resume cancelled.", 15_000);
   const schedPane = await shell.session.capturePane();
   expect(schedPane).toContain("schedule · paused");
   expect(schedPane).toContain("5m");
@@ -2864,7 +2868,11 @@ scenario("monitor controls: denied or missing permission preserves prior state a
 
   await shell.session.waitForText("Resume monitor", 15_000);
   await shell.session.sendKeys("Enter");
-  await shell.session.waitForText("Permission required.", 15_000);
+  await waitFor(() => monitorTrace(profile, "event=resume_approval_shown id=mon-2").length === 1, "the resume question for mon-2");
+  await shell.session.waitForPane((pane) => pane.includes("Would you like to run the following command?") && pane.includes("don't ask again for this monitor command"), 15_000);
+  await shell.session.sendKeys("3");
+  await waitFor(() => monitorTrace(profile, "event=resume_approval_dropped id=mon-2").some((line) => line.includes("reason=denied")), "No on the mon-2 question");
+  expect(monitorTrace(profile, "event=resume id=mon-2")).toHaveLength(0);
   expect(existsSync(watchPidFile)).toBe(false);
 
   // 3. Stop mon-2 and inspect Recent detail: read-only with no Restart action and no launch on Enter.
@@ -2889,6 +2897,160 @@ scenario("monitor controls: denied or missing permission preserves prior state a
   await shell.session.sendKeys("Escape");
   await shell.quit();
 });
+
+scenario("monitor controls: in ask mode Resume asks the start's question; Esc and No keep it paused, Yes once resumes once, Yes always saves the session rule", async (profile) => {
+  writeFileSync(join(profile.workspace, "status.txt"), "ok\n");
+  profile.script("Start the status schedule.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: "cat status.txt", label: "status" }),
+    () => fakeGatewayFinalText("STATUS_STARTED"),
+  ]);
+  const env = { FX_TRACE_SCOPES: "wiring,monitor,input", FX_PERMISSION_MODE: "ask", FX_TEST_MONITOR_EVERY_MS: "60000" };
+  const question = "Would you like to run the following command every 5m?";
+  const shell = await profile.launch({ env });
+  await shell.session.resizeWindow(100, 28, 150);
+  await shell.session.sendText("Start the status schedule.");
+  await shell.session.waitForText(question, 30_000);
+  await shell.session.sendKeys("1");
+  await shell.session.waitForReplyAndTurnEnd("STATUS_STARTED", 30_000);
+  const id = shell.current()!;
+  const requests = profile.gateway.requests.length;
+  const approvalCancels = () => readFileSync(profile.wiring, "utf8").split("\n").filter((line) => line.includes("cancel approval operation"));
+  const dropped = (reason: string) => monitorTrace(profile, "event=resume_approval_dropped id=mon-1").filter((line) => line.includes(`reason=${reason}`));
+  const askResume = async (shown: number) => {
+    await shell.session.waitForText("Resume monitor", 15_000);
+    await shell.session.sendKeys("Enter");
+    await waitFor(() => monitorTrace(profile, "event=resume_approval_shown id=mon-1").length === shown, `resume question ${shown}`);
+    await shell.session.waitForPane((pane) => pane.includes(question) && pane.includes("don't ask again for this scheduled command"), 15_000);
+  };
+
+  await shell.session.sendText("/monitor");
+  await shell.session.waitForText("Monitors 1", 30_000);
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Pause monitor", 15_000);
+  await shell.session.sendKeys("Down");
+  await shell.session.sendKeys("Enter");
+  await shell.session.waitForText("Monitor mon-1 paused.", 15_000);
+
+  // Esc closes the question, keeps the monitor paused, and cancels no turn.
+  await askResume(1);
+  await shell.session.sendKeys("Escape");
+  await waitFor(() => dropped("cancelled").length === 1, "Esc on the resume question");
+  await shell.session.waitForText("Resume cancelled.", 15_000);
+  expect(approvalCancels()).toHaveLength(0);
+
+  // No keeps it paused too.
+  await askResume(2);
+  await shell.session.sendKeys("3");
+  await waitFor(() => dropped("denied").length === 1, "No on the resume question");
+  expect(monitorTrace(profile, "event=resume id=mon-1")).toHaveLength(0);
+  expect((await shell.session.capturePane())).toContain("schedule · paused");
+
+  // Yes once resumes this time only.
+  await askResume(3);
+  await shell.session.sendKeys("1");
+  await waitFor(() => monitorTrace(profile, "event=resume id=mon-1").length === 1, "Yes once resumes");
+  await shell.session.waitForText("Monitor mon-1 resumed.", 15_000);
+  expect(monitorTrace(profile, "event=resume_rule_saved")).toHaveLength(0);
+
+  // It saved nothing, so after the next pause Resume asks again; Yes always
+  // saves the exact saved-session rule and resumes through it.
+  await shell.session.waitForText("Pause monitor", 15_000);
+  const pauses = monitorTrace(profile, "event=pause id=mon-1").length;
+  await shell.session.sendKeys("Down");
+  await shell.session.sendKeys("Enter");
+  await waitFor(() => monitorTrace(profile, "event=pause id=mon-1").length === pauses + 1, "the second pause");
+  await askResume(4);
+  await shell.session.sendKeys("2");
+  await waitFor(() => monitorTrace(profile, "event=resume id=mon-1").length === 2, "Yes always resumes");
+  expect(monitorTrace(profile, "event=resume_rule_saved id=mon-1")).toHaveLength(1);
+  expect(profile.gateway.requests.length).toBe(requests);
+
+  await shell.session.sendKeys("Escape");
+  await shell.session.sendKeys("Escape");
+  await shell.quit();
+
+  // The saved rule covers this exact monitor, so reopening restores it running
+  // with no question, as a remembered allow does.
+  const second = await profile.launch({ args: ["--resume", id], env });
+  await waitFor(() => monitorTrace(profile, "event=restored id=mon-1").length === 1, "mon-1 restored by its saved rule");
+  expect(monitorTrace(profile, "event=restore_paused id=mon-1")).toHaveLength(0);
+  expect(monitorTrace(profile, "event=resume_approval_shown")).toHaveLength(4);
+  expect(approvalCancels()).toHaveLength(0);
+  await second.quit();
+});
+
+/// Starts `cat status.txt` every 5m in auto mode, where the safety review
+/// approves it, then quits; returns the session and the auto-mode env.
+async function startAutoScheduleAndQuit(profile: Profile) {
+  writeFileSync(join(profile.workspace, "status.txt"), "ok\n");
+  profile.script("Start the auto schedule.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", every: "5m", command: "cat status.txt", label: "status" }),
+    () => fakeGatewayFinalText("AUTO_SCHEDULE_STARTED"),
+  ]);
+  const env = { ...TRACED, FX_PERMISSION_MODE: "auto", FX_TEST_MONITOR_EVERY_MS: "60000" };
+  const first = await profile.launch({ env });
+  await first.session.sendText("Start the auto schedule.");
+  await first.session.waitForReplyAndTurnEnd("AUTO_SCHEDULE_STARTED", 30_000);
+  expect(profile.gateway.classifierRequests.filter((r) => r.body.includes("cat status.txt"))).toHaveLength(1);
+  const id = first.current()!;
+  // A run in flight at quit restores paused for its unknown result, so the
+  // first check ends and is saved first.
+  await waitFor(() => {
+    if (!existsSync(recordPath(profile, id))) return false;
+    const saved = JSON.parse(readFileSync(recordPath(profile, id), "utf8")).monitors[0];
+    return saved?.first_run_done === true && saved.in_flight === false;
+  }, "the first check saved as done");
+  await first.quit();
+  return { id, env };
+}
+
+scenario("monitor auto mode: a reopened schedule restarts after one safety review of its saved definition and no agent model call", async (profile) => {
+  const { id, env } = await startAutoScheduleAndQuit(profile);
+  const reviews = profile.gateway.classifierRequests.length;
+  const turns = profile.gateway.requests.length;
+
+  const second = await profile.launch({ args: ["--resume", id], env });
+  await waitFor(() => monitorTrace(profile, "event=resume id=mon-1").length === 1, "mon-1 resumed after its review");
+  expect(monitorTrace(profile, "event=restore_paused id=mon-1 reason=review")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=review_started id=mon-1 origin=restore")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=review_cleared id=mon-1")).toHaveLength(1);
+  const restartReviews = profile.gateway.classifierRequests.slice(reviews);
+  expect(restartReviews).toHaveLength(1);
+  expect(restartReviews[0].body).toContain("cat status.txt");
+  expect(restartReviews[0].body).toContain("monitor_kind: scheduled");
+  expect(restartReviews[0].body).toContain("every: 5m");
+  expect(profile.gateway.requests.length).toBe(turns);
+  await second.session.waitForText("Monitor mon-1 resumed.", 15_000);
+  await second.quit();
+});
+
+scenario("monitor auto mode: a cautioned review keeps a reopened schedule paused with its reason, and Resume asks the person after a second review", async (profile) => {
+  const { id, env } = await startAutoScheduleAndQuit(profile);
+  const turns = profile.gateway.requests.length;
+
+  const second = await profile.launch({ args: ["--resume", id], env });
+  await second.session.resizeWindow(100, 28, 150);
+  await waitFor(() => monitorTrace(profile, "event=review_held id=mon-1").length === 1, "the restore review held");
+  await second.session.waitForText("stays paused: Safety review cautioned", 15_000);
+  expect(monitorTrace(profile, "event=resume id=mon-1")).toHaveLength(0);
+
+  await second.session.sendText("/monitor");
+  await second.session.waitForText("Monitors 1", 30_000);
+  await second.session.sendKeys("Enter");
+  await second.session.waitForText("Resume monitor", 15_000);
+  await second.session.sendKeys("Enter");
+  await waitFor(() => monitorTrace(profile, "event=review_started id=mon-1 origin=resume_control").length === 1, "the Resume review");
+  await waitFor(() => monitorTrace(profile, "event=resume_approval_shown id=mon-1").length === 1, "the person's question after the second caution");
+  await second.session.waitForPane((pane) => pane.includes("Would you like to run the following command every 5m?") && pane.includes("Safety review cautioned"), 15_000);
+  await second.session.sendKeys("3");
+  await waitFor(() => monitorTrace(profile, "event=resume_approval_dropped id=mon-1").some((line) => line.includes("reason=denied")), "No on the question");
+  expect(monitorTrace(profile, "event=resume id=mon-1")).toHaveLength(0);
+  expect(monitorTrace(profile, "event=review_held id=mon-1")).toHaveLength(2);
+  expect(profile.gateway.requests.length).toBe(turns);
+  await second.session.sendKeys("Escape");
+  await second.session.sendKeys("Escape");
+  await second.quit();
+}, FX_BIN, { classifierResponses: [fakeGatewayPermissionDecision("clear"), fakeGatewayHeldDecision(), fakeGatewayHeldDecision()] });
 
 function monitorMenuSection(pane: string, heading: string): string {
   const idx = pane.lastIndexOf(heading);
@@ -3640,7 +3802,8 @@ scenario("monitor recovery keeps legacy records routed to the agent and preserve
 });
 
 test.skipIf(!tmuxAvailable())("monitor recovery enforces real admission policy, preserves paused reminders, and blocks implicit auto restore", async () => {
-  const profile = new Profile("recovery-spike-policy-write", FX_BIN);
+  // The safety review cautions, so auto mode's reopen review keeps the reminder paused.
+  const profile = new Profile("recovery-spike-policy-write", FX_BIN, { classifierDecision: "caution" });
   let passed = false;
   try {
     profile.settings(ON);
@@ -3651,7 +3814,8 @@ test.skipIf(!tmuxAvailable())("monitor recovery enforces real admission policy, 
     ]);
 
     // 1. Start in full-access, quit, then reopen in auto WITHOUT a covering allow rule:
-    //    real admission adapter holds (does NOT implicitly permit .auto reminders) and PRESERVES paused record.
+    //    real admission adapter holds (does NOT implicitly permit .auto reminders), only the
+    //    safety review decides, and its caution PRESERVES the paused record.
     const s1 = await profile.launch({ env: TRACED });
     await s1.session.sendText("Start policy reminder 1.");
     await s1.session.waitForReplyAndTurnEnd("POL1_STARTED", 30_000);
@@ -3663,6 +3827,7 @@ test.skipIf(!tmuxAvailable())("monitor recovery enforces real admission policy, 
     const reqsBeforeAuto = profile.gateway.requests.length;
     const sAuto = await profile.launch({ args: ["-r", id], env: { ...TRACED, FX_PERMISSION_MODE: "auto" } });
     await waitFor(() => monitorTrace(profile, "event=restore_paused id=mon-1").length >= 1, "auto without rule pause", 30_000);
+    await waitFor(() => monitorTrace(profile, "event=review_held id=mon-1").length >= 1, "auto review caution", 30_000);
     expect(footerRow(await sAuto.session.capturePane())).not.toMatch(/\b1 reminder\b/);
     expect(profile.gateway.requests.length).toBe(reqsBeforeAuto);
     await sAuto.quit();

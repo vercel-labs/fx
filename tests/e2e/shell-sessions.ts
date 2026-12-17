@@ -10,7 +10,7 @@ import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown, r
 import { bunSpawnFxSync } from "./fx-spawn";
 import { infoPanel, panelReports, showsPanel, type InfoPanel, type PanelReport, type PanelTitle } from "./info-panel";
 import { parseCompleteJsonlLines } from "./saved-sessions";
-import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, TmuxSession } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, type FakeGatewayOptions, fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, TmuxSession } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
 
@@ -36,7 +36,9 @@ export class Profile {
   private readonly shells: Shell[] = [];
   private blocked = false;
 
-  constructor(label: string, readonly bin: string = FX_BIN) {
+  /// `gatewayOptions` sets how the fake gateway answers what is not a model
+  /// turn, such as each safety review (`classifierResponses`).
+  constructor(label: string, readonly bin: string = FX_BIN, gatewayOptions: FakeGatewayOptions = {}) {
     this.root = realpathSync(createIsolatedTestHome());
     let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
     try {
@@ -56,7 +58,7 @@ export class Profile {
         const script = this.scripted.get(prompt);
         if (script) return script.shift()?.() ?? fakeGatewayFinalText("UNSCRIPTED REQUEST");
         return this.held.get(prompt)?.response ?? fakeGatewayFinalText(this.answers.get(prompt)!);
-      });
+      }, gatewayOptions);
       this.gateway = gateway;
     } catch (err) {
       runTeardownSync(

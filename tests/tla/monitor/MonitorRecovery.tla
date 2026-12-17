@@ -5,6 +5,19 @@
 (* delayed stale delivery, save failure, policy change, and /fork          *)
 (* (R3.3, R3.4, R3.5, R3.6, R3.7, R4.1, R4.4).                             *)
 (*                                                                         *)
+(* Policy "ask" is ask mode with no rule for the monitor: a start the      *)
+(* person approved keeps running, a reopen keeps it paused, and a menu     *)
+(* Resume asks the person the start's question                            *)
+(* (src/core/app/app_monitor_actions.zig `askToResume`). Only a Yes to a   *)
+(* question asked about the same pause resumes it                          *)
+(* (`ResumeOnlyWithAuthority`).                                            *)
+(*                                                                         *)
+(* Policy "auto" is auto mode with no rule for the monitor: a reopen keeps *)
+(* it paused and starts one safety review of the saved definition, and a  *)
+(* menu Resume starts one too (src/core/app/app_monitor_review_job.zig).   *)
+(* Only a "clear" for the same pause resumes it; a caution or an          *)
+(* unavailable review keeps it paused, and the person may then be asked.  *)
+(*                                                                         *)
 (* Design A models the snapshot in src/core/monitor/saved.zig. The legacy  *)
 (* path in src/core/app/app_monitor_runtime.zig still posts a restart note *)
 (* for older records. Design = "current" models the previous behavior of  *)
@@ -53,7 +66,9 @@ Mutants == {
     "overdue_burst",
     "upgrade_during_busy",
     "upgrade_during_inflight",
-    "upgrade_unsafe_stream"
+    "upgrade_unsafe_stream",
+    "approve_stale_resume",
+    "resume_on_caution"
 }
 
 ASSUME /\ Design \in Designs
@@ -69,7 +84,8 @@ MaxSlots == 6
 
 Sessions == {"none", "S1", "F"}
 Owners == {"none", "p1", "p2"}
-Policies == {"allow", "deny", "uncertain"}
+Policies == {"allow", "ask", "auto", "deny", "uncertain"}
+Verdicts == {"none", "clear", "caution", "unavailable"}
 Kinds == {"none", "stream", "sched", "reminder", "legacy"}
 LiveKinds == {"none", "stream", "sched", "reminder"}
 WatchStates == {"none", "pending", "active", "paused", "stopping", "stopped"}
@@ -124,7 +140,8 @@ TypeOK ==
                  watch: WatchStates, inFlight: BOOLEAN, safe: BOOLEAN,
                  nextDue: 0..(MaxTime + Interval), slot: 0..MaxSlots,
                  gen: 0..MaxGen, stopAcked: BOOLEAN, legacyQueued: BOOLEAN,
-                 upgrade: UpgradeStates]
+                 upgrade: UpgradeStates, askOpen: BOOLEAN, askGen: 0..MaxGen,
+                 reviewOpen: BOOLEAN, reviewGen: 0..MaxGen, verdict: Verdicts]
     /\ disk.snap \in StateSet
     /\ disk.base \in StateSet
     /\ committed \in StateSet
@@ -138,14 +155,18 @@ ClearLive(s) ==
     [live EXCEPT !.sess = s, !.needsReconcile = (s = "S1"), !.kind = "none",
                  !.watch = "none", !.inFlight = FALSE, !.safe = TRUE,
                  !.nextDue = 0, !.slot = 0, !.stopAcked = FALSE,
-                 !.legacyQueued = FALSE, !.upgrade = "none"]
+                 !.legacyQueued = FALSE, !.upgrade = "none",
+                 !.askOpen = FALSE, !.askGen = 0,
+                 !.reviewOpen = FALSE, !.reviewGen = 0, !.verdict = "none"]
 
 Init ==
     \E initDisk \in {EmptyState, LegacyState}, initPolicy \in Policies :
         /\ live = [sess |-> "none", needsReconcile |-> FALSE, kind |-> "none",
                    watch |-> "none", inFlight |-> FALSE, safe |-> TRUE,
                    nextDue |-> 0, slot |-> 0, gen |-> 0,
-                   stopAcked |-> FALSE, legacyQueued |-> FALSE, upgrade |-> "none"]
+                   stopAcked |-> FALSE, legacyQueued |-> FALSE, upgrade |-> "none",
+                   askOpen |-> FALSE, askGen |-> 0,
+                   reviewOpen |-> FALSE, reviewGen |-> 0, verdict |-> "none"]
         /\ disk = [snap |-> initDisk, base |-> initDisk, journal |-> <<>>]
         /\ committed = initDisk
         /\ env = [owner |-> "none", busy |-> FALSE, policy |-> initPolicy, now |-> 0]
@@ -241,7 +262,7 @@ ReconcileReopen ==
                 \/ /\ WriteFail
                    /\ UNCHANGED <<live, env, inTransit, obs>>
 
-         [] (d.watch = "active" /\ ~d.inFlight /\ (env.policy \in {"deny", "uncertain"} \/ ~d.safe)) ->
+         [] (d.watch = "active" /\ ~d.inFlight /\ (env.policy # "allow" \/ ~d.safe)) ->
             IF Mutant = "run_denied_or_uncertain" /\ env.policy \in {"deny", "uncertain"} /\ d.safe THEN
                 /\ live' = [live EXCEPT !.needsReconcile = FALSE, !.kind = d.kind,
                                         !.watch = "active", !.inFlight = FALSE,
@@ -251,12 +272,15 @@ ReconcileReopen ==
             ELSE
                 LET op == [op |-> "watch", watch |-> "paused", inFlight |-> FALSE, slot |-> d.slot]
                     nextState == [d EXCEPT !.watch = "paused", !.inFlight = FALSE]
+                    \* Auto mode with no rule asks the safety review about this pause.
+                    reviews == env.policy = "auto" /\ d.safe
                 IN
                 \/ /\ WriteSuccess(op, nextState)
                    /\ live' = [live EXCEPT !.needsReconcile = FALSE, !.kind = d.kind,
                                            !.watch = "paused", !.inFlight = FALSE,
                                            !.safe = d.safe, !.nextDue = d.nextDue,
-                                           !.slot = d.slot]
+                                           !.slot = d.slot, !.reviewOpen = reviews,
+                                           !.reviewGen = IF reviews THEN live.gen ELSE 0]
                    /\ UNCHANGED <<env, inTransit, obs>>
                 \/ /\ WriteFail
                    /\ UNCHANGED <<live, env, inTransit, obs>>
@@ -580,6 +604,28 @@ PauseMonitor ==
        \/ /\ WriteFail
           /\ UNCHANGED <<live, env, inTransit, obs>>
 
+\* Resume from `l`, the live record with any open question closed, as an
+\* explicit resume does: a failed write keeps the monitor paused.
+ResumeFrom(l) ==
+    LET d == DiskView(disk)
+        nextGen == live.gen + 1
+        nextInFlight == (live.kind = "stream")
+        nextSlot == IF nextInFlight /\ d.slot < MaxSlots THEN d.slot + 1 ELSE d.slot
+        op == [op |-> "watch", watch |-> "active", inFlight |-> nextInFlight, slot |-> nextSlot]
+        nextState == [d EXCEPT !.watch = "active", !.inFlight = nextInFlight, !.slot = nextSlot]
+    IN
+    \/ /\ WriteSuccess(op, nextState)
+       /\ live' = [l EXCEPT !.watch = "active", !.inFlight = nextInFlight,
+                             !.slot = nextSlot, !.gen = nextGen, !.upgrade = "none"]
+       /\ inTransit' = IF nextInFlight THEN [gen |-> nextGen, slot |-> nextSlot] ELSE inTransit
+       /\ obs' = IF nextInFlight
+                 THEN [obs EXCEPT !.activeRuns = IF @ < 2 THEN @ + 1 ELSE 2, !.slotDeliveries = 0]
+                 ELSE obs
+       /\ UNCHANGED env
+    \/ /\ WriteFail
+       /\ live' = l
+       /\ UNCHANGED <<env, inTransit, obs>>
+
 ResumeMonitor ==
     /\ live.sess = "S1"
     /\ env.owner = "p1"
@@ -587,23 +633,78 @@ ResumeMonitor ==
     /\ live.watch = "paused"
     /\ env.policy = "allow"
     /\ live.gen < MaxGen
-    /\ LET d == DiskView(disk)
-           nextGen == live.gen + 1
-           nextInFlight == (live.kind = "stream")
-           nextSlot == IF nextInFlight /\ d.slot < MaxSlots THEN d.slot + 1 ELSE d.slot
-           op == [op |-> "watch", watch |-> "active", inFlight |-> nextInFlight, slot |-> nextSlot]
-           nextState == [d EXCEPT !.watch = "active", !.inFlight = nextInFlight, !.slot = nextSlot]
+    /\ ResumeFrom(live)
+
+\* 10b. In ask mode with no rule, a menu Resume asks the person the start's
+\* question about this pause; one question is open at a time.
+AskResume ==
+    /\ live.sess = "S1"
+    /\ env.owner = "p1"
+    /\ ~live.needsReconcile
+    /\ live.watch = "paused"
+    /\ env.policy \in {"ask", "auto"}
+    /\ ~live.askOpen
+    /\ ~live.reviewOpen
+    /\ live' = [live EXCEPT !.askOpen = TRUE, !.askGen = live.gen]
+    /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
+
+\* Yes (once or always): resumes only the same pause it asked about, and
+\* only while the policy still lets the person decide. A stale Yes, or one
+\* a deny now overrides, closes the question and the monitor stays paused.
+ApproveResume ==
+    /\ live.sess = "S1"
+    /\ env.owner = "p1"
+    /\ ~live.needsReconcile
+    /\ live.askOpen
+    /\ LET closed == [live EXCEPT !.askOpen = FALSE, !.askGen = 0]
+           samePause == live.askGen = live.gen \/ Mutant = "approve_stale_resume"
        IN
-       \/ /\ WriteSuccess(op, nextState)
-          /\ live' = [live EXCEPT !.watch = "active", !.inFlight = nextInFlight,
-                                  !.slot = nextSlot, !.gen = nextGen, !.upgrade = "none"]
-          /\ inTransit' = IF nextInFlight THEN [gen |-> nextGen, slot |-> nextSlot] ELSE inTransit
-          /\ obs' = IF nextInFlight
-                    THEN [obs EXCEPT !.activeRuns = IF @ < 2 THEN @ + 1 ELSE 2, !.slotDeliveries = 0]
-                    ELSE obs
-          /\ UNCHANGED env
-       \/ /\ WriteFail
-          /\ UNCHANGED <<live, env, inTransit, obs>>
+       IF live.watch = "paused" /\ samePause /\ env.policy \in {"ask", "auto", "allow"} /\ live.gen < MaxGen
+       THEN ResumeFrom(closed)
+       ELSE /\ live' = closed
+            /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
+
+\* 10c. In auto mode with no rule, a menu Resume starts one safety review of
+\* this pause, off the loop; a second Resume while it runs starts none.
+StartReview ==
+    /\ live.sess = "S1"
+    /\ env.owner = "p1"
+    /\ ~live.needsReconcile
+    /\ live.watch = "paused"
+    /\ env.policy = "auto"
+    /\ ~live.reviewOpen
+    /\ ~live.askOpen
+    /\ live' = [live EXCEPT !.reviewOpen = TRUE, !.reviewGen = live.gen]
+    /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
+
+\* The reviewer answers, off the loop.
+ReviewAnswer ==
+    /\ live.reviewOpen
+    /\ live.verdict = "none"
+    /\ \E v \in Verdicts \ {"none"} : live' = [live EXCEPT !.verdict = v]
+    /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
+
+\* The loop applies the answer: a clear for the same pause, while the policy
+\* the review ran under still holds, resumes it; anything else keeps it paused.
+ReviewApply ==
+    /\ live.sess = "S1"
+    /\ env.owner = "p1"
+    /\ ~live.needsReconcile
+    /\ live.reviewOpen
+    /\ live.verdict # "none"
+    /\ LET closed == [live EXCEPT !.reviewOpen = FALSE, !.reviewGen = 0, !.verdict = "none"]
+           approves == live.verdict = "clear" \/ (Mutant = "resume_on_caution" /\ live.verdict = "caution")
+       IN
+       IF live.watch = "paused" /\ live.reviewGen = live.gen /\ approves /\ env.policy = "auto" /\ live.gen < MaxGen
+       THEN ResumeFrom(closed)
+       ELSE /\ live' = closed
+            /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
+
+\* No, Esc, or another approval taking the panel: the question closes.
+RejectResume ==
+    /\ live.askOpen
+    /\ live' = [live EXCEPT !.askOpen = FALSE, !.askGen = 0]
+    /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
 
 \* 11. Cancellation / Stop: stop process first, confirm durable "stopped" before ack.
 BeginStop ==
@@ -778,6 +879,12 @@ Next ==
     \/ ExecuteUpgradeRelaunch
     \/ PauseMonitor
     \/ ResumeMonitor
+    \/ AskResume
+    \/ ApproveResume
+    \/ RejectResume
+    \/ StartReview
+    \/ ReviewAnswer
+    \/ ReviewApply
     \/ BeginStop
     \/ CommitStop
     \/ DeliverStale
@@ -910,6 +1017,21 @@ AutoUpgradeSafe ==
            /\ live.watch \in {"none", "active", "paused", "stopped"}
            /\ (live.watch = "active" /\ live.kind = "stream" =>
                    live.safe /\ ~DiskView(disk).inFlight) ]_vars
+
+\* A paused monitor resumes only under a policy that allows it, on the
+\* person's Yes to a question asked about this same pause, or on a safety
+\* review's clear for this same pause; a caution or an unavailable review
+\* never resumes it. The model tells
+\* pauses apart by generation; the code compares the exact definition and
+\* drops an open question when its monitor resumes another way
+\* (`monitor.Registry.completeResume`).
+ResumeOnlyWithAuthority ==
+    [][ (live.sess = "S1" /\ ~live.needsReconcile /\ live'.sess = "S1" /\
+         live.watch = "paused" /\ live'.watch = "active")
+        => (env.policy = "allow" \/
+            (live.askOpen /\ live.askGen = live.gen /\ env.policy \in {"ask", "auto"}) \/
+            (live.reviewOpen /\ live.reviewGen = live.gen /\ live.verdict = "clear" /\
+             env.policy = "auto")) ]_vars
 
 \* No user command or recovery transition restarts a stopped watch without an
 \* ordinary new start from empty state (`RecordPendingStart`).

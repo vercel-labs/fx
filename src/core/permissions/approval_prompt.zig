@@ -56,6 +56,9 @@ pub const ApprovalPrompt = struct {
     review_source: ?*const diff_mod.FileReview = null,
     review_request_id: u64 = 0,
     rule_management: ?session_permission_state.OwnedConfirmedRuleEvent = null,
+    /// The request asks the person to resume a paused monitor. fx asks it,
+    /// not the worker, and the monitor runtime holds what the answer runs.
+    monitor_resume: bool = false,
     /// The request is a command's `fx mcp call`, which the person answers on
     /// screen whether or not a turn runs. A subagent's is the person's even in
     /// a run its parent started, so it shows wherever the person looks.
@@ -67,6 +70,12 @@ pub const ApprovalPrompt = struct {
 
     pub fn isActive(self: ApprovalPrompt) bool {
         return self.request != null;
+    }
+
+    /// Whether fx itself asks the open request, as `/permissions remember`
+    /// and a monitor's Resume do, so no worker waits on its answer.
+    pub fn isHostPrompt(self: ApprovalPrompt) bool {
+        return self.rule_management != null or self.monitor_resume;
     }
 
     /// Returns a borrowed immutable view of the active prompt. Every slice in
@@ -93,6 +102,7 @@ pub const ApprovalPrompt = struct {
         if (self.request) |*request| request.deinit(alloc);
         if (self.rule_management) |*event| event.deinit(alloc);
         self.rule_management = null;
+        self.monitor_resume = false;
         self.request = null;
         self.any_time = false;
         self.decision.reset(alloc, reason);
@@ -151,6 +161,24 @@ pub const ApprovalPrompt = struct {
         request_owned = false;
         self.rule_management = owned_event;
         self.decision.setConfirmationOnly(true);
+    }
+
+    /// Shows `request`, the question to resume a paused monitor, in place of
+    /// whatever the prompt held. It has the three answers of a command's
+    /// approval and no amendment.
+    pub fn syncMonitorResume(
+        self: *ApprovalPrompt,
+        alloc: Allocator,
+        request: permission_request.PermissionRequest,
+    ) !void {
+        if (request.confirmation_only or request.amendment_allowed or request.file != null) {
+            return error.InvalidMonitorResumeRequest;
+        }
+        const owned = try permission_request.OwnedPermissionRequest.dupe(alloc, request);
+        self.clearWithReason(alloc, "monitor_resume_started");
+        self.request = owned;
+        self.monitor_resume = true;
+        self.decision.setConfirmationOnly(false);
     }
 
     /// Whether the prompt already holds a copy of `source` as the review for
@@ -230,6 +258,7 @@ pub const ApprovalPrompt = struct {
         if (self.request) |*request| request.deinit(alloc);
         if (self.rule_management) |*event| event.deinit(alloc);
         self.rule_management = null;
+        self.monitor_resume = false;
         self.request = null;
         self.decision.resetAfterSubmission(alloc);
         self.clearReview(alloc);
@@ -430,4 +459,37 @@ test "approval prompt frees partial cloned request allocations" {
         checkApprovalPromptCloneAllocationFailures,
         .{},
     );
+}
+
+test "monitor resume prompt is a host prompt with three answers until it clears or a request replaces it" {
+    const alloc = std.testing.allocator;
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    const question: permission_request.PermissionRequest = .{
+        .id = 9,
+        .label = "Would you like to run the following command every 5m?",
+        .command = "cat status.txt",
+        .amendment_allowed = false,
+    };
+
+    try std.testing.expectError(error.InvalidMonitorResumeRequest, prompt.syncMonitorResume(alloc, .{ .label = "x" }));
+    try std.testing.expectError(error.InvalidMonitorResumeRequest, prompt.syncMonitorResume(alloc, .{ .label = "x", .amendment_allowed = false, .confirmation_only = true }));
+    try std.testing.expect(!prompt.isActive());
+
+    try prompt.syncMonitorResume(alloc, question);
+    try std.testing.expect(prompt.isHostPrompt());
+    try std.testing.expect(!prompt.decision.confirmation_only);
+    try std.testing.expect(permission_request.PermissionRequest.eql(question, prompt.request.?.view()));
+
+    prompt.clearAfterAcceptedSubmission(alloc);
+    try std.testing.expect(!prompt.isHostPrompt());
+
+    try prompt.syncMonitorResume(alloc, question);
+    try std.testing.expect(try prompt.syncRequest(alloc, .{ .id = 10, .label = "shell.run npm test" }));
+    try std.testing.expect(!prompt.isHostPrompt());
+
+    try prompt.syncMonitorResume(alloc, question);
+    prompt.clearWithReason(alloc, "cancelled");
+    try std.testing.expect(!prompt.isHostPrompt());
+    try std.testing.expect(!prompt.isActive());
 }

@@ -24,6 +24,8 @@ stateDiagram-v2
     ActiveRunning: Command in flight (upgrades blocked)
     StreamDrained: Safe stream cleanly stopped and confirmed on disk for upgrade
     Paused: Paused by user, policy, or uncertain crash (upgrades allowed)
+    AskingResume: Resume question open (ask mode, or auto mode after a review gave no clear)
+    Reviewing: Safety review of the saved definition runs off the loop (auto mode, no rule)
     Stopping: Process stopped, confirming stop on disk
     Stopped: Stop confirmed on disk and reported (stays off; no user restart)
     ForkedClean: Forked session starts clean (source kept on disk)
@@ -36,7 +38,8 @@ stateDiagram-v2
 
     Reopening --> ActiveIdle : permitted safe schedule or reminder restored quietly
     Reopening --> ActiveRunning : permitted safe stream restored
-    Reopening --> Paused : saved paused, denied/uncertain policy, unsafe stream, or crashed mid-flight/pending
+    Reopening --> Paused : saved paused, denied/uncertain policy, ask mode with no rule, unsafe stream, or crashed mid-flight/pending
+    Reopening --> Reviewing : auto mode with no rule keeps it paused and starts one review
     Reopening --> Stopped : saved stopped stays off
     Reopening --> BrokenCurrent : previous behavior posts a restart note
 
@@ -49,6 +52,12 @@ stateDiagram-v2
     ActiveRunning --> ActiveIdle : scheduled check completes
     ActiveIdle --> Paused : pause or policy revoked at due tick
     Paused --> ActiveIdle : explicit resume when policy allows
+    Paused --> AskingResume : menu Resume in ask mode asks the start's question
+    AskingResume --> ActiveIdle : Yes to the question about this same pause
+    AskingResume --> Paused : No, Esc, another approval, or a stale or overridden Yes
+    Paused --> Reviewing : menu Resume in auto mode starts one review
+    Reviewing --> ActiveIdle : clear for this same pause while the policy holds
+    Reviewing --> Paused : caution, unavailable, or a stale answer keeps it paused with the reason
 
     ActiveRunning --> StreamDrained : automatic upgrade cleanly stops safe stream on disk
     StreamDrained --> Closed : upgrade relaunches after confirmed shutdown

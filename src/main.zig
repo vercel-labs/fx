@@ -94,6 +94,7 @@ const app_upgrade_runtime = @import("core/app/app_upgrade_runtime.zig");
 const app_worker_runtime = @import("core/app/app_worker_runtime.zig");
 const app_agents_runtime = @import("core/app/app_agents_runtime.zig");
 const app_monitor_runtime = @import("core/app/app_monitor_runtime.zig");
+const app_monitor_actions = @import("core/app/app_monitor_actions.zig");
 const monitor_mod = @import("core/monitor/monitor.zig");
 const render_input = @import("ui/footer/render_input.zig");
 const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
@@ -3256,6 +3257,35 @@ const App = struct {
         expected_placement: ?tool_admission.ExpectedPlacement,
     ) !command_admission.PermissionOutcome {
         return app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(self, agent, arena, call, expected_placement);
+    }
+
+    /// The person's answer to a monitor's Resume question, which fx asked
+    /// itself, so the monitor runtime runs it instead of a worker.
+    pub fn answerMonitorResumeApproval(
+        self: *App,
+        agent: *agents.Agent,
+        request_id: u64,
+        decision: ToolPermissionDecision,
+        approved: permission_request.PermissionRequest,
+    ) void {
+        app_monitor_actions.Runtime(App).answerResumeApproval(self, agent, request_id, decision, approved, io_mod.milliTimestamp());
+    }
+
+    /// What the auto-mode safety review of `agent`'s paused monitor reads,
+    /// copied into `arena` for a task off this thread.
+    pub fn prepareMonitorReview(
+        self: *App,
+        agent: *agents.Agent,
+        arena: Allocator,
+        expected_placement: ?tool_admission.ExpectedPlacement,
+        cancel: *std.atomic.Value(bool),
+    ) !?app_agent_runtime.MonitorReviewSetup {
+        return AgentAppRuntime.prepareMonitorReview(self, agent, arena, expected_placement, cancel, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+    }
+
+    /// A monitor's Resume question closed without an answer.
+    pub fn dropMonitorResumeApproval(self: *App, agent: *agents.Agent, request_id: u64, reason: monitor_mod.ResumeApprovalDrop) void {
+        app_monitor_actions.Runtime(App).dropResumeApproval(self, agent, request_id, reason);
     }
 
     fn snapshotModelToolProjectionForRules(

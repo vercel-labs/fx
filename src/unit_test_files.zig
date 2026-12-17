@@ -125,6 +125,7 @@ test {
     _ = @import("core/app/app_mcp_sign_in_job.zig");
     _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/app_monitor_actions.zig");
+    _ = @import("core/app/app_monitor_review_job.zig");
     _ = @import("core/app/app_monitor_runtime.zig");
     _ = @import("core/app/app_notification_runtime.zig");
     _ = @import("core/app/app_permission_runtime.zig");

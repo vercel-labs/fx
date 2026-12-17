@@ -176,19 +176,21 @@ pub const QueueResumeResult = enum { queued, already_queued, not_found, not_paus
 /// input and executed on that owner's main-loop tick (R2.1).
 pub const DeferredAction = union(enum) {
     admission: AdmissionRequest,
+    /// A restored monitor that waits on the auto-mode safety review.
+    review: AdmissionRequest,
     check_now: []const u8,
     confirm_stop: []const u8,
 
     pub fn deinit(self: DeferredAction, alloc: Allocator) void {
         switch (self) {
-            .admission => |req| req.deinit(alloc),
+            .admission, .review => |req| req.deinit(alloc),
             .check_now, .confirm_stop => |id| mem_utils.free(alloc, id),
         }
     }
 
     pub fn monitorId(self: DeferredAction) []const u8 {
         return switch (self) {
-            .admission => |req| req.monitor_id,
+            .admission, .review => |req| req.monitor_id,
             .check_now, .confirm_stop => |id| id,
         };
     }
@@ -196,6 +198,7 @@ pub const DeferredAction = union(enum) {
     pub fn clone(self: DeferredAction, alloc: Allocator) Allocator.Error!DeferredAction {
         return switch (self) {
             .admission => |req| .{ .admission = try req.clone(alloc) },
+            .review => |req| .{ .review = try req.clone(alloc) },
             .check_now => |id| .{ .check_now = try dupeText(alloc, id) },
             .confirm_stop => |id| .{ .confirm_stop = try dupeText(alloc, id) },
         };
@@ -240,6 +243,27 @@ pub const AdmissionRequest = struct {
     pub fn clone(self: AdmissionRequest, alloc: Allocator) Allocator.Error!AdmissionRequest {
         return cloneRecord(alloc, self);
     }
+};
+
+/// Why fx stopped waiting on the person's answer to resume a paused monitor.
+pub const ResumeApprovalDrop = enum { cancelled, denied, replaced, stale, resumed, session_changed, shutdown };
+
+/// The open question to resume a paused monitor: the approval prompt's
+/// request id and the exact paused definition it asks about.
+const ResumeApproval = struct {
+    request_id: u64,
+    req: AdmissionRequest,
+};
+
+/// A safety review the app runs off its loop for one paused monitor
+/// (`app_monitor_review_job.zig`). The registry owns only its lifetime, so a
+/// review never outlives the monitors it is about (R3.9): `cancel_fn` stops
+/// its request without waiting, and the app's next tick frees it once its
+/// task ends; `end_fn` cancels it, waits for its task, and frees it.
+pub const ReviewTask = struct {
+    context: *anyopaque,
+    cancel_fn: *const fn (context: *anyopaque) void,
+    end_fn: *const fn (context: *anyopaque) void,
 };
 
 pub const PauseOutcome = struct {
@@ -877,6 +901,11 @@ pub const Registry = struct {
     pause_outcomes: collections.List(PauseOutcome) = .empty,
     /// Owner-bound deferred control actions queued on input and drained on tick.
     pending_actions: collections.List(DeferredAction) = .empty,
+    /// The one resume question the person is asked at a time. Owned.
+    pending_resume: ?ResumeApproval = null,
+    /// Safety reviews running for paused monitors. The app's loop thread
+    /// alone adds, takes, and ends them.
+    review_tasks: collections.List(ReviewTask) = .empty,
     /// Monotonic counter for `mon-N` IDs within the active session.
     next_id: u64 = 1,
     last_poll_ms: i64 = 0,
@@ -935,6 +964,9 @@ pub const Registry = struct {
             for (self.pending_actions.items) |action| action.deinit(self.alloc);
         }
         self.pending_actions.deinit(self.alloc);
+        self.dropResumeApprovalLocked(null, .shutdown);
+        self.endReviews("shutdown");
+        self.review_tasks.deinit(self.alloc);
         for (self.pending_notices.items) |notice| notice.deinit(self.alloc);
         self.pending_notices.deinit(self.alloc);
         if (self.restart_note) |text| mem_utils.free(self.alloc, text);
@@ -1644,6 +1676,107 @@ pub const Registry = struct {
         return if (req.matches(requestForItem(item))) item else null;
     }
 
+    /// Records that approval prompt `request_id` asks the person to resume
+    /// `req`. One question at a time: false while another is open.
+    pub fn holdResumeApproval(self: *Registry, request_id: u64, req: AdmissionRequest) Allocator.Error!bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.pending_resume != null) return false;
+        self.pending_resume = .{ .request_id = request_id, .req = try req.clone(self.alloc) };
+        return true;
+    }
+
+    /// The approval prompt id of the open resume question, if one is open.
+    pub fn resumeApprovalId(self: *Registry) ?u64 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return if (self.pending_resume) |pending| pending.request_id else null;
+    }
+
+    /// Takes the resume question approval prompt `request_id` asks, for its
+    /// answer to run. Null when no question is open under that id. The
+    /// caller frees the request with `deinit(registry.alloc)`.
+    pub fn takeResumeApproval(self: *Registry, request_id: u64) ?AdmissionRequest {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const pending = self.pending_resume orelse return null;
+        if (pending.request_id != request_id) return null;
+        self.pending_resume = null;
+        return pending.req;
+    }
+
+    /// Stops waiting on the answer to the open resume question, when it is
+    /// the one approval prompt `request_id` asks (any, for null), and
+    /// traces why (R3.8). Returns its monitor ID for feedback; the caller
+    /// frees it with the registry allocator.
+    pub fn dropResumeApproval(self: *Registry, request_id: ?u64, reason: ResumeApprovalDrop) Allocator.Error!?[]u8 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const pending = self.pending_resume orelse return null;
+        if (request_id) |id| if (pending.request_id != id) return null;
+        const mon_id = try dupeText(self.alloc, pending.req.monitor_id);
+        self.dropResumeApprovalLocked(request_id, reason);
+        return mon_id;
+    }
+
+    fn dropResumeApprovalLocked(self: *Registry, request_id: ?u64, reason: ResumeApprovalDrop) void {
+        const pending = self.pending_resume orelse return;
+        if (request_id) |id| if (pending.request_id != id) return;
+        debug_trace.logf("monitor", "event=resume_approval_dropped id={s} request={d} reason={t}", .{ traceId(pending.req.monitor_id), pending.request_id, reason });
+        pending.req.deinit(self.alloc);
+        self.pending_resume = null;
+    }
+
+    /// Owns `task` until it is taken back (`releaseReview`) or ended.
+    pub fn holdReview(self: *Registry, task: ReviewTask) Allocator.Error!void {
+        try self.review_tasks.append(self.alloc, task);
+    }
+
+    /// Gives back the review whose context is `context`, for the app to take
+    /// its result. False when the registry does not hold it.
+    pub fn releaseReview(self: *Registry, context: *anyopaque) bool {
+        for (self.review_tasks.items, 0..) |task, i| {
+            if (task.context != context) continue;
+            _ = self.review_tasks.orderedRemove(i);
+            return true;
+        }
+        return false;
+    }
+
+    /// Cancels every running review without waiting; their results are
+    /// dropped when the app takes them, and the trace says why (R3.8).
+    pub fn cancelReviews(self: *Registry, reason: []const u8) void {
+        if (self.review_tasks.items.len == 0) return;
+        debug_trace.logf("monitor", "event=review_cancelled count={d} reason={s}", .{ self.review_tasks.items.len, reason });
+        for (self.review_tasks.items) |task| task.cancel_fn(task.context);
+    }
+
+    /// Cancels every review and waits for each task to end, as the registry
+    /// ends.
+    fn endReviews(self: *Registry, reason: []const u8) void {
+        if (self.review_tasks.items.len == 0) return;
+        debug_trace.logf("monitor", "event=review_dropped count={d} reason={s}", .{ self.review_tasks.items.len, reason });
+        for (self.review_tasks.items) |task| task.end_fn(task.context);
+        self.review_tasks.clearRetainingCapacity();
+    }
+
+    /// The exact definition of paused monitor `id`, as a menu Resume captures
+    /// it, or null when it is not paused. The caller frees it with
+    /// `deinit(alloc)`.
+    pub fn pausedRequest(self: *Registry, alloc: Allocator, id: []const u8) Allocator.Error!?AdmissionRequest {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return null;
+        const item = &self.items.items[index];
+        if (!item.paused or item.stopping) return null;
+        return try requestForItem(item).clone(alloc);
+    }
+
     pub fn canResume(self: *Registry, req: AdmissionRequest) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -1691,6 +1824,11 @@ pub const Registry = struct {
         if (item.pause_reason) |reason| mem_utils.free(self.alloc, reason);
         item.pause_reason = null;
         item.paused = false;
+        // A yes asked before this resume never resumes a later pause
+        // (`tests/tla/monitor/MonitorRecovery.tla` ResumeOnlyWithAuthority).
+        if (self.pending_resume) |pending| {
+            if (std.mem.eql(u8, pending.req.monitor_id, item.id)) self.dropResumeApprovalLocked(null, .resumed);
+        }
         item.in_flight = item.kind == .stream;
         if (item.kind != .stream) {
             if (item.next_run_ms) |next_ms| {
@@ -2993,6 +3131,7 @@ pub const Registry = struct {
             for (self.pending_actions.items) |action| action.deinit(self.alloc);
             self.pending_actions.clearRetainingCapacity();
         }
+        self.dropResumeApprovalLocked(null, .session_changed);
         self.menu_revision +%= 1;
         self.conversation = conversation;
         self.next_id = 1;

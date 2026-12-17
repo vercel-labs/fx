@@ -5616,6 +5616,7 @@ const FakeApprovalCancelApp = struct {
     notice_topic: std.ArrayList(u8) = .empty,
     notice_body: std.ArrayList(u8) = .empty,
     notice_tone: types.NoticeTone = .information,
+    dropped_resume: ?struct { request_id: u64, reason: []const u8 } = null,
 
     pub fn slashRegistry(_: *const FakeApprovalCancelApp) command_specs.SlashRegistry {
         return routing_test_slash_registry;
@@ -5652,6 +5653,10 @@ const FakeApprovalCancelApp = struct {
     fn writeTranscriptClassified(self: *FakeApprovalCancelApp, content: []const u8, redraw: bool, class: transcript_runtime.RawEntryClass) !void {
         self.last_class = class;
         try self.writeTranscript(content, redraw);
+    }
+
+    pub fn dropMonitorResumeApproval(self: *FakeApprovalCancelApp, _: anytype, request_id: u64, reason: anytype) void {
+        self.dropped_resume = .{ .request_id = request_id, .reason = @tagName(reason) };
     }
 
     pub fn writeDomainNotice(self: *FakeApprovalCancelApp, notice: types.SemanticNotice, _: bool) !void {
@@ -21894,6 +21899,28 @@ test "bare escape during approval uses worker-owned cancellation" {
     try std.testing.expectEqual(ApprovalCancelEvent.request_cancel, app.agent().worker.order[0]);
     try std.testing.expect(!app.agent().approval_prompt.isActive());
     try std.testing.expect(!app.agent().stream.active);
+}
+
+test "escape on a monitor resume question keeps the agent's turn and drops only that question" {
+    const alloc = std.testing.allocator;
+    var app = FakeApprovalCancelApp{ .alloc = alloc };
+    defer app.deinit();
+    try app.agent().approval_prompt.syncMonitorResume(alloc, .{
+        .id = 7,
+        .label = "Would you like to run the following command every 5m?",
+        .command = "cat status.txt",
+        .amendment_allowed = false,
+    });
+
+    try pressFakeApprovalEscape(&app);
+
+    try std.testing.expect(!app.agent().approval_prompt.isActive());
+    try std.testing.expect(!app.agent().worker.cancel_requested);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.order_len);
+    try std.testing.expect(app.agent().stream.active);
+    try std.testing.expect(!app.pacer.cleared);
+    try std.testing.expectEqual(@as(u64, 7), app.dropped_resume.?.request_id);
+    try std.testing.expectEqualStrings("cancelled", app.dropped_resume.?.reason);
 }
 
 test "stale approval escape cancels and wakes the worker current request" {

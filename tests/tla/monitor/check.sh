@@ -83,6 +83,8 @@ MonitorRecovery recovery-mutant-overdue-burst OverdueCoalesced
 MonitorRecovery recovery-mutant-upgrade-during-busy AutoUpgradeSafe
 MonitorRecovery recovery-mutant-upgrade-during-inflight AutoUpgradeSafe
 MonitorRecovery recovery-mutant-upgrade-unsafe-stream AutoUpgradeSafe
+MonitorRecovery recovery-mutant-approve-stale-resume ResumeOnlyWithAuthority
+MonitorRecovery recovery-mutant-resume-on-caution ResumeOnlyWithAuthority
 MonitorRecovery recovery-simulate-a-ideal simulate $sim
 MonitorRecovery recovery-simulate-a-nonideal simulate $sim
 MonitorRecovery recovery-simulate-b-ideal simulate $sim

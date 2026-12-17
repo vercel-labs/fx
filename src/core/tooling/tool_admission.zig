@@ -2082,6 +2082,202 @@ pub fn monitorStartReadmissionOutcome(
     arena: Allocator,
     call: ToolCall,
 ) !command_admission.PermissionOutcome {
+    if (try monitorStartRefusal(input, arena, call)) |refusal| return refusal;
+    const unattended = unattendedMonitorInput(input);
+    const outcome = try requestPermissionOutcome(unattended, arena, call, input.permission_mode, &.{});
+    if (outcome.decision.isDenied() or outcome.tool_failure != null) return outcome;
+    if (outcome.human_approval.kind != .none) return monitorReadmissionHold();
+    return monitorAuthorityOutcome(input, unattended, arena, call, outcome, .rule_required);
+}
+
+/// What resuming a paused monitor needs from the person.
+pub const MonitorResumeQuestion = union(enum) {
+    /// The exact question a fresh start of this monitor shows now. Its
+    /// slices live in the caller's arena; `id` is 0, for the host to set.
+    ask: permission_request.PermissionRequest,
+    /// No question to ask: a refusal, a hold, or (when a rule covers the
+    /// monitor now) the unattended readmission's own answer.
+    outcome: command_admission.PermissionOutcome,
+};
+
+/// The question the person answers before a paused monitor resumes. It runs
+/// the same permission check a fresh start runs, with a prompter that only
+/// records the question it is given and answers no, so nothing is shown and
+/// nothing runs. In auto mode the review is off here, so the question is the
+/// one a fresh start asks when its review gives no decision. In full access,
+/// and when no question would be asked, it returns what the unattended
+/// readmission returns.
+pub fn monitorResumeQuestion(
+    input: MonitorReadmissionInput,
+    arena: Allocator,
+    call: ToolCall,
+) !MonitorResumeQuestion {
+    if (input.permission_mode == .yolo) return .{ .outcome = try monitorStartReadmissionOutcome(input, arena, call) };
+    if (try monitorStartRefusal(input, arena, call)) |refusal| return .{ .outcome = refusal };
+    var capture: MonitorQuestionCapture = .{ .arena = arena };
+    var asking = unattendedMonitorInput(input);
+    asking.permission_prompter = capture.prompter();
+    const outcome = try requestPermissionOutcome(asking, arena, call, input.permission_mode, &.{});
+    if (capture.asked) |question| return .{ .ask = question };
+    if (outcome.decision.isDenied() or outcome.tool_failure != null) return .{ .outcome = outcome };
+    return .{ .outcome = try monitorStartReadmissionOutcome(input, arena, call) };
+}
+
+/// Authority to resume a paused monitor after the person answered Yes once
+/// to `approved`, the question `monitorResumeQuestion` returned. It runs the
+/// permission check again with a prompter that answers yes only when it is
+/// given that same question (the id, the amendment flag, and the explanation
+/// aside, which the host sets), so a change to the monitor, the rules, or the placement since
+/// the question showed asks a different question and gets no. The approval
+/// is the person's, for this exact action, so unlike readmission it needs no
+/// covering rule (`tests/tla/monitor/MonitorRecovery.tla`
+/// ResumeOnlyWithAuthority). When no question is asked now, the unattended
+/// readmission decides.
+pub fn monitorResumeApprovedOutcome(
+    input: MonitorReadmissionInput,
+    arena: Allocator,
+    call: ToolCall,
+    approved: permission_request.PermissionRequest,
+) !command_admission.PermissionOutcome {
+    if (input.permission_mode == .yolo) return monitorStartReadmissionOutcome(input, arena, call);
+    if (try monitorStartRefusal(input, arena, call)) |refusal| return refusal;
+    var answer: MonitorApprovedAnswer = .{ .approved = approved };
+    var answering = unattendedMonitorInput(input);
+    answering.permission_prompter = answer.prompter();
+    const outcome = try requestPermissionOutcome(answering, arena, call, input.permission_mode, &.{});
+    if (!answer.asked) return monitorStartReadmissionOutcome(input, arena, call);
+    if (!answer.matched) return monitorReadmissionHold();
+    if (outcome.decision.isDenied() or outcome.tool_failure != null) return outcome;
+    if (outcome.human_approval.kind != .once) return monitorReadmissionHold();
+    return monitorAuthorityOutcome(input, answering, arena, call, outcome, .checked_now);
+}
+
+/// The auto-mode safety review a paused monitor's restart gets: the reviewer
+/// and the model whose start it reviews. Borrowed until the review returns.
+pub const MonitorReview = struct {
+    classifier: permission_auto_classifier.Classifier,
+    model: []const u8,
+};
+
+/// Authority to restart a paused monitor in auto mode through the safety
+/// review, as a fresh start of the same monitor by the agent is reviewed:
+/// the same call, rules, and placement, one review request, and no prompt,
+/// no grants, and no hooks. A caution, missing evidence, or an unavailable
+/// review comes back as the refusal it is and never as approval
+/// (`tests/tla/monitor/MonitorRecovery.tla` ResumeOnlyWithAuthority). Outside
+/// auto mode it returns what the unattended readmission returns. The review
+/// makes a network request, so hosts call it off their input thread.
+pub fn monitorAutoReviewOutcome(
+    input: MonitorReadmissionInput,
+    review: MonitorReview,
+    arena: Allocator,
+    call: ToolCall,
+) !command_admission.PermissionOutcome {
+    if (input.permission_mode != .auto) return monitorStartReadmissionOutcome(input, arena, call);
+    if (try monitorStartRefusal(input, arena, call)) |refusal| return refusal;
+    var reviewed = unattendedMonitorInput(input);
+    reviewed.auto_classifier = review.classifier;
+    reviewed.permission_review_turn = .{
+        .model = review.model,
+        .pending_assistant = .{ .role = .assistant, .tool_calls = try arena.dupe(ToolCall, &.{call}) },
+        .target_call_id = call.id,
+        .origin = .root,
+    };
+    const outcome = try requestPermissionOutcome(reviewed, arena, call, input.permission_mode, &.{});
+    if (outcome.decision.isDenied() or outcome.tool_failure != null) return outcome;
+    if (outcome.human_approval.kind != .none) return monitorReadmissionHold();
+    return monitorAuthorityOutcome(input, reviewed, arena, call, outcome, .checked_now);
+}
+
+/// A stamp of the live authority a monitor check reads: the mode, the rules,
+/// the saved-session rules' generation, and the sandbox policy. Two equal
+/// stamps mean a check made under one still holds under the other, so a
+/// review that ran while the stamp changed is stale.
+pub fn monitorAuthorityStamp(input: MonitorReadmissionInput) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(@tagName(input.permission_mode));
+    for (input.permission_rules.rules) |rule| {
+        hasher.update(rule.permission);
+        hasher.update(&.{0});
+        hasher.update(rule.pattern);
+        hasher.update(&.{ 0, @backingInt(rule.action) });
+    }
+    if (input.session_permission_state) |state| {
+        hasher.update(std.mem.asBytes(&state.next_generation));
+        hasher.update(std.mem.asBytes(&state.rules.items.len));
+    }
+    const policy_address: usize = if (input.sandbox_policy) |policy| @intFromPtr(policy) else 0;
+    hasher.update(std.mem.asBytes(&policy_address));
+    hasher.update(input.workspace_root);
+    return hasher.final();
+}
+
+/// Records the first question it is given in `arena` and answers no.
+const MonitorQuestionCapture = struct {
+    arena: Allocator,
+    asked: ?permission_request.PermissionRequest = null,
+
+    fn prompter(self: *MonitorQuestionCapture) permission_prompter.Prompter {
+        return .{ .context = self, .request_fn = request, .person_answers = true };
+    }
+
+    fn request(
+        raw: *anyopaque,
+        alloc: Allocator,
+        question: permission_request.PermissionRequest,
+        _: ToolCall,
+        _: ?*const diff_mod.FileReview,
+        _: ?[]const PermissionGrant,
+    ) anyerror!permission_request.OwnedPermissionResponse {
+        const self: *MonitorQuestionCapture = @ptrCast(@alignCast(raw));
+        if (self.asked == null) {
+            const owned = try permission_request.OwnedPermissionRequest.dupe(self.arena, question);
+            self.asked = owned.view();
+        }
+        return permission_request.OwnedPermissionResponse.init(alloc, .deny, null);
+    }
+};
+
+/// Answers yes once only to the question the person already approved.
+const MonitorApprovedAnswer = struct {
+    approved: permission_request.PermissionRequest,
+    asked: bool = false,
+    matched: bool = false,
+
+    fn prompter(self: *MonitorApprovedAnswer) permission_prompter.Prompter {
+        return .{ .context = self, .request_fn = request, .person_answers = true };
+    }
+
+    fn request(
+        raw: *anyopaque,
+        alloc: Allocator,
+        question: permission_request.PermissionRequest,
+        _: ToolCall,
+        _: ?*const diff_mod.FileReview,
+        _: ?[]const PermissionGrant,
+    ) anyerror!permission_request.OwnedPermissionResponse {
+        const self: *MonitorApprovedAnswer = @ptrCast(@alignCast(raw));
+        self.matched = !self.asked and sameMonitorQuestion(self.approved, question);
+        self.asked = true;
+        return permission_request.OwnedPermissionResponse.init(alloc, if (self.matched) .once else .deny, null);
+    }
+};
+
+fn sameMonitorQuestion(approved: permission_request.PermissionRequest, asked: permission_request.PermissionRequest) bool {
+    var shown = approved;
+    shown.id = asked.id;
+    shown.amendment_allowed = asked.amendment_allowed;
+    shown.explanation = asked.explanation;
+    return permission_request.PermissionRequest.eql(shown, asked);
+}
+
+/// Null when `call` is a start of fx's own monitor tool with arguments it
+/// accepts; otherwise the hold or failure that ends the check.
+fn monitorStartRefusal(
+    input: MonitorReadmissionInput,
+    arena: Allocator,
+    call: ToolCall,
+) !?command_admission.PermissionOutcome {
     if (!builtin_tools_built) return monitorReadmissionHold();
     if (input.workspace_root.len == 0) return monitorReadmissionHold();
     if (input.host_sandbox_default != .none) return monitorReadmissionHold();
@@ -2131,8 +2327,13 @@ pub fn monitorStartReadmissionOutcome(
             }
         },
     }
+    return null;
+}
 
-    const unattended: Input = .{
+/// The admission input for a monitor check no turn runs: no grants, no
+/// review, no hooks, and no prompter unless the caller sets its own.
+fn unattendedMonitorInput(input: MonitorReadmissionInput) Input {
+    return .{
         .workspace_root = input.workspace_root,
         .access_scope = input.access_scope,
         .permission_review_turn = null,
@@ -2154,10 +2355,23 @@ pub fn monitorStartReadmissionOutcome(
         .sandbox_policy = input.sandbox_policy,
         .judge_missing_path = false,
     };
-    const outcome = try requestPermissionOutcome(unattended, arena, call, input.permission_mode, &.{});
-    if (outcome.decision.isDenied() or outcome.tool_failure != null) return outcome;
-    if (outcome.human_approval.kind != .none) return monitorReadmissionHold();
+}
 
+/// Whether the monitor authority in an allowed `outcome` must come from a
+/// rule, or comes from a check of this exact start made now: the person's
+/// approval or the auto-mode safety review.
+const MonitorAuthoritySource = enum { rule_required, checked_now };
+
+/// `outcome` when its authority can run `call` as a monitor where it was
+/// placed before; otherwise a hold.
+fn monitorAuthorityOutcome(
+    input: MonitorReadmissionInput,
+    unattended: Input,
+    arena: Allocator,
+    call: ToolCall,
+    outcome: command_admission.PermissionOutcome,
+    source: MonitorAuthoritySource,
+) !command_admission.PermissionOutcome {
     const command_call = try isRunCommandCall(unattended, arena, call);
     if (command_call) {
         const cmd_auth = switch (outcome.execution_authority orelse return monitorReadmissionHold()) {
@@ -2169,7 +2383,7 @@ pub fn monitorStartReadmissionOutcome(
         // Outside yolo, noninteractive readmission requires a covering
         // configured or remembered rule; auto mode never silently re-approves
         // a monitor through routine-command heuristics without a rule.
-        if (input.permission_mode != .yolo) {
+        if (source == .rule_required and input.permission_mode != .yolo) {
             const covered_by_rule = switch (cmd_auth) {
                 .direct_only => false,
                 .shell_allowed => |allowed| switch (allowed.source) {
@@ -16011,4 +16225,144 @@ test "monitor readmission holds on missing permission, unavailable auto review, 
         try std.testing.expect(out.tool_failure != null);
         try std.testing.expect(out.execution_authority == null);
     }
+}
+
+test "monitor resume question asks what a fresh start asks, and only that answer resumes" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx: MonitorReadmissionFixture = .{};
+    defer fx.deinit(alloc);
+
+    const sched_call: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"echo hi\"}" };
+    const reminder_call: ToolCall = .{ .id = "r1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Check CI\"}" };
+    const ask_in = fx.readmissionInput(.ask, .{}, null);
+
+    for ([_]ToolCall{ sched_call, reminder_call }) |call| {
+        var start_capture: MonitorQuestionCapture = .{ .arena = arena };
+        var start_in = fx.keyInput();
+        start_in.permission_prompter = start_capture.prompter();
+        _ = try requestPermissionOutcome(start_in, arena, call, .ask, &.{});
+        const start_question = start_capture.asked.?;
+
+        const question = try monitorResumeQuestion(ask_in, arena, call);
+        try std.testing.expect(permission_request.PermissionRequest.eql(start_question, question.ask));
+
+        var shown = question.ask;
+        shown.id = 77;
+        shown.amendment_allowed = false;
+        const approved = try monitorResumeApprovedOutcome(ask_in, arena, call, shown);
+        try std.testing.expectEqual(ToolPermissionDecision.once, approved.decision);
+        try std.testing.expect(approved.tool_failure == null);
+        try std.testing.expect(approved.human_approval.kind == .once);
+        if (std.mem.eql(u8, call.id, reminder_call.id)) {
+            try std.testing.expect(approved.execution_authority.? == .ordinary);
+        } else {
+            const auth = approved.execution_authority.?.run_command.shell_allowed;
+            try std.testing.expectEqual(command_environment.MonitorKind.scheduled, auth.fingerprint.monitor_kind);
+            try std.testing.expectEqualStrings("5m", auth.fingerprint.monitor_every.?);
+            try std.testing.expectEqualStrings("echo hi", auth.fingerprint.command);
+        }
+    }
+
+    // A yes to one monitor never resumes a changed cadence or command.
+    const question = try monitorResumeQuestion(ask_in, arena, sched_call);
+    for ([_]ToolCall{
+        .{ .id = "c1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"10m\",\"command\":\"echo hi\"}" },
+        .{ .id = "c2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"echo bye\"}" },
+        .{ .id = "c3", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"echo hi\"}" },
+    }) |changed| {
+        const out = try monitorResumeApprovedOutcome(ask_in, arena, changed, question.ask);
+        try std.testing.expectEqual(ToolPermissionDecision.permission_required, out.decision);
+        try std.testing.expect(out.execution_authority == null);
+    }
+}
+
+test "monitor resume question asks nothing in full access, on a deny, or when a rule covers the monitor" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx: MonitorReadmissionFixture = .{};
+    defer fx.deinit(alloc);
+
+    const sched_call: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"git push\"}" };
+    var deny_bash = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("git push"), .action = .deny }};
+    var saved_state = try fx.buildState(alloc, arena, &.{.{ .call = sched_call, .decision = .allow }});
+    defer saved_state.deinit(alloc);
+
+    // Auto mode asks what a start asks when its review gives no decision.
+    const auto_q = try monitorResumeQuestion(fx.readmissionInput(.auto, .{}, null), arena, sched_call);
+    try std.testing.expect(std.mem.startsWith(u8, auto_q.ask.explanation.?, "Safety review unavailable"));
+    const yolo_q = try monitorResumeQuestion(fx.readmissionInput(.yolo, .{}, null), arena, sched_call);
+    try std.testing.expectEqual(ToolPermissionDecision.once, yolo_q.outcome.decision);
+
+    const denied_q = try monitorResumeQuestion(fx.readmissionInput(.ask, .{ .rules = &deny_bash }, null), arena, sched_call);
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied_q.outcome.decision);
+
+    const ruled_q = try monitorResumeQuestion(fx.readmissionInput(.ask, .{}, &saved_state), arena, sched_call);
+    try std.testing.expectEqual(ToolPermissionDecision.once, ruled_q.outcome.decision);
+    try std.testing.expectEqual(command_admission.ShellAuthorizationSource.session_state, ruled_q.outcome.execution_authority.?.run_command.shell_allowed.source);
+
+    const bad_q = try monitorResumeQuestion(fx.readmissionInput(.ask, .{}, null), arena, .{ .id = "bad", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1s\",\"command\":\"echo hi\"}" });
+    try std.testing.expect(bad_q.outcome.tool_failure != null);
+
+    // An approval asked before a deny rule arrived never runs past it.
+    const asked = try monitorResumeQuestion(fx.readmissionInput(.ask, .{}, null), arena, sched_call);
+    const after_deny = try monitorResumeApprovedOutcome(fx.readmissionInput(.ask, .{ .rules = &deny_bash }, null), arena, sched_call, asked.ask);
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, after_deny.decision);
+    try std.testing.expect(after_deny.execution_authority == null);
+}
+
+test "monitor auto review restarts only on a clear for the exact saved start, with one review and none where a rule or full access decides" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx: MonitorReadmissionFixture = .{};
+    defer fx.deinit(alloc);
+
+    const sched_call: ToolCall = .{ .id = "mon-1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"curl -fs https://example.com/hook\",\"until\":\"MERGED\"}" };
+    const auto_in = fx.readmissionInput(.auto, .{}, null);
+
+    var clear: FakeAutoClassifier = .{};
+    const cleared = try monitorAutoReviewOutcome(auto_in, .{ .classifier = permission_auto_classifier.Classifier.withOverride(@ptrCast(&clear), FakeAutoClassifier.classify), .model = "openai/gpt-5" }, arena, sched_call);
+    try std.testing.expectEqual(@as(usize, 1), clear.calls);
+    try std.testing.expectEqualStrings("curl -fs https://example.com/hook", clear.exact_command.?);
+    try std.testing.expectEqualStrings("mon-1", clear.review_target_call_id);
+    try std.testing.expectEqualStrings("", clear.review_root_text);
+    try std.testing.expectEqual(ToolPermissionDecision.once, cleared.decision);
+    const auth = cleared.execution_authority.?.run_command.shell_allowed;
+    try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_classifier, auth.source);
+    try std.testing.expectEqual(command_environment.MonitorKind.scheduled, auth.fingerprint.monitor_kind);
+    try std.testing.expectEqualStrings("5m", auth.fingerprint.monitor_every.?);
+
+    var caution: FakeAutoClassifier = .{ .decision = .caution, .risk = .high, .rationale = "posts to an outside host" };
+    const cautioned = try monitorAutoReviewOutcome(auto_in, .{ .classifier = permission_auto_classifier.Classifier.withOverride(@ptrCast(&caution), FakeAutoClassifier.classify), .model = "openai/gpt-5" }, arena, sched_call);
+    try std.testing.expect(cautioned.decision.isDenied());
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_caution, cautioned.denial_reason.?);
+    try std.testing.expect(cautioned.execution_authority == null);
+
+    var unavailable: FakeAutoClassifier = .{ .invalid_reason = .transport_timed_out };
+    const held = try monitorAutoReviewOutcome(auto_in, .{ .classifier = permission_auto_classifier.Classifier.withOverride(@ptrCast(&unavailable), FakeAutoClassifier.classify), .model = "openai/gpt-5" }, arena, sched_call);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, held.denial_reason.?);
+    try std.testing.expect(held.execution_authority == null);
+
+    // A saved rule or full access decides with no review request.
+    var saved_state = try fx.buildState(alloc, arena, &.{.{ .call = sched_call, .decision = .allow }});
+    defer saved_state.deinit(alloc);
+    var unused: FakeAutoClassifier = .{};
+    const unused_review: MonitorReview = .{ .classifier = permission_auto_classifier.Classifier.withOverride(@ptrCast(&unused), FakeAutoClassifier.classify), .model = "openai/gpt-5" };
+    const ruled = try monitorAutoReviewOutcome(fx.readmissionInput(.auto, .{}, &saved_state), unused_review, arena, sched_call);
+    try std.testing.expectEqual(command_admission.ShellAuthorizationSource.session_state, ruled.execution_authority.?.run_command.shell_allowed.source);
+    const full = try monitorAutoReviewOutcome(fx.readmissionInput(.yolo, .{}, null), unused_review, arena, sched_call);
+    try std.testing.expectEqual(ToolPermissionDecision.once, full.decision);
+    try std.testing.expectEqual(@as(usize, 0), unused.calls);
+
+    // A deny rule refuses before any review.
+    var deny_bash = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("curl -fs https://example.com/hook"), .action = .deny }};
+    const denied = try monitorAutoReviewOutcome(fx.readmissionInput(.auto, .{ .rules = &deny_bash }, null), unused_review, arena, sched_call);
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied.decision);
+    try std.testing.expectEqual(@as(usize, 0), unused.calls);
 }

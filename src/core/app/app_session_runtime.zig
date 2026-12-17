@@ -8807,6 +8807,33 @@ pub fn Runtime(comptime App: type) type {
             return v2.setPermissions(permission_state);
         }
 
+        pub const PermissionRuleChange = enum { applied, stale, full, invalid };
+
+        /// Applies a confirmed saved-session rule change to `agent`'s current
+        /// rules: it commits the result to the session log first, then makes
+        /// it the live state. `applied` only when both happened.
+        pub fn applyPermissionRuleEvent(
+            app: *App,
+            agent: *AppAgent,
+            event: session_permission_state.ConfirmedRuleEvent,
+        ) !PermissionRuleChange {
+            var current = try agent.session.snapshotPermissionState(app.alloc);
+            defer current.deinit(app.alloc);
+            const result = try session_permission_state.apply(app.alloc, current, event);
+            switch (result) {
+                .applied => |next_value| {
+                    var next = next_value;
+                    defer next.deinit(app.alloc);
+                    try commitPermissionState(app, agent, next);
+                    agent.session.replacePermissionStateOwned(app.alloc, &next);
+                    return .applied;
+                },
+                .stale => return .stale,
+                .full => return .full,
+                .invalid => return .invalid,
+            }
+        }
+
         /// Saves the turn so far as the recovery checkpoint before each model
         /// request, so a reload during the turn can send that request again.
         /// It saves fx's view, without the steps a compaction inside the turn

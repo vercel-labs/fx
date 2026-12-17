@@ -197,6 +197,13 @@ pub fn instructionFilterState(app: anytype, agent: anytype) runtime_user_hooks.I
     return .{ .lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent) };
 }
 
+/// What one auto-mode safety review of a paused monitor reads, in the
+/// arena of the job that runs it (`Runtime.prepareMonitorReview`).
+pub const MonitorReviewSetup = struct {
+    input: tool_admission.MonitorReadmissionInput,
+    review: tool_admission.MonitorReview,
+};
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
@@ -1115,51 +1122,181 @@ pub fn Runtime(comptime App: type) type {
             call: ToolCall,
             expected_placement: ?tool_admission.ExpectedPlacement,
         ) !command_admission.PermissionOutcome {
-            if (comptime !@hasField(App, "permission_engine")) return tool_admission.monitorReadmissionHold();
-            if (childRun(agent) != null) return tool_admission.monitorReadmissionHold();
-            if (comptime agents.hasAgentField(App, "role")) {
-                if (agent.role != .instance) return tool_admission.monitorReadmissionHold();
-            }
-            if (comptime @hasDecl(App, "runsMonitors")) {
-                if (!app.runsMonitors(agent)) return tool_admission.monitorReadmissionHold();
-            }
-            if (appHostWorkspaceInfo(app) != null) return tool_admission.monitorReadmissionHold();
-            const workspace = turnWorkspace(app);
-
             // `copy` owns only policy snapshots (`rules` and `session_state`)
             // consumed as enum verdicts inside `requestPermissionOutcome`;
             // every allocated slice in `outcome` comes from the caller's `arena`.
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
-
-            const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
-            const rules = try app_permission_runtime.Runtime(App).rulesCopy(app, copy.allocator());
-            var session_state: ?session_permission_state.State = null;
-            defer if (session_state) |*state| state.deinit(copy.allocator());
-            if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
-                session_state = agent.session.snapshotPermissionState(copy.allocator()) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return tool_admission.monitorReadmissionHold(),
-                };
-            }
-
-            const outcome = try tool_admission.monitorStartReadmissionOutcome(.{
-                .workspace_root = workspace.root,
-                .access_scope = workspace.access_scope,
-                .permission_mode = mode,
-                .permission_rules = rules,
-                .session_permission_state = if (session_state) |*state| state else null,
-                .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
-                .worker = &agent.worker,
-                .sandbox_policy = if (comptime @hasField(App, "sandbox_policy")) app.sandbox_policy else null,
-                .host_sandbox_default = .none,
-                .expected_placement = expected_placement,
-            }, arena, call);
+            const input = (try monitorReadmissionInput(app, agent, copy.allocator(), expected_placement)) orelse
+                return tool_admission.monitorReadmissionHold();
+            const outcome = try tool_admission.monitorStartReadmissionOutcome(input, arena, call);
 
             if (!outcome.decision.isDenied() and outcome.tool_failure == null and monitorNeedsHookCheck(app)) {
                 return tool_admission.monitorReadmissionHold();
             }
             return outcome;
+        }
+
+        /// The question the person answers before `agent`'s paused monitor
+        /// resumes (`tool_admission.monitorResumeQuestion`). It shows nothing
+        /// itself. Where readmission holds without asking (a child run,
+        /// active hooks), it holds too. Memory as in
+        /// `monitorStartReadmissionOutcome`: the question lives in `arena`.
+        pub fn monitorResumeQuestion(
+            app: *App,
+            agent: *AppAgent,
+            arena: Allocator,
+            call: ToolCall,
+            expected_placement: ?tool_admission.ExpectedPlacement,
+        ) !tool_admission.MonitorResumeQuestion {
+            const hold: tool_admission.MonitorResumeQuestion = .{ .outcome = tool_admission.monitorReadmissionHold() };
+            if (monitorNeedsHookCheck(app)) return hold;
+            var copy = std.heap.ArenaAllocator.init(app.alloc);
+            defer copy.deinit();
+            const input = (try monitorReadmissionInput(app, agent, copy.allocator(), expected_placement)) orelse return hold;
+            return tool_admission.monitorResumeQuestion(input, arena, call);
+        }
+
+        /// Authority to resume `agent`'s paused monitor after the person
+        /// answered Yes once to `approved`
+        /// (`tool_admission.monitorResumeApprovedOutcome`), with the guards
+        /// and memory rules of `monitorStartReadmissionOutcome`.
+        pub fn monitorResumeApprovedOutcome(
+            app: *App,
+            agent: *AppAgent,
+            arena: Allocator,
+            call: ToolCall,
+            expected_placement: ?tool_admission.ExpectedPlacement,
+            approved: permission_request.PermissionRequest,
+        ) !command_admission.PermissionOutcome {
+            if (monitorNeedsHookCheck(app)) return tool_admission.monitorReadmissionHold();
+            var copy = std.heap.ArenaAllocator.init(app.alloc);
+            defer copy.deinit();
+            const input = (try monitorReadmissionInput(app, agent, copy.allocator(), expected_placement)) orelse
+                return tool_admission.monitorReadmissionHold();
+            return tool_admission.monitorResumeApprovedOutcome(input, arena, call, approved);
+        }
+
+        /// What the auto-mode safety review of `agent`'s paused monitor reads
+        /// (`tool_admission.monitorAutoReviewOutcome`), copied into `arena`
+        /// so a task off the app's thread can run it while the app goes on:
+        /// the rules, the saved-session state, the workspace, fx's own
+        /// monitor tools, the model, and the reviewer with its own copy of
+        /// the sign-in, whose request `cancel` stops. Null where the review
+        /// does not decide: outside auto mode, where monitors are not
+        /// readmitted, or while hooks need an agent's tool call. The input's
+        /// worker is the caller's to set.
+        pub fn prepareMonitorReview(
+            app: *App,
+            agent: *AppAgent,
+            arena: Allocator,
+            expected_placement: ?tool_admission.ExpectedPlacement,
+            cancel: *std.atomic.Value(bool),
+            ignored_list_entries: []const []const u8,
+            max_list_entries: usize,
+            max_read_file_bytes: usize,
+            max_read_file_lines: usize,
+            max_read_file_line_len: usize,
+            max_command_output_bytes: usize,
+            gateway_retry_count: usize,
+            gateway_chat_url: []const u8,
+        ) !?MonitorReviewSetup {
+            if (monitorNeedsHookCheck(app)) return null;
+            var input = (try monitorReadmissionInput(app, agent, arena, expected_placement)) orelse return null;
+            if (input.permission_mode != .auto) return null;
+            input.workspace_root = try arena.dupe(u8, input.workspace_root);
+            if (input.access_scope) |scope| input.access_scope = try ownAccessScope(arena, scope);
+            input.tool_registry = .{ .tools = try monitorReviewTools(arena, input.tool_registry) };
+            var ctx = try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            try ownTurnCredential(app, agent, arena, &ctx);
+            var classifier = ctx.admissionAutoClassifier();
+            const provider_input = &classifier.provider_input;
+            provider_input.credential = try arena.dupe(u8, provider_input.credential);
+            if (provider_input.account_id) |id| provider_input.account_id = try arena.dupe(u8, id);
+            if (provider_input.tenant) |tenant| provider_input.tenant = try arena.dupe(u8, tenant);
+            provider_input.endpoint = try arena.dupe(u8, provider_input.endpoint);
+            provider_input.reviewer_model = try arena.dupe(u8, provider_input.reviewer_model);
+            const order = try arena.alloc([]const u8, provider_input.gateway_routing.order.len);
+            for (provider_input.gateway_routing.order, order) |name, *copy| copy.* = try arena.dupe(u8, name);
+            provider_input.gateway_routing.order = order;
+            provider_input.cancel_flag = cancel;
+            return .{ .input = input, .review = .{ .classifier = classifier, .model = try arena.dupe(u8, ctx.model) } };
+        }
+
+        /// The stamp of `agent`'s live monitor authority now
+        /// (`tool_admission.monitorAuthorityStamp`), or null where monitors
+        /// are not readmitted.
+        pub fn monitorAuthorityStamp(app: *App, agent: *AppAgent) !?u64 {
+            var copy = std.heap.ArenaAllocator.init(app.alloc);
+            defer copy.deinit();
+            const input = (try monitorReadmissionInput(app, agent, copy.allocator(), null)) orelse return null;
+            return tool_admission.monitorAuthorityStamp(input);
+        }
+
+        fn ownAccessScope(arena: Allocator, scope: workspace_access.AccessScope) !workspace_access.AccessScope {
+            const entries = try arena.dupe(workspace_access.Entry, scope.additional_directories);
+            for (entries) |*entry| entry.path = try arena.dupe(u8, entry.path);
+            return .{ .primary_directory = try arena.dupe(u8, scope.primary_directory), .additional_directories = entries };
+        }
+
+        /// fx's own `monitor` and `shell` tools from `registry`, whose specs are
+        /// static: the review reads no other tool, and a dynamic tool's
+        /// names can be freed while it runs.
+        fn monitorReviewTools(arena: Allocator, registry: tool_dispatch.Registry) ![]const tool_dispatch.Tool {
+            var tools: std.ArrayList(tool_dispatch.Tool) = .empty;
+            for ([_][]const u8{ "shell", "monitor" }) |name| {
+                const tool = registry.lookup(name) orelse continue;
+                if (tool.executor_kind == .host) continue;
+                try tools.append(arena, tool.*);
+            }
+            return tools.toOwnedSlice(arena);
+        }
+
+        /// `agent`'s live authority for a monitor check no turn runs, or null
+        /// where monitors are not readmitted: a child run, a non-instance or
+        /// non-monitor agent, or a host workspace. Copies the rules and the
+        /// saved-session state into `copy`, which must outlive the input.
+        fn monitorReadmissionInput(
+            app: *App,
+            agent: *AppAgent,
+            copy: Allocator,
+            expected_placement: ?tool_admission.ExpectedPlacement,
+        ) !?tool_admission.MonitorReadmissionInput {
+            if (comptime !@hasField(App, "permission_engine")) return null;
+            if (childRun(agent) != null) return null;
+            if (comptime agents.hasAgentField(App, "role")) {
+                if (agent.role != .instance) return null;
+            }
+            if (comptime @hasDecl(App, "runsMonitors")) {
+                if (!app.runsMonitors(agent)) return null;
+            }
+            if (appHostWorkspaceInfo(app) != null) return null;
+            const workspace = turnWorkspace(app);
+
+            const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+            const rules = try app_permission_runtime.Runtime(App).rulesCopy(app, copy);
+            var session_state: ?*const session_permission_state.State = null;
+            if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
+                const state = try copy.create(session_permission_state.State);
+                state.* = agent.session.snapshotPermissionState(copy) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return null,
+                };
+                session_state = state;
+            }
+
+            return .{
+                .workspace_root = workspace.root,
+                .access_scope = workspace.access_scope,
+                .permission_mode = mode,
+                .permission_rules = rules,
+                .session_permission_state = session_state,
+                .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
+                .worker = &agent.worker,
+                .sandbox_policy = if (comptime @hasField(App, "sandbox_policy")) app.sandbox_policy else null,
+                .host_sandbox_default = .none,
+                .expected_placement = expected_placement,
+            };
         }
 
         pub fn monitorNeedsHookCheck(app: *App) bool {
@@ -1500,8 +1637,17 @@ pub fn Runtime(comptime App: type) type {
                 for (ctx.advertised_dynamic_tool_names, names) |name, *copy| copy.* = try arena.dupe(u8, name);
                 ctx.advertised_dynamic_tool_names = names;
             }
-            // A subagent with a credential of its own provider uses it; any
-            // other uses main's, as its turns do (`main.zig` queued prompt).
+            try ownTurnCredential(app, agent, arena, &ctx);
+            const built = try arena.create(tool_runtime.BridgeContext);
+            built.* = .{ .ctx = ctx };
+            return built;
+        }
+
+        /// Gives `ctx` its own copy, in `arena`, of the sign-in `agent`'s
+        /// turns use: a subagent with a credential of its own provider uses
+        /// it; any other uses main's, as its turns do (`main.zig` queued
+        /// prompt). Work that outlives the call, off the app's thread, sends it.
+        fn ownTurnCredential(app: *App, agent: *AppAgent, arena: Allocator, ctx: *tool_runtime.Context) !void {
             if (if (childRun(agent)) |run| run.credential else null) |credential| {
                 ctx.api_key = try arena.dupe(u8, credential.token);
                 ctx.gateway_team = if (credential.gatewayTeam()) |team| try arena.dupe(u8, team) else null;
@@ -1515,9 +1661,6 @@ pub fn Runtime(comptime App: type) type {
                     ctx.account_id = if (app.auth.accountId()) |id| try arena.dupe(u8, id) else null;
                 }
             }
-            const built = try arena.create(tool_runtime.BridgeContext);
-            built.* = .{ .ctx = ctx };
-            return built;
         }
 
         /// The prompter of a command's `fx mcp call` of `agent` in the

@@ -1614,8 +1614,8 @@ pub fn Runtime(comptime App: type) type {
         /// visited for this too. `lent_to` is the prompt that holds its
         /// request while main's screen shows it; once answered there it is
         /// empty and must go back, so it is out of date whatever the worker
-        /// waits on. A `/permissions remember` prompt isn't the worker's, so
-        /// it doesn't count.
+        /// waits on. A `/permissions remember` or monitor Resume prompt isn't
+        /// the worker's, so it doesn't count.
         fn approvalOutOfDate(agent: *agents.Agent, lent_to: ?*approval_prompt.ApprovalPrompt) bool {
             const awaited = agent.worker.awaitedPermissionRequestId();
             if (lent_to) |borrowed| {
@@ -1623,7 +1623,7 @@ pub fn Runtime(comptime App: type) type {
                 return awaited != lent.id;
             }
             const prompt = &agent.approval_prompt;
-            const shown: ?u64 = if (prompt.rule_management != null) null else if (prompt.request) |request| request.id else null;
+            const shown: ?u64 = if (prompt.isHostPrompt()) null else if (prompt.request) |request| request.id else null;
             return awaited != shown;
         }
 
@@ -1727,7 +1727,7 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| {
                 if (!lendsTo(app, child, borrower)) continue;
                 const approval = &child.agent.approval_prompt;
-                if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(app, child)) {
+                if (approval.isActive() and !approval.isHostPrompt() and !parentRoutedApproval(app, child)) {
                     if (oldest == null or child.approval_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .approval, .asked = child.approval_asked };
                 }
                 if (child.agent.question_prompt.isActive()) {
@@ -4181,7 +4181,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn announceUnansweredApprovals(app: *App) void {
             for (app.child_agents.items) |child| {
                 const prompt = &child.agent.approval_prompt;
-                if (!prompt.isActive() or prompt.rule_management != null) continue;
+                if (!prompt.isActive() or prompt.isHostPrompt()) continue;
                 // Each approval has its own stamp, so one that opens right
                 // after another closed is announced too.
                 if (child.announced_approval == child.approval_asked) continue;
