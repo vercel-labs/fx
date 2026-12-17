@@ -1428,6 +1428,30 @@ while :; do sleep 1; done
     expect(JSON.parse(lab.newDraft()).text).toBe("AFTER_NEW_6410");
   }, TIMEOUT * 2);
 
+  // `/close` sends its own text and ends the first instance's agent: the
+  // close removes the draft, so another window's new session in the
+  // workspace starts with an empty box, not with the command.
+  test("/close leaves no draft for another window's new session", async () => {
+    const lab = startDraftLab("fx-draft-close-", []);
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: { ...lab.env, FX_TEST_INSTANCES: "2" } });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("/close");
+    await waitForCondition(() => lab.newDraft().includes("/close"), "the typed command saved as a draft");
+    await session.sendKeys("Enter");
+    await waitForCondition(() => lab.newDraft() === "", "the draft's removal at the close");
+    expect(session.paneStatus().dead).toBe(false);
+
+    const other = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    try {
+      await other.waitForStableComposer(TIMEOUT);
+      await other.sendLiteral("AFTER_CLOSE_6476");
+      await waitForCondition(() => lab.newDraft().includes("AFTER_CLOSE_6476"), "the other window's draft");
+      expect(JSON.parse(lab.newDraft()).text).toBe("AFTER_CLOSE_6476");
+    } finally {
+      await other.kill();
+    }
+  }, TIMEOUT * 3);
+
   // An unsent prompt pulled back with Up and edited is a prompt being
   // written, so it survives a hard stop.
   test("an edited recalled prompt survives a hard stop", async () => {

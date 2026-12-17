@@ -3016,6 +3016,14 @@ pub const Persistence = struct {
         self.deinitWithCatalog(alloc, .free);
     }
 
+    /// Ends the draft saver without waiting (R2.1): a task it leaves, which
+    /// still runs or removes the draft, goes to `handed_off` with the
+    /// folder's lock. It reads through no store.
+    pub fn endDraft(self: *Persistence, mode: draft_saver.DraftSaver.EndMode) void {
+        const task = self.draft.end(mode) orelse return;
+        handed_off.takeTask(&task.hand_off, null, &draft_saver.Task.hand_off_ops);
+    }
+
     /// What a person chooses in a session: `/model` and `/provider` choose
     /// the provider and model as one pair, the rest one value each.
     pub const PersonChoice = enum { pair, effort, fast_mode, ultrafast_mode };
@@ -3131,9 +3139,10 @@ pub const Persistence = struct {
         // still runs takes the store with it (`handed_off`).
         self.transcript_archive_read.deinit();
         self.pending_input_restore.deinit();
-        // Only the main conversation keeps a draft, and its exit already
-        // ended the draft's task (`flushDraftForExit`).
-        self.draft.deinit();
+        // Only the main conversation keeps a draft. Its exit already ended
+        // the saver (`flushDraftForExit`), so this is an agent's close, which
+        // removes the draft the box no longer shows, without waiting.
+        self.endDraft(.remove);
         self.transcript_archive_boundaries.deinit(alloc);
         // After the picker's listing and open, which read through it, ended
         // or went to `handed_off`.
@@ -4583,7 +4592,15 @@ test "a session's close frees its draft saver, its folder, and its lock" {
     var persistence: Persistence = .{};
     persistence.draft.alloc = std.testing.allocator;
     try persistence.draft.rebind(1, .{ .folder = folder, .kind = .saved_session }, 64, 0);
+    // The open may still run: the close hands it off and never waits for it.
+    errdefer drainDraftTasksForTest();
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
     persistence.deinit(std.testing.allocator);
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    awaitHandedOffTasks(null);
+    expectNoHandedOffTasksForTest();
 }
 
 test "a person's choice in a session replaces the launch's for it, and leaves the others" {
@@ -4986,4 +5003,195 @@ test "a new title request drops the running one at once, and that request goes o
     CloseTestHold.letGo();
     awaitHandedOffTasks(null);
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
+/// Test-only: a profile laid out for a new session's draft folder,
+/// `<tmp>/home/.fx/drafts/workspace`, which the first write makes.
+const DraftTestHome = struct {
+    tmp: std.testing.TmpDir,
+    folder: []u8,
+    file: []u8,
+
+    fn init() !DraftTestHome {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDir(std.testing.io, "home", .default_dir);
+        const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+        defer std.testing.allocator.free(root);
+        const folder = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "home", ".fx", "drafts", "workspace" });
+        errdefer std.testing.allocator.free(folder);
+        const file = try std.Io.Dir.path.join(std.testing.allocator, &.{ folder, "draft.json" });
+        return .{ .tmp = tmp, .folder = folder, .file = file };
+    }
+
+    fn place(self: *const DraftTestHome) draft_saver.Place {
+        return .{ .folder = self.folder, .kind = .new_session };
+    }
+
+    fn draftExists(self: *const DraftTestHome) bool {
+        const file = std.Io.Dir.openFileAbsolute(std.testing.io, self.file, .{}) catch return false;
+        file.close(std.testing.io);
+        return true;
+    }
+
+    fn deinit(self: *DraftTestHome) void {
+        std.testing.allocator.free(self.file);
+        std.testing.allocator.free(self.folder);
+        self.tmp.cleanup();
+    }
+};
+
+/// Test-only: on a test's failure, lets a held draft task go and frees
+/// every handed-off task, so the failure stays in its own test.
+fn drainDraftTasksForTest() void {
+    draft_saver.letHeldTaskGoForTest();
+    awaitHandedOffTasks(null);
+}
+
+/// Test-only: takes the saver's task once it ended, as the loop does, each
+/// look after a task's end.
+fn settleDraft(saver: *draft_saver.DraftSaver) void {
+    while (true) {
+        const seen = hand_off.tasksEnded();
+        saver.collect();
+        if (!saver.busy()) return;
+        hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } });
+    }
+}
+
+/// Test-only: the box holds `text` at `revision` and was still long enough,
+/// so its write starts.
+fn startDraftWrite(saver: *draft_saver.DraftSaver, revision: u64, text: []const u8, now_ms: i64) !void {
+    saver.note(revision, text, now_ms);
+    try std.testing.expect(saver.saveDue(now_ms + draft_saver.quiet_ms));
+    saver.startSave(text, 1024, now_ms + draft_saver.quiet_ms);
+    try std.testing.expect(saver.busy());
+}
+
+test "closing an agent while its draft's write runs hands the write off with no wait on the input loop, and removes the draft once it landed" {
+    var home = try DraftTestHome.init();
+    defer home.deinit();
+    var persistence: Persistence = .{};
+    persistence.draft.alloc = std.testing.allocator;
+    try persistence.draft.rebind(1, home.place(), 1024, 0);
+    settleDraft(&persistence.draft);
+    try std.testing.expect(persistence.draft.ready);
+
+    // The person typed `/close` slowly, so its write runs as Enter closes the agent.
+    draft_saver.holdNextTaskForTest();
+    defer draft_saver.letHeldTaskGoForTest();
+    errdefer drainDraftTasksForTest();
+    try startDraftWrite(&persistence.draft, 1, "/close", 1_000);
+    draft_saver.waitHeldTaskForTest();
+
+    // The close ends the agent's persistence on the input loop.
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    persistence.deinit(std.testing.allocator);
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(draft_saver.heldTaskInsideForTest());
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+    // Once the write landed, the handed-off end removes it: no other window shows `/close`.
+    draft_saver.letHeldTaskGoForTest();
+    awaitHandedOffTasks(null);
+    expectNoHandedOffTasksForTest();
+    try std.testing.expect(!home.draftExists());
+}
+
+/// Test-only: a draft write is held when the saver ends by `mode`; another
+/// window cannot take the folder until the write landed and its task was
+/// freed.
+fn expectHandedOffWriteKeepsLock(mode: draft_saver.DraftSaver.EndMode) !void {
+    var home = try DraftTestHome.init();
+    defer home.deinit();
+    var persistence: Persistence = .{};
+    persistence.draft.alloc = std.testing.allocator;
+    try persistence.draft.rebind(1, home.place(), 1024, 0);
+    settleDraft(&persistence.draft);
+    // The first write makes the folder and takes its lock.
+    try startDraftWrite(&persistence.draft, 1, "one", 1_000);
+    settleDraft(&persistence.draft);
+    try std.testing.expect(persistence.draft.lock != null);
+
+    draft_saver.holdNextTaskForTest();
+    defer draft_saver.letHeldTaskGoForTest();
+    errdefer drainDraftTasksForTest();
+    try startDraftWrite(&persistence.draft, 2, "two", 2_000);
+    draft_saver.waitHeldTaskForTest();
+    persistence.endDraft(mode);
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+    persistence.deinit(std.testing.allocator);
+
+    // Another window that starts a new session in this workspace.
+    var other: draft_saver.DraftSaver = .{ .alloc = std.testing.allocator };
+    defer other.deinit();
+    try other.rebind(1, home.place(), 1024, 3_000);
+    settleDraft(&other);
+    try std.testing.expect(draft_saver.heldTaskInsideForTest());
+    try std.testing.expect(!other.ready);
+
+    // Once the write landed and its task was freed, the folder is free.
+    draft_saver.letHeldTaskGoForTest();
+    awaitHandedOffTasks(null);
+    expectNoHandedOffTasksForTest();
+    var third: draft_saver.DraftSaver = .{ .alloc = std.testing.allocator };
+    defer third.deinit();
+    try third.rebind(1, home.place(), 1024, 4_000);
+    settleDraft(&third);
+    try std.testing.expect(third.ready);
+}
+
+test "a draft write that a close hands off keeps the folder's lock until it landed, so another window cannot take the folder meanwhile" {
+    try expectHandedOffWriteKeepsLock(.remove);
+}
+
+test "a draft write that the exit's end hands off keeps the folder's lock until it landed" {
+    try expectHandedOffWriteKeepsLock(.keep);
+}
+
+test "an agent's close removes the draft its box no longer shows, but the exit's end and a kept draft the box has not taken keep it" {
+    var home = try DraftTestHome.init();
+    defer home.deinit();
+
+    // The exit's end, after its own write: the draft stays for the next launch.
+    {
+        var persistence: Persistence = .{};
+        persistence.draft.alloc = std.testing.allocator;
+        try persistence.draft.rebind(1, home.place(), 1024, 0);
+        settleDraft(&persistence.draft);
+        try startDraftWrite(&persistence.draft, 1, "kept", 1_000);
+        settleDraft(&persistence.draft);
+        persistence.endDraft(.keep);
+        try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+        persistence.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+        try std.testing.expect(home.draftExists());
+    }
+    // A close before the box took the kept draft keeps it.
+    {
+        var persistence: Persistence = .{};
+        persistence.draft.alloc = std.testing.allocator;
+        try persistence.draft.rebind(1, home.place(), 1024, 2_000);
+        settleDraft(&persistence.draft);
+        try std.testing.expect(persistence.draft.offered != null);
+        persistence.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+        try std.testing.expect(home.draftExists());
+    }
+    // A close after the box took it removes it.
+    {
+        var persistence: Persistence = .{};
+        persistence.draft.alloc = std.testing.allocator;
+        try persistence.draft.rebind(1, home.place(), 1024, 3_000);
+        settleDraft(&persistence.draft);
+        std.testing.allocator.free(persistence.draft.takeOffered().?);
+        errdefer drainDraftTasksForTest();
+        persistence.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+        awaitHandedOffTasks(null);
+        expectNoHandedOffTasksForTest();
+        try std.testing.expect(!home.draftExists());
+    }
 }

@@ -3563,11 +3563,14 @@ pub fn Runtime(comptime App: type) type {
 
         /// The exit keeps the person's last text itself, after any write
         /// that runs, so the words typed just before a quit survive it. A
-        /// kept draft that the box has not taken yet stays with it.
-        pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
+        /// kept draft that the box has not taken yet stays with it. It waits
+        /// for that write until `deadline_ms`, the exit's handover, or with
+        /// no limit when null; then the saver ends, and a write that still
+        /// runs goes to the handed-off tasks the exit awaits.
+        pub fn flushDraftForExit(app: *App, agent: *AppAgent, deadline_ms: ?i64) void {
             if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
-            defer saver.deinit();
+            defer agent.session_persistence.endDraft(.keep);
             if (agent.session_persistence.v2 == null) return;
             const holder = ownDraftHolder(app) orelse return;
             const own = own_draft.text(app.alloc, holder) catch |err| {
@@ -3580,7 +3583,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer app.alloc.free(last);
-            saver.flushForExit(last, App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            saver.flushForExit(last, App.input_limits.composer_bytes, io_mod.milliTimestamp(), deadline_ms);
         }
 
         fn applyPendingInputRestore(
