@@ -1,0 +1,11 @@
+{
+  "ticket": "FXC-5020",
+  "state": "pending",
+  "checks": [
+    {
+      "name": "a check file that is a symlink (such as one to /dev/zero), a FIFO or a folder, or that is larger than the limit, fails with one escaped line, and the runner never blocks or reads without a limit",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-t", "ci/arch-v2", "-p", "test_run.py", "-k", "CheckFileReadTests"],
+      "passes": false
+    }
+  ]
+}

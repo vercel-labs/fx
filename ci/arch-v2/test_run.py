@@ -8,8 +8,10 @@ import io
 import json
 import os
 import pathlib
+import resource
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -914,6 +916,90 @@ class CheckFileTests(RepoTestCase):
     def test_the_repository_check_files_parse(self) -> None:
         files = check_files.tree_files(REPO_ROOT)
         self.assertIn("ci/arch-v2/FXC-4083.json", files)
+
+
+# Runs run.check_file_report in a child process and prints its result as JSON.
+CHILD_REPORT = "import json, pathlib, sys, run; print(json.dumps(run.check_file_report(pathlib.Path(sys.argv[1]), sys.argv[2])))"
+CHILD_MEMORY_BYTES = 1 << 30
+CHILD_SECONDS = 60
+
+
+# Only Linux holds a process to its address space limit.
+MEMORY_LIMIT_HOLDS = sys.platform.startswith("linux")
+
+
+def limit_child_memory() -> None:
+    if MEMORY_LIMIT_HOLDS:
+        resource.setrlimit(resource.RLIMIT_AS, (CHILD_MEMORY_BYTES, CHILD_MEMORY_BYTES))
+
+
+class CheckFileReadTests(RepoTestCase):
+    """A check file in the tree is read only when it is a regular file, and
+    at most CHECK_FILE_MAX_BYTES of it: a planted symlink, FIFO or folder, or
+    a file that is too large, fails with one escaped line."""
+
+    path = CheckFileTests.path
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.base = self.repo.commit()
+        (self.repo.root / "ci/arch-v2").mkdir(parents=True)
+
+    def report_in_child(self) -> tuple[list[str], list[str]]:
+        """The report from a child process with CHILD_MEMORY_BYTES of address
+        space and CHILD_SECONDS, so a runner that reads without a limit, or
+        blocks on a FIFO, fails this test instead of filling the memory."""
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", CHILD_REPORT, str(self.repo.root), self.base],
+                cwd=HERE,
+                capture_output=True,
+                text=True,
+                timeout=CHILD_SECONDS,
+                preexec_fn=limit_child_memory,
+            )
+        except subprocess.TimeoutExpired:
+            self.fail(f"the runner did not finish reading the check files in {CHILD_SECONDS} seconds")
+        self.assertEqual(0, done.returncode, done.stderr[-2000:])
+        lines, failures = json.loads(done.stdout)
+        return lines, failures
+
+    def test_planted_check_file_that_links_to_dev_zero_fails_with_one_line(self) -> None:
+        if not MEMORY_LIMIT_HOLDS:
+            self.skipTest("without a memory limit, a runner that reads /dev/zero fills the memory; CI runs this on Linux")
+        (self.repo.root / self.path).symlink_to("/dev/zero")
+        expected = ["ci/arch-v2/FXC-7.json: is a symlink; a check file must be a regular file"]
+        self.assertEqual(([], expected), self.report_in_child())
+
+    def test_planted_check_file_that_is_a_fifo_fails_with_one_line(self) -> None:
+        os.mkfifo(self.repo.root / self.path)
+        self.assertEqual(([], ["ci/arch-v2/FXC-7.json: is not a regular file"]), self.report_in_child())
+
+    def test_planted_symlink_to_a_good_check_file_fails(self) -> None:
+        self.repo.write("ci/arch-v2/good.json", check_file("enforced", PASSING))
+        (self.repo.root / self.path).symlink_to("good.json")
+        expected = ["ci/arch-v2/FXC-7.json: is a symlink; a check file must be a regular file"]
+        self.assertEqual(([], expected), run.check_file_report(self.repo.root, self.base))
+
+    def test_planted_folder_named_like_a_check_file_fails_with_one_line(self) -> None:
+        (self.repo.root / self.path).mkdir()
+        expected = ["ci/arch-v2/FXC-7.json: is not a regular file"]
+        self.assertEqual(([], expected), run.check_file_report(self.repo.root, self.base))
+
+    def test_planted_check_file_larger_than_the_limit_fails_with_one_line(self) -> None:
+        limit = check_files.CHECK_FILE_MAX_BYTES
+        self.repo.write(self.path, check_file("enforced", PASSING).ljust(limit + 1))
+        expected = [f"ci/arch-v2/FXC-7.json: is larger than {limit:,} bytes, the most a check file may hold"]
+        self.assertEqual(([], expected), self.report_in_child())
+
+    def test_a_check_file_at_the_limit_is_read(self) -> None:
+        self.repo.write(self.path, check_file("enforced", PASSING).ljust(check_files.CHECK_FILE_MAX_BYTES))
+        self.assertEqual((["FXC-7 (enforced): 1/1 checks pass", "  pass: true"], []), run.check_file_report(self.repo.root, self.base))
+
+    def test_a_check_file_error_is_one_escaped_line(self) -> None:
+        self.repo.write(self.path, check_file("enforced", {"name": HOSTILE_NAME, "argv": "true"}))
+        expected = [f"ci/arch-v2/FXC-7.json: {HOSTILE_SHOWN}: argv must be a non-empty list of non-empty strings"]
+        self.assertEqual(([], expected), run.check_file_report(self.repo.root, self.base))
 
 
 class BaseTests(RepoTestCase):
