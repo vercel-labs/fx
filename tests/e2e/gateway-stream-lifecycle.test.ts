@@ -63,6 +63,7 @@ import {
 } from "./fixtures/tool-stream-parity";
 import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswerInOrder, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
+import { replayGrids } from "./info-panel";
 import {
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -3794,6 +3795,50 @@ describe("gateway stream lifecycle", () => {
     }
   }, 30_000);
 
+  test.skipIf(!tmuxAvailable())("Ctrl+O escapes a control character in an absolute skill path", async () => {
+    const root = createFixtureRoot("skill-path-heading");
+    const directory = join(root.home, ".fx", "skills", "review\u0085notes");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, "SKILL.md"), "---\nname: review-notes\ndescription: Heading fixture\n---\nSKILL_HEADING_BODY\n");
+    const tape = join(root.root, "heading.fxtape");
+    const gateway = startDynamicFakeGateway((body) => {
+      if (!hasCurrentToolResult(body, "open_notes")) {
+        expect(advertisedSkillOpenKeys(body, "review-notes")).toEqual(["review-notes"]);
+        return fakeGatewayToolCall("open_notes", "toolbox", { open: directory });
+      }
+      expect(toolResultOutput(body, "open_notes")).toContain("SKILL_HEADING_BODY");
+      return fakeGatewayFinalText("SKILL_HEADING_COMPLETE");
+    });
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cmd: shellQuote(process.env.FX_TEST_PRODUCT_EXE ?? FX_BIN),
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, join(root.root, "trace.log")), FX_RECORD: tape },
+        height: 40,
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Read the review notes skill.");
+      await tui.waitForReplyAndTurnEnd("SKILL_HEADING_COMPLETE", 15_000);
+      const heading = "Read skill review\\u{0085}notes";
+      expect(await tui.captureFullScrollback()).toContain(heading);
+      await tui.sendKeys("C-o");
+      const expanded = await tui.waitForText("esc close", 10_000);
+      await tui.sendKeys("C-o");
+      await tui.waitForComposer(10_000);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+      const written = Buffer.concat(stdoutFrames(tape).map((frame) => frame.payload));
+      expect(written.includes(Buffer.from("\u0085"))).toBe(false);
+      expect(expanded).toContain(heading);
+    } finally {
+      if (tui) await tui.kill();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
   test.skipIf(!tmuxAvailable())("skill location calls show names and resource paths in the transcript", async () => {
     const binary = process.env.FX_TEST_PRODUCT_EXE ?? FX_BIN;
     const root = createFixtureRoot("skill-location-labels");
@@ -3808,17 +3853,17 @@ describe("gateway stream lifecycle", () => {
       mkdirSync(directory, { recursive: true });
       writeFileSync(join(directory, "SKILL.md"), `---\nname: ${name}\ndescription: Label fixture\n---\n${name} INSTRUCTIONS\n`);
     }
+    const tape = join(root.root, "skills.fxtape");
+    const held = createHeldSseStream();
+    const skills = [skillName, ...additionalSkills].join(", ");
     let requestIndex = 0;
     const gateway = startDynamicFakeGateway((body) => {
       if (requestIndex++ === 0) {
         const locations = advertisedSkillOpenKeys(body, skillName);
         expect(locations).toHaveLength(1);
-        return fakeGatewaySse([
-          { type: "tool-call", toolCallId: "label_main", toolName: "toolbox", input: { open: locations[0]! } },
-          ...additionalSkills.map((name) => ({ type: "tool-call", toolCallId: name, toolName: "toolbox", input: { open: advertisedSkillOpenKeys(body, name)[0]! } })),
-          { type: "tool-call", toolCallId: "label_reference", toolName: "toolbox", input: { open: locations[0]!, resource: "references/rules.md" } },
-          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" } },
-        ]);
+        held.sendRaw(gatewayStreamedCall({ id: "label_main", name: "toolbox", args: { open: locations[0]! } }));
+        for (const name of additionalSkills) expect(advertisedSkillOpenKeys(body, name)).toEqual([name]);
+        return held.response;
       }
       expect(toolResultOutput(body, "label_main")).toContain("MAIN_LABEL_BODY");
       expect(toolResultOutput(body, "label_main")).toContain('complete="true"');
@@ -3834,27 +3879,51 @@ describe("gateway stream lifecycle", () => {
       tui = await TmuxSession.create({
         cmd: shellQuote(binary),
         cwd: root.workspace,
-        env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+        env: { ...fixtureEnv(root, gateway, join(root.root, "trace.log")), FX_RECORD: tape },
+        width: 120,
+        height: 16,
         stderrPath,
       });
       await tui.waitForComposer(15_000);
       await tui.sendText("Read the workflow and its supporting rules.");
+      const single = await tui.waitForText(`● Reading skill ${skillName}`, 10_000);
+      const row = single.split("\n").findIndex((line) => line.includes(`● Reading skill ${skillName}`));
+      expect(row).toBeGreaterThanOrEqual(0);
+      for (const name of additionalSkills) {
+        held.sendRaw(gatewayStreamedCall({ id: name, name: "toolbox", args: { open: name } }));
+      }
+      const batch = await tui.waitForText(`● Reading skills ${skills}`, 10_000);
+      expect(batch.split("\n")[row]?.trimEnd()).toBe(`● Reading skills ${skills}`);
+      expect(batch).not.toContain("Preparing to open");
+      expect(gateway.requestCount()).toBe(1);
+      held.sendRaw(gatewayStandaloneCall({ id: "label_reference", name: "toolbox", args: { open: skillName, resource: "references/rules.md" } }));
+      held.sendRaw(gatewayFinishToolCalls());
+      held.close();
       await tui.waitForPane((pane) => pane.includes("SKILL_LABEL_CHECK_COMPLETE") && hasEmptyComposer(pane) && turnSettled(pane), 15_000);
       const scrollback = await tui.captureFullScrollback();
-      expect(scrollback).toContain(`Loaded skill ${skillName}`);
+      expect(scrollback).toContain(`├ Read skills ${skills}`);
       expect(scrollback).toContain("Read skill resource references/rules.md");
       // The group's header counts what the calls opened as skills.
-      expect(scrollback).toContain("● Loaded skills");
+      expect(scrollback).toContain("● Read skills");
       expect(scrollback).not.toContain("loaded a tool");
       expect(scrollback).not.toContain("Opened ");
-      expect(scrollback).not.toContain("Loaded skill skill");
-      expect(scrollback).not.toContain("Loaded skill different-directory");
-      for (const name of additionalSkills) expect(scrollback).toContain(`Loaded skill ${name}`);
+      expect(scrollback).not.toContain("Read skill skill");
+      expect(scrollback).not.toContain("Read skill different-directory");
+      expect(scrollback).not.toContain("Loaded skill");
       expect(scrollback).not.toContain("Failed");
       await tui.sendText("/quit");
       expect(await tui.waitForSessionEnd(10_000)).toBe(true);
       tui = null;
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+      const frames = [...replayGrids(binary, tape, join(root.root, "replay")).values()];
+      const first = frames.findIndex((grid) => grid[row]?.trimEnd() === `● Reading skill ${skillName}`);
+      const last = frames.findIndex((grid) => grid[row]?.trimEnd() === `● Reading skills ${skills}`);
+      expect(first).toBeGreaterThanOrEqual(0);
+      expect(last).toBeGreaterThan(first);
+      for (const grid of frames.slice(first, last + 1)) {
+        expect(grid[row]).toStartWith("● Reading skill");
+        expect(grid.some((line) => /^[├└] /.test(line))).toBe(false);
+      }
       const resultsDirectory = join(sessionDir(root.home, onlySessionId(root.home)), "blobs");
       const mainArtifacts = readdirSync(resultsDirectory).filter((name) =>
         readFileSync(join(resultsDirectory, name), "utf8").includes("MAIN_LABEL_BODY"));
@@ -3871,16 +3940,17 @@ describe("gateway stream lifecycle", () => {
       await tui.waitForComposer(15_000);
       await tui.waitForText("SKILL_LABEL_CHECK_COMPLETE", 15_000);
       const restored = await tui.captureFullScrollback();
-      expect(restored).toContain(`Loaded skill ${skillName}`);
+      expect(restored).toContain(`├ Read skills ${skills}`);
       expect(restored).not.toContain("loaded a tool");
       expect(restored).toContain("Read skill resource references/rules.md");
-      expect(restored).not.toContain("Loaded skill skill");
+      expect(restored).not.toContain("Read skill skill");
       expect(gateway.requestCount()).toBe(2);
       await tui.sendText("/quit");
       expect(await tui.waitForSessionEnd(10_000)).toBe(true);
       tui = null;
       expect(readFileSync(resumeStderr, "utf8")).toBe("");
     } finally {
+      held.close();
       if (tui) await tui.kill();
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -3993,11 +4063,11 @@ describe("gateway stream lifecycle", () => {
           await tui.sendText(attached
             ? `$${skillName} read its supporting resource.`
             : "Load streamed-workflow and read its supporting resource.");
-          // Before its arguments arrive, a toolbox call shows a pending row
-          // immediately without claiming execution ("Using").
+          // An unnamed call keeps the previous skill row in place. An
+          // attachment has no tool row, so its first call gets a placeholder.
           await tui.waitForPane(() => stream !== undefined, 15_000);
-          await tui.waitForPane((pane) => pane.includes("Preparing a tool call"), 10_000);
-          expect(await tui.capturePane()).not.toMatch(/● Using\b/);
+          const pending = await tui.waitForText(attached ? "Preparing a tool call" : `● Read skill ${skillName}`, 10_000);
+          expect(pending).not.toMatch(/● Using\b/);
           expect(gateway.requestCount()).toBe(heldRequestCount);
 
           // Keep streamed input location-first even when final argument keys are reversed.
@@ -4039,7 +4109,7 @@ describe("gateway stream lifecycle", () => {
             const completed = await tui.captureFullScrollback();
             expect(completed).toContain(`Read skill resource ${resource}`);
             expect(completed).not.toMatch(/skill:[0-9a-f]{16}:/);
-            if (!attached) expect(completed).toContain(`Loaded skill ${skillName}`);
+            if (!attached) expect(completed).toContain(`Read skill ${skillName}`);
             expect(gateway.requestCount()).toBe(heldRequestCount + 1);
           }
           await tui.sendText("Confirm later input still works.");
