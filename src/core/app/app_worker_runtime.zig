@@ -2172,10 +2172,12 @@ pub fn Runtime(comptime App: type) type {
                         // its own. The status line returns to normal activity.
                         const was_waiting_for_sign_in = app.shell.worker_status_state().waitsForSignIn();
                         const was_waiting = app.shell.worker_status_state().waitsForUser();
-                        // A stale `.need_user` tick queued before the person's
-                        // answer must not mark the answer read; the worker's
-                        // next non-waiting status (such as `.retrying`) does.
-                        if (status.kind != .need_user) {
+                        // A tick of the answered wait, queued before the worker
+                        // took the answer, must not mark the answer read. A
+                        // status that is no wait does, and so does a new wait
+                        // the worker sent after it took the answer, such as a
+                        // refusal of the resend a sign-in started.
+                        if (status.kind != .need_user or status.follows_answer) {
                             if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                         }
                         if (status.kind == .recovered or status.kind == .failed) {
@@ -2794,6 +2796,9 @@ const FakeWorker = struct {
     /// Finished turns the app told this worker it dropped without saving.
     dropped_finishes: usize = 0,
     committed_finishes: usize = 0,
+    /// The person answered a wait the status row may still show
+    /// (`WorkerRuntime.recoveryAnswerUnread`).
+    recovery_answer_unread: bool = false,
 
     pub fn noteDrainDeferred(self: *FakeWorker) void {
         if (self.events.pending().len > 0) self.drain_continuation_due = true;
@@ -2805,6 +2810,14 @@ const FakeWorker = struct {
 
     pub fn acknowledgeFinishCommitted(self: *FakeWorker) void {
         self.committed_finishes += 1;
+    }
+
+    pub fn recoveryAnswerUnread(self: *const FakeWorker) bool {
+        return self.recovery_answer_unread;
+    }
+
+    pub fn noteRecoveryStatusShown(self: *FakeWorker) void {
+        self.recovery_answer_unread = false;
     }
 
     pub fn compactionActivitySnapshot(self: *FakeWorker) @import("../output/compaction_activity.zig").Snapshot {
@@ -4542,6 +4555,67 @@ test "core.app_worker_runtime projects route recovery status activity and clears
 
     try std.testing.expect(app.shell.activityProjection() == .none);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+fn testRefusedWait(follows_answer: bool) types.RouteRecoveryStatus {
+    return .{
+        .kind = .need_user,
+        .need = .rejected,
+        .text = testRecoveryText("The provider rejected this request"),
+        .attempt = 1,
+        .follows_answer = follows_answer,
+    };
+}
+
+test "core.app_worker_runtime a wait queued before the person's answer leaves the answer unread" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &testRefusedWait(false) });
+    try tickNoop(&app);
+
+    // The person answers; the worker's tick of the old wait was already queued.
+    app.agent().worker.recovery_answer_unread = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &testRefusedWait(false) });
+    try tickNoop(&app);
+    try std.testing.expect(app.agent().worker.recovery_answer_unread);
+
+    // The resend's status is the worker's reply to the answer.
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &.{
+        .kind = .retrying,
+        .text = testRecoveryText("Retrying (try 2)"),
+        .attempt = 2,
+    } });
+    try tickNoop(&app);
+    try std.testing.expect(!app.agent().worker.recovery_answer_unread);
+}
+
+test "core.app_worker_runtime a new wait the worker sent after it took the answer marks the answer read" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &.{
+        .kind = .need_user,
+        .need = .sign_in,
+        .text = testRecoveryText("Sign in to continue"),
+        .attempt = 1,
+    } });
+    try tickNoop(&app);
+
+    // A sign-in finished while the sign-in wait's resend was on the wire, and
+    // that resend was refused: the new wait follows the old one directly.
+    app.agent().worker.recovery_answer_unread = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &testRefusedWait(true) });
+    try tickNoop(&app);
+    try std.testing.expect(!app.agent().worker.recovery_answer_unread);
+    try std.testing.expect(app.shell.worker_status_state().waitsForUser());
+}
+
+test "core.app_worker_runtime a new prompt marks the answer read even with no status shown" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.agent().worker.recovery_answer_unread = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = &.{ .text = @constCast("next"), .images = &.{} } });
+    try tickNoop(&app);
+    try std.testing.expect(!app.agent().worker.recovery_answer_unread);
 }
 
 test "core.app_worker_runtime clears route recovery activity on clear event but not error text" {

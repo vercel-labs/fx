@@ -7914,6 +7914,46 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S1a: Esc on the card never lends the same card again before the cancel reaches the subagent",
+    async () => {
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            return childWaits.promise.then(refused);
+          }
+          if (!body.includes('"main_s1a"')) {
+            return toolCall("main_s1a", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S1A_CHILD" } });
+          }
+          return text("main_s1a_done", "WAIT_S1A_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S1A_TASK");
+          await session.waitForText("WAIT_S1A_MAIN_DONE", 30_000);
+          childWaits.release();
+          await session.waitForPane((pane) => pane.includes("refuser: The provider rejected this request"), 30_000);
+          // The main loop lends in the same pass that took the Esc, before
+          // the subagent's worker sees the cancel and clears its status row.
+          await session.sendKeys("Escape");
+          await until("the cancel to reach the subagent's request", () => traceHas(switchTrace, "event=user_cancel"), 15_000);
+          const lines = readFileSync(switchTrace, "utf8").split("\n");
+          const answered = lines.findIndex((line) => line.includes("wait_card_answered") && line.includes("choice=cancel"));
+          expect(answered).toBeGreaterThanOrEqual(0);
+          const cancelled = lines.findIndex((line, index) => index > answered && line.includes("event=user_cancel"));
+          expect(lines.slice(answered + 1, cancelled).filter((line) => line.includes("wait_card_lent"))).toEqual([]);
+        },
+        undefined,
+        false,
+        { FX_TRACE_SCOPES: "host,recovery" },
+      );
+      expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S1b: a slash list Esc hid on main stays hidden only on main, and the subagent the card opens shows its own list at every edit",
     async () => {
       const childWaits = held();

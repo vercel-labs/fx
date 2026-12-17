@@ -1937,6 +1937,7 @@ pub fn Runtime(comptime App: type) type {
         /// signs in for the subagent that waits, never for what the screen
         /// waits for.
         pub fn agentWaitsForSignIn(app: *App, agent: *AppAgent) bool {
+            if (rowWaitAnswered(agent)) return false;
             if (agent == agents.screenAgentOf(app)) {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
                 return app.shell.worker_status_state().waitsForSignIn();
@@ -4027,6 +4028,15 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// Whether the person answered the wait `agent`'s status row may still
+        /// show, before the worker's next status drains
+        /// (`WorkerRuntime.recoveryAnswerUnread`).
+        fn rowWaitAnswered(agent: *const AppAgent) bool {
+            if (comptime !agents.hasAgentField(App, "worker")) return false;
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "recoveryAnswerUnread")) return false;
+            return agent.worker.recoveryAnswerUnread();
+        }
+
         /// Whether agent `target`'s status row, null for the first instance,
         /// shows a request that waits for the user: the screen's row for the
         /// agent on it, the one kept with its transcript for a hidden one.
@@ -4039,10 +4049,13 @@ pub fn Runtime(comptime App: type) type {
                 if (app.hook_gate.holdsPickFor(@intFromPtr(agent))) return false;
             }
             // The status row keeps the old wait until the worker's next status
-            // drains; once the person answered it, no stale card is lent back.
+            // drains; once the person answered it, or cancelled its turn, no
+            // stale card is lent back (`tests/tla/subagent/ViewWaits.tla`
+            // NoStaleShown).
             if (comptime agents.hasAgentField(App, "worker")) {
-                if (comptime @hasDecl(@TypeOf(agent.worker), "recoveryAnswerUnread")) {
-                    if (agent.worker.recoveryAnswerUnread()) return false;
+                if (rowWaitAnswered(agent)) return false;
+                if (comptime @hasDecl(@TypeOf(agent.worker), "isTurnCancelRequested")) {
+                    if (agent.worker.isTurnCancelRequested()) return false;
                 }
             }
             if (target == app.agent_on_screen) {

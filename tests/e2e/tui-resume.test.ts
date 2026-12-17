@@ -16609,16 +16609,20 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await waitForCondition(() => crashSends === 3, "the resumed send");
       await active.waitForText("Out of credits. What should fx do?", TIMEOUT);
-      // The resumed request has taken the early Enter and dropped it.
-      await waitForCondition(() => /event=answer_dropped/.test(readFileSync(tracePath, "utf8")), "the early Enter dropped");
       expect(crashSends).toBe(3);
+      // The resumed request started before it asked, so the early Enter is
+      // spent by now. It answered nothing: the picker's answer already
+      // marked the wait answered, so the Enter sent no continue, or it beat
+      // that mark and the resumed request dropped the continue at its start.
+      const beforeAnswer = readFileSync(tracePath, "utf8");
+      const resumedTurn = [...beforeAnswer.matchAll(/event=step turn_id=(\d+) \S+ event=start /g)].at(-1)?.[1];
+      expect(resumedTurn).toBeDefined();
+      expect(beforeAnswer).not.toMatch(new RegExp(`event=step turn_id=${resumedTurn} .*event=user_continue`));
+      expect(beforeAnswer).not.toMatch(/event=answer_dropped .*event=user_continue origin=(?!start)/);
       // The user's own answer retries it.
       await active.sendKeys("1 Enter");
       await active.waitForText("RESUMED_AFTER_CREDITS_5522", TIMEOUT);
       expect(crashSends).toBe(4);
-      // The early Enter did reach the request's continue, and the resumed
-      // request dropped it.
-      expect(readFileSync(tracePath, "utf8")).toMatch(/event=answer_dropped .*event=user_continue origin=start/);
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();

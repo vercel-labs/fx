@@ -919,6 +919,10 @@ pub const RouteRecoveryStatus = struct {
     /// (`tool_admission.zig` `ReviewWaitLine`), not the model request's.
     /// Not reported.
     safety_review: bool = false,
+    /// The recovery module sent this status after it took the person's
+    /// answer to a wait, so a wait still on the status row is no longer the
+    /// one they answered (`WorkerRuntime.recoveryAnswerUnread`). Not reported.
+    follows_answer: bool = false,
 
     /// Whether a cancel while this status shows stops a model request that
     /// failed: fx waits to send it again or for the user, or sends it again

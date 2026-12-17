@@ -195,6 +195,10 @@ pub const RequestRecovery = struct {
     /// goes out on it (`takePickedModel`). A pick the module has no use for
     /// sets nothing (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
     pick_taken: bool = false,
+    /// The module took an answer of the person's and showed no status since,
+    /// so the next status it shows says it follows that answer
+    /// (`types.RouteRecoveryStatus.follows_answer`).
+    answer_taken: bool = false,
     /// The kind and attempt of the last status saved in the session log.
     saved: ?struct { kind: types.RouteRecoveryStatus.Kind, attempt: usize } = null,
     ticker: ?std.Io.Future(void) = null,
@@ -1010,6 +1014,10 @@ pub const RequestRecovery = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        switch (value) {
+            .user_continue, .model_picked => self.answer_taken = true,
+            else => {},
+        }
         if (!recovery.usesAnswer(&self.state, value)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event={s} origin={s} reason=nothing_waits_for_it", .{ @tagName(value), origin });
         } else if (value == .model_picked) {
@@ -1155,10 +1163,13 @@ pub const RequestRecovery = struct {
         }
         // A wait for try N reports N - 1, the sends so far, and try N on the
         // wire reports N, counted across processes as the text counts them.
+        const follows_answer = self.answer_taken;
+        self.answer_taken = false;
         if (types.RouteRecoveryStatus.fromRecovery(status, recovery.currentTry(&self.state))) |converted| {
             var shown = converted;
             shown.failure = self.last_failure;
             shown.own_resend = shown.kind == .retrying and self.own_resend != null;
+            shown.follows_answer = follows_answer;
             self.recovery_shown = true;
             self.host_showing = true;
             defer self.saveStatusLocked(shown);
@@ -1588,6 +1599,48 @@ test "a sign-in during a sign-in resend that then fails on the way waits briefly
     try std.testing.expect(!continue_flag.load(.seq_cst));
     try std.testing.expectEqual(Send{}, (try request.waitForSend()).?);
     try std.testing.expectEqual(@as(u16, 3), request.attempt());
+}
+
+test "a status sent after the request took the person's answer says so, and no other status does" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var continue_flag = std.atomic.Value(bool).init(false);
+    var closed_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.continue_flag = &continue_flag;
+    request.sign_in_closed_flag = &closed_flag;
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    try std.testing.expect(try request.failed(.{ .kind = .sign_in }) == null);
+    closed_flag.store(true, .seq_cst);
+    try std.testing.expectEqual(Send{}, (try request.waitForSend()).?);
+    const before_answer = fake.route_recovery_statuses.items.len;
+    for (fake.route_recovery_statuses.items) |status| try std.testing.expect(!status.follows_answer);
+
+    // The person signs in while the sign-in wait's resend is on the wire, and
+    // it is refused: the new wait comes straight after the old one, and only
+    // its mark tells the host the old wait was answered.
+    continue_flag.store(true, .seq_cst);
+    try std.testing.expect(try request.failed(.{ .kind = .rejected }) == null);
+    const refused = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(before_answer + 1, fake.route_recovery_statuses.items.len);
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.need_user, refused.kind);
+    try std.testing.expectEqual(recovery.Status.Need.rejected, refused.need.?);
+    try std.testing.expect(refused.follows_answer);
+
+    // The answer marks only the first status after it.
+    continue_flag.store(true, .seq_cst);
+    try std.testing.expectEqual(Send{}, (try request.waitForSend()).?);
+    const retrying = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, retrying.kind);
+    try std.testing.expect(retrying.follows_answer);
+    try std.testing.expect(try request.failed(.{ .kind = .server }) == null);
+    const waiting = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, waiting.kind);
+    try std.testing.expect(!waiting.follows_answer);
 }
 
 test "a continue or a closed sign-in before an ordinary failure answers nothing" {
