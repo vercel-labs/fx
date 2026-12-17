@@ -262,6 +262,17 @@ class PlantedPullRequestTests(unittest.TestCase):
         self.repo.write("src/kept/sub/c.zig", "const c = 4;\n")
         self.assertEqual([], self.problems())
 
+    def test_a_same_name_edit_after_a_deletion_on_the_map_passes(self) -> None:
+        # Only an added file can be the new place of a deleted one.
+        self.repo.git("switch", "-q", "main")
+        self.repo.write("src/kept/a.zig", "const kept = 1;\n")
+        self.base = self.repo.commit()
+        self.repo.git("switch", "-q", "pr")
+        self.repo.git("merge", "-q", "--no-edit", "main")
+        self.repo.delete("src/old/a.zig")
+        self.repo.write("src/kept/a.zig", "const kept = 2;\n")
+        self.assertEqual([], self.problems())
+
     def test_a_move_of_a_file_off_the_map_passes(self) -> None:
         self.repo.move("src/kept/c.zig", "src/kept/sub/c.zig")
         self.assertEqual([], self.problems())

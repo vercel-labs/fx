@@ -1,11 +1,11 @@
 {
   "ticket": "FXC-4800",
-  "state": "pending",
+  "state": "enforced",
   "checks": [
     {
       "name": "lane check: a file deleted from the move map or a new folder and added with the same name across the line fails, also when git sees no rename",
       "argv": ["python3", "-m", "unittest", "scripts.tests.test_check_architecture_lane", "-k", "same_name"],
-      "passes": false
+      "passes": true
     }
   ]
 }
