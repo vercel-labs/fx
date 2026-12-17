@@ -5081,6 +5081,7 @@ const rate_limit_error_codes = [_][]const u8{
 /// provider fixtures carry, and the providers' standard authentication,
 /// permission, and not-found codes.
 const non_retryable_error_codes = [_][]const u8{
+    "cyber_policy",
     "invalid_request_error",
     "invalid_prompt",
     "context_length_exceeded",
@@ -7516,6 +7517,7 @@ test "errorEventClass retries only server errors, overload, and upstream timeout
         .{ .event = "{\"type\":\"error\",\"error\":{\"message\":\"forbidden\",\"param\":{\"statusCode\":403}}}", .class = .non_retryable },
         // An unrecognized code falls back to its status; a recognized one
         // decides on its own.
+        .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"cyber_policy\",\"message\":\"request blocked\",\"statusCode\":503}}", .class = .non_retryable },
         .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"upstream_error\",\"message\":\"bad gateway\",\"statusCode\":502}}", .class = .transient },
         .{ .event = "{\"type\":\"error\",\"error\":{\"message\":\"Service Unavailable\",\"type\":\"AI_APICallError\",\"param\":{\"statusCode\":503}}}", .class = .transient },
         .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"provider_error\",\"message\":\"route failed\",\"statusCode\":400}}", .class = .transient },

@@ -1972,6 +1972,18 @@ test "Responses text finalization preserves mixed streamed and final-only items"
     try std.testing.expectEqualStrings("COMMENTARY_ITEM\n\n\nFINAL_ANSWER_ITEM", completion.content.?);
 }
 
+test "Responses keeps the help link at the end of a policy rejection" {
+    const message = "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. " ++
+        "If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://example.com/access";
+    var stream = ToolRecordTest.init(std.testing.allocator);
+    defer stream.deinit();
+    try stream.apply("{\"type\":\"error\",\"code\":\"cyber_policy\",\"message\":\"" ++ message ++ "\"}");
+    const completion = try stream.finish();
+    defer stream.freeCompletion(completion);
+    try std.testing.expect(completion.provider_failure_cause == .non_retryable);
+    try std.testing.expectEqualStrings("cyber_policy: " ++ message, completion.provider_failure_detail.?);
+}
+
 test "Responses terminal failures retain provider diagnostics as outcomes" {
     for ([_][]const u8{
         "{\"type\":\"response.failed\",\"response\":{\"id\":\"resp_failed\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"temporarily unavailable\"}}}",

@@ -9793,7 +9793,7 @@ fn hasDiagnosticIdentifier(text: []const u8) bool {
 test "a provider failure detail masks a key the provider cut short before its cut" {
     // The key starts a few bytes before the diagnostic's limit, so a cut
     // after it would keep its start and lose the `...` that marks it.
-    const raw = text_utils.repeat("x", 232) ++ " ghp_SplitSecret123456... tail";
+    const raw = text_utils.repeat("x", types.ModelFailureDiagnostic.max_bytes - 24) ++ " ghp_SplitSecret123456... tail";
     const diagnostic = try prepareExternalFailureDiagnostic(std.testing.allocator, raw, "provider failed");
     try std.testing.expect(std.mem.find(u8, diagnostic.view(), "ghp") == null);
     const short = try prepareExternalFailureDiagnostic(std.testing.allocator, "Key ghp_SplitSecret123456... was rejected.", "provider failed");
