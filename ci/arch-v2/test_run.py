@@ -877,17 +877,28 @@ class MoveRuleEdgeTests(RepoTestCase):
                 self.assertEqual(problems, self.arms_check(old, new))
 
     def test_planted_import_rewritten_for_a_refused_rename_fails(self) -> None:
-        # The move script refuses a part that starts with `-`, so it leaves
-        # x.zig where it is and writes its imports from there, even while it
-        # makes another rename.
-        files = {"src/acp/x.zig": self.zig(0, 'const y = @import("y.zig");'), "src/acp/y.zig": self.zig(1), "src/c.zig": self.zig(2)}
-        for path, text in files.items():
-            self.repo.write(path, text)
-        base = self.repo.commit()
-        self.repo.move("src/acp/x.zig", "src/b/-x.zig")
-        self.repo.move("src/c.zig", "src/d.zig")
-        self.repo.write("src/b/-x.zig", self.zig(0, 'const y = @import("../acp/y.zig");'))
-        self.assertEqual(["src/b/-x.zig: a move PR changes only path lines"], self.report(base, self.repo.commit()))
+        # The move script refuses a map with a part that starts with `-` and
+        # writes nothing, so a refused rename may change no line, even while
+        # the PR makes another rename: neither an import written from the
+        # refused new place nor one written from the old place.
+        imports = 'const y = @import("y.zig");\nconst c = @import("../c.zig");'
+        for new in (
+            imports.replace('"y.zig"', '"../../acp/y.zig"').replace('"../c.zig"', '"../../d.zig"'),
+            imports.replace('"y.zig"', '"../../acp/y.zig"'),
+            imports.replace('"../c.zig"', '"../d.zig"'),
+        ):
+            with self.subTest(new), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                # Long enough that git still pairs the rename with both imports changed.
+                pad = tuple(f"const pad_{n} = {n};" for n in range(20))
+                files = {"src/acp/x.zig": self.zig(0, imports, *pad), "src/acp/y.zig": self.zig(1), "src/c.zig": self.zig(2)}
+                for path, text in files.items():
+                    self.repo.write(path, text)
+                base = self.repo.commit()
+                self.repo.move("src/acp/x.zig", "src/b/c/-x.zig")
+                self.repo.move("src/c.zig", "src/d.zig")
+                self.repo.write("src/b/c/-x.zig", self.zig(0, new, *pad))
+                self.assertEqual(["src/b/c/-x.zig: a move PR changes only path lines"], self.report(base, self.repo.commit()))
 
 
 class CheckFileTests(RepoTestCase):

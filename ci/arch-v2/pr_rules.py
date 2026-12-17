@@ -316,11 +316,12 @@ class MoveRule:
         """The file's text as the move script writes it, with a mark for each
         rewritten path, or None for a file that the move script keeps as it
         is: a symlink, a submodule, a binary file (one with a NUL byte, which
-        git may show as text), a frozen file, and a file it keeps as
-        written."""
+        git may show as text), a frozen file, a file it keeps as written,
+        and a file whose rename it refuses, since it then writes nothing."""
         text = change.old_text
         if (
             self.rewriter is None
+            or (change.old_path != change.new_path and change.old_path not in self.files)
             or MARK in text
             or self.tree.modes.get(change.old_path) in arch_move.SYMLINK_OR_SUBMODULE
             or change.old_path in arch_move.KEEP_AS_WRITTEN
@@ -329,10 +330,7 @@ class MoveRule:
             return None
         if change.old_path.endswith(".zig"):
             code, _ = arch_move.zig_path_builtins(text)
-            # A rename that the move script refuses leaves the file where it
-            # is, so its imports are written from there.
-            new_path = self.files.get(change.old_path, change.old_path)
-            return arch_move.rewrite_zig(text, code, change.old_path, new_path, self.moves, self.tracked, self.rewriter)
+            return arch_move.rewrite_zig(text, code, change.old_path, change.new_path, self.moves, self.tracked, self.rewriter)
         return self.rewriter.rewrite(text)
 
     def _line_parts(self, change: FileChange) -> list[list[LinePart]]:
