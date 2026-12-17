@@ -3552,6 +3552,7 @@ pub fn Runtime(comptime App: type) type {
             text: []const u8,
             out: *[agent_mentions.max_refs_per_prompt]agent_mentions.AgentRef,
         ) []const agent_mentions.AgentRef {
+            if (comptime !runtime_profile.allows(App, .subagents)) return &.{};
             const origin = activeSessionId(agent) orelse return &.{};
             return own_draft.mentions(holder, text, origin, out);
         }

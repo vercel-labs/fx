@@ -744,7 +744,9 @@ fn append_steering_guidance(
         if (message.author == .child) subagent_reports.traceTaken(arena, .{}, message.text);
     }
     // A steer's mention note joins at its boundary, before the steering, as
-    // the saved turn restores a boundary's notes (D93).
+    // the saved turn restores a boundary's notes (D93). A host without
+    // subagents has none.
+    if (comptime !runtime_profile.host.subagents) return;
     var notes: std.ArrayList(ChatMessage) = .empty;
     for (guidance) |message| {
         const note = message.mention_note orelse continue;

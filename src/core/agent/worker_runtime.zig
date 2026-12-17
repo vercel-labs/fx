@@ -2820,7 +2820,7 @@ pub const WorkerRuntime = struct {
             debug_trace.eventf("worker", "accepted_input_unrecorded", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=no_hook", .{text.len});
             return null;
         };
-        const recorded = if (mentions.len > 0 and hooks.record_accepted_with_mentions != null)
+        const recorded = if (runtime_profile.host.subagents and mentions.len > 0 and hooks.record_accepted_with_mentions != null)
             hooks.record_accepted_with_mentions.?(hooks.ctx, text, images, mentions)
         else
             hooks.record_accepted(hooks.ctx, text, images);
@@ -3228,7 +3228,7 @@ pub const WorkerRuntime = struct {
             if (prompt.delivery.activeTurnId() != turn_id) continue;
             const steer_text = try result_alloc.dupe(u8, prompt.prompt);
             errdefer result_alloc.free(steer_text);
-            messages[copied] = .{ .text = steer_text, .author = prompt.author, .input_id = prompt.input_id, .agent_refs = try agent_mentions.dupeRefs(result_alloc, prompt.agent_refs) };
+            messages[copied] = .{ .text = steer_text, .author = prompt.author, .input_id = prompt.input_id, .agent_refs = if (comptime runtime_profile.host.subagents) try agent_mentions.dupeRefs(result_alloc, prompt.agent_refs) else &.{} };
             copied += 1;
             // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read.
             const text = try alloc.dupe(u8, prompt.prompt);

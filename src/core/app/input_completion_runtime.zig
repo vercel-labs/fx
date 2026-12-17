@@ -500,7 +500,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 .moved => |image_count| {
                     app.input_runtime.historyBoundary(app.alloc);
                     // A recalled mention binds only in the conversation it was picked in.
-                    app.input_runtime.entities.keepAgentTokensFrom(app.alloc, mentionOrigin(agent));
+                    if (comptime runtime_profile.allows(App, .subagents)) app.input_runtime.entities.keepAgentTokensFrom(app.alloc, mentionOrigin(agent));
                     if (comptime has_image_id_owner) {
                         for (0..image_count) |offset| {
                             const committed_id = app.nextImageId(agent);

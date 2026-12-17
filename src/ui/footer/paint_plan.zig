@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const question_state = @import("../../core/agent/question_prompt.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const doctor_areas = @import("../../core/cli/doctor_areas.zig");
@@ -965,7 +966,7 @@ pub fn composeFooterFrame(
                     }
                 }
             }
-        } else if (input.picker_kind == .file and (input.file_picker_items.len > 0 or ctx.mention.headerRows(input.picker_rows) > 0 or ctx.mention.agentCount() > 0)) {
+        } else if (paints_mention_list and input.picker_kind == .file and (input.file_picker_items.len > 0 or ctx.mention.headerRows(input.picker_rows) > 0 or ctx.mention.agentCount() > 0)) {
             try paintMentionList(alloc, &frame, plan, ctx, input, rows.picker_start, shell.layout.cols);
         } else if (input.picker_items.len > 0) {
             const selected = input.picker_selection_index % input.picker_items.len;
@@ -1219,6 +1220,10 @@ fn composeAndPushUsageMenuRows(
 /// below them. Every agent row shares one set of columns. The file rows get
 /// what the rest leaves (`mentionFileRows`), which keyboard navigation
 /// scrolls too.
+/// The browser host has no file index (`src/core/hosts/runtime_profile.zig`
+/// `wasm`), so its `@` list never opens and the list's painting is left out.
+const paints_mention_list = !builtin.target.cpu.arch.isWasm();
+
 fn paintMentionList(
     alloc: Allocator,
     frame: *footer_viewport.ComposedFooterFrame,

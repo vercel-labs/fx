@@ -1848,7 +1848,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 skill_tokens,
             );
             errdefer draft.deinit(app.alloc);
-            draft.agent_refs = try agent_mentions.dupeRefs(app.alloc, agent_refs);
+            if (comptime runtime_profile.allows(App, .subagents)) draft.agent_refs = try agent_mentions.dupeRefs(app.alloc, agent_refs);
             recordDraftAccepted(agent, &draft);
             agent.submission.pending = PendingSubmission.init(draft);
             // Taken here, before the composer empties, which forgets the draft refresh.
@@ -1897,7 +1897,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 skill_tokens,
             );
             errdefer draft.deinit(app.alloc);
-            draft.agent_refs = try agent_mentions.dupeRefs(app.alloc, agent_refs);
+            if (comptime runtime_profile.allows(App, .subagents)) draft.agent_refs = try agent_mentions.dupeRefs(app.alloc, agent_refs);
             recordDraftAccepted(agent, &draft);
             held.appendAssumeCapacity(draft);
             app.shell.render_requests.request(.transcript);

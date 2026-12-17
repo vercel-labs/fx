@@ -1128,7 +1128,7 @@ pub fn Bindings(comptime App: type) type {
                 .text = try arena.dupe(u8, message.text),
                 .author = message.author,
                 .input_id = message.input_id,
-                .agent_refs = try agent_mentions.dupeRefs(arena, message.agent_refs),
+                .agent_refs = if (comptime runtime_profile.allows(App, .subagents)) try agent_mentions.dupeRefs(arena, message.agent_refs) else &.{},
             };
             return result;
         }
