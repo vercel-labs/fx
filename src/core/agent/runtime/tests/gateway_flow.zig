@@ -14755,6 +14755,47 @@ test "processQueuedPrompt allows identical refreshed fx_login token without acco
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    try std.testing.expectEqual(@as(usize, 2), hooks.credential_refresh_modes.items.len);
+    try std.testing.expectEqual(runtime_deps.CredentialRefreshMode.if_needed, hooks.credential_refresh_modes.items[0]);
+    try std.testing.expectEqual(runtime_deps.CredentialRefreshMode.reload, hooks.credential_refresh_modes.items[1]);
+}
+
+test "processQueuedPrompt keeps if_needed refresh mode for non-fx_login root model_picked retry" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "SUBSCRIPTION_NO_RELOAD" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_tokens = &.{ "tok-sub-1", "tok-sub-2" };
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{"beta"};
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.credential_source = .chatgpt_subscription;
+    job.account_id = @constCast("acct_sub_1");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
+    try std.testing.expectEqualSlices(
+        runtime_deps.CredentialRefreshMode,
+        &.{ .if_needed, .if_needed },
+        hooks.credential_refresh_modes.items,
+    );
 }
 
 test "processQueuedPrompt hands the prompt back when a provider switch ends a content-filter wait" {

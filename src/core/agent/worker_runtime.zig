@@ -1887,9 +1887,8 @@ pub const WorkerRuntime = struct {
     pub fn requestRecoveryContinue(self: *WorkerRuntime) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        // Do not queue a second answer while a model pick is already being consumed.
-        if (self.recovery_model_picked.load(.seq_cst)) return;
-        if (self.missing_model_wait) |held| if (held.consumed) return;
+        // Do not queue a second answer while a root missing-model pick is being consumed.
+        if (self.missingModelPickPendingLocked()) return;
         self.began_work = true;
         self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_continue_requested.store(true, .seq_cst);
@@ -4748,6 +4747,19 @@ pub const WorkerRuntime = struct {
         }
     }
 
+    /// Whether a root/instance missing-model pick has claimed the active wait
+    /// and is still being consumed by the worker (cleared when the wait exits).
+    pub fn missingModelPickPending(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.missingModelPickPendingLocked();
+    }
+
+    fn missingModelPickPendingLocked(self: *const WorkerRuntime) bool {
+        const held = self.missing_model_wait orelse return false;
+        return held.consumed and held.turn_id == self.active_turn_id;
+    }
+
     /// Generation of the active unconsumed root/instance missing-model wait for
     /// the current turn, or 0 when nothing waits. Captured before deferred hooks
     /// so a late completion cannot resume a different wait.
@@ -6482,6 +6494,7 @@ test "tryContinueMissingModelWait validates identity, rejects same/overlong/stal
     try std.testing.expect(!runtime.recovery_model_picked.load(.seq_cst));
 
     // Valid different pick claims once; repeated pick and empty Enter cannot queue a second answer.
+    try std.testing.expect(!runtime.missingModelPickPending());
     try std.testing.expect(runtime.tryContinueMissingModelWait(.{
         .expected_generation = gen1,
         .provider = .gateway,
@@ -6492,6 +6505,7 @@ test "tryContinueMissingModelWait validates identity, rejects same/overlong/stal
     }));
     try std.testing.expect(runtime.recovery_model_picked.load(.seq_cst));
     try std.testing.expect(runtime.recoveryAnswerUnread());
+    try std.testing.expect(runtime.missingModelPickPending());
     try std.testing.expectEqual(@as(u64, 0), runtime.activeMissingModelWaitGeneration());
     runtime.requestRecoveryContinue();
     try std.testing.expect(!runtime.recoveryContinueRequested());
@@ -6503,6 +6517,19 @@ test "tryContinueMissingModelWait validates identity, rejects same/overlong/stal
         .gateway_team = "team-a",
         .model = "gamma-provider/model-gamma",
     }));
+    // Clearing the consumed wait releases missingModelPickPending so later waits can use Enter.
+    runtime.clearMissingModelWait(gen1);
+    try std.testing.expect(!runtime.missingModelPickPending());
+
+    // Subagent waits do not use missing_model_wait: retry after a drained model pick still sets recoveryAnswerUnread.
+    var child_runtime = WorkerRuntime{};
+    child_runtime.requestRecoveryModelPick();
+    child_runtime.noteRecoveryStatusShown();
+    try std.testing.expect(!child_runtime.recoveryAnswerUnread());
+    try std.testing.expect(!child_runtime.missingModelPickPending());
+    child_runtime.requestRecoveryContinue();
+    try std.testing.expect(child_runtime.recoveryAnswerUnread());
+    try std.testing.expect(child_runtime.recoveryContinueRequested());
 
     // Wrong generation drops stale selection; exact generation takes it once.
     try std.testing.expect(runtime.takeContinueSelectionForGeneration(gen1 + 1) == null);

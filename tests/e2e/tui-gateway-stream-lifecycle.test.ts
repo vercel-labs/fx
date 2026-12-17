@@ -24,6 +24,7 @@ import { CYBER_POLICY_LINK, CYBER_POLICY_REFUSAL } from "./fixtures/provider-ref
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, FX_LOGIN_TEAM_ID, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
+import { signInKeyedFxLogin } from "./fx-login-store";
 import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
 import {
@@ -15094,6 +15095,139 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         expect(readFileSync(run.stderrPath, "utf8")).toBe("");
       } finally {
         await run.cleanup();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "refresh-due fx_login during definitive 404 wait refreshes and resumes for known account_id, and fails closed with prompt restore for unverifiable legacy token rotation",
+    async () => {
+      const cases = [
+        {
+          name: "known",
+          accountId: "acct_x1" as string | undefined,
+          initialToken: "tok-initial-known-1",
+          refreshedToken: (count: number) => `tok-refreshed-known-${count}`,
+          prompt: "MREC_REFRESH_KNOWN_ACCT",
+          expectResumed: true,
+        },
+        {
+          name: "legacy",
+          accountId: undefined as string | undefined,
+          initialToken: "tok-initial-legacy-1",
+          refreshedToken: (count: number) => `tok-unverifiable-legacy-${count}`,
+          prompt: "MREC_REFRESH_LEGACY_FAIL_CLOSED",
+          expectResumed: false,
+        },
+      ];
+
+      for (const tc of cases) {
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-model-recovery-refresh-${tc.name}-`)));
+        const home = join(dir, "home");
+        const workspace = join(dir, "workspace");
+        const stderrPath = join(dir, "stderr.log");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: ALPHA, auto_upgrade: false }));
+
+        const issuer = startFakeIssuer({ refresh: tc.refreshedToken });
+        // Leave enough margin for slow CI startup so request 1 is fresh before crossing the 60s skew.
+        const refreshDueAtMs = Date.now() + 6_000;
+        if (tc.accountId) {
+          signInKeyedFxLogin(home, {
+            issuer: issuer.issuerUrl,
+            client_id: "test-client",
+            access_token: tc.initialToken,
+            refresh_token: "seeded-refresh-token",
+            expires_at_ms: refreshDueAtMs + 60_000,
+            scope: "openid offline_access use:ai-gateway",
+            token_type: "Bearer",
+            team_id: FX_LOGIN_TEAM_ID,
+            team_slug: "example-team",
+            account_id: tc.accountId,
+          });
+        } else {
+          writeFxLogin(home, issuer.issuerUrl, tc.initialToken, {
+            expiresAtMs: refreshDueAtMs + 60_000,
+          });
+        }
+
+        const sent: Array<{ model: string; team: string; token: string; status: number }> = [];
+        const host = startDynamicFakeGateway(
+          async () => {
+            const req = host.requests.at(-1)!;
+            const model = req.headers.get("ai-language-model-id") ?? "";
+            const team = req.headers.get("x-vercel-ai-gateway-team") ?? "";
+            const token = bearer(req.headers);
+            if (model === ALPHA) {
+              sent.push({ model, team, token, status: 404 });
+              return modelNotFound(ALPHA);
+            }
+            sent.push({ model, team, token, status: 200 });
+            return fakeGatewayFinalText(`REFRESHED_RECOVERY_${model}`);
+          },
+          { models: () => [modelEntry(ALPHA), modelEntry(BETA)], classifierDecision: "clear" },
+        );
+
+        const session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --model ${shellQuote(ALPHA)}`,
+          cwd: workspace,
+          width: 140,
+          height: 36,
+          isolated: true,
+          stderrPath,
+          env: {
+            HOME: home,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_PERMISSION_MODE: "yolo",
+            FX_GATEWAY_BASE_URL: host.baseUrl,
+            FX_GATEWAY_CHAT_URL: host.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+            NO_COLOR: "1",
+          },
+        });
+        try {
+          await session.waitForStableComposer(TIMEOUT);
+          await session.sendText(tc.prompt);
+          await session.waitForAllText(
+            [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+            TIMEOUT,
+          );
+          expect(issuer.refreshes.length).toBe(0);
+          expect(sent).toEqual([{ model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 }]);
+
+          await session.waitForPane(() => Date.now() >= refreshDueAtMs + 500, TIMEOUT);
+          await session.sendText(`/model ${BETA} low normal`);
+
+          if (tc.expectResumed) {
+            const resumedPane = await session.waitForReplyAndTurnEnd(`REFRESHED_RECOVERY_${BETA}`, TIMEOUT);
+            expect(resumedPane).toContain(`Continuing with ${BETA} (`);
+            expect(issuer.refreshes.length).toBe(1);
+            expect(sent).toEqual([
+              { model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 },
+              { model: BETA, team: FX_LOGIN_TEAM_ID, token: "tok-refreshed-known-1", status: 200 },
+            ]);
+          } else {
+            await session.waitForPane(
+              (pane) =>
+                !pane.includes("The provider rejected this request · press Esc") &&
+                (lastComposerLine(pane)?.includes(tc.prompt) ?? false),
+              TIMEOUT,
+            );
+            expect(issuer.refreshes.length).toBe(1);
+            expect(sent).toEqual([{ model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 }]);
+          }
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          await session.kill();
+          host.stop();
+          issuer.stop();
+          rmSync(dir, { recursive: true, force: true });
+        }
       }
     },
     TIMEOUT * 4,

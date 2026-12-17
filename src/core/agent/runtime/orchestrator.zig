@@ -13410,7 +13410,7 @@ fn processQueuedPromptLoop(
                     std.heap.c_allocator,
                     &job,
                     arena,
-                    if (credential_reload_pending) .reload else .if_needed,
+                    if (credential_reload_pending or (root_model_pick_retry and job.credential_source == .fx_login)) .reload else .if_needed,
                     null,
                     &active_api_key,
                     &owned_refreshed_api_key,

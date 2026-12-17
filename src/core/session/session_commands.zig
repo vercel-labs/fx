@@ -1836,24 +1836,14 @@ pub fn Commands(comptime App: type) type {
                 if (agent.role == .subagent) return false;
             }
             if (!try modelConfirmedInCatalog(app, model)) return false;
-            const credential_source: ?types.CredentialSource = if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "credentialSource"))
-                app.auth.credentialSource()
-            else
-                null;
-            const account_id: ?[]const u8 = if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "accountId"))
-                app.auth.accountId()
-            else
-                null;
-            const gateway_team: ?[]const u8 = if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "gatewayTeam"))
-                app.auth.gatewayTeam()
-            else
-                null;
+            if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "queuedPromptCredential")) return false;
+            const queued = app.auth.queuedPromptCredential() orelse return false;
             return agent.worker.tryContinueMissingModelWait(.{
                 .expected_generation = expected_wait_gen,
                 .provider = provider_runtime.providerOf(app, agent),
-                .credential_source = credential_source,
-                .account_id = account_id,
-                .gateway_team = gateway_team,
+                .credential_source = queued.source,
+                .account_id = queued.account,
+                .gateway_team = queued.gateway_team,
                 .model = model,
             });
         }
@@ -5018,6 +5008,77 @@ test "wait card: a model change for a subagent is told in its name and its own s
     const resuming_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model), false, true);
     defer alloc.free(resuming_line);
     try std.testing.expectEqualStrings("Continuing with openai/gpt-5-mini (effort: default, speed: fast)", resuming_line);
+}
+
+test "continueMissingModelWait reads queuedPromptCredential when current gatewayTeam is null for a refresh-due login" {
+    const FakeCred = struct {
+        source: types.CredentialSource,
+        account: ?[]const u8,
+        gateway_team: ?[]const u8,
+    };
+    const FakeAuth = struct {
+        queued: ?FakeCred,
+        pub fn queuedPromptCredential(self: *const @This()) ?FakeCred {
+            return self.queued;
+        }
+        pub fn gatewayTeam(_: *const @This()) ?[]const u8 {
+            return null;
+        }
+        pub fn accountId(_: *const @This()) ?[]const u8 {
+            return null;
+        }
+    };
+    const FakeCache = struct {
+        pub fn metadataForModel(_: *@This(), id: []const u8) ?model_capabilities.GatewayMetadata {
+            return if (std.mem.eql(u8, id, "beta-provider/model-beta")) .{} else null;
+        }
+    };
+    const FakeSelection = struct {
+        pub fn selection(_: *const @This()) struct { provider: model_provider.ProviderId } {
+            return .{ .provider = .gateway };
+        }
+    };
+    const DueLoginApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent = .{},
+        auth: FakeAuth,
+        model_cache: FakeCache = .{},
+        provider_selection: FakeSelection = .{},
+        pub fn agent(self: *@This()) *agents.Agent {
+            return &self.main_agent;
+        }
+    };
+    var app = DueLoginApp{
+        .alloc = std.testing.allocator,
+        .auth = .{ .queued = .{ .source = .fx_login, .account = "acct_x1", .gateway_team = "team_a" } },
+    };
+    app.main_agent.worker.active_turn_id = 11;
+    const gen = app.main_agent.worker.beginMissingModelWait(.{
+        .turn_id = 11,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .model = "alpha-provider/model-alpha",
+        .account_id = "acct_x1",
+        .gateway_team = "team_a",
+    });
+    try std.testing.expect(gen > 0);
+    // Refresh-due login still resumes when queuedPromptCredential reports matching authority.
+    try std.testing.expect(try Commands(DueLoginApp).continueMissingModelWait(&app, &app.main_agent, "beta-provider/model-beta", gen));
+    try std.testing.expect(app.main_agent.worker.missingModelPickPending());
+
+    // Null queuedPromptCredential (e.g. non-refreshable expired or signed out) fails closed.
+    app.main_agent.worker.clearMissingModelWait(gen);
+    app.auth.queued = null;
+    const gen2 = app.main_agent.worker.beginMissingModelWait(.{
+        .turn_id = 11,
+        .provider = .gateway,
+        .credential_source = .fx_login,
+        .model = "alpha-provider/model-alpha",
+        .account_id = "acct_x1",
+        .gateway_team = "team_a",
+    });
+    try std.testing.expect(!try Commands(DueLoginApp).continueMissingModelWait(&app, &app.main_agent, "beta-provider/model-beta", gen2));
+    try std.testing.expect(!app.main_agent.worker.missingModelPickPending());
 }
 
 test "a model change for another instance names it and says it switched, or that its next turn will use the model" {

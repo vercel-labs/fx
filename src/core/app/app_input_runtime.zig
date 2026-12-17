@@ -2810,11 +2810,11 @@ pub fn Runtime(comptime App: type) type {
                     // the module would drop it, and the answer it waits for
                     // would hold a provider switch back for the rest of the wait.
                     if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) {
-                        const already_answered = if (comptime @hasDecl(@TypeOf(agent.worker), "recoveryAnswerUnread"))
-                            agent.worker.recoveryAnswerUnread()
+                        const root_model_pick_pending = if (comptime @hasDecl(@TypeOf(agent.worker), "missingModelPickPending"))
+                            agent.worker.missingModelPickPending()
                         else
                             false;
-                        if (recoveryTakesContinue(app) and !already_answered and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
+                        if (recoveryTakesContinue(app) and !root_model_pick_pending and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
                             agent.worker.requestRecoveryContinue();
                             debug_trace.logf("input", "event=recovery_continue", .{});
                             app.shell.render_requests.request(.footer);
