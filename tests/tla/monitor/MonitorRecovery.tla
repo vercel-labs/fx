@@ -15,11 +15,15 @@
 (* ("held"); the next reopen or a Resume checks again. A monitor the       *)
 (* person paused stays paused, and a stopped one never comes back.         *)
 (*                                                                         *)
-(* A record fx cannot use (unreadable, newer version, another session's,   *)
-(* or a legacy record with an entry that cannot start) is "unreadable": it *)
-(* stays untouched on disk and starts nothing. A legacy record whose       *)
-(* entries are complete restarts like a snapshot entry in the current      *)
-(* placement (`LegacyRecord`).                                             *)
+(* A saved monitor starts again only with fx's approval of that exact      *)
+(* entry (`approved`): fx saves it beside the record when it admits a      *)
+(* start, and a record alone, such as one a model wrote with a file tool   *)
+(* (`ForgedRecord`), starts nothing and Resume cannot start it (finding    *)
+(* /284). A record fx cannot use (unreadable, newer version, or another   *)
+(* session's) is "unreadable": it stays untouched on disk and starts       *)
+(* nothing. An older unversioned record ("legacy") holds no approval: it   *)
+(* starts nothing and stays untouched until fx starts a monitor of its     *)
+(* own, whose record replaces it.                                          *)
 (*                                                                         *)
 (* Design = "design" models src/core/monitor/saved.zig and                 *)
 (* src/core/app/app_monitor_runtime.zig. Design = "current" is the         *)
@@ -50,6 +54,8 @@ Mutants == {
     "hold_interrupted",
     "resume_asks",
     "unreadable_rewritten",
+    "restore_unapproved",
+    "legacy_restores",
     "reminder_fires_on_restore",
     "reopen_resumes_off",
     "accept_stale_delivery",
@@ -71,18 +77,22 @@ Owners == {"none", "p1", "p2"}
 Policies == {"allow", "deny"}
 PermissionModes == {"ask", "auto", "full"}
 Places == {"local", "sandbox"}
-Kinds == {"none", "stream", "sched", "reminder", "unreadable"}
+Kinds == {"none", "stream", "sched", "reminder", "unreadable", "legacy"}
 LiveKinds == {"none", "stream", "sched", "reminder"}
 WatchStates == {"none", "pending", "active", "paused", "held", "stopping", "stopped"}
 DiskWatchStates == WatchStates \ {"stopping"}
 
 EmptyState ==
     [kind |-> "none", watch |-> "none", inFlight |-> FALSE,
-     nextDue |-> 0, slot |-> 0, place |-> "local"]
+     nextDue |-> 0, slot |-> 0, place |-> "local", approved |-> FALSE]
 
 UnreadableState == [EmptyState EXCEPT !.kind = "unreadable", !.watch = "active"]
 
-LegacyRecord(p) == [EmptyState EXCEPT !.kind = "stream", !.watch = "active", !.place = p]
+\* An older unversioned record of a running monitor: it holds no approval.
+LegacyState == [EmptyState EXCEPT !.kind = "legacy", !.watch = "active"]
+
+\* A valid running snapshot fx never approved.
+ForgedRecord(p) == [EmptyState EXCEPT !.kind = "stream", !.watch = "active", !.place = p]
 
 NoMsg == [gen |-> 0, slot |-> 0]
 
@@ -101,7 +111,8 @@ vars == <<live, disk, committed, env, inTransit, obs>>
 
 StateSet ==
     [kind: Kinds, watch: DiskWatchStates, inFlight: BOOLEAN,
-     nextDue: 0..(MaxTime + Interval), slot: 0..MaxSlots, place: Places]
+     nextDue: 0..(MaxTime + Interval), slot: 0..MaxSlots, place: Places,
+     approved: BOOLEAN]
 
 TypeOK ==
     /\ live \in [sess: Sessions, needsReconcile: BOOLEAN, kind: LiveKinds,
@@ -123,7 +134,7 @@ ClearLive(s) ==
 
 Init ==
     \E policy \in Policies, mode \in PermissionModes, place \in Places :
-    \E initDisk \in {EmptyState, UnreadableState, LegacyRecord(place)} :
+    \E initDisk \in {EmptyState, UnreadableState, LegacyState, ForgedRecord(place)} :
         /\ live = [sess |-> "none", needsReconcile |-> FALSE, kind |-> "none",
                    watch |-> "none", inFlight |-> FALSE, nextDue |-> 0,
                    slot |-> 0, gen |-> 0, stopAcked |-> FALSE]
@@ -231,11 +242,21 @@ ReconcileReopen ==
             /\ live' = [live EXCEPT !.needsReconcile = FALSE]
             /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
 
-         [] d.kind = "unreadable" ->
+         [] d.kind = "legacy" /\ Mutant = "legacy_restores" ->
+            \* The previous behavior: the older record's stream restarts.
+            /\ live' = [reopened("active") EXCEPT !.kind = "stream", !.inFlight = TRUE]
+            /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
+
+         [] d.kind \in {"unreadable", "legacy"} ->
             /\ live' = [live EXCEPT !.needsReconcile = FALSE]
             /\ IF Mutant = "unreadable_rewritten" THEN Write(EmptyState)
                ELSE UNCHANGED <<disk, committed>>
             /\ UNCHANGED <<env, inTransit, obs>>
+
+         [] ~d.approved /\ d.watch \in {"pending", "active", "held"} /\ Mutant # "restore_unapproved" ->
+            \* No approval: the record stays as it is and nothing starts.
+            /\ live' = reopened("held")
+            /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
 
          [] d.watch \in {"paused", "stopped"} ->
             IF Mutant = "reopen_resumes_off" THEN
@@ -257,13 +278,15 @@ RecordPendingStart ==
     /\ env.owner = "p1"
     /\ ~live.needsReconcile
     /\ live.watch = "none"
-    /\ disk.kind = "none"
+    \* A new start replaces an older record, which never started.
+    /\ disk.kind \in {"none", "legacy"}
     /\ live.gen < MaxGen
     /\ \E k \in {"stream", "sched", "reminder"} :
         LET due == IF k = "stream" THEN 0 ELSE env.now + Interval
             nextGen == live.gen + 1
             pending == [kind |-> k, watch |-> "pending", inFlight |-> FALSE,
-                        nextDue |-> due, slot |-> 0, place |-> env.place]
+                        nextDue |-> due, slot |-> 0, place |-> env.place,
+                        approved |-> TRUE]
         IN
         IF Mutant = "launch_before_record" /\ k \in {"stream", "sched"} THEN
             \* Launches without a durable "pending" record first.
@@ -383,6 +406,8 @@ ResumeMonitor ==
     /\ ~live.needsReconcile
     /\ live.watch \in {"paused", "held"}
     /\ live.gen < MaxGen
+    \* Resume starts only what fx approved.
+    /\ (disk.approved \/ Mutant = "restore_unapproved")
     /\ IF MustHold(disk) \/ (Mutant = "resume_asks" /\ env.mode # "full") THEN
            Hold([live EXCEPT !.watch = "held"])
        ELSE
@@ -583,7 +608,7 @@ OneOwnerWrites ==
 \* changed placement holds it. It keeps the schedule position.
 RunningRestartedOnReopen ==
     [][ (live.sess = "S1" /\ live.needsReconcile /\ live'.sess = "S1" /\ ~live'.needsReconcile /\
-         disk.kind \in {"stream", "sched", "reminder"} /\
+         disk.kind \in {"stream", "sched", "reminder"} /\ disk.approved /\
          disk.watch \in {"pending", "active", "held"} /\ ~Blocked(disk))
         => /\ live'.watch = "active"
            /\ live'.kind = disk.kind
@@ -602,9 +627,16 @@ DeniedOrPlacementPaused ==
              disk.kind \in {"stream", "sched", "reminder"} /\ Blocked(disk))
             => (live'.watch # "active" /\ ~live'.inFlight)) ]_vars
 
-\* Nothing else holds a monitor: no permission mode, prompt, or crash.
+\* Nothing else holds a monitor: no permission mode, prompt, or crash; only a
+\* deny, a changed placement, or a record fx never approved.
 HoldOnlyForDenyOrPlacement ==
-    [][ (live'.watch = "held" /\ live.watch # "held") => Blocked(disk) ]_vars
+    [][ (live'.watch = "held" /\ live.watch # "held") => (Blocked(disk) \/ ~disk.approved) ]_vars
+
+\* Nothing starts or runs from a record fx never approved: a monitor becomes
+\* active or launches a command only with fx's approval saved for it.
+OnlyApprovedRuns ==
+    [][ ((live.watch # "active" /\ live'.watch = "active") \/ (~live.inFlight /\ live'.inFlight))
+        => (disk'.approved \/ live'.sess # "S1") ]_vars
 
 \* A record fx cannot use stays untouched on disk and starts nothing.
 UnreadableKeptUntouched ==
@@ -612,6 +644,12 @@ UnreadableKeptUntouched ==
         => /\ disk' = disk
            /\ live'.watch = "none"
            /\ obs'.activeRuns = 0 ]_vars
+
+\* An older record starts nothing, and only a start fx approved replaces it.
+LegacyNeverStarts ==
+    [][ disk.kind = "legacy"
+        => /\ (disk' # disk => (disk'.approved /\ disk'.watch = "pending"))
+           /\ (disk' = disk => (live'.watch = "none" /\ ~live'.inFlight)) ]_vars
 
 RemindersAreQuiet ==
     [][ (obs'.reminderEvents > obs.reminderEvents)

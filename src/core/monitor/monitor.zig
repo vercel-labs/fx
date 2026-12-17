@@ -577,6 +577,10 @@ pub const Item = struct {
     /// Paused by fx on reopen (a deny rule, a changed placement, hooks), not
     /// by the person: it is saved as running, so the next reopen checks again.
     held: bool = false,
+    /// fx admitted this exact monitor's start: the agent's start passed its
+    /// permission check, or a reopen found fx's approval of it. Only an
+    /// approved monitor restarts on reopen or Resume (finding /284).
+    approved: bool = false,
     pause_reason: ?[]u8 = null,
     /// True while a scheduled run is launching or running, so no second run
     /// overlaps it. Not saved: a run cut short runs again on schedule.
@@ -803,6 +807,8 @@ pub const Change = struct {
     storage: std.heap.ArenaAllocator.State,
     next_id: u64,
     entries: []saved.Entry,
+    /// Whether fx approved each entry, so its approval is saved beside it.
+    approved: []bool,
 
     pub fn deinit(self: Change, alloc: Allocator) void {
         mem_utils.deinit_arena(self.storage.promote(alloc));
@@ -849,6 +855,10 @@ pub const Registry = struct {
     /// Set when the opened session's monitor record uses a newer or malformed
     /// schema we must not rewrite or delete (RULES.md R3.5).
     read_only_record: bool = false,
+    /// Set with `read_only_record` when the record is an older one fx keeps
+    /// but never starts: the first monitor fx starts replaces it, so that
+    /// monitor survives the next reopen.
+    legacy_record: bool = false,
     /// Set once `releaseSession` runs right before `closeV2Session` drops the
     /// session's exclusive writer lock, preventing late writes after unlock (R3.6).
     session_released: bool = false,
@@ -1023,11 +1033,18 @@ pub const Registry = struct {
         var item = try buildItem(self.alloc, spec, exec_id, every_ms, config, false);
         errdefer freeItem(self.alloc, &item);
         item.in_flight = in_flight;
+        // Every start reaches here only after its permission check passed.
+        item.approved = true;
         const caller_id = try dupeText(alloc, minted_id);
         errdefer mem_utils.free(alloc, caller_id);
 
         try self.items.append(self.alloc, item);
         if (definition.id.len == 0) self.next_id = minted_num +| 1;
+        if (self.legacy_record) {
+            debug_trace.logf("monitor", "event=record_replaced reason=legacy id={s}", .{traceId(minted_id)});
+            self.legacy_record = false;
+            self.read_only_record = false;
+        }
         self.version += 1;
         return caller_id;
     }
@@ -1076,6 +1093,25 @@ pub const Registry = struct {
         if (number +| 1 > self.next_id) self.next_id = number +| 1;
         if (active_stream) self.version += 1;
         self.menu_revision +%= 1;
+    }
+
+    /// Marks restored monitor `id` as one fx approved, once its saved
+    /// approval covers the exact entry.
+    pub fn markApproved(self: *Registry, id: []const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return;
+        // Its approval is already saved, so nothing changed on disk.
+        self.items.items[index].approved = true;
+    }
+
+    pub fn isApproved(self: *Registry, id: []const u8) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return false;
+        return self.items.items[index].approved;
     }
 
     /// Attaches a restarted backing `exec_id` to a restored stream monitor.
@@ -2410,6 +2446,17 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.read_only_record = value;
+        self.legacy_record = false;
+    }
+
+    /// Keeps the opened session's older record untouched until fx starts a
+    /// monitor of its own, which then replaces it (finding /284).
+    pub fn keepLegacyRecord(self: *Registry) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.read_only_record = true;
+        self.legacy_record = true;
     }
 
     pub fn isReadOnlyRecord(self: *Registry) bool {
@@ -2527,7 +2574,7 @@ pub const Registry = struct {
         var last_err: anyerror = error.Unexpected;
         var attempt: u8 = 0;
         while (attempt < attempts) : (attempt += 1) {
-            if (saved.save(alloc, home, sid, change.next_id, change.entries)) |_| {
+            if (saved.save(alloc, home, sid, change.next_id, change.entries, change.approved)) |_| {
                 self.mutex.lockUncancelable(io);
                 defer self.mutex.unlock(io);
                 if (self.version == snap_version) {
@@ -2560,10 +2607,12 @@ pub const Registry = struct {
         errdefer mem_utils.deinit_arena(storage);
         const arena = storage.allocator();
         const entries = try arena.alloc(saved.Entry, self.items.items.len);
-        for (self.items.items, entries) |*item, *entry| {
+        const approved = try arena.alloc(bool, self.items.items.len);
+        for (self.items.items, entries, approved) |*item, *entry, *ok| {
             entry.* = try snapshotEntry(arena, item);
+            ok.* = item.approved;
         }
-        return .{ .storage = storage.state, .next_id = self.next_id, .entries = entries };
+        return .{ .storage = storage.state, .next_id = self.next_id, .entries = entries, .approved = approved };
     }
 
     /// Whether the record is out of date, read without copying anything.
@@ -2684,6 +2733,7 @@ pub const Registry = struct {
         self.conversation = conversation;
         self.next_id = 1;
         self.read_only_record = false;
+        self.legacy_record = false;
         self.session_released = false;
         self.save_failure_reported = false;
         self.periodic_save_failures = 0;
@@ -4176,6 +4226,27 @@ test "restoreEntry handles active scheduled, active stream, config rules, and pa
     try std.testing.expect(std.mem.find(u8, listed, "[paused: paused by you]") != null);
 }
 
+test "monitor recovery: only a monitor fx started, or one whose approval a reopen found, is saved as approved" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const started = try registry.addReminder(alloc, "daily", "Check PRs", "1d", 86_400_000, 900_000, null);
+    defer alloc.free(started);
+    try registry.restoreEntry(.{ .id = "mon-7", .kind = .reminder, .label = "r", .every = "1d", .prompt = "Check", .next_run_ms = 5 }, null, null);
+    try std.testing.expect(registry.isApproved(started));
+    try std.testing.expect(!registry.isApproved("mon-7"));
+    {
+        const change = (try registry.takeChange(alloc)).?;
+        defer change.deinit(alloc);
+        try std.testing.expectEqualSlices(bool, &.{ true, false }, change.approved);
+    }
+    registry.markApproved("mon-7");
+    registry.markUnsaved();
+    const change = (try registry.takeChange(alloc)).?;
+    defer change.deinit(alloc);
+    try std.testing.expectEqualSlices(bool, &.{ true, true }, change.approved);
+}
+
 test "monitor recovery: a monitor fx holds on reopen is saved as running, and one the person paused stays paused" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
@@ -4356,6 +4427,45 @@ test "read-only record prevents flush and save changes until session switches, a
     try std.testing.expect(!registry.canRetryPeriodicSave());
     registry.noteSaveSucceeded();
     try std.testing.expect(registry.noteSaveFailed());
+}
+
+test "a kept older record stays untouched until fx starts a monitor, which replaces it; a newer record stays read-only" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const followed = try registry.followSession("sess-old", 1);
+    if (followed.departed) |d| registry.freeDeparted(d);
+
+    registry.keepLegacyRecord();
+    try std.testing.expectEqual(PersistResult.read_only, registry.persistNow(alloc, home, "sess-old", 1));
+    const plan = (try registry.flushForSession(alloc, "sess-old")).?;
+    defer plan.deinit(alloc);
+    try std.testing.expect(plan.change == null);
+    try std.testing.expectEqual(Registry.CloseLogAction.keep, plan.log_action);
+
+    const id = try registry.addReminder(alloc, "rem", "Check", "30d", 30 * 86_400_000, 1_800_000_000_000, null);
+    defer alloc.free(id);
+    try std.testing.expect(!registry.isReadOnlyRecord());
+    try std.testing.expectEqual(PersistResult{ .saved = 1 }, registry.persistNow(alloc, home, "sess-old", 1));
+    var loaded = saved.load(alloc, home, "sess-old").?;
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 1), loaded.entries.len);
+    const approvals = saved.loadApprovals(alloc, home, "sess-old");
+    try std.testing.expect(approvals.covers("sess-old", loaded.entries[0]));
+
+    // A record of a newer fx never yields to a new start.
+    const switched = try registry.followSession("sess-newer", 2);
+    if (switched.departed) |d| registry.freeDeparted(d);
+    registry.setReadOnlyRecord(true);
+    const id2 = try registry.addReminder(alloc, "rem2", "Check 2", "30d", 30 * 86_400_000, 1_800_000_000_000, null);
+    defer alloc.free(id2);
+    try std.testing.expect(registry.isReadOnlyRecord());
+    try std.testing.expectEqual(PersistResult.read_only, registry.persistNow(alloc, home, "sess-newer", 2));
 }
 
 test "persistNow guards mismatched session IDs, post-release writes, read-only records, and unsaved conversations" {

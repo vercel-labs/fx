@@ -17,6 +17,8 @@ stateDiagram-v2
     Reopening: Reopening same session under exclusive lock
     Idle: Open session with no monitor
     Untouched: Record fx cannot use kept untouched, starts nothing
+    Unapproved: Saved monitor fx never approved (forged), held, Resume refused
+    Legacy: Older record kept untouched, starts nothing
     Pending: Start recorded pending on disk before launch
     ActiveIdle: Active and quiet between runs
     ActiveRunning: Command in flight, recorded in the snapshot
@@ -29,10 +31,13 @@ stateDiagram-v2
 
     Closed --> Reopening : reopen same session (also after an update restart)
     Reopening --> Idle : no saved monitor
-    Reopening --> Untouched : unreadable, newer, another session's, or incomplete legacy record
+    Reopening --> Untouched : unreadable, newer, or another session's record
+    Reopening --> Legacy : older unversioned record (holds no approval)
+    Reopening --> Unapproved : no approval fx saved covers the exact entry
+    Legacy --> Pending : fx starts a monitor; its record replaces the older one
 
-    Reopening --> ActiveIdle : saved schedule or reminder restarts quietly, in every mode (also pending, held, or interrupted)
-    Reopening --> ActiveRunning : saved stream restarts, in every mode (also complete legacy, pending, held, or crashed in flight)
+    Reopening --> ActiveIdle : approved schedule or reminder restarts quietly, in every mode (also pending, held, or interrupted)
+    Reopening --> ActiveRunning : approved stream restarts, in every mode (also pending, held, or crashed in flight)
     Reopening --> Held : deny applies or placement changed
     Reopening --> Paused : person paused it
     Reopening --> Stopped : saved stopped stays off

@@ -917,7 +917,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
   );
 
   test(
-    "/close on the first instance keeps its monitor record, stops its command, and a legacy record restarts it with no message to the agent",
+    "/close on the first instance keeps its monitor record, stops its command, and a resume restarts it with no message to the agent",
     async () => {
       const reuse = {
         home: createIsolatedTestHome(),
@@ -954,13 +954,8 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
           }
         });
 
-        // Reopen the same record as written by versions without recovery
-        // metadata: the watch starts again, the agent hears nothing, and the
-        // record is rewritten as a v2 snapshot.
-        const path = join(reuse.home, ".fx", "monitors", `${closedId}.json`);
-        const { next_id, monitors } = JSON.parse(readFileSync(path, "utf8"));
-        const { id, label, command } = monitors[0];
-        writeFileSync(path, JSON.stringify({ next_id, monitors: [{ id, label, command }] }));
+        // Resume the closed session: fx approved that start, so the watch
+        // starts again and the agent hears nothing.
         const oldPid = Number(readFileSync(join(reuse.workspace, "close-pid.txt"), "utf8"));
         let restartedPid = 0;
         const resumeBodies = await withHost(() => text("unexpected", "UNEXPECTED_AGENT_MESSAGE"), {
@@ -972,9 +967,9 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
           restartedPid = await pidWrittenTo(join(workspace, "close-pid.txt"), { stale: oldPid });
           expect(processAlive(restartedPid)).toBe(true);
           await session.waitForPane((pane) => pane.includes("1 monitor"), 15_000);
-          const rewritten = JSON.parse(readFileSync(join(home, ".fx", "monitors", `${closedId}.json`), "utf8"));
-          expect(rewritten.schema_version).toBe(2);
-          expect(rewritten.monitors.map((m: { id: string; label: string }) => [m.id, m.label])).toEqual([["mon-1", "sleeper"]]);
+          const kept = JSON.parse(readFileSync(join(home, ".fx", "monitors", `${closedId}.json`), "utf8"));
+          expect(kept.schema_version).toBe(2);
+          expect(kept.monitors.map((m: { id: string; label: string }) => [m.id, m.label])).toEqual([["mon-1", "sleeper"]]);
         });
         expect(resumeBodies).toHaveLength(0);
         if (!(await waitForCondition(() => !processAlive(restartedPid), 15_000, 50))) {

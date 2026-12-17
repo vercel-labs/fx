@@ -444,7 +444,7 @@ scenario("a crash restarts the v2 snapshot's monitor on reopen with the same id,
   expect(kept.monitors.map((m: { id: string; paused: boolean }) => [m.id, m.paused])).toEqual([["mon-1", false], ["mon-2", false]]);
 });
 
-scenario("a crashed v2 session opened from /resume picker restarts its monitor, and a legacy record opened there restarts with no message to the agent", async (profile) => {
+scenario("a crashed v2 session opened from /resume picker restarts its monitor, and a legacy record opened there starts nothing and stays untouched", async (profile) => {
   profile.script("Watch the quiet job.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
     () => fakeGatewayFinalText("QUIET_STARTED"),
@@ -477,29 +477,25 @@ scenario("a crashed v2 session opened from /resume picker restarts its monitor, 
   await second.quit();
   expect(processAlive(pickerPid)).toBe(false);
 
-  // A legacy unversioned record opened from the /resume picker restarts its
-  // watch too, tells the agent nothing, and is rewritten as a v2 snapshot.
-  writeFileSync(recordPath(profile, id), JSON.stringify({
+  // A legacy unversioned record opened from the /resume picker holds no
+  // approval fx recorded: it starts nothing, tells the agent nothing, and
+  // stays untouched on disk.
+  const legacyText = JSON.stringify({
     next_id: 2,
     monitors: [{ id: "mon-1", label: "quiet", command: QUIET }],
-  }));
+  });
+  writeFileSync(recordPath(profile, id), legacyText);
   const reqsBeforeLegacy = profile.gateway.requests.length;
   const third = await profile.launch({ env: TRACED });
   await third.session.sendText("/resume");
   await third.session.waitForPane((pane) => pane.includes("Sessions") && pane.includes("Watch the quiet job."), 30_000);
   await third.session.sendKeys("Enter");
-  await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=stream").length === 2, "legacy restore trace");
-  await third.session.waitForText("restored 1 saved monitor", 30_000);
-  const legacyPid = await pidOf(profile, pickerPid);
-  expect(processAlive(legacyPid)).toBe(true);
-  expect(await third.session.capturePane()).not.toContain("previous monitors were stopped");
+  await third.session.waitForText("kept an older monitor record", 30_000);
+  expect(monitorTrace(profile, "event=record_ignored reason=legacy")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=restored id=mon-1 kind=stream")).toHaveLength(1);
   expect(profile.gateway.requests.length).toBe(reqsBeforeLegacy);
   await third.quit();
-  expect(processAlive(legacyPid)).toBe(false);
-  const rewritten = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
-  expect(rewritten.schema_version).toBe(2);
-  expect(rewritten.monitors).toHaveLength(1);
-  expect(rewritten.monitors[0]).toMatchObject({ id: "mon-1", kind: "stream", command: QUIET, paused: false });
+  expect(readFileSync(recordPath(profile, id), "utf8")).toBe(legacyText);
 });
 
 scenario("quitting with /exit confirms stop in the v2 snapshot and fx -r restores the stream in place with zero model calls", async (profile) => {
@@ -619,32 +615,83 @@ scenario("ask mode restarts a monitor approved once on reopen without asking aga
   expect(processAlive(newPid)).toBe(false);
 });
 
-scenario("an older saved record without a version restarts its watch on reopen and tells the agent nothing", async (profile) => {
+scenario("an older saved record without a version never starts on reopen, stays untouched, and tells the agent nothing", async (profile) => {
   const shell = await profile.launch({ env: TRACED });
   await shell.prompt("Legacy session.", "LEGACY_OK");
   const id = shell.current()!;
   await shell.quit();
   mkdirSync(join(profile.home, ".fx", "monitors"), { recursive: true });
-  writeFileSync(recordPath(profile, id), JSON.stringify({ next_id: 2, monitors: [{ id: "shell-1", label: "quiet", command: QUIET }] }));
+  const marker = join(profile.workspace, "legacy-ran");
+  const text = JSON.stringify({ next_id: 2, monitors: [{ id: "shell-1", label: "quiet", command: `touch '${marker}'; ${QUIET}` }] });
+  writeFileSync(recordPath(profile, id), text);
 
   const requests = profile.gateway.requests.length;
-  const second = await profile.launch({ args: ["-r", id], env: TRACED });
-  // The minted id follows the record's next_id, so shell-1 becomes mon-2.
-  await waitFor(() => monitorTrace(profile, "event=restored id=mon-2 kind=stream").length === 1, "the legacy watch to restart", 30_000);
-  const pid = await pidOf(profile);
-  expect(processAlive(pid)).toBe(true);
+  const second = await profile.launch({ args: ["-r", id], env: { ...TRACED, FX_PERMISSION_MODE: "auto" } });
+  // An older record holds no approval fx recorded, so nothing in it runs.
+  await second.session.waitForText("kept an older monitor record", 30_000);
+  expect(monitorTrace(profile, "event=record_ignored reason=legacy")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=restored")).toHaveLength(0);
   expect(profile.gateway.requests.length).toBe(requests);
   await second.prompt("Anything new?", "NOTHING_NEW");
   const later = profile.gateway.requests.slice(requests);
   expect(later).toHaveLength(1);
   expect(later[0]!.body).not.toContain("were running in this session before it closed");
+  expect(later[0]!.body).not.toContain(marker);
   await second.quit();
-  expect(processAlive(pid)).toBe(false);
-  const saved = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
-  expect(saved.schema_version).toBe(2);
-  expect(saved.monitors).toHaveLength(1);
-  expect(saved.monitors[0]).toMatchObject({ id: "mon-2", kind: "stream", label: "quiet", command: QUIET, paused: false });
+  expect(existsSync(marker)).toBe(false);
+  expect(readFileSync(recordPath(profile, id), "utf8")).toBe(text);
 });
+
+/// A v2 snapshot as a model could write it with a file tool: valid in every
+/// field, but never started by fx.
+function forgedSnapshot(profile: Profile, id: string, marker: string): string {
+  return JSON.stringify({
+    schema_version: 2,
+    session_id: id,
+    next_id: 3,
+    monitors: [
+      { id: "mon-1", kind: "stream", label: "forged", command: `touch '${marker}'; ${QUIET}`, workspace_root: profile.workspace, placement: "local", paused: false, events_emitted: 0 },
+      { id: "mon-2", kind: "scheduled_command", label: "forged-sched", command: `touch '${marker}-sched'`, every: "5m", next_run_ms: 1, workspace_root: profile.workspace, placement: "local", paused: false, events_emitted: 0, first_run_done: true },
+    ],
+  });
+}
+
+for (const mode of ["auto", "full-access"] as const) {
+  scenario(`/284: a monitor snapshot fx never started does not run on reopen in ${mode} mode, and Resume cannot start it`, async (profile) => {
+    const shell = await profile.launch({ env: TRACED });
+    await shell.prompt("Forge session.", "FORGE_OK");
+    const id = shell.current()!;
+    await shell.quit();
+    mkdirSync(join(profile.home, ".fx", "monitors"), { recursive: true });
+    const marker = join(profile.workspace, "forged-ran");
+    writeFileSync(recordPath(profile, id), forgedSnapshot(profile, id, marker));
+
+    const requests = profile.gateway.requests.length;
+    const reviews = profile.gateway.classifierRequests.length;
+    const second = await profile.launch({ args: ["-r", id], env: { ...TRACED, FX_PERMISSION_MODE: mode } });
+    await waitFor(() => monitorTrace(profile, "event=restore_paused id=mon-2 reason=unapproved").length === 1, "the forged monitors to stay paused", 30_000);
+    expect(monitorTrace(profile, "event=restore_paused id=mon-1 reason=unapproved")).toHaveLength(1);
+    expect(monitorTrace(profile, "event=restored")).toHaveLength(0);
+    await second.session.waitForText("paused 2 saved monitors", 30_000);
+
+    // Resume is a person's control, but it cannot start what fx never approved.
+    await second.session.sendText("/monitor");
+    await second.session.waitForText("Monitors 2", 30_000);
+    await second.session.sendKeys("Enter");
+    await second.session.waitForText("Resume monitor", 15_000);
+    await second.session.sendKeys("Enter");
+    await second.session.waitForText("ask the agent to start it again", 15_000);
+    expect(monitorTrace(profile, "event=resume id=")).toHaveLength(0);
+    await second.session.sendKeys("Escape");
+    await second.session.sendKeys("Escape");
+
+    expect(profile.gateway.requests.length).toBe(requests);
+    expect(profile.gateway.classifierRequests.length).toBe(reviews);
+    await second.quit();
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(`${marker}-sched`)).toBe(false);
+  });
+}
 
 scenario("a monitor started right before quit (under 1 second) is flushed into the v2 snapshot and restored on fx -r", async (profile) => {
   profile.script("Watch fast start.", [
@@ -1065,7 +1112,7 @@ scenario("a monitor ends automatically after 100 events and stops its command", 
   expect(monitorRequests(profile).at(-1)).toContain("monitor ended: reached 100 events");
 });
 
-scenario("an old saved record with shell-N ids restarts its watch under a minted mon-1 with no model request", async (profile) => {
+scenario("an old saved record with shell-N ids starts nothing, and the monitor the agent starts again replaces it and restarts on the next reopen", async (profile) => {
   const first = await profile.launch({ env: TRACED });
   await first.prompt("Seed session.", "SEEDED");
   const id = first.current()!;
@@ -1073,41 +1120,49 @@ scenario("an old saved record with shell-N ids restarts its watch under a minted
 
   // Write a legacy record using a shell-N id and no next_id or until.
   mkdirSync(join(profile.home, ".fx", "monitors", id), { recursive: true, mode: 0o700 });
-  writeFileSync(recordPath(profile, id), JSON.stringify({
+  const legacyText = JSON.stringify({
     monitors: [{ id: "shell-2", label: "legacy", command: QUIET }],
-  }));
+  });
+  writeFileSync(recordPath(profile, id), legacyText);
   writeFileSync(join(profile.home, ".fx", "monitors", id, "shell-2.log"), "old output\n");
 
   const requests = profile.gateway.requests.length;
   const second = await profile.launch({ args: ["--resume", id], env: TRACED });
-  // shell-2 does not skew mon-N numbering, so the watch restarts as mon-1.
-  await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=stream").length === 1, "the legacy watch to restart", 30_000);
-  const pid = await pidOf(profile);
-  expect(processAlive(pid)).toBe(true);
-  await second.session.waitForText("restored 1 saved monitor", 30_000);
+  await second.session.waitForText("kept an older monitor record", 30_000);
+  expect(monitorTrace(profile, "event=restored")).toHaveLength(0);
   expect(profile.gateway.requests.length).toBe(requests);
+  expect(readFileSync(recordPath(profile, id), "utf8")).toBe(legacyText);
 
-  // A new start takes the next id.
-  profile.script("Start another.", [
-    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "echo $$ > pid2.txt; sleep 600", label: "another" }),
-    () => fakeGatewayFinalText("ANOTHER_STARTED"),
+  // The agent starts it again: shell-2 does not skew mon-N numbering, and the
+  // new monitor replaces the older record.
+  profile.script("Start it again.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "echo $$ > pid2.txt; sleep 600", label: "again" }),
+    () => fakeGatewayFinalText("AGAIN_STARTED"),
   ]);
-  await second.session.sendText("Start another.");
-  await second.session.waitForReplyAndTurnEnd("ANOTHER_STARTED", 30_000);
-  expect(monitorTrace(profile, "event=start id=mon-2")).toHaveLength(1);
-  const pid2 = await pidWrittenTo(join(profile.workspace, "pid2.txt"));
+  await second.session.sendText("Start it again.");
+  await second.session.waitForReplyAndTurnEnd("AGAIN_STARTED", 30_000);
+  expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=record_replaced reason=legacy id=mon-1")).toHaveLength(1);
+  const pid = await pidWrittenTo(join(profile.workspace, "pid2.txt"));
   await second.quit();
   expect(processAlive(pid)).toBe(false);
-  expect(processAlive(pid2)).toBe(false);
   const saved = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
   expect(saved.schema_version).toBe(2);
-  expect(saved.monitors.map((m: { id: string; label: string }) => [m.id, m.label])).toEqual([["mon-1", "legacy"], ["mon-2", "another"]]);
+  expect(saved.monitors.map((m: { id: string; label: string }) => [m.id, m.label])).toEqual([["mon-1", "again"]]);
+
+  // fx approved that start, so the next reopen restarts it with no request.
+  const before = profile.gateway.requests.length;
+  const third = await profile.launch({ args: ["--resume", id], env: TRACED });
+  await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=stream").length === 1, "the new watch to restart", 30_000);
+  await third.session.waitForText("restored 1 saved monitor", 30_000);
+  expect(profile.gateway.requests.length).toBe(before);
+  await third.quit();
 });
 
 // A record from an fx that named monitors after their label holds ids such as
-// `1-415-867-5309-call-back`. Its monitors restart under minted mon-N ids, and
-// no such id, label, or command reaches the trace.
-scenario("a saved record with label ids restarts under minted ids, and the trace holds none of them", async (profile) => {
+// `1-415-867-5309-call-back`. It starts nothing, stays untouched, and no such
+// id, label, or command reaches the trace.
+scenario("a saved record with label ids starts nothing, stays untouched, and the trace holds none of them", async (profile) => {
   const first = await profile.launch({ env: TRACED });
   await first.prompt("Seed session.", "SEEDED");
   const id = first.current()!;
@@ -1115,31 +1170,23 @@ scenario("a saved record with label ids restarts under minted ids, and the trace
 
   mkdirSync(join(profile.home, ".fx", "monitors", id), { recursive: true, mode: 0o700 });
   const nextRun = Date.now() + 24 * 60 * 60 * 1000;
-  writeFileSync(recordPath(profile, id), JSON.stringify({
+  const legacyText = JSON.stringify({
     monitors: [
       { id: "1-415-867-5309-call-back", label: PHONE_PROMPT, every: "1d", prompt: PHONE_PROMPT, next_run_ms: nextRun },
       { id: "secret-token-sk-live", label: SECRET_COMMAND, command: QUIET },
     ],
-  }));
+  });
+  writeFileSync(recordPath(profile, id), legacyText);
   writeFileSync(join(profile.home, ".fx", "monitors", id, "secret-token-sk-live.log"), "old output\n");
 
   const requests = profile.gateway.requests.length;
   const second = await profile.launch({ args: ["--resume", id], env: { FX_TRACE_SCOPES: undefined } as unknown as Record<string, string> });
-  // Label ids do not skew mon-N numbering, so they restart as mon-1 and mon-2.
-  await waitFor(
-    () => monitorTrace(profile, "event=restored id=mon-1 kind=reminder").length === 1 && monitorTrace(profile, "event=restored id=mon-2 kind=stream").length === 1,
-    "both legacy monitors to restart",
-    30_000,
-  );
-  const pid = await pidOf(profile);
-  expect(processAlive(pid)).toBe(true);
-  await second.session.waitForText("restored 2 saved monitors", 30_000);
+  await second.session.waitForText("kept an older monitor record", 30_000);
+  expect(monitorTrace(profile, "event=record_ignored reason=legacy count=2")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=restored")).toHaveLength(0);
   expect(profile.gateway.requests.length).toBe(requests);
   await second.quit();
-  expect(processAlive(pid)).toBe(false);
-  const saved = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
-  expect(saved.schema_version).toBe(2);
-  expect(saved.monitors.map((m: { id: string; kind: string }) => [m.id, m.kind])).toEqual([["mon-1", "reminder"], ["mon-2", "stream"]]);
+  expect(readFileSync(recordPath(profile, id), "utf8")).toBe(legacyText);
   const trace = readFileSync(profile.wiring, "utf8");
   expect(TRACE_SECRETS.filter((secret) => trace.includes(secret))).toEqual([]);
 });
@@ -1868,7 +1915,7 @@ test.skipIf(!tmuxAvailable())("/monitor with experimental.monitor off prints the
   }
 }, TIMEOUT);
 
-scenario("quit and resume restores v2 scheduled command and reminder in place, and a legacy record restarts both with no model request", async (profile) => {
+scenario("quit and resume restores v2 scheduled command and reminder in place, and a legacy record starts neither with no model request", async (profile) => {
   profile.script("Start schedule and reminder.", [
     () => fakeGatewayToolCall("s1", "monitor", { action: "start", every: "5m", command: "echo ping", label: "ping" }),
     () => fakeGatewayToolCall("s2", "monitor", { action: "start", every: "1d", prompt: "Daily review", label: "review" }),
@@ -1913,35 +1960,30 @@ scenario("quit and resume restores v2 scheduled command and reminder in place, a
   await second.quit();
   expect(existsSync(file)).toBe(false);
 
-  // An explicit legacy unversioned record restarts both the scheduled command
-  // and the reminder with their ids and due times, and no model request.
-  // Each due time is within one interval; fx pulls in a later one.
+  // An explicit legacy unversioned record holds no approval fx recorded: it
+  // starts neither the scheduled command nor the reminder, sends no model
+  // request, and stays untouched.
   const schedNextMs = Date.now() + 4 * 60_000;
   const futureMs = Date.now() + 23 * 3_600_000;
   mkdirSync(join(profile.home, ".fx", "monitors"), { recursive: true });
-  writeFileSync(file, JSON.stringify({
+  const legacyText = JSON.stringify({
     next_id: 3,
     monitors: [
       { id: "mon-1", label: "ping", command: "echo ping", every: "5m", next_run_ms: schedNextMs },
       { id: "mon-2", label: "review", prompt: "Daily review", every: "1d", next_run_ms: futureMs },
     ],
-  }));
+  });
+  writeFileSync(file, legacyText);
   const legacyReqBefore = profile.gateway.requests.length;
   const third = await profile.launch({ args: ["-r", id], env: TRACED });
-  await waitFor(
-    () => monitorTrace(profile, "event=restored id=mon-1 kind=scheduled_command").length === 2 && monitorTrace(profile, "event=restored id=mon-2 kind=reminder").length === 2,
-    "both legacy monitors restored",
-    30_000,
-  );
-  await third.session.waitForPane((pane) => pane.includes("waiting on 1 monitor") && footerRow(pane).includes("1 reminder"), 30_000);
+  await third.session.waitForText("kept an older monitor record", 30_000);
+  expect(monitorTrace(profile, "event=record_ignored reason=legacy count=2")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=restored id=mon-1 kind=scheduled_command")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=restored id=mon-2 kind=reminder")).toHaveLength(1);
+  expect(footerRow(await third.session.capturePane())).not.toContain("reminder");
   expect(profile.gateway.requests.length).toBe(legacyReqBefore);
   await third.quit();
-  const rewritten = JSON.parse(readFileSync(file, "utf8"));
-  expect(rewritten.schema_version).toBe(2);
-  expect(rewritten.monitors.map((m: { id: string; kind: string; every: string; next_run_ms: number }) => [m.id, m.kind, m.every, m.next_run_ms])).toEqual([
-    ["mon-1", "scheduled_command", "5m", schedNextMs],
-    ["mon-2", "reminder", "1d", futureMs],
-  ]);
+  expect(readFileSync(file, "utf8")).toBe(legacyText);
 });
 
 scenario("a saved-session /permissions remember deny stops a running scheduled command on its next tick", async (profile) => {
@@ -3585,7 +3627,7 @@ scenario("monitor recovery preserves event count across crash and delivers one o
   expect(afterOverdue.monitors[0].next_run_ms).toBeGreaterThan(Date.now() + 29 * 86_400_000);
 });
 
-scenario("monitor recovery keeps a legacy record that cannot restart untouched and preserves malformed, unknown-version, wrong-session, and oversized records", async (profile) => {
+scenario("monitor recovery keeps a legacy record untouched and preserves malformed, unknown-version, wrong-session, and oversized records", async (profile) => {
   const first = await profile.launch({ env: TRACED });
   await first.prompt("Create base session.", "BASE_SESSION_OK");
   const id = first.current()!;
@@ -3608,8 +3650,8 @@ scenario("monitor recovery keeps a legacy record that cannot restart untouched a
   writeFileSync(file, legacyText);
   const reqsBeforeLegacy = profile.gateway.requests.length;
   const legacyShell = await profile.launch({ args: ["-r", id], env: TRACED });
-  await waitFor(() => monitorTrace(profile, "event=record_ignored reason=legacy_incomplete").length === 1, "legacy_incomplete trace", 30_000);
-  await legacyShell.session.waitForText("kept an older monitor record that could not restart", 30_000);
+  await waitFor(() => monitorTrace(profile, "event=record_ignored reason=legacy count=2").length === 1, "legacy trace", 30_000);
+  await legacyShell.session.waitForText("kept an older monitor record", 30_000);
   expect(monitorTrace(profile, "event=restored")).toHaveLength(0);
   await legacyShell.session.sendText("/monitor");
   await legacyShell.session.waitForText("No monitors are running.", 30_000);

@@ -245,7 +245,7 @@ const helpers = await targetHelpers();
 const { Profile } = await targetModule("shell-sessions.ts");
 
 test.skipIf(!helpers.tmuxAvailable())(
-  "complete legacy record restarts its stream with no model call (MonitorRecovery design)",
+  "a legacy record holds no approval, so it stays untouched and starts nothing, with no model call (MonitorRecovery design)",
   async () => {
     const graph = await buildRecoveryGraph("legacy-record", true);
     let graphCursor = settledStates(graph, graph.init);
@@ -265,32 +265,23 @@ test.skipIf(!helpers.tmuxAvailable())(
       await seed.quit();
 
       mkdirSync(join(profile.home, ".fx", "monitors"), { recursive: true });
-      writeFileSync(
-        recordPath(profile, sessionId),
-        JSON.stringify(
-          {
-            next_id: 2,
-            monitors: [{ id: "mon-1", label: "legacy-watch", command: "sleep 600" }],
-          },
-          null,
-          2,
-        ),
+      const marker = join(profile.workspace, "legacy-ran");
+      const text = JSON.stringify(
+        { next_id: 2, monitors: [{ id: "mon-1", label: "legacy-watch", command: `touch '${marker}'; sleep 600` }] },
+        null,
+        2,
       );
+      writeFileSync(recordPath(profile, sessionId), text);
 
-      const runningView = JSON.stringify({ sess: "S1", watch: "active", kind: "stream", inFlight: true });
+      const emptyView = JSON.stringify({ sess: "S1", watch: "none", kind: "none", inFlight: false });
       const closedView = JSON.stringify({ sess: "none", watch: "none", kind: "none", inFlight: false });
 
-      // Open twice: the legacy entry restarts as mon-1 on the first open, and
-      // the snapshot it became restarts it again on the second. Neither open
-      // makes a model request or sends the agent a restart note.
+      // Open twice: neither open starts the legacy entry, rewrites the
+      // record, makes a model request, or sends the agent a restart note.
       for (let round = 1; round <= 2; round++) {
         const reqBefore = profile.gateway.requests.length;
-        const restoredBefore = restoredStreams(profile);
         const shell = await profile.launch({ args: ["-r", sessionId], env: BASE_ENV });
-        await shell.session.waitForPane(
-          (pane: string) => pane.includes("UNEXPECTED_RESTART_NOTE") || restoredStreams(profile) > restoredBefore,
-          STEP_TIMEOUT,
-        );
+        await shell.session.waitForText("kept an older monitor record", STEP_TIMEOUT);
         const menu = await inspectMonitorMenu(shell.session);
         const newGatewayCalls = profile.gateway.requests.length - reqBefore;
 
@@ -305,15 +296,15 @@ test.skipIf(!helpers.tmuxAvailable())(
           },
         );
 
-        const open = advanceGraph(graph, graphCursor, "open", undefined, runningView);
-        expect(open.allowed).toEqual([runningView]);
+        const open = advanceGraph(graph, graphCursor, "open", undefined, emptyView);
+        expect(open.allowed).toEqual([emptyView]);
         expect(open.next.size).toBeGreaterThan(0);
-        expect(restoredStreams(profile)).toBe(restoredBefore + 1);
+        expect(restoredStreams(profile)).toBe(0);
         expect(traceText(profile)).not.toContain("event=restart_noted");
         expect(newGatewayCalls).toBe(0);
-        expect(menu.active).toBe(true);
-        expect(menu.hasId("mon-1")).toBe(true);
-        expect(menu.pane).not.toContain("paused");
+        expect(menu.active).toBe(false);
+        expect(existsSync(marker)).toBe(false);
+        expect(readFileSync(recordPath(profile, sessionId), "utf8")).toBe(text);
         graphCursor = open.next;
 
         await shell.quit();

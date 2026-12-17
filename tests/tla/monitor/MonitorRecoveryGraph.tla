@@ -7,7 +7,8 @@
 (* Exercises the driver-observable slice in full-access mode with the      *)
 (* local placement, as the driver runs fx:                                 *)
 (*   open / start(reminder|sched) / close / reopen / stop / close / reopen *)
-(* and the legacy-record path, where a complete legacy stream restarts:    *)
+(* and the legacy-record path, where an older record, which holds no      *)
+(* approval, stays untouched and starts nothing:                           *)
 (*   open(legacy) -> auto reconcile -> close -> reopen.                    *)
 (*                                                                         *)
 (* Does not modify MonitorRecovery.tla or any verdict in check.sh.         *)
@@ -27,7 +28,7 @@ GraphInit ==
     /\ env.policy = "allow"
     /\ env.mode = "full"
     /\ env.place = "local"
-    /\ disk = (IF InitLegacy THEN LegacyRecord("local") ELSE EmptyState)
+    /\ disk = (IF InitLegacy THEN LegacyState ELSE EmptyState)
     /\ act = [name |-> "Init"]
 
 \* Driver-driven steps.

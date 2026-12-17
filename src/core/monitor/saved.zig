@@ -1,5 +1,7 @@
-//! Per-session atomic monitor snapshot. On reopen every saved monitor that
-//! was running starts again; older unversioned records restart the same way.
+//! Per-session atomic monitor snapshot, and beside it fx's approvals: one
+//! digest of each monitor whose start fx admitted. On reopen a saved monitor
+//! starts again only when its approval is there; a record alone runs nothing
+//! (finding /284). Older unversioned records hold no approval and never start.
 
 const std = @import("std");
 const json_decode = @import("../shared/json_decode.zig");
@@ -125,6 +127,9 @@ pub const LoadStatus = union(enum) {
 
 /// Why a saved monitor entry stays paused instead of starting on reopen.
 pub const PauseKind = enum {
+    /// fx holds no approval of this exact monitor: it never started it, or
+    /// the record changed since (finding /284).
+    unapproved,
     already_paused,
     workspace_changed,
     placement_missing,
@@ -142,21 +147,19 @@ pub const PreAdmissionPlan = union(enum) {
     skip_invalid,
 };
 
-/// Pure pre-admission recovery check (R1.5). Overdue schedules and reminders
-/// proceed to `.needs_admission` so normal polling performs one coalesced check
-/// after current authority is verified. An entry of an older record (`.legacy`)
-/// may lack its kind and a `mon-N` id; `adoptLegacy` completes it, so it needs
-/// neither here, and it runs in the current workspace and placement.
+/// Pure pre-admission recovery check (R1.5). `approved` says whether fx's
+/// approvals cover this exact entry; without one it never starts. Overdue
+/// schedules and reminders proceed to `.needs_admission` so normal polling
+/// performs one coalesced check after current authority is verified.
 pub fn planPreAdmission(
-    format: Format,
     entry: Entry,
+    approved: bool,
     current_workspace: []const u8,
     duplicate_id: bool,
     max_events: u32,
 ) PreAdmissionPlan {
-    const legacy = format == .legacy;
-    if (!legacy and (duplicate_id or parseMonitorNumber(entry.id) == null)) return .skip_invalid;
-    const kind = entry.kind orelse if (legacy) legacyKind(entry) else return .skip_invalid;
+    if (duplicate_id or parseMonitorNumber(entry.id) == null) return .skip_invalid;
+    const kind = entry.kind orelse return .skip_invalid;
 
     switch (kind) {
         .stream => {
@@ -185,8 +188,8 @@ pub fn planPreAdmission(
     }
 
     if (entry.events_emitted >= max_events) return .skip_exhausted;
+    if (!approved) return .{ .keep_paused = .unapproved };
     if (entry.paused) return .{ .keep_paused = .already_paused };
-    if (legacy) return .needs_admission;
 
     const saved_ws = entry.workspace_root orelse return .{ .keep_paused = .workspace_changed };
     if (saved_ws.len == 0 or current_workspace.len == 0 or !std.mem.eql(u8, saved_ws, current_workspace)) {
@@ -196,28 +199,10 @@ pub fn planPreAdmission(
     return .needs_admission;
 }
 
-/// The kind an older record's entry has, from its fields.
-fn legacyKind(entry: Entry) EntryKind {
-    if (entry.command.len == 0) return .reminder;
-    return if (entry.every != null) .scheduled_command else .stream;
-}
-
-/// `entry` of an older record, completed to start like a snapshot entry: it
-/// takes `id`, the kind its fields give, and the current workspace. It keeps
-/// no placement, so it runs where a new start of the same command runs.
-pub fn adoptLegacy(entry: Entry, id: []const u8, current_workspace: []const u8) Entry {
-    var adopted = entry;
-    adopted.id = id;
-    adopted.kind = entry.kind orelse legacyKind(entry);
-    adopted.workspace_root = current_workspace;
-    adopted.placement = null;
-    adopted.placement_profile = null;
-    return adopted;
-}
-
 /// Human-readable default pause reason for each `PauseKind`.
 pub fn defaultPauseReason(kind: PauseKind) []const u8 {
     return switch (kind) {
+        .unapproved => "fx has no record of starting this monitor; ask the agent to start it again",
         .already_paused => "paused",
         .workspace_changed => "workspace changed since monitor started",
         .placement_missing => "sandbox placement changed or is unavailable",
@@ -345,25 +330,160 @@ fn recordPath(alloc: Allocator, home: []const u8, session_id: []const u8) ![]u8 
     return profile_paths.rootPath(alloc, home, &.{ folder_name, name });
 }
 
+/// The approvals' path beside the record.
+fn approvalsPath(alloc: Allocator, home: []const u8, session_id: []const u8) ![]u8 {
+    if (!isValidSessionId(session_id)) return error.InvalidSessionId;
+    const name = try fmt_rt.allocPrint(alloc, "{s}.approvals.json", .{session_id});
+    defer alloc.free(name);
+    return profile_paths.rootPath(alloc, home, &.{ folder_name, name });
+}
+
 /// Saves `entries` and `next_id` as the session's versioned snapshot record,
-/// or removes the record when there are no active monitors.
-pub fn save(alloc: Allocator, home: []const u8, session_id: []const u8, next_id: u64, entries: []const Entry) !void {
+/// and beside it the approvals of the entries whose `approved` flag is set,
+/// or removes both when there are no monitors. The approvals go first: a
+/// failure between the two writes leaves an entry without its approval,
+/// which stays paused on reopen.
+pub fn save(alloc: Allocator, home: []const u8, session_id: []const u8, next_id: u64, entries: []const Entry, approved: []const bool) !void {
+    std.debug.assert(approved.len == entries.len);
     const path = try recordPath(alloc, home, session_id);
     defer alloc.free(path);
-    if (entries.len == 0) return remove(path);
+    const approvals_path = try approvalsPath(alloc, home, session_id);
+    defer alloc.free(approvals_path);
+    if (entries.len == 0) {
+        try remove(approvals_path);
+        return remove(path);
+    }
     const text = try encodeSnapshot(alloc, session_id, next_id, entries);
     defer alloc.free(text);
+    const approvals = try encodeApprovals(alloc, session_id, entries, approved);
+    defer alloc.free(approvals);
     const folder = try profile_paths.rootPath(alloc, home, &.{folder_name});
     defer alloc.free(folder);
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), folder);
+    try io_mod.writeFileAtomic(alloc, approvals_path, approvals);
     try io_mod.writeFileAtomic(alloc, path, text);
 }
 
-/// Removes the session's record. A record that is already gone is fine.
+const approvals_schema_version: u32 = 1;
+const max_approvals_bytes: usize = 4096;
+
+/// What fx approved, for one saved definition in session `session_id`: a
+/// SHA-256 digest of every field a start call names and of where it runs
+/// (workspace, placement, profile). A changed field, another session, or a
+/// moved monitor gives another digest, so an approval covers only the exact
+/// monitor fx started (R4.2).
+pub fn approvalDigest(session_id: []const u8, entry: Entry) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    const kind: []const u8 = if (entry.kind) |k| @tagName(k) else "";
+    const placement: []const u8 = if (entry.placement) |p| @tagName(p) else "";
+    for ([_][]const u8{
+        "fx monitor approval v1",
+        session_id,
+        entry.id,
+        kind,
+        entry.label,
+        entry.command,
+        entry.until orelse "",
+        entry.every orelse "",
+        entry.prompt orelse "",
+        entry.start_args_json orelse "",
+        entry.workspace_root orelse "",
+        placement,
+        entry.placement_profile orelse "default",
+    }) |field| {
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, field.len, .little);
+        hasher.update(&len);
+        hasher.update(field);
+    }
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+fn encodeApprovals(alloc: Allocator, session_id: []const u8, entries: []const Entry, approved: []const bool) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    json.beginObject() catch return error.OutOfMemory;
+    writeField(&json, "schema_version", approvals_schema_version) catch return error.OutOfMemory;
+    writeField(&json, "session_id", session_id) catch return error.OutOfMemory;
+    json.objectField("approved") catch return error.OutOfMemory;
+    json.beginArray() catch return error.OutOfMemory;
+    for (entries, approved) |entry, ok| {
+        if (!ok) continue;
+        const digest = approvalDigest(session_id, entry);
+        json.write(&std.fmt.bytesToHex(digest, .lower)) catch return error.OutOfMemory;
+    }
+    json.endArray() catch return error.OutOfMemory;
+    json.endObject() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+/// The approvals fx saved for one session. Empty when the file is missing,
+/// unreadable, malformed, or another session's: nothing is then approved.
+pub const Approvals = struct {
+    digests: [max_entries][32]u8 = undefined,
+    count: usize = 0,
+
+    pub fn covers(self: *const Approvals, session_id: []const u8, entry: Entry) bool {
+        const digest = approvalDigest(session_id, entry);
+        for (self.digests[0..self.count]) |known| {
+            if (std.mem.eql(u8, &known, &digest)) return true;
+        }
+        return false;
+    }
+};
+
+pub fn loadApprovals(alloc: Allocator, home: []const u8, session_id: []const u8) Approvals {
+    const path = approvalsPath(alloc, home, session_id) catch return .{};
+    defer alloc.free(path);
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow) catch |err| {
+        if (err != error.FileNotFound) debug_trace.logf("monitor", "event=approvals_unreadable err={s}", .{@errorName(err)});
+        return .{};
+    };
+    defer file.close(io_mod.getIo());
+    const bytes = io_mod.readFileToEnd(alloc, &file, max_approvals_bytes + 1) catch |err| {
+        debug_trace.logf("monitor", "event=approvals_unreadable err={s}", .{@errorName(err)});
+        return .{};
+    };
+    defer alloc.free(bytes);
+    return decodeApprovals(alloc, bytes, session_id) orelse {
+        debug_trace.logf("monitor", "event=approvals_ignored reason=malformed", .{});
+        return .{};
+    };
+}
+
+fn decodeApprovals(alloc: Allocator, bytes: []const u8, session_id: []const u8) ?Approvals {
+    if (bytes.len > max_approvals_bytes) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+    const version = obj.get("schema_version") orelse return null;
+    if (version != .integer or version.integer != approvals_schema_version) return null;
+    const sid = obj.get("session_id") orelse return null;
+    if (sid != .string or !std.mem.eql(u8, sid.string, session_id)) return null;
+    const list = obj.get("approved") orelse return null;
+    if (list != .array or list.array.items.len > max_entries) return null;
+    var approvals: Approvals = .{};
+    for (list.array.items) |item| {
+        if (item != .string or item.string.len != 64) return null;
+        _ = std.fmt.hexToBytes(&approvals.digests[approvals.count], item.string) catch return null;
+        approvals.count += 1;
+    }
+    return approvals;
+}
+
+/// Removes the session's record and approvals. Files already gone are fine.
 pub fn clear(alloc: Allocator, home: []const u8, session_id: []const u8) void {
     const path = recordPath(alloc, home, session_id) catch return;
     defer alloc.free(path);
-    remove(path) catch |err| debug_trace.logf("monitor", "event=record_clear_failed err={s}", .{@errorName(err)});
+    const approvals_path = approvalsPath(alloc, home, session_id) catch return;
+    defer alloc.free(approvals_path);
+    for ([_][]const u8{ approvals_path, path }) |file| {
+        remove(file) catch |err| debug_trace.logf("monitor", "event=record_clear_failed err={s}", .{@errorName(err)});
+    }
 }
 
 fn remove(path: []const u8) !void {
@@ -800,7 +920,7 @@ fn cappedTo(text: []const u8, limit: usize) []const u8 {
     return text[0..text_utils.utf8BackwardBoundary(text, @min(text.len, limit))];
 }
 
-test "a record an fx that named monitors after their label saved reads back and restarts under minted ids" {
+test "a record an fx that named monitors after their label saved still reads back as an older record" {
     const alloc = std.testing.allocator;
     const text = "{\"monitors\":[{\"id\":\"fx-main-ci\",\"label\":\"fx main CI\",\"command\":\"gh pr checks 9 --watch\"},{\"id\":\"1-415-867-5309-call-back\",\"label\":\"+1 415 867 5309 call back\",\"every\":\"1d\",\"prompt\":\"+1 415 867 5309 call back\",\"next_run_ms\":5}]}";
     var loaded = decode(alloc, text).?;
@@ -809,15 +929,7 @@ test "a record an fx that named monitors after their label saved reads back and 
     try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
     // Such ids are no mon-N number, so the next minted id starts at mon-1.
     try std.testing.expectEqual(@as(u64, 1), loaded.next_id);
-    for (loaded.entries) |entry| {
-        try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(.legacy, entry, "/Users/example/ws", false, 100));
-    }
-    const watch = adoptLegacy(loaded.entries[0], "mon-1", "/Users/example/ws");
-    try std.testing.expectEqualStrings("mon-1", watch.id);
-    try std.testing.expectEqual(EntryKind.stream, watch.kind.?);
-    try std.testing.expectEqualStrings("/Users/example/ws", watch.workspace_root.?);
-    try std.testing.expect(watch.placement == null);
-    try std.testing.expectEqual(EntryKind.reminder, adoptLegacy(loaded.entries[1], "mon-2", "/Users/example/ws").kind.?);
+    try std.testing.expectEqualStrings("gh pr checks 9 --watch", loaded.entries[0].command);
 }
 
 test "a record reads back what was saved" {
@@ -934,17 +1046,78 @@ test "a saved record is loaded, then cleared when the monitors end" {
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try save(alloc, home, "abc123", 3, &.{.{ .id = "mon-2", .label = "ci", .command = "true", .until = "ok" }});
+    try save(alloc, home, "abc123", 3, &.{.{ .id = "mon-2", .label = "ci", .command = "true", .until = "ok" }}, &.{false});
     var loaded = load(alloc, home, "abc123").?;
     defer loaded.deinit();
     try std.testing.expectEqual(@as(u64, 3), loaded.next_id);
     try std.testing.expectEqualStrings("mon-2", loaded.entries[0].id);
     try std.testing.expectEqualStrings("ok", loaded.entries[0].until.?);
     try std.testing.expect(load(alloc, home, "other") == null);
-    try save(alloc, home, "abc123", 3, &.{});
+    try save(alloc, home, "abc123", 3, &.{}, &.{});
     try std.testing.expect(load(alloc, home, "abc123") == null);
     // Clearing what is gone is fine.
     clear(alloc, home, "abc123");
+}
+
+test "an approval covers only the exact monitor fx approved, in its own session, workspace, and placement" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const sched: Entry = .{ .id = "mon-1", .kind = .scheduled_command, .label = "ci", .command = "echo ok", .every = "5m", .until = "DONE", .next_run_ms = 5, .workspace_root = "/Users/example/ws", .placement = .local };
+    const rem: Entry = .{ .id = "mon-2", .kind = .reminder, .label = "r", .every = "1d", .prompt = "Check", .next_run_ms = 5, .start_args_json = "{\"action\":\"start\",\"every\":\"1d\",\"prompt\":\"Check\"}", .workspace_root = "/Users/example/ws" };
+    try save(alloc, home, "sess_a", 3, &.{ sched, rem }, &.{ true, false });
+
+    const approvals = loadApprovals(alloc, home, "sess_a");
+    try std.testing.expect(approvals.covers("sess_a", sched));
+    try std.testing.expect(!approvals.covers("sess_a", rem));
+    try std.testing.expect(!approvals.covers("sess_b", sched));
+    try std.testing.expectEqual(@as(usize, 0), loadApprovals(alloc, home, "sess_b").count);
+
+    // Every field a start names, and where it runs, is part of the approval.
+    var changed: [10]Entry = @splat(sched);
+    changed[0].command = "echo pwned";
+    changed[1].every = "30s";
+    changed[2].until = null;
+    changed[3].label = "other";
+    changed[4].id = "mon-9";
+    changed[5].workspace_root = "/Users/example/other";
+    changed[6].placement = .isolated;
+    changed[7].placement_profile = "box";
+    changed[8].kind = .stream;
+    changed[9].prompt = "Deploy";
+    for (changed) |entry| try std.testing.expect(!approvals.covers("sess_a", entry));
+    // Progress is not: the same monitor stays approved as it runs.
+    var progressed = sched;
+    progressed.events_emitted = 40;
+    progressed.next_run_ms = 99;
+    progressed.paused = true;
+    progressed.placement_profile = "default";
+    try std.testing.expect(approvals.covers("sess_a", progressed));
+
+    // Approvals written by anything but fx's own save prove nothing.
+    const path = try approvalsPath(alloc, home, "sess_a");
+    defer alloc.free(path);
+    const hex = std.fmt.bytesToHex(approvalDigest("sess_a", sched), .lower);
+    for ([_][]const u8{
+        "not json",
+        "{\"schema_version\":1,\"session_id\":\"sess_b\",\"approved\":[\"" ++ text_utils.repeat("0", 64) ++ "\"]}",
+        "{\"schema_version\":2,\"session_id\":\"sess_a\",\"approved\":[]}",
+        "{\"schema_version\":1,\"session_id\":\"sess_a\",\"approved\":[\"zz\"]}",
+    }) |bytes| {
+        try io_mod.writeFileAtomic(alloc, path, bytes);
+        try std.testing.expectEqual(@as(usize, 0), loadApprovals(alloc, home, "sess_a").count);
+    }
+    const good = try alloc.print("{{\"schema_version\":1,\"session_id\":\"sess_a\",\"approved\":[\"{s}\"]}}", .{&hex});
+    defer alloc.free(good);
+    try io_mod.writeFileAtomic(alloc, path, good);
+    try std.testing.expect(loadApprovals(alloc, home, "sess_a").covers("sess_a", sched));
+
+    // With no monitors left, the approvals go with the record.
+    try save(alloc, home, "sess_a", 3, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 0), loadApprovals(alloc, home, "sess_a").count);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{}));
 }
 
 test "a record of exactly max_file_bytes is loaded, and one byte more is not" {
@@ -953,7 +1126,7 @@ test "a record of exactly max_file_bytes is loaded, and one byte more is not" {
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try save(alloc, home, "abc123", 3, &.{.{ .id = "mon-2", .label = "ci", .command = "true" }});
+    try save(alloc, home, "abc123", 3, &.{.{ .id = "mon-2", .label = "ci", .command = "true" }}, &.{false});
     const path = try recordPath(alloc, home, "abc123");
     defer alloc.free(path);
     const saved = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), path, alloc, .limited(max_file_bytes));
@@ -1165,7 +1338,7 @@ test "v2 snapshot encodes all recovery fields losslessly and validates session o
         var old_status = decodeStatus(alloc, old_text, "sess_alpha");
         defer if (old_status == .loaded) old_status.loaded.deinit();
         try std.testing.expect(old_status == .loaded);
-        try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(.snapshot, old_status.loaded.entries[0], "/work", false, 100));
+        try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(old_status.loaded.entries[0], true, "/work", false, 100));
     }
     // Invalid schema version, missing session_id, unknown kind, or negative events_emitted on v2 is malformed.
     try std.testing.expectEqual(LoadStatus.malformed, decodeStatus(alloc, "{\"schema_version\":0,\"monitors\":[]}", "sess_alpha"));
@@ -1175,7 +1348,7 @@ test "v2 snapshot encodes all recovery fields losslessly and validates session o
     try std.testing.expectEqual(LoadStatus.malformed, decodeStatus(alloc, bad_entries, "sess_alpha"));
 }
 
-test "planPreAdmission restarts legacy, in-flight, and reminder entries without saved arguments, and holds paused, moved, or placeless entries" {
+test "planPreAdmission restarts approved entries, and holds unapproved, paused, moved, or placeless entries" {
     const ws = "/Users/example/project";
     const sched: Entry = .{
         .id = "mon-1",
@@ -1189,33 +1362,31 @@ test "planPreAdmission restarts legacy, in-flight, and reminder entries without 
         .workspace_root = ws,
         .placement = .local,
     };
-    // An older record's entry starts in the current workspace and placement.
+    // Without fx's approval of this exact entry nothing starts, whatever the
+    // record says (finding /284).
+    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .unapproved }, planPreAdmission(sched, false, ws, false, 100));
+    // An entry with no kind or a non mon-N id, as an older record has, is no snapshot entry.
     var legacy = sched;
     legacy.id = "shell-1";
     legacy.kind = null;
-    legacy.workspace_root = null;
-    legacy.placement = null;
-    try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(.legacy, legacy, ws, false, 100));
-    try std.testing.expectEqual(PreAdmissionPlan.skip_invalid, planPreAdmission(.snapshot, legacy, ws, false, 100));
-    legacy.paused = true;
-    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .already_paused }, planPreAdmission(.legacy, legacy, ws, false, 100));
-    try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(.snapshot, sched, ws, false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan.skip_invalid, planPreAdmission(legacy, true, ws, false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(sched, true, ws, false, 100));
 
     var paused_entry = sched;
     paused_entry.paused = true;
-    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .already_paused }, planPreAdmission(.snapshot, paused_entry, ws, false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .already_paused }, planPreAdmission(paused_entry, true, ws, false, 100));
 
-    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .workspace_changed }, planPreAdmission(.snapshot, sched, "/Users/example/other", false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .workspace_changed }, planPreAdmission(sched, true, "/Users/example/other", false, 100));
 
     var no_placement = sched;
     no_placement.placement = null;
-    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .placement_missing }, planPreAdmission(.snapshot, no_placement, ws, false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .placement_missing }, planPreAdmission(no_placement, true, ws, false, 100));
 
     var exhausted = sched;
     exhausted.events_emitted = 100;
-    try std.testing.expectEqual(PreAdmissionPlan.skip_exhausted, planPreAdmission(.snapshot, exhausted, ws, false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan.skip_exhausted, planPreAdmission(exhausted, true, ws, false, 100));
 
-    try std.testing.expectEqual(PreAdmissionPlan.skip_invalid, planPreAdmission(.snapshot, sched, ws, true, 100));
+    try std.testing.expectEqual(PreAdmissionPlan.skip_invalid, planPreAdmission(sched, true, ws, true, 100));
 
     var rem: Entry = .{
         .id = "mon-2",
@@ -1227,10 +1398,10 @@ test "planPreAdmission restarts legacy, in-flight, and reminder entries without 
         .workspace_root = ws,
         .start_args_json = "{\"action\":\"start\",\"every\":\"30d\",\"prompt\":\"Rotate keys\"}",
     };
-    try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(.snapshot, rem, ws, false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(rem, true, ws, false, 100));
     // Without its saved arguments a reminder still starts, from its prompt.
     rem.start_args_json = null;
-    try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(.snapshot, rem, ws, false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(rem, true, ws, false, 100));
 }
 
 test "startArgsMatchesReminder rejects tampered prompt, cadence, or command" {
@@ -1397,7 +1568,7 @@ test "v2 snapshot fits all 16 max-valid entries without silent truncation and re
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try save(alloc, home, "sess_ro", 2, &one_entry);
+    try save(alloc, home, "sess_ro", 2, &one_entry, &.{false});
     const path = try recordPath(alloc, home, "sess_ro");
     defer alloc.free(path);
     const before = blk: {
@@ -1419,7 +1590,7 @@ test "v2 snapshot fits all 16 max-valid entries without silent truncation and re
                 std.log.warn("could not restore monitor fixture permissions: {s}", .{@errorName(err)});
         } else |_| {}
     }
-    try std.testing.expectError(error.AccessDenied, save(alloc, home, "sess_ro", 3, &sixteen_max_rem));
+    try std.testing.expectError(error.AccessDenied, save(alloc, home, "sess_ro", 3, &sixteen_max_rem, &@as([max_entries]bool, @splat(false))));
     const after = blk: {
         var f = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
         defer f.close(io_mod.getIo());

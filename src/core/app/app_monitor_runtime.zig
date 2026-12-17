@@ -109,18 +109,20 @@ pub fn Runtime(comptime App: type) type {
                     defer loaded.deinit();
                     registry.raiseNextId(loaded.next_id);
                     const workspace = if (comptime @hasField(App, "workspace_root")) app.workspace_root else "";
-                    if (loaded.format == .legacy and !legacyStartable(loaded, workspace)) {
-                        // Keep an older record that cannot start untouched on disk.
-                        registry.setReadOnlyRecord(true);
-                        debug_trace.logf("monitor", "event=record_ignored reason=legacy_incomplete count={d}", .{loaded.entries.len});
+                    if (loaded.format == .legacy) {
+                        // An older record holds no approval fx recorded, so it
+                        // never starts. It stays untouched on disk until fx
+                        // starts a monitor of its own (finding /284).
+                        registry.keepLegacyRecord();
+                        debug_trace.logf("monitor", "event=record_ignored reason=legacy count={d}", .{loaded.entries.len});
                         writeNotice(app, agent, .{
                             .topic = "monitor",
                             .tone = .warning,
-                            .body = "kept an older monitor record that could not restart",
+                            .body = "kept an older monitor record; ask the agent to start its monitors again",
                         }, "restore_notice_failed");
                         return;
                     }
-                    var batch: RestoreBatch = .{ .format = loaded.format, .workspace = workspace };
+                    var batch: RestoreBatch = .{ .session_id = id, .workspace = workspace, .approvals = saved.loadApprovals(app.alloc, home, id) };
                     defer batch.deinit();
                     for (loaded.entries) |entry| {
                         batch.restoreOne(app, agent, entry) catch |err| {
@@ -133,21 +135,13 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Whether every entry of an older record has what it needs to start.
-        fn legacyStartable(loaded: *const saved.Loaded, workspace: []const u8) bool {
-            if (loaded.skipped_entries > 0) return false;
-            for (loaded.entries) |entry| {
-                if (saved.planPreAdmission(.legacy, entry, workspace, false, monitor.max_events) == .skip_invalid) return false;
-            }
-            return true;
-        }
-
-        // Every saved monitor the person did not pause starts again. Streams
-        // launch once every entry is back in the registry.
+        // Every saved monitor fx approved and the person did not pause starts
+        // again. Streams launch once every entry is back in the registry.
         const RestoreBatch = struct {
-            const Pending = struct { id_buf: [32]u8, id_len: usize, entry: saved.Entry, config: monitor.StoredRunConfig };
-            format: saved.Format,
+            const Pending = struct { entry: saved.Entry, config: monitor.StoredRunConfig };
+            session_id: []const u8,
             workspace: []const u8,
+            approvals: saved.Approvals,
             pending: [monitor.max_monitors]Pending = undefined,
             count: usize = 0,
             restored: usize = 0,
@@ -165,17 +159,12 @@ pub fn Runtime(comptime App: type) type {
                 self.reason = reason;
             }
 
-            fn restoreOne(self: *RestoreBatch, app: *App, agent: *AppAgent, saved_entry: saved.Entry) !void {
+            fn restoreOne(self: *RestoreBatch, app: *App, agent: *AppAgent, entry: saved.Entry) !void {
                 const registry = &agent.monitors;
-                const plan = saved.planPreAdmission(self.format, saved_entry, self.workspace, registry.contains(saved_entry.id), monitor.max_events);
-                var id_buf: [32]u8 = undefined;
-                var entry = saved_entry;
-                if (self.format == .legacy) {
-                    // An older record's ids may be no `mon-N` id; mint one.
-                    self.changed = true;
-                    const id = if (saved.parseMonitorNumber(entry.id) != null and !registry.contains(entry.id)) entry.id else registry.reserveStreamId(&id_buf);
-                    entry = saved.adoptLegacy(entry, id, self.workspace);
-                }
+                // The record alone proves nothing: only fx's approval of this
+                // exact entry lets it start (finding /284).
+                const approved = self.approvals.covers(self.session_id, entry);
+                const plan = saved.planPreAdmission(entry, approved, self.workspace, registry.contains(entry.id), monitor.max_events);
                 var arena = std.heap.ArenaAllocator.init(app.alloc);
                 defer arena.deinit();
                 var config: ?monitor.RunConfigInput = null;
@@ -198,6 +187,7 @@ pub fn Runtime(comptime App: type) type {
                 if (hold) |why| {
                     const reason = if (why == .already_paused) entry.pause_reason orelse "paused" else saved.defaultPauseReason(why);
                     try registry.restoreEntry(entry, null, reason);
+                    if (approved) registry.markApproved(entry.id);
                     if (!entry.paused) self.changed = true;
                     self.notePause(reason);
                     debug_trace.logf("monitor", "event=restore_paused id={s} reason={s}", .{ monitor.traceId(entry.id), @tagName(why) });
@@ -205,20 +195,13 @@ pub fn Runtime(comptime App: type) type {
                     if (self.count == self.pending.len) return error.TooManyMonitors;
                     var owned = try monitor.StoredRunConfig.cloneFrom(app.alloc, config orelse return error.MissingRunConfig);
                     errdefer owned.deinit();
-                    var restored = entry;
-                    if (self.format == .legacy) {
-                        const fp = managed_execution.admittedFingerprint(owned.authority);
-                        restored.placement = monitor.toSavedPlacement(fp.placement);
-                        restored.placement_profile = fp.placement_profile;
-                    }
-                    try registry.restoreEntry(restored, null, null);
-                    const pending = &self.pending[self.count];
-                    pending.* = .{ .id_buf = undefined, .id_len = entry.id.len, .entry = entry, .config = owned };
-                    @memcpy(pending.id_buf[0..entry.id.len], entry.id);
-                    pending.entry.id = pending.id_buf[0..entry.id.len];
+                    try registry.restoreEntry(entry, null, null);
+                    registry.markApproved(entry.id);
+                    self.pending[self.count] = .{ .entry = entry, .config = owned };
                     self.count += 1;
                 } else {
                     try registry.restoreEntry(entry, config, null);
+                    registry.markApproved(entry.id);
                     self.noteRestored(entry);
                 }
             }

@@ -32,6 +32,7 @@ pub const Admission = union(enum) {
 const invalid_msg = "Monitor settings are invalid. No changes were applied.";
 const denied_msg = "Blocked by your current permission rules. Review /permissions.";
 const placement_msg = "Sandbox placement changed or is unavailable for this monitor.";
+const unapproved_msg = "fx has no record of starting this monitor; ask the agent to start it again.";
 
 pub fn Runtime(comptime App: type) type {
     return struct {
@@ -133,6 +134,12 @@ pub fn Runtime(comptime App: type) type {
             const registry = &agent.monitors;
             if (!registry.canResume(req)) {
                 return reportOutcome(app, agent, req.monitor_id, stale_resume_msg, true, null);
+            }
+            // Resume restarts only what fx approved, never what a record alone
+            // claims (finding /284).
+            if (!registry.isApproved(req.monitor_id)) {
+                debug_trace.logf("monitor", "event=control_denied action=resume id={s} reason=unapproved", .{monitor.traceId(req.monitor_id)});
+                return reportOutcome(app, agent, req.monitor_id, unapproved_msg, true, null);
             }
             var storage = std.heap.ArenaAllocator.init(app.alloc);
             defer storage.deinit();
@@ -410,6 +417,29 @@ test "monitor controls: admit restarts a saved monitor unless a deny rule, a cha
             try std.testing.expect(std.mem.find(u8, result.refused.message, "Allow this monitor") == null);
         }
     }
+}
+
+test "monitor controls: Resume refuses a restored monitor fx never approved, with no permission check" {
+    const alloc = std.testing.allocator;
+    var app = ActionTestApp.init(alloc);
+    defer app.deinit();
+    const registry = &app.main_agent.monitors;
+    try registry.restoreEntry(.{ .id = "mon-1", .kind = .reminder, .label = "r", .every = "1d", .prompt = "Check", .next_run_ms = 5 }, null, saved.defaultPauseReason(.unapproved));
+    try std.testing.expect(!registry.isApproved("mon-1"));
+    const Actions = Runtime(ActionTestApp);
+
+    try std.testing.expectEqual(monitor.QueueResumeResult.queued, try registry.queueResume("mon-1"));
+    Actions.drainPending(&app, &app.main_agent, 1000);
+    try std.testing.expectEqual(0, app.readmission_calls);
+    try std.testing.expect(std.mem.find(u8, app.main_agent.notices.items[app.main_agent.notices.items.len - 1], "ask the agent to start it again") != null);
+    try std.testing.expectEqual(@as(usize, 0), registry.count());
+
+    // Once fx's approval covers it, the same Resume restarts it.
+    registry.markApproved("mon-1");
+    try std.testing.expectEqual(monitor.QueueResumeResult.queued, try registry.queueResume("mon-1"));
+    Actions.drainPending(&app, &app.main_agent, 2000);
+    try std.testing.expectEqual(1, app.readmission_calls);
+    try std.testing.expectEqual(@as(usize, 1), registry.count());
 }
 
 test "monitor controls: a queued resume only applies to the exact paused definition" {

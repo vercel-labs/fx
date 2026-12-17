@@ -30,7 +30,7 @@ TraceInit ==
     /\ env.policy = "allow"
     /\ env.mode = "full"
     /\ env.place = "local"
-    /\ disk = (IF InitLegacy THEN LegacyRecord("local") ELSE EmptyState)
+    /\ disk = (IF InitLegacy THEN LegacyState ELSE EmptyState)
     /\ k = 0
 
 Observable(o) ==

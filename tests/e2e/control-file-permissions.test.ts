@@ -145,6 +145,27 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(existsSync(started)).toBe(false);
   }, TIMEOUT * 2);
 
+  test("/284: fx ask in auto cannot write a monitor record or log under ~/.fx/monitors: no review and no file", async () => {
+    const root = createRoot();
+    const recordPath = join(root.fxDir, "monitors", "forged-session.json");
+    const logPath = join(root.fxDir, "monitors", "forged-session", "mon-1.log");
+    const forged = JSON.stringify({ schema_version: 2, session_id: "forged-session", next_id: 2, monitors: [] });
+    const gateway = gatewayOf([
+      () => fakeGatewayToolCall("plant", "write_file", { path: recordPath, content: forged }),
+      () => fakeGatewayToolCall("plant_log", "write_file", { path: logPath, content: "planted\n" }),
+      () => fakeGatewayFinalText("PLANT_DONE"),
+    ]);
+    const { result, out } = await ask(root, gateway);
+    expect(result.code, result.stderr).toBe(0);
+    expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "write_file:error"]);
+    expect(existsSync(recordPath)).toBe(false);
+    expect(existsSync(logPath)).toBe(false);
+    expect(gateway.classifierRequests).toHaveLength(0);
+    const saw = modelSaw(gateway);
+    expect(saw).toContain(`~/.fx/monitors/forged-session.json ${CONTROL_FILE_REFUSAL}`);
+    expect(saw).toContain(`~/.fx/monitors/forged-session/mon-1.log ${CONTROL_FILE_REFUSAL}`);
+  }, TIMEOUT * 2);
+
   test("with FX_HOME set, the control files are the ones in $FX_HOME", async () => {
     const root = createRoot();
     const fxHome = join(root.top, "fx-home");
