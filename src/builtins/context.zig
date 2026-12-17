@@ -6160,9 +6160,19 @@ test "gateway_system_prompt: the user chooses the format and the project sets th
     try expectDefaultPromptContains("plain sentences for simple answers");
     try expectDefaultPromptContains("Ask when a consequential choice is unclear");
     try expectDefaultPromptContains("Continue any work that does not depend on that choice");
-    try expectDefaultPromptDoesNotContain("Before the first tool call");
     try expectDefaultPromptDoesNotContain("Noninteractively, stop");
     try expectDefaultPromptDoesNotContain("patch, minor and major");
+}
+
+test "gateway_system_prompt: explain tool work and meaningful progress on both hosts" {
+    for ([_]bool{ true, false }) |terminal_ui| {
+        const prompt = prompt_policy.systemPromptFor(terminal_ui);
+        try expectContains(prompt, "Before the first tool call, always send one short update stating the goal and next step.");
+        try expectContains(prompt, "When a finding changes the plan or you start a new phase of longer work");
+        try expectContains(prompt, "Don't narrate routine tool calls.");
+        try expectNotContains(prompt, "Skip updates when the user asks for the result only.");
+        try expectNotContains(prompt, "before another call. Retry only with new evidence");
+    }
 }
 
 test "gateway_system_prompt: safety and permission boundaries" {

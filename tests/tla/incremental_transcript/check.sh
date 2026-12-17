@@ -27,7 +27,8 @@
 # without a rebase. rebase-design.cfg, the code now, must pass;
 # rebase-main.cfg, the rule before, rebases at a command's end that drops
 # only hidden rows and must break DropOnlySkips; each rebase-mutant-*.cfg
-# skips on a weaker rule and must break the named law.
+# skips on a weaker rule and must break the named law: rebase-mutant-no-text
+# keeps the anchor after an entry it names grew a row.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
@@ -71,6 +72,7 @@ IncrementalTranscript mutant-apply-before-reserve Atomic
 IncrementalTranscript mutant-key-skips-ended ShownMatchesFull
 CommitRebase rebase-design -
 CommitRebase rebase-main DropOnlySkips
+CommitRebase rebase-mutant-no-text KeptRowOwners
 CommitRebase rebase-mutant-flow-only AnchorEntriesExist
 CommitRebase rebase-mutant-no-order AnchorInOrder
 IncrementalTranscript simulate-ideal simulate $sim

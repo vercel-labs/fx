@@ -168,6 +168,7 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "path", .json_type = .string, .description = path_description },
             .{ .name = "start_line", .json_type = .integer, .bounds = &.{ .minimum = 1 }, .description = "1-based first line." },
             .{ .name = "line_count", .json_type = .integer, .bounds = &.{ .minimum = 1 } },
+            .{ .name = "for_edit", .json_type = .boolean, .description = "When true with explicit positive start_line and line_count, return an edit_range handle only if all requested text lines exist and are shown in full." },
         },
         .required = &.{"path"},
         .additional_properties = false,
@@ -182,7 +183,8 @@ const packed_schemas = model_tool_schema.packMany(.{
     .edit_file = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
             .{ .name = "path", .json_type = .string, .description = path_description },
-            .{ .name = "old_string", .json_type = .string },
+            .{ .name = "old_string", .json_type = .string, .description = "Include enough surrounding text to identify the intended location uniquely." },
+            .{ .name = "edit_range", .json_type = .string, .description = "Optional guard from read_file(for_edit=true). Copy the token verbatim. Only old_string is replaced, and it must be inside these lines." },
             .{ .name = "new_string", .json_type = .string },
         },
         .required = &.{ "path", "old_string", "new_string" },
@@ -994,9 +996,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "3032b3d7b08b294c030452b0c34372d4cbf9a39185472572544ab6ef4cd67632"
+            "1d59373e8de994cd6bae4297ec2c4a8fa6174d4278f9a1d2640039f0ecf78429"
         else
-            "fb57e2222b3009e96dd13b9762fd826f947c9653f41ae92f64bd2eef614b5b2a",
+            "5539b39c918c35e7096e76526d610e87f5e07b760197977f495938e35d081f6b",
         &actual_hex,
     );
 }
@@ -1317,6 +1319,7 @@ test "built-in read_file owns product metadata schema and callbacks" {
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"start_line\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"line_count\"") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"for_edit\":{\"type\":\"boolean\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"path\":{\"type\":\"string\",\"description\":\"Relative to the workspace, or absolute.\"}") != null);
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.read_file, read_file.executor_kind);
     try std.testing.expectEqual(types.ToolActivityKind.read, read_file.activity_kind);
@@ -1368,6 +1371,8 @@ test "built-in edit_file owns product metadata schema and callbacks" {
     try std.testing.expect(std.mem.find(u8, edit_file.description, "appear exactly once") != null);
     try std.testing.expect(std.mem.find(u8, edit_file.description, "split a large change across several replies") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\",\"old_string\",\"new_string\"]") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"old_string\":{\"type\":\"string\"") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"edit_range\":{\"type\":\"string\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "replace_all") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"path\":{\"type\":\"string\",\"description\":\"Relative to the workspace, or absolute.\"}") != null);
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.edit_file, edit_file.executor_kind);
@@ -1651,15 +1656,24 @@ test "built-in ask_user_question dispatch uses live interactive callback" {
 }
 
 test "built-in ask_user_question with no one to answer fails before parsing and says what to do instead" {
-    var result = try tool_dispatch.dispatchToolCall(.{ .allocator = std.testing.allocator }, registry, .{
-        .id = "ask_1",
-        .name = "ask_user_question",
-        .arguments_json = "not-json",
-    });
-    defer result.deinit(std.testing.allocator);
+    // A field the tool does not take, or the legacy permission field, must
+    // not hide that no one can answer: the model would fix the field and
+    // call again.
+    for ([_][]const u8{
+        "not-json",
+        "{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}],\"multiSelect\":true}",
+        "{\"questions\":[{\"question\":\"Proceed?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}],\"permission_request_id\":\"p1\"}",
+    }) |arguments_json| {
+        var result = try tool_dispatch.dispatchToolCall(.{ .allocator = std.testing.allocator }, registry, .{
+            .id = "ask_1",
+            .name = "ask_user_question",
+            .arguments_json = arguments_json,
+        });
+        defer result.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(.failure, result.status);
-    try std.testing.expectEqualStrings(ask_user_question_impl.no_answer_route_text, result.body);
+        try std.testing.expectEqual(.failure, result.status);
+        try std.testing.expectEqualStrings(ask_user_question_impl.no_answer_route_text, result.body);
+    }
 }
 
 test "built-in vision owns product metadata schema and callbacks" {
@@ -2066,5 +2080,6 @@ fn takesCall(arena: std.mem.Allocator, tool: ToolSpec, args_json: []const u8) !b
         .failure => return false,
     };
     const validate = tool.validate orelse return true;
-    return try validate(.{ .allocator = arena }, input) == null;
+    // ask_user_question reads its fields only where someone can answer it.
+    return try validate(.{ .allocator = arena, .ask_question_batch = AskDispatchFixture.request }, input) == null;
 }

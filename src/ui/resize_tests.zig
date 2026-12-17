@@ -6253,6 +6253,152 @@ test "each command's end in a long turn keeps the committed rows without a rebas
     try std.testing.expect(transcript_store.rebases_kept_for_test >= kept + 4);
 }
 
+/// Counts the committed rows that `entry_id` draws.
+fn committedRowsOfEntryForTest(h: *Harness, entry_id: u32) !usize {
+    const identity = committedRetentionIdentityForTest(h) orelse return error.TestExpectedCommittedIdentity;
+    var rows: usize = 0;
+    for (identity.lines) |line| {
+        if (line == .entry and line.entry.entry_id == entry_id) rows += 1;
+    }
+    return rows;
+}
+
+test "a drop after a committed tool status took a line it does not draw keeps the committed rows without a rebase" {
+    var h = try Harness.init(std.testing.allocator, 80, 12, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(h.alloc);
+
+    try h.shell.initViewport(&h.metrics, 8);
+    _ = try h.shell.appendRawTranscriptEntry(h.alloc, "EARLY_01\nEARLY_02\n");
+    const status = try transcript_store.appendPinnedToolStatusAtomic(&h.shell, h.alloc, "● Ran make\n");
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try std.testing.expectEqual(@as(usize, 1), try committedRowsOfEntryForTest(&h, status));
+
+    // The inline transcript draws a status as one row, so a line it gains
+    // changes its text but none of its rows, as a command's end does.
+    try std.testing.expect(try transcript_store.replacePinnedToolStatusAtomic(&h.shell, h.alloc, status, "● Ran make\n  └ built 3 targets\n"));
+    const unpainted = try h.shell.appendRawTranscriptEntry(h.alloc, "LATER\n");
+    const applied = transcript_store.rebases_applied_for_test;
+    const kept = transcript_store.rebases_kept_for_test;
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&h.shell, h.alloc, &.{unpainted}));
+    // Test builds run the skipped rebase and fail if it would move a row.
+    try std.testing.expectEqual(applied, transcript_store.rebases_applied_for_test);
+    try std.testing.expectEqual(kept + 1, transcript_store.rebases_kept_for_test);
+    try std.testing.expectEqual(@as(usize, 1), try committedRowsOfEntryForTest(&h, status));
+
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    _ = try findRowContaining(&h, "Ran make");
+}
+
+test "a drop after a committed notice drew another line rebases, so the notice owns the new row" {
+    var h = try Harness.init(std.testing.allocator, 80, 12, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(h.alloc);
+
+    try h.shell.initViewport(&h.metrics, 8);
+    _ = try h.shell.appendRawTranscriptEntry(h.alloc, "EARLY_01\nEARLY_02\n");
+    const notice = try transcript_store.appendPinnedSemanticNoticeForTest(&h.shell, h.alloc, .{ .topic = "t", .tone = .information, .body = "NOTICE_BODY" });
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    const committed_rows = try committedRowsOfEntryForTest(&h, notice);
+    try std.testing.expect(committed_rows > 0);
+
+    // The notice gains a detail row under its committed rows, so the
+    // committed flow stays a prefix of the transcript and no entry moves.
+    try transcript_store.replacePinnedSemanticNoticeForTest(&h.shell, h.alloc, notice, .{ .topic = "t", .tone = .information, .body = "NOTICE_BODY", .detail = "NOTICE_DETAIL" });
+    const unpainted = try h.shell.appendRawTranscriptEntry(h.alloc, "LATER\n");
+    const applied = transcript_store.rebases_applied_for_test;
+    const kept = transcript_store.rebases_kept_for_test;
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&h.shell, h.alloc, &.{unpainted}));
+    try std.testing.expectEqual(applied + 1, transcript_store.rebases_applied_for_test);
+    try std.testing.expectEqual(kept, transcript_store.rebases_kept_for_test);
+    try std.testing.expectEqual(committed_rows + 1, try committedRowsOfEntryForTest(&h, notice));
+
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    _ = try findRowContaining(&h, "NOTICE_DETAIL");
+}
+
+test "a drop after a committed pinned line shrank rebases, so the rows it no longer draws leave its committed rows" {
+    var h = try Harness.init(std.testing.allocator, 80, 12, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(h.alloc);
+
+    try h.shell.initViewport(&h.metrics, 8);
+    _ = try h.shell.appendRawTranscriptEntry(h.alloc, "EARLY_01\nEARLY_02\n");
+    const pinned = try transcript_store.appendPinnedLineAtomic(&h.shell, h.alloc, "PINNED_01\nPINNED_02\n", .subagent_status);
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try std.testing.expectEqual(@as(usize, 2), try committedRowsOfEntryForTest(&h, pinned));
+
+    // The pinned line settles shorter. A later row draws the text it no
+    // longer draws, so the committed flow stays a prefix of the transcript.
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "PINNED_02\n", .subagent_status);
+    try std.testing.expect(try transcript_store.settlePinnedLineAtomic(&h.shell, h.alloc, pinned, "PINNED_01\n"));
+    const unpainted = try h.shell.appendRawTranscriptEntry(h.alloc, "LATER\n");
+    const applied = transcript_store.rebases_applied_for_test;
+    const kept = transcript_store.rebases_kept_for_test;
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&h.shell, h.alloc, &.{unpainted}));
+    try std.testing.expectEqual(applied + 1, transcript_store.rebases_applied_for_test);
+    try std.testing.expectEqual(kept, transcript_store.rebases_kept_for_test);
+    try std.testing.expectEqual(@as(usize, 1), try committedRowsOfEntryForTest(&h, pinned));
+
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    _ = try findRowContaining(&h, "PINNED_02");
+}
+
+test "a command's end clones none of the rows the tool's end trimmed" {
+    var h = try Harness.init(std.testing.allocator, 80, 12, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(h.alloc);
+
+    try h.shell.initViewport(&h.metrics, 8);
+    _ = try h.shell.appendRawTranscriptEntry(h.alloc, "EARLY_01\nEARLY_02\nEARLY_03\n");
+    for (0..400) |index| {
+        var line_buf: [64]u8 = undefined;
+        try h.shell.writeCommandOutputChunk(h.alloc, &h.metrics, commandOutputStyles(), .stdout, try std.mem.print(&line_buf, "out-{d}\n", .{index}), true);
+    }
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try std.testing.expect(try @import("transcript/command_output_runtime.zig").trimFinishedCommandOutputBlock(&h.shell, h.alloc, 0));
+    const entries_before = h.shell.notebook.entries.items.len;
+    try std.testing.expect(entries_before > 400);
+
+    const cloned = transcript_store.entries_cloned_for_test;
+    try h.shell.flushCommandOutputSummary(h.alloc, &h.metrics, commandOutputStyles(), true);
+    // The shadow copies the rows the fold keeps, not the trimmed ones it
+    // drops, and the commit copies those few rows again to check the anchor.
+    try std.testing.expect(h.shell.notebook.entries.items.len < 20);
+    try std.testing.expect(transcript_store.entries_cloned_for_test - cloned < 50);
+
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    _ = try findRowContaining(&h, "EARLY_03");
+}
+
 test "structured command-output rewrite materializes committed transcript scroll rows" {
     var h = try Harness.init(std.testing.allocator, 80, 12, 4);
     defer h.deinit();
@@ -6525,7 +6671,9 @@ test "closed tool group finality flows through fixed point resolution and sealin
     defer held_source.deinit(alloc);
     const held = h.shell.stableTranscriptProjectionForFlow(held_source.bytes) orelse
         return error.TestExpectedStableTranscript;
-    try std.testing.expect(held.visual_offset > held.history_visual_offset);
+    try std.testing.expect(held.visual_offset > 0);
+    try std.testing.expectEqual(held.visual_offset, held.history_visual_offset);
+    try std.testing.expect(h.last_frame.document_append_bytes > 0);
 
     _ = try h.shell.appendRawTranscriptEntry(alloc, "SECOND_GROUP_INTRO\n");
     const group_b = types.ToolPresentationGroupId{ .turn_id = 92, .anchor_step_id = 2 };
@@ -6548,6 +6696,11 @@ test "closed tool group finality flows through fixed point resolution and sealin
 }
 
 test "completed tool group lets streamed assistant hard lines enter history" {
+    try expectStreamingPastToolGroup(true);
+    try expectStreamingPastToolGroup(false);
+}
+
+fn expectStreamingPastToolGroup(active_first: bool) !void {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 80, 14, 3);
     defer h.deinit();
@@ -6568,27 +6721,23 @@ test "completed tool group lets streamed assistant hard lines enter history" {
 
     const group = types.ToolPresentationGroupId{ .turn_id = 93, .anchor_step_id = 1 };
     var call_ids: [18][20]u8 = undefined;
-    for (0..call_ids.len - 1) |index| {
-        const call_id = try std.mem.print(
-            &call_ids[index],
-            "answer-a-{d:0>2}",
-            .{index},
-        );
-        try applyCompletedReadForGroupFinalityResizeTest(&h, 93, call_id, group);
+    const active_index = if (active_first) @as(usize, 0) else call_ids.len - 1;
+    var active_id: types.ToolLifecycleId = undefined;
+    for (0..call_ids.len) |index| {
+        const call_id = try std.mem.print(&call_ids[index], "answer-a-{d:0>2}", .{index});
+        if (index != active_index) {
+            try applyCompletedReadForGroupFinalityResizeTest(&h, 93, call_id, group);
+            continue;
+        }
+        active_id = .{ .turn_id = 93, .call_id = call_id };
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = active_id,
+            .presentation_group_id = group,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "read_file",
+            .activity_kind = .read,
+        } });
     }
-    const active_call_id = try std.mem.print(
-        &call_ids[call_ids.len - 1],
-        "answer-a-{d:0>2}",
-        .{call_ids.len - 1},
-    );
-    const active_id = types.ToolLifecycleId{ .turn_id = 93, .call_id = active_call_id };
-    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
-        .id = active_id,
-        .presentation_group_id = group,
-        .reconciles_provisional_call_id = null,
-        .tool_name = "read_file",
-        .activity_kind = .read,
-    } });
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -6597,7 +6746,12 @@ test "completed tool group lets streamed assistant hard lines enter history" {
     defer held_source.deinit(alloc);
     const held = h.shell.stableTranscriptProjectionForFlow(held_source.bytes) orelse
         return error.TestExpectedStableTranscript;
-    try std.testing.expect(held.visual_offset > held.history_visual_offset);
+    if (active_first) {
+        try std.testing.expect(held.visual_offset > held.history_visual_offset);
+    } else {
+        try std.testing.expectEqual(held.visual_offset, held.history_visual_offset);
+        try std.testing.expect(h.last_frame.document_append_bytes > 0);
+    }
 
     _ = try h.shell.streamAssistantChunk(
         alloc,
@@ -6608,8 +6762,15 @@ test "completed tool group lets streamed assistant hard lines enter history" {
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
 
-    try std.testing.expectEqual(@as(u16, 0), h.last_frame.planned_scroll_rows);
-    try std.testing.expectEqual(@as(u16, 0), h.last_frame.committed_scroll_rows);
+    if (active_first) {
+        try std.testing.expectEqual(@as(u16, 0), h.last_frame.planned_scroll_rows);
+        try std.testing.expectEqual(@as(u16, 0), h.last_frame.committed_scroll_rows);
+    } else {
+        try std.testing.expect(h.last_frame.planned_scroll_rows > 0);
+        try std.testing.expect(h.last_frame.committed_scroll_rows > 0);
+        try std.testing.expect(h.last_frame.document_append_bytes > 0);
+        try std.testing.expect(h.last_frame.transcript_history_floor_respected);
+    }
 
     _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
         .id = active_id,
@@ -6621,7 +6782,9 @@ test "completed tool group lets streamed assistant hard lines enter history" {
 
     try std.testing.expect(h.last_frame.planned_scroll_rows > 0);
     try std.testing.expect(h.last_frame.committed_scroll_rows > 0);
-    try std.testing.expect(h.last_frame.document_append_bytes > 0);
+    // When the last call was active, the preceding frame already wrote the
+    // completed prefix. Only rows still on screen need to scroll now.
+    try std.testing.expectEqual(active_first, h.last_frame.document_append_bytes > 0);
     try std.testing.expect(h.last_frame.transcript_history_floor_respected);
     try std.testing.expectEqual(@as(u16, 0), h.last_frame.unplanned_scroll_rows);
 
@@ -13240,6 +13403,114 @@ test "compact tool rows survive the handoff from streamed input to execution" {
     try expectGridContains(&h, "Reading project instructions");
 }
 
+test "a second read shares the first row through preparation, execution and redraw" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 40, 80, 155 }) |cols| {
+        var h = try Harness.init(alloc, cols, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+        const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+        const calls = [_]CompactCall{
+            .{ .tool = "read_file", .kind = .read, .args = "{\"path\":\"one.md\"}", .progress = "● Preparing to read one.md", .summary = "Read one.md" },
+            .{ .tool = "grep_files", .kind = .read, .args = "{\"pattern\":\"needle\"}", .progress = "● Preparing to search needle", .summary = "Searched needle" },
+            .{ .tool = "read_file", .kind = .read, .args = "{\"path\":\"界é.md\"}", .progress = "● Preparing to read 界é.md", .summary = "Read 界é.md" },
+        };
+        const ids = [_][]const u8{ "read-1", "search", "read-2" };
+        for (calls, ids) |call, call_id| {
+            const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = call_id };
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .provisional = .{
+                .id = id,
+                .presentation_group_id = group,
+                .tool_name = call.tool,
+                .activity_kind = call.kind,
+                .arguments_json = call.args,
+            } });
+            if (!std.mem.eql(u8, call_id, "search")) _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.progress } });
+        }
+        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+        const read = try findRowContaining(&h, "├ Preparing to read one.md, 界é.md");
+        for (calls, ids) |call, call_id| {
+            const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = call_id };
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .presentation_group_id = group,
+                .reconciles_provisional_call_id = null,
+                .tool_name = call.tool,
+                .activity_kind = call.kind,
+                .arguments_json = call.args,
+            } });
+            try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+            if (std.mem.eql(u8, call_id, "search")) try expectGridContains(&h, "└ Preparing to search");
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = call.summary } } });
+            try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+            try std.testing.expectEqual(read, try findRowContaining(&h, "界é.md"));
+        }
+        try h.driveResize(64, 24, 4, true);
+        try h.driveResize(cols, 24, 4, true);
+        try expectGridContains(&h, "├ Read one.md, 界é.md");
+        try expectGridContains(&h, "└ Searched needle");
+    }
+}
+
+test "edits finishing in any order keep their line next to the read and count only finished changes" {
+    const alloc = std.testing.allocator;
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const ids = [_][]const u8{ "edit-1", "edit-2", "edit-3" };
+    const args = "{\"path\":\"界é.ts\"}";
+    const orders = [_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } };
+    for ([_]u16{ 44, 80, 156 }) |cols| for (orders) |order| {
+        var h = try Harness.init(alloc, cols, 16, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+        try applyCompletedReadForGroupFinalityResizeTest(&h, 1, "read", group);
+        for (ids) |call_id| {
+            const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = call_id };
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .provisional = .{
+                .id = id,
+                .presentation_group_id = group,
+                .tool_name = "edit_file",
+                .activity_kind = .edit,
+                .arguments_json = args,
+            } });
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Writing an edit for 界é.ts" } });
+            try expectEditFrame(&h, 0);
+        }
+        for (order, 0..) |i, done| {
+            errdefer std.debug.print("cols={d}, order={any}, done={d}\n", .{ cols, order, done });
+            const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = ids[i] };
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .presentation_group_id = group,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "edit_file",
+                .activity_kind = .edit,
+                .arguments_json = args,
+            } });
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Editing 界é.ts" } });
+            try expectEditFrame(&h, done);
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = "Edited 界é.ts +1/-1" } } });
+            try expectEditFrame(&h, done + 1);
+            try h.driveResize(if (done == 1) cols else 54, 19, 4, true);
+            try expectEditFrame(&h, done + 1);
+        }
+    };
+}
+
+fn expectEditFrame(h: *Harness, done: usize) !void {
+    try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(h, 3));
+    const grid = try captureTrimmedGrid(h, h.alloc);
+    defer h.alloc.free(grid);
+    errdefer std.debug.print("{s}\n", .{grid});
+    const read = try findRowContaining(h, "├ Read");
+    try std.testing.expectEqual(read + 1, try findRowContaining(h, "界é.ts"));
+    const counts = [_][]const u8{ "", "+1/-1", "+2/-2", "+3/-3" };
+    if (done > 0) try std.testing.expect(std.mem.find(u8, grid, counts[done]) != null);
+    if (done < 3) {
+        try std.testing.expect(std.mem.find(u8, grid, "└ Edited") == null);
+        try std.testing.expect(std.mem.find(u8, grid, "└ Writing") != null or std.mem.find(u8, grid, "└ Editing") != null);
+    } else try expectGridContains(h, "└ Edited 界é.ts +3/-3 · 3 edits");
+}
+
 test "compact tool rows keep the failed search beside the third and fourth matches" {
     for ([_]u16{ 40, 92, 160 }) |cols| {
         const search = CompactCall{ .tool = "grep_files", .kind = .read, .args = "{\"pattern\":\"界é\"}", .progress = "● Searching 界é", .summary = "Searched 界é" };
@@ -13402,6 +13673,67 @@ test "a store write that keeps the shown reply projects the group it closes as t
     _ = try paintCompactGroup(&h, 1);
     try expectGridContains(&h, "● Ran printf one ✓");
     try expectGridContains(&h, "The check passed.");
+}
+
+test "a repeated short command label never adds a child while its arguments arrive" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 44, 80, 155 }) |cols| {
+        var h = try Harness.init(alloc, cols, 79, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+        const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+        const first = types.ToolLifecycleId{ .turn_id = 1, .call_id = "first" };
+        const second = types.ToolLifecycleId{ .turn_id = 1, .call_id = "second" };
+        const prefix = "python3 -c 'print(1)' --input desktop/src/long-path-to-the-source/";
+        const a = prefix ++ "one.txt";
+        const b = prefix ++ "界é.txt";
+        const args = "{\"action\":\"run\",\"command\":\"" ++ b ++ "\"}";
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = first,
+            .presentation_group_id = group,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = "{\"action\":\"run\",\"command\":\"" ++ a ++ "\"}",
+        } });
+        try h.shell.setToolCommandMetadata(alloc, first, a, "Ran");
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = first, .outcome = .{ .kind = .completed, .summary = "Ran " ++ a } } });
+        try applyCompletedReadForGroupFinalityResizeTest(&h, 1, "read", group);
+        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+        const row = try findRowContaining(&h, "├ Ran python3");
+        for ([_]?[]const u8{ null, args }) |input| {
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .provisional = .{
+                .id = second,
+                .presentation_group_id = group,
+                .tool_name = "shell",
+                .activity_kind = .command,
+                .arguments_json = input,
+            } });
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = second, .text = "● Writing a command" } });
+            try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+            try std.testing.expectEqual(row, try findRowContaining(&h, "Writing a command"));
+            try std.testing.expectEqual(row + 1, try findRowContaining(&h, "└ Read fixed-point fixture"));
+        }
+        try expectGridContains(&h, "Writing a command: python3");
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = second,
+            .presentation_group_id = group,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = args,
+        } });
+        try h.shell.setToolCommandMetadata(alloc, second, b, "Ran");
+        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = second, .text = "● Running " ++ b } });
+        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+        try std.testing.expectEqual(row, try findRowContaining(&h, "├ Running python3 · 2 calls"));
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = second, .outcome = .{ .kind = .completed, .summary = "Ran " ++ b } } });
+        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+        try std.testing.expectEqual(row, try findRowContaining(&h, "├ Ran python3 · 2 calls"));
+        try h.driveResize(70, 22, 4, true);
+        try expectGridContains(&h, "└ Read fixed-point fixture");
+    }
 }
 
 test "compact tool rows join a plain progress command with an earlier running command before paint" {
@@ -15131,6 +15463,198 @@ test "a tall resumed transcript holds pending restore until its first frame comm
         try expectGridJoinedContains(&h, "were not delivered.");
         try expectGridContains(&h, "P2");
         try expectGridContains(&h, "P3");
+    }
+}
+
+test "a tall live tool group is measured in displayed rows, not tool calls" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 44, 14, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    for (0..20) |i| {
+        var buf: [16]u8 = undefined;
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = try std.mem.print(&buf, "read-{d}", .{i}) };
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .presentation_group_id = group,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "read_file",
+            .activity_kind = .read,
+            .arguments_json = "{\"path\":\"café界.txt\"}",
+        } });
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = "Read café界.txt" } } });
+    }
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+    var source = try h.shell.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), source.finality.tool_turn_floors.len);
+    try std.testing.expectEqual(@as(usize, 0), source.finality.tool_turn_floors[0].start_byte);
+}
+
+test "a tall live tool group never commits a streaming status to scrollback" {
+    try checkStreamingGroup(0);
+    try checkStreamingGroup(8);
+}
+
+fn checkStreamingGroup(completed: usize) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 85, 16, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(85, 16);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    _ = try h.shell.appendUserTurnOwned(alloc, .{ .text = try alloc.dupe(u8, "Update these files.") });
+    try fillFrame(&h, &screen, &input, &approval);
+    for (0..completed) |i| {
+        var name: [32]u8 = undefined;
+        var arg: [64]u8 = undefined;
+        var text: [64]u8 = undefined;
+        const path = try std.mem.print(&name, "item-{d:0>2}.txt", .{i});
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = path };
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .presentation_group_id = group,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "write_file",
+            .activity_kind = .write,
+            .arguments_json = try std.mem.print(&arg, "{{\"path\":\"{s}\"}}", .{path}),
+        } });
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = try std.mem.print(&text, "Wrote {s}", .{path}) } } });
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    var paths: [18]["file-00.txt".len]u8 = undefined;
+    var args: [18]["{\"path\":\"file-00.txt\"}".len]u8 = undefined;
+    for (&paths, &args, 0..) |*name, *arg, i| {
+        const path = try std.mem.print(name, "file-{d:0>2}.txt", .{i});
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = path };
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .provisional = .{
+            .id = id,
+            .presentation_group_id = group,
+            .tool_name = "write_file",
+            .activity_kind = .write,
+            .arguments_json = try std.mem.print(arg, "{{\"path\":\"{s}\"}}", .{path}),
+        } });
+        var text: [64]u8 = undefined;
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = try std.mem.print(&text, "● Writing {s}", .{path}) } });
+        try fillFrame(&h, &screen, &input, &approval);
+        try expectGridContains(&h, path);
+        try expectLiveWrites(&h, &screen, completed);
+        if (i > 0 and completed == 0) try expectGridContains(&h, "● Preparing");
+    }
+    try expectGridContains(&h, "Preparing 18 tool calls · showing last");
+    for (&paths, &args) |*name, *arg| {
+        const path = name[0..];
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = path };
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .presentation_group_id = group,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "write_file",
+            .activity_kind = .write,
+            .arguments_json = arg,
+        } });
+        var text: [64]u8 = undefined;
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = try std.mem.print(&text, "Wrote {s}", .{path}) } } });
+    }
+    for (0..4) |_| try fillFrame(&h, &screen, &input, &approval);
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
+    for (screen.rows.items) |line| {
+        try std.testing.expect(std.mem.find(u8, line, "Writing") == null);
+        try std.testing.expect(std.mem.find(u8, line, "Preparing") == null);
+    }
+    try expectGridContains(&h, "Wrote file-17.txt");
+}
+
+fn expectLiveWrites(h: *Harness, screen: *FillScrollback, count: usize) !void {
+    var rows = try screen.allRows(h.alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(h.alloc, &rows);
+    var next: usize = 0;
+    var follows_group = false;
+    for (rows.items) |row| {
+        const child = std.mem.startsWith(u8, row, "├") or std.mem.startsWith(u8, row, "└");
+        if (child and !follows_group) {
+            std.debug.print("{d} calls: orphan row {s}\n", .{ count, row });
+            return error.MissingToolHeader;
+        }
+        follows_group = std.mem.startsWith(u8, row, "●") or std.mem.startsWith(u8, row, "├");
+        if (std.mem.find(u8, row, "item-") == null) continue;
+        var name: [32]u8 = undefined;
+        const expected = try std.mem.print(&name, "item-{d:0>2}.txt", .{next});
+        if (std.mem.find(u8, row, expected) == null) {
+            std.debug.print("{d} calls: expected {s}, found {s}\n", .{ count, expected, row });
+            return error.MissingTranscriptRow;
+        }
+        next += 1;
+    }
+    try std.testing.expectEqual(count, next);
+}
+
+test "a tall live tool group releases its completed rows before the turn ends" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 44, 92, 136 }) |cols| {
+        var h = try Harness.init(alloc, cols, 14, 4);
+        defer h.deinit();
+        var screen = try FillScrollback.init(cols, 14);
+        defer screen.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        try h.shell.initViewport(&h.metrics, 1);
+        _ = try h.shell.appendUserTurnOwned(alloc, .{ .text = try alloc.dupe(u8, "Update these files.") });
+        try fillFrame(&h, &screen, &input, &approval);
+        const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+        for (0..24) |i| {
+            var name: [32]u8 = undefined;
+            var args: [64]u8 = undefined;
+            var text: [64]u8 = undefined;
+            const path = try std.mem.print(&name, "item-{d:0>2}.txt", .{i});
+            const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = path };
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .presentation_group_id = group,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "write_file",
+                .activity_kind = .write,
+                .arguments_json = try std.mem.print(&args, "{{\"path\":\"{s}\"}}", .{path}),
+            } });
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = try std.mem.print(&text, "● Writing {s}", .{path}) } });
+            // The wide terminal gets a whole burst in one frame, including
+            // the last call that has not finished yet.
+            const burst = cols == 136;
+            if (!burst or i == 23) try fillFrame(&h, &screen, &input, &approval);
+            if (!burst) try expectLiveWrites(&h, &screen, i + 1);
+            if (i == 23) {
+                var frames: usize = 0;
+                while (!try fillWritten(&h)) : (frames += 1) {
+                    try std.testing.expect(frames < 8);
+                    try fillFrame(&h, &screen, &input, &approval);
+                }
+                try expectGridContains(&h, "Writing item-23.txt");
+                try expectFillScrollbackIsStore(&h, &screen, &.{});
+                var live = try h.shell.prepareTranscriptSource(alloc, null);
+                defer live.deinit(alloc);
+                try std.testing.expectEqual(@as(usize, 1), live.finality.tool_turn_floors.len);
+                const floor = live.finality.tool_turn_floors[0].start_byte;
+                try std.testing.expect(std.mem.find(u8, live.bytes[0..floor], "item-00.txt") != null);
+                try std.testing.expect(std.mem.find(u8, live.bytes[floor..], "item-23.txt") != null);
+            }
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{
+                .kind = .completed,
+                .summary = try std.mem.print(&text, "Wrote {s}", .{path}),
+            } } });
+            if (!burst or i == 23) try fillFrame(&h, &screen, &input, &approval);
+            if (!burst) try expectLiveWrites(&h, &screen, i + 1);
+        }
+        try fillFrame(&h, &screen, &input, &approval);
+        try expectGridContains(&h, "Wrote item-23.txt");
+        try expectFillScrollbackIsStore(&h, &screen, &.{});
     }
 }
 

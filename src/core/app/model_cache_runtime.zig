@@ -131,12 +131,14 @@ const AppliedFetch = union(enum) {
                 boolLabel(ready.provenance.anonymous_fallback_used),
                 boolLabel(ready.provenance.fallback_failure != null),
             }),
-            .failed => |failed| diagnostics.recordModelCatalogEvent(true, .load, "outcome=failed category={s} status={d} retryable={s} anonymous_fallback={s} kept_previous_catalog={s}", .{
+            .failed => |failed| diagnostics.recordModelCatalogEvent(true, .load, "outcome=failed category={s} status={d} retryable={s} anonymous_fallback={s} kept_previous_catalog={s}{s}{s}", .{
                 @tagName(failed.outcome.failure.category),
                 if (failed.outcome.failure.http_status) |status| @backingInt(status) else 0,
                 boolLabel(failed.outcome.failure.retryable),
                 boolLabel(failed.outcome.anonymous_fallback_used),
                 boolLabel(failed.kept_previous),
+                if (failed.outcome.failure.cause != null) " err=" else "",
+                if (failed.outcome.failure.cause) |err| @errorName(err) else "",
             }),
         }
     }
@@ -2817,16 +2819,17 @@ test "model cache fetches with the stored token of a shared sign-in and never re
         try std.testing.expectEqualStrings("", catalog.sentToken(1));
         try std.testing.expect(runtime.outcome.loaded.?.anonymous_fallback_used);
     }
-    // Another team's stored login is never sent.
+    // Another team's sign-in is kept beside this team's login, which the
+    // fetch still reads: the other team's token is never sent.
     {
         try home.store("team-b-token", "team-b", stored_login_testing.far_future_ms);
         var runtime = Runtime.init(alloc, "/v1/models");
         defer runtime.deinit();
-        var catalog = SharedLoginCatalog{ .home = &home, .accepted = "launch-token" };
+        var catalog = SharedLoginCatalog{ .home = &home, .accepted = "revoked-token" };
         runtime.startWarmupWithSharedSignIn(catalog.provider(), access, .activity, sign_in);
         try waitForWarmup(&runtime);
         try std.testing.expectEqual(@as(usize, 1), catalog.calls);
-        try std.testing.expectEqualStrings("launch-token", catalog.sentToken(0));
+        try std.testing.expectEqualStrings("revoked-token", catalog.sentToken(0));
     }
 }
 
@@ -3813,6 +3816,30 @@ test "a launch effort waits for a catalog whose load is due or runs, and a reque
     runtime.state = .idle;
     runtime.fetch_in_flight = false;
     runtime.catalog_source = .network;
+}
+
+test "trace keeps the DNS error and category for a failed Gateway catalog load" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const alloc = std.testing.allocator;
+    const env = try TestEnv.install(alloc, "http://localhost:8080/private-path");
+    defer env.deinit();
+    var lookup = @import("../../gateway/stuck_lookup_testing.zig").StuckLookups.install();
+    defer lookup.deinit();
+    lookup.release();
+
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    const result = model_catalog.fetchWithPublicFallback(test_builtin_gateway.model_catalog_provider, alloc, .{
+        .access = authenticatedCatalogAccess("private-key", "team_private"),
+        .endpoint = "/v1/models",
+    });
+    try std.testing.expect(runtime.completeFetch(runtime.fetch_generation, result));
+
+    var events: [1]diagnostics.ModelCatalogEvent = undefined;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotFailedModelCatalogEvents(&events));
+    try std.testing.expectEqualStrings("load", events[0].name());
+    try std.testing.expectEqualStrings("outcome=failed category=transport status=0 retryable=false anonymous_fallback=false kept_previous_catalog=false err=UnknownHostName", events[0].detail());
 }
 
 test "model cache request resolution records lookup misses for the trace report" {

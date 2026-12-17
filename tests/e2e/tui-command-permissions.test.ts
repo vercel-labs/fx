@@ -22,6 +22,7 @@ import {
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { spawnFx } from "./fx-spawn";
@@ -915,11 +916,13 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForReplyAndTurnEnd("history feedback live complete", TIMEOUT);
 
       const scrollback = await activeSession.captureFullScrollback();
-      // The two commands share one row by their steps, which is the group's
-      // line, and the feedback comes after it.
-      const commandsRow = scrollback.indexOf("● Ran touch, printf");
-      expect(commandsRow).toBeGreaterThanOrEqual(0);
-      expect(scrollback.indexOf(feedback)).toBeGreaterThan(commandsRow);
+      const expectBatchBeforeFeedback = (text: string) => {
+        const lines = text.split("\n");
+        const batch = "● Ran touch, printf · 2 calls ✓";
+        expect(lines.filter((line) => /^[●├└] Ran /.test(line))).toEqual([batch]);
+        expect(lines.findIndex((line) => line.includes(feedback))).toBeGreaterThan(lines.indexOf(batch));
+      };
+      expectBatchBeforeFeedback(scrollback);
       const rawAnsiScrollback = await activeSession.captureFullScrollbackEscapes();
       expect(rawAnsiScrollback).toContain(feedback);
       expect(existsSync(join(root.workspace, "history-feedback-first.txt"))).toBe(true);
@@ -974,9 +977,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendKeys("Enter");
       await activeSession.waitForReplyAndTurnEnd("history feedback cli resume complete", TIMEOUT);
       const pickerScrollback = await activeSession.captureFullScrollback();
-      const pickerCommandsRow = pickerScrollback.indexOf("Ran touch, printf");
-      expect(pickerCommandsRow).toBeGreaterThanOrEqual(0);
-      expect(pickerScrollback.indexOf(feedback)).toBeGreaterThan(pickerCommandsRow);
+      expectBatchBeforeFeedback(pickerScrollback);
       await activeSession.sendText("Continue through interactive resume.");
       await activeSession.waitForText("history feedback picker resume complete", TIMEOUT);
       expect(pickerGateway.requests).toHaveLength(1);
@@ -1257,36 +1258,34 @@ describe("effect-aware command permissions", () => {
         { id: "fxc110-stream", command: "./fxc110-stream.sh" },
         { id: "fxc110-failed", command: "./fxc110-failed.sh" },
       ];
-      const gateway = startFakeGateway([
-        sse([
-          ...calls.map((call) => ({
-            type: "tool-input-start",
-            id: call.id,
-            toolName: "shell",
-          })),
-          {
-            type: "text-delta",
-            id: "fxc110-provider-bridge",
-            delta: "FXC110_PROVIDER_BRIDGE",
-          },
-          ...calls.map((call) => ({
-            type: "tool-call",
-            toolCallId: call.id,
-            toolName: "shell",
-            input: {
-              request: {
-                action: "run",
-                yield_time_ms: 30_000,
-                timeout_ms: 600_000,
-                command: call.command,
-              },
+      const batch = createHeldSseStream();
+      batch.sendRaw([
+        ...calls.map((call) => ({
+          type: "tool-input-start",
+          id: call.id,
+          toolName: "shell",
+        })),
+        {
+          type: "text-delta",
+          id: "fxc110-provider-bridge",
+          delta: "FXC110_PROVIDER_BRIDGE",
+        },
+        ...calls.map((call) => ({
+          type: "tool-call",
+          toolCallId: call.id,
+          toolName: "shell",
+          input: {
+            request: {
+              action: "run",
+              yield_time_ms: 30_000,
+              timeout_ms: 600_000,
+              command: call.command,
             },
-          })),
-          {
-            type: "finish",
-            finishReason: { unified: "tool-calls", raw: "tool-calls" },
           },
-        ]),
+        })),
+      ].map(sseData).join(""));
+      const gateway = startFakeGateway([
+        batch.response,
         finalText("FXC110_COMPLETE"),
       ]);
       const outputRows = [
@@ -1313,14 +1312,20 @@ describe("effect-aware command permissions", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the prepared command matrix.");
-      // The running command joins the row of the command that ran before it,
-      // so no row of its own shows first and then folds away.
-      const joinedRow = /Running \S*fxc110-fast\.sh, \S*fxc110-stream\.sh/;
-      await activeSession.waitForText(joinedRow, TIMEOUT);
-      await Bun.sleep(250);
+      try {
+        await activeSession.waitForText("● Writing 3 commands", TIMEOUT);
+        batch.sendRaw(sseData({
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        }) + sseData("[DONE]"));
+      } finally {
+        batch.close();
+      }
+      const runningRow = "● Running ./fxc110-fast.sh, ./fxc110-stream.sh · 2 calls";
+      await activeSession.waitForText(runningRow, TIMEOUT);
       const running = await activeSession.captureFullScrollback();
-      expect(running).toMatch(joinedRow);
-      expect(running).not.toContain("Running ./fxc110-stream.sh\n");
+      expect(running).toContain(runningRow);
+      expect(running).not.toContain("└ Writing a command");
       expectNoOutputRows(running);
 
       // The last command failed, so the group ends in ✗, and its row shows
@@ -1329,7 +1334,7 @@ describe("effect-aware command permissions", () => {
       const header = "● Ran commands ✗";
       await activeSession.waitForText(header, TIMEOUT);
       const completed = await activeSession.captureFullScrollback();
-      expect(completed).toMatch(/Exited 7 .* · FXC110_FAILED_STDERR/);
+      expect(completed).toContain("├ Ran ./fxc110-fast.sh, ./fxc110-stream.sh · 2 calls\n└ Exited 7 ./fxc110-failed.sh · FXC110_FAILED_STDERR");
       expect(completed).not.toContain("✗ exit 7");
       for (const script of scripts) expect(completed).toContain(script.name);
       expectNoOutputRows(completed);
@@ -1366,7 +1371,13 @@ describe("effect-aware command permissions", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.waitForText(header, TIMEOUT);
-      expectNoOutputRows(await activeSession.captureFullScrollback());
+      const resumedCompact = await activeSession.captureFullScrollback();
+      expect(resumedCompact).toContain([
+        header,
+        "├ Ran ./fxc110-fast.sh, ./fxc110-stream.sh · 2 calls",
+        "└ Exited 7 ./fxc110-failed.sh · FXC110_FAILED_STDERR",
+      ].join("\n"));
+      expectNoOutputRows(resumedCompact);
 
       await activeSession.sendKeys("C-o");
       await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
@@ -3739,6 +3750,53 @@ describe("effect-aware command permissions", () => {
         const problems = report.problems("network_call").map((problem) => problem.call);
         expect(problems, variant).toEqual([expect.objectContaining({ try: 1, recovered_on_try: 2 })]);
       }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace reads a request that steering replaced as replaced, not as a failed call",
+    async () => {
+      const root = createIsolatedRoot();
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const prompt = "Start the long answer.";
+      const steer = "STEER_NOW: answer this instead.";
+      // The first send streams a few words and holds; steering cancels it, and the turn goes on with the steering.
+      const held = heldFinalText();
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(prompt)) return finalText("title");
+        if (body.includes(steer)) return finalText("STEERED_ANSWER");
+        return held.response;
+      });
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" }),
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(prompt);
+      held.send("partial words ");
+      await activeSession.waitForText("partial", TIMEOUT);
+      await activeSession.sendText(steer);
+      await activeSession.waitForReplyAndTurnEnd("STEERED_ANSWER", TIMEOUT);
+      const report = await runTrace(activeSession, root.root);
+      await activeSession.kill();
+      activeSession = null;
+
+      const turnCalls = report.all("network_call").filter((call) => call.turn_id !== undefined);
+      expect(turnCalls.map((call) => [call.step_id, call.error, call.outcome])).toEqual([
+        [1, "Cancelled", "replaced_by_steering"],
+        [2, undefined, undefined],
+      ]);
+      const network = report.one("network");
+      expect(network).toMatchObject({ errors: 0, replaced: 1, kept_failures: 0 });
+      expect(network.session).toMatchObject({ errors: 0, replaced: 1 });
+      expect(report.all("failed_network_call")).toEqual([]);
+      expect(report.problems("network_call")).toEqual([]);
+      expect(report.all("network_turn").map((turn) => turn.errors)).toEqual([0]);
     },
     TIMEOUT * 2,
   );

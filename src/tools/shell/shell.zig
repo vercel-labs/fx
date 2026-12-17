@@ -12,6 +12,8 @@ const managed_execution = @import("../../core/execution/managed_execution.zig");
 const managed_contract = @import("../../core/execution/managed_execution_contract.zig");
 const quiet_notice = @import("../../core/execution/quiet_notice.zig");
 const mcp_call_bridge = @import("../../core/tool_bridge/tool_bridge.zig").bridge;
+const child_env = @import("../../core/child_env/child_env.zig");
+const experiments = @import("../../core/config/experiments.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const testing_threads = @import("../../core/shared/testing_threads.zig");
 const testing_pid = @import("../../core/shared/testing_pid.zig");
@@ -979,7 +981,7 @@ fn callRun(
         .authority = authority,
         .sandbox = placed_ctx.sandbox,
         .identity = ctx.program_identity,
-        .extra_environment = if (bridge_registration) |registration| registration.environment() else &.{},
+        .extra_environment = if (bridge_registration) |registration| registration.environment(bridgeTell()) else &.{},
         .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
         .max_output_bytes = ctx.max_command_output_bytes,
         .monitor_output = ctx.monitor_output,
@@ -1114,7 +1116,7 @@ fn bridgeEndNotice(registration: *const mcp_call_bridge.Registration) managed_ex
 /// Whether a command placed at `placement` can reach the bridge. Its socket
 /// is a path on this machine, so only a local command is registered. A remote
 /// or isolated one gets no access, and loses any it would inherit
-/// (`child_env.bridge_socket_name`). A tty run is always local.
+/// (`child_env.bridge_names`). A tty run is always local.
 fn bridgeServes(placement: command_environment.Placement) bool {
     return placement == .local;
 }
@@ -1149,16 +1151,22 @@ fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Regi
     };
 }
 
+/// The names a registered command's access goes under: `FX_SOCKET` and
+/// `FX_TOKEN` too while the `child_cooperation` experiment is on, as the
+/// command's other names of where it runs (`child_env.givenBridgeNames`).
+fn bridgeTell() child_env.Tell {
+    return .{ .identity = experiments.on(.child_cooperation) };
+}
+
 /// The bridge's variables for a terminal's shell (`StartRequest.environment`),
 /// written into `buffer`. Valid while `registration` is.
 fn terminalBridgeVariables(
     registration: *const mcp_call_bridge.Registration,
-    buffer: *[2]terminal_contracts.EnvironmentVariable,
+    buffer: *[child_env.bridge_variable_names.len]terminal_contracts.EnvironmentVariable,
 ) []const terminal_contracts.EnvironmentVariable {
-    const variables = registration.environment();
-    std.debug.assert(variables.len == buffer.len);
-    for (variables, buffer) |variable, *target| target.* = .{ .name = variable.name, .value = variable.value };
-    return buffer;
+    const variables = registration.environment(bridgeTell());
+    for (variables, buffer[0..variables.len]) |variable, *target| target.* = .{ .name = variable.name, .value = variable.value };
+    return buffer[0..variables.len];
 }
 
 fn terminalEndNotice(registration: *const mcp_call_bridge.Registration) terminal_contracts.EndNotice {
@@ -2119,7 +2127,7 @@ fn callTtyRun(
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var end_notice_attached = false;
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| if (!end_notice_attached) mcp_call_bridge.commandEnded(mcp_call_bridge.commandId(registration));
-    var bridge_variables: [2]terminal_contracts.EnvironmentVariable = undefined;
+    var bridge_variables: [child_env.bridge_variable_names.len]terminal_contracts.EnvironmentVariable = undefined;
     const request = terminal_contracts.ActionRequest{ .start = .{
         .cwd = cwd,
         .command = command,

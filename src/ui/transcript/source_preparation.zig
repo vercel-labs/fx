@@ -50,6 +50,7 @@ const ToolFinalityIdentity = struct {
     turn_id: u64,
     presentation_group_id: ?types.ToolPresentationGroupId,
     terminal: bool,
+    sealed: bool = false,
 };
 
 const ToolTurnNomination = struct {
@@ -138,6 +139,7 @@ fn collectFinalityNominations(
                 .turn_id = group.turn_id,
                 .presentation_group_id = group,
                 .terminal = group_terminality.get(group).?,
+                .sealed = detail.compact_sealed_group != null,
             }
         else if (detail.lifecycle_id) |lifecycle|
             .{
@@ -171,6 +173,9 @@ fn collectFinalityNominations(
         }
 
         if (tool_identity) |identity| {
+            // The lifecycle pin stays until turn cleanup. A sealed group still
+            // owns its pin, but no longer holds the live turn's first row.
+            if (identity.sealed) continue;
             const result = try turn_nominations.getOrPut(alloc, identity.turn_id);
             if (!result.found_existing) {
                 result.value_ptr.* = .{
@@ -214,6 +219,7 @@ fn collectFinalityNominations(
         }
         if (entry != .raw_bytes or entry.raw_bytes.class != .tool_status) continue;
         const identity = entry_tool_identities.get(entry_id) orelse continue;
+        if (identity.sealed) continue;
         const turn = turn_nominations.get(identity.turn_id).?;
         if (turn.selected_entry_id != entry_id) continue;
         // A later assistant entry closes a concrete group once all of its
@@ -591,7 +597,7 @@ pub fn prepareTranscriptSource(
     alloc: Allocator,
     tracked_entry_id: ?u32,
 ) !TranscriptPreparationSource {
-    return prepareTranscriptSourceInternal(self, alloc, tracked_entry_id, null, null, null) catch |err| switch (err) {
+    return prepareTranscriptSourceInternal(self, alloc, tracked_entry_id, null, null, false, null) catch |err| switch (err) {
         error.InputPending => unreachable,
         else => |other| return other,
     };
@@ -599,7 +605,7 @@ pub fn prepareTranscriptSource(
 
 /// Retention needs entry identity even when diagnostic observation is disabled.
 pub fn prepareRetentionSource(self: anytype, alloc: Allocator) !TranscriptPreparationSource {
-    var source = try prepareTranscriptSourceInternal(self, alloc, null, null, null, null);
+    var source = try prepareTranscriptSourceInternal(self, alloc, null, null, null, false, null);
     errdefer source.deinit(alloc);
     try source.ensureLineIndex(alloc);
     return source;
@@ -1102,7 +1108,7 @@ pub fn prepareTranscriptSourceWithFocusedEntry(
     alloc: Allocator,
     focused_entry_id: u32,
 ) !TranscriptPreparationSource {
-    return prepareTranscriptSourceInternal(self, alloc, focused_entry_id, focused_entry_id, null, null) catch |err| switch (err) {
+    return prepareTranscriptSourceInternal(self, alloc, focused_entry_id, focused_entry_id, null, false, null) catch |err| switch (err) {
         error.InputPending => unreachable,
         else => |other| return other,
     };
@@ -1113,7 +1119,21 @@ pub fn prepareTranscriptSourceOmittingEntry(
     alloc: Allocator,
     omitted_entry_id: u32,
 ) !TranscriptPreparationSource {
-    return prepareTranscriptSourceInternal(self, alloc, null, null, omitted_entry_id, null) catch |err| switch (err) {
+    return prepareTranscriptSourceInternal(self, alloc, null, null, omitted_entry_id, false, null) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
+}
+
+/// Prepares the compact transcript while omitting `omitted_entry_id` from its
+/// tool group projection too (reusing the memo prefix before that group
+/// without mutating the normal screen's memo).
+pub fn prepareTranscriptSourceOmittingToolGroupEntry(
+    self: anytype,
+    alloc: Allocator,
+    omitted_entry_id: u32,
+) !TranscriptPreparationSource {
+    return prepareTranscriptSourceInternal(self, alloc, null, null, omitted_entry_id, true, null) catch |err| switch (err) {
         error.InputPending => unreachable,
         else => |other| return other,
     };
@@ -1133,6 +1153,7 @@ pub fn prepareTranscriptSourceInterruptible(
         tracked_entry_id,
         focused_entry_id,
         omitted_entry_id,
+        false,
         checkpoint,
     );
 }
@@ -1277,6 +1298,7 @@ fn prepareTranscriptSourceInternal(
     tracked_entry_id: ?u32,
     focused_entry_id: ?u32,
     omitted_entry_id: ?u32,
+    omit_from_tool_groups: bool,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !TranscriptPreparationSource {
     var bytes: []u8 = &.{};
@@ -1304,7 +1326,21 @@ fn prepareTranscriptSourceInternal(
     var projection: ?TakenProjection = null;
     defer if (projection) |*value| value.deinit(alloc);
     if (self.notebook.entries.items.len > 0 and self.layout.cols > 0) {
-        projection = try takeProjection(self, alloc, focused_entry_id, checkpoint);
+        projection = if (omit_from_tool_groups and omitted_entry_id != null)
+            try takeProjectionOmittingEntryFromMemo(self, alloc, focused_entry_id, omitted_entry_id.?, checkpoint)
+        else
+            try takeProjection(self, alloc, focused_entry_id, checkpoint);
+        if (comptime @hasDecl(@TypeOf(self.*), "sealFullToolGroup")) {
+            if (focused_entry_id == null and omitted_entry_id == null) {
+                if (liveToolRows(self)) |capacity| {
+                    if (self.sealFullToolGroup(projection.?.actions(), capacity)) {
+                        projection.?.deinit(alloc);
+                        projection = null;
+                        projection = try takeProjection(self, alloc, null, checkpoint);
+                    }
+                }
+            }
+        }
     }
     const entry_actions: []const transcript_blocks.EntryRenderAction = if (projection) |*value| value.actions() else &.{};
 
@@ -1815,7 +1851,7 @@ fn buildCompactTranscriptProjectionInterruptible(
         focused_entry_id,
         collapseToolCalls(self),
         transcript_store.replyFollows(self),
-        projectionStyle(),
+        projectionStyle(self),
         self.command_output_render.styles,
         checkpoint,
     );
@@ -1952,6 +1988,123 @@ const TakenProjection = struct {
 /// (`derived/floors.zig`). The runtime keeps what it projected as its memo; a
 /// mutation shadow keeps its own copy and leaves its source's memo as it
 /// was. A shell with no memo, such as a test's fake, projects every entry.
+fn buildCompactTranscriptProjectionOmittingInterruptible(
+    self: anytype,
+    alloc: Allocator,
+    command_overrides: *const CommandOutputOverrides,
+    focused_entry_id: ?u32,
+    omitted_entry_id: ?u32,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !tool_group_projection.Projection {
+    if (builtin.is_test) {
+        projection_builds_for_test += 1;
+        projection_entries_built_for_test += self.notebook.entries.items.len;
+    }
+    var projection = try tool_group_projection.buildStyledFocusedOmittingInterruptible(
+        alloc,
+        self.notebook.entries.items,
+        self.notebook.tool_details.items,
+        self.layout.cols,
+        focused_entry_id,
+        omitted_entry_id,
+        collapseToolCalls(self),
+        transcript_store.replyFollows(self),
+        projectionStyle(self),
+        self.command_output_render.styles,
+        checkpoint,
+    );
+    errdefer projection.deinit(alloc);
+
+    applyCommandOutputOverrides(
+        projection.entry_actions.items,
+        command_overrides,
+    );
+    return projection;
+}
+
+fn takeProjectionOmittingEntryFromMemo(
+    self: anytype,
+    alloc: Allocator,
+    focused_entry_id: ?u32,
+    omitted_entry_id: u32,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !TakenProjection {
+    const entries = self.notebook.entries.items;
+    if (comptime !@hasDecl(@TypeOf(self.*), "borrowedDerived")) {
+        var overrides = try buildCommandOutputOverridesInterruptible(self, alloc, checkpoint);
+        errdefer overrides.deinit(alloc);
+        const projection = try buildCompactTranscriptProjectionOmittingInterruptible(
+            self,
+            alloc,
+            &overrides,
+            focused_entry_id,
+            omitted_entry_id,
+            checkpoint,
+        );
+        return .{ .own = projection, .full_overrides = overrides };
+    }
+    const omitted_idx = entryIndex(entries, omitted_entry_id) orelse {
+        return takeProjection(self, alloc, focused_entry_id, checkpoint);
+    };
+    const source = self.borrowedDerived();
+    const memo = &source.memo;
+    const key = projectionKey(self);
+    const covered = memo.covered(alloc, key, entries);
+    const focus = entryIndex(entries, focused_entry_id);
+    var floors = source.currentFloors();
+    floors.merge(self.notebook.derived.currentFloors());
+    floors.note(omitted_idx);
+    const plan = derived.plan(.{
+        .floors = floors,
+        .covered = covered,
+        .count = entries.len,
+        .boundary = frozen_prefix.boundary(entries),
+        .focus = focus,
+        .kept_focus = if (covered > 0) memo.focus else null,
+        .appended_output_only = false,
+    });
+    const from = switch (plan) {
+        .reuse, .overrides_from => omitted_idx,
+        .rebuild_from => |index| index,
+    };
+    const start = try tool_group_projection.incrementalRebuildStart(
+        alloc,
+        entries,
+        self.notebook.tool_details.items,
+        from,
+        checkpoint,
+    ) orelse from;
+
+    if (builtin.is_test) {
+        projection_builds_for_test += 1;
+        projection_entries_built_for_test += entries.len - start;
+    }
+    var suffix = try tool_group_projection.buildStyledFocusedOmittingInterruptible(
+        alloc,
+        entries[start..],
+        self.notebook.tool_details.items,
+        self.layout.cols,
+        focused_entry_id,
+        omitted_entry_id,
+        collapseToolCalls(self),
+        transcript_store.replyFollows(self),
+        projectionStyle(self),
+        self.command_output_render.styles,
+        checkpoint,
+    );
+    defer suffix.deinit(alloc);
+
+    const overrides_start = reusableOverridesEnd(memo, entries, start, @min(floors.lowest(), covered));
+    var overrides = try commandOutputOverridesFrom(self, alloc, overrides_start, .render, checkpoint);
+    defer derived.freeOverrides(alloc, &overrides);
+
+    applyOverrides(&suffix, start, memo.overrides.items, overrides_start);
+    applyOverrides(&suffix, start, overrides.items, entries.len);
+    var taken: TakenProjection = .{ .own = try memo.borrowBefore(alloc, start, &suffix) };
+    std.mem.swap(std.ArrayList(derived.Override), &taken.own_overrides, &overrides);
+    return taken;
+}
+
 fn takeProjection(
     self: anytype,
     alloc: Allocator,
@@ -2024,7 +2177,7 @@ fn takeProjectionFromMemo(
         focused_entry_id,
         collapseToolCalls(self),
         transcript_store.replyFollows(self),
-        projectionStyle(),
+        projectionStyle(self),
         self.command_output_render.styles,
         checkpoint,
     );
@@ -2105,8 +2258,19 @@ fn entryIndex(entries: []const transcript_blocks.TranscriptEntry, entry_id: ?u32
     return null;
 }
 
-fn projectionStyle() tool_group_projection.SummaryStyle {
+pub fn liveToolRows(self: anytype) ?u16 {
+    if (comptime !@hasField(@TypeOf(self.*), "tail_preview_max_rows")) return null;
+    const last = self.notebook.tool_details.getLastOrNull() orelse return null;
+    const group = last.presentation_group_id orelse return null;
+    if (last.origin != .live or group.turn_id <= self.finalizedToolTurnWatermark()) return null;
+    const capacity = self.tail_preview_max_rows orelse return null;
+    // The quiet footer also leaves a blank line after a tool block.
+    return @min(capacity, self.layout.content_bottom);
+}
+
+fn projectionStyle(self: anytype) tool_group_projection.SummaryStyle {
     return .{
+        .live_rows = liveToolRows(self),
         .marker_style = user_message_card.promptMarkerStyle(),
         .text_style = ui_render.statusline_style,
         .reset_style = "\x1b[0m",
@@ -2120,7 +2284,7 @@ fn projectionKey(self: anytype) derived.Key {
     var hasher = std.hash.Wyhash.init(0);
     std.hash.autoHashStrat(&hasher, self.command_output_render.styles, .Deep);
     std.hash.autoHashStrat(&hasher, shared_theme.current(), .Deep);
-    std.hash.autoHashStrat(&hasher, projectionStyle(), .Deep);
+    std.hash.autoHashStrat(&hasher, projectionStyle(self), .Deep);
     std.hash.autoHash(&hasher, user_message_card.stylesGeneration());
     for ([_][]const u8{ ui_render.reset_style, ui_render.diff_added_marker_style, ui_render.diff_removed_marker_style }) |style| {
         hasher.update(style);

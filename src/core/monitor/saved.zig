@@ -453,7 +453,7 @@ pub fn loadStatus(alloc: Allocator, home: []const u8, session_id: []const u8) Lo
         return .{ .unreadable = err };
     };
     defer file.close(io_mod.getIo());
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_file_bytes) catch |err| {
+    const bytes = io_mod.readFileToEnd(alloc, &file, max_file_bytes + 1) catch |err| {
         debug_trace.logf("monitor", "event=record_unreadable err={s}", .{@errorName(err)});
         return .{ .unreadable = err };
     };
@@ -1079,6 +1079,31 @@ test "a saved record is loaded, then cleared when the monitors end" {
     try std.testing.expect(load(alloc, home, "abc123") == null);
     // Clearing what is gone is fine.
     clear(alloc, home, "abc123");
+}
+
+test "a record of exactly max_file_bytes is loaded, and one byte more is not" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try save(alloc, home, "abc123", 3, &.{.{ .id = "mon-2", .label = "ci", .command = "true" }});
+    const path = try recordPath(alloc, home, "abc123");
+    defer alloc.free(path);
+    const saved = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), path, alloc, .limited(max_file_bytes));
+    defer alloc.free(saved);
+    const text = try alloc.alloc(u8, max_file_bytes + 1);
+    defer alloc.free(text);
+    @memcpy(text[0..saved.len], saved);
+    @memset(text[saved.len..], ' ');
+
+    try io_mod.writeFileAtomic(alloc, path, text[0..max_file_bytes]);
+    var loaded = load(alloc, home, "abc123") orelse return error.TestUnexpectedResult;
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("mon-2", loaded.entries[0].id);
+
+    try io_mod.writeFileAtomic(alloc, path, text);
+    try std.testing.expect(load(alloc, home, "abc123") == null);
 }
 
 test "a monitor record reads on fuzzed bytes and what it saves reads back" {

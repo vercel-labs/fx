@@ -11898,6 +11898,122 @@ test "authoritative lifecycle can place a provisional row after the latest trans
     try std.testing.expect(notice_index < completed_index);
 }
 
+test "model call full-only notice sits after prose and before early pending local tool rows" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(100, 24, 20),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Checking the folder.\n");
+    const call_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "run_1" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = call_id,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf alpha\"}",
+    } });
+    try runtime.writeNotice(alloc, &metrics, .{
+        .topic = "model call",
+        .tone = .neutral,
+        .body = "gpt-5 · 0.0 s · in 120 · out 18 · gen_test_1",
+        .visibility = .full_only,
+    }, true);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = call_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf alpha\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = call_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf alpha" },
+    } });
+
+    const entries = runtime.notebook.entries.items;
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
+    try std.testing.expect(entries[0] == .assistant_turn);
+    try std.testing.expect(entries[1] == .semantic_notice);
+    try std.testing.expectEqual(RawEntryClass.tool_status, entries[2].raw_bytes.class);
+
+    var projection = try runtime.buildFullTranscriptProjection(alloc, null);
+    defer projection.deinit(alloc);
+    const full = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        alloc,
+        &projection,
+        null,
+        runtime.layout.cols,
+        40,
+        0,
+        null,
+    );
+    defer alloc.free(full);
+    const plain = try plainTextForTest(alloc, full);
+    defer alloc.free(plain);
+    const prose_index = std.mem.find(u8, plain, "Checking the folder.").?;
+    const call_index = std.mem.find(u8, plain, "gen_test_1").?;
+    const tool_index = std.mem.find(u8, plain, "Ran printf alpha").?;
+    try std.testing.expect(prose_index < call_index);
+    try std.testing.expect(call_index < tool_index);
+    // The model call line attaches directly below the prose with no blank line.
+    try std.testing.expect(std.mem.find(u8, plain[prose_index..call_index], "\n\n") == null);
+}
+
+test "early provisional tool started before streamed prose repositions after that prose on authoritative start" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(100, 24, 20),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+
+    const first_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "command_1" };
+    const second_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "command_2" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = first_id,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = null,
+    } });
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "DIRECT_NO_NOTICE_STREAM_TEXT\n");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = second_id,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo second\"}",
+    } });
+    try runtime.writeNotice(alloc, &metrics, .{
+        .topic = "model call",
+        .tone = .neutral,
+        .body = "gpt-5 · 0.0 s · in 50 · out 5 · gen_test_2",
+        .visibility = .full_only,
+    }, true);
+
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = first_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = first_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran pwd" },
+    } });
+
+    const entries = runtime.notebook.entries.items;
+    try std.testing.expectEqual(@as(usize, 4), entries.len);
+    try std.testing.expect(entries[0] == .assistant_turn);
+    try std.testing.expect(entries[1] == .semantic_notice);
+    try std.testing.expectEqual(RawEntryClass.tool_status, entries[2].raw_bytes.class);
+    try std.testing.expect(std.mem.find(u8, entries[2].raw_bytes.bytes, "Ran pwd") != null);
+    try std.testing.expectEqual(RawEntryClass.tool_status, entries[3].raw_bytes.class);
+}
+
 fn plainTextForTest(alloc: std.mem.Allocator, styled: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -12488,6 +12604,108 @@ test "a nameless late streamed start on a cancelled row is traced as ignored" {
     defer alloc.free(trace);
     errdefer std.debug.print("trace:\n{s}\n", .{trace});
     try std.testing.expect(std.mem.find(u8, trace, "late lifecycle event ignored turn_id=1 kind=provisional") != null);
+}
+
+test "a command's status shows after its row's own line, dim and cut to the width, and an empty one, a new line of the row's own, and the call's end each take it away" {
+    const alloc = std.testing.allocator;
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+    const call = lifecycleId(1, "shell-1");
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = call,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"make release\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = call, .text = "● Running make release" } });
+    const entry_id = runtime.toolActivityRecord(call).?.entry_id;
+    const own = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+    defer alloc.free(own);
+    const own_line = std.mem.trimEnd(u8, own, "\n");
+    const with = struct {
+        fn status(a: Allocator, line: []const u8, text: []const u8) ![]u8 {
+            return std.mem.concat(a, u8, &.{ line, ui_render.dim_style, " \u{00b7} ", text, ui_render.reset_style, "\n" });
+        }
+    };
+
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "linking 3/7" } });
+    const first = try with.status(alloc, own_line, "linking 3/7");
+    defer alloc.free(first);
+    try std.testing.expectEqualStrings(first, rawEntryBytesForTest(&runtime, entry_id));
+    // The newest wins, after the row's own line, not after the last status.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "linking 4/7" } });
+    const newer = try with.status(alloc, own_line, "linking 4/7");
+    defer alloc.free(newer);
+    try std.testing.expectEqualStrings(newer, rawEntryBytesForTest(&runtime, entry_id));
+    // A long one is cut so the line fits the transcript's width.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = text_utils.repeat("x", 200) } });
+    const cut = rawEntryBytesForTest(&runtime, entry_id);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "\u{2026}\x1b[0m\n"));
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(std.mem.trimEnd(u8, cut, "\n")) <= runtime.transcriptWrapCols());
+    // Empty shows the row's own line alone again.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "" } });
+    try std.testing.expectEqualStrings(own, rawEntryBytesForTest(&runtime, entry_id));
+
+    // A new line of the row's own replaces the status, and the next one shows after it.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "linking 5/7" } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = call, .text = "● Running make release again" } });
+    const again = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+    defer alloc.free(again);
+    try std.testing.expect(std.mem.find(u8, again, "linking") == null);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "linking 6/7" } });
+    const after_again = try with.status(alloc, std.mem.trimEnd(u8, again, "\n"), "linking 6/7");
+    defer alloc.free(after_again);
+    try std.testing.expectEqualStrings(after_again, rawEntryBytesForTest(&runtime, entry_id));
+
+    // The call's end shows its end, and a late status changes nothing.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = call,
+        .outcome = .{ .kind = .completed, .summary = "Ran make release" },
+        .result = "built",
+    } });
+    const ended = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+    defer alloc.free(ended);
+    try std.testing.expect(std.mem.find(u8, ended, "linking") == null);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "late" } });
+    try std.testing.expectEqualStrings(ended, rawEntryBytesForTest(&runtime, entry_id));
+    // A status for a call with no row shows nothing and fails nothing.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = lifecycleId(1, "no-such-call"), .text = "lost" } });
+}
+
+test "a call's start takes a command's status away from its streamed row, and the next status shows after the start's line" {
+    const alloc = std.testing.allocator;
+    // The start names the streamed call itself, or the streamed call it
+    // takes over under a new id.
+    for ([_]?[]const u8{ null, "streamed" }) |reconciles| {
+        var runtime = lifecycleTestRuntime();
+        defer runtime.deinit(alloc);
+        const streamed = lifecycleId(1, "streamed");
+        const call = if (reconciles == null) streamed else lifecycleId(1, "shell-1");
+        _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+            .id = streamed,
+            .tool_name = "shell",
+            .activity_kind = .command,
+        } });
+        _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = streamed, .text = "early" } });
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = call,
+            .reconciles_provisional_call_id = reconciles,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = "{\"action\":\"run\",\"command\":\"make release\"}",
+        } });
+        const entry_id = runtime.toolActivityRecord(call).?.entry_id;
+        const started = try alloc.dupe(u8, rawEntryBytesForTest(&runtime, entry_id));
+        defer alloc.free(started);
+        errdefer std.debug.print("reconciles={?s} started={s}\n", .{ reconciles, started });
+        try std.testing.expect(std.mem.find(u8, started, "early") == null);
+
+        _ = try runtime.applyToolLifecycle(alloc, .{ .command_status = .{ .id = call, .text = "linking 3/7" } });
+        const expected = try std.mem.concat(alloc, u8, &.{ std.mem.trimEnd(u8, started, "\n"), ui_render.dim_style, " \u{00b7} linking 3/7", ui_render.reset_style, "\n" });
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, rawEntryBytesForTest(&runtime, entry_id));
+    }
 }
 
 test "late starts and progress leave a row the cancel key showed cancelled as it is" {
@@ -13434,6 +13652,14 @@ test "streaming assistant finality keeps soft wraps of a partial hard line mutab
 }
 
 test "finality floor holds unfenced tool turn across quiet ticks and settles after the fence" {
+    try expectUnfencedToolGroup(true);
+}
+
+test "a tall live tool group with all results releases on the first paint and not again" {
+    try expectUnfencedToolGroup(false);
+}
+
+fn expectUnfencedToolGroup(first_running: bool) !void {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(60, 10, 4),
@@ -13463,6 +13689,7 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
             .tool_name = "read_file",
             .activity_kind = .read,
         } });
+        if (first_running and index == 0) continue;
         _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
             .id = id,
             .outcome = .{ .kind = .completed, .summary = "Read one file" },
@@ -13471,6 +13698,7 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
     try runtime.finishLifecycleBatch(alloc);
     try std.testing.expectEqual(@as(u64, 0), runtime.finalizedToolTurnWatermark());
 
+    if (!first_running) runtime.tail_preview_max_rows = runtime.layout.content_bottom;
     var live_source = try runtime.prepareTranscriptSource(alloc, null);
     defer live_source.deinit(alloc);
     var live_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &live_source);
@@ -13478,16 +13706,27 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
     try commitPreparedForTest(&runtime, alloc, &live_source, &live_prepared);
 
     const held = runtime.transcript_commit_state.stable;
-    try std.testing.expect(held.visual_offset > held.history_visual_offset);
+    if (first_running) {
+        try std.testing.expect(held.visual_offset > held.history_visual_offset);
+    } else {
+        try std.testing.expect(held.visual_offset > 0);
+        try std.testing.expectEqual(held.visual_offset, held.history_visual_offset);
+    }
 
-    // Quiet ticks over the unchanged flow release nothing: byte stability
-    // is not finality while the turn is unfenced.
+    // A quiet tick must neither replay finished rows nor release an active call.
     var quiet_source = try runtime.prepareTranscriptSource(alloc, null);
     defer quiet_source.deinit(alloc);
     var quiet_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &quiet_source);
     defer quiet_prepared.deinit(alloc);
     const quiet_facts = runtime.planTranscriptScroll(&quiet_prepared);
     try std.testing.expect(quiet_facts.source_compatible);
+    if (!first_running) {
+        try std.testing.expectEqual(@as(u32, 0), quiet_facts.semantic_rows);
+        try std.testing.expect(!quiet_facts.finality_hold);
+        try commitPreparedForTest(&runtime, alloc, &quiet_source, &quiet_prepared);
+        try std.testing.expectEqual(held.visual_offset, runtime.transcript_commit_state.stable.history_visual_offset);
+        return;
+    }
     try std.testing.expectEqual(@as(u32, 0), quiet_facts.semantic_rows);
     try std.testing.expect(quiet_facts.finality_hold);
 
@@ -13517,6 +13756,10 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
     // The fence and the final mutation arrive in one batch: the first
     // post-fence frame is byte-incompatible and must hold (zero release),
     // re-anchoring on the final flow.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = .{ .turn_id = 2, .call_id = "t2-call-00" },
+        .outcome = .{ .kind = .completed, .summary = "Read one file" },
+    } });
     _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{
         .turn_id = 2,
         .outcome = .completed,
@@ -15681,4 +15924,112 @@ test "the first frame after a commit lends the source prepared before it" {
     try std.testing.expectEqual(prepared.welcome_cut_line, after.welcome_cut_line);
     try std.testing.expectEqual(prepared.welcome_boundary, after.welcome_boundary);
     try std.testing.expectEqualSlices(usize, prepared.hard_line_starts, after.hard_line_starts);
+}
+
+test "omitting a pending file tool hides only the reviewed call and preserves normal memo and in-place completion" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(80, 24, 20),
+        .owned_top_row = 1,
+        .file_link_root = "/workspace",
+    };
+    defer runtime.deinit(alloc);
+
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "┃ Update notes\n", .unknown_raw);
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = .{ .turn_id = 1, .call_id = "w1" },
+        .presentation_group_id = group_id,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+        .arguments_json = "{\"path\":\"./dir/alpha.txt\",\"content\":\"one\\n\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{
+        .id = .{ .turn_id = 1, .call_id = "w1" },
+        .text = "Writing ./dir/alpha.txt",
+    } });
+    // Normalized relative and exact workspace-root absolute paths match;
+    // different paths or bare basename suffixes never fall back or false-match.
+    const w1_id = runtime.pendingFileToolEntryId(alloc, "write_file", "dir/alpha.txt") orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(w1_id, runtime.pendingFileToolEntryId(alloc, "write_file", "/workspace/dir/alpha.txt").?);
+    try std.testing.expectEqual(@as(?u32, null), runtime.pendingFileToolEntryId(alloc, "write_file", "alpha.txt"));
+    try std.testing.expectEqual(@as(?u32, null), runtime.pendingFileToolEntryId(alloc, "write_file", "other/alpha.txt"));
+    try std.testing.expectEqual(@as(?u32, null), runtime.pendingFileToolEntryId(alloc, "edit_file", "dir/alpha.txt"));
+
+    // Before approval opens, the normal transcript shows the early pending row.
+    {
+        var normal = try runtime.cachedTranscriptSource(alloc);
+        defer normal.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, normal.bytes, "Writing ") != null);
+    }
+
+    // While file approval owns the screen, omitting w1 leaves the prompt without
+    // the pending row and caches the shared source across repeated repaints.
+    {
+        var first = try runtime.cachedTranscriptSourceOmittingEntry(alloc, w1_id);
+        defer first.deinit(alloc);
+        var second = try runtime.cachedTranscriptSourceOmittingEntry(alloc, w1_id);
+        defer second.deinit(alloc);
+        try std.testing.expectEqual(first.bytes.ptr, second.bytes.ptr);
+        try std.testing.expect(std.mem.find(u8, first.bytes, "Update notes") != null);
+        try std.testing.expect(std.mem.find(u8, first.bytes, "Writing ") == null);
+    }
+
+    // Adding another call in the same presentation group keeps that call visible when w1 is omitted.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = .{ .turn_id = 1, .call_id = "w2" },
+        .presentation_group_id = group_id,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+        .arguments_json = "{\"path\":\"beta.txt\",\"content\":\"two\\n\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{
+        .id = .{ .turn_id = 1, .call_id = "w2" },
+        .text = "Writing beta.txt",
+    } });
+    try std.testing.expectEqual(w1_id, runtime.pendingFileToolEntryId(alloc, "write_file", "dir/alpha.txt").?);
+    const w2_id = runtime.pendingFileToolEntryId(alloc, "write_file", "beta.txt") orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(w1_id != w2_id);
+
+    {
+        var review_ctx = try runtime.cachedTranscriptSourceOmittingEntry(alloc, w1_id);
+        defer review_ctx.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, review_ctx.bytes, "Writing ") != null);
+        try std.testing.expect(std.mem.find(u8, review_ctx.bytes, "alpha.txt") == null);
+        try std.testing.expect(std.mem.find(u8, review_ctx.bytes, "beta.txt") != null);
+    }
+
+    // Normal memo and cache still project both pending rows cleanly after the omitted render.
+    {
+        var normal = try runtime.cachedTranscriptSource(alloc);
+        defer normal.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, normal.bytes, "alpha.txt") != null);
+        try std.testing.expect(std.mem.find(u8, normal.bytes, "beta.txt") != null);
+    }
+
+    // Completing w1 replaces its pending row in place with no duplicate rows.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "w1" },
+        .presentation_group_id = group_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+        .arguments_json = "{\"path\":\"./dir/alpha.txt\",\"content\":\"one\\n\"}",
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = .{ .turn_id = 1, .call_id = "w1" },
+        .outcome = .{ .kind = .completed, .summary = "Wrote dir/alpha.txt +1 -0" },
+    } });
+    {
+        var settled = try runtime.cachedTranscriptSource(alloc);
+        defer settled.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, settled.bytes, "Writing ./dir/alpha.txt") == null);
+        try std.testing.expect(std.mem.find(u8, settled.bytes, "alpha.txt") != null);
+        try std.testing.expect(std.mem.find(u8, settled.bytes, "Writing beta.txt") != null);
+    }
+    try std.testing.expectEqual(@as(?u32, null), runtime.pendingFileToolEntryId(alloc, "write_file", "dir/alpha.txt"));
+    try std.testing.expectEqual(w2_id, runtime.pendingFileToolEntryId(alloc, "write_file", "beta.txt").?);
 }

@@ -15,6 +15,8 @@ const agent_stream_provider = @import("../agent/stream_provider.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const auth_transition = @import("../auth/auth_transition.zig");
+const oauth_session = @import("../auth/oauth_session.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -547,6 +549,8 @@ pub fn Bindings(comptime App: type) type {
                 .push_event = agentPushEvent,
                 .push_text = agentPushText,
                 .push_tool_lifecycle = agentPushToolLifecycle,
+                .early_tool_request_notices = true,
+                .pending_tool_headers = true,
                 .push_diff_block = agentPushDiffBlock,
                 .push_system_notice = agentPushSystemNotice,
                 .push_turn_failure_notice = agentPushTurnFailureNotice,
@@ -595,6 +599,7 @@ pub fn Bindings(comptime App: type) type {
                 .format_tool_execution_error = agentFormatToolExecutionError,
                 .record_tool_call_rejected = agentRecordToolCallRejected,
                 .record_tool_call_failed = agentRecordToolCallFailed,
+                .note_steering_replaced_request = agentNoteSteeringReplacedRequest,
                 .report_usage = agentReportUsage,
                 .report_inner_tool_usage = agentReportInnerToolUsage,
                 .diff_marker_styles = .{
@@ -664,7 +669,17 @@ pub fn Bindings(comptime App: type) type {
                 mode,
                 expected_account_id,
                 rejected_token,
-            )) orelse return null;
+            )) orelse {
+                // This process's key holds no login, or still the one the
+                // provider refused; another key's login, such as one saved
+                // before its team is chosen, stays that key's.
+                if (mode == .stored) {
+                    const key = try oauth_session.processKey(alloc);
+                    defer if (key) |bytes| alloc.free(bytes);
+                    debug_trace.logf("auth", "stored login not taken source={t} reason=nothing_new_for_key key_bytes={d}", .{ source, if (key) |bytes| bytes.len else 0 });
+                }
+                return null;
+            };
             var owns_refreshed = true;
             defer if (owns_refreshed) refreshed.deinit(std.heap.c_allocator);
             // This session's own sign-in saved this login before its team is
@@ -675,11 +690,18 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
-            // The refreshed login must be the request's own source and account.
-            // The app's selection, read under its lock, also decides when it
-            // is on the same provider; a hidden agent's own provider can
-            // differ from the fork on screen's (R4.8).
-            const decision = app.auth.workerRefreshDecision(.{ .source = source, .account_id = expected_account_id }, refreshed);
+            // A worker renews the fx login of this process's own key, which
+            // no selection decides (`LoginPerTeam.tla` `NoSilentMove`). Any
+            // other refreshed login must be the request's own source and
+            // account. The app's selection, read under its lock, also decides
+            // when it is on the same provider; a hidden agent's own provider
+            // can differ from the fork on screen's (R4.8).
+            const own_key = if (refreshed.source == .fx_login) try oauth_session.processKey(alloc) else null;
+            defer if (own_key) |key| alloc.free(key);
+            const decision: auth_transition.WorkerRefresh = if (own_key) |key|
+                (if (refreshed.source == source and auth_runtime.credentialServesKey(refreshed, key)) .share else .refuse)
+            else
+                app.auth.workerRefreshDecision(.{ .source = source, .account_id = expected_account_id }, refreshed);
             if (decision == .refuse) return error.CredentialAuthorityChanged;
 
             const worker_token = try alloc.dupe(u8, refreshed.token);
@@ -852,7 +874,7 @@ pub fn Bindings(comptime App: type) type {
                 .applied_activity_kind = applied_activity_kind,
                 .terminal_record = switch (event) {
                     .terminal => |terminal| app.shell.toolActivityRecord(terminal.id),
-                    .provisional, .authoritative_started, .progress, .turn_finished => null,
+                    .provisional, .authoritative_started, .progress, .command_status, .turn_finished => null,
                 },
             };
         }
@@ -890,6 +912,19 @@ pub fn Bindings(comptime App: type) type {
                 return;
             };
             debug_trace.logf("mcp", "queued MCP tool progress turn_id={d}", .{lifecycle_id.turn_id});
+        }
+
+        /// A command's status line (`fx session status`), from a bridge
+        /// task: the row of its shell call shows it after its own line.
+        pub fn onCommandStatus(ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            app_worker_runtime.Runtime(App).pushToolLifecycle(app, agent, .{ .command_status = .{
+                .id = lifecycle_id,
+                .text = text,
+            } }) catch |err| {
+                debug_trace.logf("mcp-call", "command status not queued err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+            };
         }
 
         pub fn onToolProgress(ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
@@ -1334,6 +1369,10 @@ pub fn Bindings(comptime App: type) type {
                 .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
+        }
+
+        fn agentNoteSteeringReplacedRequest(_: *anyopaque, turn_id: u64, step_id: u64, subagent_id: u64) void {
+            diagnostics.markNetworkCallReplacedBySteering(turn_id, step_id, subagent_id);
         }
 
         fn agentRecordToolCallFailed(
@@ -3033,6 +3072,8 @@ test "a long TUI reply queues about one text event per model chunk, not one per 
     defer app.deinit();
     const agent = (&app).agent();
     const deps = Bindings(FakeApp).agentRuntimeDeps(&app, agent);
+    try std.testing.expect(deps.early_tool_request_notices);
+    try std.testing.expect(deps.pending_tool_headers);
     var stream_ctx = assistant_stream.StreamChunkContext{
         .hooks = &deps,
         .semantic_presentation = Bindings(FakeApp).semanticPresentationSink(agent),
