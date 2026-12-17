@@ -7778,7 +7778,7 @@ test "a failed call's record keeps the provider's words on one line, with the ca
         .detail = @constCast("{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"Invalid prompt: flagged as potentially violating our usage policy.\"}}"),
     } };
     for ([_]runtime_gateway_step.StreamResult{ refused, rejected }, [_][]const u8{ "cyber_policy: This content was flagged", "invalid_prompt" }) |result, start| {
-        const record = settledCallRecord(arena, key, &gateway, "openai/gpt-6.3-astra", 0, &result, &not_cancelled, null, &.{});
+        const record = settledCallRecord(arena, key, &gateway, "test/model", 0, &result, &not_cancelled, null, &.{});
         try std.testing.expectEqual(types.ModelCallOutcome.failed, record.outcome);
         const detail = record.failure_detail orelse return error.TestUnexpectedResult;
         try std.testing.expect(std.mem.find(u8, detail, start) != null);
