@@ -563,12 +563,13 @@ pub const Catalog = struct {
             page.next = next;
         }
         page.items = items.items;
-        // The file holds this pass's fold, its repairs included. A repair the
-        // index took is a line past `stamp` too, which a reader folds again
-        // to the same row; one the store refused, as while another fx holds
-        // `index.lock`, is what the session's log says, and a reader checks
-        // each row it shows against its log anyway (D107, D124). The file
-        // takes no lock, so a busy index does not keep it behind.
+        // The file holds this pass's fold, its repairs included, brought up to
+        // the index's end. A repair the index took is a line past `stamp`,
+        // which folds again to the same row; one the store refused, as while
+        // another fx holds `index.lock`, is what the session's log says, and
+        // a reader checks each row it shows against its log anyway (D107,
+        // D124). The file takes no lock, so a busy index does not keep it
+        // behind.
         cat.keepRecent(&index, stamp);
         return page;
     }
@@ -584,8 +585,9 @@ pub const Catalog = struct {
     /// is left out without taking a place. Writes nothing.
     pub fn recentPage(cat: Catalog, gpa: std.mem.Allocator, filter: Filter, limit: usize, skip_id: ?[]const u8) Error!?Page {
         // Most pages need their own rows and a few more; a page that rows
-        // past those would fill is read again from every row.
-        const first_rows = 2 * limit + recent_spare_rows;
+        // past those would fill is read again from every row. A scope never
+        // holds more than `rows_per_scope`, however many a caller asks for.
+        const first_rows = @min(limit *| 2 +| recent_spare_rows, recent_file.rows_per_scope);
         const read = (try cat.recentPageFrom(gpa, filter, limit, skip_id, first_rows)) orelse return null;
         return switch (read) {
             .page => |page| page,
@@ -799,15 +801,27 @@ pub const Catalog = struct {
     // -- internals -----------------------------------------------------------
 
     fn append(cat: Catalog, record: Record) Error!void {
-        const env = cat.env;
-        const s = env.s;
-        const gpa = env.gpa;
+        const gpa = cat.env.gpa;
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(gpa);
         encodeRecord(gpa, &line, record) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.TooLarge => error.Io,
         };
+        const size = try cat.appendLocked(line.items) orelse return;
+        // The recent file takes no lock, so other writers of the index do
+        // not wait while it is folded and written (D124).
+        cat.refreshRecent(size);
+    }
+
+    /// Appends `line` to the index under `index.lock`, and rewrites the index
+    /// once enough of it is stale. Returns the index's length after the
+    /// line, or null when it rewrote the index, which writes the recent file
+    /// for the new one.
+    fn appendLocked(cat: Catalog, line: []const u8) Error!?u64 {
+        const env = cat.env;
+        const s = env.s;
+        const gpa = env.gpa;
         const lock = try cat.acquireIndexLock();
         defer cat.releaseIndexLock(lock);
         const file = s.openFile(env.root, index_name, .read_write) catch |err| switch (err) {
@@ -819,12 +833,9 @@ pub const Catalog = struct {
         // A crash may have left half a line; never glue a record onto it.
         const end = log_mod.lastLineEnd(s, file, len) catch |io_err| return storage.ioFault(io_err);
         if (end != len) s.setLength(file, end) catch |io_err| return storage.ioFault(io_err);
-        s.writeAt(file, line.items, end) catch |io_err| return storage.ioFault(io_err);
-        const size = end + line.items.len;
-        if (size <= env.options.index_compact_bytes or size <= 2 * cat.lock.baseline_bytes.load(.monotonic)) {
-            cat.refreshRecent(file, size, line.items);
-            return;
-        }
+        s.writeAt(file, line, end) catch |io_err| return storage.ioFault(io_err);
+        const size = end + line.len;
+        if (size <= env.options.index_compact_bytes or size <= 2 * cat.lock.baseline_bytes.load(.monotonic)) return size;
         const bytes = (try cat.readIndex(gpa)).bytes;
         defer gpa.free(bytes);
         var index = try Index.fold(gpa, bytes);
@@ -834,30 +845,23 @@ pub const Catalog = struct {
         // many appended bytes and a live index is not rewritten every time.
         if (bytes.len >= 2 * index.liveBytes(bytes.len)) {
             _ = try cat.writeFresh(&index);
-        } else {
-            cat.lock.baseline_bytes.store(bytes.len, .monotonic);
-            cat.refreshRecent(file, size, line.items);
+            return null;
         }
+        cat.lock.baseline_bytes.store(bytes.len, .monotonic);
+        return size;
     }
 
     /// Writes the recent file again from its own rows and the lines appended
     /// since, once those pass `recent_file.refresh_after_bytes`, so a first page
     /// never folds more than `recent_file.max_delta_bytes` however many windows
-    /// write (D124). `index` is the open `index.jsonl`, which ends at `size`
-    /// with `last_line`: the caller holds `index.lock` and just wrote it.
+    /// write (D124). `size` is the index's length after the caller's append.
     /// Best effort: the append already landed, and the file only saves time.
-    fn refreshRecent(cat: Catalog, index: storage.File, size: u64, last_line: []const u8) void {
+    fn refreshRecent(cat: Catalog, size: u64) void {
         var arena_state = std.heap.ArenaAllocator.init(cat.env.gpa);
         defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const current = (recent_file.currentStamp(cat.env, arena) catch return) orelse return;
+        const current = (recent_file.currentStamp(cat.env, arena_state.allocator()) catch return) orelse return;
         if (current.covered >= size or size - current.covered <= recent_file.refresh_after_bytes) return;
-        const st = cat.env.s.statFile(index) catch return;
-        if (st.inode != current.inode or st.size != size) return;
-        // Twice the reader's bound: past it the file is far behind, and the
-        // next full listing writes it from the whole index instead.
-        const built = (recent_file.readRefreshed(cat.env, arena, index, 2 * recent_file.max_delta_bytes) catch return) orelse return;
-        recent_file.write(cat.env, recent_file.Stamp.atLine(st.inode, size, last_line), built);
+        recent_file.refreshFile(cat.env, recent_refresh_max_delta_bytes);
     }
 
     /// Replaces the index with one line per id, atomically: a temporary
@@ -908,16 +912,20 @@ pub const Catalog = struct {
     }
 
     /// Writes the recent file of the folded `index`, which the index bytes
-    /// `stamp` name, unless the file already holds that stamp (D124). A
-    /// store with no session and no file gets none, so a listing leaves an
-    /// empty store as it was. Best effort, as `recent_file.write` is: running out
-    /// of memory here costs only the time the file saves.
+    /// `stamp` name, and of the lines appended to the index since, such as
+    /// the listing's own repairs, unless the file already holds that (D124).
+    /// An index that a rename replaced since gets no file here: its writer
+    /// writes one, or the next listing does. A store with no session and no
+    /// file gets none, so a listing leaves an empty store as it was. Best
+    /// effort, as `recent_file.write` is: running out of memory here costs
+    /// only the time the file saves.
     fn keepRecent(cat: Catalog, index: *const Index, stamp: recent_file.Stamp) void {
         var arena_state = std.heap.ArenaAllocator.init(cat.env.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        const appended = (recent_file.since(cat.env, arena, stamp, recent_refresh_max_delta_bytes) catch return) orelse return;
         const current = recent_file.currentStamp(cat.env, arena) catch return;
-        if (current) |held| if (held.same(stamp)) return;
+        if (current) |held| if (held.same(appended.stamp)) return;
         var roots: std.ArrayList(Summary) = .empty;
         for (index.entries.values()) |entry| {
             if (entry.deleted or entry.summary.role != .root) continue;
@@ -925,7 +933,8 @@ pub const Catalog = struct {
         }
         if (roots.items.len == 0 and current == null and !recent_file.exists(cat.env)) return;
         const built = recent_file.buildScopes(arena, roots.items, recent_file.rows_per_scope) catch return;
-        recent_file.write(cat.env, stamp, built);
+        const caught_up = if (appended.lines.len == 0) built else recent_file.refresh(arena, built, appended.lines, recent_file.rows_per_scope) catch return;
+        recent_file.write(cat.env, appended.stamp, caught_up);
     }
 
     /// The whole index file, empty when there is none, and the file it was
@@ -1179,6 +1188,11 @@ const Key = recent_file.Key;
 /// Rows a first page decodes past twice its size, for the open session, rows
 /// whose folder is gone, and rows that share the last one's time.
 const recent_spare_rows: usize = 16;
+
+/// The most appended index bytes a writer folds into the recent file: twice
+/// the reader's bound. Past it the file is far behind, and the next full
+/// listing writes it from the whole index instead.
+const recent_refresh_max_delta_bytes: u64 = 2 * recent_file.max_delta_bytes;
 
 /// Whether a first page of `limit` rows that holds `shown` still takes
 /// `row`, the next one: until it is full, and then while rows share the
@@ -2346,6 +2360,93 @@ const catalog_model_tests = struct {
         try testing.expectEqualStrings(newer, first.items[0].id);
         try testing.expectEqualStrings(older, first.items[1].id);
         try testing.expect(Key.before(Key.of(&first.items[0]), Key.of(&first.items[1])));
+    }
+
+    test "a listing closes the recent file it writes as a derived file, unsynced on purpose (D124)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        var fault = Fault.init(gpa, io, 1);
+        defer fault.deinit();
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        m.setFault(&fault);
+        const id = try publish(m);
+        defer gpa.free(id);
+        var page = try m.list(gpa, .all, null, 10);
+        page.deinit();
+        try tmp.dir.access(io, "sessions/v2/" ++ recent_file.file_name, .{});
+        try testing.expectEqual(@as(usize, 0), fault.closed_unsynced);
+    }
+
+    /// Notes, at each storage call the fault sees, whether a recent file is
+    /// being written and whether `index.lock` is held then.
+    const RecentWriteWatch = struct {
+        fault: *Fault,
+        lock: *IndexLock,
+        tmp_dir: Io.Dir,
+        writes_seen: usize = 0,
+        writes_under_lock: usize = 0,
+
+        fn arm(watch: *RecentWriteWatch) void {
+            watch.fault.before_lock = .{ .context = watch, .run = run };
+        }
+
+        fn run(context: *anyopaque) void {
+            const watch: *RecentWriteWatch = @ptrCast(@alignCast(context));
+            watch.arm();
+            if (!watch.writingRecent()) return;
+            watch.writes_seen += 1;
+            if (watch.lock.mutex.tryLock()) watch.lock.mutex.unlock(io) else watch.writes_under_lock += 1;
+        }
+
+        fn writingRecent(watch: *RecentWriteWatch) bool {
+            var dir = watch.tmp_dir.openDir(io, "sessions/v2/.tmp", .{ .iterate = true }) catch return false;
+            defer dir.close(io);
+            var names = dir.iterate();
+            while (names.next(io) catch return false) |entry| {
+                if (std.mem.startsWith(u8, entry.name, "recent-")) return true;
+            }
+            return false;
+        }
+    };
+
+    test "an append writes the recent file again after it lets index.lock go (D124)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        var fault = Fault.init(gpa, io, 1);
+        defer fault.deinit();
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        m.setFault(&fault);
+        const first_id = try publish(m);
+        gpa.free(first_id);
+        var page = try m.list(gpa, .all, null, 10);
+        page.deinit();
+        const written = try tmp.dir.statFile(io, "sessions/v2/" ++ recent_file.file_name, .{});
+
+        var watch: RecentWriteWatch = .{ .fault = &fault, .lock = &m.index_lock, .tmp_dir = tmp.dir };
+        watch.arm();
+        defer fault.before_lock = null;
+        // Sessions whose index lines pass `refresh_after_bytes`, so one
+        // append writes the recent file again.
+        var published: usize = 0;
+        while ((try tmp.dir.statFile(io, "sessions/v2/" ++ recent_file.file_name, .{})).inode == written.inode) : (published += 1) {
+            try testing.expect(published < 1000);
+            const id = try publish(m);
+            gpa.free(id);
+        }
+        try testing.expect(watch.writes_seen > 0);
+        try testing.expectEqual(@as(usize, 0), watch.writes_under_lock);
     }
 
     /// Writes `ids` into the index as entries whose stamp names a log that no
