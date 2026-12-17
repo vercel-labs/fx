@@ -3117,7 +3117,9 @@ describe.skipIf(SKIP)("tui: resize", () => {
           expect(countOccurrences(scrollback, marker)).toBe(1);
         }
       };
-      const beforeResize = await session.captureFullScrollback();
+      const beforeResize = await session.waitForStableScrollback(
+        (text) => text.includes(begin) && text.includes(end),
+      );
       assertMarkersExactlyOnce(beforeResize);
 
       await session.resizeWindow(72, 24, 700);
