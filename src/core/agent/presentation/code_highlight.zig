@@ -92,20 +92,23 @@ pub fn highlight(
             const end = numberEnd(source, index);
             // Shell: bare number arguments stay plain (a run id is not a
             // literal); only file descriptors glued to a redirect color.
-            if (profile.bare_numbers or fdContext(source, index, end)) {
-                try appendStyled(alloc, &styled, palette.number_style, source[index..end], base);
-            } else {
-                try styled.appendSlice(alloc, source[index..end]);
+            const is_fd = fdContext(source, index, end);
+            if (profile.bare_numbers or is_fd or !command_position) {
+                if (profile.bare_numbers or is_fd) {
+                    try appendStyled(alloc, &styled, palette.number_style, source[index..end], base);
+                } else {
+                    try styled.appendSlice(alloc, source[index..end]);
+                }
+                command_position = false;
+                index = end;
+                continue;
             }
-            command_position = false;
-            index = end;
-            continue;
         }
         if (profile.dollar_vars and byte == '$') {
             // Command substitution reopens command position for its contents.
             if (index + 1 < source.len and source[index + 1] == '(') {
                 try appendStyled(alloc, &styled, palette.operator_style, "$(", base);
-                command_position = true;
+                command_position = profile.command_words;
                 index += 2;
                 continue;
             }
@@ -122,7 +125,7 @@ pub fn highlight(
             index += 1;
             continue;
         }
-        if (profile.dash_flags and byte == '-') {
+        if (profile.dash_flags and !command_position and byte == '-') {
             if (flagEnd(source, index, operators)) |end| {
                 try appendStyled(alloc, &styled, palette.number_style, source[index..end], base);
                 command_position = false;
@@ -134,9 +137,9 @@ pub fn highlight(
             const end = operatorRunEnd(source, index, operators);
             const run = source[index..end];
             try appendStyled(alloc, &styled, palette.operator_style, run, base);
-            // Redirect targets are paths, not commands; `2>&1`-style runs too.
-            command_position = std.mem.findScalar(u8, run, '<') == null and
-                std.mem.findScalar(u8, run, '>') == null;
+            // Redirect targets and glob suffixes are not commands.
+            command_position = profile.command_words and
+                std.mem.findAny(u8, run, "&|;") != null and std.mem.findAny(u8, run, "<>") == null;
             index = end;
             continue;
         }
@@ -147,6 +150,17 @@ pub fn highlight(
             index += 1;
             continue;
         }
+        if (command_position) {
+            const end = commandWordEnd(source, index, operators, quotes);
+            if (end > index) {
+                const word = source[index..end];
+                const is_prefix = inPackedList(word, &command_prefixes, .sensitive);
+                try appendStyled(alloc, &styled, if (is_prefix) palette.keyword_style else palette.function_style, word, base);
+                command_position = is_prefix;
+                index = end;
+                continue;
+            }
+        }
         if (isIdentifierStart(byte)) {
             const end = identifierEnd(source, index);
             const token = source[index..end];
@@ -154,18 +168,7 @@ pub fn highlight(
             // /dev/null keeps "null" plain.
             const after_separator = index > 0 and source[index - 1] == '/';
             var styled_word = false;
-            if (profile.command_words) {
-                if (command_position and !after_separator) {
-                    // Control keywords read as keywords; other command words
-                    // as functions, matching the grammar's scopes.
-                    const style = if (inPackedList(token, &command_prefixes, .sensitive))
-                        palette.keyword_style
-                    else
-                        palette.function_style;
-                    try appendStyled(alloc, &styled, style, token, base);
-                    styled_word = true;
-                }
-            } else if (!after_separator and (keywords.len > 0 or literals.len > 0)) {
+            if (!profile.command_words and !after_separator and (keywords.len > 0 or literals.len > 0)) {
                 if (inPackedList(token, keywords, profile.keyword_case)) {
                     try appendStyled(alloc, &styled, palette.keyword_style, token, base);
                     styled_word = true;
@@ -178,12 +181,7 @@ pub fn highlight(
                 }
             }
             if (!styled_word) try styled.appendSlice(alloc, token);
-            // Control keywords are followed by the command they govern; an
-            // ordinary command word is followed by its arguments.
-            if (profile.command_words) {
-                command_position = styled_word and command_position and
-                    inPackedList(token, &command_prefixes, .sensitive);
-            }
+            command_position = false;
             index = end;
             continue;
         }
@@ -226,6 +224,19 @@ fn isPunctuation(byte: u8) bool {
 
 /// Control keywords after which the next word is again a command.
 const command_prefixes = languages.packWords(.{ "if", "then", "elif", "else", "while", "until", "do" });
+
+fn commandWordEnd(source: []const u8, start: usize, operators: []const u8, quotes: []const u8) usize {
+    var end = start;
+    while (end < source.len) : (end += 1) {
+        const byte = source[end];
+        if (std.ascii.isWhitespace(byte) or isOperatorChar(byte, operators) or isQuote(byte, quotes)) break;
+        switch (byte) {
+            '$', '`', '#', '=', '(', ')' => break,
+            else => {},
+        }
+    }
+    return end;
+}
 
 /// File descriptors glued to a redirect keep the number color when bare
 /// number arguments stay plain: the 2 in `2>` and the 1 in `>&1`.
@@ -735,6 +746,42 @@ test "command position colors any command word and only command words" {
         const wrapped = try alloc.print("{s}{s}\x1b[39m", .{ word[0], word[1] });
         defer alloc.free(wrapped);
         try std.testing.expect(std.mem.find(u8, chain, wrapped) != null);
+    }
+}
+
+test "shell command word spans include filename punctuation before arguments and operators" {
+    const alloc = std.testing.allocator;
+    const palette = shared_theme.fx_dark.syntax;
+    const close = "\x1b[39m";
+    const cases = .{
+        .{ "verify-mockup.sh", palette.function_style ++ "verify-mockup.sh" ++ close },
+        .{ "docker-compose", palette.function_style ++ "docker-compose" ++ close },
+        .{ "./verify-mockup.sh", palette.function_style ++ "./verify-mockup.sh" ++ close },
+        .{ "123-verify.sh", palette.function_style ++ "123-verify.sh" ++ close },
+        .{
+            "cat ./logs/*.txt ~/out 2>/dev/null",
+            palette.function_style ++ "cat" ++ close ++ " ./logs/" ++ palette.operator_style ++ "*" ++ close ++ ".txt " ++
+                palette.variable_style ++ "~" ++ close ++ "/out " ++ palette.number_style ++ "2" ++ close ++
+                palette.operator_style ++ ">" ++ close ++ "/dev/null",
+        },
+        .{
+            "cat ./verify-mockup.sh --quiet|docker-compose >./output.log",
+            palette.function_style ++ "cat" ++ close ++ " ./verify-mockup.sh " ++
+                palette.number_style ++ "--quiet" ++ close ++ palette.operator_style ++ "|" ++ close ++
+                palette.function_style ++ "docker-compose" ++ close ++ " " ++
+                palette.operator_style ++ ">" ++ close ++ "./output.log",
+        },
+        .{
+            "if ./verify-mockup.sh;then docker-compose",
+            palette.keyword_style ++ "if" ++ close ++ " " ++
+                palette.function_style ++ "./verify-mockup.sh" ++ close ++ palette.operator_style ++ ";" ++ close ++
+                palette.keyword_style ++ "then" ++ close ++ " " ++ palette.function_style ++ "docker-compose" ++ close,
+        },
+    };
+    inline for (cases) |case| {
+        const styled = try highlight(alloc, case[0], languages.resolve("sh").?, .dark, null);
+        defer alloc.free(styled);
+        try std.testing.expectEqualStrings(case[1], styled);
     }
 }
 

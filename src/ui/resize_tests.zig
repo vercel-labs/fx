@@ -13557,6 +13557,59 @@ test "compact tool rows keep a second sequence when the last command makes both 
     try checkCompactGroup(92, &.{ pwd, list, read, pwd, list }, false, 4, "└ Running pwd, ls · 2 calls");
 }
 
+test "shell command word spans reach every transcript cell in full and shortened rows" {
+    const previous = shared_theme.current();
+    defer shared_theme.activate(previous);
+    shared_theme.activate(shared_theme.fx_dark);
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { command: []const u8, shown: []const u8, words: []const []const u8 }{
+        .{ .command = "./verify-mockup.sh input-file.txt", .shown = "./verify-mockup.sh input-file.txt", .words = &.{"./verify-mockup.sh"} },
+        .{ .command = "verify-mockup.sh && docker-compose up", .shown = "verify-mockup.sh, docker-compose up", .words = &.{ "verify-mockup.sh", "docker-compose" } },
+    };
+    for (cases) |case| {
+        for ([_]u16{ 48, 92, 120 }) |cols| {
+            var h = try Harness.init(alloc, cols, 15, 3);
+            defer h.deinit();
+            try h.shell.initViewport(&h.metrics, 1);
+            const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "cmd-highlight" };
+            const args = try alloc.print("{{\"action\":\"run\",\"command\":{f}}}", .{std.json.fmt(case.command, .{})});
+            defer alloc.free(args);
+            const summary = try alloc.print("Ran {s}", .{case.command});
+            defer alloc.free(summary);
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "shell",
+                .activity_kind = .command,
+                .arguments_json = args,
+            } });
+            try h.shell.setToolCommandMetadata(alloc, id, case.command, "Ran");
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+                .id = id,
+                .outcome = .{ .kind = .completed, .summary = summary },
+            } });
+            _ = try paintCompactGroup(&h, 1);
+
+            const row = try findRowContaining(&h, case.shown);
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(alloc);
+            try h.vt.rowText(row, &text);
+            const start = std.mem.find(u8, text.items, case.shown).?;
+            const col: u16 = @intCast(display_width.visibleWidthIgnoringAnsi(text.items[0..start]) + 1);
+            for (case.shown, 0..) |byte, offset| {
+                var command_cell = false;
+                for (case.words) |word| {
+                    const word_start = std.mem.find(u8, case.shown, word).?;
+                    if (word_start <= offset and offset < word_start + word.len) command_cell = true;
+                }
+                const cell = h.vt.cellAt(row, col + @as(u16, @intCast(offset))).?;
+                try std.testing.expectEqual(@as(u21, byte), cell.codepoint);
+                try std.testing.expectEqual(command_cell, cell.style.fg.eql(.{ .indexed = 252 }));
+            }
+        }
+    }
+}
+
 test "a command group holds its check mark until the reply shows, also from the assistant tail" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 92, 15, 3);
