@@ -8079,13 +8079,13 @@ pub const TranscriptRuntime = struct {
 
         const alias_id: ?types.ToolLifecycleId = if (reconciliation_alias) |call_id|
             if (call_id.len > 0)
-                .{ .turn_id = id.turn_id, .call_id = call_id }
+                .{ .turn_id = id.turn_id, .step_id = id.step_id, .call_id = call_id }
             else
                 null
         else
             null;
         const alias_is_distinct = if (alias_id) |alias|
-            alias.turn_id != id.turn_id or !std.mem.eql(u8, alias.call_id, id.call_id)
+            !alias.eql(id)
         else
             false;
 
@@ -8140,7 +8140,7 @@ pub const TranscriptRuntime = struct {
                 self.notebook.lifecycle_state.rekeyOwned(
                     alloc,
                     alias,
-                    .{ .turn_id = id.turn_id, .call_id = owned_call_id },
+                    .{ .turn_id = id.turn_id, .step_id = id.step_id, .call_id = owned_call_id },
                     owned_tool_name,
                     if (keeps_row) alias_record.activity_kind else activity_kind,
                 );
@@ -8780,7 +8780,7 @@ pub const TranscriptRuntime = struct {
             line,
         );
         self.notebook.lifecycle_state.putOwnedRecord(
-            .{ .turn_id = id.turn_id, .call_id = owned_call_id },
+            .{ .turn_id = id.turn_id, .step_id = id.step_id, .call_id = owned_call_id },
             owned_tool_name,
             activity_kind,
             entry_id,
@@ -9306,6 +9306,7 @@ pub const TranscriptRuntime = struct {
                 const owned_call_id = try alloc.dupe(u8, id.call_id);
                 pending.lifecycle_id = .{
                     .turn_id = id.turn_id,
+                    .step_id = id.step_id,
                     .call_id = owned_call_id,
                 };
                 pending.replace_lifecycle = true;
@@ -9625,6 +9626,7 @@ pub const TranscriptRuntime = struct {
             const call_id = try alloc.dupe(u8, id.call_id);
             block.lifecycle_id = .{
                 .turn_id = id.turn_id,
+                .step_id = id.step_id,
                 .call_id = call_id,
             };
         }

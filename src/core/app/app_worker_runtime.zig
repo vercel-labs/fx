@@ -525,8 +525,7 @@ fn batchContainsTerminalClosure(
         };
         switch (lifecycle.*) {
             .terminal => |terminal| {
-                if (terminal.id.turn_id == id.turn_id and
-                    std.mem.eql(u8, terminal.id.call_id, id.call_id)) return true;
+                if (terminal.id.eql(id)) return true;
             },
             .turn_finished => |finished| {
                 if (finished.turn_id == id.turn_id) return true;
@@ -1142,37 +1141,35 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn pushWebSearchProgress(app: *App, agent: *AppAgent, call_id: []const u8, progress: types.WebSearchProgress) !void {
-            const turn_id = agent.worker.activeTurnId();
-            if (turn_id == 0 or call_id.len == 0) {
+            const id = agent.worker.activeToolLifecycleId(call_id) orelse {
                 debug_trace.logf(
                     "ui_activity",
                     "web search progress missing active lifecycle identity",
                     .{},
                 );
                 return;
-            }
+            };
             const label = try formatWebSearchProgress(std.heap.c_allocator, progress);
             defer std.heap.c_allocator.free(label);
             try pushToolLifecycle(app, agent, .{ .progress = .{
-                .id = .{ .turn_id = turn_id, .call_id = call_id },
+                .id = id,
                 .text = label,
             } });
         }
 
         pub fn pushWebFetchProgress(app: *App, agent: *AppAgent, call_id: []const u8, progress: types.WebFetchProgress) !void {
-            const turn_id = agent.worker.activeTurnId();
-            if (turn_id == 0 or call_id.len == 0) {
+            const id = agent.worker.activeToolLifecycleId(call_id) orelse {
                 debug_trace.logf(
                     "ui_activity",
                     "web fetch progress missing active lifecycle identity",
                     .{},
                 );
                 return;
-            }
+            };
             const label = try formatWebFetchProgress(std.heap.c_allocator, progress);
             defer std.heap.c_allocator.free(label);
             try pushToolLifecycle(app, agent, .{ .progress = .{
-                .id = .{ .turn_id = turn_id, .call_id = call_id },
+                .id = id,
                 .text = label,
             } });
         }

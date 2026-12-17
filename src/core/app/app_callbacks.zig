@@ -2370,6 +2370,11 @@ const FakeWorker = struct {
     pub fn activeTurnId(self: *FakeWorker) u64 {
         return self.active_turn_id;
     }
+
+    pub fn activeToolLifecycleId(self: *FakeWorker, call_id: []const u8) ?types.ToolLifecycleId {
+        if (self.active_turn_id == 0 or call_id.len == 0) return null;
+        return .{ .turn_id = self.active_turn_id, .call_id = call_id };
+    }
 };
 
 const FakeSession = struct {

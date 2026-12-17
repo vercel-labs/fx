@@ -32,6 +32,7 @@ import {
 } from "./tmux-helpers";
 import { replayGrids } from "./info-panel";
 import { createHeldSseStream, gatewayStreamedCall, sseData } from "./fixtures/tool-stream-parity";
+import { completion as chatCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { findFooterBlocks } from "./tui-render-assertions";
 import { writtenBytesHolding, writtenBytesThroughEcho } from "./tape-writes";
 
@@ -4493,6 +4494,300 @@ test.skipIf(!tmuxAvailable())(
     expect(frameRows.filter((row) => row.includes("Chief"))).toEqual([]);
     expect(frameRows.filter((row) => row.includes(secret))).toEqual([]);
     expect(frameRows.filter((row) => row.includes(".fx/sessions"))).toEqual([]);
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "same-turn repeated tool calls reconcile distinct step rows without crashing across stream shapes and resume",
+  async () => {
+    const shellArgs = (marker: string) =>
+      JSON.stringify({
+        request: {
+          action: "run",
+          command: `printf '${marker}\\n' >> effects; printf 'RESULT_${marker}\\n'`,
+        },
+      });
+    const argsA = shellArgs("A");
+    const argsB = shellArgs("B");
+    const piece = (index: number, id: string | undefined, name: string | undefined, args?: string) => ({
+      index,
+      id,
+      type: "function",
+      function: { name, arguments: args },
+    });
+    const sse = (model: string, op: number, deltas: unknown[][], cut = false) => {
+      const frame = (delta: unknown, finish_reason: string | null = null) =>
+        `data: ${JSON.stringify({ id: `chat-${op}`, model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+      const body =
+        deltas.map((tool_calls) => frame({ tool_calls })).join("") +
+        (cut ? "" : `${frame({}, "tool_calls")}data: [DONE]\n\n`);
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    };
+
+    const waitForPaneExit = async (session: TmuxSession, timeoutMs: number): Promise<number | null> => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const status = session.paneStatus();
+        if (status.dead) return status.status;
+        await Bun.sleep(25);
+      }
+      throw new Error(`Timed out waiting for pane to exit; last pane:\n${await session.capturePane()}`);
+    };
+
+    const modes = ["whole", "early", "late", "late-full", "contention", "changed", "retry-same-step"] as const;
+    for (const mode of modes) {
+      let op = 0;
+      const toolHistories: [string, string][] = [];
+      const fixture = createConfiguredProviderFixture(({ model, messages }) => {
+        const has = (needle: string) =>
+          messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes(needle));
+        if (!has("PROBE") && !has("NEXT_TURN")) return chatCompletion(model, "TITLE");
+        op += 1;
+        const toolResults = messages
+          .filter((m) => m.role === "tool")
+          .map((m): [string, string] => [
+            String(m.tool_call_id ?? ""),
+            /RESULT_[AB]/.exec(String(m.content ?? ""))?.[0] ?? "other",
+          ]);
+        if (toolResults.length > 0) toolHistories.push(...toolResults.slice(toolHistories.length));
+        if (has("NEXT_TURN")) return chatCompletion(model, "SECOND_DONE");
+
+        if (op === 1) return sse(model, op, [[piece(0, "same", "shell", argsA)]]);
+        if (mode === "retry-same-step") {
+          if (op === 2) {
+            return new Response("service unavailable", { status: 503, headers: { "retry-after": "0" } });
+          }
+          if (op === 3) {
+            return sse(model, op, [
+              [piece(0, undefined, "shell", argsA.slice(0, 22))],
+              [piece(0, "same", undefined, argsA.slice(22))],
+            ]);
+          }
+          return chatCompletion(model, "FIRST_DONE");
+        }
+        if (op === 2) {
+          if (mode === "whole") return sse(model, op, [[piece(0, "same", "shell", argsA)]]);
+          if (mode === "early") {
+            return sse(model, op, [
+              [piece(0, "same", "shell", argsA.slice(0, 22))],
+              [piece(0, undefined, undefined, argsA.slice(22))],
+            ]);
+          }
+          if (mode === "late") {
+            return sse(model, op, [
+              [piece(0, undefined, "shell", argsA.slice(0, 22))],
+              [piece(0, "same", undefined, argsA.slice(22))],
+            ]);
+          }
+          if (mode === "late-full") {
+            return sse(model, op, [
+              [piece(0, undefined, "shell", argsA)],
+              [{ index: 0, id: "same" }],
+            ]);
+          }
+          if (mode === "contention") {
+            return sse(model, op, [
+              [piece(1, "same", "shell", argsB)],
+              [piece(0, "same", "shell", argsA)],
+            ]);
+          }
+          return sse(model, op, [[piece(0, "same", "shell", argsB)]]);
+        }
+        return chatCompletion(model, "FIRST_DONE");
+      });
+
+      const fxHome = join(fixture.home, ".fx");
+      const stderr1 = join(fixture.home, "err1.log");
+      const stderr2 = join(fixture.home, "err2.log");
+      const env = {
+        ...fixture.env,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_HOME: fxHome,
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "full-access",
+      };
+      const effectsPath = join(fixture.workspace, "effects");
+      const readEffects = () =>
+        existsSync(effectsPath) ? readFileSync(effectsPath, "utf8").split("\n").filter(Boolean) : [];
+
+      let pane: TmuxSession | undefined;
+      try {
+        pane = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: fixture.workspace,
+          env,
+          isolated: true,
+          width: 118,
+          height: 42,
+          startupWaitMs: 100,
+          stderrPath: stderr1,
+          remainOnExit: true,
+        });
+        await pane.waitForComposer(TIMEOUT);
+        await pane.sendText("PROBE");
+        const livePane = await pane.waitForReplyAndTurnEnd("FIRST_DONE", TIMEOUT);
+        const expectedCount = mode === "contention" ? 3 : 2;
+        const expectedRow =
+          mode === "contention" || mode === "changed"
+            ? `● Ran printf · ${expectedCount} calls`
+            : `● Ran printf ×${expectedCount}`;
+        expect(livePane).toContain(expectedRow);
+        expect(livePane).toContain(`Ran ${expectedCount} commands`);
+        await pane.sendText("/exit");
+        expect(await waitForPaneExit(pane, TIMEOUT)).toBe(0);
+        await pane.kill();
+        pane = undefined;
+
+        const err1 = existsSync(stderr1) ? readFileSync(stderr1, "utf8") : "";
+        expect(err1).not.toContain("lifecycle reconciliation collision");
+
+        const expectedEffects =
+          mode === "contention" ? ["A", "A", "B"] : mode === "changed" ? ["A", "B"] : ["A", "A"];
+        expect(readEffects().sort()).toEqual(expectedEffects.slice().sort());
+        if (mode === "changed") {
+          expect(toolHistories).toEqual([
+            ["same", "RESULT_A"],
+            ["fx_call_1", "RESULT_B"],
+          ]);
+        } else if (mode === "contention") {
+          expect(toolHistories).toEqual([
+            ["same", "RESULT_A"],
+            ["same", "RESULT_A"],
+            ["fx_call_1", "RESULT_B"],
+          ]);
+        } else {
+          expect(toolHistories).toEqual([
+            ["same", "RESULT_A"],
+            ["same", "RESULT_A"],
+          ]);
+        }
+
+        if (mode === "whole" || mode === "late") {
+          const sessionId = rootSessionIds(fixture.home)[0];
+          expect(sessionId).toBeDefined();
+          pane = await TmuxSession.create({
+            cmd: [FX_BIN, "--resume", sessionId!].map(shellQuote).join(" "),
+            cwd: fixture.workspace,
+            env,
+            isolated: true,
+            width: 118,
+            height: 42,
+            startupWaitMs: 100,
+            stderrPath: stderr2,
+            remainOnExit: true,
+          });
+          await pane.waitForComposer(TIMEOUT);
+          expect(readEffects()).toEqual(["A", "A"]);
+          await pane.sendText("NEXT_TURN");
+          const resumedPane = await pane.waitForReplyAndTurnEnd("SECOND_DONE", TIMEOUT);
+          expect(resumedPane).toContain("● Ran printf ×2");
+          expect(resumedPane).toContain("Ran 2 commands");
+          await pane.sendText("/exit");
+          expect(await waitForPaneExit(pane, TIMEOUT)).toBe(0);
+          expect(readEffects()).toEqual(["A", "A"]);
+          const err2 = existsSync(stderr2) ? readFileSync(stderr2, "utf8") : "";
+          expect(err2).not.toContain("lifecycle reconciliation collision");
+        }
+      } finally {
+        if (pane) await pane.kill();
+        fixture.close();
+      }
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "gateway SSE same-turn repeated tool call keeps canonical id and two live rows",
+  async () => {
+    const root = createStoryRoot("fx-gateway-repeat-");
+    roots.push(root);
+    const argsA = JSON.stringify({
+      action: "run",
+      command: "printf 'G\\n' >> effects; printf 'GW_OK\\n'",
+    });
+    const seenToolIds: string[][] = [];
+    let step = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      const parsed = JSON.parse(body);
+      const prompt = Array.isArray(parsed.prompt) ? parsed.prompt : [];
+      const hasProbe = prompt.some(
+        (m: { role?: string; content?: unknown }) => m.role === "user" && JSON.stringify(m.content).includes("GW_PROBE"),
+      );
+      if (!hasProbe) return fakeGatewayFinalText("TITLE");
+      step += 1;
+      const results = prompt
+        .filter((m: { role?: string }) => m.role === "tool")
+        .flatMap((m: { content?: { toolCallId?: string }[] }) =>
+          Array.isArray(m.content) ? m.content.map((part) => String(part.toolCallId ?? "")) : [],
+        );
+      if (results.length > 0) seenToolIds.push(results);
+      if (step === 1) {
+        return fakeGatewaySse([
+          { type: "start" },
+          { type: "tool-input-start", id: "same", toolName: "shell" },
+          { type: "tool-input-delta", id: "same", delta: argsA },
+          { type: "tool-input-end", id: "same" },
+          { type: "tool-call", toolCallId: "same", toolName: "shell", input: JSON.parse(argsA) },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      if (step === 2) {
+        // Truncated attempt in Step 2: publishes provisional row ("fx_call_1"), then drops before finish.
+        return fakeGatewaySse([
+          { type: "start" },
+          { type: "tool-input-start", id: "same", toolName: "shell" },
+          { type: "tool-input-delta", id: "same", delta: argsA.slice(0, 16) },
+        ]);
+      }
+      if (step === 3) {
+        // Same-step retry reuses the same provisional id and reconciles cleanly to canonical "same".
+        return fakeGatewaySse([
+          { type: "start" },
+          { type: "tool-input-start", id: "same", toolName: "shell" },
+          { type: "tool-input-delta", id: "same", delta: argsA },
+          { type: "tool-input-end", id: "same" },
+          { type: "tool-call", toolCallId: "same", toolName: "shell", input: JSON.parse(argsA) },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewayFinalText("GW_DONE");
+    });
+    gateways.push(gateway);
+
+    const stderrPath = join(root.home, "gw-err.log");
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: root.workspace,
+      env: {
+        ...storyEnv(root, gateway),
+        FX_SOUND: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+      },
+      isolated: true,
+      width: 118,
+      height: 42,
+      startupWaitMs: 100,
+      stderrPath,
+      remainOnExit: true,
+    });
+    sessions.push(session);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("GW_PROBE");
+    const pane = await session.waitForReplyAndTurnEnd("GW_DONE", TIMEOUT);
+    expect(pane).toContain("● Ran printf ×2");
+    expect(pane).toContain("Ran 2 commands");
+    await session.sendText("/exit");
+    const deadline = Date.now() + TIMEOUT;
+    while (Date.now() < deadline && !session.paneStatus().dead) await Bun.sleep(25);
+    expect(session.paneStatus().dead).toBe(true);
+    expect(session.paneStatus().status).toBe(0);
+    const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+    expect(stderr).not.toContain("lifecycle reconciliation collision");
+    const effects = readFileSync(join(root.workspace, "effects"), "utf8").split("\n").filter(Boolean);
+    expect(effects).toEqual(["G", "G"]);
+    expect(seenToolIds).toEqual([["same"], ["same"], ["same", "same"]]);
   },
   TIMEOUT * 2,
 );

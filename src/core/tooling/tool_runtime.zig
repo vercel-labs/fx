@@ -1551,7 +1551,7 @@ const BridgeCallRow = struct {
         const words = mcp_tool_words.words(arena, tool, name, "") catch mcp_tool_words.unnamed;
         const row: BridgeCallRow = .{
             .publisher = publisher,
-            .id = .{ .turn_id = parent.turn_id, .call_id = request_id },
+            .id = .{ .turn_id = parent.turn_id, .step_id = parent.step_id, .call_id = request_id },
             .shell_call_id = parent.call_id,
             .tool = tool,
             .name = name,
