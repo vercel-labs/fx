@@ -3029,14 +3029,14 @@ describe("fx ask presentation", () => {
   const shellTags = Array.from({ length: shellRows }, (_, n) => `SHELL${n}_ROW`);
   const rowTags = (part: string, count: number) => Array.from({ length: count }, (_, n) => `${part}${n}_ROW `);
 
-  test.skipIf(!tmuxAvailable())(
-    "a narrower window while a line is open keeps every row once and draws the open line once at the new width",
+  for (const cols of [60, 40, 25]) test.skipIf(!tmuxAvailable())(
+    `a narrower window while a line is open keeps every row once and draws the open line once at ${cols} columns`,
     async () => {
       const held = heldFakeGatewayFinalText();
       const { session, stderrPath } = await startResizeAsk(100, 20, [() => held.response]);
       held.send(`${resizeRows("A", 25)}OPEN_LINE_START ${"word ".repeat(8)}`);
       await session.waitForText("OPEN_LINE_START", TIMEOUT);
-      await session.resizeWindow(60, 16);
+      await session.resizeWindow(cols, 16);
       held.release(`${"more ".repeat(8)}OPEN_LINE_END\n\n${resizeRows("B", 25)}`);
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
       const scrollback = await session.captureFullScrollback();
