@@ -15,14 +15,19 @@ pass; the others run and show progress. So progress cannot go back.
 A file can only become stricter than its copy on the base commit: it cannot be
 deleted, go from `enforced` to `pending`, lose a check, change a check's
 command, or turn a check's `passes` from true to false.
+
+A check file in the tree must be a regular file, not a symlink, of at most
+CHECK_FILE_MAX_BYTES.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import pathlib
 import re
+import stat
 import subprocess
 
 CHECK_DIR = "ci/arch-v2"
@@ -31,6 +36,8 @@ STATES = ("pending", "enforced")
 FILE_KEYS = {"ticket", "state", "checks"}
 CHECK_KEYS = {"name", "argv", "passes"}
 CHECK_TIMEOUT_SECONDS = 30 * 60
+# The largest check file holds under 1 KB.
+CHECK_FILE_MAX_BYTES = 64 * 1024
 
 
 class CheckFileError(Exception):
@@ -161,12 +168,34 @@ def tree_files(repo: pathlib.Path) -> dict[str, CheckFile]:
     for file in sorted(folder.iterdir()):
         path = f"{CHECK_DIR}/{file.name}"
         if is_check_file(path):
-            try:
-                data = file.read_bytes()
-            except OSError as error:
-                raise CheckFileError(f"{path}: cannot be read: {error}") from None
-            found[path] = parse(path, decode(path, data))
+            found[path] = parse(path, decode(path, read_tree_file(path, file)))
     return found
+
+
+def read_tree_file(path: str, file: pathlib.Path) -> bytes:
+    """The bytes of one check file in the tree. Refuses a symlink, anything
+    else that is not a regular file, such as a FIFO, a device or a folder, and
+    a file larger than CHECK_FILE_MAX_BYTES, so a planted file cannot make the
+    runner block or read without a limit."""
+    try:
+        if file.is_symlink():
+            raise CheckFileError(f"{path}: is a symlink; a check file must be a regular file")
+        # O_NOFOLLOW and O_NONBLOCK keep a file swapped in after the check
+        # above from being followed or blocking the open; fstat names what
+        # was opened.
+        fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise CheckFileError(f"{path}: is not a regular file")
+            with open(fd, "rb", closefd=False) as handle:
+                data = handle.read(CHECK_FILE_MAX_BYTES + 1)
+        finally:
+            os.close(fd)
+    except OSError as error:
+        raise CheckFileError(f"{path}: cannot be read: {error}") from None
+    if len(data) > CHECK_FILE_MAX_BYTES:
+        raise CheckFileError(f"{path}: is larger than {CHECK_FILE_MAX_BYTES:,} bytes, the most a check file may hold")
+    return data
 
 
 def run_check(repo: pathlib.Path, file: CheckFile, check: Check) -> CheckResult:

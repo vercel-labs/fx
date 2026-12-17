@@ -68,7 +68,8 @@ def check_file_report(repo: pathlib.Path, base: str) -> tuple[list[str], list[st
         old = check_files.base_files(repo, base)
         new = check_files.tree_files(repo)
     except check_files.CheckFileError as error:
-        return [], [str(error)]
+        # One line, though a check name in the file may hold a line break.
+        return [], [display(str(error))]
     except subprocess.CalledProcessError as error:
         return [], [f"check files: cannot read the base commit: {display(error.stderr.decode('utf-8', 'surrogateescape').strip())}"]
     for path, base_file in old.items():
@@ -94,12 +95,13 @@ def architecture_report(repo: pathlib.Path, base: str, head: str, body: str) -> 
     kind, failures = pr_rules.text_problems(body)
     try:
         changes = pr_rules.diff_changes(repo, base, head)
+        tree = pr_rules.read_base_tree(repo, base, head, changes) if kind == "move" else None
     except subprocess.CalledProcessError as error:
         reason = display(error.stderr.decode("utf-8", "surrogateescape").strip())
         return kind, [f"kind: {kind or 'unknown'}, diff cannot be read"], [display(failure) for failure in failures] + [f"diff: cannot read the change: {reason}"]
     failures += pr_rules.frozen_problems(changes)
     if kind is not None:
-        failures += pr_rules.kind_problems(kind, changes)
+        failures += pr_rules.kind_problems(kind, changes, tree)
     # Each failure is one line that may name a path, so a line break in the
     # path is escaped too.
     return kind, [f"kind: {kind or 'unknown'}, {len(changes)} files changed"], [display(failure) for failure in failures]

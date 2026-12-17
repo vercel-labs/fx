@@ -42,11 +42,18 @@ pub fn load(alloc: Allocator, home: []const u8, id: []const u8) ?token_pass.Answ
 /// Saves `answer` for `id`, keeping the other teams' answers. Writes nothing
 /// when the file already holds that answer.
 pub fn save(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer) !void {
+    return saveWaiting(alloc, home, id, answer, lock_wait_ms);
+}
+
+/// `save`, waiting up to `wait_ms` for the lock. The two-writers test waits
+/// longer than the other writer's whole run, so it fails only on a lost
+/// answer and never on a slow disk.
+fn saveWaiting(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer, wait_ms: u64) !void {
     var fx_dir = try openOrCreateProfile(home);
     defer fx_dir.close();
     var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const place = store_file.placeOf(&place_buffer, home, &.{file_name});
-    var held = try store_file.lock(&fx_dir, file_name, place, .record, lock_name, lock_wait_ms);
+    var held = try store_file.lock(&fx_dir, file_name, place, .record, lock_name, wait_ms);
     defer held.release();
     if (!mayChange(&held)) return;
     const existing = readSaved(alloc, fx_dir.dir, place);
@@ -475,6 +482,11 @@ test "token pass memory: a file with another hard link reads as no answer, and a
     try std.testing.expectEqualStrings(linked, in_place);
 }
 
+/// The other writer holds the lock for at most its own few saves. A slow CI
+/// disk made one save of the 200 ms `save` wait give up with `LockBusy`;
+/// this wait outlasts the other writer on any disk.
+const writer_lock_wait_ms: u64 = 60_000;
+
 /// Writes `count` answers, each for its own team, starting at team `first`.
 const ConcurrentWriter = struct {
     home: []const u8,
@@ -485,7 +497,7 @@ const ConcurrentWriter = struct {
     fn run(self: ConcurrentWriter) void {
         for (self.first..self.first + self.count) |index| {
             var id_buf: [token_pass.identity_len]u8 = undefined;
-            save(std.heap.smp_allocator, self.home, writerTeam(&id_buf, index), .has_pass) catch {
+            saveWaiting(std.heap.smp_allocator, self.home, writerTeam(&id_buf, index), .has_pass, writer_lock_wait_ms) catch {
                 _ = self.failures.fetchAdd(1, .seq_cst);
             };
         }
@@ -520,6 +532,22 @@ test "token pass memory: two writers at once lose no team's answer" {
         }
         try std.testing.expectEqual(@as(usize, 0), lost);
     }
+}
+
+test "token pass memory: a save gives up while another fx holds the lock, and writes nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(alloc, &tmp);
+    defer alloc.free(home);
+    var fx_dir = try openOrCreateProfile(home);
+    defer fx_dir.close();
+    var other = try io_mod.acquireTimedAdvisoryLock(&fx_dir, lock_name, 0);
+    defer other.release();
+    var id_buf: [token_pass.identity_len]u8 = undefined;
+    const id = token_pass.identity(&id_buf, .api_key, "vck_example_waiting", null);
+    try std.testing.expectError(error.LockBusy, save(alloc, home, id, .has_pass));
+    try std.testing.expect(load(alloc, home, id) == null);
 }
 
 test "token pass memory: a sign-out removes the signed-out credential's answer and keeps every other" {

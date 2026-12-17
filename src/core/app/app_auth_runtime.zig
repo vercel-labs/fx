@@ -1498,6 +1498,8 @@ pub fn Runtime(comptime App: type) type {
                         var request = taken;
                         defer request.deinit(app.alloc);
                         sign_in_trace.record(.team_sso, true, "outcome=failed err={s}", .{@errorName(err)});
+                    } else {
+                        sign_in_trace.record(.sign_in, true, "outcome=failed source={t} err={s}", .{ sign_in_source, @errorName(err) });
                     }
                     _ = app.auth.popPickerStage(app.alloc);
                     // Requests wait for this sign-in, on screen or hidden, and
@@ -6744,6 +6746,21 @@ test "team change on an active fx login reloads and remembers the selected crede
     try std.testing.expectEqual(credentials.Source.fx_login, app.auth.selected_source.?);
     try std.testing.expectEqual(@as(usize, 1), app.preference_write_count);
     try std.testing.expectEqual(credentials.Source.fx_login, app.last_preference_source.?);
+}
+
+test "trace keeps the DNS error for a failed sign-in" {
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    var app: TestApp = .{};
+    defer app.deinit();
+    app.auth.sign_in_transition = .{ .failed = error.NameServerFailure };
+
+    try Runtime(TestApp).collectSignInFacts(&app, (&app).agent());
+
+    var events: [1]sign_in_trace.Event = undefined;
+    try std.testing.expectEqual(@as(usize, 1), sign_in_trace.snapshotFailures(&events));
+    try std.testing.expectEqualStrings("sign_in", events[0].name());
+    try std.testing.expectEqualStrings("outcome=failed source=fx_login err=NameServerFailure", events[0].detail());
 }
 
 test "teamless direct login does not activate or persist an unvalidated authority" {

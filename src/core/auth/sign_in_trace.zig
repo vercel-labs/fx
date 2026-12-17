@@ -35,6 +35,8 @@ pub const Kind = enum {
     team_sso,
     /// A sign-in the person asked to open that fx refused, and why.
     sign_in_start,
+    sign_in,
+    api_key_validation,
 };
 
 pub const Event = struct {
