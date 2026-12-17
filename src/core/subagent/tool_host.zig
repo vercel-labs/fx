@@ -1142,7 +1142,7 @@ pub const Runtime = struct {
                                 .waiting, .stopping, .starting => turned_away = true,
                                 .capacity => {
                                     var buf: [sent_result_bytes]u8 = undefined;
-                                    return self.encodeManaged(alloc, .{ .ok = false, .error_code = "feedback_capacity", .result = capacityResult(&buf, agent) });
+                                    return self.encodeManaged(alloc, .{ .ok = false, .error_code = "feedback_capacity", .result = capacityResult(&buf, agent, self.reportRuleOf(agent)) });
                                 },
                                 .restarting => return self.refuse(alloc, .child_restarting),
                                 .unavailable => return self.refuse(alloc, .state_unavailable),
@@ -1213,7 +1213,7 @@ pub const Runtime = struct {
                 },
                 .completed => |completed| {
                     if (options.observer) |observer| observer.emit(.{ .delegation = .{ .call_id = options.invocation_id, .child_id = completed.child_id, .work_id = operation_id, .phase = .replayed } });
-                    return self.encodeManaged(alloc, .{ .ok = true, .result = "This message was sent earlier, and the subagent's work on it has ended. Its report went to you then." });
+                    return self.encodeManaged(alloc, .{ .ok = true, .result = completedReplayResult(self.reportRuleOf(agent), completed.observation.outcome) });
                 },
             }
         }
@@ -6779,6 +6779,53 @@ test "FXC-4563: under report never, a message that waits for the next turn promi
     try waitUntilQuiet(runtime);
 }
 
+test "FXC-4940: under report never, a replay of a message whose work completed says no report went" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    const quiet: model_contract.RequestInput = .{ .message = .{ .agent = "reviewer", .message = "first", .report = "never" } };
+    _ = try callTool(runtime, arena, quiet, "call-1", null);
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqual(@as(usize, 0), fixture.reportCount());
+    const replay = try callTool(runtime, arena, quiet, "call-1", null);
+    try expectBodyHas(replay, "the subagent's work on it has ended");
+    try expectBodyHas(replay, "no report went to you");
+
+    const loud: model_contract.RequestInput = .{ .message = .{ .agent = "tester", .message = "first" } };
+    _ = try callTool(runtime, arena, loud, "call-2", null);
+    try waitUntilQuiet(runtime);
+    try expectBodyHas(try callTool(runtime, arena, loud, "call-2", null), "Its report went to you then.");
+}
+
+test "FXC-4940: under report never, the answers to a full mailbox send the caller to status" {
+    var buf: [sent_result_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "tester already has 64 unread messages from you. Its next step reads them; send this one again after that, or wait for its report.",
+        capacityResult(&buf, "tester", .final),
+    );
+    const longest: [domain.max_agent_name_bytes]u8 = @splat('a');
+    const never = capacityResult(&buf, &longest, .never);
+    try std.testing.expect(std.mem.find(u8, never, "wait for its report") == null);
+    try std.testing.expect(std.mem.endsWith(u8, never, "call status to see where it stands."));
+    try std.testing.expectEqualStrings(
+        "This message was sent earlier, and the subagent's work on it has ended. Its report went to you then.",
+        completedReplayResult(.never, .failed),
+    );
+    try std.testing.expectEqualStrings(
+        "This message was sent earlier, and the subagent's work on it has ended. Its report went to you then.",
+        completedReplayResult(.final, .completed),
+    );
+}
+
 test "FXC-4961: a waiting message's call sent again leaves the rule a newer waiting message set" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -11264,7 +11311,7 @@ test "a refusal reaches the model as its code with the sentence that says what t
 
     // The working subagent keeps its instructions and its conversation.
     try std.testing.expectEqualStrings(
-        "{\"ok\":false,\"result\":\"The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them.\",\"error_code\":\"child_busy\"}",
+        "{\"ok\":false,\"result\":\"The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or send it with them once it is idle: wait for its report, or call status if its report rule is never.\",\"error_code\":\"child_busy\"}",
         try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "again", .instructions = "New rules." } }, "call-2", null),
     );
     try std.testing.expectEqualStrings(
@@ -12913,8 +12960,21 @@ test "the owner's list says what each subagent does and is for, up to a limit" {
 
 /// `message`'s refusal when the child's running turn already holds as many
 /// unread messages as it takes.
-fn capacityResult(buf: []u8, agent: []const u8) []const u8 {
+/// `message`'s answer when the child already holds its most unread
+/// messages, under the child's report `rule`.
+fn capacityResult(buf: []u8, agent: []const u8, rule: reports.Rule) []const u8 {
+    if (rule == .never) return std.mem.print(buf, "{s} already has {d} unread messages from you. Its next step reads them; send this one again after that. " ++ never_reports ++ "; call status to see where it stands.", .{ agent, managed_owner.max_unread_feedback }) catch "The subagent already has too many unread messages from you.";
     return std.mem.print(buf, "{s} already has {d} unread messages from you. Its next step reads them; send this one again after that, or wait for its report.", .{ agent, managed_owner.max_unread_feedback }) catch "The subagent already has too many unread messages from you.";
+}
+
+/// `message`'s answer to a call sent again after the work it started ended
+/// with `outcome`, under the child's report `rule`: whether that end sent a
+/// report, as `reports.reportable` decides.
+fn completedReplayResult(rule: reports.Rule, outcome: ?child_state.Outcome) []const u8 {
+    const ended = "This message was sent earlier, and the subagent's work on it has ended. ";
+    const reported = if (outcome) |known| reports.reportable(rule, .parent, known, false) else true;
+    if (reported) return ended ++ "Its report went to you then.";
+    return ended ++ "Its report rule is never and the work did not fail, so no report went to you; call status to see how it ended.";
 }
 
 /// `message`'s answer when the child is busy and the message waits, under
