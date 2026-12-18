@@ -800,7 +800,7 @@ pub const Limits = struct {
 pub const intro =
     "Skills, MCP servers, and tools you can use through the toolbox tool are listed below; they are not in your tool list.\n" ++
     "Use toolbox with open to read a skill's instructions, see a tool's arguments, or list an MCP server's tools; with search to find skills and tools by what you need, each tool with its arguments; with run to run a tool by its name with its arguments. To use an MCP server, search it with its name as server, then run what you find. To open a name listed under two headings, add kind.\n" ++
-    "Read selected skills completely, including required references.\n";
+    "Use named skills and skills that clearly match the task before you start. Read selected skills completely, including required references.\n";
 
 const sections = [_]struct { kind: Kind, title: []const u8, noun: []const u8 }{
     .{ .kind = .skill, .title = "Skills", .noun = "skills" },
@@ -874,7 +874,7 @@ fn renderTo(w: *std.Io.Writer, entries: []const Entry, limits: Limits) std.Io.Wr
 }
 
 /// The longest change note, in bytes; past it, names are counted.
-pub const max_change_note_bytes = 4 * 1024;
+const max_change_note_bytes = 4 * 1024;
 
 /// A hash of what `entries` lists: each entry's kind and name, in order. A
 /// conversation compares it with its menu's to see the toolbox change.
@@ -960,7 +960,7 @@ fn writeLine(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     if (start < text.len) try model_context_encoding.writeScalar(w, text[start..]);
 }
 
-pub const ShortLine = struct {
+const ShortLine = struct {
     text: []const u8,
     /// True when the sentence was longer than the limit and ends early.
     cut: bool,
@@ -1024,10 +1024,15 @@ test "the menu lists each kind under its own title with one short line" {
 }
 
 test "the menu never tells the model to pass over a listed MCP server" {
-    // The base prompt routes a request that names a connected server to it
-    // (src/builtins/context.zig "gateway_system_prompt: source routing"); the
-    // menu must not say the opposite.
+    // The base prompt routes a request that names a service to its connection,
+    // also when a local file has the same name (src/builtins/context.zig
+    // "gateway_system_prompt: source routing"); the menu must not say the opposite.
     try std.testing.expect(std.mem.find(u8, intro, "not a reason to use MCP") == null);
+}
+
+test "the menu intro tells the model to use matching skills, not only named ones" {
+    try std.testing.expect(std.mem.find(u8, intro, "Use named skills and skills that clearly match the task before you start.") != null);
+    try std.testing.expect(std.mem.find(u8, intro, "Read selected skills completely, including required references.\n") != null);
 }
 
 test "a run names the real tool at any size, and nothing else does" {

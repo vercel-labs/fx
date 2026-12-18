@@ -1,5 +1,5 @@
 //! Draws the inline `/monitor` menu using fx's shared `menu_frame` and `row_text`
-//! primitives: active/recent lists and a scrollable detail view.
+//! primitives: the list of monitors and a scrollable detail view.
 
 const std = @import("std");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -36,12 +36,12 @@ pub const Projection = struct {
         return monitor.supported and self.state.active;
     }
 
-    fn filtered(self: Projection, buf: *[monitor.max_menu_rows]menu.Row) []const menu.Row {
-        return menu.filterTabRows(self.state.rows, self.state.tab, self.filter, buf);
+    fn filtered(self: Projection, buf: *[monitor.max_monitors]menu.Row) []const menu.Row {
+        return menu.filterRows(self.state.rows, self.filter, buf);
     }
 };
 
-pub const DetailViewport = struct {
+const DetailViewport = struct {
     total_lines: usize = 0,
     visible_lines: usize = 0,
     max_scroll: usize = 0,
@@ -89,35 +89,16 @@ fn fitLabelCell(buf: []u8, label: []const u8, max_cols: usize) []const u8 {
 }
 
 fn listSpec(p: *const Projection, title_buf: *[48]u8, cell_ctx: *const ListCellCtx) menu_frame.Spec {
-    const prefix = switch (p.state.tab) {
-        .active => "Monitors",
-        .recent => "Recent monitors",
-    };
+    const prefix = "Monitors";
     const title = if (cell_ctx.rows.len == 0)
         prefix
     else
         fmt_rt.bufPrint(title_buf, "{s} {d}", .{ prefix, cell_ctx.rows.len }) catch prefix;
     const has_filter = std.mem.trim(u8, p.filter, " \t\r\n").len > 0;
-    const show_tabs = p.state.hasRecentRows() or p.state.tab == .recent;
-    const active_tab: ?[]const u8 = if (show_tabs) switch (p.state.tab) {
-        .active => "Active",
-        .recent => "Recent",
-    } else null;
-    const empty_message = switch (p.state.tab) {
-        .active => if (has_filter) "No matching monitors." else "No monitors are running.",
-        .recent => if (has_filter) "No matching ended monitors." else "No recently ended monitors.",
-    };
-    const empty_hint = if (p.state.tab == .active and !has_filter and p.state.hasRecentRows())
-        "Press Tab to view recent ended monitors."
-    else
-        "";
-    const cap: u16 = if (cell_ctx.rows.len == 0)
-        (if (empty_hint.len > 0) 2 else 1)
-    else
-        @intCast(@min(cell_ctx.rows.len, menu.max_list_rows));
+    const empty_message = if (has_filter) "No matching monitors." else "No monitors are running.";
+    const cap: u16 = if (cell_ctx.rows.len == 0) 1 else @intCast(@min(cell_ctx.rows.len, menu.max_list_rows));
     return .{
         .title = title,
-        .active_tab = active_tab,
         .ctx = cell_ctx,
         .item_count = cell_ctx.rows.len,
         .column_count = 4,
@@ -127,7 +108,6 @@ fn listSpec(p: *const Projection, title_buf: *[48]u8, cell_ctx: *const ListCellC
         .window_start = p.state.window_start,
         .list_cap = cap,
         .empty_message = empty_message,
-        .empty_hint = empty_hint,
     };
 }
 
@@ -182,16 +162,11 @@ fn buildDetail(arena: Allocator, p: *const Projection, r: *const menu.Row, width
         .running => if (r.run_active) "running (check active)" else "running",
         .stopping => "stopping",
         .paused => "paused",
-        .ended => "ended",
     };
     const kind_value = try fmt_rt.allocPrint(arena, "{s} · {s}", .{ menu.kindLabel(r.kind), status_suffix });
     try appendFact(&body, arena, "kind", kind_value, false);
 
     switch (r.status) {
-        .ended => {
-            var reason_buf: [128]u8 = undefined;
-            try appendFactDupe(&body, arena, "reason", menu.formatStopReason(&reason_buf, r.*), false);
-        },
         .paused => {
             if (r.stop_detail) |reason| {
                 if (!std.mem.eql(u8, reason, "paused")) try appendFact(&body, arena, "reason", reason, false);
@@ -522,7 +497,7 @@ pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, row_budget: u16
     const arena = arena_state.allocator();
     switch (p.state.screen) {
         .list => {
-            var buf: [monitor.max_menu_rows]menu.Row = undefined;
+            var buf: [monitor.max_monitors]menu.Row = undefined;
             const rows = p.filtered(&buf);
             var title_buf: [48]u8 = undefined;
             const cell_ctx = ListCellCtx{ .rows = rows, .label_cap = maxLabelWidth(width), .now_ms = p.state.now_ms };
@@ -577,7 +552,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
     const arena = arena_state.allocator();
     switch (p.state.screen) {
         .list => {
-            var buf: [monitor.max_menu_rows]menu.Row = undefined;
+            var buf: [monitor.max_monitors]menu.Row = undefined;
             const rows = p.filtered(&buf);
             var title_buf: [48]u8 = undefined;
             const cell_ctx = ListCellCtx{ .rows = rows, .label_cap = maxLabelWidth(width), .now_ms = p.state.now_ms };
@@ -637,7 +612,7 @@ fn actionAnnotation(arena: Allocator, act: menu.Action, id: []const u8, run_acti
     return switch (act) {
         .stop => fmt_rt.allocPrint(arena, "/monitor stop {s}", .{id}),
         .pause => "stops active run",
-        .@"resume" => "needs permission",
+        .@"resume" => "",
         .check_now => if (run_active) "run in progress" else "keeps next due",
     };
 }
@@ -725,30 +700,8 @@ pub fn hintVariants(p: Projection) []const []const u8 {
     return switch (p.state.screen) {
         .list => blk: {
             var first: [1]menu.Row = undefined;
-            const has_rows = menu.filterTabRows(p.state.rows, p.state.tab, p.filter, &first).len > 0;
-            const show_tabs = p.state.hasRecentRows() or p.state.tab == .recent;
-            if (!has_rows) {
-                if (show_tabs) {
-                    break :blk if (p.state.tab == .active)
-                        &.{ "tab recent     esc close", "tab  esc" }
-                    else
-                        &.{ "tab active     esc close", "tab  esc" };
-                }
-                break :blk &.{"esc close"};
-            }
-            if (show_tabs) {
-                break :blk if (p.state.tab == .active) &.{
-                    "↑↓ navigate     enter open     tab recent     esc close",
-                    "↑↓ move  enter open  tab  esc",
-                    "enter open  tab  esc",
-                    "enter esc",
-                } else &.{
-                    "↑↓ navigate     enter open     tab active     esc close",
-                    "↑↓ move  enter open  tab  esc",
-                    "enter open  tab  esc",
-                    "enter esc",
-                };
-            }
+            const has_rows = menu.filterRows(p.state.rows, p.filter, &first).len > 0;
+            if (!has_rows) break :blk &.{"esc close"};
             break :blk &.{
                 "↑↓ navigate     enter open     esc close",
                 "↑↓ move  enter open  esc",
@@ -1008,40 +961,26 @@ test "monitor controls: VT proof of narrow short detail scroll to both ends with
     try std.testing.expect(std.mem.find(u8, back_vt, "Stop monitor") != null);
 }
 
-test "monitor controls: presentation renders tabs, paused controls with plain permission wording, and read-only ended details within width" {
+test "monitor controls: presentation renders paused controls with no permission hint within width" {
     const alloc = std.testing.allocator;
-    const rows_data = [_]menu.Row{
-        .{
-            .id = @constCast("mon-1"),
-            .label = @constCast("health"),
-            .kind = .scheduled_command,
-            .body = @constCast("echo ok"),
-            .every = @constCast("5m"),
-            .events_emitted = 1,
-            .status = .paused,
-            .has_log_file = true,
-        },
-        .{
-            .id = @constCast("mon-2"),
-            .label = @constCast("watch"),
-            .kind = .stream,
-            .body = @constCast("tail -f log"),
-            .events_emitted = 2,
-            .status = .ended,
-            .stop_reason = .user_stopped,
-            .log_path = @constCast("/Users/example/.fx/monitors/sess-1/mon-2.log"),
-            .latest_output = @constCast("final output line"),
-            .has_log_file = true,
-        },
-    };
+    const rows_data = [_]menu.Row{.{
+        .id = @constCast("mon-1"),
+        .label = @constCast("health"),
+        .kind = .scheduled_command,
+        .body = @constCast("echo ok"),
+        .every = @constCast("5m"),
+        .events_emitted = 1,
+        .status = .paused,
+        .has_log_file = true,
+    }};
 
-    const recent_vt = try renderToVtText(alloc, .{
-        .state = .{ .active = true, .screen = .list, .tab = .recent, .rows = @constCast(&rows_data) },
+    const list_vt = try renderToVtText(alloc, .{
+        .state = .{ .active = true, .screen = .list, .rows = @constCast(&rows_data) },
     }, 100, 14);
-    defer alloc.free(recent_vt);
-    try std.testing.expect(std.mem.find(u8, recent_vt, "Recent") != null);
-    try std.testing.expect(std.mem.find(u8, recent_vt, "mon-2") != null);
-    try std.testing.expect(std.mem.find(u8, recent_vt, "stopped") != null);
+    defer alloc.free(list_vt);
+    try std.testing.expect(std.mem.find(u8, list_vt, "Monitors 1") != null);
+    try std.testing.expect(std.mem.find(u8, list_vt, "Recent") == null);
+    try std.testing.expect(std.mem.find(u8, list_vt, "tab") == null);
 
     const paused_vt = try renderToVtText(alloc, .{
         .state = .{
@@ -1050,45 +989,16 @@ test "monitor controls: presentation renders tabs, paused controls with plain pe
             .open_id = @constCast("mon-1"),
             .open_status = .paused,
             .selected_action = .@"resume",
-            .feedback = @constCast("Resuming this monitor needs a new permission check."),
-            .feedback_is_error = true,
             .rows = @constCast(&rows_data),
         },
     }, 80, 16);
     defer alloc.free(paused_vt);
     try std.testing.expect(std.mem.find(u8, paused_vt, "Resume monitor") != null);
     try std.testing.expect(std.mem.find(u8, paused_vt, "Stop monitor") != null);
-    try std.testing.expect(std.mem.find(u8, paused_vt, "needs permission") != null);
-    try std.testing.expect(std.mem.find(u8, paused_vt, "fresh admission") == null);
+    // Resume needs nothing, so no hint says it does.
+    try std.testing.expect(std.mem.find(u8, paused_vt, "permission") == null);
     try std.testing.expect(std.mem.find(u8, paused_vt, "Change interval") == null);
     try std.testing.expect(std.mem.find(u8, paused_vt, "View log") == null);
-
-    const ended_state: menu.State = .{
-        .active = true,
-        .screen = .detail,
-        .tab = .recent,
-        .open_id = @constCast("mon-2"),
-        .open_status = .ended,
-        .selected_action = null,
-        .detail_action_visible = false,
-        .rows = @constCast(&rows_data),
-    };
-    const ended_vp = try inspectDetailViewport(alloc, .{ .state = ended_state }, 80, 16);
-    try std.testing.expect(!ended_vp.selected_action_visible);
-    try std.testing.expectEqual(@as(?usize, null), ended_vp.action_line_start);
-    const ended_vt = try renderToVtText(alloc, .{ .state = ended_state }, 80, 16);
-    defer alloc.free(ended_vt);
-    try std.testing.expect(std.mem.find(u8, ended_vt, "stopped") != null);
-    try std.testing.expect(std.mem.find(u8, ended_vt, "mon-2.log") != null);
-    try std.testing.expect(std.mem.find(u8, ended_vt, "final output line") != null);
-    try std.testing.expect(std.mem.find(u8, ended_vt, "Restart") == null);
-    try std.testing.expect(std.mem.find(u8, ended_vt, "Stop monitor") == null);
-    try std.testing.expect(std.mem.find(u8, ended_vt, "Resume monitor") == null);
-    try std.testing.expect(std.mem.find(u8, ended_vt, "View log") == null);
-    for (hintVariants(.{ .state = ended_state })) |variant| {
-        try std.testing.expect(std.mem.find(u8, variant, "enter") == null);
-        try std.testing.expect(std.mem.find(u8, variant, "select") == null);
-    }
 }
 
 fn renderToVtGrid(alloc: Allocator, p: Projection, width: u16, row_budget: u16) !vt_emulator.Grid {
@@ -1229,97 +1139,6 @@ test "monitor details: VT grid renders live list, detail, warnings, and pinned s
             }
         }
     }
-}
-
-test "monitor details: ended monitor renders read-only stop reason, log path, and escaped preview with zero actions and full two-end scrolling" {
-    const alloc = std.testing.allocator;
-    const rows_data = [_]menu.Row{.{
-        .id = @constCast("mon-1"),
-        .label = @constCast("app-logs"),
-        .kind = .stream,
-        .body = @constCast("step1\nstep2\nstep3\nstep4\nstep5"),
-        .status = .ended,
-        .stop_reason = .command_ended,
-        .stop_detail = @constCast("exit 2"),
-        .log_path = @constCast("/Users/example/very/deep/profile/path/.fx/monitors/session-12345/mon-1.log"),
-        .latest_output = @constCast("out-1\nout-2 \x1b[31mRED\x1b[0m\nout-3\nout-4"),
-        .has_log_file = true,
-    }};
-    var state: menu.State = .{
-        .active = true,
-        .screen = .detail,
-        .tab = .recent,
-        .open_id = @constCast("mon-1"),
-        .open_status = .ended,
-        // Even if a stale action or flag is present, zero-action ended rows never expose or retain it.
-        .selected_action = .stop,
-        .detail_action_visible = true,
-        .rows = @constCast(&rows_data),
-    };
-
-    for ([_]struct { w: u16, h: u16 }{
-        .{ .w = 100, .h = 12 },
-        .{ .w = 40, .h = 8 },
-        .{ .w = 80, .h = 2 },
-        .{ .w = 80, .h = 1 },
-    }) |dim| {
-        const vp = try inspectDetailViewport(alloc, .{ .state = state }, dim.w, dim.h);
-        try std.testing.expect(!vp.selected_action_visible);
-        try std.testing.expectEqual(@as(?usize, null), vp.action_line_start);
-        try std.testing.expectEqual(@as(?usize, null), vp.selected_action_line);
-        try std.testing.expect(vp.max_scroll > 0);
-    }
-
-    for (hintVariants(.{ .state = state })) |variant| {
-        try std.testing.expect(std.mem.find(u8, variant, "enter") == null);
-        try std.testing.expect(std.mem.find(u8, variant, "select") == null);
-    }
-
-    for ([_]u16{ 100, 40 }) |width| {
-        const top_vt = try renderToVtText(alloc, .{ .state = state }, width, 8);
-        defer alloc.free(top_vt);
-        try std.testing.expect(std.mem.find(u8, top_vt, "command ended (exit 2)") != null);
-        try std.testing.expect(std.mem.find(u8, top_vt, "mon-1.log") != null);
-        try std.testing.expect(std.mem.find(u8, top_vt, "Stop monitor") == null);
-        try std.testing.expect(std.mem.find(u8, top_vt, "Pause monitor") == null);
-        try std.testing.expect(std.mem.find(u8, top_vt, "Resume monitor") == null);
-        try std.testing.expect(std.mem.find(u8, top_vt, "Check now") == null);
-    }
-
-    // Scrolling Down clears any stale selected_action and reaches the escaped preview tail.
-    for (0..30) |_| {
-        _ = try stepDetailNavigation(alloc, &state, "", 40, 8, 1);
-    }
-    try std.testing.expectEqual(@as(?menu.Action, null), state.selected_action);
-    try std.testing.expect(state.detail_scroll > 0);
-    const bot_vt = try renderToVtText(alloc, .{ .state = state }, 40, 8);
-    defer alloc.free(bot_vt);
-    try std.testing.expect(std.mem.find(u8, bot_vt, "latest output") != null);
-    try std.testing.expect(std.mem.find(u8, bot_vt, "\\x1b") != null);
-    try std.testing.expect(std.mem.find(u8, bot_vt, "out-4") != null);
-    try std.testing.expect(std.mem.findScalar(u8, bot_vt, 0x1b) == null);
-
-    // At 80x2 (row_budget == 2), both rows carry scrollable content with no action slot reserved.
-    const short_vp = try inspectDetailViewport(alloc, .{ .state = state }, 80, 2);
-    try std.testing.expectEqual(@as(usize, 2), short_vp.visible_lines);
-    try std.testing.expect(!short_vp.selected_action_visible);
-    for (0..30) |_| {
-        _ = try stepDetailNavigation(alloc, &state, "", 80, 2, 1);
-    }
-    const short_bot = try renderToVtText(alloc, .{ .state = state }, 80, 2);
-    defer alloc.free(short_bot);
-    try std.testing.expect(std.mem.find(u8, short_bot, "out-3") != null);
-    try std.testing.expect(std.mem.find(u8, short_bot, "out-4") != null);
-
-    // Stepping Up returns to scroll 0 with top facts visible and selected_action still null.
-    for (0..30) |_| {
-        _ = try stepDetailNavigation(alloc, &state, "", 40, 8, -1);
-    }
-    try std.testing.expectEqual(@as(usize, 0), state.detail_scroll);
-    try std.testing.expectEqual(@as(?menu.Action, null), state.selected_action);
-    const back_vt = try renderToVtText(alloc, .{ .state = state }, 40, 8);
-    defer alloc.free(back_vt);
-    try std.testing.expect(std.mem.find(u8, back_vt, "command ended (exit 2)") != null);
 }
 
 test "short monitor: 80x12 detail with feedback keeps one visible selected action pinned, feedback readable, and drops enter hint when row_budget <= 1" {

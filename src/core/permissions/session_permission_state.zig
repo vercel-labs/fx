@@ -6,9 +6,9 @@ const legacy_schema_version: u8 = 1;
 pub const schema_version: u8 = 2;
 pub const max_rules: usize = 1024;
 pub const max_identity_bytes: usize = 4096;
-pub const max_display_identity_bytes: usize = 4096;
+const max_display_identity_bytes: usize = 4096;
 
-pub const RuleId = struct {
+const RuleId = struct {
     value: u64,
 };
 
@@ -302,14 +302,14 @@ pub fn migrateV1ToV2(alloc: Allocator, state: State) !State {
     return migrated;
 }
 
-pub const SetEvent = struct {
+const SetEvent = struct {
     key: RuleKey,
     display_identity: []const u8,
     decision: Decision,
     expected_generation: ?u64,
 };
 
-pub const RevokeEvent = struct {
+const RevokeEvent = struct {
     id: RuleId,
     expected_generation: u64,
 };

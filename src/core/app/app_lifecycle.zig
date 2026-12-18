@@ -239,7 +239,7 @@ pub fn closeOnHangup(turn_running: bool) void {
 /// here comes from outside. Called before raw mode turns on, with the tty
 /// mode fx found at startup. A signal that fx's parent ignored stays ignored
 /// (`signal_disposition.zig`).
-pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
+fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
     installAbnormalExitHandlersWithProgress(tmux, false, found);
 }
 
@@ -827,7 +827,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     return state;
 }
 
-pub const LaunchViewportConfig = struct {
+const LaunchViewportConfig = struct {
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
@@ -971,7 +971,7 @@ fn writeShutdownMarker(path: []const u8) !void {
 
 // Test-only barrier holding `shutdownInteractiveShell` before `disableRawMode`
 // (`tests/e2e/tui-resume.test.ts`); compiled out of libfx and returns after one
-// getenv when unset. Move onto `test_markers.zig` after PR #2295 merges.
+// getenv when unset.
 var before_disable_raw_test_hook: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
 
 fn holdBeforeDisableRawMode() void {
@@ -1584,7 +1584,7 @@ const FullTranscriptLifecycleState = enum {
     projection_only,
 };
 
-pub const FullTranscriptApprovalTransition = enum {
+const FullTranscriptApprovalTransition = enum {
     inactive,
     closed,
     handed_off,
@@ -1701,7 +1701,7 @@ pub fn setApprovalScreenMouseTracking(
     try setAlternateScreenMouseTracking(terminal, shell, metrics, .file_approval, enabled);
 }
 
-pub fn enterCatalogMenuScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
+fn enterCatalogMenuScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
     try enterAlternateScreen(terminal, shell, metrics, .catalog_menu);
 }
 
@@ -1753,7 +1753,7 @@ pub fn closeFullTranscript(
     }
 }
 
-pub fn handoffFullTranscriptToApproval(
+fn handoffFullTranscriptToApproval(
     alloc: Allocator,
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
@@ -2789,8 +2789,8 @@ test "a resume holds frames in a terminal larger than fx draws, and draws at a s
 }
 
 test "a resume into another size records it on the tape, and one fx keeps or refuses records nothing" {
-    // From #5419's review: a session recorded with FX_RECORD and resized while
-    // fx was stopped replayed the frames after `fg` at the old size.
+    // A session recorded with FX_RECORD and resized while fx is stopped
+    // replays the frames after `fg` at the new size.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

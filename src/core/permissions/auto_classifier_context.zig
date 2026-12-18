@@ -17,7 +17,7 @@ const omitted_permission_feedback_label = "omitted_trusted_user_permission_feedb
 const content_omission_marker = " [... omitted ...] ";
 const count_marker_reserve: usize = 64;
 
-pub fn isCanonicalRootUserContext(context: []const u8) bool {
+fn isCanonicalRootUserContext(context: []const u8) bool {
     if (context.len == 0 or context.len > max_root_user_bytes or
         !std.mem.endsWith(u8, context, "\n"))
     {

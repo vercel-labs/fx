@@ -812,8 +812,6 @@ function gridFromAnsiCapture(capture: string): string[] {
   return capture.replace(/\n$/, "").split("\n").map(stripAnsi);
 }
 
-// FXC-4324: this reader left all but the ESC of an escape it did not read
-// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
 test("gridFromAnsiCapture leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
   expect(gridFromAnsiCapture(`pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04\n`)).toEqual(["pa01pa02pa03pa04"]);
 });

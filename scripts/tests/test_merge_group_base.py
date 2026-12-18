@@ -89,8 +89,8 @@ class RunBlockTests(unittest.TestCase):
     STEP = "      - name: Decide\n"
 
     def test_a_deeper_copy_of_the_step_line_is_not_the_step(self) -> None:
-        # The deep review of #5976: the step was found wherever its name line
-        # was a substring, so a deeper copy in a block scalar came first.
+        # The step is found by its own name line, not by a substring, so a
+        # deeper copy in a block scalar does not come first.
         workflow = "    steps:\n      - name: Doc\n        run: |\n            - name: Decide\n          echo doc\n      - name: Decide\n        run: echo real\n"
         self.assertEqual("echo real\n", run_block(workflow, self.STEP))
 

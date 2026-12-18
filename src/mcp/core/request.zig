@@ -61,7 +61,7 @@ pub const Outcome = enum {
     }
 };
 
-pub const PeerResponse = enum {
+const PeerResponse = enum {
     result,
     peer_error,
 

@@ -47,12 +47,12 @@ pub const ProjectMcpAction = union(enum) {
     reset,
 };
 
-pub const ProjectMcpTransition = struct {
+const ProjectMcpTransition = struct {
     choices: ProjectMcpChoices,
     authority_reduced: bool,
 };
 
-pub const ParsePolicy = struct {
+const ParsePolicy = struct {
     source: mcp_contract.ConfigSource,
     scope: mcp_contract.ConfigScope,
     force_optional: bool = false,
@@ -66,7 +66,7 @@ const ParsedTimeouts = struct {
     operation_ms: u32,
 };
 
-pub const WorkspaceDiagnosticCause = enum {
+const WorkspaceDiagnosticCause = enum {
     invalid_json,
     root_must_be_object,
     servers_must_be_object,
@@ -85,7 +85,7 @@ pub const WorkspaceDiagnosticCause = enum {
 };
 
 /// The keys fx reads but doesn't act on.
-pub const IgnoredKey = enum { required, restart_limit };
+const IgnoredKey = enum { required, restart_limit };
 
 /// Why fx won't read a whole config file.
 pub const FileProblem = enum {
@@ -97,7 +97,7 @@ pub const FileProblem = enum {
     unreadable,
 };
 
-pub const WorkspaceEnvironmentField = enum {
+const WorkspaceEnvironmentField = enum {
     command,
     argument,
     environment,
@@ -149,7 +149,7 @@ fn noteInvalidEntry(alloc: Allocator, notes: *std.ArrayList(WorkspaceDiagnostic)
 /// `entryProblem`, with the URL's own reason when the entry's URL is what failed.
 /// The strict parse keeps its one error for a URL (`McpConfigInvalidUrl`), so the
 /// reason is found again here from the entry's "url".
-pub fn entryProblemOf(err: anyerror, value: std.json.Value) EntryProblem {
+fn entryProblemOf(err: anyerror, value: std.json.Value) EntryProblem {
     if (err == error.McpConfigInvalidUrl) if (urlProblem(value)) |problem| return problem;
     return entryProblem(err);
 }
@@ -368,7 +368,7 @@ pub const WorkspaceParseResult = struct {
 };
 
 const ProfileDiagnosticCause = mcp_contract.ProfileConfigWarningCause;
-pub const ProfileDiagnostic = mcp_contract.ProfileConfigWarning;
+const ProfileDiagnostic = mcp_contract.ProfileConfigWarning;
 
 pub const ProfileParseResult = struct {
     configs: std.ArrayList(McpServerConfig) = .empty,
@@ -801,7 +801,7 @@ pub fn parseWorkspaceJson(
     return parseWorkspaceJsonInternal(alloc, json_text, scope, choices);
 }
 
-pub fn parseWorkspaceJsonWithEnvironment(
+fn parseWorkspaceJsonWithEnvironment(
     alloc: Allocator,
     json_text: []const u8,
     scope: mcp_contract.ConfigScope,
@@ -991,7 +991,7 @@ pub fn hasValidEnvTemplates(config: *const McpServerConfig) bool {
     return true;
 }
 
-pub fn validateTemplateSyntax(input: []const u8) bool {
+fn validateTemplateSyntax(input: []const u8) bool {
     var cursor: usize = 0;
     while (cursor < input.len) {
         const relative_start = std.mem.find(u8, input[cursor..], "${") orelse return true;
@@ -1270,7 +1270,7 @@ fn resolveAdmission(
     return .pending;
 }
 
-pub fn mergeNative(
+fn mergeNative(
     alloc: Allocator,
     primary: *std.ArrayList(McpServerConfig),
     workspace: *std.ArrayList(McpServerConfig),

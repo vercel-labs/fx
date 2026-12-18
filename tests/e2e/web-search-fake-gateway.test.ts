@@ -572,9 +572,9 @@ describe("web_search Gateway fixture", () => {
   test(
     "fx ask names a web_search call with a wide query on whole characters with an ellipsis",
     async () => {
-      // FXC-4463: the label clips the query into 160 bytes, which hold fewer
-      // than its 117 columns of wide characters, and it was cut inside a
-      // character, shown as `\xe7`, with no "...".
+      // The label clips the query into 160 bytes, which hold fewer than its
+      // 117 columns of wide characters; a cut inside a character would show
+      // as `\xe7`, with no "...".
       const root = createIsolatedRoot();
       const gateway = startFakeGateway([
         outerSearchCall({ query: "\u754c".repeat(61) }),

@@ -439,7 +439,7 @@ pub fn snapshotCaptureScript(
     return std.mem.replaceOwned(u8, alloc, template, "@NONCE@", nonce);
 }
 
-pub fn formatInvocationCommand(
+fn formatInvocationCommand(
     alloc: Allocator,
     invocation: *const Invocation,
 ) Allocator.Error![]u8 {

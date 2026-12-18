@@ -100,7 +100,7 @@ pub const TokenSet = struct {
 /// an integer. The caller checks it with `expiryTimestampMs` after it holds
 /// the rotated refresh token, so a reply that rotated the token reaches the
 /// caller's plan whatever lifetime it gave (`plan.afterFailedRefresh`).
-pub const RefreshedTokenSet = struct {
+const RefreshedTokenSet = struct {
     access_token: []u8,
     refresh_token: ?[]u8 = null,
     expires_in: ?i64,
@@ -158,7 +158,7 @@ pub fn takeBrowserPollResult(
     } };
 }
 
-pub const TokenTypeHint = enum {
+const TokenTypeHint = enum {
     access_token,
     refresh_token,
 };
@@ -463,7 +463,7 @@ pub fn parseDeviceAuthorization(alloc: Allocator, bytes: []const u8) !DeviceAuth
     };
 }
 
-pub fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
+fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
     var reply = try parseRefreshedTokenSet(alloc, bytes);
     const expires_in = reply.expires_in orelse {
         reply.deinit(alloc);
@@ -621,7 +621,7 @@ pub const FormBody = struct {
     }
 };
 
-pub fn percentEncode(writer: *std.Io.Writer, value: []const u8) !void {
+fn percentEncode(writer: *std.Io.Writer, value: []const u8) !void {
     const hex = "0123456789ABCDEF";
     for (value) |byte| {
         const safe = std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or byte == '.' or byte == '~';
@@ -635,7 +635,7 @@ pub fn percentEncode(writer: *std.Io.Writer, value: []const u8) !void {
     }
 }
 
-pub const QueryError = std.mem.Allocator.Error || error{
+const QueryError = std.mem.Allocator.Error || error{
     MissingQueryParameter,
     InvalidPercentEncoding,
     EmptyQueryValue,
@@ -668,7 +668,7 @@ pub fn queryValueNonEmptyAlloc(
     return value;
 }
 
-pub fn percentDecodeAlloc(alloc: Allocator, value: []const u8) QueryError![]u8 {
+fn percentDecodeAlloc(alloc: Allocator, value: []const u8) QueryError![]u8 {
     return percentDecodeAllocDetailed(alloc, value) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidPercentEncoding,

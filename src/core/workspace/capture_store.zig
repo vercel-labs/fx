@@ -135,7 +135,7 @@ pub const Listing = enum { indexer, git };
 
 /// How the capture index started: a copy of the user's index, a rebuild
 /// from HEAD (split index), or this worktree's index from a previous capture.
-pub const IndexStart = enum { copied, rebuilt, persisted };
+const IndexStart = enum { copied, rebuilt, persisted };
 
 /// What one capture did. A field stays at its default when the capture
 /// stopped before measuring it, so a failure never claims a fact it did not
@@ -1410,7 +1410,7 @@ const PackIndex = struct {
 };
 
 /// One `list_refs` line.
-pub const RefLine = struct {
+const RefLine = struct {
     /// `refs/fx/sessions/<key>/<worktree>`.
     name: []const u8,
     /// The session's `sessionKey`.
@@ -2150,7 +2150,7 @@ fn pathKey(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return fmt_rt.allocPrint(arena, "{x}", .{digest[0..16]});
 }
 
-pub const CopyRequest = struct {
+const CopyRequest = struct {
     /// The fx profile root, such as `~/.fx`.
     profile_root: []const u8,
     /// The session whose captures are copied. Its refs are only read.
@@ -2162,7 +2162,7 @@ pub const CopyRequest = struct {
 };
 
 /// What `copySessionRefs` did, counted in refs and stores.
-pub const CopyResult = struct {
+const CopyResult = struct {
     /// Refs created for the receiving session.
     copied: usize = 0,
     /// Refs the receiving session already had at the same commit, such as
@@ -2179,7 +2179,7 @@ pub const CopyResult = struct {
     failed_stores: usize = 0,
 };
 
-pub const CopyError = Allocator.Error || error{InvalidRequest};
+const CopyError = Allocator.Error || error{InvalidRequest};
 
 /// Gives `to_session_id` every capture `from_session_id` has, for a fork:
 /// each of the first session's refs, in every repository's store, gets a
@@ -2992,7 +2992,7 @@ fn captureBesideFifo(repos: TestRepos, repo: Repository, fifo: []const u8, budge
     return .{ outcome, started.durationTo(.now(testing.io, .awake)).raw.toMilliseconds() };
 }
 
-test "FXC-2533: copyPreservingTime refuses a FIFO index at once instead of waiting for a writer" {
+test "copyPreservingTime refuses a FIFO index at once instead of waiting for a writer" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

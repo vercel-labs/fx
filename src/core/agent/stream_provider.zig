@@ -186,7 +186,7 @@ pub const DeliveryCertainty = struct {
 };
 
 /// The host's say on whether a request may leave (`DeliveryCertainty.beginDelivery`).
-pub const DeliveryGate = struct {
+const DeliveryGate = struct {
     context: *anyopaque,
     may_send_fn: *const fn (context: *anyopaque) bool,
     withdraw_fn: ?*const fn (context: *anyopaque) void = null,
@@ -350,7 +350,7 @@ test "a cancel the pulse learns of counts, and a host with no pulse reads the fl
     try std.testing.expect(try cancelledAfterPulse(&cancel_flag, null));
 }
 
-test "FXC-4370: a turn already cancelled counts as cancelled with no pulse" {
+test "a turn already cancelled counts as cancelled with no pulse" {
     const FailingPulse = struct {
         runs: usize = 0,
 
@@ -698,7 +698,7 @@ pub const ModelRequest = struct {
     }
 };
 
-pub const ResultOwnership = enum {
+const ResultOwnership = enum {
     borrowed,
     owned,
 };
@@ -731,6 +731,15 @@ pub const FailureKind = enum {
             .service_unavailable => .unavailable,
             .gateway_timeout => .gateway_timeout,
             else => if (types.isRetryableServerStatus(@backingInt(status))) .server_error else .provider_error,
+        };
+    }
+
+    /// Whether the same request can succeed later: a rate limit or a failure
+    /// on the provider's side. Every other kind fails the same way again.
+    pub fn resendable(self: FailureKind) bool {
+        return switch (self) {
+            .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => true,
+            .invalid_request, .unauthorized, .forbidden, .request_too_large, .quota_exhausted, .provider_error => false,
         };
     }
 };
@@ -799,7 +808,7 @@ pub fn isContextOverflow(failure: Failure) bool {
 }
 
 /// What tells whether a refusal that names no cause refused the request's length.
-pub const LengthEvidence = struct {
+const LengthEvidence = struct {
     /// The error body gives no reason (`gateway_error_format.namesNoCause`).
     names_no_cause: bool,
     /// The catalog gives the model no context window.

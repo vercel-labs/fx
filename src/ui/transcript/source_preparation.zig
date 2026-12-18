@@ -1216,7 +1216,7 @@ pub fn prepareFullTranscriptViewportSource(
     };
 }
 
-pub fn prepareFullTranscriptViewportSourceInterruptible(
+fn prepareFullTranscriptViewportSourceInterruptible(
     self: anytype,
     alloc: Allocator,
     bytes: []u8,
@@ -1666,7 +1666,7 @@ fn prepareTranscriptSourceInternal(
 
 /// How one preparation uses the frozen prefix: the state to resume from, if
 /// it is still valid, and where to capture a new one.
-pub const PrefixPlan = struct {
+const PrefixPlan = struct {
     store: ?*frozen_prefix.FrozenPrefix = null,
     resume_from: ?*const transcript_blocks.PreparationResume = null,
     capture_at: ?usize = null,

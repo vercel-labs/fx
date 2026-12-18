@@ -48,7 +48,7 @@ pub const Geometry = struct {
     }
 };
 
-pub const InputPointerPosition = struct {
+const InputPointerPosition = struct {
     row_index: usize,
     content_column: usize,
 };
@@ -58,7 +58,7 @@ pub const Cursor = struct {
     col: u16,
 };
 
-pub const ComposedFooterRow = struct {
+const ComposedFooterRow = struct {
     row: u16,
     text: std.ArrayList(u8) = .empty,
 
@@ -173,10 +173,6 @@ pub const FooterViewport = struct {
     pub fn setCursor(self: *FooterViewport, row: u16, col: u16) void {
         self.cursor = .{ .row = row, .col = col };
         self.cursor_visible = true;
-    }
-
-    pub fn hideCursor(self: *FooterViewport) void {
-        self.cursor_visible = false;
     }
 
     pub fn eraseCurrentFrame(self: *FooterViewport, shell: anytype, metrics: *Metrics) !void {

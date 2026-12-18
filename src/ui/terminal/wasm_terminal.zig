@@ -13,7 +13,7 @@ pub fn pollInput(timeout_ms: i32) i32 {
     return fx_term_poll_input(timeout_ms);
 }
 
-pub fn querySize() !Size {
+fn querySize() !Size {
     var cols: u16 = 0;
     var rows: u16 = 0;
     fx_term_size(&cols, &rows);

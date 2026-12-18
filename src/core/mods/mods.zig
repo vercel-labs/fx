@@ -25,7 +25,7 @@ pub const ModRoots = mod_pins.ModRoots;
 pub const RootKind = mod_pins.RootKind;
 pub const Pin = pins.Pin;
 pub const PinResult = pins.PinResult;
-pub const PinOps = pins.Ops;
+const PinOps = pins.Ops;
 pub const Step = store.Step;
 pub const Outcome = store.Outcome;
 pub const Invalid = store.Invalid;
@@ -81,7 +81,7 @@ pub fn pin(alloc: std.mem.Allocator, root_path: []const u8, name: []const u8) !P
     return pins.pin(alloc, root_path, name, realPinOps());
 }
 
-pub fn reloadPin(alloc: std.mem.Allocator, root_path: []const u8, name: []const u8, old_pin: *?Pin) !PinResult {
+fn reloadPin(alloc: std.mem.Allocator, root_path: []const u8, name: []const u8, old_pin: *?Pin) !PinResult {
     return pins.reload(alloc, root_path, name, old_pin, realPinOps());
 }
 
@@ -89,7 +89,7 @@ pub fn collect(root_path: []const u8, name: []const u8) !Outcome {
     return store.collect(realStore(root_path), name);
 }
 
-pub fn realStore(root_path: []const u8) Store {
+fn realStore(root_path: []const u8) Store {
     return .{
         .root_path = root_path,
         .ops = realOps(),
@@ -164,7 +164,7 @@ pub const RefreshResult = union(enum) {
     refused: store.Outcome,
 };
 
-pub const PreparedUpdate = struct {
+const PreparedUpdate = struct {
     name: []const u8,
     is_git: bool,
     old_commit: ?[]const u8 = null,
@@ -186,7 +186,7 @@ pub const PreparedUpdate = struct {
     }
 };
 
-pub const PrepareUpdateResult = union(enum) {
+const PrepareUpdateResult = union(enum) {
     prepared: PreparedUpdate,
     not_installed,
     bad_mod,
@@ -764,7 +764,7 @@ pub const ModProviderEntry = struct {
     definition: configured_provider.Definition,
 };
 
-pub const ModProviders = struct {
+const ModProviders = struct {
     entries: []ModProviderEntry = &.{},
     problems: [][]u8 = &.{},
     arena: ?*std.heap.ArenaAllocator = null,
@@ -782,7 +782,7 @@ pub const ModProviders = struct {
 /// name order, each with its mod name and link path (`<root>/<name>`).
 /// Disabled, unreadable, and invalid mods contribute nothing; broken enabled
 /// mods append a plain problem sentence naming the mod.
-pub fn loadModProviders(alloc: std.mem.Allocator, root_path: []const u8) !ModProviders {
+fn loadModProviders(alloc: std.mem.Allocator, root_path: []const u8) !ModProviders {
     const arena = try alloc.create(std.heap.ArenaAllocator);
     arena.* = .init(alloc);
     errdefer {

@@ -18,10 +18,6 @@ pub const FailureDiagnostics = struct {
     pub fn schemaText(self: FailureDiagnostics) []const u8 {
         return self.schema orelse "";
     }
-
-    pub fn requestShapeText(self: FailureDiagnostics) []const u8 {
-        return self.request_shape orelse "";
-    }
 };
 
 /// Gateway error bodies are small; anything larger is not one.

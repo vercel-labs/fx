@@ -159,7 +159,6 @@ fn pruneSessionLogs(alloc: Allocator, folder: []const u8, session: []const u8, k
         var name_buf: [saved.id_prefix.len + 20 + ".log.1".len]u8 = undefined;
         const name = std.mem.print(&name_buf, "{s}{d}.log", .{ prefix, log.number }) catch continue;
         dir.deleteFile(io, name) catch |err| if (err != error.FileNotFound) continue;
-        if (registry) |r| r.noteLogEvicted(session, log.number);
         const rolled = std.mem.print(&name_buf, "{s}{d}.log.1", .{ prefix, log.number }) catch continue;
         dir.deleteFile(io, rolled) catch {}; // Rolled file may not exist.
     }
@@ -279,7 +278,7 @@ test "a name that is not plain names no file, and a folder goes with its session
     try std.testing.expectError(error.FileNotFound, readAll(alloc, path, 16));
 }
 
-test "FXC-2664: a regular monitor log is created with mode 0600 and appended to" {
+test "a regular monitor log is created with mode 0600 and appended to" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -296,7 +295,7 @@ test "FXC-2664: a regular monitor log is created with mode 0600 and appended to"
     try std.testing.expectEqualStrings("one\ntwo\n", bytes);
 }
 
-test "FXC-2664: a FIFO monitor log fails the append at once and the open never waits for a reader" {
+test "a FIFO monitor log fails the append at once and the open never waits for a reader" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

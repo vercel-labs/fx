@@ -217,7 +217,7 @@ fn freeAny(alloc: Allocator, comptime T: type, value: T) void {
 //                  encoded ConversationEnvelope
 // ---------------------------------------------------------------------------
 
-pub const FrameMeta = struct {
+const FrameMeta = struct {
     /// Offset of this frame inside the cache file.
     file_offset: u64,
     /// Offset of the corresponding line inside events.jsonl.
@@ -447,7 +447,7 @@ fn copyFixtureSession(alloc: Allocator, dir: std.Io.Dir) ![]u8 {
     return log;
 }
 
-test "FXC-2762: a FIFO history cache is refused at once, and its open never waits for a writer" {
+test "a FIFO history cache is refused at once, and its open never waits for a writer" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -467,7 +467,7 @@ test "FXC-2762: a FIFO history cache is refused at once, and its open never wait
     try std.testing.expectError(error.HistoryCacheUnsafe, opened);
 }
 
-test "FXC-2762: a regular history cache opens read-only through the regular-file helper" {
+test "a regular history cache opens read-only through the regular-file helper" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = "cache" });

@@ -19,7 +19,7 @@ pub const TranscriptBodyDisposition = union(enum) {
     retain: RetainedTranscriptBody,
 };
 
-pub const StableRetainCandidate = struct {
+const StableRetainCandidate = struct {
     full_transcript_active: bool = false,
     committed_layout_id: u64,
     committed_flow: []const u8,

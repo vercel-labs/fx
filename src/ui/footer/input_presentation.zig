@@ -30,13 +30,13 @@ pub const appendClipped = row_text.appendClipped;
 pub const appendAbsoluteColumn = row_text.appendAbsoluteColumn;
 
 pub const PickerKind = enum { model_stage, copy_stage, provider_stage, models, effort, file, slash, skills, help, settings, sessions, fork, agents, mcp, monitors, usage, auth };
-pub const CappedInputRows = struct {
+const CappedInputRows = struct {
     row_limit: usize,
     total_lines: u16,
     input_extra: u16,
 };
 
-pub const RawInputGeometry = struct {
+const RawInputGeometry = struct {
     summary: visual_layout.Summary,
     window: visual_layout.VisibleWindow,
     total_lines: u16,
@@ -46,7 +46,7 @@ pub const RawInputGeometry = struct {
     picker_start_col: u16,
 };
 
-pub const ComposedInputRows = struct {
+const ComposedInputRows = struct {
     rows: std.ArrayList(std.ArrayList(u8)) = .empty,
 
     pub fn deinit(self: *ComposedInputRows, alloc: Allocator) void {
@@ -324,7 +324,7 @@ fn slashCompletionPickerActive(ctx: RenderContext, modal_active: bool, show_mode
     return slashCompletionPickerPrefix(ctx, modal_active, show_model_query, show_file_query) != null;
 }
 
-pub fn slashCompletionPickerCount(ctx: RenderContext, modal_active: bool, show_model_query: bool, show_file_query: bool) usize {
+fn slashCompletionPickerCount(ctx: RenderContext, modal_active: bool, show_model_query: bool, show_file_query: bool) usize {
     const prefix = slashCompletionPickerPrefix(ctx, modal_active, show_model_query, show_file_query) orelse return 0;
     return picker_presentation.mixedSlashCompletionCount(ctx.slash_registry, prefix, ctx.skills_menu.items);
 }
@@ -357,7 +357,7 @@ pub fn measureRawInputGeometry(
     );
 }
 
-pub fn measureRawInputGeometryPrepared(
+fn measureRawInputGeometryPrepared(
     ctx: RenderContext,
     terminal_cols: u16,
     content_bottom: u16,
@@ -893,7 +893,7 @@ pub fn dangerStatusText(
 
 /// What a catalog menu can do right now, so its hint names only keys that
 /// act: moving and choosing need items, and tab needs another tab to go to.
-pub const CatalogHintState = struct {
+const CatalogHintState = struct {
     has_items: bool = true,
     can_tab: bool = true,
 };
@@ -1399,8 +1399,8 @@ test "composer badge labels a later-turn image with its own id" {
 }
 
 test "composer rows that run out of memory while an image badge grows are freed" {
-    // From #4679's deep review: the badge hands the row to a writer, and a
-    // write that failed left the writer holding the row's bytes.
+    // The badge hands the row to a writer, and a failed write must not leave
+    // the writer holding the row's bytes.
     const path = "/tmp/" ++ text_utils.repeat("p", 300) ++ ".png";
     const images = [_]types.ImageAttachment{
         .{ .id = 2, .path = @constCast(path), .media_type = @constCast("image/png") },
@@ -1919,9 +1919,8 @@ test "footer suppresses slash rows for streaming model-shaped input" {
     try std.testing.expect(slashCompletionPickerCount(generic_ctx, false, false, false) > 0);
 }
 
-// From #5695's deep review (FXC-4044): the hint row measured its whole left
-// text on every frame only to see whether it fit, so a long hint cost each
-// frame more than a short one (R2.1). It reads now only up to its columns.
+// The hint row reads its left text only up to its columns to see whether it
+// fits, so a long hint costs a frame no more than a short one (R2.1).
 test "the hint row reads its left text only up to the columns it has" {
     const alloc = std.testing.allocator;
     var reads: [2][2]usize = undefined;

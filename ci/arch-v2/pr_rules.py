@@ -171,6 +171,38 @@ def _same_but_paths(removed: str, added: str) -> bool:
     return without_paths(removed) == without_paths(added)
 
 
+def module_imports(names: tuple[str, ...]) -> re.Pattern[str] | None:
+    """An import of a named module by its name, with the name of a file
+    in its door after it, as scripts/arch-move.py writes an import of a file
+    moved into the module's folder."""
+    if not names:
+        return None
+    return re.compile(rf'@import\("(?:{"|".join(re.escape(name) for name in names)})"\)(?:\.[A-Za-z_][A-Za-z0-9_]*)?')
+
+
+def _same_but_import_paths(removed: str, added: str, modules: re.Pattern[str] | None) -> bool:
+    """_same_but_paths, where an import of a named module by its name counts
+    as a path too."""
+    if modules is None:
+        return _same_but_paths(removed, added)
+    return _same_but_paths(*(modules.sub('@import("<path>")', line) for line in (removed, added)))
+
+
+def _new_lines(old_lines: list[str], change: FileChange) -> list[str] | None:
+    """The lines of the file after the change, from its lines in the merge
+    base and its -U0 hunks, or None when the hunks do not fit those lines. A
+    hunk that removes no line adds its lines after the line it names."""
+    lines: list[str] = []
+    done = 0
+    for start, (removed, added) in zip(change.hunk_starts, change.hunks):
+        at = start - 1 if removed else start
+        if at < done or old_lines[at : at + len(removed)] != list(removed):
+            return None
+        lines += old_lines[done:at] + list(added)
+        done = at + len(removed)
+    return lines + old_lines[done:]
+
+
 # One part of a line as the move script may write it: text it writes, or a
 # folder path it writes as it was or as the folder's new path.
 LinePart = str | tuple[str, str]
@@ -310,14 +342,19 @@ class MoveRule:
         marks = {old: f"{MARK}{n}{MARK}" for n, old in enumerate(self.entries)}
         folders = frozenset(self.folders)
         self.rewriter = arch_move.PathRewriter(marks, folders) if marks else None
-        self.moves = arch_move.Moves(files=self.files, names=marks, folders=folders)
+        modules = arch_move.named_modules(self.tracked)
+        self.moves = arch_move.Moves(files=self.files, names=marks, folders=folders, modules=modules)
+        self.module_imports = module_imports(tuple(module.name for module in modules))
 
-    def _written(self, change: FileChange) -> str | None:
-        """The file's text as the move script writes it, with a mark for each
-        rewritten path, or None for a file that the move script keeps as it
+    def _written(self, change: FileChange) -> tuple[str, str] | None:
+        """The file's text with the lines the move script adds or drops, and
+        that text as the move script writes it, with a mark for each
+        rewritten path. None for a file that the move script keeps as it
         is: a symlink, a submodule, a binary file (one with a NUL byte, which
         git may show as text), a frozen file, a file it keeps as written,
-        and a file whose rename it refuses, since it then writes nothing."""
+        and a file whose rename it refuses, since it then writes nothing; and
+        for a Zig file whose import the move script cannot write, since it
+        then stops the move."""
         text = change.old_text
         if (
             self.rewriter is None
@@ -329,9 +366,11 @@ class MoveRule:
         ):
             return None
         if change.old_path.endswith(".zig"):
-            code, _ = arch_move.zig_path_builtins(text)
-            return arch_move.rewrite_zig(text, code, change.old_path, change.new_path, self.moves, self.tracked, self.rewriter)
-        return self.rewriter.rewrite(text)
+            try:
+                return arch_move.rewrite_zig_file(text, change.old_path, change.new_path, self.moves, self.tracked, self.rewriter)
+            except MoveError:
+                return None
+        return text, self.rewriter.rewrite(text)
 
     def _line_parts(self, written: str) -> list[list[LinePart]]:
         """The parts of each line, from 0, of the file as the move script
@@ -365,16 +404,27 @@ class MoveRule:
         script's own lines were checked, so the rule only became stricter."""
         if change.opaque or len(change.hunk_starts) != len(change.hunks):
             return False
-        written = self._written(change)
-        if written is None:
+        replay = self._written(change)
+        if replay is None:
             # The move script keeps the file as it is: it adds no case arm
             # path and renames no unit test group in it either.
             return not change.hunks
+        edited, written = replay
         old_lines = change.old_text.split("\n")
         parts = self._line_parts(written)
 
         def allows(line: int, removed: str, added: str) -> bool:
-            return _same_but_paths(removed, added) and line_allows(parts[line], added)
+            return _same_but_import_paths(removed, added, self.module_imports) and line_allows(parts[line], added)
+
+        if edited != change.old_text:
+            # The move script added or dropped lines (arch_move.zig_structure),
+            # so the file after the change must be those lines, each line as
+            # the move script writes it.
+            new_lines = _new_lines(old_lines, change)
+            edited_lines = edited.split("\n")
+            if new_lines is None or len(new_lines) != len(edited_lines):
+                return False
+            return all(before == after or allows(line, before, after) for line, (before, after) in enumerate(zip(edited_lines, new_lines)))
 
         # The move script adds case arm paths only to a detector at its own
         # path, as it does with unit test groups.

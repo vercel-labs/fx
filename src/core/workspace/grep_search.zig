@@ -29,7 +29,7 @@ pub const Match = struct {
 };
 
 /// Reason a grep collection stopped before exhausting the search root.
-pub const TruncatedReason = enum {
+const TruncatedReason = enum {
     collection_cap,
 };
 

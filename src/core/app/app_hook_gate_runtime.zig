@@ -2,7 +2,7 @@
 //! observe-only check after a model change. The change is held here while a `HookGate` (user_hooks.zig) runs the check on
 //! its thread, and the tick applies the answer or shows it (`app_commands.collectHookGateFacts`). One check runs at a time,
 //! and Esc twice stops it. The App owns this runtime: it starts a change, takes its answer, and cancels and joins the check on
-//! shutdown (PR #57 lesson 2).
+//! shutdown.
 
 const std = @import("std");
 const experiment_build = @import("../config/experiment_build.zig");
@@ -51,7 +51,7 @@ pub const ModelChange = struct {
 };
 
 /// A model change that already applied, for its PostModelSwitch hooks. The check is observe-only: nothing applies when it ends.
-pub const ModelSwitch = struct {
+const ModelSwitch = struct {
     from: []const u8,
     to: []const u8,
 };

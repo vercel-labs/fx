@@ -20,12 +20,12 @@
 (* Each message may name the subagent's report rule (the subagent tool's   *)
 (* `report`), which decides whether a work's end owes main a report. The   *)
 (* rule changes with an accepted message and with nothing else, so a       *)
-(* refused one changes nothing (FXC-4561). An accepted rule holds from     *)
+(* refused one changes nothing. An accepted rule holds from                *)
 (* then on: the running work's end reads it. The parent's log holds the    *)
 (* rule a later fx reads: each work's spawn line writes it, and each       *)
 (* work's end writes the rule it ended under (child_state.zig planLines),  *)
-(* so a restart keeps a rule a message changed while the subagent worked   *)
-(* (FXC-4564). Owner.steer sets the rule under the owner's lock, which the *)
+(* so a restart keeps a rule a message changed while the subagent worked.  *)
+(* Owner.steer sets the rule under the owner's lock, which the             *)
 (* work's end also holds, so no end reads the rule between the acceptance  *)
 (* and the change.                                                         *)
 (*                                                                         *)
@@ -36,7 +36,7 @@
 (* subagent (held). A waiting message's rule holds from then on: while a   *)
 (* work runs, that work's end writes it; while held, no line would, so the *)
 (* work the message starts takes it, and a message dropped before it runs  *)
-(* changes no rule (FXC-4961). A replayed call of a waiting message        *)
+(* changes no rule. A replayed call of a waiting message                   *)
 (* changes nothing. The driver never queues, so its runs use only the      *)
 (* other actions.                                                          *)
 (*                                                                         *)
@@ -45,8 +45,8 @@
 (* entries counted, nothing dropped until the same subagent starts again.  *)
 (* "rule_first" and "rule_spawn_only" are fx before the report rule fixes: *)
 (* the rule was set before the limit was checked, and only a spawn line    *)
-(* wrote it. "queue_sets_idle_rule" and "replay_sets_rule" are fx before   *)
-(* FXC-4961: a waiting message set the rule with no work to write it, and  *)
+(* wrote it. "queue_sets_idle_rule" and "replay_sets_rule" are earlier *)
+(* fx: a waiting message set the rule with no work to write it, and        *)
 (* a replayed call set its rule again.                                     *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
@@ -356,7 +356,7 @@ ClosedHoldsNothing ==
 \* A subagent with no running work has no unread message.
 IdleHoldsNoUnread == \A c \in Children : ~running[c] => waiting[c] = 0
 
-\* A refused message leaves the report rule as it was (FXC-4561).
+\* A refused message leaves the report rule as it was.
 RefusalChangesNothing ==
     last.result = "refused" => rule[last.child] = last.before
 
@@ -367,17 +367,16 @@ AcceptedSetsRule ==
         => rule[last.child] = last.req
 
 \* A waiting message's rule is the rule the subagent's next work runs
-\* under (FXC-4961).
+\* under.
 QueuedRuleHolds ==
     (last.op = "queue" /\ last.req # "keep") => NextRule(last.child) = last.req
 
-\* A replayed call of a waiting message leaves the rule as it was (FXC-4961).
+\* A replayed call of a waiting message leaves the rule as it was.
 ReplayChangesNothing ==
     last.op = "replay" => rule[last.child] = last.before
 
 \* An open subagent with no work running or held has its rule in the
-\* parent's log, so the next fx reads the rule this one holds (FXC-4564,
-\* FXC-4961).
+\* parent's log, so the next fx reads the rule this one holds.
 IdleRuleLogged ==
     \A c \in Children :
         (spawned[c] /\ ~running[c] /\ ~held[c] /\ ~closed[c]) => logged[c] = rule[c]

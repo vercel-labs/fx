@@ -1,6 +1,6 @@
 ---------------------------- MODULE WorkerStart ----------------------------
 (***************************************************************************)
-(* When a chat's worker thread starts, and when it is joined (FXC-4422).   *)
+(* When a chat's worker thread starts, and when it is joined.              *)
 (*                                                                         *)
 (* Each chat of the terminal app, the first one and each one `/launch` or  *)
 (* `--instances` opens, runs its turns on its own worker thread           *)
@@ -17,7 +17,7 @@
 (* refuses the work. A subagent's thread starts when its run is admitted,  *)
 (* before its work is queued (`ensureChild`); the model leaves it out.     *)
 (*                                                                         *)
-(* fx before FXC-4422 started the thread when the chat opened              *)
+(* Earlier fx started the thread when the chat opened                      *)
 (* (Start = "launch"), so 1,000 idle chats held 1,000 threads, each with   *)
 (* its stack and its thread-local signal stack resident. The design        *)
 (* starts it in the admission that offers the chat its first work, before  *)

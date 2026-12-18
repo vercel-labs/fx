@@ -285,8 +285,7 @@ fn tabLabel(tab: render_input.ActivityTab) []const u8 {
 /// The heading as `/help` draws its own (`help_menu_presentation.zig`
 /// composeHeaderRow): the title and count in bold, then each tab, the
 /// active one bold in brackets and the others dim. A narrow row hides
-/// trailing tabs behind `…`, then keeps only the active tab. FXC-4998 tracks
-/// moving every menu to one shared heading.
+/// trailing tabs behind `…`, then keeps only the active tab.
 fn composeHeadingRow(alloc: Allocator, projection: AgentsMenuProjection, width: u16) !std.ArrayList(u8) {
     const active: usize = @backingInt(projection.tab);
     // Monitors is a tab only while experimental.monitor is on.
@@ -526,10 +525,6 @@ const monitor_search_hint_variants = [_][]const u8{
 pub fn hintVariants(projection: AgentsMenuProjection) []const []const u8 {
     if (projection.rows.len == 0) return if (projection.search.len > 0) &.{ "tab category     esc clear", "esc clear" } else &.{ "tab category     esc back", "esc back" };
     const kind = projection.rows[projection.selected].kind;
-    if (monitor_supported and kind == .monitor and !projection.selected_closable) {
-        if (projection.search.len > 0) return &.{ "↑↓ preview     tab category     enter details     esc clear", "enter details  esc clear", "enter details" };
-        return &.{ "↑↓ preview     tab category     enter details     esc back", "enter details  esc back", "enter details" };
-    }
     if (projection.close_armed) return switch (kind) {
         .agent => if (projection.selected_instance) &armed_instance_hint_variants else &armed_hint_variants,
         .shell => &.{"press delete again to stop this shell"},
@@ -1116,27 +1111,6 @@ test "Activity monitor Enter opens controls while search hides stop" {
     try std.testing.expectEqualStrings("↑↓ preview     tab category     enter controls     delete stop     esc back", hintVariants(view)[0]);
     view.search = "log";
     try std.testing.expectEqualStrings("↑↓ preview     tab category     enter controls     esc clear", hintVariants(view)[0]);
-}
-
-test "Activity ended monitors offer read-only details even during search or after an armed stop" {
-    var view: AgentsMenuProjection = .{
-        .tab = .monitors,
-        .monitors_enabled = true,
-        .rows = &.{.{ .kind = .monitor, .name = "log-watch", .title = "tail -f app.log", .state = "ended" }},
-    };
-    try expectRows(view, 60, 1, &.{"  log-watch  monitor  tail -f app.log  ended"});
-    try std.testing.expectEqualStrings("↑↓ preview     tab category     enter details     esc back", hintVariants(view)[0]);
-    for ([_][]const u8{ "", "log" }) |search| {
-        view.search = search;
-        for ([_]bool{ false, true }) |armed| {
-            view.close_armed = armed;
-            for (hintVariants(view)) |hint| {
-                try std.testing.expect(std.mem.find(u8, hint, "enter details") != null);
-                try std.testing.expect(std.mem.find(u8, hint, "delete") == null);
-            }
-        }
-    }
-    try std.testing.expectEqualStrings("↑↓ preview     tab category     enter details     esc clear", hintVariants(view)[0]);
 }
 
 test "Activity tty hints omit stop and Enter" {

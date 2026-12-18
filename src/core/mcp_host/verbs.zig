@@ -1693,7 +1693,7 @@ test "a complete pasted line is returned without its line break, without sleepin
     try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
 }
 
-test "FXC-2568: a paste read at end of file on a terminal that hung up ends the login as a hang-up, without sleeping" {
+test "a paste read at end of file on a terminal that hung up ends the login as a hang-up, without sleeping" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var line: std.ArrayList(u8) = .empty;
@@ -1731,7 +1731,7 @@ test "a verb that fails for another reason says it in fx's words and exits 1" {
     try testing.expectEqualStrings("fx mcp: out of memory\n", err.written());
 }
 
-test "FXC-2450: toolDescription returns OutOfMemory when the tool JSON parse runs out of memory" {
+test "toolDescription returns OutOfMemory when the tool JSON parse runs out of memory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = 0 });
@@ -2241,7 +2241,7 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
 }
 
 test "safeUrl draws a sign-in address whole up to the sign-in limit, then cuts it with ..." {
-    // From #4646's deep review: `fx mcp login` prints the address through
+    // `fx mcp login` prints the address through
     // `safeUrl`, which must keep the limit every drawn sign-in address has.
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

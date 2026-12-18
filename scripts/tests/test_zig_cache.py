@@ -13,7 +13,7 @@ import pathlib
 import re
 import unittest
 
-from scripts.tests.workflow_text import header_line, trigger_blocks, workflow_files, workflow_jobs
+from scripts.tests.workflow_text import CALLED_WORKFLOW, header_line, trigger_blocks, workflow_files, workflow_jobs
 
 SETUP_ZIG = "./.github/actions/setup-zig"
 SAVE_ZIG_CACHE = "./.github/actions/save-zig-cache"
@@ -54,9 +54,6 @@ def runs_on_main(workflow: str) -> bool:
     if re.search(r"(?m)^on:", workflow) is None:
         return False
     return not {"push", "schedule", "workflow_run"}.isdisjoint(trigger_blocks(workflow))
-
-
-CALLED_WORKFLOW = re.compile(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)(?:[ \t]+(?:#.*)?)?$")
 
 
 def workflows_main_runs(workflows: dict[str, str]) -> set[str]:
@@ -195,6 +192,7 @@ RELEASE_BUILDS = (
     ".github/workflows/pgso-linux-arm64.yml",
     ".github/workflows/pgso-linux-x86_64.yml",
     ".github/workflows/pgso-macos-arm64.yml",
+    ".github/workflows/receive-pgso.yml",
 )
 NO_CACHE = "use-cache: false"
 # The one Zig setup action these files may use: mlugg/setup-zig at the commit
@@ -216,6 +214,8 @@ RELEASE_CALLS = frozenset({
     "uses: ./.github/workflows/pgso-linux-x86_64.yml",
     "uses: ./.github/workflows/pgso-macos-arm64.yml",
 })
+DRY_RUN_RECEIVER = "uses: ./.github/workflows/receive-pgso.yml"
+CHECK_DRY_RUN_CALLER = 'test "$CALLER" = "$GITHUB_REPOSITORY/.github/workflows/release-dry-run.yml@refs/heads/main"'
 # Each Zig install there is a mlugg/setup-zig uses: line followed by these
 # lines, with nothing between them.
 ZIG_INSTALL_TAIL = ("with:", 'version: "0.17.1"', NO_CACHE)
@@ -239,7 +239,7 @@ def release_cache_problems(files: dict[str, str]) -> list[str]:
     `use-cache: false` or an allowed line; every line that names a setup-zig
     action must be the pinned mlugg/setup-zig uses: line, followed by `with:`,
     the Zig version, and `use-cache: false`; every line that names a workflow
-    must call one of the three PGSO workflows; every line that names a local
+    must call a PGSO workflow or check the dry-run caller; every line that names a local
     action must use setup-pgso or setup-llvm; and the shared setup-zig action,
     which restores main's cache, must not appear at all. It looks for an
     accidental cache, not for one written to hide."""
@@ -255,6 +255,10 @@ def release_cache_problems(files: dict[str, str]) -> list[str]:
                 found.append(f"{name}:{number} names a cache: {line}")
             if "setup-zig" in line.lower() and ".github/actions/setup-zig" not in line.lower() and line != ZIG_USES:
                 found.append(f"{name}:{number} uses a setup-zig action other than the pinned mlugg/setup-zig: {line}")
+            if name == ".github/workflows/release-dry-run.yml" and line == DRY_RUN_RECEIVER:
+                continue
+            if name == ".github/workflows/receive-pgso.yml" and line == CHECK_DRY_RUN_CALLER:
+                continue
             if ".github/workflows/" in line.lower() and line not in RELEASE_CALLS:
                 found.append(f"{name}:{number} calls a workflow other than the PGSO workflows: {line}")
             lowered = line.lower()
@@ -444,9 +448,9 @@ class ZigCacheTests(unittest.TestCase):
                 )
 
     def test_the_trigger_readers_read_only_whole_header_lines(self) -> None:
-        # The deep review of #6247: a `#` glued to `push:` read as a push,
-        # which YAML does not, so a save there counted as main's, and a quoted
-        # trigger dropped out of the macOS cache workflow's trigger list.
+        # A `#` glued to `push:` is no push, as YAML reads it, so a save there
+        # does not count as main's, and a quoted trigger stays in the macOS
+        # cache workflow's trigger list.
         saver = "jobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
         self.assertTrue(runs_on_main(f"on: # main\n  push: # every push\n    branches: [main]\n{saver}"))
         with self.assertRaisesRegex(AssertionError, "no trigger header"):
@@ -458,9 +462,9 @@ class ZigCacheTests(unittest.TestCase):
             macos_fill_problems(f"{on}  'pull_request':\njobs:\n  unit:\n{job_text}")
 
     def test_a_one_line_on_value_raises_instead_of_not_running_on_main(self) -> None:
-        # The deep review of #6760: once header_line refused a one-line
-        # value, `on: push` read as no on: line, so its workflow dropped out
-        # of the workflows main runs.
+        # header_line refuses a one-line value, so `on: push` raises instead
+        # of reading as no on: line, which would drop its workflow out of the
+        # workflows main runs.
         saver = "jobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
         for on in ("on: push", "on: [push, pull_request]", "on: push # main"):
             with self.subTest(on=on), self.assertRaisesRegex(AssertionError, "on: must be a block mapping"):
@@ -468,8 +472,8 @@ class ZigCacheTests(unittest.TestCase):
         self.assertFalse(runs_on_main(saver))
 
     def test_a_deeper_steps_line_does_not_hide_the_main_guard(self) -> None:
-        # The deep review of #6030: a `steps:` line in an env block scalar
-        # cut the job before its guard.
+        # A `steps:` line in an env block scalar does not cut the job before
+        # its guard.
         on = "on:\n  schedule:\n    - cron: '0 3 * * *'\n  workflow_dispatch:\n"
         job = f"    runs-on: macos-15\n    env:\n      DOC: |\n        steps:\n{MAIN_GUARD}    steps:\n      - run: real\n"
         self.assertEqual([], macos_fill_problems(f"{on}jobs:\n  unit:\n{job}"))

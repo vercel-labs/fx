@@ -7,6 +7,7 @@ const command_admission = @import("../../../permissions/command_admission.zig");
 const shell_snapshot = @import("../../../terminal/shell_snapshot.zig");
 const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
 const types = @import("../../../shared/types.zig");
+const credentials = @import("../../../auth/credentials.zig");
 const session_usage = @import("../../../session_usage/session_usage.zig");
 const cache_warmer = @import("../cache_warmer.zig");
 const permissions = @import("../../../permissions/permissions.zig");
@@ -264,7 +265,7 @@ pub fn expectReplyablePromptTail(alloc: Allocator, payload: []const u8, allow_co
 /// Admits `text` into `worker` the way the terminal admits a prompt typed
 /// while a turn runs; `image` attaches a screenshot, so the prompt cannot
 /// join the turn. The worker owns the prompt once it takes it.
-pub fn admitTypedPrompt(alloc: Allocator, worker: *worker_runtime.WorkerRuntime, text: []const u8, image: bool) !void {
+fn admitTypedPrompt(alloc: Allocator, worker: *worker_runtime.WorkerRuntime, text: []const u8, image: bool) !void {
     const prompt_text = try alloc.dupe(u8, text);
     errdefer alloc.free(prompt_text);
     const model = try alloc.dupe(u8, "provider/model");
@@ -579,7 +580,7 @@ pub const ExecuteDelegate = struct {
     set_agent_stream_provider: ?*const fn (*anyopaque, agent_stream_provider.Provider) void = null,
 };
 
-pub const PermissionRequestOverride = struct {
+const PermissionRequestOverride = struct {
     context: *anyopaque,
     request_fn: *const fn (
         *anyopaque,
@@ -809,6 +810,18 @@ pub const FakeAgentRuntimeDeps = struct {
     missing_model_selected: ?[]const u8 = null,
     missing_model_selected_gen: u64 = 0,
     missing_model_force_stale_gen: bool = false,
+    /// The effort and speed each missing-model pick carries; null keeps the
+    /// request's own.
+    missing_model_settings: ?runtime_deps.PickedSettings = null,
+    /// Picks the next of `missing_model_picks` for the open missing-model
+    /// wait as soon as its error notice shows, as a person who picks at once
+    /// does, and sets the flag: before fx reports the failure to the
+    /// recovery module. Needs `enable_interactive_notices`.
+    pick_at_error_notice: ?*std.atomic.Value(bool) = null,
+    /// Presses Esc (sets the flag) when a wait for the user shows while a
+    /// pick claimed for it has no answer left in `pick_at_error_notice`'s
+    /// flag: nothing could end that wait but Esc.
+    cancel_on_stranded_pick: ?*std.atomic.Value(bool) = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
     /// With `cancel_on_need_user`: only a wait whose status names this many
@@ -886,6 +899,11 @@ pub const FakeAgentRuntimeDeps = struct {
     /// null, the refresh keeps the request's team.
     credential_refresh_teams: []const ?[]const u8 = &.{},
     credential_refresh_index: usize = 0,
+    /// What `same_fx_login_account` answers; null leaves the hook unset.
+    same_fx_login_account_result: ?anyerror!credentials.TurnAccountProof = null,
+    /// The turn and new tokens `same_fx_login_account` was asked about, as
+    /// "turn>new".
+    compared_turn_tokens: std.ArrayList([]u8) = .empty,
     credential_refresh_sources: std.ArrayList(types.CredentialSource) = .empty,
     credential_refresh_modes: std.ArrayList(runtime_deps.CredentialRefreshMode) = .empty,
     /// The rejected token each refresh carried, in the order of the modes.
@@ -1197,6 +1215,8 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.capability_queries);
         self.credential_refresh_sources.deinit(self.alloc);
         self.credential_refresh_modes.deinit(self.alloc);
+        for (self.compared_turn_tokens.items) |pair| self.alloc.free(pair);
+        self.compared_turn_tokens.deinit(self.alloc);
         for (self.credential_refresh_rejected.items) |token| if (token) |value| self.alloc.free(value);
         self.credential_refresh_rejected.deinit(self.alloc);
         if (self.last_credential_refresh_expected_account) |value| self.alloc.free(value);
@@ -1262,6 +1282,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .push_command_output_complete = commandOutputComplete,
             .push_http_error = httpError,
             .refresh_gateway_credential = refreshGatewayCredential,
+            .same_fx_login_account = if (self.same_fx_login_account_result != null) sameFxLoginAccount else null,
             .ask_out_of_credits = askOutOfCredits,
             .continue_selection = if (self.continue_model != null) continueSelection else null,
             .set_missing_model_wait = setMissingModelWait,
@@ -1463,6 +1484,12 @@ pub const FakeAgentRuntimeDeps = struct {
             .gateway_team = team_copy,
             .gateway_team_label = if (team) |value| try alloc.dupe(u8, value) else null,
         };
+    }
+
+    fn sameFxLoginAccount(raw: *anyopaque, _: Allocator, turn_token: []const u8, new_token: []const u8) !credentials.TurnAccountProof {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        try self.compared_turn_tokens.append(self.alloc, try self.alloc.print("{s}>{s}", .{ turn_token, new_token }));
+        return self.same_fx_login_account_result.?;
     }
 
     fn takeSteeringBoundary(
@@ -1682,7 +1709,7 @@ pub const FakeAgentRuntimeDeps = struct {
         self.missing_model_selected = null;
         self.missing_model_selected_gen = 0;
         if (gen != expected_generation) return null;
-        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
+        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model), .settings = self.missing_model_settings };
     }
 
     fn askOutOfCredits(raw: *anyopaque) !runtime_deps.OutOfCreditsChoice {
@@ -2594,6 +2621,14 @@ pub const FakeAgentRuntimeDeps = struct {
         errdefer types.freeSemanticNotice(self.alloc, owned);
         try self.record("interactive_notice:{s}:{s}", .{ notice.topic, notice.body });
         try self.interactive_notices.append(self.alloc, owned);
+        if (self.pick_at_error_notice) |flag| {
+            if (self.missing_model_wait_active_gen != 0 and self.missing_model_pick_index < self.missing_model_picks.len) {
+                self.missing_model_selected = self.missing_model_picks[self.missing_model_pick_index];
+                self.missing_model_selected_gen = self.missing_model_wait_active_gen;
+                self.missing_model_pick_index += 1;
+                flag.store(true, .seq_cst);
+            }
+        }
     }
 
     fn contextNotice(raw: *anyopaque, text: []const u8) !void {
@@ -2627,6 +2662,9 @@ pub const FakeAgentRuntimeDeps = struct {
                 }
             }.holds;
             if (self.continue_on_need_user) |flag| if (says(status, self.continue_on_need_user_text)) flag.store(true, .seq_cst);
+            if (self.cancel_on_stranded_pick) |cancel| if (self.pick_at_error_notice) |pick| {
+                if (self.missing_model_selected != null and !pick.load(.seq_cst)) cancel.store(true, .seq_cst);
+            };
             if (self.pick_on_need_user) |flag| if (says(status, self.pick_on_need_user_text)) {
                 if (self.missing_model_wait_active_gen != 0 and self.missing_model_pick_index < self.missing_model_picks.len) {
                     self.missing_model_selected = self.missing_model_picks[self.missing_model_pick_index];

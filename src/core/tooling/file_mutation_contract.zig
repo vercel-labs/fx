@@ -28,14 +28,14 @@ pub const PathSpan = struct {
     end: usize,
 };
 
-pub const VerifiedTraversalAnchor = struct {
+const VerifiedTraversalAnchor = struct {
     scope: enum { workspace, external },
     path_end: usize,
     identity: FileIdentity,
     relative_components: []const PathSpan,
 };
 
-pub const TraversalDirectoryState = union(enum) {
+const TraversalDirectoryState = union(enum) {
     existing: FileIdentity,
     create: struct {
         permission_target_index: usize,

@@ -60,7 +60,7 @@ pub fn requireWritableInDir(dir: std.Io.Dir, file_name: []const u8) error{Creden
 }
 
 /// A login file as it is at its name now, with its metadata.
-pub const CurrentFile = struct {
+const CurrentFile = struct {
     file: std.Io.File,
     stat: std.Io.File.Stat,
 };

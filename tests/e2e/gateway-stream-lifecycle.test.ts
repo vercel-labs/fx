@@ -78,6 +78,8 @@ import {
   tmuxAvailable,
   turnSettled,
   shellQuote,
+  RUNNING_ROW,
+  toolRowLines,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { collectFiles, ipv6LoopbackAvailable, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
@@ -1269,7 +1271,7 @@ async function waitForMcpServerReady(
 }
 
 describe("gateway stream lifecycle", () => {
-  test("FXC-2612: a skill resource that is a FIFO fails at once through the built binary", async () => {
+  test("a skill resource that is a FIFO fails at once through the built binary", async () => {
     const root = createFixtureRoot("skill-fifo-resource");
     const directory = join(root.workspace, ".agents", "skills", "fifo-workflow");
     mkdirSync(directory, { recursive: true });
@@ -4063,10 +4065,15 @@ describe("gateway stream lifecycle", () => {
           await tui.sendText(attached
             ? `$${skillName} read its supporting resource.`
             : "Load streamed-workflow and read its supporting resource.");
-          // An unnamed call keeps the previous skill row in place. An
-          // attachment has no tool row, so its first call gets a placeholder.
+          // An unnamed call has no row and nothing counts it: the previous
+          // skill row stays as it was, and after an attachment, which has no
+          // tool row, only the attachment's own line shows.
           await tui.waitForPane(() => stream !== undefined, 15_000);
-          const pending = await tui.waitForText(attached ? "Preparing a tool call" : `● Read skill ${skillName}`, 10_000);
+          const pending = await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane) && (attached || pane.includes(`● Read skill ${skillName}`)),
+            10_000,
+          );
+          expect(toolRowLines(pending)).toEqual([attached ? `└ Loaded skill ${skillName}` : `● Read skill ${skillName}`]);
+          expect(pending).not.toContain("Preparing");
           expect(pending).not.toMatch(/● Using\b/);
           expect(gateway.requestCount()).toBe(heldRequestCount);
 
@@ -16154,7 +16161,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 20_000);
-
 
   test("fx ask --json hints the shell tool when a model calls bash", async () => {
     const root = createFixtureRoot("bash-tool-hint");

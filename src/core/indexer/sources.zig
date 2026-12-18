@@ -22,7 +22,7 @@ pub const Unavailable = struct {
     reason: []const u8,
 };
 
-pub const RepositoryWide = struct {
+const RepositoryWide = struct {
     /// Lowest precedence first.
     lists: []const *const ignore.PatternList,
     unavailable: []const Unavailable,
@@ -67,7 +67,7 @@ pub fn loadRepositoryWide(arena: Allocator, layout: layout_mod.Layout, settings:
     };
 }
 
-pub const DirectoryList = union(enum) {
+const DirectoryList = union(enum) {
     absent,
     list: *const ignore.PatternList,
     /// Static string.

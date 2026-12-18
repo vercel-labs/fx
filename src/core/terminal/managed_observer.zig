@@ -40,7 +40,7 @@ pub const Observation = struct {
 
 /// Caller owns the copied metadata and screen. Reading this view does not
 /// acknowledge output or acquire a terminal write lease.
-pub const InputReview = struct {
+const InputReview = struct {
     session_id: []u8,
     launch_command: []u8,
     cwd: []u8,

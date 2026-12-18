@@ -235,7 +235,7 @@ pub const Services = struct {
     }
 };
 
-pub const CommitError = error{
+const CommitError = error{
     OutOfMemory,
     InvalidWorkId,
     TurnAlreadyCommitted,
@@ -531,10 +531,6 @@ pub const TurnContext = struct {
 
     pub fn workerRuntime(self: *TurnContext) *worker_runtime.WorkerRuntime {
         return self.hosted_worker orelse &self.worker;
-    }
-
-    pub fn managedExecutionRuntime(self: *TurnContext) *managed_execution.Runtime {
-        return &self.managed_executions;
     }
 
     pub fn appendLiveText(_: *TurnContext, _: []const u8) void {}
@@ -929,7 +925,7 @@ test "a subagent's tool calls are decided against its admission, whichever engin
     );
 }
 
-test "FXC-2119: resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
+test "resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
     const alloc = std.testing.allocator;
     const Host = struct {
         var current_rules: []types.PermissionRule = &.{};

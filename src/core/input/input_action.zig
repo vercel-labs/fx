@@ -117,7 +117,7 @@ pub const RawTerminalInput = struct {
 
 /// A decoded terminal action plus the state captured when its leading Escape
 /// byte arrived. Core uses that state to preserve cancellation semantics.
-pub const DecodedTerminalAction = struct {
+const DecodedTerminalAction = struct {
     action: Action,
     composer_shortcut: ?ShortcutAction = null,
     approval_focused_edit: ?approval_decision.DraftAction = null,

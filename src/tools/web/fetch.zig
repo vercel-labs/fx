@@ -652,7 +652,7 @@ test "web_fetch requires only url and rejects unknown fields" {
     try expectDecodeFailure("{\"url\":\"https://example.com\",\"extra\":true}", "web_fetch field \"extra\" is not allowed");
 }
 
-test "FXC-2450: fetchConvertedOutcome returns OutOfMemory when URL normalization runs out of memory" {
+test "fetchConvertedOutcome returns OutOfMemory when URL normalization runs out of memory" {
     const alloc = testing_allocator.no_resize;
 
     var saw_oom = false;
@@ -692,7 +692,7 @@ test "FXC-2450: fetchConvertedOutcome returns OutOfMemory when URL normalization
     try std.testing.expect(std.mem.find(u8, body, "UnsupportedScheme") != null);
 }
 
-test "FXC-2539: web_fetch transport failure path returns OutOfMemory at every allocation index" {
+test "web_fetch transport failure path returns OutOfMemory at every allocation index" {
     const alloc = testing_allocator.no_resize;
 
     var saw_oom = false;

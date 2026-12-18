@@ -407,7 +407,7 @@ test "gemini key presence treats whitespace-only and newline-only files as missi
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
-test "FXC-2597: gemini key presence reads each chunk edge exactly" {
+test "gemini key presence reads each chunk edge exactly" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

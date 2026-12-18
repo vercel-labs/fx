@@ -93,7 +93,7 @@ pub const deadline_ms: i64 = 2000;
 
 /// Bounds background maintenance, measuring included. It runs at most every
 /// `capture_retention.measure_interval_ms`, and no turn waits for it.
-pub const maintenance_deadline_ms: i64 = 30_000;
+const maintenance_deadline_ms: i64 = 30_000;
 
 /// How long `finishMaintenance` lets a maintenance running at process end
 /// finish before it cancels it.
@@ -147,7 +147,7 @@ pub const Target = struct {
 
 /// Repositories beyond the session's own that one turn captures, so a turn
 /// that wanders through many repositories delays its tools a bounded time.
-pub const max_reached = 8;
+const max_reached = 8;
 
 /// Takes, encodes and saves one capture; `record` outside tests. A `skip`
 /// reason saves the capture as unavailable for that reason without taking it.

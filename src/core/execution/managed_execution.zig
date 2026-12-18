@@ -48,7 +48,7 @@ var test_termination_grace_ms: ?i64 = null;
 
 /// Test-only: runs in `stopAllAndJoin` after it listed the live commands and before it joins them, the window in
 /// which another call can drop its last hold on one of them.
-pub const StopWindowHook = struct { context: *anyopaque, run: *const fn (*anyopaque) void };
+const StopWindowHook = struct { context: *anyopaque, run: *const fn (*anyopaque) void };
 pub var test_stop_window_hook: ?StopWindowHook = null;
 /// Test-only: set once a call of `joinEntry` holds the entry's join lock and
 /// joins its worker, so a test can start a second join while the first runs.
@@ -173,7 +173,7 @@ pub const TtyCursor = struct {
     }
 };
 
-pub const TtyUpdate = struct {
+const TtyUpdate = struct {
     execution_id: []const u8,
     command: []const u8,
     cwd: ?[]const u8 = null,
@@ -436,7 +436,7 @@ pub const RunningShell = struct {
     stopping: bool,
 };
 
-pub const ListItem = struct {
+const ListItem = struct {
     execution_id: []u8,
     command: []u8,
     state: SnapshotState,
@@ -553,8 +553,6 @@ const Entry = struct {
     /// Where the command runs (spec A1). A placed command's timeout and force stop leave a
     /// `host_note` for its result.
     placement: command_environment.Placement = .local,
-    /// Verified admission monitor kind captured at `init` (ordinary, stream, or scheduled).
-    monitor_kind: command_environment.MonitorKind = .none,
     /// The host's note for the placed command's end. The first result that reports the end takes
     /// it (`Runtime.takeHostNote`), so a note is delivered once. Guarded by `mutex`.
     host_note: ?HostNote = null,
@@ -640,7 +638,6 @@ const Entry = struct {
             .persistence_kind = .process,
             .backend_state = .{ .captured = .{ .route = route } },
             .placement = command_ctx.placement,
-            .monitor_kind = command_ctx.monitor_kind,
             .capture = capture,
             .monitor_result = if (capture) |c| c.result else null,
             .replay_capture = replay_capture,
@@ -1123,10 +1120,6 @@ pub const Runtime = struct {
     /// tasks pass it as the cancel flag of their terminal requests and start
     /// no new work after it is set.
     background_cancel: std.atomic.Value(bool) = .init(false),
-    /// Number of `startBackground` tasks currently executing. Decremented when
-    /// each task finishes so upgrade readiness never blocks forever if
-    /// `std.Io.Group.token` remains set until `await`.
-    active_background_tasks: std.atomic.Value(usize) = .init(0),
 
     pub fn init(alloc: Allocator) Runtime {
         return .{
@@ -2071,34 +2064,13 @@ pub const Runtime = struct {
         function: anytype,
         args: std.meta.ArgsTuple(@TypeOf(function)),
     ) error{ RuntimeStopping, ConcurrencyUnavailable }!void {
-        const FnPtr = switch (@typeInfo(@TypeOf(function))) {
-            .pointer => @TypeOf(function),
-            .@"fn" => *const @TypeOf(function),
-            else => @compileError("startBackground requires a function"),
-        };
-        const fn_ptr: FnPtr = switch (@typeInfo(@TypeOf(function))) {
-            .pointer => function,
-            .@"fn" => &function,
-            else => unreachable,
-        };
-        const Args = std.meta.ArgsTuple(@TypeOf(function));
-        const Wrapper = struct {
-            fn run(func: FnPtr, counter: *std.atomic.Value(usize), task_args: Args) void {
-                defer _ = counter.fetchSub(1, .release);
-                @call(.auto, func, task_args);
-            }
-        };
         const zio = io_mod.getIo();
         // Held while the task starts, so shutdown never awaits the group
         // while a task joins it.
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
         if (self.shutting_down) return error.RuntimeStopping;
-        _ = self.active_background_tasks.fetchAdd(1, .acquire);
-        self.background.concurrent(zio, Wrapper.run, .{ fn_ptr, &self.active_background_tasks, args }) catch |err| {
-            _ = self.active_background_tasks.fetchSub(1, .release);
-            return err;
-        };
+        return self.background.concurrent(zio, function, args);
     }
 
     /// The flag background tasks pass as the cancel flag of their terminal
@@ -2126,66 +2098,6 @@ pub const Runtime = struct {
             const running = !entry.isTerminal();
             entry.mutex.unlock(zio);
             if (running) return true;
-        }
-        return false;
-    }
-
-    /// Maximum number of exact execution IDs accepted by `hasUpgradeBlockingExecution`.
-    pub const max_upgrade_drain_ids: usize = contract.max_live_entries;
-
-    /// Whether any execution or pending admission on this runtime blocks an
-    /// automatic upgrade, even when `drainable_execution_ids` names streaming
-    /// monitor executions eligible to drain before relaunch (R3.3, R3.9).
-    /// Ordinary `hasRunningExecution` stays unchanged for all other callers.
-    pub fn hasUpgradeBlockingExecution(
-        self: *Runtime,
-        drainable_execution_ids: []const []const u8,
-    ) bool {
-        if (drainable_execution_ids.len > max_upgrade_drain_ids) return true;
-        const zio = io_mod.getIo();
-        self.mutex.lockUncancelable(zio);
-        defer self.mutex.unlock(zio);
-        if (self.shutting_down) return true;
-        if (self.pending_admissions > 0) return true;
-        if (self.active_background_tasks.load(.acquire) > 0) return true;
-        var matched: usize = 0;
-        for (self.entries) |candidate| {
-            const entry = candidate orelse continue;
-            entry.mutex.lockUncancelable(zio);
-            const verdict = classifyEntryForUpgradeLocked(entry, drainable_execution_ids);
-            entry.mutex.unlock(zio);
-            switch (verdict) {
-                .blocks => return true,
-                .ignored => {},
-                .drainable => matched += 1,
-            }
-        }
-        return matched != drainable_execution_ids.len;
-    }
-
-    const UpgradeEntryVerdict = enum { blocks, ignored, drainable };
-
-    fn classifyEntryForUpgradeLocked(
-        entry: *const Entry,
-        drainable_execution_ids: []const []const u8,
-    ) UpgradeEntryVerdict {
-        const listed = containsExactExecutionId(drainable_execution_ids, entry.execution_id);
-        if (entry.state.isTerminal()) {
-            // A terminal entry still listed as a candidate stream has an unconsumed exit.
-            return if (listed) .blocks else .ignored;
-        }
-        if (entry.state != .running) return .blocks;
-        if (entry.cancel.load(.seq_cst) or entry.force_cancel.load(.seq_cst)) return .blocks;
-        if (entry.backend() != .captured or entry.backend_state != .captured) return .blocks;
-        if (entry.monitor_kind != .stream) return .blocks;
-        if (entry.delivery.reservation != null or entry.pendingOutputBytes() > 0) return .blocks;
-        return if (listed) .drainable else .blocks;
-    }
-
-    fn containsExactExecutionId(ids: []const []const u8, target: []const u8) bool {
-        if (target.len == 0) return false;
-        for (ids) |id| {
-            if (id.len > 0 and std.mem.eql(u8, id, target)) return true;
         }
         return false;
     }
@@ -3036,8 +2948,7 @@ test "process-exit termination joins a command a cancelled foreground wait is al
     defer runtime.deinit();
     // A cooperative stop grants the whole grace to a command that ignores
     // TERM, and process exit kills it at once. The grace is long, so on a
-    // runner of any speed it runs out only when process exit grants it
-    // (FXC-4033).
+    // runner of any speed it runs out only when process exit grants it.
     const grace_ms: i64 = 60_000;
     test_termination_grace_ms = grace_ms;
     defer test_termination_grace_ms = null;
@@ -3109,7 +3020,7 @@ test "process-exit termination joins a command a cancelled foreground wait is al
     errdefer std.debug.print("trace:\n{s}\n", .{trace});
     // Process exit asked for the kill: it escalated the cancel's stop, or
     // the cancel had not stopped the command yet and the first stop was the
-    // kill. A stop whose grace ran out was not killed by it (FXC-4041).
+    // kill. A stop whose grace ran out was not killed by it.
     try std.testing.expect(std.mem.find(u8, trace, "command force-killed reason=force_cancel") != null or
         std.mem.find(u8, trace, "command termination requested source=cancelled force=true") != null);
     try std.testing.expect(std.mem.find(u8, trace, "termination_grace_expired") == null);
@@ -3206,7 +3117,7 @@ test "captured stop returns lost when its worker cannot settle" {
         .{ &runtime, &stop_finished, &stop_lost, &stop_failed },
     );
     // A stop that waits for the worker returns only after the release
-    // below, so this wait only guards against a hang (FXC-4033).
+    // below, so this wait only guards against a hang.
     const settled_before_release = if (stop_finished.waitTimeout(io_mod.getIo(), .{ .duration = .{
         .raw = .fromMilliseconds(state_wait_ms),
         .clock = .awake,
@@ -3221,7 +3132,7 @@ test "captured stop returns lost when its worker cannot settle" {
     // Each poll that runs out lasts a poll at least, so a stop that gives up
     // at its settle deadline runs out at most this many, one more for the
     // milliseconds the deadline check rounds off, on a runner of any speed.
-    // A stop that waited longer runs out more (FXC-4041).
+    // A stop that waited longer runs out more.
     const max_stop_poll_timeouts: usize = @intCast(@divTrunc(captured_stop_settle_timeout_ms, captured_wait_poll_ms) + 1);
     errdefer std.debug.print("the stop ran out {d} polls\n", .{stop_poll_timeouts});
     try std.testing.expect(stop_poll_timeouts <= max_stop_poll_timeouts);
@@ -3787,8 +3698,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
 
 /// The poll the wake-up tests set, longer than any of their commands run, so
 /// a wait that the worker woke runs no poll out, and one that missed its
-/// wake-up runs one out (`test_wait_poll_timeouts`), on a runner of any speed
-/// (FXC-3859, FXC-4041).
+/// wake-up runs one out (`test_wait_poll_timeouts`), on a runner of any speed.
 const wake_test_poll_ms: i64 = 60_000;
 /// How long a test waits for a command's first output. It only guards
 /// against a hang: a loaded runner can take seconds to start a shell.
@@ -5126,155 +5036,4 @@ fn insertTestCapturedEntry(
     entry.state = state;
     runtime.entries[slot_index] = entry;
     return entry;
-}
-
-test "managed_execution monitor upgrade allows exact matched safe stream without changing hasRunningExecution" {
-    const alloc = std.testing.allocator;
-    var runtime = Runtime.init(alloc);
-    defer runtime.deinit();
-
-    _ = try insertTestCapturedEntry(&runtime, 0, "shell-1", .stream, .running);
-
-    // Ordinary hasRunningExecution must remain true for the running stream (R3.3, R3.9).
-    try std.testing.expect(runtime.hasRunningExecution());
-
-    // Exact match unblocks upgrade readiness.
-    const exact = [_][]const u8{"shell-1"};
-    try std.testing.expect(!runtime.hasUpgradeBlockingExecution(&exact));
-
-    // Empty, unmatched, duplicate, stale extra, or over-bound lists must block.
-    try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{}));
-    try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{"shell-other"}));
-    try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{ "shell-1", "shell-1" }));
-    try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{ "shell-1", "shell-missing" }));
-    var over_cap: [Runtime.max_upgrade_drain_ids + 1][]const u8 = @splat("shell-1");
-    try std.testing.expect(runtime.hasUpgradeBlockingExecution(&over_cap));
-}
-
-test "managed_execution monitor upgrade blocks pending admissions, stopping, ordinary, TTY, scheduled, and unread output" {
-    const alloc = std.testing.allocator;
-
-    // Pending admission blocks even with no live entries.
-    {
-        var runtime = Runtime.init(alloc);
-        defer runtime.deinit();
-        try runtime.reserveTtyCapacity();
-        defer runtime.releaseTtyCapacity();
-        try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{}));
-    }
-
-    // Starting and stopping stream entries block even when matched by exact ID.
-    {
-        var runtime = Runtime.init(alloc);
-        defer runtime.deinit();
-        const entry = try insertTestCapturedEntry(&runtime, 0, "shell-stream", .stream, .starting);
-        try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{"shell-stream"}));
-        entry.state = .stopping;
-        try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{"shell-stream"}));
-        entry.state = .running;
-        entry.cancel.store(true, .seq_cst);
-        try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{"shell-stream"}));
-    }
-
-    // Ordinary captured command blocks even when its exact ID is supplied.
-    {
-        var runtime = Runtime.init(alloc);
-        defer runtime.deinit();
-        _ = try insertTestCapturedEntry(&runtime, 0, "shell-ord", .none, .running);
-        try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{"shell-ord"}));
-    }
-
-    // Scheduled monitor check blocks even when its exact ID is supplied.
-    {
-        var runtime = Runtime.init(alloc);
-        defer runtime.deinit();
-        _ = try insertTestCapturedEntry(&runtime, 0, "shell-sched", .scheduled, .running);
-        try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{"shell-sched"}));
-    }
-
-    // TTY execution blocks even when its exact ID is supplied.
-    {
-        var runtime = Runtime.init(alloc);
-        defer runtime.deinit();
-        var tty = try runtime.registerTty(alloc, .{
-            .execution_id = "tty-1",
-            .command = "vim",
-            .state = .running,
-            .max_output_bytes = 64,
-            .published_running = true,
-        });
-        defer tty.deinit(alloc);
-        try runtime.commitDelivery("tty-1", tty.reservation_id);
-        try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{"tty-1"}));
-    }
-
-    // Unmatched second stream blocks alongside a matched stream.
-    {
-        var runtime = Runtime.init(alloc);
-        defer runtime.deinit();
-        _ = try insertTestCapturedEntry(&runtime, 0, "shell-1", .stream, .running);
-        _ = try insertTestCapturedEntry(&runtime, 1, "shell-2", .stream, .running);
-        try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{"shell-1"}));
-        try std.testing.expect(!runtime.hasUpgradeBlockingExecution(&.{ "shell-1", "shell-2" }));
-    }
-
-    // Unread output or uncommitted delivery reservation on a stream blocks.
-    {
-        var runtime = Runtime.init(alloc);
-        defer runtime.deinit();
-        const entry = try insertTestCapturedEntry(&runtime, 0, "shell-out", .stream, .running);
-        try entry.appendBoundedOutput("alert\n");
-        try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{"shell-out"}));
-        entry.output.clearRetainingCapacity();
-        try std.testing.expect(!runtime.hasUpgradeBlockingExecution(&.{"shell-out"}));
-        entry.delivery.reservation = .{
-            .waiter_id = 1,
-            .range = .{ .start = 0, .end = 0 },
-        };
-        try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{"shell-out"}));
-    }
-
-    // Terminal entry listed as a candidate blocks (unconsumed exit), while an unrelated terminal entry does not.
-    {
-        var runtime = Runtime.init(alloc);
-        defer runtime.deinit();
-        _ = try insertTestCapturedEntry(&runtime, 0, "shell-done", .stream, .{ .completed = .{ .exit_code = 0 } });
-        try std.testing.expect(!runtime.hasUpgradeBlockingExecution(&.{}));
-        try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{"shell-done"}));
-    }
-}
-
-test "managed_execution monitor upgrade blocks while background task runs and unblocks after completion" {
-    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    const zio = io_mod.getIo();
-    var runtime = Runtime.init(alloc);
-    defer runtime.deinit();
-
-    const Task = struct {
-        entered: std.Io.Event = .unset,
-        release: std.Io.Event = .unset,
-        done: std.Io.Event = .unset,
-
-        fn run(self: *@This()) void {
-            const io = io_mod.getIo();
-            self.entered.set(io);
-            self.release.waitUncancelable(io);
-            self.done.set(io);
-        }
-    };
-    var task: Task = .{};
-    try runtime.startBackground(Task.run, .{&task});
-    errdefer task.release.set(zio);
-    try task.entered.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(state_wait_ms), .clock = .awake } });
-    try std.testing.expect(runtime.hasUpgradeBlockingExecution(&.{}));
-
-    task.release.set(zio);
-    try task.done.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(state_wait_ms), .clock = .awake } });
-    // Wait until the wrapper's defer decrements active_background_tasks.
-    var spins: usize = 0;
-    while (runtime.active_background_tasks.load(.acquire) > 0 and spins < 1_000_000) : (spins += 1) {
-        std.atomic.spinLoopHint();
-    }
-    try std.testing.expect(!runtime.hasUpgradeBlockingExecution(&.{}));
 }

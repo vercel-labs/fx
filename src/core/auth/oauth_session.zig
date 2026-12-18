@@ -25,14 +25,14 @@ const url_authority = @import("../shared/url_authority.zig");
 const Allocator = std.mem.Allocator;
 
 pub const issuer = "https://vercel.com";
-pub const client_id_env = "FX_OAUTH_CLIENT_ID";
+const client_id_env = "FX_OAUTH_CLIENT_ID";
 pub const default_client_id = "cl_zzh5hiOZbwJ9bfqEcYqPIJv3TaPaEYL0";
 const e2e_issuer_url_env = "FX_TEST_OAUTH_ISSUER_URL";
 pub const auth_file_name = profile_paths.auth_file_name;
 /// Keeps the Vercel team of the last fx login that fx retired, so a later
 /// sign-in in any fx process starts on the person's team. It holds the team's
 /// id and slug only, never a token.
-pub const kept_team_file_name = "vercel-team.json";
+const kept_team_file_name = "vercel-team.json";
 /// The old record's field for the account fx checked (`Session.fx_account`).
 const old_account_field = "fx_account";
 const max_kept_team_file_bytes = 1024;
@@ -394,9 +394,6 @@ pub const Session = struct {
     /// last written by an older fx: a renewal, a sign-in, or a team pick
     /// there (`checkOldLogin`).
     fx_account: ?[]u8 = null,
-    /// This read found the old record's login to be the account fx had
-    /// already checked for the chats, not one it learned now. Never saved.
-    account_matched: bool = false,
 
     pub fn deinit(self: *Session, alloc: Allocator) void {
         alloc.free(self.issuer);
@@ -709,7 +706,7 @@ const OldLoginTeam = struct {
 
 /// What a chat does with the old record's login, which an older fx can
 /// change at any time: renew it, sign in again, or pick another team.
-pub const OldLoginUse = enum {
+const OldLoginUse = enum {
     /// The chat sends with it, under the chat's own team.
     use,
     /// Only a check of the account its tokens belong to decides: the record
@@ -745,6 +742,13 @@ fn processOldAccount() ?login_store.KeyBuffer {
     defer process_key.mutex.unlock(io);
     if (!sameProcessHome()) return null;
     return process_key.old_account;
+}
+
+/// Whether `account` is the account fx checked for this process's old login,
+/// which every later read of the old record is checked against.
+pub fn isProcessOldAccount(account: []const u8) bool {
+    var known = processOldAccount() orelse return false;
+    return std.mem.eql(u8, known.slice(), account);
 }
 
 /// Notes `account` as the account of this process's old login: fx checked
@@ -828,7 +832,7 @@ fn boundKey(out: *login_store.KeyBuffer) bool {
 }
 
 /// Makes `key` this process's login key.
-pub fn bindKey(key: []const u8) !void {
+fn bindKey(key: []const u8) !void {
     const home = io_mod.homeDir() orelse return error.HomeNotSet;
     if (home.len > process_key.home.len) return error.NameTooLong;
     var buffer: login_store.KeyBuffer = .{};
@@ -948,7 +952,6 @@ fn checkOldRecordForProcess(alloc: Allocator, session: Session) CheckedLogin {
         debug_trace.logf("auth", "old login used for the chat's own team reason=same_account", .{});
     }
     if (expected == null and owned.fx_account == null and !oldAccountUncheckable()) return .{ .learn = owned };
-    owned.account_matched = expected != null;
     return .{ .use = owned };
 }
 
@@ -988,7 +991,6 @@ fn checkOldRecordEntry(alloc: Allocator, session: Session, entry_account: ?[]con
     }
     if (expected) |account| {
         if (process_account == null) noteProcessOldAccount(account);
-        owned.account_matched = true;
     } else if (owned.fx_account) |account| {
         noteProcessOldAccount(account);
     } else if (!oldAccountUncheckable()) {
@@ -2070,6 +2072,24 @@ pub const StoreMutation = union(enum) {
         session.fx_account = owned;
     }
 
+    /// Whether this mutation holds the old record, whose every read this
+    /// process checks against its old-login account (`checkOldLogin`).
+    pub fn holdsOldRecord(self: *const StoreMutation) bool {
+        return switch (self.*) {
+            .key => |*mutation| mutation.hold == .old_record,
+            .old_record => true,
+        };
+    }
+
+    /// Notes `account`, the account of a token this process's chats already
+    /// send, as their account, when `check` has none to compare yet
+    /// (`OldLoginCheck.learn`). Unlike `saveOldAccount`, the record is not
+    /// marked: its own tokens can be another account's.
+    pub fn noteTurnAccount(_: *StoreMutation, check: OldLoginCheck, account: []const u8) void {
+        if (!check.learn) return;
+        noteProcessOldAccount(account);
+    }
+
     /// Readies `session`, the old record's login, for this process's chats
     /// after `check` lets them use it: it notes the account and team they
     /// keep, and gives `session` their team when the record names another.
@@ -2372,6 +2392,12 @@ const HostMutation = struct {
     }
 
     pub fn saveOldAccount(_: *HostMutation, _: Allocator, _: *Session, _: []const u8) !void {}
+
+    pub fn noteTurnAccount(_: *HostMutation, _: OldLoginCheck, _: []const u8) void {}
+
+    pub fn holdsOldRecord(_: *const HostMutation) bool {
+        return false;
+    }
 
     pub fn useOldLogin(_: *HostMutation, _: Allocator, _: *Session, _: OldLoginCheck) Allocator.Error!void {}
 
@@ -2868,7 +2894,7 @@ pub fn parse(alloc: Allocator, bytes: []const u8) !Session {
 }
 
 /// Reads one credential of the login store: a login's tokens and account.
-pub fn parseCredential(alloc: Allocator, bytes: []const u8) !Session {
+fn parseCredential(alloc: Allocator, bytes: []const u8) !Session {
     return parseVersion(alloc, bytes, entry_schema_version);
 }
 
@@ -2931,7 +2957,7 @@ fn parseVersion(alloc: Allocator, bytes: []const u8, expected_version: i64) !Ses
 
 /// A team read back from `kept_team_file_name`: each value is a valid team
 /// name (`types.validGatewayTeam`), and at least one is set.
-pub const KeptTeam = struct {
+const KeptTeam = struct {
     id: ?[]u8 = null,
     slug: ?[]u8 = null,
 
@@ -3074,7 +3100,7 @@ pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
 }
 
 /// Writes one credential of the login store, as `parseCredential` reads it.
-pub fn stringifyCredential(alloc: Allocator, session: Session) ![]u8 {
+fn stringifyCredential(alloc: Allocator, session: Session) ![]u8 {
     return stringifyVersion(alloc, session, entry_schema_version);
 }
 
