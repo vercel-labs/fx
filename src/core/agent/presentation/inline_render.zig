@@ -332,11 +332,15 @@ fn tokenize(
             const run = backtickRunLength(text, i);
             if (mode.isOpenEnd()) {
                 // An unpartnered run opens a code span that runs to the end
-                // of the text. A shorter run that ends the text may still
-                // grow into its closer, so it shows nothing yet.
+                // of the text. In a table cell, a shorter run that ends the
+                // text may still grow into its closer, so it shows nothing
+                // yet: a cell that got narrower could bring back a layout
+                // the table had left (`expectOpenCellNeverNarrows`).
                 var content_end = limit;
-                while (content_end > i + run and text[content_end - 1] == '`') content_end -= 1;
-                if (limit - content_end >= run) content_end = limit;
+                if (table_cell) {
+                    while (content_end > i + run and text[content_end - 1] == '`') content_end -= 1;
+                    if (limit - content_end >= run) content_end = limit;
+                }
                 try flushLiteral(alloc, text, tokens, literal_start, i);
                 try tokens.append(alloc, .{ .code = text[i + run .. content_end] });
                 literal_start = limit;
@@ -358,8 +362,9 @@ fn tokenize(
                 literal_start = i;
                 continue;
             }
-            // The last bytes may still become one character, so they show nothing yet.
-            if (mode.isOpenEnd() and entityStillOpen(text[0..limit], i)) {
+            // In a table cell, the last bytes may still become one
+            // character, so they show nothing yet (`expectOpenCellNeverNarrows`).
+            if (mode.isOpenEnd() and table_cell and entityStillOpen(text[0..limit], i)) {
                 try flushLiteral(alloc, text, tokens, literal_start, i);
                 literal_start = limit;
                 i = limit;
@@ -377,8 +382,9 @@ fn tokenize(
             rule_fired = true;
             continue;
         }
-        if (c == '!' and i + 1 == text.len and mode.isOpenEnd()) {
-            // A `[` after a final `!` would open an image, so it shows nothing yet.
+        if (c == '!' and i + 1 == text.len and mode.isOpenEnd() and table_cell) {
+            // In a table cell, a `[` after a final `!` would open an image,
+            // so it shows nothing yet (`expectOpenCellNeverNarrows`).
             try flushLiteral(alloc, text, tokens, literal_start, i);
             literal_start = limit;
             i = limit;
@@ -460,7 +466,7 @@ fn tokenize(
 
         if (first_unfinished == null and !mode.isOpenEnd() and bracketStillOpen(text, i, next_close_bracket)) first_unfinished = i;
         if (mode.isOpenEnd()) {
-            if (openEndLinkOpener(text, i, next_close_bracket)) |opener| {
+            if (openEndLinkOpener(text, i, next_close_bracket, table_cell)) |opener| {
                 try flushLiteral(alloc, text, tokens, literal_start, i);
                 i = opener.end;
                 literal_start = i;
@@ -762,14 +768,15 @@ const OpenEndOpener = struct {
 
 /// Open-end mode: a `[` or `![` whose link is still unfinished shows only its
 /// text. `close` is the first `]` at or after `i`.
-fn openEndLinkOpener(text: []const u8, i: usize, close: ?usize) ?OpenEndOpener {
+fn openEndLinkOpener(text: []const u8, i: usize, close: ?usize, table_cell: bool) ?OpenEndOpener {
     const bracket = if (text[i] == '!') i + 1 else i;
     if (bracket >= text.len or text[bracket] != '[') return null;
     const end = bracket + 1;
     if (close == null or close.? < bracket) return .{ .end = end };
     const close_at = close.?;
-    // A `(` may still follow the `]` that ends the text.
-    if (close_at + 1 == text.len) return .{ .end = end, .limit = close_at };
+    // In a table cell, a `(` may still follow the `]` that ends the text
+    // (`expectOpenCellNeverNarrows`).
+    if (close_at + 1 == text.len) return if (table_cell) .{ .end = end, .limit = close_at } else null;
     if (text[close_at + 1] != '(') return null;
     if (!destinationStillOpen(text, close_at + 1)) return null;
     return .{ .end = end, .limit = close_at };
@@ -1975,7 +1982,6 @@ test "open end hides a final run that cannot be classified yet" {
         .{ "hello~", "hello" },
         .{ "trailing mark *", "trailing mark " },
         .{ "Text with **", "Text with " },
-        .{ "Wow!", "Wow" },
     };
     for (cases) |case| {
         const out = try renderMode(alloc, case[0], true);
@@ -2006,65 +2012,36 @@ test "open end shows an unclosed link or image as its text only" {
     }
 }
 
-test "open end shows a link whose `]` ends the text as its text only" {
+test "an open table cell holds what the next bytes can still turn into narrower markup" {
     const alloc = std.testing.allocator;
-    const cases = [_][2][]const u8{
-        .{ "Check [docs]", "Check docs" },
-        .{ "![alt]", "alt" },
-        .{ "[docs] then", "[docs] then" },
+    // `prose` is what an open line shows, `cell` what an open table cell shows.
+    const cases = [_]struct { in: []const u8, prose: []const u8, cell: []const u8 }{
+        .{ .in = "Check [docs]", .prose = "Check [docs]", .cell = "Check docs" },
+        .{ .in = "[docs] then", .prose = "[docs] then", .cell = "[docs] then" },
+        .{ .in = "![alt]", .prose = "![alt]", .cell = "alt" },
+        .{ .in = "Wow!", .prose = "Wow!", .cell = "Wow" },
+        .{ .in = "Wow! ", .prose = "Wow! ", .cell = "Wow! " },
+        .{ .in = "AT&", .prose = "AT&", .cell = "AT" },
+        .{ .in = "AT&amp", .prose = "AT&amp", .cell = "AT" },
+        .{ .in = "a &mda", .prose = "a &mda", .cell = "a " },
+        .{ .in = "x &#x219", .prose = "x &#x219", .cell = "x " },
+        .{ .in = "x &#8594", .prose = "x &#8594", .cell = "x " },
+        .{ .in = "AT&amp;T", .prose = "AT&T", .cell = "AT&T" },
+        .{ .in = "R&D", .prose = "R&D", .cell = "R&D" },
+        .{ .in = "&ampx", .prose = "&ampx", .cell = "&ampx" },
+        .{ .in = "&#xZ", .prose = "&#xZ", .cell = "&#xZ" },
+        .{ .in = "&#123456789", .prose = "&#123456789", .cell = "&#123456789" },
+        .{ .in = "a ``b`", .prose = "a b`", .cell = "a b" },
+        .{ .in = "a ``b``", .prose = "a b", .cell = "a b" },
+        .{ .in = "a ``b```", .prose = "a b```", .cell = "a b```" },
     };
-    for ([_]bool{ false, true }) |table_cell| for (cases) |case| {
-        const out = if (table_cell) try renderCellMode(alloc, case[0], true) else try renderMode(alloc, case[0], true);
-        defer alloc.free(out);
-        std.testing.expectEqualStrings(case[1], out) catch |err| {
-            std.debug.print("input: {s} table_cell={}\n", .{ case[0], table_cell });
-            return err;
-        };
-    };
-}
-
-test "open end shows nothing of an entity that has not ended yet" {
-    const alloc = std.testing.allocator;
-    const cases = [_][2][]const u8{
-        .{ "AT&", "AT" },
-        .{ "AT&a", "AT" },
-        .{ "AT&amp", "AT" },
-        .{ "a &mda", "a " },
-        .{ "x &#", "x " },
-        .{ "x &#x219", "x " },
-        .{ "x &#8594", "x " },
-        .{ "AT&amp;T", "AT&T" },
-        .{ "R&D", "R&D" },
-        .{ "a & b", "a & b" },
-        .{ "&ampx", "&ampx" },
-        .{ "&#xZ", "&#xZ" },
-        .{ "&#123456789", "&#123456789" },
-    };
-    for ([_]bool{ false, true }) |table_cell| for (cases) |case| {
-        const out = if (table_cell) try renderCellMode(alloc, case[0], true) else try renderMode(alloc, case[0], true);
-        defer alloc.free(out);
-        std.testing.expectEqualStrings(case[1], out) catch |err| {
-            std.debug.print("input: {s} table_cell={}\n", .{ case[0], table_cell });
-            return err;
-        };
-    };
-}
-
-test "open end shows nothing of a closing backtick run that has not ended yet" {
-    const alloc = std.testing.allocator;
-    const cases = [_][2][]const u8{
-        .{ "a ``b`", "a b" },
-        .{ "a ``b``", "a b" },
-        .{ "a ``b```", "a b```" },
-        .{ "a `b", "a b" },
-    };
-    for ([_]bool{ false, true }) |table_cell| for (cases) |case| {
-        const out = if (table_cell) try renderCellMode(alloc, case[0], true) else try renderMode(alloc, case[0], true);
+    for (cases) |case| for ([_]bool{ false, true }) |table_cell| {
+        const out = if (table_cell) try renderCellMode(alloc, case.in, true) else try renderMode(alloc, case.in, true);
         defer alloc.free(out);
         const shown = try shownTextForTest(alloc, out);
         defer alloc.free(shown);
-        std.testing.expectEqualStrings(case[1], shown) catch |err| {
-            std.debug.print("input: {s} table_cell={}\n", .{ case[0], table_cell });
+        std.testing.expectEqualStrings(if (table_cell) case.cell else case.prose, shown) catch |err| {
+            std.debug.print("input: {s} table_cell={}\n", .{ case.in, table_cell });
             return err;
         };
     };
@@ -2455,10 +2432,8 @@ fn expectOpenCellNeverNarrows(alloc: Allocator, text: []const u8) !void {
     while (last_start > 0 and safe.items[last_start] & 0xc0 == 0x80) last_start -= 1;
     const before = try widestOpenCellLine(alloc, safe.items[0..last_start]);
     const after = try widestOpenCellLine(alloc, safe.items);
-    if (after < before) {
-        std.debug.print("open cell narrowed from {d} to {d} cells: \"{s}\"\n", .{ before, after, safe.items });
-        return error.OpenCellNarrowed;
-    }
+    // The fuzz runner saves the input that fails.
+    if (after < before) try std.testing.expectEqual(before, after);
 }
 
 fn widestOpenCellLine(alloc: Allocator, cell: []const u8) !usize {
