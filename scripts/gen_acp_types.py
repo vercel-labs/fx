@@ -24,12 +24,18 @@ import dataclasses
 import json
 import pathlib
 import re
+import subprocess
 import sys
+
+from scripts import child_process
+from scripts.zig_imports import display
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCHEMA = "src/protocol/spec/acp/v1/schema.json"
 TYPES = "src/protocol/acp/types.zig"
 SAMPLES = "src/protocol/acp/round_trip_samples.txt"
+# How long `zig fmt` may take to format the generated types.
+ZIG_FMT_SECONDS = 120
 
 ZIG_KEYWORDS = frozenset(
     "addrspace align allowzero and anyframe anytype asm break callconv catch comptime const continue defer else enum "
@@ -808,9 +814,10 @@ def write_samples(model: Model) -> str:
 
 
 def zig_fmt(text: str) -> str:
-    import subprocess
-
-    done = subprocess.run(["zig", "fmt", "--stdin"], input=text, capture_output=True, text=True, check=False)
+    try:
+        done = child_process.run(["zig", "fmt", "--stdin"], timeout_s=ZIG_FMT_SECONDS, input=text, text=True)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise SchemaError(f"zig fmt did not run: {error}") from None
     if done.returncode != 0:
         raise SchemaError(f"zig fmt refused the generated types:\n{done.stderr}")
     return done.stdout
@@ -830,7 +837,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         files = generate(args.root)
     except SchemaError as error:
-        print(f"gen_acp_types: {error}", file=sys.stderr)
+        print(f"gen_acp_types: {display(str(error))}", file=sys.stderr)
         return 1
     stale = []
     for path, text in files.items():
@@ -844,7 +851,7 @@ def main(argv: list[str] | None = None) -> int:
             target.write_text(text)
     if args.check and stale:
         for path in stale:
-            print(f"{path}: differs from what {SCHEMA} gives; run python3 -m scripts.gen_acp_types", file=sys.stderr)
+            print(f"{display(path)}: differs from what {SCHEMA} gives; run python3 -m scripts.gen_acp_types", file=sys.stderr)
         return 1
     return 0
 
