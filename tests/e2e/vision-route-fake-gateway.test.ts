@@ -1709,6 +1709,99 @@ describe("Vision route fake Gateway", () => {
     30_000,
   );
 
+  for (const [refused, picked, label] of [
+    [KIMI_MODEL, GLM_MODEL, "a vision model refuses an image and the person picks one without vision: the image goes through Vision"],
+    [GLM_MODEL, KIMI_MODEL, "a model without vision refuses an image and the person picks a vision model: the image goes inline"],
+  ] as const) {
+    test.skipIf(!tmuxAvailable())(
+      label,
+      async () => {
+        const root = createIsolatedRoot();
+        const imagePath = workspaceImage(root);
+        const responses: Response[] = [];
+        // Answers by model, so the test holds however many requests the
+        // refused model gets before the request waits for a pick.
+        const gateway = startImageGateway(responses, (index, body) => {
+          const model = gateway.chatRequests[index]!.headers.get("ai-language-model-id");
+          if (model === refused) {
+            responses.push(Response.json(
+              { error: { message: `Model '${refused}' not found`, type: "model_not_found", code: "model_not_found" } },
+              { status: 404 },
+            ));
+          } else if (model === GEMINI_MODEL) {
+            responses.push(sseText(VISION_RESULT));
+          } else if (!body.includes("FX LOGO") && body.includes('"name":"vision"')) {
+            responses.push(sseToolCall("vision", { image_ids: [1], focus: "describe the image" }, "vision_after_pick"));
+          } else {
+            responses.push(sseText("PICKED_MODEL_IMAGE_ANSWER"));
+          }
+        });
+        const stderrPath = join(root.root, "stderr.log");
+        writeFileSync(stderrPath, "");
+        let session: TmuxSession | null = null;
+        try {
+          session = await TmuxSession.create({
+            cmd: shellQuote(FX_BIN),
+            cwd: root.workspace,
+            env: {
+              ...fakeGatewayEnv(root, gateway, refused),
+              FX_AUTO_UPGRADE: "0",
+              NO_COLOR: "1",
+            },
+            stderrPath,
+            width: 140,
+            height: 50,
+          });
+          await session.waitForPane(hasEmptyComposer, TIMEOUT);
+          await session.sendLiteral("/image ");
+          await session.pasteText(droppedPath(imagePath));
+          await session.sendText(" Describe the attached image.");
+          await session.waitForAllText([`Model '${refused}' not found`, "press Esc"], TIMEOUT);
+          await session.sendText(`/model ${picked}`);
+          await session.waitForReplyAndTurnEnd("PICKED_MODEL_IMAGE_ANSWER", TIMEOUT);
+
+          const sent = gateway.chatRequests.map(({ body, headers }) => ({ body, model: headers.get("ai-language-model-id") }));
+          const firstPicked = sent.findIndex(({ model }) => model === picked);
+          expect(firstPicked).toBeGreaterThan(0);
+          expect(sent.slice(0, firstPicked).every(({ model }) => model === refused)).toBe(true);
+          // The refused model's first request carried the image its own way.
+          const firstRefused = sent[0]!.body;
+          const pickedBody = sent[firstPicked]!.body;
+          if (picked === GLM_MODEL) {
+            expect(nativeFileParts(firstRefused)).toHaveLength(1);
+            // The picked model reads no images, so the image waits for Vision.
+            expect(sent.slice(firstPicked).map(({ model }) => model)).toEqual([GLM_MODEL, GEMINI_MODEL, GLM_MODEL]);
+            expect(pickedBody).toContain('"toolChoice":{"type":"required"}');
+            expect(pickedBody).toContain('"name":"vision"');
+            expect(pickedBody).toContain("[Image #1]");
+            expect(nativeFileParts(pickedBody)).toHaveLength(0);
+            expect(nativeFileParts(sent[firstPicked + 1]!.body)).toHaveLength(1);
+            expect(sent[firstPicked + 2]!.body).toContain("FX LOGO");
+            expect(nativeFileParts(sent[firstPicked + 2]!.body)).toHaveLength(0);
+          } else {
+            expect(firstRefused).toContain('"name":"vision"');
+            expect(nativeFileParts(firstRefused)).toHaveLength(0);
+            // The picked model reads images, so the image goes inline and
+            // Vision is not offered.
+            expect(sent.slice(firstPicked).map(({ model }) => model)).toEqual([KIMI_MODEL]);
+            expect(nativeFileParts(pickedBody)).toHaveLength(1);
+            expect(pickedBody).not.toContain('"name":"vision"');
+          }
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+          session = null;
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      60_000,
+    );
+  }
+
   test.each(["plain", "prose-replay", "mixed-replay"] as const)(
     "saved unadvertised native Vision rejection recovers and is filtered after resume (%s)",
     async (shape) => {
