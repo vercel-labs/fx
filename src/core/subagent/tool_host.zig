@@ -63,6 +63,7 @@ const reads_next_several = "They start your next turn once this one ends, so end
 const answer_user_first = "Answer the user in text first, then call wait again if you still need a report.";
 /// What `wait` says when no report or message can still reach its caller.
 const nothing_can_arrive = "No subagent is working and no message is waiting, so no report or message will arrive. If shell returned running, call shell with action interact and the session_id from that result. Otherwise continue, or end your turn.";
+const approvals_waiting = "Every working subagent is waiting for your approval, so nothing can arrive while you wait. Call status, then approve, deny, or stop each waiting subagent, or call ask_user_question if you need the user to decide.";
 const answer_owed = "You have not answered the user's message yet, so wait returned at once. " ++ answer_user_first;
 /// How the result of a `wait` held back for the user's answer starts, as
 /// `encodeManaged` writes it.
@@ -1477,21 +1478,36 @@ pub const Runtime = struct {
         return worker.queuedPromptCount() == 0;
     }
 
+    /// Whether no mail is queued or on its way and every working child is
+    /// already blocked on a noted approval that this owner must answer.
+    fn onlyNotedApprovalsRemain(self: *Runtime, worker: *worker_runtime.WorkerRuntime) bool {
+        if (self.mailOnTheWay() or worker.queuedPromptCount() > 0) return false;
+        return self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits();
+    }
+
+    const WaitOutcome = union(enum) {
+        quiet,
+        approvals_waiting,
+        wake: worker_runtime.WorkerRuntime.PostWake,
+    };
+
     /// How long a `wait` blocks before it looks again at mail on its way,
     /// which can be dropped without a post or nudge to wake the wait.
     const handoff_recheck_ms = 50;
 
-    /// Blocks `wait` until a post, a nudge, or a stop. While mail is on its
-    /// way it looks again every `handoff_recheck_ms`, and once nothing can
-    /// arrive it returns null.
-    fn awaitPost(self: *Runtime, worker: *worker_runtime.WorkerRuntime) ?worker_runtime.WorkerRuntime.PostWake {
+    /// Blocks `wait` until a post, a nudge, a stop, nothing left to arrive, or
+    /// only noted approvals left for this owner to answer. While mail is on its
+    /// way, or a child's approval is registered but not yet marked noted, it
+    /// looks again every `handoff_recheck_ms`.
+    fn awaitPost(self: *Runtime, worker: *worker_runtime.WorkerRuntime) WaitOutcome {
         const recheck: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(handoff_recheck_ms), .clock = .awake } };
-        while (self.mailOnTheWay()) {
-            if (worker.waitForPostOrNudgeTimeout(recheck)) |wake| return wake;
+        while (self.mailOnTheWay() or (self.onlyApprovalWaits() and !self.approvals.allPendingNoted(self.root_id))) {
+            if (worker.waitForPostOrNudgeTimeout(recheck)) |wake| return .{ .wake = wake };
         }
-        if (self.nothingCanArrive(worker)) return null;
+        if (self.nothingCanArrive(worker)) return .quiet;
+        if (self.onlyNotedApprovalsRemain(worker)) return .approvals_waiting;
         end_test_controls.noteWaitBlocking();
-        return worker.waitForPostOrNudge();
+        return .{ .wake = worker.waitForPostOrNudge() };
     }
 
     pub const TreeWake = enum { mail, quiet, stopped, approvals_unanswered };
@@ -2996,14 +3012,25 @@ pub const Runtime = struct {
             debug_trace.eventf("mailbox", "wait_skipped", .{}, "agent={s} reason=quiet", .{self.ownerName()});
             return self.encodeManaged(alloc, .{ .ok = true, .result = nothing_can_arrive });
         }
+        if (self.onlyNotedApprovalsRemain(worker)) {
+            debug_trace.eventf("mailbox", "wait_skipped", .{}, "agent={s} reason=approvals_waiting", .{self.ownerName()});
+            return self.encodeManaged(alloc, .{ .ok = true, .result = approvals_waiting });
+        }
         // The ones it waits for, named in its result for its row.
         var roster_arena = std.heap.ArenaAllocator.init(alloc);
         defer roster_arena.deinit();
         const waited_for = try self.roster(roster_arena.allocator(), true);
         debug_trace.eventf("mailbox", "wait_begin", .{}, "agent={s}", .{self.ownerName()});
-        const wake = self.awaitPost(worker) orelse {
-            debug_trace.eventf("mailbox", "wait_end", .{}, "agent={s} reason=quiet", .{self.ownerName()});
-            return self.encodeManaged(alloc, .{ .ok = true, .result = nothing_can_arrive, .subagents = waited_for });
+        const wake = switch (self.awaitPost(worker)) {
+            .quiet => {
+                debug_trace.eventf("mailbox", "wait_end", .{}, "agent={s} reason=quiet", .{self.ownerName()});
+                return self.encodeManaged(alloc, .{ .ok = true, .result = nothing_can_arrive, .subagents = waited_for });
+            },
+            .approvals_waiting => {
+                debug_trace.eventf("mailbox", "wait_end", .{}, "agent={s} reason=approvals_waiting", .{self.ownerName()});
+                return self.encodeManaged(alloc, .{ .ok = true, .result = approvals_waiting, .subagents = waited_for });
+            },
+            .wake => |value| value,
         };
         // Mail joins the owner's running turn only where the host marks its
         // turns; elsewhere, as in ACP, it starts the next one, and the owner
@@ -15707,6 +15734,119 @@ test "a note with no parent to post to reports false" {
     // The observer refuses the request at once on false, so this must not be
     // mistaken for a note nobody had to receive.
     try std.testing.expect(!t.runtime.noteChildApproval("child-1", "reviewer", "run touch marker"));
+}
+
+test "subagent wait returns at once when every working child waits on the parent's noted approval" {
+    const alloc = std.testing.allocator;
+    const Runner = struct {
+        fn run(rt: *Runtime, arena: Allocator, w: *worker_runtime.WorkerRuntime, out: *?[]const u8, done: *std.Io.Event) void {
+            out.* = callTool(rt, arena, .wait, "call-wait", w) catch null;
+            done.set(io_mod.getIo());
+        }
+    };
+
+    // Case 1: noted approval already present -> wait returns immediately instead of hanging.
+    {
+        var t: ApprovalFixture = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.register("run touch marker");
+        t.runtime.approvals.markNoted("approval-1");
+        try t.runtime.busy.append(alloc, try alloc.dupe(u8, "child-1"));
+        var children = try t.runtime.managed.state_store.load(t.arena());
+        children.findById("child-1").?.phase = .awaiting_approval;
+        try t.runtime.managed.state_store.save(t.arena(), children);
+
+        var worker = worker_runtime.WorkerRuntime{};
+        defer worker.deinit(alloc);
+        var out: ?[]const u8 = null;
+        var done: std.Io.Event = .unset;
+        var thread = try TestThread.start(.with(&worker, worker_runtime.WorkerRuntime.requestStop), Runner.run, .{ t.runtime, t.arena(), &worker, &out, &done });
+        defer thread.end();
+        done.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(500) } }) catch return error.WaitHungOnApproval;
+        try expectHas(out orelse return error.TestUnexpectedResult, "Every working subagent is waiting for your approval");
+    }
+
+    // Case 2: registered but not yet noted -> returns once markNoted runs.
+    {
+        var t: ApprovalFixture = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.register("run touch marker");
+        try t.runtime.busy.append(alloc, try alloc.dupe(u8, "child-1"));
+        var children = try t.runtime.managed.state_store.load(t.arena());
+        children.findById("child-1").?.phase = .awaiting_approval;
+        try t.runtime.managed.state_store.save(t.arena(), children);
+
+        var worker = worker_runtime.WorkerRuntime{};
+        defer worker.deinit(alloc);
+        var out: ?[]const u8 = null;
+        var done: std.Io.Event = .unset;
+        var thread = try TestThread.start(.with(&worker, worker_runtime.WorkerRuntime.requestStop), Runner.run, .{ t.runtime, t.arena(), &worker, &out, &done });
+        defer thread.end();
+        t.runtime.approvals.markNoted("approval-1");
+        done.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.WaitHungOnApproval;
+        try expectHas(out orelse return error.TestUnexpectedResult, "Every working subagent is waiting for your approval");
+    }
+
+    // Case 3: a second busy child is still running -> wait stays blocked until nudged.
+    {
+        var t: ApprovalFixture = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.register("run touch marker");
+        t.runtime.approvals.markNoted("approval-1");
+        try t.runtime.busy.append(alloc, try alloc.dupe(u8, "child-1"));
+        try t.runtime.busy.append(alloc, try alloc.dupe(u8, "child-2"));
+        var children = try t.runtime.managed.state_store.load(t.arena());
+        children.findById("child-1").?.phase = .awaiting_approval;
+        try t.runtime.managed.state_store.save(t.arena(), children);
+
+        var worker = worker_runtime.WorkerRuntime{};
+        defer worker.deinit(alloc);
+        var out: ?[]const u8 = null;
+        var done: std.Io.Event = .unset;
+        var thread = try TestThread.start(.with(&worker, worker_runtime.WorkerRuntime.requestStop), Runner.run, .{ t.runtime, t.arena(), &worker, &out, &done });
+        defer thread.end();
+        try std.testing.expectError(error.Timeout, done.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(40) } }));
+        t.runtime.nudgeWaiter();
+        done.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.Timeout;
+        try std.testing.expect(std.mem.find(u8, out orelse "", "Every working subagent is waiting for your approval") == null);
+    }
+
+    // Case 4: mail is still on the way -> wait does not report approvals_waiting prematurely.
+    {
+        var t: ApprovalFixture = undefined;
+        try t.init();
+        defer t.deinit();
+        const Waiting = struct {
+            pending: std.atomic.Value(bool) = .init(true),
+            fn post(_: ?*anyopaque, _: *Runtime, _: Delivery) PostReportError!void {}
+            fn mailWaiting(raw: ?*anyopaque, _: *Runtime) bool {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                return self.pending.load(.seq_cst);
+            }
+        };
+        var waiting: Waiting = .{};
+        t.runtime.report_sink = .{ .context = &waiting, .post_fn = Waiting.post, .mail_waiting_fn = Waiting.mailWaiting };
+        try t.register("run touch marker");
+        t.runtime.approvals.markNoted("approval-1");
+        try t.runtime.busy.append(alloc, try alloc.dupe(u8, "child-1"));
+        var children = try t.runtime.managed.state_store.load(t.arena());
+        children.findById("child-1").?.phase = .awaiting_approval;
+        try t.runtime.managed.state_store.save(t.arena(), children);
+
+        var worker = worker_runtime.WorkerRuntime{};
+        defer worker.deinit(alloc);
+        var out: ?[]const u8 = null;
+        var done: std.Io.Event = .unset;
+        var thread = try TestThread.start(.with(&worker, worker_runtime.WorkerRuntime.requestStop), Runner.run, .{ t.runtime, t.arena(), &worker, &out, &done });
+        defer thread.end();
+        try std.testing.expectError(error.Timeout, done.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(40) } }));
+        waiting.pending.store(false, .seq_cst);
+        done.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.Timeout;
+        try expectHas(out orelse return error.TestUnexpectedResult, "Every working subagent is waiting for your approval");
+    }
 }
 
 test "the waiting loop answers the fallback after a request is marked noted" {
