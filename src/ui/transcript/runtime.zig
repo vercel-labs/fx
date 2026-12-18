@@ -22804,28 +22804,40 @@ fn checkLiveToolRows(bytes: []const u8) !void {
         ids[i] = .{ 'c', '0' + @as(u8, @intCast(i)) };
     }
     const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
-    var painted: usize = 0;
-    var step: usize = 0;
-    const order_bytes = bytes[@min(bytes.len, 1 + 2 * count)..];
+    // The last frame painted: its transcript and the group's lines in it.
+    const Painted = struct {
+        lines: usize = 0,
+        frame: std.ArrayList(u8) = .empty,
 
-    const Paint = struct {
+        fn deinit(self: *@This()) void {
+            self.frame.deinit(std.testing.allocator);
+        }
+
         /// Paints a frame as the screen commits one: it counts the group's
         /// lines and marks the calls its rows show (`commitCompactToolRows`).
-        fn check(rt: *TranscriptRuntime, last: *usize, at: usize) !void {
-            var source = try rt.prepareTranscriptSource(std.testing.allocator, null);
-            defer source.deinit(std.testing.allocator);
-            const shown = try liveGroupLines(std.testing.allocator, source.bytes);
-            if (shown < last.*) {
-                std.debug.print("event {d}: {d} lines after {d}:\n{s}\n", .{ at, shown, last.*, source.bytes });
+        /// A frame with fewer lines than the one before fails, and the
+        /// failure shows both frames.
+        fn check(self: *@This(), rt: *TranscriptRuntime) !void {
+            const gpa = std.testing.allocator;
+            var source = try rt.prepareTranscriptSource(gpa, null);
+            defer source.deinit(gpa);
+            const shown = try liveGroupLines(gpa, source.bytes);
+            if (shown < self.lines) {
+                try std.testing.expectEqualStrings(self.frame.items, source.bytes);
                 return error.TestExpectedLinesNeverShrink;
             }
-            last.* = shown;
+            self.lines = shown;
+            self.frame.clearRetainingCapacity();
+            try self.frame.appendSlice(gpa, source.bytes);
             var rows: std.ArrayList(transcript_blocks.RowProvenance) = .empty;
-            defer rows.deinit(std.testing.allocator);
-            for (source.line_provenance, 0..) |line, row| try rows.append(std.testing.allocator, .{ .row = @intCast(row), .source = line });
+            defer rows.deinit(gpa);
+            for (source.line_provenance, 0..) |line, row| try rows.append(gpa, .{ .row = @intCast(row), .source = line });
             rt.commitCompactToolRows(rows.items);
         }
     };
+    var painted: Painted = .{};
+    defer painted.deinit();
+    const order_bytes = bytes[@min(bytes.len, 1 + 2 * count)..];
 
     // The stream, as core publishes it: each call starts with its tool's
     // name, then gets its pending label. When the stream splits its
@@ -22836,25 +22848,19 @@ fn checkLiveToolRows(bytes: []const u8) !void {
         const call = calls[i];
         const id = types.ToolLifecycleId{ .turn_id = 1, .step_id = 1, .call_id = &ids[i] };
         _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .presentation_group_id = group, .tool_name = call.tool_name, .activity_kind = call.activity_kind } });
-        step += 1;
-        try Paint.check(&runtime, &painted, step);
+        try painted.check(&runtime);
         _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.pending } });
-        step += 1;
-        try Paint.check(&runtime, &painted, step);
+        try painted.check(&runtime);
         if (call.target != null and target_first[i]) {
             _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .presentation_group_id = group, .tool_name = call.tool_name, .activity_kind = call.activity_kind, .target = call.target, .toolbox_entry = call.toolbox_entry } });
-            step += 1;
-            try Paint.check(&runtime, &painted, step);
+            try painted.check(&runtime);
             _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.named } });
-            step += 1;
-            try Paint.check(&runtime, &painted, step);
+            try painted.check(&runtime);
         }
         _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .presentation_group_id = group, .tool_name = call.tool_name, .activity_kind = call.activity_kind, .arguments_json = call.arguments_json, .target = call.target, .toolbox_entry = call.toolbox_entry } });
-        step += 1;
-        try Paint.check(&runtime, &painted, step);
+        try painted.check(&runtime);
         _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.named } });
-        step += 1;
-        try Paint.check(&runtime, &painted, step);
+        try painted.check(&runtime);
     }
 
     // Then the calls run and end, in the order the bytes pick.
@@ -22887,8 +22893,7 @@ fn checkLiveToolRows(bytes: []const u8) !void {
                 .arguments_json = call.arguments_json,
                 .toolbox_entry = call.toolbox_entry,
             } });
-            step += 1;
-            try Paint.check(&runtime, &painted, step);
+            try painted.check(&runtime);
             _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.running } });
         } else {
             ended[i] = true;
@@ -22897,8 +22902,7 @@ fn checkLiveToolRows(bytes: []const u8) !void {
                 .summary = if (fails[i]) "failed: not found" else call.done,
             } } });
         }
-        step += 1;
-        try Paint.check(&runtime, &painted, step);
+        try painted.check(&runtime);
     }
 }
 
