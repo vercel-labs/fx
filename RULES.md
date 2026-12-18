@@ -49,6 +49,7 @@ Every change to fx keeps these rules. They win over `AGENTS.md`. Cite the IDs in
 - **R4.7** Prompts and code go only to the provider and MCP servers the person chose. No telemetry. The update check is the only background connection, except that a dev-channel build sends issue reports when the person turns on `experimental.auto_report`. A report goes to one fixed endpoint and holds no prompts, code, file contents, tool output, or credentials. Stable builds leave that code out. No downloads at runtime.
 - **R4.8** Credentials fx holds never reach logs, traces, errors, saved sessions, or an endpoint the person did not choose.
 - **R4.9** No personal paths, team IDs, or internal slugs in the repo. (`scripts/check-public-surface.sh`)
+- **R4.10** fx reads settings, hooks, permissions and MCP servers only from its own files. It never reads another tool's config, such as Claude Code, Codex or Cursor.
 
 ## 5. Interfaces
 
@@ -66,6 +67,7 @@ Every change to fx keeps these rules. They win over `AGENTS.md`. Cite the IDs in
 - **R6.5** When one caller needs different behavior from a shared helper, add a focused helper. Widen the shared helper only when the new behavior is right for every caller, and then delete the old variants.
 - **R6.6** Build and think from first principles.
   Start from the facts of the problem, not from the code that is there today. First say what must be true for the person in every case. Then build the simplest design that makes those facts always true. Use today's code only where it fits that design. Keep no part only because it exists, and add no patch on top of a part that is wrong. A patch like "this line is wrong, so add one more check here" fixes one case and often breaks another.
+- **R6.7** A new feature ships behind an `experimental.*` setting, off by default. Only @fazxes turns it on by default.
 
 ## 7. Tests
 
