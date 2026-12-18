@@ -1,7 +1,7 @@
 //! Tests that let a command's timeout stop it. The timeout counts from the
 //! call that starts the command, so a loaded runner can stop the command
 //! before it gets as far as the test checks, and that run checks nothing.
-//! Such a test runs again with twice the timeout (#5960, FXC-4274).
+//! Such a test runs again with twice the timeout.
 
 const std = @import("std");
 
@@ -49,8 +49,8 @@ test "doubleUntilStarted doubles the timeout until a run gets far enough, within
     try std.testing.expectEqualSlices(usize, &.{ 300, 600, 1200, 2400 }, late.timeouts[0..late.count]);
 }
 
-// FXC-4325: the limit check doubled the timeout first, which overflows for a
-// timeout above half of the largest `usize`.
+// The limit check never doubles the timeout first, which would overflow for
+// a timeout above half of the largest `usize`.
 test "doubleUntilStarted stops at a limit near the largest usize without overflow" {
     const NeverStarts = struct {
         timeouts: [4]usize = undefined,

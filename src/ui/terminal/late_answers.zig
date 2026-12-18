@@ -1,4 +1,4 @@
-//! The answers fx ask's terminal probe gave up on (FXC-4035). The probe asks
+//! The answers fx ask's terminal probe gave up on. The probe asks
 //! the terminal questions, so fx owns the answers until they come: the
 //! terminal answers every question, in order, also after the probe's
 //! deadline. While answers are owed, fx ask holds the terminal's own mode
@@ -13,7 +13,7 @@
 //! split across two reads, it drops whole, and no reply in it counts: a
 //! delivery is never split into an answer and a rest, so a reply shaped
 //! like an owed one inside pasted text can never end the read and leave the
-//! paste's tail for a prompt (vercel-labs/fx/141). This is the TUI's rule
+//! paste's tail for a prompt. This is the TUI's rule
 //! for the same replies, where `owed_replies.zig` only counts and the paste
 //! guard drops the whole delivery. The read stops after the delivery with
 //! the last owed answer, so later deliveries stay for the shell or the
@@ -110,8 +110,8 @@ pub const LateAnswers = struct {
     /// starts here and ends at a prompt is still one paste.
     ///
     /// The read is bounded by its deadline, checked on every pass, and by
-    /// `max_read_bytes`, also while input keeps coming (vercel-labs/fx#5870
-    /// review B2). What it leaves unread can never decide: a prompt drops
+    /// `max_read_bytes`, also while input keeps coming. What it leaves
+    /// unread can never decide: a prompt drops
     /// the input that waits when it shows, and a line from a paste never
     /// answers it.
     pub fn readMarked(
@@ -220,8 +220,7 @@ pub const LateAnswers = struct {
 
 /// Puts `quiet` on the terminal `fd` at once, without dropping unread input:
 /// an answer that came after the probe's deadline may already wait, and it
-/// is one of the answers now owed, which the read takes (vercel-labs/fx#5870
-/// review B1).
+/// is one of the answers now owed, which the read takes.
 pub fn holdQuietMode(fd: std.posix.fd_t, quiet: std.posix.termios) !void {
     try io_mod.tcsetattr(fd, .NOW, quiet);
 }
@@ -511,7 +510,7 @@ test "input that never stops ends the read soon after its deadline, and within a
     noteOwed(&answers, false);
     var stop = std.atomic.Value(bool).init(false);
     const started = io_mod.milliTimestamp();
-    // The review saw 1.5 s and 1.5 MB past a 250 ms bound (vercel-labs/fx#5870 review B2).
+    // An unbounded read ran 1.5 s and 1.5 MB past a 250 ms bound.
     const result = answers.read(fds[0], started + wait_ms, &stop);
     try testing.expectEqual(Outcome.timed_out, result.outcome);
     try testing.expect(io_mod.milliTimestamp() - started < 1_000);
@@ -544,7 +543,7 @@ test "a read that stops at its byte bound says it cut the input, and the tracker
     try testing.expectEqual(Outcome.timed_out, result.outcome);
     try testing.expect(result.cut);
     try testing.expect(marks.inside);
-    // The rest of the paste waits for its reader (vercel-labs/fx/188).
+    // The rest of the paste waits for its reader.
     const taken = result.answer_bytes + result.dropped_bytes;
     try testing.expect(taken < total);
     var left = total - taken;

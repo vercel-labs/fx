@@ -393,7 +393,7 @@ fn countedZeroWidthMarksEnd(text: []const u8, start: usize, work: anytype) !usiz
 /// than the row (`transcript_blocks.unitOnRow`). Such a row has one column
 /// for text, where a tab moves no column, so the terminal joins a mark after
 /// a tab to the character's cell, and the tabs before a mark go with the
-/// marks too (FXC-3789). A mark is never ASCII, so a line break, a sequence,
+/// marks too. A mark is never ASCII, so a line break, a sequence,
 /// or a tab that no mark follows ends them.
 pub fn marksRunEnd(text: []const u8, start: usize) usize {
     var end = start;
@@ -417,8 +417,7 @@ pub fn marksRunGoesOn(text: []const u8, end: usize) bool {
 
 /// The end of the zero-width units at `text[start..]` that are not ASCII. It
 /// stops at the first ASCII byte, such as a tab, a line break, or an escape,
-/// without reading past it, so `marksRunEnd` reads each unit of a run once
-/// (vercel-labs/fx/89).
+/// without reading past it, so `marksRunEnd` reads each unit of a run once.
 pub fn nonAsciiMarksEnd(text: []const u8, start: usize) usize {
     var end = start;
     while (end < text.len and text[end] >= 0x80) {
@@ -429,9 +428,6 @@ pub fn nonAsciiMarksEnd(text: []const u8, start: usize) usize {
     return end;
 }
 
-// Vercel security finding vercel-labs/fx/89: each tab-separated mark group
-// scanned the whole run after it, so command output of a wide character and
-// many tab and mark pairs took quadratic time at one column.
 test "the marks that go with a character drawn as ? read each unit of a long tab-separated run once" {
     const alloc = std.testing.allocator;
     const pairs = 4096;
@@ -443,7 +439,7 @@ test "the marks that go with a character drawn as ? read each unit of a long tab
     try std.testing.expect(unitReadsForTest() - reads_before <= 2 * pairs + 2);
 }
 
-// FXC-3789: at one column a tab moves no column, so the terminal joins a mark
+// At one column a tab moves no column, so the terminal joins a mark
 // after it to the cell before: tmux 3.6 draws `?\t\u{301}` as one `?` with
 // the accent.
 test "the marks that go with a character drawn as ? go on past a tab that a mark follows" {
@@ -621,7 +617,7 @@ noinline fn runeWidth(codepoint: u21) usize {
     return 1;
 }
 
-// From #5539's ship gate (FXC-3837): a row `max_cell_width` columns wide
+// A row `max_cell_width` columns wide
 // skips the check for a unit wider than itself, so no unit may be wider.
 test "no character, variation, or emoji sequence is wider than max_cell_width" {
     // Each scalar alone, and with what can join it into one unit: text or
@@ -913,7 +909,7 @@ pub fn onlyZeroWidthCharacters(text: []const u8) bool {
 /// leave such characters alone, such as a combining mark between two spaces.
 /// tmux 3.6 draws such a character on the space before it, which the wrap
 /// drops at the break, so the characters go with that break and make no row
-/// of their own (FXC-3803). A line of only such characters keeps its last
+/// of their own. A line of only such characters keeps its last
 /// row, as an empty line keeps its row.
 pub fn zeroWidthRowsLenAtLineStart(line: []const u8, columns: usize) usize {
     return zeroWidthRows(line, columns).len;
@@ -967,8 +963,6 @@ test "the rows of only zero-width characters that a break leaves alone make no r
     try std.testing.expectEqual(@as(usize, 0), zeroWidthRowsLenAfterBreak("\x1b[1m\u{301} cd", 2));
 }
 
-// From #5639's deep review (FXC-4027): each guard of the rule has a case
-// that fails without it.
 test "each guard of the zero-width row rule has a case that fails without it" {
     // An escape draws no cell, and it is a control character of no width,
     // but it starts a sequence, so it is no zero-width character, alone or
@@ -1335,8 +1329,6 @@ test "visibleWidth counts emoji as two cells" {
 }
 
 test "visibleWidth counts the Arabic letter mark as no cell, like the other bidi marks" {
-    // The deep review of #4645: U+061C took a cell, so text after it was
-    // measured one column too wide.
     try std.testing.expectEqual(@as(usize, 2), visibleWidth("a\u{061c}b"));
     try std.testing.expectEqual(@as(usize, 2), visibleWidth("a\u{200e}b"));
     // Its neighbours are Arabic punctuation, which takes a cell.
@@ -1349,7 +1341,7 @@ test "visibleWidthIgnoringAnsi skips CSI sequences" {
     try std.testing.expectEqual(@as(usize, 7), visibleWidthIgnoringAnsi("\x1b[1mEnfoque\x1b[22m"));
 }
 
-// FXC-4044: the fit check takes the place of a whole-text measure, so it must
+// The fit check takes the place of a whole-text measure, so it must
 // give the same answer for every text and width, at no columns too.
 test "fitsWidthIgnoringAnsi answers as the whole-text width does" {
     const texts = [_][]const u8{
@@ -1632,7 +1624,7 @@ test "statusPrefixEnd detects a leading status rune and space" {
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("error text"));
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("▲"));
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd(""));
-    // From #5471's deep review (FXC-3797): a first unit that draws no cell,
+    // A first unit that draws no cell,
     // such as the escape of an `ESC SP` sequence, is no status mark, and
     // taking it would split the sequence.
     try std.testing.expectEqual(@as(usize, 0), statusPrefixEnd("\x1b  bcd"));
@@ -1655,9 +1647,9 @@ test "wrapCutIgnoringAnsi prefers the last space inside the budget" {
 }
 
 test "wrapCutIgnoringAnsi keeps whole a sequence that ends in a space or a tab" {
-    // From #4741's review: the trim of the spaces before a break took the
-    // tab off `ESC` and a tab, and the space and the tab off `ESC`, a
-    // space, and a tab, which left the line inside the sequence.
+    // The trim of the spaces before a break never takes the tab off `ESC`
+    // and a tab, or the space and the tab off `ESC`, a space, and a tab,
+    // which would leave the line inside the sequence.
     // At 3 columns the sequence after the space is inside the cut.
     const Case = struct { text: []const u8, width: usize, visible: usize };
     for ([_]Case{
@@ -1850,7 +1842,7 @@ test "fuzz display unit boundaries" {
             "ab\x1b\t cd",
             "ab\x1b \t cd",
             "ab\x1b[1m\u{0301}",
-            // FXC-3703: a long unit that starts 33 to 40 bytes before the end
+            // A long unit that starts 33 to 40 bytes before the end
             // of a run of non-ASCII text, so the cuts inside it fall where
             // `finalUnitsEnd` must hold it back. A forward bound k bytes short
             // hands it on when it is longer than `max_unit_bytes - k` bytes:

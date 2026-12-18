@@ -268,7 +268,7 @@ test('a Slack config whose fields are lists of bytes is refused before fx waits 
   }
 }, 40_000);
 
-test('FXC-2568: fx slack install exits 129 quietly when its terminal hangs up while it waits for the browser', async () => {
+test('fx slack install exits 129 quietly when its terminal hangs up while it waits for the browser', async () => {
   const home = mkdtempSync(join(tmpdir(), 'fx-slack-hangup-'));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   const run = await runUntilTerminalHangsUp({ fxBin: FX_BIN, argv: ['slack', 'install'], cwd: home, env: slackHangupEnv(home, slackConfigOrigin()), needle: 'Open on this computer', stdin: 'pty', holdMs: 1_500 });
@@ -278,7 +278,7 @@ test('FXC-2568: fx slack install exits 129 quietly when its terminal hangs up wh
 }, 30_000);
 
 for (const stdin of ['devnull', 'pipe'] as const) {
-  test(`FXC-2568: fx slack install keeps waiting on a live terminal with ${stdin} on stdin, then exits 129 when it hangs up`, async () => {
+  test(`fx slack install keeps waiting on a live terminal with ${stdin} on stdin, then exits 129 when it hangs up`, async () => {
     const home = mkdtempSync(join(tmpdir(), 'fx-slack-live-'));
     cleanup.push(() => rmSync(home, { recursive: true, force: true }));
     const run = await runUntilTerminalHangsUp({ fxBin: FX_BIN, argv: ['slack', 'install'], cwd: home, env: slackHangupEnv(home, slackConfigOrigin()), needle: 'Open on this computer', stdin, holdMs: 1_500 });
@@ -290,7 +290,7 @@ for (const stdin of ['devnull', 'pipe'] as const) {
 // A stderr terminal that hung up before fx started leaves no terminal to write
 // its prompt to. stdout is a file, as a script that redirects --json runs it.
 for (const [label, argv] of [['text', ['slack', 'install']], ['--json', ['slack', 'install', '--json']]] as const) {
-  test(`FXC-2595: fx slack install exits 129 when its stderr terminal hung up before it started, in ${label} mode`, async () => {
+  test(`fx slack install exits 129 when its stderr terminal hung up before it started, in ${label} mode`, async () => {
     const home = mkdtempSync(join(tmpdir(), 'fx-slack-closed-'));
     cleanup.push(() => rmSync(home, { recursive: true, force: true }));
     const run = await runUntilTerminalHangsUp({ fxBin: FX_BIN, argv: [...argv], cwd: home, env: slackHangupEnv(home, slackConfigOrigin()), needle: 'Authorize the workspace', stdin: 'devnull', stdout: 'file', stderr: 'closed' });
@@ -299,7 +299,7 @@ for (const [label, argv] of [['text', ['slack', 'install']], ['--json', ['slack'
   }, 30_000);
 }
 
-test('FXC-2595: fx slack install --json with stdout in a file keeps waiting on a live stderr terminal, then exits 129 when it hangs up', async () => {
+test('fx slack install --json with stdout in a file keeps waiting on a live stderr terminal, then exits 129 when it hangs up', async () => {
   const home = mkdtempSync(join(tmpdir(), 'fx-slack-json-stderr-'));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   const run = await runUntilTerminalHangsUp({ fxBin: FX_BIN, argv: ['slack', 'install', '--json'], cwd: home, env: slackHangupEnv(home, slackConfigOrigin()), needle: 'Open on this computer', stdin: 'devnull', stdout: 'file', stderr: 'pty', holdMs: 1_500 });
@@ -322,7 +322,7 @@ function fakeOpener() {
   return { bin, log };
 }
 
-test('FXC-2615: fx slack install exits 129 before it prompts or opens a browser when its stdin terminal hung up before it started', async () => {
+test('fx slack install exits 129 before it prompts or opens a browser when its stdin terminal hung up before it started', async () => {
   const home = mkdtempSync(join(tmpdir(), 'fx-slack-preopen-'));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   const opener = fakeOpener();
@@ -333,7 +333,7 @@ test('FXC-2615: fx slack install exits 129 before it prompts or opens a browser 
   expect(existsSync(join(home, '.fx/slack/installation.json'))).toBe(false);
 }, 30_000);
 
-test('FXC-2615: fx slack install exits 141 with empty stdout when its stderr is a closed pipe', async () => {
+test('fx slack install exits 141 with empty stdout when its stderr is a closed pipe', async () => {
   const home = mkdtempSync(join(tmpdir(), 'fx-slack-reader-gone-'));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   const stdoutPath = join(home, 'stdout.log');

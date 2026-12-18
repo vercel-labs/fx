@@ -1894,7 +1894,7 @@ test "looksLikeInstallCommand trims and rejects non npx bunx commands" {
     try std.testing.expect(!looksLikeInstallCommand("npx skills list"));
 }
 
-test "FXC-2591: installFromDirectory refuses a FIFO SKILL.md at once instead of waiting for a writer" {
+test "installFromDirectory refuses a FIFO SKILL.md at once instead of waiting for a writer" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;

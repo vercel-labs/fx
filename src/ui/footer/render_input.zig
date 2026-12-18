@@ -1139,8 +1139,7 @@ fn fitStatusLabel(thinking: ActivityProjection.TurnThinking, cols: u16) Activity
     return .{ .turn_thinking = .{ .label = short, .tone = thinking.tone } };
 }
 
-// From #5695's deep review (FXC-3984): no test pinned the status at no
-// columns, where the row draws none of either form, so it keeps the full one.
+// At no columns the row draws neither form, so the status keeps the full one.
 test "a status keeps its full label at no columns" {
     const thinking: ActivityProjection.TurnThinking = .{
         .label = "\u{26a0} Blocked by the content filter \u{b7} press Esc and rephrase",
@@ -1168,8 +1167,6 @@ test "a status shows its short form only when the row is narrower than its text"
     try std.testing.expectEqualStrings(thinking.label, fitStatusLabel(no_short, 20).turn_thinking.label);
 }
 
-// From #5559's deep review (FXC-3984): the check measured the whole label on
-// every frame, so a long status took longer to fit than a short one.
 test "a status reads its label only up to the columns of its row" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;

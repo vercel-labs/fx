@@ -46,13 +46,11 @@ afterEach(async () => {
   root = null;
 });
 
-// FXC-4324: this reader left all but the ESC of an escape it did not read
-// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
 test("visibleText leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
   expect(visibleText("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
 });
 
-// FXC-4600: a trace line with no fx output after it woke no wait on macOS.
+// A trace line with no fx output after it must still wake a wait on macOS.
 test("waitFor sees a change that no event announces", async () => {
   let ready = false;
   const waiting = waitFor(() => ready, "an unannounced change", new Promise<never>(() => {}));
@@ -60,8 +58,8 @@ test("waitFor sees a change that no event announces", async () => {
   await waiting;
 }, 5_000);
 
-// FXC-4672: a wait had no deadline of its own, so a missed change hung until
-// the test's timeout and named nothing.
+// Without a deadline of its own, a missed change would hang until the test's
+// timeout and name nothing.
 test("waitFor gives up at its deadline and names what it waited for and the end of fx's output", async () => {
   ptyOutput = `${"x".repeat(2100)}\x1b[?25lend`;
   try {
@@ -81,8 +79,8 @@ test("waitFor gives up at its deadline and names what it waited for and the end 
   }
 }, 5_000);
 
-// FXC-4711: the test above leaves the trace empty, so nothing showed that the
-// failure cuts a long trace to its last 2000 bytes and escapes them.
+// The test above leaves the trace empty, so this one shows that the failure
+// cuts a long trace to its last 2000 bytes and escapes them.
 test("waitFor's failure shows the last 2000 bytes of a long trace, escaped", async () => {
   const folder = mkdtempSync(join(tmpdir(), "fx-wait-trace-"));
   const text = `${"t".repeat(2100)}\nline\x1b[31mred\x1b[0m\n`;

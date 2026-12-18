@@ -1945,7 +1945,7 @@ test "question prompt keeps a full ask batch consistent under seeded random inpu
 }
 
 test "a batch with control bytes asked again keeps the choice, and its labels are terminal-safe" {
-    // From FXC-3645: the prompt keeps terminal-safe copies, so the check for
+    // The prompt keeps terminal-safe copies, so the check for
     // a batch asked again compares them with the safe form of its text.
     const alloc = std.testing.allocator;
     var prompt = QuestionPrompt{};

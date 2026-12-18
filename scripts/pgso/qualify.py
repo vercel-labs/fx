@@ -118,7 +118,7 @@ BENCHMARK_PLANS = (
         workloads=(Workload("file-index-100k", ("100000", "500")),),
         # The v0.0.19 release measured this workload 11% slower than its
         # control on Linux x86_64, while other builds passed 10%. Until the
-        # cause is found (FXC-3171), it has 15%.
+        # cause is found, it has 15%.
         maximum_regression=0.15,
     ),
     BenchmarkPlan(

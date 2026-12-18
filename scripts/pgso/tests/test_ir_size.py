@@ -379,8 +379,8 @@ class ZeroextI16AttributeKindTests(unittest.TestCase):
 
 class LlvmLibraryErrorTests(unittest.TestCase):
     def test_a_library_that_is_not_libllvm_is_one_error_line_not_a_traceback(self) -> None:
-        # The gate of #4681: a missing symbol raised AttributeError, which
-        # main did not catch, so the run ended in a traceback.
+        # A missing symbol raises AttributeError, which must not end the run
+        # in a traceback.
         import ctypes.util
 
         libc = ctypes.util.find_library("c")
@@ -398,8 +398,8 @@ class LlvmLibraryErrorTests(unittest.TestCase):
         self.assertIn("has no LLVMContextCreate", result.stderr)
 
     def test_a_path_that_is_not_utf_8_reaches_llvm_as_its_bytes(self) -> None:
-        # The gate of #4681: str(path).encode() raised UnicodeEncodeError for
-        # a path that is not UTF-8.
+        # str(path).encode() raises UnicodeEncodeError for a path that is not
+        # UTF-8.
         from scripts.pgso import ir_size
 
         seen: list[bytes] = []
@@ -414,8 +414,8 @@ class LlvmLibraryErrorTests(unittest.TestCase):
         self.assertEqual([b"/tmp/in\xff.bc", b"/tmp/out\xff.bc"], seen)
 
     def test_a_functions_list_that_is_not_utf_8_is_a_pass_error(self) -> None:
-        # The gate of #4691: no-outline and opt-size read the list as UTF-8
-        # and a UnicodeDecodeError ended the run in a traceback.
+        # no-outline and opt-size read the list as UTF-8, and a
+        # UnicodeDecodeError must not end the run in a traceback.
         from scripts.pgso import ir_size
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1125,8 +1125,8 @@ class OverlayConstantTests(LlvmCase):
 
 class IrSizeErrorTests(unittest.TestCase):
     def test_an_error_names_the_library_path_escaped(self) -> None:
-        # The gate of #4664: the pipeline copies this script's stderr to the
-        # terminal, and the error printed the --libllvm path raw.
+        # The pipeline copies this script's stderr to the terminal, so the
+        # error must not print the --libllvm path raw.
         with tempfile.TemporaryDirectory() as tmp:
             library = pathlib.Path(tmp) / "lib\x1b]0;t\x07\u202e.so"
             result = subprocess.run(
@@ -1142,8 +1142,8 @@ class IrSizeErrorTests(unittest.TestCase):
             self.assertNotIn(raw, result.stderr)
 
     def test_a_line_break_in_the_path_cannot_start_a_line_of_its_own(self) -> None:
-        # The gate of #4681: display_text kept the line break, so a path could
-        # print a second line that looks like the pipeline's own.
+        # display_text keeps line breaks, so a path must not print a second
+        # line that looks like the pipeline's own.
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(
                 [sys.executable, str(IR_SIZE_SCRIPT), "--libllvm", f"{tmp}/a\n[pgso] fake line", "sparse-constants", f"{tmp}/in.bc", f"{tmp}/out.bc"],
@@ -1155,7 +1155,7 @@ class IrSizeErrorTests(unittest.TestCase):
         self.assertIn("a\\x0a[pgso] fake line", result.stderr)
 
     def test_the_path_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The deep review of #4730: GitHub Actions reads "##[command]"
+        # GitHub Actions reads "##[command]"
         # anywhere in a line.
         with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(
@@ -3179,8 +3179,8 @@ class ColdMemopsTests(LlvmCase):
 
 
 class IrSizeHelpTests(unittest.TestCase):
-    # The deep review of #6481: the usage block left out zero-fill-globals
-    # and compact-error-names, which main() accepts.
+    # The usage block lists zero-fill-globals and compact-error-names too,
+    # which main() accepts.
     def test_usage_block_lists_every_command(self) -> None:
         result = subprocess.run([sys.executable, str(IR_SIZE_SCRIPT), "--help"], capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stderr)
@@ -3193,8 +3193,7 @@ class IrSizeHelpTests(unittest.TestCase):
 
 
 class ColdMemopsDocsTests(unittest.TestCase):
-    # The deep review of #6420: --help and the README still described
-    # cold-memops before --fixed-helpers.
+    # --help and the README describe cold-memops with --fixed-helpers.
     def test_help_lists_every_cold_memops_flag(self) -> None:
         result = subprocess.run([sys.executable, str(IR_SIZE_SCRIPT), "--help"], capture_output=True, text=True)
         self.assertEqual(0, result.returncode, result.stderr)
@@ -3968,7 +3967,7 @@ class OverlayPointerConstantsTests(LlvmCase):
 
 class IrSizeJsonOutputTests(unittest.TestCase):
     def test_a_name_in_the_summary_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The deep review of #4753: the pipeline copies this script's stdout
+        # The pipeline copies this script's stdout
         # to the CI log, and dropped-outputs puts bitcode function names in
         # its JSON summary, which json.dumps leaves with "##[" in it.
         import contextlib

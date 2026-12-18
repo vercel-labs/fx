@@ -165,7 +165,7 @@ test "decide names the credentials, not a bad URL, for a user and password befor
     }
 }
 
-// The warning shows the value as `url_reader.writeDisplay` shows every URL (FXC-3024): user info and credential
+// The warning shows the value as `url_reader.writeDisplay` shows every URL: user info and credential
 // values are hidden, the rest of the query and the fragment show, and a value no URL reader reads the same way shows
 // as `[redacted URL]`.
 test "warningText hides credentials and credential values, and keeps the rest of the URL" {

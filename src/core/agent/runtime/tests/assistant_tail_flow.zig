@@ -107,7 +107,7 @@ test "the stream sends the open line as a tail and not as committed text" {
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "Plain **bo");
 
     // The open bold waits for its partner, so the tail shows only "Plain" and
-    // never shows "bo" in a style that could still change (FXC-2779).
+    // never shows "bo" in a style that could still change.
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
     try std.testing.expectEqual(@as(usize, 1), capture_state.calls);
     try std.testing.expectEqualStrings("Plain", capture_state.history.items[0]);

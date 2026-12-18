@@ -632,7 +632,7 @@ pub const CompactorCaller = struct {
         const text = completion.content orelse "";
         // Only a whole block of the provider the request asked goes back to
         // this model; the other provider's block, or one without its sealed
-        // content or signed text, would fail every later request (FXC-4524).
+        // content or signed text, would fail every later request.
         const expected = conversation.provider_options.compaction orelse return .{ .reply = try providerFailed(alloc, .provider, "kind=unsupported model={s}", .{self.model}) };
         if (!self.stream_provider.holdsCompactionBlock(alloc, expected, parts, text)) {
             return .{ .reply = try providerFailed(alloc, .provider, "kind=no_block expected={s} parts_bytes={d} text_bytes={d}", .{ @tagName(expected), parts.len, text.len }) };

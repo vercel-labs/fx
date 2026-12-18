@@ -472,7 +472,7 @@ test "read_tool_result refuses a field beside its request wrapper, even one it t
         "{\"request\":\"{\\\"handle\\\":\\\"T1\\\"}\",\"a\\u001b[2J\":1}",
         "read_tool_result has no field \"a\\u001b[2J\" beside \"request\"; " ++ fields_text,
     );
-    // FXC-4866: every field beside the wrapper is named in one refusal.
+    // Every field beside the wrapper is named in one refusal.
     try expectDecodeFailure(
         "{\"request\":{\"handle\":\"T1\"},\"byte_cout\":10,\"skip\":null,\"query\":\"x\"}",
         "read_tool_result has no fields \"byte_cout\", \"query\" beside \"request\"; " ++ fields_text,

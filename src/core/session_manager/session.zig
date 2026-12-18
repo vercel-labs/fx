@@ -4957,7 +4957,7 @@ const session_tests = struct {
         try closeAndDestroy(fr);
     }
 
-    test "a kept place for the report lines in a shape this fx can't read is dropped and reported, and the open goes on (D115, FXC-3593)" {
+    test "a kept place for the report lines in a shape this fx can't read is dropped and reported, and the open goes on (D115)" {
         for ([_][]const u8{ "[1,0]", "[2]", "[-1,0]", "[18446744073709551616,0]", "\"bad\"", "null", "{}" }) |shape| {
             var t: TestEnv = undefined;
             t.init(.{ .snapshot_every_bytes = 1 << 30 });

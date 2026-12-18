@@ -41,7 +41,7 @@ READER_PATHS = (".github", "scripts", "sdk", "tests", ".fx", "build.zig", "AGENT
 STRICT_VERSION_LINE = re.compile(r'^pub const version = "(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)";$', re.M)
 # The only lines that may name src/main.zig beside the version: the readers
 # that can run on a tree from before src/version.zig, such as a libfx publish
-# from the v0.0.19 tag (#5013), try src/version.zig first and fall back to
+# from the v0.0.19 tag, try src/version.zig first and fall back to
 # src/main.zig, and the tests that build such old trees.
 FALLBACK_LINES = frozenset({
     (".github/workflows/publish-libfx.yml",
@@ -105,8 +105,8 @@ class VersionFileTests(unittest.TestCase):
         self.assertTrue(has_line(on, "workflow_dispatch:", "  "))
 
     def test_a_commented_out_paths_filter_is_no_filter(self) -> None:
-        # The deep review of #6122: a substring check found the filter in a
-        # comment line, and a release would start on every push to main.
+        # A filter in a comment line is no filter, or a release would start
+        # on every push to main.
         on = top_level_block(RELEASE_WORKFLOW.read_text(encoding="utf-8"), "on")
         broken = on.replace("    paths: [src/version.zig]\n", "#    paths: [src/version.zig]\n", 1)
         self.assertNotEqual(on, broken)

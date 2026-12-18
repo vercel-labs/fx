@@ -626,7 +626,7 @@ fn clipSummary(
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     // The row leaves out a close that closes nothing and an opener after its
-    // last cell (`link_rows.appendRowText`, #5352's deep review).
+    // last cell (`link_rows.appendRowText`).
     var held: ?[]const u8 = null;
     if (display_width.fitsWidthIgnoringAnsi(text, cols)) {
         try link_rows.appendRowText(alloc, &out, text, &held);
@@ -655,7 +655,6 @@ fn clipSummary(
 }
 
 test "a clipped tool group summary closes only a link it holds, at every width" {
-    // From #5352's deep review: the summary wrote a close with no link open.
     const alloc = std.testing.allocator;
     for (link_rows.test_texts) |case| {
         // A summary is one line.
@@ -670,8 +669,8 @@ test "a clipped tool group summary closes only a link it holds, at every width" 
     }
 }
 
-// FXC-4044: the clip measured the whole summary only to see that it fits, so
-// a long one cost each clip its whole length (R2.1).
+// The clip reads the summary only up to its columns to see that it fits, so
+// a long one costs a clip no more than a short one (R2.1).
 test "a clipped tool group summary reads a long text only up to the columns it has" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;
@@ -8191,8 +8190,8 @@ const tracked_paths_output_for_test =
 ;
 
 test "a list heading keeps whole a sequence before its colon that ends in a tab" {
-    // From #4805's review: the heading's spaces were trimmed byte by byte,
-    // which took the tab off `ESC` and a tab and left the words inside the
+    // The heading's spaces are trimmed outside sequences, so the trim never
+    // takes the tab off `ESC` and a tab and leaves the words inside the
     // sequence.
     const words = verdictLine("Missing\x1b\t:\na.zig\nb.zig", &.{}).?;
     try std.testing.expectEqualStrings("Missing\x1b\t", words);
@@ -13021,9 +13020,9 @@ test "clipSummary clips styled text by visible width and closes open SGR" {
 }
 
 test "clipSummary keeps the style ends right before its cut" {
-    // From #5108's deep review: the cut took every sequence off the end of
-    // the text before it, so a 22, a 23, or a 39 that ended a style there
-    // was lost, and the marker drew bold, italic, or in the text's color.
+    // The cut keeps the sequences right before it, so a 22, a 23, or a 39
+    // that ends a style there still ends it, and the marker never draws bold,
+    // italic, or in the text's color.
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, plain: bool };
     for ([_]Case{
@@ -13033,7 +13032,7 @@ test "clipSummary keeps the style ends right before its cut" {
         .{ .text = "\x1b[1mabcde\x1b[4m\u{0301}\x1b[22;24mfghij", .plain = true },
         // A cut inside a styled run still draws the marker in its style.
         .{ .text = "\x1b[1mabcdefghij\x1b[22m", .plain = false },
-        // From #5168's deep review (FXC-3631): each style a cell draws, and a
+        // Each style a cell draws, and a
         // link, ends before the marker too, and an opener for the text the
         // cut leaves out, right before the end, stays out with that text.
         .{ .text = "\x1b[2mabcde\x1b[22mfghij", .plain = true },
@@ -13044,7 +13043,7 @@ test "clipSummary keeps the style ends right before its cut" {
         .{ .text = "\x1b]8;;file:///x\x1b\\abcde\x1b]8;;\x1b\\fghij", .plain = true },
         .{ .text = "\x1b[1mabcde\x1b[38;5;75m\x1b[22mfghij", .plain = true },
         .{ .text = "\x1b[2;4;7;9;48;5;1mabcde\x1b]8;;file:///x\x1b\\\x1b[0mfghij\x1b]8;;\x1b\\", .plain = true },
-        // From #5258's deep review (FXC-3631): a line break or a tab moves
+        // A line break or a tab moves
         // the cursor as a character does, so the end after it is for the
         // text after it, and the marker keeps the style.
         .{ .text = "\x1b[1mabcde\x1b[4m\n\x1b[22mfghij", .plain = false },
@@ -13065,9 +13064,9 @@ test "clipSummary keeps the style ends right before its cut" {
 }
 
 test "clipSummary keeps no style end of its text when its cut draws nothing" {
-    // From #5168's deep review (FXC-3631): with no column drawn, the text
-    // opened no style for the reset to end, so it ended the row's own style,
-    // and the marker drew outside it.
+    // With no column drawn, the text
+    // opens no style for the reset to end, so a reset would end the row's own
+    // style, and the marker would draw outside it.
     const alloc = std.testing.allocator;
     const clipped = try clipSummary(alloc, "\x1b[0m\u{6f22}ab", 2);
     defer alloc.free(clipped);
@@ -20281,8 +20280,8 @@ test "B1879 U3: checkStoryRows structured batch close agents arm produces bounde
     try checkStoryRows(&unwrapped_plain);
 }
 
-// FXC-4328: the expanded overrides' wrap took no checkpoint, so a pending key
-// waited for a long row or for many empty lines (R2.1).
+// The expanded overrides' wrap takes checkpoints, so a pending key never
+// waits for a long row or for many empty lines (R2.1).
 test "a pending key stops the expanded overrides while they wrap a long row or many empty lines" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -20308,7 +20307,7 @@ test "a pending key stops the expanded overrides while they wrap a long row or m
         var probe = Probe{};
         var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
         // A build that does not stop frees its projection before the check,
-        // so the check reads no freed memory (FXC-4617).
+        // so the check reads no freed memory.
         const stopped: anyerror!void = if (materializeExpandedRelationshipsRangeInterruptible(alloc, &relationships, 0, 80, &checkpoint)) |projection| blk: {
             var owned = projection;
             owned.deinit(alloc);
