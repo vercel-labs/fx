@@ -8350,17 +8350,26 @@ fn waitForAnswer(request_recovery: *runtime_request_recovery.RequestRecovery) !U
 /// Reads the provider, model and capabilities a subagent's continued request
 /// runs with: the pick its worker holds for this one wait, taken so no later
 /// request can use it (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
+/// True when the request now runs with the pick.
 fn applyContinuedSelection(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     job: *QueuedPrompt,
     capabilities: *model_capabilities.Capabilities,
-) !void {
-    const current = deps.continue_selection orelse return;
-    const selection = (try current(deps.ctx, arena)) orelse return;
+) !bool {
+    const current = deps.continue_selection orelse return false;
+    const selection = (try current(deps.ctx, arena)) orelse return false;
     job.provider = selection.provider;
     job.model = selection.model;
     capabilities.* = deps.available_model_capabilities(deps.ctx, job.model);
+    return true;
+}
+
+/// Tells the image route that the turn goes on with a picked model, so the
+/// next request routes images by that model's support, not the refused
+/// model's (`tests/tla/image_route/spec/ImageRoute.tla` ModelChanged).
+fn modelChangedForImages(state: *image_route.State, capabilities: model_capabilities.Capabilities) void {
+    state.* = image_route.step(state.*, .{ .model_changed = capabilities.image_input_support }).state;
 }
 
 /// Applies a generation-matched replacement model for a root/instance
@@ -12825,7 +12834,8 @@ fn processQueuedPromptLoop(
     var job = initial_job;
     var request_capabilities = initial_request_capabilities;
     // The image route core's turn state. This loop is its shell: it runs each
-    // effect `image_route.step` returns and feeds the result back.
+    // effect `image_route.step` returns and feeds the result back, and tells
+    // it when a pick moves the turn to another model (`modelChangedForImages`).
     var image_route_state = image_route.step(.{}, .{ .turn_started = request_capabilities.image_input_support }).state;
     const history_messages = history_messages_ptr.*;
     var within_turn_suffix = within_turn_suffix_ptr.*;
@@ -13459,12 +13469,13 @@ fn processQueuedPromptLoop(
             var root_model_pick_retry = false;
             if (picked_model) {
                 if (config.origin != .root) {
-                    try applyContinuedSelection(deps, arena, &job, &request_capabilities);
+                    if (try applyContinuedSelection(deps, arena, &job, &request_capabilities)) modelChangedForImages(&image_route_state, request_capabilities);
                 } else {
                     if (!try applyRootContinuedSelection(deps, arena, &job, &request_capabilities, root_wait_gen)) {
                         debug_trace.eventf("recovery", "root_model_pick_aborted", step_ctx, "reason=selection_unavailable_or_stale gen={d}", .{root_wait_gen});
                         return error.ModelError;
                     }
+                    modelChangedForImages(&image_route_state, request_capabilities);
                     root_model_pick_retry = true;
                 }
             }
