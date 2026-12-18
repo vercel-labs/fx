@@ -489,6 +489,26 @@ test "gemini key accepts and loads an exact max_key_file_bytes 0600 key file" {
     try std.testing.expectError(error.StoredKeyUnreadable, load(alloc));
 }
 
+test "loading the Gemini key file gives back no block that held the key" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const needle = "AIzaSyfxsentinel0d7p2gemini0load0001";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = profile_paths.gemini_api_key_file_name,
+        .data = needle ++ "\n",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    var fx_dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true, .follow_symlinks = false });
+    defer fx_dir.close(std.testing.io);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    const loaded = (try loadFromDir(scan.allocator(), &fx_dir)) orelse return error.TestUnexpectedMissingGeminiKey;
+    try std.testing.expectEqualStrings(needle, loaded);
+    secret.zeroAndFree(scan.allocator(), loaded);
+    try scan.expectWiped();
+}
+
 test "a gemini key file with another hard link is refused, and so is its presence" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

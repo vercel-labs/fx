@@ -744,6 +744,7 @@ const SecretFormBody = struct {
 
     fn deinit(self: *SecretFormBody) void {
         secret.zeroAndFree(self.alloc, self.bytes);
+        self.* = undefined;
     }
 };
 
@@ -3561,4 +3562,68 @@ test "writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
     const stdout_at = try StdoutAt.point(pty.slave);
     defer stdout_at.restore();
     try testing.expectError(error.TerminalHungUp, writeStdout("hello\n"));
+}
+
+/// A value padded past a writer's first buffer, so building a body that holds
+/// it grows the buffer and gives the first block back.
+fn paddedSecretForTest(comptime needle: []const u8) [1024]u8 {
+    var value: [1024]u8 = @splat('z');
+    @memcpy(value[0..needle.len], needle);
+    return value;
+}
+
+test "a Google token request body gives back no block that held its secrets as it grows" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const needle = "fxsentinel-d7p2-goauth-form";
+    const value = paddedSecretForTest(needle);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = needle };
+    var body = try SecretFormBody.init(scan.allocator(), &.{
+        .{ "refresh_token", &value },
+        .{ "client_secret", &value },
+    });
+    try testing.expect(std.mem.find(u8, body.written(), needle) != null);
+    body.deinit();
+    try scan.expectWiped();
+}
+
+test "a Google refresh reply's parse gives back no block that held its tokens" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // The escape makes std.json decode a copy of the token into its arena.
+    const reply = "{\"access_token\":\"\\u0066xsentinel-d7p2-goauth-refresh\",\"refresh_token\":\"rt\",\"token_type\":\"Bearer\",\"expires_in\":3600}";
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "fxsentinel-d7p2-goauth-refresh" };
+    const data = try parseRefreshResponse(scan.allocator(), reply);
+    try testing.expectEqualStrings("fxsentinel-d7p2-goauth-refresh", data.access_token);
+    secret.zeroAndFree(scan.allocator(), data.access_token);
+    if (data.refresh_token) |token| secret.zeroAndFree(scan.allocator(), token);
+    try scan.expectWiped();
+}
+
+test "a Google code exchange reply's parse gives back no block that held its tokens" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const alloc = testing.allocator;
+    const now_s: i64 = 1_700_000_000;
+    const kp = try dpop.keyPairFromSeed(@splat(0x11));
+    const id_tok = try buildTestIdToken(alloc, accepted_issuer_https, "cid", now_s + 3600, "n1", "sub1", "a@b.com");
+    defer alloc.free(id_tok);
+    const reply = try alloc.print(
+        "{{\"access_token\":\"\\u0066xsentinel-d7p2-goauth-code\",\"refresh_token\":\"1//0\\u0066xsentinel-d7p2-goauth-code\",\"expires_in\":3599,\"token_type\":\"Bearer\",\"scope\":\"openid {s}\",\"id_token\":\"{s}\"}}",
+        .{ required_scope, id_tok },
+    );
+    defer alloc.free(reply);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "fxsentinel-d7p2-goauth-code" };
+    const key_text = try dpop.encodeSecretKeyAlloc(scan.allocator(), kp);
+    var result = try parseCodeExchangeResponse(scan.allocator(), reply, "cid", "n1", key_text, null, now_s);
+    try testing.expectEqualStrings("fxsentinel-d7p2-goauth-code", result.tokens.access_token);
+    result.deinit(scan.allocator());
+    try scan.expectWiped();
+}
+
+fn splitScopesForTest(alloc: Allocator) !void {
+    const scopes = try splitScopesAlloc(alloc, "openid email profile " ++ required_scope);
+    for (scopes) |scope| alloc.free(scope);
+    alloc.free(scopes);
+}
+
+test "splitting granted scopes keeps no copy when an allocation fails" {
+    try @import("../shared/testing_allocator.zig").expectEachAllocationFailureReturned(splitScopesForTest, .{});
 }
