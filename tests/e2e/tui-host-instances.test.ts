@@ -467,7 +467,7 @@ function typedTurn(body: string): { text: string; results: number } | null {
     if (message.role !== "user") return;
     seen += 1;
     const typed = users[seen] ?? "";
-    if (/GRANT_\d+ /.test(typed)) found = { text: typed, at };
+    if (!typed.startsWith("Subagent message (") && /GRANT_\d+ /.test(typed)) found = { text: typed, at };
   });
   if (!found) return null;
   const turn = found as { text: string; at: number };
@@ -549,8 +549,9 @@ function sameTurn(base: (body: string) => Response, gates: { later?: Gate; child
     return text(`done_${turn}`, `GRANT_DONE_${turn}`);
   };
   return async (body: string): Promise<Response> => {
-    const joined = userTexts(body).join("\n");
-    const latest = userTexts(body).at(-1) ?? "";
+    const ownUsers = userTexts(body).filter((entry) => !entry.startsWith("Subagent message ("));
+    const joined = ownUsers.join("\n");
+    const latest = ownUsers.at(-1) ?? "";
     const task = joined.match(/GRANT_TASK_(\d+) /)?.[1];
     if (task) {
       if (gates.child && task === gates.childTask && resultsSince(body, /GRANT_TASK_\d+ /) === 0) await gates.child.promise;
@@ -774,29 +775,31 @@ function grantRuns(finished: Set<string>, typed_child = false) {
     // Each turn is answered by the text the person just sent, so a child with
     // several typed tasks answers the newest one.
     const latest = texts.at(-1) ?? "";
-    if (typed_child && /GRANT_READY_\d+/.test(latest)) {
-      const ready = latest.match(/GRANT_READY_(\d+)/);
-      if (ready) return text(`child_ready_${ready[1]}`, `GRANT_CHILD_READY_${ready[1]}`);
-    }
-    const task = latest.match(/GRANT_TASK_(\d+) (RUN|FILE|MCP)\[(.*?)\]/);
-    if (task) {
-      const [, turn, kind, what] = task as unknown as [string, string, string, string];
-      if (kind === "MCP") {
-        if (results === 0) return call(`open_${turn}`, "toolbox", { open: "mcp_fixture_echo" });
-        if (results < 3) return call(`mcp_${turn}_${results}`, "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } });
-      } else if (results < 2) {
-        if (kind === "RUN") return shell(`sub_${turn}_${results}`, what);
-        return call(`sub_${turn}_${results}`, "write_file", { path: `${what}-${results}.txt`, content: "GRANT\n" });
+    if (!latest.startsWith("Subagent message (")) {
+      if (typed_child && /GRANT_READY_\d+/.test(latest)) {
+        const ready = latest.match(/GRANT_READY_(\d+)/);
+        if (ready) return text(`child_ready_${ready[1]}`, `GRANT_CHILD_READY_${ready[1]}`);
       }
-      finished.add(turn);
-      return text(`sub_done_${turn}`, `GRANT_CHILD_DONE_${turn}`);
-    }
-    // A lead starts its own subagent once, and its turn ends there.
-    const nest = latest.match(/GRANT_NEST_(\d+) RUN\[(.*?)\]/);
-    if (nest) {
-      const [, turn, what] = nest as unknown as [string, string, string];
-      if (body.includes(`nest_${turn}`)) return text(`nest_done_${turn}`, `GRANT_NEST_SENT_${turn}`);
-      return call(`nest_${turn}`, "subagent", { request: { action: "message", agent: "inner", profile: "runner", message: typed_child ? `GRANT_READY_${turn}` : `GRANT_TASK_${turn} RUN[${what}]` } });
+      const task = latest.match(/GRANT_TASK_(\d+) (RUN|FILE|MCP)\[(.*?)\]/);
+      if (task) {
+        const [, turn, kind, what] = task as unknown as [string, string, string, string];
+        if (kind === "MCP") {
+          if (results === 0) return call(`open_${turn}`, "toolbox", { open: "mcp_fixture_echo" });
+          if (results < 3) return call(`mcp_${turn}_${results}`, "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } });
+        } else if (results < 2) {
+          if (kind === "RUN") return shell(`sub_${turn}_${results}`, what);
+          return call(`sub_${turn}_${results}`, "write_file", { path: `${what}-${results}.txt`, content: "GRANT\n" });
+        }
+        finished.add(turn);
+        return text(`sub_done_${turn}`, `GRANT_CHILD_DONE_${turn}`);
+      }
+      // A lead starts its own subagent once, and its turn ends there.
+      const nest = latest.match(/GRANT_NEST_(\d+) RUN\[(.*?)\]/);
+      if (nest) {
+        const [, turn, what] = nest as unknown as [string, string, string];
+        if (body.includes(`nest_${turn}`)) return text(`nest_done_${turn}`, `GRANT_NEST_SENT_${turn}`);
+        return call(`nest_${turn}`, "subagent", { request: { action: "message", agent: "inner", profile: "runner", message: typed_child ? `GRANT_READY_${turn}` : `GRANT_TASK_${turn} RUN[${what}]` } });
+      }
     }
     const typed = typedTurn(body);
     if (!typed) return text("ack", "GRANT_ACK");
