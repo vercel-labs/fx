@@ -26,10 +26,6 @@ pub const EncodeError = codec.EncodeError;
 const schema_json = @embedFile("../spec/acp/v1/schema.json");
 const round_trip_samples = @embedFile("round_trip_samples.txt");
 
-test {
-    _ = codec;
-}
-
 fn messageIndex(name: []const u8) ?usize {
     for (messages, 0..) |message, index| {
         if (std.mem.eql(u8, message.name, name)) return index;

@@ -10,4 +10,5 @@ test {
     _ = @import("spec/schemas.zig");
     _ = @import("jsonrpc_codec.zig");
     _ = @import("acp/acp.zig");
+    _ = @import("acp/codec.zig");
 }
