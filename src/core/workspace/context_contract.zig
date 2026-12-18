@@ -487,6 +487,8 @@ pub const ProviderContext = struct {
     /// Active workspace root `<project-rules>` file delivered by an initial
     /// gather when its full file was validated and rendered in context.
     active_root: ?OwnedActiveRootRule = null,
+    /// Each file an initial gather's instruction filter left out.
+    denied_sources: [][]u8 = &.{},
 
     pub fn deinit(self: *ProviderContext, alloc: Allocator) void {
         if (self.content) |content| {
@@ -501,6 +503,7 @@ pub const ProviderContext = struct {
         freeOwnedStrings(alloc, self.evaluated_endpoints);
         freeOwnedStrings(alloc, self.notices);
         freeOwnedStrings(alloc, self.reminded_sources);
+        freeOwnedStrings(alloc, self.denied_sources);
         if (self.active_root) |*root| root.deinit(alloc);
         self.* = .{};
     }
@@ -520,6 +523,10 @@ pub const GatheredContextSnapshot = struct {
     evaluated_endpoints: [][]u8 = &.{},
     notices: [][]u8 = &.{},
     active_root: ?OwnedActiveRootRule = null,
+    /// Each file the instruction filter left out, such as one an
+    /// InstructionsLoaded hook denied. Saved rules that hold one of them are
+    /// not sent again (`src/core/agent/runtime/agent.zig` restoreSentRules).
+    denied_sources: [][]u8 = &.{},
 
     pub fn deinit(self: *GatheredContextSnapshot, alloc: Allocator) void {
         if (self.contribution) |contribution| {
@@ -530,6 +537,7 @@ pub const GatheredContextSnapshot = struct {
         freeOwnedStrings(alloc, self.delivered_sources);
         freeOwnedStrings(alloc, self.evaluated_endpoints);
         freeOwnedStrings(alloc, self.notices);
+        freeOwnedStrings(alloc, self.denied_sources);
         if (self.active_root) |*root| root.deinit(alloc);
         self.* = .{};
     }
@@ -544,6 +552,7 @@ pub const GatheredContextSnapshot = struct {
         result.delivered_sources = try dupeOwnedStrings(alloc, self.delivered_sources);
         result.evaluated_endpoints = try dupeOwnedStrings(alloc, self.evaluated_endpoints);
         result.notices = try dupeOwnedStrings(alloc, self.notices);
+        result.denied_sources = try dupeOwnedStrings(alloc, self.denied_sources);
         if (self.active_root) |root| {
             result.active_root = try root.dupe(alloc);
         }
@@ -695,8 +704,10 @@ pub const Registry = struct {
             .evaluated_endpoints = gathered.evaluated_endpoints,
             .notices = gathered.notices,
             .active_root = gathered.active_root,
+            .denied_sources = gathered.denied_sources,
         };
         gathered.rule_stamps = &.{};
+        gathered.denied_sources = &.{};
         gathered.delivered_sources = &.{};
         gathered.evaluated_endpoints = &.{};
         gathered.notices = &.{};

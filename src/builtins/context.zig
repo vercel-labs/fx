@@ -317,6 +317,8 @@ const SelectionScratch = struct {
     delivered_sources: std.ArrayList([]const u8) = .empty,
     evaluated_endpoints: std.ArrayList([]const u8) = .empty,
     omissions: std.ArrayList(context_contract.ContextOmissionInput) = .empty,
+    /// Every file the instruction filter left out; the omissions above are capped.
+    denied_sources: std.ArrayList([]const u8) = .empty,
     notices: std.ArrayList([]const u8) = .empty,
     omission_summary: context_contract.ContextOmissionSummaryBuilder = .{},
     read_stamps: std.ArrayList(StampedSource) = .empty,
@@ -658,6 +660,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
     const kept_sources = try withoutDropped(arena, scratch.delivered_sources.items, dropped.items);
     if (options.initial) {
         result.rule_stamps = try deliveredRuleStamps(alloc, kept_sources, scratch.read_stamps.items, scratch.host_bodies.items);
+        result.denied_sources = try dupeOwnedStringSlice(alloc, scratch.denied_sources.items);
         if (project_rule) |rule| {
             if (rule.body.len > 0 and !containsString(dropped.items, rule.source)) {
                 if (rule.content_sha256) |digest| {
@@ -1280,6 +1283,7 @@ fn mayLoadInstruction(
     const stamp = options.instruction_files.sourceStamp(arena, path);
     if (filter.allow(filter.context, path, reason, stamp)) return true;
     try scratch.addOmission(path, .hook_denied);
+    if (!containsString(scratch.denied_sources.items, path)) try scratch.denied_sources.append(scratch.arena, path);
     return false;
 }
 
@@ -3814,6 +3818,9 @@ test "an instruction filter leaves a denied file out" {
     try std.testing.expect(std.mem.find(u8, visible, "<project-rules-omitted from=\"AGENTS.md\" reason=\"a hook left it out\" />") != null);
     try std.testing.expectEqual(@as(usize, 1), context.delivered_sources.len);
     try std.testing.expectEqualStrings("/home/visitor/.fx/AGENTS.md", context.delivered_sources[0]);
+    // The denied path, which a resume checks its saved rules against.
+    try std.testing.expectEqual(@as(usize, 1), context.denied_sources.len);
+    try std.testing.expectEqualStrings("/workspace/AGENTS.md", context.denied_sources[0]);
 }
 
 test "an instruction filter gets the load reason" {

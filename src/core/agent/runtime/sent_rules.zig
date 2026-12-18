@@ -29,6 +29,18 @@ const Copy = struct {
     }
 };
 
+/// Whether no file `saved` holds is among `denied`, the files the current
+/// gather's InstructionsLoaded hooks left out. A file that was edited or
+/// deleted keeps the saved rules, and its change rides on a note (D93).
+pub fn noneDenied(saved: types.SavedSentRules, denied: []const []const u8) bool {
+    for (saved.copies) |copy| {
+        for (denied) |path| {
+            if (std.mem.eql(u8, path, copy.path)) return false;
+        }
+    }
+    return true;
+}
+
 pub const SentRules = struct {
     /// The project-rules text of the instructions, empty when they held none.
     /// Null before the conversation's first request in this process and after

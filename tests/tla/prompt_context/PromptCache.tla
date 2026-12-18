@@ -119,6 +119,14 @@
 (* new process gathers the rules again into the instructions. Mutation     *)
 (* "closed_edit_not_noted" keeps the instructions but not the copies, so   *)
 (* the edit never reaches the model, which EditReachesModel catches.       *)
+(* Event "closed_deny" is the first user turn after fx restarted, when an  *)
+(* InstructionsLoaded hook installed while fx was closed denies a rule     *)
+(* file the saved instructions hold. The new process gathers the rules     *)
+(* again without it, so that one request misses the cache past the        *)
+(* repo-independent part (src/core/agent/runtime/agent.zig                 *)
+(* restoreSentRules, sent_rules.zig noneDenied). Mutation                  *)
+(* "denied_restored" is fx before that: the new process sends the saved    *)
+(* rules, file included, which DeniedNeverSent catches.                    *)
 (* Event "outside" is a user turn after the runtime context changed        *)
 (* outside the session's own tool steps: the date rolled over, the branch  *)
 (* was switched outside fx, or the permission mode or workspace            *)
@@ -190,7 +198,7 @@ CONSTANTS
   Limit,        \* blocks per request that may carry a cache marker
   PathScoped,   \* toolbox menu and project rules embed the worktree path
   Family,       \* "anthropic" | "openai": the provider's cache rules
-  Events,       \* mid-session events: a subset of {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "effort", "summary"}
+  Events,       \* mid-session events: a subset of {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "closed_deny", "effort", "summary"}
   Notes,        \* mid-session changes join the conversation, not the instructions
   Carrier       \* "message" | "note": where such a change goes
 
@@ -202,11 +210,11 @@ ASSUME Mutation \in {"none", "mark_every_system", "fence_after_context", "no_aut
                      "skill_swapped", "attach_in_instructions", "effort_follows_current",
                      "summary_stale", "anchor_restarts_at_effort", "edit_in_instructions",
                      "regather_on_resume", "closed_edit_not_noted",
-                     "summary_stale_edit", "summary_keeps_scoped_state"}
+                     "summary_stale_edit", "summary_keeps_scoped_state", "denied_restored"}
 ASSUME Carrier \in {"message", "note"}
 ASSUME MaxSessions \in Nat /\ MaxSteps \in Nat /\ Limit \in Nat
 ASSUME PathScoped \in BOOLEAN
-ASSUME Events \subseteq {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "effort", "summary"} /\ Notes \in BOOLEAN
+ASSUME Events \subseteq {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "closed_deny", "effort", "summary"} /\ Notes \in BOOLEAN
 ASSUME "attach" \in Events => Notes
 
 Block(k, v) == [k |-> k, v |-> v]
@@ -319,7 +327,8 @@ NoSession == [on |-> FALSE, w |-> "none", s |-> 0, n |-> 0, br |-> "b1", br0 |->
               attached |-> FALSE, attach |-> FALSE, effort |-> "e1", effortChanged |-> FALSE, anchor |-> "e1",
               own |-> FALSE, pending |-> FALSE, summarized |-> FALSE,
               edited |-> FALSE, closedEdited |-> FALSE, editInLead |-> FALSE,
-              editSummarized |-> FALSE, pendingEdit |-> FALSE]
+              editSummarized |-> FALSE, pendingEdit |-> FALSE,
+              denied |-> FALSE, deniedInLead |-> FALSE]
 
 (* Whether the request's turn context and runtime block show the outside  *)
 (* change, and which branch they show.                                    *)
@@ -348,11 +357,13 @@ LeadBlocks(a) ==
          \o (IF a.skill THEN << Block("skill", "k") >> ELSE << >>)
          \o Overlay(a.w, LeadBranch(a))
 
-(* The project rules as the request's instructions hold them: edited once  *)
-(* the turn gathered them again.                                           *)
+(* The project rules as the request's instructions hold them: edited, or  *)
+(* without the denied file, once a turn gathered them again.               *)
 WithEdit(a, lead) ==
-  IF a.editInLead
-  THEN [lead EXCEPT ![PosOf(lead, "project")] = Block("project", Scoped(a.w) \o "+edit")]
+  IF a.editInLead \/ a.deniedInLead
+  THEN [lead EXCEPT ![PosOf(lead, "project")] =
+          Block("project", Scoped(a.w) \o (IF a.editInLead THEN "+edit" ELSE "")
+                                       \o (IF a.deniedInLead THEN "-denied" ELSE ""))]
   ELSE lead
 
 (* The effort the request itself names. With Notes it is the anchor: the   *)
@@ -386,12 +397,16 @@ Init ==
 
 (* Send one request and record what the provider read. edit says that the  *)
 (* request is the turn after a rule file edit, and told that it shows it.  *)
-Send(w, s, req, first, prev, changed, keep, restarted, edit, told) ==
+(* regathered says that the request gathered the rules again on a resume,  *)
+(* denied that a hook denies a rule file, and dropped that the request's   *)
+(* instructions leave that file out.                                       *)
+Send(w, s, req, first, prev, changed, keep, restarted, edit, told, regathered, denied, dropped) ==
   LET bps == Breakpoints(req)
   IN /\ cache' = cache \cup {SubSeq(req, 1, n) : n \in WritesWith(req, Manual(req))}
      /\ log' = Append(log, [w |-> w, s |-> s, first |-> first, req |-> req, bps |-> bps,
                             read |-> ReadWith(req, Manual(req), cache), prev |-> prev, changed |-> changed,
                             keep |-> keep, restarted |-> restarted, edit |-> edit, told |-> told,
+                            regathered |-> regathered, denied |-> denied, dropped |-> dropped,
                             repoSeen |-> \E i \in 1..Len(log) : RepoOf[log[i].w] = RepoOf[w],
                             worktreeSeen |-> \E i \in 1..Len(log) : log[i].w = w,
                             anySeen |-> Len(log) > 0])
@@ -409,7 +424,7 @@ Start(w) ==
      /\ sessions < MaxSessions
      /\ sessions' = s
      /\ active' = [a EXCEPT !.last = req]
-     /\ Send(w, s, req, TRUE, <<>>, FALSE, 0, FALSE, FALSE, FALSE)
+     /\ Send(w, s, req, TRUE, <<>>, FALSE, 0, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE)
      /\ UNCHANGED branchOf
 
 (* A message without the change it carried.                               *)
@@ -420,7 +435,8 @@ Uncarried(b) ==
 
 (* The next request of the session. "step" is a tool step and "turn" a new *)
 (* user turn; "switch", "deliver", "skill", "remind", "resume", "outside", *)
-(* "attach", "edit", "closed_edit", "effort" and "summary" are the events  *)
+(* "attach", "edit", "closed_edit", "closed_deny", "effort" and "summary"  *)
+(* are the events                                                          *)
 (* in Events, described above. Each event happens at most once per        *)
 (* session, and "remind" only after a user turn that                       *)
 (* followed the delivery. Before P6 (Notes = FALSE) the rules sit in the   *)
@@ -431,7 +447,7 @@ Uncarried(b) ==
 Continue(kind) ==
   LET a == active
       n == a.n + 1
-      isTurn == kind \in {"turn", "skill", "resume", "outside", "attach", "edit", "closed_edit", "effort"}
+      isTurn == kind \in {"turn", "skill", "resume", "outside", "attach", "edit", "closed_edit", "closed_deny", "effort"}
       summarizing == kind = "summary"
       summaryAfterEdit == summarizing /\ (a.edited \/ a.closedEdited)
       editRefresh == summaryAfterEdit /\ Notes /\ Mutation # "summary_stale_edit"
@@ -443,10 +459,12 @@ Continue(kind) ==
       \* holds, so it sees no change.
       unnoted == kind = "closed_edit" /\ Notes /\ Mutation = "closed_edit_not_noted"
       staleInLead == kind = "resume" /\ (~Notes \/ Mutation = "stale_in_instructions")
+      \* The new process gathers the rules again, without the denied file.
+      deniedInLead == kind = "closed_deny" /\ Mutation # "denied_restored"
       \* The change shows up ahead of the history instead of on a message.
       inLead == staleInLead \/ (kind \in {"switch", "outside"} /\ (~Notes \/ Mutation = "overlay_rebuilt"))
-                \/ (kind = "attach" /\ Mutation = "attach_in_instructions") \/ editInLead
-      event == \/ kind \in {"switch", "deliver", "skill", "resume", "outside", "attach", "edit", "effort", "summary"}
+                \/ (kind = "attach" /\ Mutation = "attach_in_instructions") \/ editInLead \/ deniedInLead
+      event == \/ kind \in {"switch", "deliver", "skill", "resume", "outside", "attach", "edit", "closed_deny", "effort", "summary"}
                \/ (kind = "remind" /\ Notes)
                \/ (kind = "closed_edit" /\ ~unnoted)
       \* The turn's message follows an update; the request keeps its effort.
@@ -524,7 +542,9 @@ Continue(kind) ==
                         !.editInLead = a.editInLead \/ editInLead,
                         !.editSummarized = a.editSummarized \/ summaryAfterEdit,
                         !.pendingEdit = IF isTurn THEN FALSE
-                                        ELSE a.pendingEdit \/ (summaryAfterEdit /\ Notes /\ Mutation = "summary_stale_edit")]
+                                        ELSE a.pendingEdit \/ (summaryAfterEdit /\ Notes /\ Mutation = "summary_stale_edit"),
+                        !.denied = a.denied \/ kind = "closed_deny",
+                        !.deniedInLead = a.deniedInLead \/ deniedInLead]
       req == Lead(next) \o hist
       \* The one miss D106 accepts: fx's own summary restarts the anchor at
       \* the running turn's effort (effort_anchor.zig sessionAnchor), so the
@@ -536,7 +556,8 @@ Continue(kind) ==
       restarted == effortRestart \/ projectRefresh
       \* A summary replaces the history: only the stable instructions stay
       \* (or PosProfile when the summary refreshes an edited project rule).
-      keep == IF effortRestart THEN 0
+      \* Rules gathered again on a resume change the instructions themselves.
+      keep == IF effortRestart \/ deniedInLead THEN 0
               ELSE IF projectRefresh THEN PosProfile
               ELSE IF summarizing THEN PosStable ELSE LastKept(a.last)
       \* The turn after an edit shows it: in the instructions, or on its message.
@@ -544,7 +565,7 @@ Continue(kind) ==
       told == editInLead \/ (event /\ ~inLead)
   IN /\ a.on
      /\ a.n < MaxSteps
-     /\ kind \in {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "effort", "summary"} => kind \in Events
+     /\ kind \in {"switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "closed_deny", "effort", "summary"} => kind \in Events
      /\ kind = "switch" => ~a.switched
      /\ kind = "deliver" => ~a.delivered
      /\ kind = "skill" => ~a.skilled
@@ -554,10 +575,11 @@ Continue(kind) ==
      /\ kind = "attach" => ~a.attached
      /\ kind = "edit" => ~a.edited
      /\ kind = "closed_edit" => ~a.closedEdited
+     /\ kind = "closed_deny" => ~a.denied
      /\ kind = "effort" => ~a.effortChanged
      /\ kind = "summary" => ~a.summarized
      /\ active' = [next EXCEPT !.last = req]
-     /\ Send(a.w, a.s, req, FALSE, a.last, event, keep, restarted, edit, told)
+     /\ Send(a.w, a.s, req, FALSE, a.last, event, keep, restarted, edit, told, deniedInLead, next.denied, next.deniedInLead)
      /\ branchOf' = [branchOf EXCEPT ![a.w] = br]
      /\ UNCHANGED sessions
 
@@ -576,7 +598,7 @@ ExternalSwitch(w) ==
 
 Next ==
   \/ \E w \in Worktrees : Start(w)
-  \/ \E kind \in {"step", "turn", "switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "effort", "summary"} : Continue(kind)
+  \/ \E kind \in {"step", "turn", "switch", "deliver", "skill", "remind", "resume", "outside", "attach", "edit", "closed_edit", "closed_deny", "effort", "summary"} : Continue(kind)
   \/ End
   \/ \E w \in Worktrees : ExternalSwitch(w)
 
@@ -614,9 +636,11 @@ SessionReuse ==
 
 (* When the turn context changes mid-session, the stable instructions are   *)
 (* still read, except when the summary restarts the request's effort       *)
-(* (D106) or refreshes the edited project rules (D93).                     *)
+(* (D106) or refreshes the edited project rules (D93), and on the resumed  *)
+(* turn that gathered the rules again without a file a hook now denies     *)
+(* (see regathered above).                                                 *)
 ContextChangeKeepsStable ==
-  \A i \in 1..Len(log) : log[i].changed /\ ~log[i].restarted => log[i].read >= PosStable
+  \A i \in 1..Len(log) : log[i].changed /\ ~log[i].restarted /\ ~log[i].regathered => log[i].read >= PosStable
 
 (* When the turn context changes mid-session, the history is still read,   *)
 (* the turn after a named skill included. Only the notes design has it;    *)
@@ -661,4 +685,10 @@ ScopedRulesConsistent ==
   (active.on /\ Notes /\ Carrier = "message") =>
     /\ (active.delivered => active.carrierAt > 0)
     /\ (active.remindable => active.delivered /\ active.carrierAt > 0)
+
+(* Once an InstructionsLoaded hook denies a rule file the saved            *)
+(* instructions hold, no request's instructions hold it: keeping the cache *)
+(* never sends a file a hook left out.                                     *)
+DeniedNeverSent ==
+  \A i \in 1..Len(log) : log[i].denied => log[i].dropped
 =============================================================================

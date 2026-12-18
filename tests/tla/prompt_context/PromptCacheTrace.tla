@@ -92,6 +92,7 @@ Next ==
                                \* No exception for a replayed request (PromptCache
                                \* restarted).
                                restarted |-> FALSE,
+                               regathered |-> FALSE,
                                repoSeen |-> \E j \in 1..i : Observed[j].repo = o.repo,
                                worktreeSeen |-> \E j \in 1..i : Observed[j].w = o.w,
                                anySeen |-> i > 0])
