@@ -36,6 +36,7 @@ scripts.tests.test_release_dry_run
 scripts.tests.test_release_handoff
 scripts.tests.test_release_inbox
 scripts.tests.test_release_production_inbox
+scripts.tests.test_release_recovery
 scripts.tests.test_sdk_model_check
 scripts.tests.test_sdk_package_sizes
 scripts.tests.test_shell_paths
