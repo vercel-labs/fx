@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../core/config/experiment_build.zig");
 const collections = @import("../core/shared/collections.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -224,8 +225,20 @@ fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
             .code = ErrorCode.authentication_required,
             .message = credentials.no_active_google_account_message,
         } },
+        // An older fx changed the shared fx login and fx could not check the
+        // account: the turn stops before it sends, and a sign-in confirms it.
+        error.OldFxLoginChanged => .{ .rpc_error = .{
+            .code = ErrorCode.authentication_required,
+            .message = credentials.older_fx_changed_login_message,
+        } },
         else => err,
     };
+}
+
+test "a turn whose shared fx login an older fx changed ends asking the person to confirm their account" {
+    const outcome = try promptExecutionFailure(error.OldFxLoginChanged);
+    try std.testing.expectEqual(ErrorCode.authentication_required, outcome.rpc_error.code);
+    try std.testing.expectEqualStrings(credentials.older_fx_changed_login_message, outcome.rpc_error.message);
 }
 
 test "a turn whose Google account signed out with no account active ends with that message" {
@@ -1375,7 +1388,7 @@ const AcpContext = struct {
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
-            .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
+            .command_status = if (comptime experiment_build.included) .{ .context = @ptrCast(self), .show_fn = onCommandStatus } else null,
             .session_child_capability = sessionChildCapability(session),
             .terminal_client = &self.state.terminal_client,
             .managed_executions = &self.state.managed_executions,
@@ -2535,7 +2548,7 @@ fn handleManualCompact(
     };
     defer summary_model.deinit();
 
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
     }
     var user_hooks = runtime_user_hooks.TurnHooks.init(.{
@@ -4712,8 +4725,10 @@ fn turnHandedOff(raw_ctx: *anyopaque, _: u64) bool {
     return server.steeringHandoffPending(ctx.state);
 }
 
-fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
-    std.debug.assert(turn_id != 0);
+fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
+    std.debug.assert(finished.turn_id != 0);
+    const outcome = finished.outcome;
+    const disposition = finished.disposition;
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // Set from each turn's own ending, so a later turn in the same prompt
     // never keeps an earlier one's value.
@@ -6475,7 +6490,12 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
     // The CLI, the TUI, and subagents format the error the same way, which
     // masks every key the provider quotes (R1.4, R4.8).
     const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
-    const msg = if (auth_failure) |failure|
+    // An older fx changed the shared fx login, and fx could not check the
+    // account: the turn ends asking the person to confirm it, not on the
+    // gateway's refusal of the token it had.
+    const msg = if (std.mem.eql(u8, detail, credentials.older_fx_changed_login_message))
+        try ctx.alloc.dupe(u8, credentials.older_fx_changed_login_cli_message)
+    else if (auth_failure) |failure|
         try failure.renderText(ctx.alloc)
     else
         try gateway_error_format.formatHttpErrorMessage(ctx.alloc, status, detail);
@@ -10849,7 +10869,7 @@ test "ACP deps validate malformed registered calls" {
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
 
     const deps = agentRuntimeDeps(&ctx);
-    try deps.finalize_turn(deps.ctx, 8, .completed, null);
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = .completed, .disposition = null });
     const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
     const result = (try validate(deps.ctx, arena, .{
         .id = "fetch",
@@ -10865,7 +10885,7 @@ test "a content filter block after a kept failed turn keeps end_turn" {
     defer kept_state.deinit();
     var kept = AcpContext{ .alloc = alloc, .state = &kept_state, .session_id = "session_1" };
     const kept_deps = agentRuntimeDeps(&kept);
-    try kept_deps.finalize_turn(kept_deps.ctx, 8, .failed, .kept_failure);
+    try kept_deps.finalize_turn(kept_deps.ctx, .{ .turn_id = 8, .outcome = .failed, .disposition = .kept_failure });
     kept.applyRefusalStopReason();
     try std.testing.expectEqual(acp_types.StopReason.end_turn, kept.stop_reason);
 
@@ -10873,7 +10893,7 @@ test "a content filter block after a kept failed turn keeps end_turn" {
     defer dropped_state.deinit();
     var dropped = AcpContext{ .alloc = alloc, .state = &dropped_state, .session_id = "session_2" };
     const dropped_deps = agentRuntimeDeps(&dropped);
-    try dropped_deps.finalize_turn(dropped_deps.ctx, 9, .failed, null);
+    try dropped_deps.finalize_turn(dropped_deps.ctx, .{ .turn_id = 9, .outcome = .failed, .disposition = null });
     dropped.applyRefusalStopReason();
     try std.testing.expectEqual(acp_types.StopReason.refused, dropped.stop_reason);
 }
@@ -10885,10 +10905,10 @@ test "ACP prompt answers end_turn when a turn after a refused one completes" {
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     const deps = agentRuntimeDeps(&ctx);
 
-    try deps.finalize_turn(deps.ctx, 8, .failed, null);
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = .failed, .disposition = null });
     try std.testing.expectEqual(acp_types.StopReason.refused, ctx.stop_reason);
     // The report turn that follows in the same prompt holds the turn, so the answer is its own.
-    try deps.finalize_turn(deps.ctx, 9, .completed, null);
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 9, .outcome = .completed, .disposition = null });
     try std.testing.expectEqual(acp_types.StopReason.end_turn, ctx.stop_reason);
 }
 
@@ -10922,7 +10942,7 @@ test "ACP finalization maps each turn ending to its stop reason" {
         var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
         const deps = agentRuntimeDeps(&ctx);
 
-        try deps.finalize_turn(deps.ctx, 8, case.outcome, case.disposition);
+        try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = case.outcome, .disposition = case.disposition });
 
         try std.testing.expectEqual(case.expected, ctx.stop_reason);
         for ([_]acp_types.PromptProtocol{ .acp, .libfx }) |protocol| {
@@ -11798,7 +11818,7 @@ test "a continued turn that fx leaves out gives its stopped turn back before a r
         deps.resolve_model_capabilities = StandIn.resolveCapabilities;
         // The continued turn ended failed with nothing saved, as a turn fx
         // leaves out ends: no error, no commit, and a refusal for the client.
-        try deps.finalize_turn(deps.ctx, 8, .failed, null);
+        try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = .failed, .disposition = null });
 
         const agent_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
         const job: worker_runtime.QueuedPrompt = .{

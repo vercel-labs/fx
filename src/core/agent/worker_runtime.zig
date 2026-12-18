@@ -687,9 +687,38 @@ pub const PermissionSnapshot = struct {
 };
 
 pub const CommandOutputChunk = struct {
-    lifecycle_id: ?types.ToolLifecycleId = null,
-    stream: command_output_content.Stream,
+    turn_id: u64 = 0,
+    step_id: u64 = 0,
+    call_id: []const u8 = "",
     text: []u8,
+    stream: command_output_content.Stream,
+    has_lifecycle_id: bool = false,
+
+    pub fn init(lifecycle_id: ?types.ToolLifecycleId, stream: command_output_content.Stream, text: []u8) CommandOutputChunk {
+        if (lifecycle_id) |id| {
+            return .{
+                .turn_id = id.turn_id,
+                .step_id = id.step_id,
+                .call_id = id.call_id,
+                .text = text,
+                .stream = stream,
+                .has_lifecycle_id = true,
+            };
+        }
+        return .{
+            .text = text,
+            .stream = stream,
+        };
+    }
+
+    pub fn lifecycleId(self: CommandOutputChunk) ?types.ToolLifecycleId {
+        if (!self.has_lifecycle_id) return null;
+        return .{
+            .turn_id = self.turn_id,
+            .step_id = self.step_id,
+            .call_id = self.call_id,
+        };
+    }
 };
 
 pub const SteeringPresentationSnapshot = struct {
@@ -1141,7 +1170,7 @@ pub const WorkerRuntime = struct {
     /// whether a later turn's rows follow a cancel's notice. Guarded by
     /// `worker_mutex`.
     last_begun_turn_id: u64 = 0,
-    active_tool_calls: collections.StringArrayMap(void) = .empty,
+    active_tool_calls: collections.StringArrayMap(u64) = .empty,
     /// Allocator used for active call IDs. Allocator handles are capabilities,
     /// not comparable identities; callers guarantee compatible ownership.
     active_tool_allocator: ?std.mem.Allocator = null,
@@ -4184,13 +4213,13 @@ pub const WorkerRuntime = struct {
 
     const ActiveToolTransition = union(enum) {
         none,
-        started: []u8,
+        started: struct { call_id: []u8, step_id: u64 },
         terminal: []const u8,
         clear,
 
         fn deinit(self: *ActiveToolTransition, alloc: std.mem.Allocator) void {
             switch (self.*) {
-                .started => |call_id| alloc.free(call_id),
+                .started => |started| alloc.free(started.call_id),
                 .none, .terminal, .clear => {},
             }
             self.* = .none;
@@ -4214,13 +4243,18 @@ pub const WorkerRuntime = struct {
                         self.active_tool_allocator = alloc;
                     }
                     try self.active_tool_calls.ensureUnusedCapacity(alloc, 1);
-                    break :blk .{ .started = try alloc.dupe(u8, started.id.call_id) };
+                    break :blk .{ .started = .{
+                        .call_id = try alloc.dupe(u8, started.id.call_id),
+                        .step_id = started.id.step_id,
+                    } };
                 },
-                .terminal => |terminal| if (terminal.id.turn_id == self.active_turn_id and
-                    self.active_tool_calls.contains(terminal.id.call_id))
-                    .{ .terminal = terminal.id.call_id }
-                else
-                    .none,
+                .terminal => |terminal| if (terminal.id.turn_id == self.active_turn_id) blk: {
+                    const active_step_id = self.active_tool_calls.get(terminal.id.call_id) orelse break :blk .none;
+                    break :blk if (active_step_id == terminal.id.step_id)
+                        .{ .terminal = terminal.id.call_id }
+                    else
+                        .none;
+                } else .none,
                 .turn_finished => |finished| if (finished.turn_id == self.active_turn_id) .clear else .none,
                 .provisional, .progress, .command_status => .none,
             },
@@ -4234,8 +4268,8 @@ pub const WorkerRuntime = struct {
     ) void {
         switch (transition) {
             .none => {},
-            .started => |call_id| {
-                self.active_tool_calls.putAssumeCapacity(call_id, {});
+            .started => |started| {
+                self.active_tool_calls.putAssumeCapacity(started.call_id, started.step_id);
             },
             .terminal => |call_id| {
                 const removed = self.active_tool_calls.fetchRemove(call_id) orelse return;
@@ -4451,6 +4485,14 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return self.active_turn_id;
+    }
+
+    pub fn activeToolLifecycleId(self: *WorkerRuntime, call_id: []const u8) ?types.ToolLifecycleId {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.active_turn_id == 0 or call_id.len == 0) return null;
+        const step_id = self.active_tool_calls.get(call_id) orelse return null;
+        return .{ .turn_id = self.active_turn_id, .step_id = step_id, .call_id = call_id };
     }
 
     fn pendingFeedbackText(event: WorkerEvent) ?[]const u8 {
@@ -8127,16 +8169,18 @@ test "a command output event's copy frees what it copied when an allocation fail
     // From #5779's deep review: a failed text copy left the call id's copy.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
-            const event: WorkerEvent = .{ .command_output = .{
-                .lifecycle_id = .{ .turn_id = 4, .call_id = "call-1" },
-                .stream = .stderr,
-                .text = @constCast("line\n"),
-            } };
+            const event: WorkerEvent = .{ .command_output = CommandOutputChunk.init(
+                .{ .turn_id = 4, .step_id = 9, .call_id = "call-1" },
+                .stderr,
+                @constCast("line\n"),
+            ) };
             const copy = try dupeWorkerEvent(alloc, event);
             defer freeWorkerEvent(alloc, copy);
             const chunk = copy.command_output;
-            try std.testing.expectEqual(@as(u64, 4), chunk.lifecycle_id.?.turn_id);
-            try std.testing.expectEqualStrings("call-1", chunk.lifecycle_id.?.call_id);
+            const copied_id = chunk.lifecycleId().?;
+            try std.testing.expectEqual(@as(u64, 4), copied_id.turn_id);
+            try std.testing.expectEqual(@as(u64, 9), copied_id.step_id);
+            try std.testing.expectEqualStrings("call-1", copied_id.call_id);
             try std.testing.expectEqual(command_output_content.Stream.stderr, chunk.stream);
             try std.testing.expectEqualStrings("line\n", chunk.text);
         }
@@ -8225,6 +8269,7 @@ fn dupeDiffEntryPayload(alloc: std.mem.Allocator, payload: diff_mod.DiffEntryPay
             .content = content,
             .lifecycle_id = .{
                 .turn_id = source.lifecycle_id.turn_id,
+                .step_id = source.lifecycle_id.step_id,
                 .call_id = call_id,
             },
         };
@@ -8255,16 +8300,13 @@ fn dupeContextCompaction(alloc: std.mem.Allocator, value: ContextCompaction) !Co
 }
 
 fn dupeCommandOutputChunk(alloc: std.mem.Allocator, chunk: CommandOutputChunk) !CommandOutputChunk {
-    const lifecycle_id: ?types.ToolLifecycleId = if (chunk.lifecycle_id) |id| .{
+    const lifecycle_id: ?types.ToolLifecycleId = if (chunk.lifecycleId()) |id| .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(id.call_id);
-    return .{
-        .lifecycle_id = lifecycle_id,
-        .stream = chunk.stream,
-        .text = try alloc.dupe(u8, chunk.text),
-    };
+    return CommandOutputChunk.init(lifecycle_id, chunk.stream, try alloc.dupe(u8, chunk.text));
 }
 
 pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEvent {
@@ -8301,6 +8343,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .command_output => |chunk| .{ .command_output = try dupeCommandOutputChunk(alloc, chunk) },
         .command_output_complete => |lifecycle_id| .{ .command_output_complete = if (lifecycle_id) |id| .{
             .turn_id = id.turn_id,
+            .step_id = id.step_id,
             .call_id = try alloc.dupe(u8, id.call_id),
         } else null },
         .tool_lifecycle => |lifecycle| .{
@@ -8339,7 +8382,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .api_status_text => |text| alloc.free(text),
         .credential_refreshed => |credential| freeBox(alloc, credential, freeCredential),
         .command_output => |chunk| {
-            if (chunk.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
+            if (chunk.lifecycleId()) |id| alloc.free(@constCast(id.call_id));
             alloc.free(chunk.text);
         },
         .command_output_complete => |lifecycle_id| {
@@ -8374,7 +8417,7 @@ pub fn dupeToolLifecycleEvent(
             const cancelled_summary = if (started.cancelled_summary) |value| try alloc.dupe(u8, value) else null;
             errdefer if (cancelled_summary) |value| alloc.free(value);
             break :blk .{ .provisional = .{
-                .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = started.id.turn_id, .step_id = started.id.step_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
                 .tool_name = tool_name,
                 .activity_kind = started.activity_kind,
@@ -8413,7 +8456,7 @@ pub fn dupeToolLifecycleEvent(
             const hint = try alloc.dupe(u8, started.mcp_server_hint);
             errdefer alloc.free(hint);
             break :blk .{ .authoritative_started = .{
-                .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = started.id.turn_id, .step_id = started.id.step_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
                 .reconciles_provisional_call_id = alias,
                 .tool_name = tool_name,
@@ -8435,7 +8478,7 @@ pub fn dupeToolLifecycleEvent(
             errdefer alloc.free(call_id);
             const text = try alloc.dupe(u8, progress.text);
             break :blk .{ .progress = .{
-                .id = .{ .turn_id = progress.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = progress.id.turn_id, .step_id = progress.id.step_id, .call_id = call_id },
                 .text = text,
             } };
         },
@@ -8444,7 +8487,7 @@ pub fn dupeToolLifecycleEvent(
             errdefer alloc.free(call_id);
             const text = try alloc.dupe(u8, status.text);
             break :blk .{ .command_status = .{
-                .id = .{ .turn_id = status.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = status.id.turn_id, .step_id = status.id.step_id, .call_id = call_id },
                 .text = text,
             } };
         },
@@ -8468,7 +8511,7 @@ pub fn dupeToolLifecycleEvent(
             const resolved_path = if (terminal.resolved_path) |path| try alloc.dupe(u8, path) else null;
             errdefer if (resolved_path) |path| alloc.free(path);
             break :blk .{ .terminal = .{
-                .id = .{ .turn_id = terminal.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = terminal.id.turn_id, .step_id = terminal.id.step_id, .call_id = call_id },
                 .outcome = .{
                     .kind = terminal.outcome.kind,
                     .summary = summary,
@@ -9741,6 +9784,50 @@ test "sequential tool lifecycle does not inspect compatible allocator context id
     } } });
 
     try std.testing.expect(runtime.active_tool_calls.contains("call_second"));
+}
+
+test "activeToolLifecycleId tracks step_id across repeated call ids and ignores stale step terminals" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
+        .id = .{ .turn_id = 41, .step_id = 10, .call_id = "same" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "web_search",
+        .activity_kind = .read,
+    } } });
+    const step1 = runtime.activeToolLifecycleId("same").?;
+    try std.testing.expectEqual(@as(u64, 41), step1.turn_id);
+    try std.testing.expectEqual(@as(u64, 10), step1.step_id);
+    try std.testing.expectEqualStrings("same", step1.call_id);
+
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
+        .id = .{ .turn_id = 41, .step_id = 10, .call_id = "same" },
+        .outcome = .{ .kind = .completed, .summary = "done" },
+    } } });
+    try std.testing.expect(runtime.activeToolLifecycleId("same") == null);
+
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
+        .id = .{ .turn_id = 41, .step_id = 11, .call_id = "same" },
+        .reconciles_provisional_call_id = "fx_stream_1",
+        .tool_name = "web_search",
+        .activity_kind = .read,
+    } } });
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
+        .id = .{ .turn_id = 41, .step_id = 10, .call_id = "same" },
+        .outcome = .{ .kind = .completed, .summary = "stale" },
+    } } });
+    const step2 = runtime.activeToolLifecycleId("same").?;
+    try std.testing.expectEqual(@as(u64, 11), step2.step_id);
+
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
+        .id = .{ .turn_id = 41, .step_id = 11, .call_id = "same" },
+        .outcome = .{ .kind = .completed, .summary = "done 2" },
+    } } });
+    try std.testing.expect(runtime.activeToolLifecycleId("same") == null);
 }
 
 test "tool lifecycle decides whether interactive steering interrupts immediately" {

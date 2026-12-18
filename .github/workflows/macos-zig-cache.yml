@@ -119,7 +119,7 @@ jobs:
 
       - name: Build
         if: steps.zig.outputs.cache-hit != 'true'
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
 
       - name: Save Zig cache
         if: ${{ !cancelled() }}

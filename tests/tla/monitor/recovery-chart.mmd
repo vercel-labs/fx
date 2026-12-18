@@ -1,0 +1,64 @@
+%% Monitor recovery lifecycle from MonitorRecovery.tla (Design = "design":
+%% one atomic snapshot per session), drawn from the TLC state graph
+%% (-dump dot,actionlabels). An update restart is a clean close and a reopen.
+%%
+%% Shortest path to the previous failure (recovery-current.cfg, depth 3,
+%% violates RunningRestartedOnReopen):
+%%   Closed (saved stream, ask or auto mode) -> Reopening -> BrokenCurrent
+%%
+%% Left out of chart: clock ticks, policy changes while idle, failed writes
+%% that keep the last valid snapshot, dropped delayed stale deliveries,
+%% duplicate ticks while running, and another fx process holding the
+%% session lock.
+stateDiagram-v2
+    [*] --> Closed
+
+    Closed: Session closed (last valid snapshot on disk)
+    Reopening: Reopening same session under exclusive lock
+    Idle: Open session with no monitor
+    Untouched: Record fx cannot use kept untouched, starts nothing
+    Unapproved: Saved monitor fx never approved (forged), held, Resume refused, files kept byte-identical
+    Legacy: Older record kept untouched, starts nothing
+    Pending: Start recorded pending on disk before launch
+    ActiveIdle: Active and quiet between runs
+    ActiveRunning: Command in flight, recorded in the snapshot
+    Held: Held by a deny that applies or a changed placement
+    Paused: Paused by the person (stays paused across reopen)
+    Stopping: Process stopped, confirming stop on disk
+    Stopped: Stop confirmed on disk and reported (never comes back)
+    ForkedClean: Forked session starts clean (source kept on disk)
+    BrokenCurrent: RULE BROKEN (RunningRestartedOnReopen) - previous behavior: ask/auto mode or in-flight work stays paused
+
+    Closed --> Reopening : reopen same session (also after an update restart)
+    Reopening --> Idle : no saved monitor
+    Reopening --> Untouched : unreadable, newer, or another session's record
+    Reopening --> Legacy : older unversioned record (holds no approval)
+    Reopening --> Unapproved : no approval fx saved covers the exact entry
+    Legacy --> Pending : fx starts a monitor; its record replaces the older one
+
+    Reopening --> ActiveIdle : approved schedule or reminder restarts quietly, in every mode (also pending, held, or interrupted)
+    Reopening --> ActiveRunning : approved stream restarts, in every mode (also pending, held, or crashed in flight)
+    Reopening --> Held : deny applies or placement changed
+    Reopening --> Paused : person paused it
+    Reopening --> Stopped : saved stopped stays off
+    Reopening --> BrokenCurrent : previous behavior keeps it paused
+
+    Idle --> Pending : record pending start on disk
+    Pending --> ActiveRunning : command launches
+    Pending --> ActiveIdle : reminder arms quietly
+    Pending --> Held : deny applies
+
+    ActiveIdle --> ActiveRunning : due tick launches one coalesced check
+    ActiveRunning --> ActiveIdle : scheduled check completes
+    ActiveIdle --> Held : deny applies at due tick
+    ActiveIdle --> Paused : person pauses (also from Held)
+    Paused --> ActiveIdle : Resume, no prompt in any mode (also from Held)
+    Paused --> Held : Resume while a deny applies or placement changed
+
+    ActiveIdle --> Closed : clean close or crash (also from Held, Paused, Stopped, Idle)
+    ActiveRunning --> Closed : clean close (saved not in flight) or crash (saved in flight)
+
+    ActiveIdle --> Stopping : stop (also from Pending, ActiveRunning, Held, Paused)
+    Stopping --> Stopped : durable stop confirmed and reported
+    ActiveIdle --> ForkedClean : /fork saves source and opens clean session
+    ForkedClean --> Closed : close or crash fork

@@ -281,6 +281,10 @@ pub const TurnFinished = struct {
     /// How the turn's last model reply ended, when one did. A subagent's
     /// parent reads it to say why a failed turn failed.
     disposition: ?ProviderCompletionDisposition = null,
+    /// The provider's own words for the error that ended a failed turn, such
+    /// as `cyber_policy: This content was flagged...`, masked and cut as a
+    /// status line shows them. Null when no provider error ended it.
+    failure: ?ModelFailureDiagnostic = null,
 };
 
 /// Why a turn failed when its reply was cut off at the output limit, in the
@@ -288,9 +292,11 @@ pub const TurnFinished = struct {
 const output_limit_failure = "output_limit: the reply was cut off at its output-token limit";
 
 /// The failure a turn that ended this way reports, when its own reason says
-/// more than that it failed.
+/// more than that it failed: the provider's error first, then a reply cut
+/// off at the output limit.
 pub fn turnFailureFor(finished: TurnFinished) ?ModelFailureDiagnostic {
     if (finished.outcome != .failed) return null;
+    if (finished.failure) |failure| return failure;
     const disposition = finished.disposition orelse return null;
     return switch (disposition) {
         .length_limited => ModelFailureDiagnostic.init(output_limit_failure),
@@ -308,9 +314,37 @@ test "a turn that a cut reply failed reports the output limit" {
     try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .failed, .disposition = .completed }) == null);
 }
 
+test "a turn a provider error ended reports the provider's words before any other reason" {
+    const refusal = ModelFailureDiagnostic.init("cyber_policy: This content was flagged for possible cybersecurity risk.");
+    try std.testing.expectEqualStrings(
+        refusal.view(),
+        turnFailureFor(.{ .turn_id = 1, .outcome = .failed, .disposition = .length_limited, .failure = refusal }).?.view(),
+    );
+    // Only a failed turn reports one.
+    try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .interrupted, .failure = refusal }) == null);
+}
+
 pub const ToolLifecycleId = struct {
     turn_id: u64,
+    /// Model step within the turn (0 when unset or replayed from a saved
+    /// session). Keeps a same-turn repeated tool call separate from an earlier
+    /// step's completed row while preserving the canonical `call_id`.
+    /// In-memory only; saved sessions never write it (R3.5).
+    step_id: u64 = 0,
     call_id: []const u8,
+
+    pub fn eql(self: ToolLifecycleId, other: ToolLifecycleId) bool {
+        return self.turn_id == other.turn_id and
+            self.step_id == other.step_id and
+            std.mem.eql(u8, self.call_id, other.call_id);
+    }
+
+    pub fn hash(self: ToolLifecycleId) u64 {
+        var hasher = std.hash.Wyhash.init(self.turn_id);
+        hasher.update(std.mem.asBytes(&self.step_id));
+        hasher.update(self.call_id);
+        return hasher.final();
+    }
 };
 
 pub const ToolPresentationGroupId = struct {
@@ -2128,6 +2162,11 @@ pub const ModelCallRecord = struct {
     finish: ?[]const u8 = null,
     /// The failure kind's name for a failed call.
     failure: ?[]const u8 = null,
+    /// Beside `failure`: what the provider said, masked and cut to one line
+    /// of `validModelCallText`, such as `cyber_policy: This content was
+    /// flagged...`. Null when the provider said nothing, and in records an
+    /// older fx saved.
+    failure_detail: ?[]const u8 = null,
     retry_after_s: ?u32 = null,
     /// For a failed call shown live: the try fx sends the request again as,
     /// on its own. Null when fx does not send it again by itself, so the
@@ -2184,13 +2223,15 @@ pub fn validModelCallText(text: []const u8) bool {
     return validCallRecordText(text, model_call_text_max_bytes);
 }
 
-/// `record` without a `retry_cause` or `resent_cause` that is not
-/// `validModelCallText`. Those words only name a failure for Ctrl+O, so
-/// unsafe ones are left out and the line names the failure instead; the
-/// record and its tries are kept. Borrows `record`'s strings and frees
-/// nothing.
-pub fn withShowableRetryCauses(record: ModelCallRecord) ModelCallRecord {
+/// `record` without a `failure_detail`, `retry_cause`, or `resent_cause`
+/// that is not `validModelCallText`. Those words only describe a failure, so
+/// unsafe ones are left out and `failure` names it instead; the record and
+/// its tries are kept. Borrows `record`'s strings and frees nothing.
+pub fn withShowableFailureWords(record: ModelCallRecord) ModelCallRecord {
     var kept = record;
+    if (kept.failure_detail) |text| if (!validModelCallText(text)) {
+        kept.failure_detail = null;
+    };
     if (kept.retry_cause) |text| if (!validModelCallText(text)) {
         kept.retry_cause = null;
     };
@@ -2248,6 +2289,8 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     errdefer if (copy.finish) |text| alloc.free(text);
     copy.failure = try dupeOptionalText(alloc, record.failure);
     errdefer if (copy.failure) |text| alloc.free(text);
+    copy.failure_detail = try dupeOptionalText(alloc, record.failure_detail);
+    errdefer if (copy.failure_detail) |text| alloc.free(text);
     copy.retry_cause = try dupeOptionalText(alloc, record.retry_cause);
     errdefer if (copy.retry_cause) |text| alloc.free(text);
     copy.resent_cause = try dupeOptionalText(alloc, record.resent_cause);
@@ -2261,7 +2304,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.failure_detail, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| alloc.free(value);
     }
 }
@@ -4921,6 +4964,7 @@ pub fn dupeCommittedFilePresentation(
     errdefer if (after_content) |content| alloc.free(content);
     const lifecycle_id: ?ToolLifecycleId = if (presentation.lifecycle_id) |id| .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
@@ -5223,6 +5267,7 @@ test "dupeToolCall drops action scoped bindings" {
         .toolbox_lookup = .{ .permission = "skill", .target = "workflow" },
         .resolved_display_target = "more output from zig build test",
         .command_placement = .remote,
+        .step_order = .{ .step_id = 3, .ordinal = 1 },
         .mcp_tool = .{ .server = "fixture", .tool = "echo" },
     };
     const copy = try dupeToolCall(std.testing.allocator, source);
@@ -5230,6 +5275,7 @@ test "dupeToolCall drops action scoped bindings" {
     try std.testing.expect(copy.toolbox_lookup == null);
     try std.testing.expect(copy.resolved_display_target == null);
     try std.testing.expect(copy.command_placement == null);
+    try std.testing.expect(copy.step_order == null);
     try std.testing.expect(copy.mcp_tool == null);
     try std.testing.expectEqualStrings(source.arguments_json, copy.arguments_json);
 }

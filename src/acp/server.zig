@@ -1,3 +1,4 @@
+const experiment_build = @import("../core/config/experiment_build.zig");
 const std = @import("std");
 const text_utils = @import("../core/shared/text_utils.zig");
 const build_options = @import("build_options");
@@ -558,7 +559,7 @@ pub const ServerState = struct {
 
     /// The hooks runtime this connection owns, or null (also on Wasm, which runs none).
     pub fn hooksRuntime(self: *ServerState) ?*runtime_lifecycle.UserHooksRuntime {
-        if (comptime host_target.is_wasm) {
+        if (comptime !experiment_build.included or host_target.is_wasm) {
             return null;
         } else {
             return if (self.user_hooks) |*rt| rt else null;
@@ -619,7 +620,7 @@ pub const ServerState = struct {
         // Retention's maintenance, if one runs, ends with the server.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
         // The prompts, subagents, and worker that could place a command have ended.
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             if (self.sandbox_policy) |loaded| loaded.destroy();
             self.sandbox_policy = null;
         }
@@ -645,7 +646,7 @@ pub const ServerState = struct {
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
         self.lifecycle_runtime.deinit();
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.deinit();
         }
         self.host_tools.deinit();
@@ -1216,7 +1217,7 @@ fn destroyActiveSession(state: *ServerState) void {
     const active = if (state.active_session) |*session| session else return;
     // Every ACP session end comes here, including a session that a new one replaces. The user's
     // SessionEnd hooks see it while its id is still alive.
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.hooksRuntime()) |rt| rt.endSession(active.session_id, if (state.ending) "exit" else "other", active.permission_mode.label());
     }
     if (active.title_task) |task| {
@@ -1232,7 +1233,9 @@ fn destroyActiveSession(state: *ServerState) void {
     types.freePermissionGrantSlice(state.alloc, active.session_grants);
     if (comptime !host_target.is_wasm) {
         if (state.cfg.allowsAcpMcp()) if (active.mcp_host) |h| h.destroy();
-        if (state.sandbox_policy) |policy| policy.remote.forgetSession(active.session_id);
+        if (comptime experiment_build.included) {
+            if (state.sandbox_policy) |policy| policy.remote.forgetSession(active.session_id);
+        }
     }
     active.session_rt.deinit(state.alloc);
     // Before the session closes: a start capture still running uses it.
@@ -4601,7 +4604,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.workspace_access.deinit(state.alloc);
     state.workspace_access = startup.takeWorkspaceAccess();
 
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.user_hooks) |*old| old.deinit();
         state.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
             .enabled = startup.experimental_hooks and !state.cfg.minimalKernel(),
@@ -4775,8 +4778,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.context_enabled = startup.context_enabled;
     state.session_titles = startup.session_title_generation;
     state.cache_warming = startup.cache_warming;
-    state.workspace_capture = startup.workspace_capture;
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included) state.workspace_capture = startup.workspace_capture;
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (startup.sandbox_execution) loadSandboxPolicyOnce(state);
     }
 
@@ -4876,6 +4879,9 @@ pub fn signInRequiredError(alloc: Allocator, err: anyerror, provider: model_prov
         // The account signed out with no account active: choosing one is a sign-in.
         error.GoogleNoActiveAccount => credentials.no_active_google_account_message,
         error.GoogleSessionDamaged => credentials.google_session_damaged_message,
+        // An older fx changed the fx login this one shares, and fx could not
+        // check it is still the person's account: a sign-in confirms it.
+        error.OldFxLoginChanged => credentials.older_fx_changed_login_message,
         else => return null,
     };
     return .{ .code = ErrorCode.authentication_required, .message = message };
@@ -8689,9 +8695,9 @@ test "a Keychain fx login that initialize reads for --fast and finds unusable st
     try fixture.init();
     defer fixture.deinit();
     fixture.keychain.hold_loads.store(false, .release);
-    // A login with no team sends no request, so it is no sign-in.
-    if (fixture.keychain.value) |value| secret.zeroAndFree(alloc, value);
-    fixture.keychain.value = try alloc.dupe(u8, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+    // A login with no team sends no request, so it is no sign-in. A new
+    // fx's sign-in saves it as the last login, which a new process takes.
+    try HeldKeychainFixture.oauth_session.seedLoginForTest(alloc, &fixture.keychain, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
         "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
         "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}");
     fixture.state.cfg.fast_override = true;

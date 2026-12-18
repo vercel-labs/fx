@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../config/experiment_build.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const mcp_tool_words = @import("../../mcp/tool_words.zig");
@@ -5881,30 +5882,34 @@ fn appendProviderExecutedToolResult(
     );
     const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
     const safe_tool_output = prepared.model_output;
-    const visible_id = stream_ctx.provisional_statuses.visibleId(call);
+    var scoped_call = call;
+    if (scoped_call.step_order == null and stream_ctx.step_id != 0) {
+        scoped_call.step_order = .{ .step_id = stream_ctx.step_id, .ordinal = 0 };
+    }
+    const visible_id = stream_ctx.provisional_statuses.visibleId(scoped_call);
     const ProviderVisibleLifecycle = struct {
         call: ToolCall,
         status_started: bool,
     };
     var provider_visible_lifecycle: ?ProviderVisibleLifecycle = null;
-    if (stream_ctx.provisional_statuses.hasTerminal(call.id)) {
+    if (stream_ctx.provisional_statuses.hasTerminal(scoped_call.id)) {
         // Its row ended when its result streamed in (`finishStreamedProviderCall`).
     } else if (visible_id) |id| {
-        var visible_call = call;
+        var visible_call = scoped_call;
         visible_call.id = id;
         provider_visible_lifecycle = .{
             .call = visible_call,
             .status_started = true,
         };
-    } else if (runtime_tool_presentation.isProviderSearchAlias(call.name)) {
+    } else if (runtime_tool_presentation.isProviderSearchAlias(scoped_call.name)) {
         provider_visible_lifecycle = .{
-            .call = call,
+            .call = scoped_call,
             .status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
                 deps,
                 arena,
                 turn_id,
                 stream_ctx.provisional_statuses.presentation_group_id,
-                call,
+                scoped_call,
                 null,
                 advertised_dynamic_tool_names,
             ),
@@ -7711,7 +7716,11 @@ fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRec
 /// filter, ended by a provider error, cut off before its finish, or one whose
 /// finish does not match its tool calls. It keeps the estimate of the request
 /// it measured, made on `history`, which a resumed process calibrates from.
+/// A failed one keeps what the provider said, with `credential` masked; its
+/// strings are in `arena` or borrowed from `result`.
 fn settledCallRecord(
+    arena: Allocator,
+    credential: ?[]const u8,
     provider: *const model_provider.ProviderId,
     model: []const u8,
     started_ms: i64,
@@ -7725,6 +7734,7 @@ fn settledCallRecord(
         record.outcome = .failed;
         record.failure = failure;
     };
+    if (record.outcome == .failed) record.failure_detail = savedFailureDetail(arena, result.*, credential);
     model_call_record.gateServedModel(&record, std.meta.activeTag(provider.*) == .configured);
     if (request_cost) |cost| {
         var estimate = runtime_prompt_context.estimateOf(cost);
@@ -7732,6 +7742,20 @@ fn settledCallRecord(
         record.request_estimate = estimate;
     }
     return record;
+}
+
+/// What the provider said about a failed call, as its record keeps it, in
+/// `arena`; null when it said nothing. Running out of memory costs the
+/// record only these words.
+fn savedFailureDetail(arena: Allocator, result: runtime_gateway_step.StreamResult, credential: ?[]const u8) ?[]const u8 {
+    const words = runtime_gateway_step.providerFailureWords(arena, result, credential) catch |err| {
+        debug_trace.logf("agent", "model call words dropped err={s} dropped=failure_detail", .{@errorName(err)});
+        return null;
+    } orelse return null;
+    return model_call_record.failureDetail(arena, words) catch |err| {
+        debug_trace.logf("agent", "model call words dropped err={s} dropped=failure_detail", .{@errorName(err)});
+        return null;
+    };
 }
 
 /// What a reply that did not answer its request failed with, in the words of
@@ -7745,6 +7769,37 @@ fn unansweredReply(completion: types.ModelCompletion) ?[]const u8 {
         // Only a turn's finish passes these; a completion never has them.
         .step_limited, .kept_failure => null,
     };
+}
+
+test "a failed call's record keeps the provider's words on one line, with the call's key masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const key = "fixture-secret-key";
+    const gateway: model_provider.ProviderId = .gateway;
+    const not_cancelled: std.atomic.Value(bool) = .init(false);
+    // A stream that an error event ended with status 200, and an HTTP error.
+    const refused: runtime_gateway_step.StreamResult = .{ .completed = .{ .completion = .{
+        .finish_reason = .provider_error,
+        .provider_failure_cause = .non_retryable,
+        .provider_failure_detail = "cyber_policy: This content was flagged for possible cybersecurity risk.\nKey " ++ key ++ " was sent.",
+    } } };
+    const rejected: runtime_gateway_step.StreamResult = .{ .failed = .{
+        .kind = .invalid_request,
+        .http_status = .bad_request,
+        .detail = @constCast("{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"Invalid prompt: flagged as potentially violating our usage policy.\"}}"),
+    } };
+    for ([_]runtime_gateway_step.StreamResult{ refused, rejected }, [_][]const u8{ "cyber_policy: This content was flagged", "invalid_prompt" }) |result, start| {
+        const record = settledCallRecord(arena, key, &gateway, "test/model", 0, &result, &not_cancelled, null, &.{});
+        try std.testing.expectEqual(types.ModelCallOutcome.failed, record.outcome);
+        const detail = record.failure_detail orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.find(u8, detail, start) != null);
+        try std.testing.expect(std.mem.find(u8, detail, key) == null);
+        try std.testing.expect(types.validModelCallText(detail));
+    }
+    // A reply that answered keeps no words.
+    const answered: runtime_gateway_step.StreamResult = .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
+    try std.testing.expectEqual(@as(?[]const u8, null), settledCallRecord(arena, key, &gateway, "m", 0, &answered, &not_cancelled, null, &.{}).failure_detail);
 }
 
 /// The turn's model call sink for requests made outside the step loop, such
@@ -7798,6 +7853,7 @@ fn recordReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, receipt:
 /// the providers record keeps it: with `experimental.provider_usage` off,
 /// fx saves the same totals as before.
 fn recordStoppedReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, evidence: *const runtime_gateway_step.AttemptEvidence) void {
+    if (comptime !experiment_build.included) return;
     const receipt = &(evidence.stopped_receipt orelse return);
     if (!experiments.on(.provider_usage)) return;
     recordReply(deps, job, receipt);
@@ -8343,10 +8399,12 @@ fn waitForUser(
     kind: runtime_request_recovery.Failure.Kind,
     failure: agent_stream_provider.Failure,
     job: QueuedPrompt,
+    cause_text: ?[]const u8,
 ) !UserAnswer {
     var send = try request_recovery.failed(.{
         .kind = kind,
         .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
+        .cause_text = cause_text,
     });
     // fx compacts a request that is too long before it reports one, so the
     // module's compacted send would repeat the same request. That send fails
@@ -9288,9 +9346,13 @@ fn refreshGatewayCredentialForJobPinned(
     else
         try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
     if (pin_gateway_team) {
-        if (job.credential_source == .fx_login and job.account_id == null and !std.mem.eql(u8, refreshed.token, active_api_key.*)) {
+        if (job.credential_source == .fx_login and job.account_id == null and !refreshed.account_checked and
+            !std.mem.eql(u8, refreshed.token, active_api_key.*))
+        {
             // Without an account_id on fx_login we cannot verify a different
             // refreshed token belongs to the original account; fail closed.
+            // An old record's login whose account fx had checked and found
+            // again is that account (`credentials.Credential.account_checked`).
             credential_renewal.free(alloc, refreshed);
             debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=fx_login_account_unverifiable", .{});
             return error.IdentityChanged;
@@ -9402,7 +9464,7 @@ fn renewRejectedCredentialForJob(
     job_arena: Allocator,
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
-    google_sign_in_detail: *?[]const u8,
+    sign_in_detail: *?[]const u8,
     trace_ctx: TraceContext,
 ) !bool {
     // A host can free the active key while it loads the stored one, such as
@@ -9411,7 +9473,7 @@ fn renewRejectedCredentialForJob(
     const rejected = try alloc.dupe(u8, active_api_key.*);
     defer secret.zeroAndFree(alloc, rejected);
     const renewal = try credential_renewal.renewRejected(deps, alloc, jobSignIn(job.*), rejected, trace_ctx);
-    google_sign_in_detail.* = renewal.google_sign_in_detail;
+    sign_in_detail.* = renewal.sign_in_detail;
     // Adopt the stored one even when it is the rejected token: the job then
     // owns the bytes it holds if the forced refresh gives nothing.
     if (renewal.stored) |stored| adoptJobCredential(alloc, job, job_arena, .reload, stored, active_api_key, owned_api_key, trace_ctx) catch |err| {
@@ -9899,7 +9961,7 @@ pub fn processAgentPrompt(
     {
         effective_lifecycle.scope.subagent_id = effective_config.subagent_id;
     }
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (effective_lifecycle.user_hooks) |hooks_runtime| hooks_runtime.refresh();
     }
     agent.startTurn();
@@ -9929,7 +9991,7 @@ pub fn processAgentPrompt(
         const outcome = observedTurnOutcome(observed_error, finalization.outcome);
         // The user's Interrupt hooks run once, after the turn has ended, for a cancel the user
         // made. The cancel flag is no longer read here, so the hooks get no cancel of their own.
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             if (finalization.ended_by_user) {
                 var interrupt_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
                 defer interrupt_arena.deinit();
@@ -10747,7 +10809,7 @@ fn processQueuedPromptInner(
     var turn_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, null, job.permission_mode);
     turn_hooks.sessionStart(arena, job.history.len > 0);
     var prompt_context: ?[]const u8 = null;
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         const person_prompt = config.origin == .root and job.author == .user and job.mail == .none and
             job.resumed.checkpoint == null and job.resumed.request == null;
         if (person_prompt) {
@@ -13183,7 +13245,9 @@ fn processQueuedPromptLoop(
             // Each attempt decides it from the request it builds.
             .response_language_hold_until_completion = false,
             .provisional_statuses = .{
+                .step_id = step_ctx.step_id,
                 .presentation_group_id = presentation_group_id,
+                .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
             },
         };
         step_scope.stream_ctx = &stream_ctx;
@@ -13264,7 +13328,7 @@ fn processQueuedPromptLoop(
         // The next send reads the stored credential again, after a sign-in.
         var credential_reload_pending = false;
         var auth_retry_used = false;
-        var google_sign_in_detail: ?[]const u8 = null;
+        var sign_in_detail: ?[]const u8 = null;
         // The gateway's reason for refusing this request's login is on
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
@@ -13382,7 +13446,7 @@ fn processQueuedPromptLoop(
                 },
                 .interrupted => return,
             };
-            google_sign_in_detail = null;
+            sign_in_detail = null;
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
@@ -14585,7 +14649,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -14604,7 +14668,7 @@ fn processQueuedPromptLoop(
                     arena,
                     &active_api_key,
                     &owned_refreshed_api_key,
-                    &google_sign_in_detail,
+                    &sign_in_detail,
                     step_ctx,
                 );
                 if (renewed) {
@@ -14621,7 +14685,7 @@ fn processQueuedPromptLoop(
                         if (config.cancel_flag.load(.seq_cst)) recordStoppedReply(deps, &job, &replay_evidence);
                         return err;
                     };
-                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",
@@ -15103,7 +15167,16 @@ fn processQueuedPromptLoop(
                     // a sign-in resends now and then; for an fx login it shows
                     // the gateway's reason once, and for another provider
                     // none, as on main, since fx opens the sign-in.
-                    if (kind != .sign_in or (gatewayLogin(job.credential_source) and !auth_reason_shown)) {
+                    // An older fx changed the shared fx login, and fx could not
+                    // check the account: the wait says so, in place of the
+                    // gateway's refusal of the token this chat had.
+                    const older_fx_changed_login = kind == .sign_in and
+                        if (sign_in_detail) |detail| std.mem.eql(u8, detail, credentials.older_fx_changed_login_message) else false;
+                    if (older_fx_changed_login) {
+                        if (!auth_reason_shown) try deps.pushWarningNotice(credentials.older_fx_changed_login_message);
+                        http_failure_notice_shown = true;
+                        auth_reason_shown = true;
+                    } else if (kind != .sign_in or (gatewayLogin(job.credential_source) and !auth_reason_shown)) {
                         try pushWaitingHttpFailureReason(deps, arena, failure, job, request_capabilities);
                         http_failure_notice_shown = true;
                         if (kind == .sign_in) auth_reason_shown = true;
@@ -15116,13 +15189,13 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind, failure, job)) {
+                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null)) {
                         .resend => {
                             pending_root_model_wait_gen = wait_gen;
                             stream_result.deinit(arena);
                             stream_result_set = false;
                             http_failure_notice_shown = false;
-                            google_sign_in_detail = null;
+                            sign_in_detail = null;
                             // The resend uses the credential the sign-in stored.
                             if (kind == .sign_in) credential_reload_pending = true;
                             recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
@@ -15147,7 +15220,7 @@ fn processQueuedPromptLoop(
                                 stream_result.deinit(arena);
                                 stream_result_set = false;
                                 http_failure_notice_shown = false;
-                                google_sign_in_detail = null;
+                                sign_in_detail = null;
                                 recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                                 reset_stream_for_next_attempt = true;
                                 continue;
@@ -15569,6 +15642,7 @@ fn processQueuedPromptLoop(
                 const finish_reason = attempt_completion.finish_reason.?;
                 const diagnostic = attempt_failure_diagnostic orelse
                     try providerCompletionDiagnostic(arena, attempt_completion, finish_reason.label());
+                finalization.noteFailure(diagnostic);
                 const replay_safe = providerFailureReplaySafe(attempt_completion, &stream_ctx);
                 debug_trace.eventf("agent", "provider_completion_failed", step_ctx, "finish_reason={s} content_bytes={d} tool_call_count={d}", .{
                     finish_reason.label(),
@@ -15733,11 +15807,15 @@ fn processQueuedPromptLoop(
                 if (config.recovery_retry_budget_exhausted) |out| out.* = true;
             }
             if (!http_failure_notice_shown) {
-                const http_detail = if (google_sign_in_detail) |detail|
+                const http_detail = if (sign_in_detail) |detail|
                     detail
                 else
                     try httpFailureDetail(arena, failure, job, request_capabilities, request_recovery.canAskUser());
                 try deps.push_http_error(deps.ctx, failureStatus(failure), http_detail, job.credential_source);
+            }
+            const sent_key: ?[]const u8 = if (job.credential_source == .host_managed or active_api_key.len == 0) null else active_api_key;
+            if (try runtime_gateway_step.providerFailureWords(arena, stream_result, sent_key)) |words| {
+                finalization.noteFailure(try prepareExternalFailureDiagnostic(arena, words, "provider_http_error"));
             }
             // The user's StopFailure hooks see the failed request before the turn ends. A detail that
             // cannot be built is traced and the hooks are skipped, so no exit below changes.
@@ -18235,6 +18313,7 @@ fn processQueuedPromptLoop(
                 try types.dupeToolCall(call_allocator, tool_call)
             else
                 tool_call;
+            execution_call.step_order = tool_call.step_order;
             const review_attempt_available = action_permission_mode != .auto or
                 turn_review_cache.reviewAttemptAvailable();
             var review_context = buildReviewTurnContext(
@@ -18789,7 +18868,7 @@ fn processQueuedPromptLoop(
                     );
                 };
             }
-            const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .call_id = execution_call.id };
+            const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = execution_call.id };
             const execution_is_command = runtime_tool_presentation.activityKindForCall(deps.tool_registry, tool_call) == .command;
             var execution_error: ?anyerror = null;
             var execution = deps.executeToolCall(.{

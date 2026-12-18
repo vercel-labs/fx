@@ -12702,6 +12702,45 @@ test "processQueuedPrompt ends an invalid request error event after one request"
     try std.testing.expect(std.mem.find(u8, hooks.system_notices.items[0], "invalid_request_error: bad input") != null);
 }
 
+test "a turn that a provider error ended reports the provider's words at its end, for a subagent's parent" {
+    const alloc = std.testing.allocator;
+    const refusal = "cyber_policy: This content was flagged for possible cybersecurity risk.";
+    // A policy refusal and an invalid request in a stream with status 200,
+    // and the same refusal as an HTTP 400, each ending the turn at once.
+    const cases = [_][]const FakeCompletion{
+        &.{.{ .finish_reason = .provider_error, .provider_failure_cause = .non_retryable, .provider_failure_detail = refusal }},
+        &.{.{ .finish_reason = .provider_error, .provider_failure_cause = .non_retryable, .provider_failure_detail = "invalid_request_error: bad input" }},
+        &.{.{ .status = .bad_request, .err_body = "{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"Invalid prompt: flagged as potentially violating our usage policy.\"}}" }},
+    };
+    const expected = [_][]const u8{ refusal, "invalid_request_error: bad input", "invalid_prompt" };
+    for (cases, expected) |completions, words| {
+        var gateway = FakeGateway.init(alloc, completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()) catch |err| switch (err) {
+            error.ModelError => {},
+            else => return err,
+        };
+        try std.testing.expectEqual(@as(?types.TurnPresentationOutcome, .failed), hooks.finalized_outcome);
+        const failure = hooks.finalized_failure orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.find(u8, failure.view(), words) != null);
+    }
+}
+
+test "a turn that answered reports no failure at its end" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+    try std.testing.expectEqual(@as(?types.ModelFailureDiagnostic, null), hooks.finalized_failure);
+}
+
 test "a provider's refusal ends the turn on its whole message, naming the model it refused" {
     const alloc = std.testing.allocator;
     // OpenAI's own refusal text, longer than a status line's diagnostic.
@@ -19173,7 +19212,7 @@ test "processQueuedPrompt sends nothing when the step's credential check finds t
     try std.testing.expectEqualStrings("sub-google-1", hooks.last_credential_refresh_expected_account.?);
 }
 
-test "processQueuedPrompt clears google_sign_in_detail across resend retry so subsequent HTTP error keeps its detail" {
+test "processQueuedPrompt clears sign_in_detail across resend retry so subsequent HTTP error keeps its detail" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid token\"}}" },

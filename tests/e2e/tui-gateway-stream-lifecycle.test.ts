@@ -12,6 +12,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -38,6 +39,7 @@ import {
   contentText,
 } from "./conditional-guidance-oracle";
 import {
+  HELP_COMMAND_COUNT,
   composerContains,
   fakeGatewayFinalText,
   fakeGatewayPermissionDecision,
@@ -1780,7 +1782,7 @@ async function runCanonicalLifecycleFixture(
     reachedFinal = settled.matched;
     if (reachedFinal) {
       await session.sendText("/help");
-      const help = await waitForPaneOrDone(session, "Commands 44", donePath);
+      const help = await waitForPaneOrDone(session, `Commands ${HELP_COMMAND_COUNT}`, donePath);
       helpVisible = help.matched;
       requestCountAfterHelp = queuedGateway.requests.length;
       if (helpVisible) {
@@ -2242,6 +2244,65 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     }, TIMEOUT * 2);
   }
+
+  test("/trace names a refusal's words and the cause that ended it without a resend", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refusal-trace-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    // The provider refuses inside a stream that started with status 200.
+    const refusal = fakeGatewaySse([
+      { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+      { type: "finish", finishReason: { unified: "error" } },
+    ]);
+    const queuedGateway = startFakeGateway([refusal], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = queuedGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refusal-trace-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Review this code.");
+    await session.waitForPane((pane) => pane.replace(/\s+/g, " ").includes(`The provider refused the request to ${MODEL}.`), TIMEOUT);
+    expect(queuedGateway.requests).toHaveLength(1);
+
+    // The refused prompt comes back to the composer; clear it before the command.
+    await session.sendKeys("C-u");
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/trace");
+    const report = await waitForNewTraceReport(root);
+    const failed = report.all("failed_network_call");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.status).toBe(200);
+    expect(failed[0]!.outcome).toBe("provider_failure");
+    expect(failed[0]!.failure_cause).toBe("non_retryable");
+    expect(String(failed[0]!.gateway_error).startsWith("cyber_policy: This content was flagged for possible cybersecurity risk.")).toBe(true);
+    expect(String(failed[0]!.gateway_error)).not.toContain("fake-refusal-trace-key");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
 
   test("two empty replies that stop for another reason show the stop and its reason instead of Done.", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-empty-other-")));
@@ -2730,6 +2791,81 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       { model: picked, pngs: 1 },
       { model: picked, pngs: 0 },
     ]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("a subagent the provider refuses tells its parent the provider's words, not agent_turn_failed", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-child-refusal-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+
+    // The child's only request is refused inside a stream with status 200.
+    let report: string | undefined;
+    let childRequests = 0;
+    const refusalGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("Subagent failed")) {
+        report = body;
+        return fakeGatewayFinalText("REFUSAL_MAIN_DONE");
+      }
+      if (body.includes('"main_call_1"')) return fakeGatewayFinalText("REFUSAL_SENT");
+      if (body.includes("REFUSAL_CHILD_TASK")) {
+        childRequests++;
+        return fakeGatewaySse([
+          { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+          { type: "finish", finishReason: { unified: "error" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        {
+          type: "tool-call",
+          toolCallId: "main_call_1",
+          toolName: "subagent",
+          input: { request: { action: "message", agent: "reviewer", message: "REFUSAL_CHILD_TASK: review the code" } },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = refusalGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-child-refusal-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_GATEWAY_BASE_URL: refusalGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: refusalGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: refusalGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${refusalGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ask a subagent to review the code.");
+    await session.waitForReplyAndTurnEnd("REFUSAL_MAIN_DONE", TIMEOUT);
+    expect(childRequests).toBe(1);
+    // The parent's model reads the provider's words in the subagent's result.
+    expect(report).toContain("cyber_policy: This content was flagged for possible cybersecurity risk.");
+    expect(report).not.toContain("agent_turn_failed");
+    // The person sees them on the subagent's failed line too.
+    const scrollback = (await session.captureFullScrollback()).replace(/\s+/g, " ");
+    expect(scrollback).toContain("reviewer failed");
+    expect(scrollback).toContain("cyber_policy: This content was flagged");
+    expect(scrollback).not.toContain("agent_turn_failed");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
     await session.sendText("/quit");
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -14762,6 +14898,11 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
       denyAlpha: () => boolean;
       catalogHasAlpha: () => boolean;
       onRequest?: (req: { body: string; headers: Headers; model: string; team: string; login: string }) => Response | null | undefined;
+      /** The fake Vercel issuer's options, such as userinfo. */
+      issuer?: Parameters<typeof startFakeIssuer>[0];
+      /** The saved login starts past its refresh deadline, so the first
+       * prompt renews it. */
+      expiredLogin?: boolean;
     },
   ) {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-model-recovery-${name}-`)));
@@ -14772,8 +14913,8 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
     mkdirSync(workspace, { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: ALPHA, auto_upgrade: false }));
 
-    const issuer = startFakeIssuer();
-    writeFxLogin(home, issuer.issuerUrl, SYNTH_TOKEN);
+    const issuer = startFakeIssuer(options.issuer);
+    writeFxLogin(home, issuer.issuerUrl, SYNTH_TOKEN, options.expiredLogin ? { expiresAtMs: Date.now() - 60_000 } : {});
     const sent: Array<{ model: string; team: string; login: string; status: number; body: string }> = [];
     let catalogResponsesWithoutAlpha = 0;
 
@@ -14846,6 +14987,8 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
       tmuxSession,
       host,
       sent,
+      home,
+      issuer,
       workspace,
       catalogResponsesWithoutAlpha: () => catalogResponsesWithoutAlpha,
       stderrPath,
@@ -14938,6 +15081,147 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         ]);
         expect(run.sent[4]!.body).toContain(prompt2);
         expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  // An older fx shares the same login and rewrites it while the turn waits
+  // for a model pick: fx checks the account before the turn goes on
+  // (`LoginPerTeam.tla` NoSilentAccountSwitch, NoSilentMove).
+  const accountOf = (token: string): string | null =>
+    token.startsWith("tok-a1-") || token.startsWith("tok-c1-") ? "user_x" : token.startsWith("tok-b1-") ? "user_y" : null;
+
+  function olderFxRewritesLogin(home: string, accessToken: string, teamId: string, issuerUrl: string): void {
+    const path = join(home, ".fx", "auth.json");
+    writeFileSync(`${path}.older`, JSON.stringify({
+      version: 1,
+      issuer: issuerUrl,
+      client_id: "test-client",
+      access_token: accessToken,
+      refresh_token: `${accessToken}-refresh`,
+      expires_at_ms: Date.now() + 60 * 60 * 1000,
+      scope: "openid offline_access use:ai-gateway",
+      token_type: "Bearer",
+      team_id: teamId,
+    }) + "\n", { mode: 0o600 });
+    renameSync(`${path}.older`, path);
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "a model pick after a 404 goes on with the chat's own team when an older fx renewed the same account's login and picked another team",
+    async () => {
+      let denyAlpha = false;
+      let refuseRenewedToken = false;
+      const run = await launchModelRecoveryTui("older-fx-same-account", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => false,
+        expiredLogin: true,
+        issuer: { refresh: (count) => `tok-a1-${count + 1}`, userinfo: accountOf },
+        onRequest: ({ headers }) => (refuseRenewedToken && bearer(headers) === "tok-a1-2" ? unauthorized() : undefined),
+      });
+      try {
+        // The first prompt renews the old login, which learns its account.
+        await run.tmuxSession.sendText("MREC_OLDER_INIT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+        expect(JSON.parse(readFileSync(join(run.home, ".fx", "auth.json"), "utf8")).fx_account).toBe("user_x");
+
+        denyAlpha = true;
+        const prompt = "MREC_OLDER_SAME_ACCOUNT";
+        await run.tmuxSession.sendText(prompt);
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+
+        // While the turn waits, the older fx renews the login and picks
+        // another team; the gateway no longer takes this chat's token.
+        olderFxRewritesLogin(run.home, "tok-a1-9", "team_other", run.issuer.issuerUrl);
+        refuseRenewedToken = true;
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        const pane = await run.tmuxSession.waitForReplyAndTurnEnd(`_${BETA}`, TIMEOUT);
+        expect(pane).toContain(`Continuing with ${BETA} (`);
+        expect(pane).not.toContain("An older fx changed the login");
+
+        const last = run.sent.at(-1)!;
+        expect(`${last.login}/${last.team}/${last.model}/${last.status}`).toBe(`a1/${FX_LOGIN_TEAM_ID}/${BETA}/200`);
+        expect(bearer(run.host.requests.at(-1)!.headers)).toBe("tok-a1-9");
+        expect(last.body).toContain(prompt);
+        expect(run.sent.some((call) => call.team === "team_other")).toBe(false);
+        // The older fx keeps its login and team; fx only noted the account.
+        const record = JSON.parse(readFileSync(join(run.home, ".fx", "auth.json"), "utf8"));
+        expect(record.access_token).toBe("tok-a1-9");
+        expect(record.team_id).toBe("team_other");
+        expect(record.fx_account).toBe("user_x");
+        expect(run.issuer.refreshes).toHaveLength(1);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a model pick after a post-tool 404 pauses when an older fx signed in as another account, and after the sign-in the turn goes on with the picked model and runs its tool once",
+    async () => {
+      let denyAlpha = false;
+      let refuseRenewedToken = false;
+      let phase: "idle" | "emit_write" | "after_tool" = "idle";
+      let writeToolCalls = 0;
+      const run = await launchModelRecoveryTui("older-fx-other-account", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => false,
+        expiredLogin: true,
+        issuer: { refresh: (count) => `tok-a1-${count + 1}`, userinfo: accountOf, deviceSignIn: { accessToken: "tok-c1-1" } },
+        onRequest: ({ body, headers, model }) => {
+          if (refuseRenewedToken && bearer(headers) === "tok-a1-2") return unauthorized();
+          if (phase === "emit_write" && body.includes("MREC_OLDER_TOOL_PROMPT")) {
+            phase = "after_tool";
+            writeToolCalls += 1;
+            return fakeGatewayToolCall("call_write_older", "write_file", { path: "older.txt", content: "OLDER_V1\n" });
+          }
+          if (phase === "after_tool" && model === ALPHA) return modelNotFound(ALPHA);
+          return undefined;
+        },
+      });
+      try {
+        await run.tmuxSession.sendText("MREC_OLDER_INIT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+
+        // The tool runs once, then the next request on alpha gets a 404.
+        phase = "emit_write";
+        await run.tmuxSession.sendText("MREC_OLDER_TOOL_PROMPT");
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+        const writtenPath = join(run.workspace, "older.txt");
+        expect(readFileSync(writtenPath, "utf8")).toBe("OLDER_V1\n");
+        writeFileSync(writtenPath, "OLDER_V1\nSENTINEL_AFTER_404\n");
+
+        // While the turn waits, an older fx signs in as another account.
+        olderFxRewritesLogin(run.home, "tok-b1-1", "team_other", run.issuer.issuerUrl);
+        refuseRenewedToken = true;
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        await run.tmuxSession.waitForText("An older fx changed the login. Confirm your account to continue.", TIMEOUT);
+        expect(run.host.requests.some((request) => bearer(request.headers).startsWith("tok-b1-"))).toBe(false);
+
+        // fx opens the sign-in itself; confirming the account continues the
+        // same turn on the picked model, with the tool's result.
+        const resumed = await run.tmuxSession.waitForPane(
+          (pane) => pane.includes("Example Team") || pane.includes("POST_OLDER_RESUMED") || /REPLY_\d+_beta/.test(pane),
+          TIMEOUT,
+        );
+        if (resumed.includes("Example Team") && !/REPLY_\d+_/.test(resumed.slice(resumed.lastIndexOf("Example Team")))) {
+          await run.tmuxSession.sendKeys("Enter");
+        }
+        const done = await run.tmuxSession.waitForReplyAndTurnEnd(`_${BETA}`, TIMEOUT);
+        expect(done).toContain("REPLY_");
+        const last = run.sent.at(-1)!;
+        expect(`${last.login}/${last.team}/${last.model}/${last.status}`).toBe(`c1/${FX_LOGIN_TEAM_ID}/${BETA}/200`);
+        expect(last.body).toContain("call_write_older");
+        expect(writeToolCalls).toBe(1);
+        expect(readFileSync(writtenPath, "utf8")).toBe("OLDER_V1\nSENTINEL_AFTER_404\n");
+        expect(run.host.requests.some((request) => bearer(request.headers).startsWith("tok-b1-"))).toBe(false);
+        // The older fx keeps its login.
+        expect(JSON.parse(readFileSync(join(run.home, ".fx", "auth.json"), "utf8")).access_token).toBe("tok-b1-1");
       } finally {
         await run.cleanup();
       }

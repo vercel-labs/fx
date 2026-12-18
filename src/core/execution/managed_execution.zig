@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
@@ -7,6 +8,7 @@ const command_admission = @import("../permissions/command_admission.zig");
 const command_contract = @import("command_contract.zig");
 const command_environment = @import("command_environment.zig");
 const command_runner = @import("command_runner.zig");
+const monitor_capture = @import("../monitor/capture.zig");
 const child_env = @import("../child_env/child_env.zig");
 const contract = @import("managed_execution_contract.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -117,6 +119,7 @@ pub fn steerYieldDue(
 }
 
 pub const StartCapturedInput = struct {
+    monitor_output: ?monitor_capture.Config = null,
     execution_id: []const u8,
     command: []const u8,
     cwd: []const u8,
@@ -192,6 +195,14 @@ pub const SnapshotState = union(enum) {
     lost,
 };
 
+/// Byte offsets in output_delta. The text between them is a display marker,
+/// not command output. The first retained tail byte can be mid-line.
+pub const OutputGap = struct {
+    head_len: usize,
+    tail_start: usize,
+    tail_starts_line: bool,
+};
+
 pub const Snapshot = struct {
     execution_id: []u8,
     command: []u8,
@@ -201,6 +212,8 @@ pub const Snapshot = struct {
     backend: contract.Backend = .captured,
     persistence: contract.Persistence = .process,
     output_delta: []u8,
+    output_gap: ?OutputGap = null,
+    monitor_result: ?monitor_capture.Result = null,
     output_truncated: bool,
     output_incomplete: bool = false,
     duration_ms: ?u64 = null,
@@ -227,6 +240,7 @@ pub const Snapshot = struct {
         alloc.free(self.command);
         alloc.free(self.cwd);
         alloc.free(self.output_delta);
+        if (self.monitor_result) |result| if (result.matched) |line| alloc.free(line);
         if (self.output_file) |value| alloc.free(value);
         if (self.error_name) |value| alloc.free(value);
         self.* = undefined;
@@ -242,14 +256,14 @@ pub const HostNote = union(enum) {
 
 /// The note a timeout leaves: only a placed command has one, and only with a timeout set.
 fn timeoutNote(placement: command_environment.Placement, timeout_ms: ?usize) ?HostNote {
-    if (comptime host_target.is_wasm) return null;
+    if (comptime !experiment_build.included or host_target.is_wasm) return null;
     if (placement == .local) return null;
     return .{ .timed_out = timeout_ms orelse return null };
 }
 
 /// The note a force stop leaves: only a placed command has one.
 fn forceStopNote(placement: command_environment.Placement) ?HostNote {
-    if (comptime host_target.is_wasm) return null;
+    if (comptime !experiment_build.included or host_target.is_wasm) return null;
     return if (placement == .local) null else .force_stopped;
 }
 
@@ -459,6 +473,10 @@ const Entry = struct {
     output: std.ArrayList(u8) = .empty,
     output_gap_at: usize = 0,
     output_dropped: u64 = 0,
+    output_tail_starts_line: bool = false,
+    // Only the command worker touches capture. Readers see the result under mutex.
+    capture: ?*monitor_capture.Capture = null,
+    monitor_result: ?monitor_capture.Result = null,
     replay_capture: ?*command_replay_store.Capture = null,
     replay_capability: ?*session_child_store.SessionChildCapability = null,
     output_chunk_lifecycle_id: ?types.ToolLifecycleId = null,
@@ -572,9 +590,14 @@ const Entry = struct {
                 0,
                 &runtime.replay_store,
             );
+        const capture = if (input.monitor_output) |config|
+            try monitor_capture.Capture.init(owned, config, identity.session_id)
+        else
+            null;
         const output_chunk_lifecycle_id = if (input.output_chunk_lifecycle_id) |id|
             types.ToolLifecycleId{
                 .turn_id = id.turn_id,
+                .step_id = id.step_id,
                 .call_id = try owned.dupe(u8, id.call_id),
             }
         else
@@ -593,6 +616,8 @@ const Entry = struct {
             .persistence_kind = .process,
             .backend_state = .{ .captured = .{ .route = route } },
             .placement = command_ctx.placement,
+            .capture = capture,
+            .monitor_result = if (capture) |c| c.result else null,
             .replay_capture = replay_capture,
             .replay_capability = replay_capability,
             .output_chunk_lifecycle_id = output_chunk_lifecycle_id,
@@ -750,13 +775,19 @@ const Entry = struct {
         const tail_limit = self.max_output_bytes - self.output_gap_at;
         const tail_len = self.output.items.len - self.output_gap_at;
         if (rest.len >= tail_limit) {
-            self.output_dropped += tail_len + (rest.len - tail_limit);
+            const discarded = rest.len - tail_limit;
+            self.output_tail_starts_line = if (discarded > 0)
+                rest[discarded - 1] == '\n'
+            else
+                tail_len > 0 and self.output.items[self.output.items.len - 1] == '\n';
+            self.output_dropped += tail_len + discarded;
             self.output.items.len = self.output_gap_at;
             self.output.appendSliceAssumeCapacity(rest[rest.len - tail_limit ..]);
         } else {
             const drop = (tail_len + rest.len) -| tail_limit;
             if (drop != 0) {
                 const tail = self.output.items[self.output_gap_at..];
+                self.output_tail_starts_line = tail[drop - 1] == '\n';
                 @memmove(tail[0 .. tail.len - drop], tail[drop..]);
                 self.output.items.len -= drop;
                 self.output_dropped += drop;
@@ -805,23 +836,31 @@ const Entry = struct {
     /// The output not yet delivered as a snapshot shows it: whole, or its
     /// head, a line that counts the bytes left out, and its tail, both cut
     /// on UTF-8 boundaries. Caller owns the returned bytes.
-    fn outputDeltaAlloc(self: *const Entry, alloc: Allocator) ![]u8 {
-        if (self.output_dropped == 0) return alloc.dupe(u8, self.output.items);
+    fn outputDeltaAlloc(self: *const Entry, alloc: Allocator) !struct { bytes: []u8, gap: ?OutputGap = null } {
+        if (self.output_dropped == 0) return .{ .bytes = try alloc.dupe(u8, self.output.items) };
         const kept_head = self.output.items[0..self.output_gap_at];
         const head = withoutCutSequence(kept_head);
         const kept_tail = self.output.items[self.output_gap_at..];
         const tail = kept_tail[text_utils.utf8ForwardBoundary(kept_tail, 0)..];
         const omitted = self.output_dropped + (kept_head.len - head.len) + (kept_tail.len - tail.len);
         const line_break = if (head.len == 0 or std.mem.endsWith(u8, head, "\n")) "" else "\n";
-        return alloc.print("{s}{s}[... {d} bytes truncated ...]\n{s}", .{ head, line_break, omitted, tail });
+        const bytes = try alloc.print("{s}{s}[... {d} bytes truncated ...]\n{s}", .{ head, line_break, omitted, tail });
+        return .{ .bytes = bytes, .gap = .{
+            .head_len = head.len,
+            .tail_start = bytes.len - tail.len,
+            .tail_starts_line = self.output_tail_starts_line and tail.len == kept_tail.len,
+        } };
     }
 
     fn appendOutput(raw: *anyopaque, _: ?@import("../shared/types.zig").ToolLifecycleId, stream: command_contract.CommandOutputStream, chunk: []const u8) !void {
         const self: *Entry = @ptrCast(@alignCast(raw));
         if (chunk.len == 0) return;
+        // A slow log write throttles the producer, not a UI snapshot or stop.
+        if (self.capture) |c| c.accept(chunk);
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
+        if (self.capture) |c| self.monitor_result = c.result;
         self.last_output_ms = io_mod.milliTimestamp();
         if (self.replay_capture) |capture| {
             capture.appendAccepted(self.arena.allocator(), stream, chunk);
@@ -885,8 +924,10 @@ const Entry = struct {
             .on_process_started = onProcessStarted,
             .on_process_exited = onProcessExited,
         }, self.arena.allocator(), captured.route) catch |err| {
+            if (self.capture) |c| c.finish();
             const zio = io_mod.getIo();
             self.mutex.lockUncancelable(zio);
+            if (self.capture) |c| self.monitor_result = c.result;
             self.finalizeReplayLocked();
             self.error_name = @errorName(err);
             if (err == error.TimeoutExpired) self.host_note = timeoutNote(self.placement, self.timeout_ms);
@@ -904,8 +945,10 @@ const Entry = struct {
         };
 
         const status = statusFromResult(self.execution_id, routed.result);
+        if (self.capture) |c| c.finish();
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
+        if (self.capture) |c| self.monitor_result = c.result;
         self.finalizeReplayLocked();
         self.result = routed.result;
         var next = contract.transition(
@@ -2066,7 +2109,7 @@ pub const Runtime = struct {
         const cwd = try alloc.dupe(u8, entry.cwd);
         errdefer alloc.free(cwd);
         const output_delta = try entry.outputDeltaAlloc(alloc);
-        errdefer alloc.free(output_delta);
+        errdefer alloc.free(output_delta.bytes);
         const output_file = if (entry.output_handle) |handle|
             try alloc.dupe(u8, handle)
         else
@@ -2076,6 +2119,11 @@ pub const Runtime = struct {
             try alloc.dupe(u8, name)
         else
             null;
+        errdefer if (error_name) |name| alloc.free(name);
+        var monitor_result = entry.monitor_result;
+        if (monitor_result) |*result| {
+            if (result.matched) |line| result.matched = try alloc.dupe(u8, line);
+        }
         // Only a running captured command reports its time: a terminal
         // session waits for input by design.
         const times = if (entry.backend() == .captured)
@@ -2102,7 +2150,9 @@ pub const Runtime = struct {
                 .state = entry.statusSnapshot(),
                 .backend = entry.backend(),
                 .persistence = entry.persistence(),
-                .output_delta = output_delta,
+                .output_delta = output_delta.bytes,
+                .output_gap = output_delta.gap,
+                .monitor_result = monitor_result,
                 .output_truncated = entry.output_truncated or
                     if (metadata) |value| value.truncated else false,
                 .output_incomplete = entry.output_incomplete or
@@ -2456,7 +2506,7 @@ fn entryCommandContext(
     if (approved.placement_profile) |name| {
         command_ctx.placement_profile = try owned.dupe(u8, name);
     }
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (input.sandbox) |source| command_ctx.sandbox = try dupeLaunch(owned, source);
     }
     return command_ctx;
@@ -4224,7 +4274,7 @@ fn testOutputEntry(runtime: *Runtime, max_output_bytes: usize) Entry {
 }
 
 fn expectOutputDelta(entry: *const Entry, expected: []const u8) !void {
-    const delta = try entry.outputDeltaAlloc(std.testing.allocator);
+    const delta = (try entry.outputDeltaAlloc(std.testing.allocator)).bytes;
     defer std.testing.allocator.free(delta);
     try std.testing.expectEqualStrings(expected, delta);
 }
@@ -4277,6 +4327,26 @@ test "command output over the limit keeps its head and newest tail for any chunk
     }
 }
 
+test "monitor output gap distinguishes a whole tail line from a clipped line for every chunk size" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    for ([_][]const u8{ "DONE LATER\nNOT DONE\n", "DONE LATER\nDONE\n" }) |stream| {
+        for (1..stream.len + 1) |size| {
+            var entry = testOutputEntry(&runtime, 10);
+            defer entry.output.deinit(alloc);
+            var pos: usize = 0;
+            while (pos < stream.len) : (pos += size) try entry.appendBoundedOutput(stream[pos..@min(stream.len, pos + size)]);
+            const delta = try entry.outputDeltaAlloc(alloc);
+            defer alloc.free(delta.bytes);
+            const gap = delta.gap.?;
+            try std.testing.expectEqualStrings("DONE ", delta.bytes[0..gap.head_len]);
+            try std.testing.expectEqualStrings("DONE\n", delta.bytes[gap.tail_start..]);
+            try std.testing.expectEqual(stream[stream.len - 6] == '\n', gap.tail_starts_line);
+        }
+    }
+}
+
 test "command output head and tail are cut on UTF-8 boundaries" {
     var runtime = Runtime.init(std.testing.allocator);
     defer runtime.deinit();
@@ -4284,7 +4354,7 @@ test "command output head and tail are cut on UTF-8 boundaries" {
     defer entry.output.deinit(std.testing.allocator);
     // The head's fifth byte starts "é", and the tail's first two bytes end "€".
     try entry.appendBoundedOutput("abcd\xc3\xa9XYZ\xe2\x82\xaclmn");
-    const delta = try entry.outputDeltaAlloc(std.testing.allocator);
+    const delta = (try entry.outputDeltaAlloc(std.testing.allocator)).bytes;
     defer std.testing.allocator.free(delta);
     try std.testing.expectEqualStrings("abcd\n[... 8 bytes truncated ...]\nlmn", delta);
     try std.testing.expect(std.unicode.utf8ValidateSlice(delta));
@@ -4357,7 +4427,7 @@ test "command output deliveries neither repeat nor skip bytes when output, deliv
                     pending = null;
                 } else {
                     const end = committed + entry.pendingOutputBytes();
-                    const delta = try entry.outputDeltaAlloc(alloc);
+                    const delta = (try entry.outputDeltaAlloc(alloc)).bytes;
                     defer alloc.free(delta);
                     const delivered = stream.items[@intCast(committed)..@intCast(end)];
                     const parts = try splitTestDelta(delta);

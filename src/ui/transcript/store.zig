@@ -2511,6 +2511,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
     };
     const lifecycle_id: ?types.ToolLifecycleId = if (source.lifecycle_id) |id| .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
@@ -2749,6 +2750,7 @@ fn cloneCommandOutputBlocks(
     for (source) |block| {
         const lifecycle_id: ?types.ToolLifecycleId = if (block.lifecycle_id) |id| .{
             .turn_id = id.turn_id,
+            .step_id = id.step_id,
             .call_id = try alloc.dupe(u8, id.call_id),
         } else null;
         errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));

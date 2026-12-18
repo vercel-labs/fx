@@ -1763,7 +1763,7 @@ function providerShare(usage: SavedUsage | undefined, provider: string) {
   };
 }
 
-describe("provider usage", () => {
+describe("[dev-experiment:provider_usage] provider usage", () => {
   /// A request id in AI Gateway's form.
   const generation = (n: number) => `gen_01JC7P5XQ2M8VZ${String(n).padStart(12, "0")}`;
   const finish = (reason: "stop" | "tool-calls", input: number, output: number, id?: string) => ({

@@ -4,6 +4,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const builtin_tools_built = build_options.builtin_tools;
+const experiment_build = @import("../config/experiment_build.zig");
 const host_target = @import("../hosts/target.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const vision_contracts = @import("../agent/runtime/vision_contracts.zig");
@@ -215,9 +216,11 @@ pub fn callUsesCommandAuthority(
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
     if (!std.mem.eql(u8, action, expected_action)) return false;
-    if (std.mem.eql(u8, call.name, "monitor")) {
-        // Reminder starts (`every` + `prompt`) run no shell command.
-        return tool_args.monitorStartCommand(args) != null;
+    if (comptime experiment_build.included) {
+        if (std.mem.eql(u8, call.name, "monitor")) {
+            // Reminder starts (`every` + `prompt`) run no shell command.
+            return tool_args.monitorStartCommand(args) != null;
+        }
     }
     return true;
 }
@@ -233,10 +236,11 @@ pub fn permissionNameForTool(
     if (target_kind == .command_cwd) return "run_command";
     // The monitor tool's list and stop are the shell tool's kind of action on
     // the agent's own commands, so the terminal rules cover them too.
-    return if (std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "monitor")) "terminal" else tool_name;
+    return if (std.mem.eql(u8, tool_name, "shell") or (experiment_build.included and std.mem.eql(u8, tool_name, "monitor"))) "terminal" else tool_name;
 }
 
 fn isMonitorReminderStart(arena: Allocator, call: ToolCall) !bool {
+    if (comptime !experiment_build.included) return false;
     if (!std.mem.eql(u8, call.name, "monitor")) return false;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
@@ -282,6 +286,7 @@ pub fn sessionGrantToolNameForCall(
     call: ToolCall,
 ) ![]const u8 {
     const base = try permissionNameForCallWithRegistry(tool_registry, arena, call);
+    if (comptime !experiment_build.included) return base;
     if (!builtin_tools_built or !std.mem.eql(u8, call.name, "monitor")) return base;
     if (!try callUsesCommandAuthority(tool_registry, arena, call)) {
         return if (try isMonitorReminderStart(arena, call)) reminderGrantToolName(arena, call) else base;
@@ -2039,6 +2044,162 @@ pub fn instructionReadCall(arena: Allocator, path: []const u8) !ToolCall {
     };
 }
 
+/// Optional placement expectation for a command monitor readmission check.
+pub const ExpectedPlacement = struct {
+    placement: command_environment.Placement,
+    profile: ?[]const u8 = null,
+};
+
+/// Borrowed inputs for noninteractive monitor start readmission. By type, this
+/// carries no transient grants, no prompter, no auto-review classifier, and no
+/// turn/hook override, so callers cannot accidentally supply them.
+pub const MonitorReadmissionInput = struct {
+    workspace_root: []const u8,
+    access_scope: ?workspace_access.AccessScope = null,
+    permission_mode: PermissionMode,
+    permission_rules: types.PermissionRuleSet = .{},
+    session_permission_state: ?*const session_permission_state.State = null,
+    tool_registry: tool_dispatch.Registry,
+    worker: *WorkerRuntime,
+    sandbox_policy: ?*const sandbox_policy.Policy = null,
+    host_sandbox_default: HostSandboxDefault = .none,
+    /// Optional placement expected for a command monitor. When set, admission
+    /// holds if the current sandbox policy places the command elsewhere.
+    expected_placement: ?ExpectedPlacement = null,
+};
+
+/// Fail-closed hold returned when monitor readmission cannot restart a saved
+/// monitor (unsupported context, changed placement, or active hooks).
+pub fn monitorReadmissionHold() command_admission.PermissionOutcome {
+    return .{
+        .decision = .permission_required,
+        .denial_reason = .permission_required,
+        .requirement = .approval_required,
+    };
+}
+
+/// Rechecks a saved monitor's start `call` against current deny rules and
+/// placement, without opening a prompt, calling an auto-review model, invoking
+/// an agent, or accepting transient or disk-carried grants. Returns a fresh
+/// `PermissionOutcome` allocated in `arena` whose authority names exactly
+/// `call`.
+pub fn monitorStartReadmissionOutcome(
+    input: MonitorReadmissionInput,
+    arena: Allocator,
+    call: ToolCall,
+) !command_admission.PermissionOutcome {
+    if (!builtin_tools_built) return monitorReadmissionHold();
+    if (input.workspace_root.len == 0) return monitorReadmissionHold();
+    if (input.host_sandbox_default != .none) return monitorReadmissionHold();
+    if (!std.mem.eql(u8, call.name, "monitor")) return monitorReadmissionHold();
+    if (call.toolbox_lookup != null or
+        call.mcp_permission != null or
+        call.mcp_tool != null or
+        call.carried_by != null) return monitorReadmissionHold();
+
+    // Without fx's own monitor tool in the registry, admission has no monitor
+    // contract to judge, and its unregistered-tool answer would approve it.
+    const monitor_tool = input.tool_registry.lookup("monitor") orelse return monitorReadmissionHold();
+    if (monitor_tool.executor_kind != .terminal or
+        !monitor_tool.requires_approval or
+        monitor_tool.runtime_provider != .run_command) return monitorReadmissionHold();
+    const captured_action = monitor_tool.captured_command_action orelse return monitorReadmissionHold();
+    if (!std.mem.eql(u8, captured_action, "start")) return monitorReadmissionHold();
+
+    const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return monitorReadmissionHold(),
+    };
+    const action = tool_args.optionalStringArg(args, "action") orelse return monitorReadmissionHold();
+    if (!std.mem.eql(u8, action, "start")) return monitorReadmissionHold();
+
+    const decode_ctx = tool_dispatch.DispatchContext{
+        .allocator = arena,
+        .scratch_allocator = arena,
+        .workspace_root = input.workspace_root,
+        .access_scope = input.access_scope,
+        .sandbox_policy = input.sandbox_policy,
+    };
+    const decoded = monitor_tool.decode(decode_ctx, call.arguments_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return monitorReadmissionHold(),
+    };
+    switch (decoded) {
+        .failure => |reason| return .{ .tool_failure = reason },
+        .input => |tool_input| {
+            defer tool_input.deinit(arena);
+            if (monitor_tool.validate) |validate| {
+                const invalid = validate(decode_ctx, tool_input) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return monitorReadmissionHold(),
+                };
+                if (invalid) |reason| return .{ .tool_failure = reason };
+            }
+        },
+    }
+
+    const unattended: Input = .{
+        .workspace_root = input.workspace_root,
+        .access_scope = input.access_scope,
+        .permission_review_turn = null,
+        .permission_grants = &.{},
+        .permission_rules = input.permission_rules,
+        .session_permission_state = input.session_permission_state,
+        .session_permission_state_provider = null,
+        .tool_registry = input.tool_registry,
+        .worker = input.worker,
+        .mcp_review_schema_json = null,
+        .permission_prompter = null,
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+        .context_limits = .{},
+        .auto_classifier = .disabled(),
+        .terminal_review_context = null,
+        .review_result_store = null,
+        .host_sandbox_default = .none,
+        .sandbox_policy = input.sandbox_policy,
+        .judge_missing_path = false,
+    };
+    // Ask mode stands in for auto mode here: both apply every deny rule, and
+    // ask mode never calls the reviewer.
+    const mode: PermissionMode = if (input.permission_mode == .yolo) .yolo else .ask;
+    var outcome = try requestPermissionOutcome(unattended, arena, call, mode, &.{});
+    if (outcome.decision == .policy_denied or outcome.tool_failure != null) return outcome;
+    // R4.2: the approved action is the monitor, which runs until it ends. A
+    // reopen or Resume of the exact saved definition, in the same session,
+    // workspace and placement, is not a new action, so the approval its start
+    // got covers it. Only a deny rule or a changed placement holds it.
+    if (outcome.decision.isDenied()) {
+        outcome = try permissionOutcomeForDecision(unattended, arena, call, .once, .monitor_start);
+    }
+    if (outcome.human_approval.kind != .none) return monitorReadmissionHold();
+
+    const command_call = try isRunCommandCall(unattended, arena, call);
+    if (command_call) {
+        const cmd_auth = switch (outcome.execution_authority orelse return monitorReadmissionHold()) {
+            .run_command => |value| value,
+            .ordinary, .file_mutation, .vision_paths => return monitorReadmissionHold(),
+        };
+        const fp = commandAuthorityFingerprint(cmd_auth);
+        if (fp.monitor_kind == .none) return monitorReadmissionHold();
+        if (input.expected_placement) |expected| {
+            if (!command_admission.keepsPlacement(fp, expected.placement, expected.profile)) {
+                return monitorReadmissionHold();
+            }
+        }
+        if (fp.placement == .remote) {
+            const command_ctx = (try runCommandContextOrNull(unattended, arena, call)) orelse return monitorReadmissionHold();
+            if (launchlessRemote(command_ctx)) return monitorReadmissionHold();
+        }
+    } else {
+        switch (outcome.execution_authority orelse return monitorReadmissionHold()) {
+            .ordinary => {},
+            .run_command, .file_mutation, .vision_paths => return monitorReadmissionHold(),
+        }
+    }
+    return outcome;
+}
+
 /// The PreToolUse hook's answer for this call; `none` when no hook answered.
 fn hookPermissionOf(input: Input) permission_auto_classifier.HookPermission {
     if (comptime host_target.is_wasm) return .none;
@@ -3575,7 +3736,7 @@ pub fn runCommandContext(
     var monitor_kind: command_environment.MonitorKind = .none;
     var monitor_every: ?[]const u8 = null;
     var monitor_until: ?[]const u8 = null;
-    if (std.mem.eql(u8, call.name, "monitor")) {
+    if (experiment_build.included and std.mem.eql(u8, call.name, "monitor")) {
         const every_raw = tool_args.nullablePlaceholderStringArg(args, "every");
         const trimmed_every = if (every_raw) |val| std.mem.trim(u8, val, " \t\r\n") else "";
         if (trimmed_every.len > 0) {
@@ -3609,6 +3770,7 @@ pub const PlaceError = sandbox_policy.PlaceError;
 /// Every refusal fx gives a shell run before it starts begins with this text.
 pub const refusal_prefix = "fx did not run this command: ";
 /// E18: a built-in placement with no launch. It never runs locally.
+const remote_unavailable = refusal_prefix ++ "remote runners are not available in this host.";
 const runner_not_prepared_text = refusal_prefix ++
     "remote setup did not prepare the built-in runner for this run. Run it again.";
 
@@ -3630,8 +3792,13 @@ pub fn placeShellCommand(
     runner: ?sandbox_policy.Request,
     refusal: *sandbox_policy.Refusal,
 ) sandbox_policy.PlaceError!sandbox_policy.Placed {
-    // WASM hosts never load the policy (A4), so every command stays local. The early return keeps the placement code out of the WASM builds.
+    // WASM and native stable builds never load the policy (A4), so local commands stay local
+    // and explicit remote requests fail closed rather than falling back to local execution.
     if (comptime host_target.is_wasm) return .{ .placement = .local };
+    if (comptime !experiment_build.included) {
+        if (runner == .remote) return error.RemoteRunnerUnavailable;
+        return .{ .placement = .local };
+    }
     if (!native) {
         // E11: a host without native tools never sends a command away, so a remote request is refused.
         const remote = if (runner) |request| request == .remote else false;
@@ -3674,6 +3841,10 @@ pub fn shellRunRefusalTexts(
     native: bool,
 ) Allocator.Error!?model_context_encoding.ModelAndDisplay {
     if (comptime host_target.is_wasm) return null;
+    if (comptime !experiment_build.included) {
+        if (fields.runner == .remote) return .{ .model = try arena.dupe(u8, remote_unavailable) };
+        return null;
+    }
     const active = sandbox orelse return null;
     var refusal: sandbox_policy.Refusal = .{};
     const placed = placeShellCommand(sandbox, arena, workspace_root, command, native, fields.runner, &refusal) catch |err| {
@@ -3705,6 +3876,10 @@ pub fn placeErrorText(
     refusal: sandbox_policy.Refusal,
     tty: bool,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    if (comptime !experiment_build.included) {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .model = try arena.dupe(u8, remote_unavailable) };
+    }
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SandboxConfigInvalid => return try model_context_encoding.formatModelAndDisplay(
@@ -3714,7 +3889,7 @@ pub fn placeErrorText(
         ),
         error.SandboxLoginMissing => return .{ .model = try arena.dupe(u8, sandbox_policy.login_missing_text) },
         error.SandboxRunnerNotPrepared => return .{ .model = try arena.dupe(u8, runner_not_prepared_text) },
-        error.RemoteRunnerUnavailable => return .{ .model = try arena.dupe(u8, refusal_prefix ++ "remote runners are not available in this host.") },
+        error.RemoteRunnerUnavailable => return .{ .model = try arena.dupe(u8, remote_unavailable) },
         error.SandboxWorkspaceUnresolved => return try model_context_encoding.formatModelAndDisplay(
             arena,
             "{s}the workspace folder {f} could not be resolved: {f}",
@@ -3795,7 +3970,7 @@ pub fn traceRefusal(site: []const u8, text: []const u8) void {
 /// fields make impossible away from this machine, or any run while the sandbox
 /// config is invalid or its provider cannot run.
 fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_context_encoding.ModelAndDisplay {
-    if (comptime host_target.is_wasm) return null;
+    if (comptime host_target.is_wasm or !experiment_build.included) return null;
     const active = input.sandbox_policy orelse return null;
     const tool = registeredTool(input, call.name) orelse return null;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
@@ -3909,7 +4084,7 @@ fn commandStateMode(
     arena: Allocator,
     command: command_admission.CommandContext,
 ) ![]const u8 {
-    return switch (command.monitor_kind) {
+    return switch (if (experiment_build.included) command.monitor_kind else command_environment.MonitorKind.none) {
         .none => switch (command.execution_mode) {
             .captured => "foreground",
             .tty => "tty",
@@ -4284,7 +4459,7 @@ fn interactivePermissionRequest(
                 .amendment_allowed = true,
             };
         }
-        const label = switch (context.monitor_kind) {
+        const label = switch (if (experiment_build.included) context.monitor_kind else command_environment.MonitorKind.none) {
             .none => try tool_presentation.formatRunCommandPermissionLabel(
                 arena,
                 context.command,
@@ -4292,7 +4467,7 @@ fn interactivePermissionRequest(
             .stream => try formatMonitorCommandLabel(arena, "monitor.stream", null, context.command),
             .scheduled => try formatMonitorCommandLabel(arena, "monitor.scheduled", context.monitor_every orelse "", context.command),
         };
-        const explanation = try monitorCommandExplanation(arena, context);
+        const explanation = if (comptime !experiment_build.included) null else try monitorCommandExplanation(arena, context);
         return .{
             .label = label,
             .explanation = explanation,
@@ -4304,7 +4479,7 @@ fn interactivePermissionRequest(
             .amendment_allowed = true,
         };
     }
-    if (builtin_tools_built and label_override == null and try isMonitorReminderStart(arena, call)) {
+    if (experiment_build.included and builtin_tools_built and label_override == null and try isMonitorReminderStart(arena, call)) {
         const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
         const every_raw = tool_args.nullablePlaceholderStringArg(args, "every") orelse "";
         const every = std.mem.trim(u8, every_raw, " \t\r\n");
@@ -15504,5 +15679,361 @@ test "read_file ENOENT admission honors saved glob-parent, read-parent, and read
             .mcp_runtime = .{},
         }, arena, miss_call, .auto, &.{});
         try std.testing.expectEqualStrings("Path not found: src/store.rs", outcome.tool_failure.?);
+    }
+}
+
+const MonitorReadmissionFixture = struct {
+    const default_tools = [_]tool_dispatch.Tool{ test_builtin_tools.shell, test_builtin_tools.monitor };
+    const default_registry: tool_dispatch.Registry = .{ .tools = &default_tools };
+
+    worker: WorkerRuntime = .{},
+    workspace_root: []const u8 = "/tmp/ws",
+    tool_registry: tool_dispatch.Registry = default_registry,
+
+    fn deinit(self: *MonitorReadmissionFixture, alloc: Allocator) void {
+        self.worker.deinit(alloc);
+    }
+
+    fn keyInput(self: *MonitorReadmissionFixture) Input {
+        return .{
+            .workspace_root = self.workspace_root,
+            .tool_registry = self.tool_registry,
+            .worker = &self.worker,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .advertised_dynamic_tool_names = &.{},
+            .mcp_runtime = .{},
+        };
+    }
+
+    fn readmissionInput(
+        self: *MonitorReadmissionFixture,
+        mode: PermissionMode,
+        rules: types.PermissionRuleSet,
+        state: ?*const session_permission_state.State,
+    ) MonitorReadmissionInput {
+        return .{
+            .workspace_root = self.workspace_root,
+            .permission_mode = mode,
+            .permission_rules = rules,
+            .session_permission_state = state,
+            .tool_registry = self.tool_registry,
+            .worker = &self.worker,
+        };
+    }
+
+    fn buildState(
+        self: *MonitorReadmissionFixture,
+        alloc: Allocator,
+        arena: Allocator,
+        entries: []const struct { call: ToolCall, decision: session_permission_state.Decision },
+    ) !session_permission_state.State {
+        var state: session_permission_state.State = .{};
+        errdefer state.deinit(alloc);
+        const key_in = self.keyInput();
+        for (entries) |entry| {
+            const key = try permissionStateKeyForCall(key_in, arena, entry.call);
+            var applied = try session_permission_state.apply(alloc, state, .{ .set = .{
+                .key = key,
+                .display_identity = entry.call.id,
+                .decision = entry.decision,
+                .expected_generation = null,
+            } });
+            state.deinit(alloc);
+            state = applied.takeApplied().?;
+        }
+        return state;
+    }
+};
+
+test "monitor readmission exact scheduled command, stream, reminder, configured allow, and yolo return fresh authority" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx: MonitorReadmissionFixture = .{};
+    defer fx.deinit(alloc);
+
+    const sched_call: ToolCall = .{ .id = "m-sched", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"git push\"}" };
+    const stream_call: ToolCall = .{ .id = "m-stream", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"git push\"}" };
+    const reminder_call: ToolCall = .{ .id = "m-rem", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Check CI\"}" };
+
+    var saved_state = try fx.buildState(alloc, arena, &.{
+        .{ .call = sched_call, .decision = .allow },
+        .{ .call = stream_call, .decision = .allow },
+        .{ .call = reminder_call, .decision = .allow },
+    });
+    defer saved_state.deinit(alloc);
+
+    var allow_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("bash"), .pattern = @constCast("git push"), .action = .allow },
+        .{ .permission = @constCast("monitor"), .pattern = @constCast("*"), .action = .allow },
+    };
+    const configured_rules: types.PermissionRuleSet = .{ .rules = &allow_rules };
+
+    const CmdCase = struct {
+        call: ToolCall,
+        mode: PermissionMode,
+        rules: types.PermissionRuleSet = .{},
+        state: ?*const session_permission_state.State = null,
+        source: command_admission.ShellAuthorizationSource,
+        kind: command_environment.MonitorKind,
+        every: ?[]const u8,
+    };
+    for ([_]CmdCase{
+        .{ .call = sched_call, .mode = .ask, .state = &saved_state, .source = .session_state, .kind = .scheduled, .every = "5m" },
+        .{ .call = sched_call, .mode = .auto, .state = &saved_state, .source = .session_state, .kind = .scheduled, .every = "5m" },
+        .{ .call = stream_call, .mode = .ask, .state = &saved_state, .source = .session_state, .kind = .stream, .every = null },
+        .{ .call = sched_call, .mode = .ask, .rules = configured_rules, .source = .configured_rule, .kind = .scheduled, .every = "5m" },
+        .{ .call = sched_call, .mode = .yolo, .source = .yolo, .kind = .scheduled, .every = "5m" },
+        // The approval a monitor got when it started covers its restart, so
+        // ask and auto mode need no rule and call no reviewer (R4.2).
+        .{ .call = sched_call, .mode = .ask, .source = .monitor_start, .kind = .scheduled, .every = "5m" },
+        .{ .call = sched_call, .mode = .auto, .source = .monitor_start, .kind = .scheduled, .every = "5m" },
+        .{ .call = stream_call, .mode = .auto, .source = .monitor_start, .kind = .stream, .every = null },
+    }) |case| {
+        const out = try monitorStartReadmissionOutcome(fx.readmissionInput(case.mode, case.rules, case.state), arena, case.call);
+        try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+        try std.testing.expect(out.tool_failure == null);
+        try std.testing.expectEqual(command_admission.no_human_approval.kind, out.human_approval.kind);
+        try std.testing.expect(out.auto_review_failure == null);
+        try std.testing.expect(out.review_explanation == null);
+        const auth = out.execution_authority.?.run_command.shell_allowed;
+        try std.testing.expectEqual(case.source, auth.source);
+        try std.testing.expectEqualStrings("git push", auth.fingerprint.command);
+        try std.testing.expectEqualStrings(fx.workspace_root, auth.fingerprint.resolved_cwd);
+        try std.testing.expectEqual(case.kind, auth.fingerprint.monitor_kind);
+        try std.testing.expectEqual(command_environment.Placement.local, auth.fingerprint.placement);
+        if (case.every) |every| {
+            try std.testing.expectEqualStrings(every, auth.fingerprint.monitor_every.?);
+        } else {
+            try std.testing.expect(auth.fingerprint.monitor_every == null);
+        }
+    }
+
+    for ([_]MonitorReadmissionInput{
+        fx.readmissionInput(.ask, .{}, &saved_state),
+        fx.readmissionInput(.ask, configured_rules, null),
+        fx.readmissionInput(.yolo, .{}, null),
+        fx.readmissionInput(.ask, .{}, null),
+        fx.readmissionInput(.auto, .{}, null),
+    }) |in| {
+        const out = try monitorStartReadmissionOutcome(in, arena, reminder_call);
+        try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+        try std.testing.expect(out.tool_failure == null);
+        try std.testing.expectEqual(command_admission.no_human_approval.kind, out.human_approval.kind);
+        try std.testing.expect(out.execution_authority.? == .ordinary);
+    }
+}
+
+test "monitor readmission authority names the exact saved definition, and a changed placement holds" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "ws-a");
+    try tmp.dir.createDirPath(std.testing.io, "ws-b");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ws_a = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws-a");
+    const ws_b = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws-b");
+    var fx: MonitorReadmissionFixture = .{ .workspace_root = ws_a };
+    defer fx.deinit(alloc);
+
+    const approved_sched: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"git push\"}" };
+    const approved_rem: ToolCall = .{ .id = "r1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Check CI\"}" };
+    const plain_shell: ToolCall = .{ .id = "s1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git push\"}" };
+
+    var saved_state = try fx.buildState(alloc, arena, &.{
+        .{ .call = approved_sched, .decision = .allow },
+        .{ .call = approved_rem, .decision = .allow },
+        .{ .call = plain_shell, .decision = .allow },
+    });
+    defer saved_state.deinit(alloc);
+
+    const base_input = fx.readmissionInput(.ask, .{}, &saved_state);
+    const Changed = struct { call: ToolCall, command: []const u8, every: ?[]const u8 };
+    for ([_]Changed{
+        .{ .call = .{ .id = "c1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"10m\",\"command\":\"git push\"}" }, .command = "git push", .every = "10m" },
+        .{ .call = .{ .id = "c3", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"git push\"}" }, .command = "git push", .every = null },
+        .{ .call = .{ .id = "c4", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"git push --force\"}" }, .command = "git push --force", .every = "5m" },
+    }) |case| {
+        const out = try monitorStartReadmissionOutcome(base_input, arena, case.call);
+        const fp = out.execution_authority.?.run_command.shell_allowed.fingerprint;
+        try std.testing.expectEqualStrings(case.command, fp.command);
+        try std.testing.expectEqualStrings(ws_a, fp.resolved_cwd);
+        if (case.every) |every| try std.testing.expectEqualStrings(every, fp.monitor_every.?) else try std.testing.expect(fp.monitor_every == null);
+    }
+
+    var other_ws = base_input;
+    other_ws.workspace_root = ws_b;
+    const ws_out = try monitorStartReadmissionOutcome(other_ws, arena, approved_sched);
+    try std.testing.expectEqualStrings(ws_b, ws_out.execution_authority.?.run_command.shell_allowed.fingerprint.resolved_cwd);
+
+    // Sandbox placement change: isolated placement never reuses a local saved approval,
+    // and expected_placement mismatch holds even in yolo mode.
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const iso_config = try arena.print("{{\"provider\":[\"{s}/fake-cli\"],\"rules\":[{{\"command\":\"git push*\",\"runner\":\"isolated\"}}]}}", .{fx_home});
+    const iso_policy = try loadSandboxTestPolicy(alloc, tmp.dir, fx_home, iso_config);
+    defer iso_policy.destroy();
+
+    var iso_ask = base_input;
+    iso_ask.sandbox_policy = iso_policy;
+    var yolo_local_expected = fx.readmissionInput(.yolo, .{}, null);
+    yolo_local_expected.sandbox_policy = iso_policy;
+    yolo_local_expected.expected_placement = .{ .placement = .local };
+    var yolo_other_profile = yolo_local_expected;
+    yolo_other_profile.expected_placement = .{ .placement = .isolated, .profile = "other" };
+
+    const iso_out = try monitorStartReadmissionOutcome(iso_ask, arena, approved_sched);
+    try std.testing.expectEqual(command_environment.Placement.isolated, iso_out.execution_authority.?.run_command.shell_allowed.fingerprint.placement);
+    var ask_local_expected = iso_ask;
+    ask_local_expected.expected_placement = .{ .placement = .local };
+
+    for ([_]MonitorReadmissionInput{ ask_local_expected, yolo_local_expected, yolo_other_profile }) |in| {
+        const out = try monitorStartReadmissionOutcome(in, arena, approved_sched);
+        try std.testing.expectEqual(ToolPermissionDecision.permission_required, out.decision);
+        try std.testing.expect(out.execution_authority == null);
+    }
+
+    var yolo_matching = yolo_local_expected;
+    yolo_matching.expected_placement = .{ .placement = .isolated };
+    const matching_out = try monitorStartReadmissionOutcome(yolo_matching, arena, approved_sched);
+    try std.testing.expectEqual(ToolPermissionDecision.once, matching_out.decision);
+    try std.testing.expectEqual(command_environment.Placement.isolated, matching_out.execution_authority.?.run_command.shell_allowed.fingerprint.placement);
+
+    // Invalid sandbox configuration refuses closed even in yolo mode.
+    const bad_policy = try loadSandboxTestPolicy(alloc, tmp.dir, fx_home, "{bad json");
+    defer bad_policy.destroy();
+    var bad_in = fx.readmissionInput(.yolo, .{}, null);
+    bad_in.sandbox_policy = bad_policy;
+    const bad_out = try monitorStartReadmissionOutcome(bad_in, arena, approved_sched);
+    try std.testing.expect(bad_out.decision.isDenied());
+    try std.testing.expect(bad_out.tool_failure != null);
+    try std.testing.expect(bad_out.execution_authority == null);
+}
+
+test "monitor readmission preserves configured denies, tool hide, configured ask, and remembered base or monitor denies" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx: MonitorReadmissionFixture = .{};
+    defer fx.deinit(alloc);
+
+    const sched_call: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"git push\"}" };
+    const stream_call: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"git push\"}" };
+    const reminder_call: ToolCall = .{ .id = "r1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Check CI\"}" };
+    const plain_call: ToolCall = .{ .id = "s1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git push\"}" };
+
+    var state_sched_allow = try fx.buildState(alloc, arena, &.{.{ .call = sched_call, .decision = .allow }});
+    defer state_sched_allow.deinit(alloc);
+    var state_base_deny = try fx.buildState(alloc, arena, &.{
+        .{ .call = sched_call, .decision = .allow },
+        .{ .call = plain_call, .decision = .deny },
+    });
+    defer state_base_deny.deinit(alloc);
+    var state_rem_deny = try fx.buildState(alloc, arena, &.{.{ .call = reminder_call, .decision = .deny }});
+    defer state_rem_deny.deinit(alloc);
+
+    var hide_monitor = [_]types.PermissionRule{.{ .permission = @constCast("monitor"), .pattern = @constCast("*"), .action = .deny }};
+    var deny_bash = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("git push"), .action = .deny }};
+    var ask_bash = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("git push"), .action = .ask }};
+    var allow_monitor = [_]types.PermissionRule{.{ .permission = @constCast("monitor"), .pattern = @constCast("*"), .action = .allow }};
+
+    const DenyCase = struct {
+        call: ToolCall,
+        mode: PermissionMode = .ask,
+        rules: types.PermissionRuleSet = .{},
+        state: ?*const session_permission_state.State = null,
+        decision: ToolPermissionDecision = .policy_denied,
+        requirement: ?command_admission.PermissionRequirement = null,
+    };
+    for ([_]DenyCase{
+        .{ .call = sched_call, .rules = .{ .rules = &hide_monitor }, .state = &state_sched_allow },
+        .{ .call = stream_call, .rules = .{ .rules = &hide_monitor }, .state = &state_sched_allow },
+        .{ .call = reminder_call, .rules = .{ .rules = &hide_monitor }, .state = &state_sched_allow },
+        .{ .call = sched_call, .rules = .{ .rules = &deny_bash }, .state = &state_sched_allow },
+        .{ .call = sched_call, .state = &state_base_deny },
+        .{ .call = reminder_call, .rules = .{ .rules = &allow_monitor }, .state = &state_rem_deny },
+    }) |case| {
+        const out = try monitorStartReadmissionOutcome(fx.readmissionInput(case.mode, case.rules, case.state), arena, case.call);
+        try std.testing.expectEqual(case.decision, out.decision);
+        if (case.requirement) |req| try std.testing.expectEqual(req, out.requirement.?);
+        try std.testing.expect(out.execution_authority == null);
+    }
+
+    // A configured ask rule is not a deny: the monitor's start already asked.
+    const ask_out = try monitorStartReadmissionOutcome(fx.readmissionInput(.auto, .{ .rules = &ask_bash }, null), arena, sched_call);
+    try std.testing.expectEqual(ToolPermissionDecision.once, ask_out.decision);
+    try std.testing.expectEqual(command_admission.ShellAuthorizationSource.monitor_start, ask_out.execution_authority.?.run_command.shell_allowed.source);
+}
+
+test "monitor readmission admits without a rule in ask and auto mode, and holds unsupported contexts" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fx: MonitorReadmissionFixture = .{};
+    defer fx.deinit(alloc);
+
+    const sched_call: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"echo hi\"}" };
+    const benign_stream_call: ToolCall = .{ .id = "m2a", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"echo hi\"}" };
+    const stream_call: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"curl -fs https://example.com\"}" };
+    const reminder_call: ToolCall = .{ .id = "r1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Check CI\"}" };
+
+    // With no rule, ask and auto mode admit the saved monitor with no prompt
+    // and no review, including commands auto mode would send to review.
+    for ([_]ToolCall{ sched_call, benign_stream_call, stream_call, reminder_call }) |call| {
+        for ([_]PermissionMode{ .ask, .auto }) |mode| {
+            const out = try monitorStartReadmissionOutcome(fx.readmissionInput(mode, .{}, null), arena, call);
+            try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+            try std.testing.expect(out.denial_reason == null);
+            try std.testing.expect(out.auto_review_failure == null);
+            try std.testing.expect(out.review_explanation == null);
+            try std.testing.expect(out.execution_authority != null);
+        }
+    }
+
+    // Unsupported contexts and non-start calls hold even in yolo mode.
+    var host_monitor = test_builtin_tools.monitor;
+    host_monitor.executor_kind = .host;
+    var missing_tool_in = fx.readmissionInput(.yolo, .{}, null);
+    missing_tool_in.tool_registry = .{ .tools = &.{test_builtin_tools.shell} };
+    var host_tool_in = fx.readmissionInput(.yolo, .{}, null);
+    host_tool_in.tool_registry = .{ .tools = &.{host_monitor} };
+    var js_host_in = fx.readmissionInput(.yolo, .{}, null);
+    js_host_in.host_sandbox_default = .allow_sandboxed;
+    var empty_ws_in = fx.readmissionInput(.yolo, .{}, null);
+    empty_ws_in.workspace_root = "";
+
+    for ([_]MonitorReadmissionInput{ missing_tool_in, host_tool_in, js_host_in, empty_ws_in }) |in| {
+        const out = try monitorStartReadmissionOutcome(in, arena, sched_call);
+        try std.testing.expectEqual(ToolPermissionDecision.permission_required, out.decision);
+        try std.testing.expect(out.execution_authority == null);
+    }
+
+    const yolo_in = fx.readmissionInput(.yolo, .{}, null);
+    for ([_]ToolCall{
+        .{ .id = "u1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}" },
+        .{ .id = "u2", .name = "monitor", .arguments_json = "{\"action\":\"list\"}" },
+        .{ .id = "u3", .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"id\":\"mon-1\"}" },
+        .{ .id = "u4", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"echo hi\"}", .carried_by = "toolbox" },
+    }) |call| {
+        const out = try monitorStartReadmissionOutcome(yolo_in, arena, call);
+        try std.testing.expectEqual(ToolPermissionDecision.permission_required, out.decision);
+        try std.testing.expect(out.execution_authority == null);
+    }
+
+    // Malformed start arguments fail closed with tool_failure and no execution authority.
+    for ([_]ToolCall{
+        .{ .id = "bad1", .name = "monitor", .arguments_json = "{\"action\":\"start\"}" },
+        .{ .id = "bad2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1s\",\"command\":\"echo hi\"}" },
+        .{ .id = "bad3", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"echo hi\",\"prompt\":\"Check\"}" },
+    }) |call| {
+        const out = try monitorStartReadmissionOutcome(yolo_in, arena, call);
+        try std.testing.expect(out.decision.isDenied());
+        try std.testing.expect(out.tool_failure != null);
+        try std.testing.expect(out.execution_authority == null);
     }
 }

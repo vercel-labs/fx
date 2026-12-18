@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const collections = @import("../shared/collections.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const agents = @import("../agents/agents.zig");
@@ -3467,11 +3468,11 @@ pub fn Runtime(comptime App: type) type {
         /// file, off the input path (`draft_saver.zig`), and puts a kept
         /// draft back in the box once its session opens. Only the window
         /// that writes the session has `v2`, so only it writes or removes the
-        /// draft. The person's text is the box's, or the draft a menu or
-        /// history browsing set aside behind it (`own_draft.zig`).
-        pub fn collectDraft(app: *App, agent: *AppAgent) void {
+        /// draft. It runs whichever agent is on screen, since main's text
+        /// can wait in a slot meanwhile (`ownDraftHolder`).
+        pub fn collectDraft(app: *App) void {
             if (comptime !keepsDrafts()) return;
-            if (agent != &app.main_agent) return;
+            const agent = &app.main_agent;
             const v2 = agent.session_persistence.v2 orelse return;
             const saver = &agent.session_persistence.draft;
             saver.collect();
@@ -3481,14 +3482,16 @@ pub fn Runtime(comptime App: type) type {
             const max_bytes = App.input_limits.composer_bytes;
             const key = v2.draftKey();
             if (saver.bindsAnother(key)) return moveDraft(app, saver, v2, key, max_bytes, now_ms);
-            if (saver.offered != null) {
+            if (saver.offered) |kept| {
                 const holder = ownDraftHolder(app) orelse return;
                 if (own_draft.boxIsOwn(holder)) {
-                    const text = saver.takeOffered().?;
-                    defer saver.alloc.free(text);
-                    restoreDraft(app, text) catch |err| {
-                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ text.len, @errorName(err) });
+                    // The saver keeps the draft until the box holds it: a
+                    // failed copy is tried again, and no save replaces it.
+                    restoreDraft(app, kept) catch |err| {
+                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ kept.len, @errorName(err) });
+                        return;
                     };
+                    saver.alloc.free(saver.takeOffered().?);
                 }
             }
             const holder = ownDraftHolder(app) orelse return;
@@ -3514,11 +3517,19 @@ pub fn Runtime(comptime App: type) type {
             return @hasField(App, "input_runtime") and @hasField(App, "workspace_root") and @hasDecl(App, "input_limits");
         }
 
-        /// Where the person's own text is now, or null while a secret entry,
-        /// such as an API key, holds the box: then the draft file is left as
-        /// it is.
+        /// Where the main conversation's own text is now: the box, a draft an
+        /// input menu or history browsing set aside behind it, or a slot of
+        /// the agents runtime. Null when that is not known, so the draft file
+        /// is left as it is: while a secret entry, such as an API key, holds
+        /// the box, and once the first instance closed.
         fn ownDraftHolder(app: *App) ?own_draft.Holder {
             if (provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) return null;
+            switch (@import("app_agents_runtime.zig").Runtime(App).mainDraft(app)) {
+                .composer => {},
+                .agent_list => |draft| return .{ .set_aside = .{ .menu = own_draft.agent_list_menu, .composer = own_draft.stashed(draft) } },
+                .hidden_screen => |draft| return .{ .set_aside = .{ .menu = own_draft.hidden_screen_menu, .composer = own_draft.stashed(draft) } },
+                .closed => return null,
+            }
             const menu_holds_box = input_paste_runtime.PasteEditRuntime(App).composerBorrowedAsQuery(app);
             return app.input_runtime.ownDraft(menu_holds_box);
         }
@@ -3563,19 +3574,22 @@ pub fn Runtime(comptime App: type) type {
 
         /// The exit keeps the person's last text itself, after any write
         /// that runs, so the words typed just before a quit survive it. A
-        /// kept draft that the box has not taken yet stays with it.
+        /// kept draft that the box has not taken yet stays with it, after
+        /// that text, as `restoreDraft` would have put it.
         pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
             if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
             defer saver.deinit();
             if (agent.session_persistence.v2 == null) return;
             const holder = ownDraftHolder(app) orelse return;
+            // Before the join: the open's read of a kept draft can end only now.
+            const untaken = saver.settleForExit() orelse "";
             const own = own_draft.text(app.alloc, holder) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
             defer app.alloc.free(own);
-            const last = own_draft.join(app.alloc, own, saver.offered orelse "") catch |err| {
+            const last = own_draft.join(app.alloc, own, untaken) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
@@ -5046,6 +5060,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.pending_cancelled_command = .{
                 .lifecycle_id = .{
                     .turn_id = id.turn_id,
+                    .step_id = id.step_id,
                     .call_id = call_id,
                 },
             };
@@ -6229,6 +6244,10 @@ pub fn Runtime(comptime App: type) type {
                     try self.app.writeTranscript(text, true);
                 }
 
+                fn appendWelcome(self: *Self, text: []const u8) !void {
+                    try self.app.writeTranscriptClassified(text, true, .welcome);
+                }
+
                 fn appendTurnCancellation(self: *Self, question: transcript_runtime.CancelQuestion) !void {
                     const line = try transcript_runtime.formatHistoricalTurnCancellation(self.app.alloc, question);
                     defer self.app.alloc.free(line);
@@ -6509,6 +6528,10 @@ pub fn Runtime(comptime App: type) type {
 
                 fn appendRaw(self: *Self, text: []const u8) !void {
                     _ = try self.projection.appendRawClassified(text, .unknown_raw);
+                }
+
+                fn appendWelcome(self: *Self, text: []const u8) !void {
+                    _ = try self.projection.appendRawClassified(text, .welcome);
                 }
 
                 fn appendTurnCancellation(self: *Self, question: transcript_runtime.CancelQuestion) !void {
@@ -7134,11 +7157,13 @@ pub fn Runtime(comptime App: type) type {
             return .{};
         }
 
-        /// Replays `history` to `sink` with the resume notice. A fork's notice
-        /// names the command that reopens its source, so it follows the
-        /// replay, where it stays in view however long the session is; the
-        /// other notices open it. Returns what `replayResumedHistoryToSink`
-        /// returns.
+        /// Replays `history` to `sink` with the resume notice. A session
+        /// resume opens with its notice. A fork's notice names the command
+        /// that reopens its source, so it follows the replay, where it stays
+        /// in view however long the session is. An upgrade relaunch opens
+        /// with the normal welcome header and closes with the update notice,
+        /// so it stays in view without scrolling up and does not repeat.
+        /// Returns what `replayResumedHistoryToSink` returns.
         fn replayWithResumeNotice(
             app: *App,
             agent: *AppAgent,
@@ -7152,9 +7177,25 @@ pub fn Runtime(comptime App: type) type {
             // not count as an existing title, or background title generation
             // would consider the session already named and never run.
             if (display.present) try setCachedSessionTitle(app, agent, display.title);
-            if (notice != .fork) try writeResumeNotice(app, sink, display, notice);
+            const notice_at_ms = io_mod.milliTimestamp();
+            switch (notice) {
+                .session => try writeResumeNotice(app, sink, display, notice),
+                .upgrade => {
+                    const welcome = try ui_render.welcomeMessage(app.alloc);
+                    defer app.alloc.free(welcome);
+                    try sink.appendWelcome(welcome);
+                },
+                .fork => {},
+            }
             const visit = try replayResumedHistoryToSink(app, agent, sink, history, labels);
-            if (notice == .fork) try writeResumeNotice(app, sink, display, notice);
+            switch (notice) {
+                .session => {},
+                .upgrade => {
+                    sink.setCreatedAtMs(notice_at_ms);
+                    try writeResumeNotice(app, sink, display, notice);
+                },
+                .fork => try writeResumeNotice(app, sink, display, notice),
+            }
             return visit;
         }
 
@@ -8399,8 +8440,8 @@ pub fn Runtime(comptime App: type) type {
         /// Ends the writable session in the user's hooks runtime before it closes. Every close goes through
         /// this or `finalizePersistenceWithResumeHandoff`, so each session ends once.
         fn endHookedSession(app: *App, agent: *AppAgent) void {
-            app_lifecycle.CloseTrace.begin("session_end_hooks");
-            if (comptime !host_target.is_wasm and @hasField(App, "user_hooks")) {
+            if (comptime experiment_build.included and !host_target.is_wasm and @hasField(App, "user_hooks")) {
+                app_lifecycle.CloseTrace.begin("session_end_hooks");
                 if (agent.session_persistence.v2) |v2| {
                     // A close while fx exits reports exit; any other close reports other.
                     const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;
@@ -8461,7 +8502,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(agent.session), "clearWebFetchArtifacts")) {
                 agent.session.clearWebFetchArtifacts();
             }
-            if (comptime @hasDecl(App, "flushMonitorRecordForSession")) {
+            if (comptime experiment_build.included and @hasDecl(App, "flushMonitorRecordForSession")) {
                 if (v2.saved()) {
                     app_lifecycle.CloseTrace.begin("monitor_flush");
                     app.flushMonitorRecordForSession(agent, v2.id());
@@ -13779,7 +13820,8 @@ test "upgrade resume restores active session with the installed version notice" 
         "hi\nI'll inspect it.\nI'll inspect it.\nThe historical server is no longer owned.\n",
         app.assistant_text.items,
     );
-    try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Run /help for commands") != null);
+    try std.testing.expectEqualSlices(transcript_runtime.RawEntryClass, &.{.welcome}, app.raw_transcript_classes.items);
     try std.testing.expectEqual(@as(u64, 0), app.agent().total_input_tokens);
     try std.testing.expectEqual(@as(u64, 0), app.agent().total_output_tokens);
     try std.testing.expectEqual(@as(u64, 0), app.agent().total_web_search_requests);
@@ -14442,6 +14484,131 @@ test "the resume and fork lines show a saved title as terminal-safe text" {
     try std.testing.expect(std.mem.findScalar(u8, sink.bodies.items, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, sink.bodies.items, 0x07) == null);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, sink.bodies.items, "InjectedTitle"));
+}
+
+test "upgrade resume shows the welcome header on top and the update notice at the bottom" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+
+    const display: session_display_metadata.DisplayMetadata = .{ .present = true, .title = @constCast("work session") };
+    const upgrade: ResumeNotice = .{ .upgrade = .{
+        .version = "0.0.20",
+        .channel = .dev,
+        .previous_revision = "1111111111111111111111111111111111111111",
+        .revision = "a828932183c90000000000000000000000000000",
+    } };
+    const historical_time_ms: i64 = 1_000;
+    const history = [_]types.HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("hello"), .sent_at_ms = historical_time_ms },
+            .assistant = @constCast("hi there"),
+            .execution = .{ .turn_summary = .{ .completed_at_ms = historical_time_ms + 500 } },
+        } },
+    };
+
+    var source_runtime: transcript_runtime.TranscriptRuntime = .{};
+    defer source_runtime.deinit(alloc);
+
+    // Resumed session with turns: normal welcome header opens the replay and
+    // the update notice closes it once with the upgrade's own timestamp.
+    {
+        const before_ms = io_mod.milliTimestamp();
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, before_ms, 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
+            .app = &app,
+            .projection = &projection,
+            .labels = &labels,
+            .agent = app.agent(),
+        };
+        _ = try Runtime(TestApp).replayWithResumeNotice(&app, app.agent(), &sink, &display, upgrade, &history, &labels);
+        const entries = projection.runtime.notebook.entries.items;
+        try std.testing.expect(entries.len >= 4);
+        try std.testing.expect(entries[0] == .raw_bytes);
+        try std.testing.expectEqual(transcript_runtime.RawEntryClass.welcome, entries[0].raw_bytes.class);
+        try std.testing.expect(std.mem.find(u8, entries[0].raw_bytes.bytes, "Run /help for commands") != null);
+        try std.testing.expect(entries[1] == .user_turn);
+        try std.testing.expect(entries[entries.len - 1] == .semantic_notice);
+        try std.testing.expect(std.mem.startsWith(u8, entries[entries.len - 1].semantic_notice.body, "fx has been updated to dev a828932183c9 (v0.0.20)"));
+        try std.testing.expect(entries[entries.len - 1].semantic_notice.created_at_ms >= before_ms);
+        var notice_count: usize = 0;
+        for (entries) |entry| {
+            if (entry == .semantic_notice) notice_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), notice_count);
+    }
+
+    // Resumed session with no visible turns: welcome header followed by one update notice.
+    {
+        const empty_visible = [_]types.HistoryTurn{.{ .compacted_summary = .{
+            .summary = @constCast("summary only"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+        } }};
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, io_mod.milliTimestamp(), 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
+            .app = &app,
+            .projection = &projection,
+            .labels = &labels,
+            .agent = app.agent(),
+        };
+        _ = try Runtime(TestApp).replayWithResumeNotice(&app, app.agent(), &sink, &display, upgrade, &empty_visible, &labels);
+        const entries = projection.runtime.notebook.entries.items;
+        try std.testing.expectEqual(@as(usize, 2), entries.len);
+        try std.testing.expect(entries[0] == .raw_bytes);
+        try std.testing.expectEqual(transcript_runtime.RawEntryClass.welcome, entries[0].raw_bytes.class);
+        try std.testing.expect(entries[1] == .semantic_notice);
+    }
+
+    // Ordinary session resume stays at the top only; fork stays at the bottom only.
+    {
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, io_mod.milliTimestamp(), 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
+            .app = &app,
+            .projection = &projection,
+            .labels = &labels,
+            .agent = app.agent(),
+        };
+        _ = try Runtime(TestApp).replayWithResumeNotice(&app, app.agent(), &sink, &display, .session, &history, &labels);
+        const entries = projection.runtime.notebook.entries.items;
+        try std.testing.expect(entries[0] == .semantic_notice);
+        try std.testing.expectEqualStrings("session resumed", entries[0].semantic_notice.topic);
+        try std.testing.expect(entries[entries.len - 1] != .semantic_notice);
+    }
+    {
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, io_mod.milliTimestamp(), 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){
+            .app = &app,
+            .projection = &projection,
+            .labels = &labels,
+            .agent = app.agent(),
+        };
+        _ = try Runtime(TestApp).replayWithResumeNotice(&app, app.agent(), &sink, &display, .{ .fork = "src-id" }, &history, &labels);
+        const entries = projection.runtime.notebook.entries.items;
+        try std.testing.expect(entries[0] == .user_turn);
+        try std.testing.expect(entries[entries.len - 2] == .semantic_notice);
+        try std.testing.expectEqualStrings("session forked", entries[entries.len - 2].semantic_notice.topic);
+        try std.testing.expectEqual(historical_time_ms + 500, entries[entries.len - 2].semantic_notice.created_at_ms);
+    }
 }
 
 test "the app's teardown ends the picker's open before the screen the open serves goes" {

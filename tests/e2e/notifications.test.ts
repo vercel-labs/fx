@@ -864,7 +864,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a monitor event plays no turn-end sound while any monitor runs, and the last monitor's last event does",
+  "an active monitor holds turn-end sound across start and intermediate events, plays once when it finishes, and the next turn still plays",
   async () => {
     // Each step of the command waits for a file the test writes, so each
     // event starts a turn of its own once the turn before it has ended.
@@ -881,18 +881,28 @@ test.skipIf(!tmuxAvailable())(
     }, async (session, trace, workspace) => {
       await session.sendText("RUN_USER watch");
       await session.waitForReplyAndTurnEnd("MAIN_WATCHING", TIMEOUT);
-      // The person's own turn ends with a sound, the monitor still running.
-      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 1);
+      // The active monitor keeps the run working: no early done status or turn-end sound.
+      await waitForTraceText(trace, (value) => traceLines(value, STATUS_WORKING).length >= 1);
+      expect(traceLines(trace(), STATUS_DONE)).toEqual([]);
+      expect(traceLines(trace(), TURN_END_SOUND)).toEqual([]);
       writeFileSync(join(workspace, "go1"), "");
       await session.waitForReplyAndTurnEnd("MAIN_SAW_TICK", TIMEOUT);
+      // Intermediate monitor event while the monitor still runs stays silent.
+      await waitForTraceText(trace, (value) => traceLines(value, MONITOR_CUE_DROPPED).length >= 1);
+      expect(traceLines(trace(), STATUS_DONE)).toEqual([]);
+      expect(traceLines(trace(), TURN_END_SOUND)).toEqual([]);
       writeFileSync(join(workspace, "go2"), "");
       await session.waitForReplyAndTurnEnd("MAIN_SAW_END", TIMEOUT);
-      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 2);
+      await waitForTraceText(trace, (value) =>
+        traceLines(value, STATUS_DONE).length >= 1 && traceLines(value, TURN_END_SOUND).length >= 1);
+      expect(traceLines(trace(), MONITOR_CUE_DROPPED)).toHaveLength(1);
+      expect(traceLines(trace(), TURN_END_SOUND)).toHaveLength(1);
       await session.waitForComposer(TIMEOUT);
       const final = await endOneMoreTurn(session, trace);
-      // The person's turn, the turn of the monitor's last event, and the turn
-      // after it: the event that came while the monitor ran stayed silent.
-      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(3);
+      // One cue when the monitor run finishes, plus one for the unrelated next turn.
+      expect(traceLines(final, MONITOR_CUE_DROPPED)).toHaveLength(1);
+      expect(traceLines(final, STATUS_DONE)).toHaveLength(2);
+      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(2);
     }, {
       settings: { experimental: { monitor: true } },
       env: { FX_TEST_MONITOR_GAP_MS: "100" },
@@ -904,7 +914,7 @@ test.skipIf(!tmuxAvailable())(
 const MONITOR_CUE_DROPPED = "turn-end cue dropped reason=monitor_running";
 
 test.skipIf(!tmuxAvailable())(
-  "a person's message that joins a monitor event's turn ends it with a turn-end sound while the monitor runs",
+  "a person's steering message joins a monitor event's turn without playing an early turn-end sound while the monitor runs",
   async () => {
     const command = "while [ ! -e go1 ]; do sleep 0.1; done; echo tick-1; while [ ! -e go2 ]; do sleep 0.1; done; exit 0";
     const tick = heldReply();
@@ -930,7 +940,9 @@ test.skipIf(!tmuxAvailable())(
     }, async (session, trace, workspace) => {
       await session.sendText("RUN_USER watch");
       await session.waitForReplyAndTurnEnd("MAIN_WATCHING", TIMEOUT);
-      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 1);
+      await waitForTraceText(trace, (value) => traceLines(value, STATUS_WORKING).length >= 1);
+      expect(traceLines(trace(), STATUS_DONE)).toEqual([]);
+      expect(traceLines(trace(), TURN_END_SOUND)).toEqual([]);
       writeFileSync(join(workspace, "go1"), "");
       await waitForTraceText(trace, () => tickAsked);
       // The person writes while the monitor event's turn waits for its reply.
@@ -942,14 +954,23 @@ test.skipIf(!tmuxAvailable())(
       // The message joined the monitor event's turn, not a turn of its own.
       expect(steeredBody).toContain("tick-1");
       expect(steeredBody).toContain("<user_steering>");
+      // Steering makes the turn non-monitor-only (not dropped), yet the live
+      // monitor still holds completion sound and settled status until it stops.
+      expect(traceLines(trace(), MONITOR_CUE_DROPPED)).toEqual([]);
+      expect(traceLines(trace(), STATUS_DONE)).toEqual([]);
+      expect(traceLines(trace(), TURN_END_SOUND)).toEqual([]);
       writeFileSync(join(workspace, "go2"), "");
       await session.waitForReplyAndTurnEnd("MAIN_SAW_END", TIMEOUT);
+      await waitForTraceText(trace, (value) =>
+        traceLines(value, STATUS_DONE).length >= 1 && traceLines(value, TURN_END_SOUND).length >= 1);
+      expect(traceLines(trace(), MONITOR_CUE_DROPPED)).toEqual([]);
+      expect(traceLines(trace(), TURN_END_SOUND)).toHaveLength(1);
       await session.waitForComposer(TIMEOUT);
       const final = await endOneMoreTurn(session, trace);
-      // The person's turn, the turn the person's message joined, the turn of
-      // the monitor's last event, and the turn after it.
+      // One merged cue when the monitor finishes, plus one for the unrelated next turn.
       expect(traceLines(final, MONITOR_CUE_DROPPED)).toEqual([]);
-      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(4);
+      expect(traceLines(final, STATUS_DONE)).toHaveLength(2);
+      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(2);
     }, {
       settings: { experimental: { monitor: true } },
       env: { FX_TEST_MONITOR_GAP_MS: "100", FX_TRACE_SCOPES: "notifications,program_status,worker" },
@@ -959,7 +980,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a monitor event's turn that a person's message joined still plays its turn-end sound after a hard stop and resume",
+  "a steered monitor event turn resumed after a hard stop holds turn-end sound while its new monitor runs, then plays once when that monitor finishes",
   async () => {
     // Each wait is bounded, since a SIGKILL leaves the first monitor's command running.
     const waitFor = (file: string) => `i=0; while [ ! -e ${file} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done`;
@@ -975,6 +996,7 @@ test.skipIf(!tmuxAvailable())(
     const gateway = startDynamicFakeGateway(async (body) => {
       const latest = latestUserText(body);
       if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
+      if (latest.includes("exited with code 0")) return sseText(`main_resumed_end_${body.length}`, "MAIN_RESUMED_WATCH_END");
       if (body.includes('"resumed_watch"')) return sseText(`main_resumed_${body.length}`, "MAIN_RESUMED_DONE");
       if (body.includes("USER_STEER")) {
         if (!resumed) {
@@ -1015,6 +1037,8 @@ test.skipIf(!tmuxAvailable())(
       const firstTrace = readTrace(firstTracePath);
       await session.sendText("RUN_USER watch");
       await session.waitForReplyAndTurnEnd("MAIN_WATCHING", TIMEOUT);
+      expect(traceLines(firstTrace(), TURN_END_SOUND)).toEqual([]);
+      expect(traceLines(firstTrace(), STATUS_DONE)).toEqual([]);
       writeFileSync(join(fixture.workspace, "go1"), "");
       await waitForTraceText(firstTrace, () => tickAsked);
       await session.sendText("USER_STEER what does the tick mean?");
@@ -1025,6 +1049,9 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
       await session.kill();
 
+      // A reopen restarts saved monitors; this test covers only the monitor
+      // the resumed turn starts, so the crashed one's record goes.
+      rmSync(join(fixture.home, ".fx", "monitors"), { recursive: true, force: true });
       resumed = true;
       writeFileSync(stderrPath, "");
       session = await TmuxSession.create({
@@ -1035,11 +1062,25 @@ test.skipIf(!tmuxAvailable())(
       // The resumed turn answers the monitor's event and the person's message.
       expect(resumedBody).toContain("tick-1");
       expect(resumedBody).toContain("USER_STEER");
+      // The resumed turn started a live monitor, so completion sound and settled
+      // status stay held until that monitor finishes.
+      await waitForTraceText(resumedTrace, (value) => traceLines(value, STATUS_WORKING).length >= 1);
+      expect(traceLines(resumedTrace(), MONITOR_CUE_DROPPED)).toEqual([]);
+      expect(traceLines(resumedTrace(), STATUS_DONE)).toEqual([]);
+      expect(traceLines(resumedTrace(), TURN_END_SOUND)).toEqual([]);
+
+      writeFileSync(join(fixture.workspace, "go3"), "");
+      await session.waitForReplyAndTurnEnd("MAIN_RESUMED_WATCH_END", TIMEOUT);
+      await waitForTraceText(resumedTrace, (value) =>
+        traceLines(value, STATUS_DONE).length >= 1 && traceLines(value, TURN_END_SOUND).length >= 1);
+      expect(traceLines(resumedTrace(), MONITOR_CUE_DROPPED)).toEqual([]);
+      expect(traceLines(resumedTrace(), TURN_END_SOUND)).toHaveLength(1);
+
       await session.waitForComposer(TIMEOUT);
       const final = await endOneMoreTurn(session, resumedTrace);
-      // The resumed turn ended while its new monitor ran, and the person's
-      // message makes it theirs; then the turn after it.
+      // One cue when the resumed run's monitor finishes, then one for the unrelated next turn.
       expect(traceLines(final, MONITOR_CUE_DROPPED)).toEqual([]);
+      expect(traceLines(final, STATUS_DONE)).toHaveLength(2);
       expect(traceLines(final, TURN_END_SOUND)).toHaveLength(2);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
@@ -1053,7 +1094,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a monitor that ends while another runs ends its turn without a turn-end sound, and the last one's turn plays one",
+  "a monitor that ends while another runs holds turn-end sound until the last monitor finishes, and the next turn still plays",
   async () => {
     const alpha = "while [ ! -e go-alpha ]; do sleep 0.1; done; exit 3";
     const beta = "while [ ! -e go-beta ]; do sleep 0.1; done; exit 0";
@@ -1072,22 +1113,76 @@ test.skipIf(!tmuxAvailable())(
     }, async (session, trace, workspace) => {
       await session.sendText("RUN_USER watch");
       await session.waitForReplyAndTurnEnd("MAIN_WATCHING", TIMEOUT);
-      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 1);
+      await waitForTraceText(trace, (value) => traceLines(value, STATUS_WORKING).length >= 1);
+      expect(traceLines(trace(), STATUS_DONE)).toEqual([]);
+      expect(traceLines(trace(), TURN_END_SOUND)).toEqual([]);
       writeFileSync(join(workspace, "go-alpha"), "");
       await session.waitForReplyAndTurnEnd("MAIN_SAW_ALPHA_END", TIMEOUT);
-      // Beta still runs, so alpha's last event ends its turn without a sound.
+      // Beta still runs, so alpha's last event ends its turn without a sound or settled status.
       await waitForTraceText(trace, (value) => traceLines(value, MONITOR_CUE_DROPPED).length >= 1);
+      expect(traceLines(trace(), STATUS_DONE)).toEqual([]);
+      expect(traceLines(trace(), TURN_END_SOUND)).toEqual([]);
       writeFileSync(join(workspace, "go-beta"), "");
       await session.waitForReplyAndTurnEnd("MAIN_SAW_BETA_END", TIMEOUT);
-      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 2);
+      await waitForTraceText(trace, (value) =>
+        traceLines(value, STATUS_DONE).length >= 1 && traceLines(value, TURN_END_SOUND).length >= 1);
+      expect(traceLines(trace(), MONITOR_CUE_DROPPED)).toHaveLength(1);
+      expect(traceLines(trace(), TURN_END_SOUND)).toHaveLength(1);
       await session.waitForComposer(TIMEOUT);
       const final = await endOneMoreTurn(session, trace);
-      // The person's turn, the turn of beta's last event, and the turn after it.
+      // One cue when all monitors finish, plus one for the unrelated next turn.
       expect(traceLines(final, MONITOR_CUE_DROPPED)).toHaveLength(1);
-      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(3);
+      expect(traceLines(final, STATUS_DONE)).toHaveLength(2);
+      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(2);
     }, {
       settings: { experimental: { monitor: true } },
       env: { FX_TEST_MONITOR_GAP_MS: "100" },
+    });
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a reminder-only monitor still plays turn-end sound on start, on reminder firing, and on the next turn",
+  async () => {
+    await withSubagentRun((body) => {
+      const latest = latestUserText(body);
+      if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
+      if (latest.includes("REMINDER_PING")) return sseText(`main_ping_${body.length}`, "MAIN_SAW_REMINDER");
+      if (!body.includes('"main_reminder"')) {
+        return sseToolCalls([{
+          id: "main_reminder",
+          tool: "monitor",
+          input: { action: "start", every: "1d", prompt: "REMINDER_PING", label: "daily" },
+        }]);
+      }
+      return sseText(`main_rem_set_${body.length}`, "MAIN_REMINDER_SET");
+    }, async (session, trace) => {
+      await session.sendText("RUN_USER remind");
+      await session.waitForReplyAndTurnEnd("MAIN_REMINDER_SET", TIMEOUT);
+      // Reminder alone never holds turn-end sound or settled status.
+      await waitForTraceText(trace, (value) =>
+        traceLines(value, STATUS_DONE).length >= 1 && traceLines(value, TURN_END_SOUND).length >= 1);
+      expect(traceLines(trace(), MONITOR_CUE_DROPPED)).toEqual([]);
+      expect(traceLines(trace(), TURN_END_SOUND)).toHaveLength(1);
+
+      // A reminder firing while the reminder stays active still plays its turn-end sound.
+      await session.waitForReplyAndTurnEnd("MAIN_SAW_REMINDER", TIMEOUT);
+      await waitForTraceText(trace, (value) =>
+        traceLines(value, STATUS_DONE).length >= 2 && traceLines(value, TURN_END_SOUND).length >= 2);
+      expect(traceLines(trace(), MONITOR_CUE_DROPPED)).toEqual([]);
+      expect(traceLines(trace(), TURN_END_SOUND)).toHaveLength(2);
+
+      await session.sendText("/monitor stop mon-1");
+      await session.waitForText("Monitor mon-1 stopped.", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const final = await endOneMoreTurn(session, trace);
+      expect(traceLines(final, MONITOR_CUE_DROPPED)).toEqual([]);
+      expect(traceLines(final, STATUS_DONE)).toHaveLength(3);
+      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(3);
+    }, {
+      settings: { experimental: { monitor: true } },
+      env: { FX_TEST_MONITOR_EVERY_MS: "4000" },
     });
   },
   TIMEOUT * 4,

@@ -907,6 +907,17 @@ test "a host's exit that finishes in time saves and stops itself and is never cu
     try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
 }
 
+test "resetForTest waits for a pending close before clearing the host's finish" {
+    resetAll();
+    defer resetAll();
+    try std.testing.expect(start(TestFinish.finish));
+    beginExit(TestExitFinish.finish);
+    handler(.INT);
+    resetForTest();
+    try std.testing.expectEqual(@as(u32, 1), TestExitFinish.calls.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
+}
+
 test "a close signal while the host's exit runs its own save and stop changes nothing" {
     resetAll();
     defer resetAll();
