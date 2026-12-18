@@ -7382,6 +7382,79 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
     );
   }
 
+  for (const mode of ["approve", "ignore"] as const) {
+    test(
+      `a parent that leaves a subagent approval unanswered gets reminders and then ${mode === "approve" ? "approves it" : "auto-denies it"}`,
+      async () => {
+        const file = `spike-nudge-${mode}.txt`;
+        let childCalls = 0;
+        let childSawDenial = false;
+        let initialNotes = 0;
+        let reminders = 0;
+        let sawFinalWarning = false;
+        const badgeChecked = held();
+        await withFx((body) => {
+          if (!SPIKE_MAIN(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return toolCall("child_write", "write_file", { path: file, content: "SPIKE_NUDGE\n" });
+            childSawDenial = body.includes("execution-denied") || body.includes("did not answer");
+            return text("child_done", "SPIKE_CHILD_DONE");
+          }
+          const latest = latestUserText(body);
+          if (latest.includes("I still wait for your approval to run") && !body.includes('"main_nudge_approve"')) {
+            reminders += 1;
+            if (latest.includes("deny this request automatically")) sawFinalWarning = true;
+            if (mode === "approve") {
+              return toolCall("main_nudge_approve", "subagent", { action: "approve", agent: "writer" });
+            }
+            if (reminders === 2) {
+              return badgeChecked.promise.then(() => text(`main_ignored_r${reminders}`, `SPIKE_IGNORED_R${reminders}`));
+            }
+            return text(`main_ignored_r${reminders}`, `SPIKE_IGNORED_R${reminders}`);
+          }
+          if (latest.includes(SPIKE_NOTE) && !body.includes("SPIKE_IGNORED_ONCE")) {
+            initialNotes += 1;
+            return text("main_ignored_once", "SPIKE_IGNORED_ONCE");
+          }
+          if (!body.includes('"main_start"')) {
+            return toolCall("main_start", "subagent", {
+              request: { action: "message", agent: "writer", message: "SPIKE_TASK", profile: "writer" },
+            });
+          }
+          return text("main_done", "SPIKE_MAIN_DONE");
+        }, async (session, { workspace }) => {
+          await session.sendText("SPIKE_USER_nudge");
+          if (mode === "approve") {
+            await until("the approved write", () => existsSync(join(workspace, file)));
+            expect(readFileSync(join(workspace, file), "utf8")).toBe("SPIKE_NUDGE\n");
+            expect(initialNotes).toBe(1);
+            expect(reminders).toBe(1);
+            expect(await session.capturePane()).not.toContain("Subagent writer needs permission");
+          } else {
+            try {
+              await session.waitForText("SPIKE_IGNORED_R1", 30_000);
+              const pane = await session.waitForText("writer needs approval", 30_000);
+              expect(pane).not.toContain("Subagent writer needs permission");
+              await session.sendKeys("C-x");
+              const list = await session.waitForText(LIST_HINT, 10_000);
+              expect(list).toMatch(/^ {2}\u2514 writer .*needs approval/m);
+              await session.sendKeys("Escape");
+            } finally {
+              badgeChecked.release();
+            }
+            await until("child auto-denied after final reminder", () => childCalls >= 2);
+            expect(childSawDenial).toBe(true);
+            expect(existsSync(join(workspace, file))).toBe(false);
+            expect(initialNotes).toBe(1);
+            expect(reminders).toBe(3);
+            expect(sawFinalWarning).toBe(true);
+          }
+        }, writeSpikeWriter, false, mode === "ignore" ? { FX_TEST_APPROVAL_REMINDER_MS: "50" } : {});
+      },
+      TIMEOUT,
+    );
+  }
+
   // A subagent's safety review that gives no decision goes to main like any
   // approval. Main's approve runs the call through main's own check, whose
   // review gives none either, so the person sees one prompt on main's screen

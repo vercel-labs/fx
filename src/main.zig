@@ -2155,7 +2155,9 @@ const App = struct {
     pub fn loopPollTimeoutMs(ctx: *anyopaque, default_timeout_ms: i32) i32 {
         const self: *App = @ptrCast(@alignCast(ctx));
         if (comptime !host_target.is_wasm) {
-            return self.armedPollTimeout(loop_timeout.timeoutMs(self.loopTimeoutFacts()));
+            const base = loop_timeout.timeoutMs(self.loopTimeoutFacts());
+            const timeout = if (AgentsAppRuntime.approvalReminderWakeMs(self, io_mod.milliTimestamp())) |wake_ms| @min(base, wake_ms) else base;
+            return self.armedPollTimeout(timeout);
         }
         return if (self.pacer.hasPending()) default_timeout_ms else loop_timeout.idle_wasm_ms;
     }

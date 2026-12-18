@@ -187,6 +187,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_APPROVAL_REMINDER_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_APPROVAL_SCREEN_FAIL": {
       "job": "test",
       "stability": "internal"
