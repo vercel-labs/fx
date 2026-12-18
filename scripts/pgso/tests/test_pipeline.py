@@ -2272,11 +2272,14 @@ print('{{}}')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertIn("opt-size", lines[0].split())
-        self.assertIn(str(self.paths.startup_exempt), lines[0].split())
-        self.assertTrue(lines[1].startswith("opt "))
+        self.assertTrue(lines[0].startswith("opt "))
+        self.assertIn(str(self.paths.bitcode), lines[0].split())
+        opt_size_lines = [line for line in lines if "opt-size" in line.split()]
+        self.assertEqual(1, len(opt_size_lines))
+        self.assertIn(str(self.paths.startup_exempt), opt_size_lines[0].split())
+        self.assertIn(str(self.paths.profile_use_base_bitcode), opt_size_lines[0].split())
         staged = self.paths.candidate / f"{self.paths.binary_name}.opt-size.bc"
-        self.assertIn(str(staged), lines[1].split())
+        self.assertIn(str(staged), opt_size_lines[0].split())
         self.assertFalse(staged.exists())
         self.assertEqual(b"BC\xc0\xdesame bitcode", self.paths.bitcode.read_bytes())
         no_outline_lines = [line for line in lines if "no-outline" in line.split()]
@@ -2305,13 +2308,58 @@ print('{{}}')""",
         self.assertFalse(any("opt-size" in line for line in mac_lines))
         self.assertFalse(any("no-outline" in line for line in mac_lines))
 
+    def test_apply_profile_keeps_profile_use_input_unmodified_and_marks_opt_size_after_profile_use(self) -> None:
+        from scripts.pgso import pipeline
+
+        actions = self.root / "optsize-order-actions.log"
+        toolchain = self.profile_use_toolchain(actions)
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+        self.paths.startup_exempt.write_text("startup.cold\n")
+        self.paths.startup_order.write_text("startup.shared\n")
+        recorded_no_outline: list[str] = []
+        real_run = pipeline.run_checked
+
+        def capture_no_outline(argv, **kwargs):
+            if "no-outline" in argv:
+                fn_list = pathlib.Path(argv[argv.index("--functions") + 1])
+                recorded_no_outline.extend(fn_list.read_text(encoding="utf-8").splitlines())
+            return real_run(argv, **kwargs)
+
+        with (
+            mock.patch.object(
+                pipeline,
+                "_refine_cold_pre_minsize",
+                return_value=("hot.fn", "startup.cold"),
+            ) as refine,
+            mock.patch.object(pipeline, "run_checked", side_effect=capture_no_outline),
+        ):
+            apply_profile(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+                opt_size_functions=self.paths.startup_exempt,
+                no_outline_functions=self.paths.startup_order,
+            )
+
+        lines = actions.read_text().splitlines()
+        self.assertTrue(lines[0].startswith("opt "), f"expected profile-use first, got: {lines[:3]}")
+        self.assertIn(str(self.paths.bitcode), lines[0].split())
+        self.assertEqual(self.paths.bitcode, refine.call_args.kwargs["seed_input"])
+        opt_size_idx = next(i for i, line in enumerate(lines) if "opt-size" in line.split())
+        no_outline_idx = next(i for i, line in enumerate(lines) if "no-outline" in line.split())
+        self.assertGreater(opt_size_idx, 0)
+        self.assertLess(opt_size_idx, no_outline_idx)
+        self.assertIn(str(self.paths.profile_use_base_bitcode), lines[opt_size_idx].split())
+        self.assertEqual(["hot.fn", "startup.shared"], recorded_no_outline)
+
     def test_apply_profile_names_a_staged_opt_size_module_it_cannot_remove(self) -> None:
         # staged_opt_size.exists() is False on Python 3.14 for a path it cannot
-        # check, so the module would be left with no word. An unlink that
-        # fails is named and does not replace the profile-use error when there
-        # is one.
+        # check, so the module would be left with no word. When moving the
+        # staged opt-size module onto profile_use_base_bitcode fails, a refused
+        # cleanup is noted on the move error rather than replacing it.
         from scripts.pgso import pipeline
-        from scripts.pgso.tests.test_unreadable_paths import denied, unsearchable_on_3_14
+        from scripts.pgso.tests.test_unreadable_paths import denied
 
         toolchain = self.profile_use_toolchain(self.root / "optsize-remove-actions.log")
         self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
@@ -2327,25 +2375,24 @@ print('{{}}')""",
                 opt_size_functions=self.paths.startup_exempt,
             )
 
-        with self.subTest(case="a refused removal"):
-            with denied("unlink", staged), self.assertRaises(PgsoError) as raised:
+        with self.subTest(case="a failed move and a refused removal"):
+            failed_move = mock.patch.object(pipeline, "move_file", side_effect=PgsoError("move failed"))
+            with failed_move, denied("unlink", staged), self.assertRaises(PgsoError) as raised:
                 apply()
-            self.assertEqual(f"could not remove staged opt-size bitcode: {staged}: Permission denied", str(raised.exception))
-            self.assertTrue(staged.exists())
-        with self.subTest(case="a path 3.14 cannot check"):
-            with unsearchable_on_3_14(staged):
-                apply()
-            self.assertFalse(staged.exists())
-        failed = mock.patch.object(pipeline, "check_profile_use_stderr", side_effect=PgsoError("profile use failed"))
-        with self.subTest(case="a failed profile use and a refused removal"):
-            with failed, denied("unlink", staged), self.assertRaises(PgsoError) as raised:
-                apply()
-            self.assertEqual("profile use failed", str(raised.exception))
+            self.assertEqual("move failed", str(raised.exception))
             self.assertEqual([f"the staged opt-size bitcode {staged} could not be removed"], raised.exception.__notes__)
             self.assertTrue(staged.exists())
-        with self.subTest(case="a failed profile use"):
-            failed_again = mock.patch.object(pipeline, "check_profile_use_stderr", side_effect=PgsoError("profile use failed"))
-            with failed_again, self.assertRaises(PgsoError) as raised:
+        staged.unlink(missing_ok=True)
+        with self.subTest(case="a failed move"):
+            failed_move = mock.patch.object(pipeline, "move_file", side_effect=PgsoError("move failed"))
+            with failed_move, self.assertRaises(PgsoError) as raised:
+                apply()
+            self.assertEqual("move failed", str(raised.exception))
+            self.assertFalse(hasattr(raised.exception, "__notes__"))
+            self.assertFalse(staged.exists())
+        with self.subTest(case="a failed profile use does not create staged opt-size"):
+            failed_use = mock.patch.object(pipeline, "check_profile_use_stderr", side_effect=PgsoError("profile use failed"))
+            with failed_use, self.assertRaises(PgsoError) as raised:
                 apply()
             self.assertEqual("profile use failed", str(raised.exception))
             self.assertFalse(hasattr(raised.exception, "__notes__"))

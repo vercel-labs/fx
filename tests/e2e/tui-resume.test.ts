@@ -60,7 +60,7 @@ import { writtenBytes, writtenBytesAfterExit, writtenBytesHolding, writtenBytesT
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, writeListedSessions } from "./saved-sessions";
-import { endedLogLines, parseCompleteJsonlLines, rebuildLog } from "./saved-sessions";
+import { endedLogLines, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog } from "./saved-sessions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
 
@@ -19544,7 +19544,8 @@ function unfinishedRootTurns(home: string): string[] {
   const found: string[] = [];
   if (!existsSync(storeRoot(home))) return found;
   for (const id of rootSessionIds(home)) {
-    const lines = endedLogLines(home, id) as any[];
+    // A turn that gave its prompt back is dropped as superseded, and ended.
+    const lines = parseEndedJsonlLines(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")) as any[];
     const started = lines.filter((line) => line.kind === "turn_started").length;
     const ended = lines.filter((line) => line.kind === "turn_committed" || line.kind === "turn_interrupted").length;
     if (started > ended) found.push("open");
@@ -19573,6 +19574,9 @@ const endedTurnCases: Array<{
   fail: () => Response;
   /// Drives fx from the failure to a turn that has ended, composer empty.
   end: (session: TmuxSession, prompt: string) => Promise<void>;
+  /// No model answered, so the prompt went back to the composer and left
+  /// the conversation with its turn.
+  givesBack?: boolean;
 }> = [
   {
     name: "a refused AI Gateway key",
@@ -19595,6 +19599,7 @@ const endedTurnCases: Array<{
   {
     name: "a model switch from the out-of-credits card",
     fail: creditsGone,
+    givesBack: true,
     end: async (session, prompt) => {
       await pickCardRow(session, "Switch to another model");
       await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), TIMEOUT);
@@ -19607,6 +19612,7 @@ const endedTurnCases: Array<{
   },
   {
     name: "a reply that fails with no text",
+    givesBack: true,
     fail: () => fakeGatewaySse([
       { type: "error", error: { code: "invalid_request_error", message: "bad input" } },
       { type: "finish", finishReason: { unified: "error" } },
@@ -19664,11 +19670,14 @@ for (const scenario of endedTurnCases) {
         await continued.session.sendText("Say hello again");
         await continued.session.waitForText("FRESH_ANSWER", TIMEOUT);
         const scrollback = await continued.session.captureFullScrollback();
-        expect(scrollback).toContain(prompt);
+        // A given-back prompt the person cleared is gone: the resume shows
+        // no copy of it, and no request carries it.
+        expect(scrollback.includes(prompt)).toBe(!scenario.givesBack);
         expect(scrollback).not.toContain("Resuming the interrupted request");
         const sent = gateway.requests.slice(before).map((request) => request.body).filter((body) => !body.includes("Generate a short title"));
         expect(sent.length).toBeGreaterThan(0);
         expect(sent.filter((body) => !body.includes("Say hello again"))).toEqual([]);
+        if (scenario.givesBack) expect(sent.filter((body) => body.includes(prompt))).toEqual([]);
         expect(readFileSync(continued.stderrPath, "utf8")).toBe("");
       } finally {
         for (const session of sessions) await session.kill();

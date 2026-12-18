@@ -161,7 +161,7 @@ pub fn ensure(ctx: *Context) Outcome(Session) {
 
 /// Runs one command as the session step `kind`. The plan in `attempt.zig` decides whether a 404 or
 /// 410 recovers the session and runs the command again.
-pub fn runCommand(ctx: *Context, session: *Session, command: Command, kind: attempt.Step) Outcome(Output) {
+fn runCommand(ctx: *Context, session: *Session, command: Command, kind: attempt.Step) Outcome(Output) {
     return settle(Output, ctx, runCommandInner(ctx, session, command, kind));
 }
 

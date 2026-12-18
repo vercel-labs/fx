@@ -106,7 +106,7 @@ const max_oauth_pending_revocations_bytes: usize = 256 * 1024;
 /// How long one Keychain call may take, in milliseconds; leased locks held
 /// across Keychain calls allow each call this much (`shared/leased_lock.zig`).
 pub const keychain_call_ms: i64 = 10_000;
-pub const keychain_process_timeout: std.Io.Timeout = .{
+const keychain_process_timeout: std.Io.Timeout = .{
     .duration = .{
         .raw = .{ .nanoseconds = keychain_call_ms * std.time.ns_per_ms },
         .clock = .awake,
@@ -124,7 +124,7 @@ pub const max_prompt_value_bytes: usize = 128;
 pub const max_stored_key_bytes: usize = 8 * 1024;
 /// Largest stdout accepted from `security find-generic-password -w`: the
 /// largest stored value plus its trailing newline.
-pub const max_key_reply_bytes: usize = max_stored_key_bytes + 2;
+const max_key_reply_bytes: usize = max_stored_key_bytes + 2;
 const max_key_stderr_bytes: usize = 4 * 1024;
 
 pub const Error = error{

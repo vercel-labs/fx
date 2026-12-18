@@ -1115,7 +1115,7 @@ pub const older_fx_changed_login_cli_message = older_fx_changed_login_message ++
 pub const older_fx_changed_login_interactive_message = older_fx_changed_login_message ++ "\npress enter to sign in. Your prompt is saved.";
 /// The issuer did not answer fx's check of the fx login's account, which
 /// spends no refresh token (`error.UserInfoUnavailable`).
-pub const account_check_unavailable_message = "fx login could not check the account: the sign-in service did not answer.";
+const account_check_unavailable_message = "fx login could not check the account: the sign-in service did not answer.";
 pub const account_check_unavailable_cli_message = account_check_unavailable_message ++ " Try again.";
 pub const account_check_unavailable_interactive_message = account_check_unavailable_message ++ "\npress enter to retry. Your prompt is saved.";
 /// A model pick stopped its turn: fx could not prove a login read since the

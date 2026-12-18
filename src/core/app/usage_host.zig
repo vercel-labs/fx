@@ -196,7 +196,7 @@ fn fromParts(
 
 /// What fx found signed in for each built-in provider. Owns the credentials;
 /// free it with `deinit`.
-pub const SignIns = struct {
+const SignIns = struct {
     found: std.EnumArray(usage.Provider, Found) = .initFill(.not_connected),
     labels: std.EnumArray(usage.Provider, LabelBuffer) = undefined,
 

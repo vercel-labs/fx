@@ -11731,7 +11731,7 @@ test "after the first instance closes, any other event left in its slot is dropp
     // Only cues reach a closed first instance's queue today; these two
     // stand in for anything else that would.
     const gpa = std.heap.c_allocator;
-    try app.main_agent.worker.pushEvent(gpa, .{ .restore_failed_prompt = @constCast("closed prompt") });
+    try app.main_agent.worker.pushEvent(gpa, .{ .prompt_given_back = .{ .text = @constCast("closed prompt") } });
     try app.main_agent.worker.pushEvent(gpa, .{ .notification = .{ .kind = .turn_end } });
     try app.main_agent.worker.pushEvent(gpa, .{ .append_agent_message = @constCast("closed message") });
     try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
@@ -11747,7 +11747,7 @@ test "after the first instance closes, any other event left in its slot is dropp
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=closed_first_event_dropped"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=closed_first_event_dropped count=2 kinds=append_agent_message,restore_failed_prompt reason=first_instance_closed"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "event=closed_first_event_dropped count=2 kinds=append_agent_message,prompt_given_back reason=first_instance_closed"));
 }
 
 test "closing the first instance while its interrupted-turn hint waits drops the hint with one trace line" {
@@ -12291,7 +12291,7 @@ test "a hidden main agent with only a due tail is visited and its tail lands in 
     try std.testing.expectEqual(@as(usize, 0), child.screen.transcript.assistant_tail.items.len);
 }
 
-test "a hidden agent's failed prompt goes back to its own draft, and the screen's composer and menus stay" {
+test "a hidden agent's given-back prompt goes back to its own draft, and the screen's composer and menus stay" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -12306,18 +12306,18 @@ test "a hidden agent's failed prompt goes back to its own draft, and the screen'
     defer app.agent_on_screen = null;
     app.input_runtime.help_menu.open();
 
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("main failed prompt") });
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("main failed prompt") } });
     try App.tickAgentInContext({}, &app, &app.main_agent);
 
     try std.testing.expect(app.input_runtime.help_menu.active);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("main failed prompt", app.main_screen.draft.edit.input.items);
 
-    // A draft main already keeps stays as it is.
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("second failed prompt") });
+    // A draft main already keeps stays, and the next prompt follows it.
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("second failed prompt") } });
     try App.tickAgentInContext({}, &app, &app.main_agent);
 
-    try std.testing.expectEqualStrings("main failed prompt", app.main_screen.draft.edit.input.items);
+    try std.testing.expectEqualStrings("main failed prompt\n\nsecond failed prompt", app.main_screen.draft.edit.input.items);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
@@ -12325,7 +12325,7 @@ test "a hidden agent's failed prompt goes back to its own draft, and the screen'
 /// main's composer holds what the failure left in its kept draft.
 fn failPromptWhileMainIsHidden(app: *App, viewer: *app_agents_runtime.ChildAgent, prompt: []const u8) !void {
     try App.AgentsAppRuntime.show(app, viewer);
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast(prompt) });
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast(prompt) } });
     try App.AgentsAppRuntime.tickChildren(app, {}, App.tickAgentInContext);
     try App.AgentsAppRuntime.show(app, null);
 }
@@ -12379,7 +12379,7 @@ test "down after a hidden agent's failed prompt comes back keeps the prompt when
     try std.testing.expectEqualStrings("main failed prompt", app.input_runtime.edit_state.input.items);
 }
 
-test "a hidden agent's failed prompt leaves a draft its history browsing set aside" {
+test "a hidden agent's given-back prompt follows a draft its history browsing set aside" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -12402,12 +12402,12 @@ test "a hidden agent's failed prompt leaves a draft its history browsing set asi
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
     try input_completion_runtime.CompletionRuntime(App).navigatePromptHistory(&app, &app.main_agent, 1);
-    try std.testing.expectEqualStrings("kept draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("kept draft\n\nmain failed prompt", app.input_runtime.edit_state.input.items);
 }
 
 /// Fails `prompt` on main while main is on screen.
 fn failPromptOnScreen(app: *App, prompt: []const u8) !void {
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast(prompt) });
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast(prompt) } });
     try App.tickAgentInContext({}, app, &app.main_agent);
 }
 
@@ -12441,7 +12441,7 @@ test "down after main's failed prompt comes back on screen keeps the prompt when
     try std.testing.expectEqualStrings("main failed prompt", app.input_runtime.edit_state.input.items);
 }
 
-test "main's failed prompt on screen leaves a draft its history browsing set aside and traces only its size" {
+test "main's given-back prompt on screen follows a draft its history browsing set aside and traces only its size" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12467,19 +12467,20 @@ test "main's failed prompt on screen leaves a draft its history browsing set asi
     try input_completion_runtime.CompletionRuntime(App).navigatePromptHistory(&app, &app.main_agent, -1);
     try app.input_runtime.textReplacementState().replace(alloc, "");
 
+    // Browsing ends as Down past the newest entry ends it, and the prompt follows the draft.
     try failPromptOnScreen(&app, "main failed prompt");
-    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("kept draft\n\nmain failed prompt", app.input_runtime.edit_state.input.items);
 
     try input_completion_runtime.CompletionRuntime(App).navigatePromptHistory(&app, &app.main_agent, 1);
-    try std.testing.expectEqualStrings("kept draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("kept draft\n\nmain failed prompt", app.input_runtime.edit_state.input.items);
 
     const trace = try readClosedTrace(alloc, trace_path);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes=18") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=given_back_prompt_appended prompt_bytes=18 draft_bytes=10") != null);
     try std.testing.expect(std.mem.find(u8, trace, "main failed prompt") == null);
 }
 
-test "main's failed prompt over /usage leaves a draft its history browsing set aside for Down" {
+test "main's given-back prompt over /usage follows a draft its history browsing set aside" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -12498,10 +12499,10 @@ test "main's failed prompt over /usage leaves a draft its history browsing set a
 
     try failPromptOnScreen(&app, "main failed prompt");
     try std.testing.expect(!app.input_runtime.usage_menu.active);
-    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("kept draft\n\nmain failed prompt", app.input_runtime.edit_state.input.items);
 
     try input_completion_runtime.CompletionRuntime(App).navigatePromptHistory(&app, &app.main_agent, 1);
-    try std.testing.expectEqualStrings("kept draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("kept draft\n\nmain failed prompt", app.input_runtime.edit_state.input.items);
 }
 
 test "main's failed prompt on screen drops a separator left pending from before" {
@@ -12520,7 +12521,7 @@ test "main's failed prompt on screen drops a separator left pending from before"
     try std.testing.expect(app.input_runtime.entities.pending_auto_separator == null);
 }
 
-test "a failed prompt for a hidden agent with no kept draft traces only its size" {
+test "a given-back prompt for a hidden agent with no kept draft traces only its size" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12545,13 +12546,13 @@ test "a failed prompt for a hidden agent with no kept draft traces only its size
     const listed = app.child_agents;
     app.child_agents = .empty;
     defer app.child_agents = listed;
-    try unlisted.agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("lost failed prompt") });
+    try unlisted.agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("lost failed prompt") } });
     try App.tickAgentInContext({}, &app, &unlisted.agent);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     const trace = try readClosedTrace(alloc, trace_path);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=no_hidden_draft prompt_bytes=18") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=given_back_prompt_not_placed reason=no_hidden_draft prompt_bytes=18") != null);
     try std.testing.expect(std.mem.find(u8, trace, "lost failed prompt") == null);
 }
 
@@ -15393,14 +15394,66 @@ const DraftTestLab = struct {
         const text = kept orelse return;
         var dir = try self.openDraftFolder(app);
         defer dir.close();
-        try draft_file.store(app.alloc, io_mod.getIo(), &dir, text, App.input_limits.composer_bytes, io_mod.milliTimestamp());
+        try draft_file.store(app.alloc, io_mod.getIo(), &dir, .{ .text = text }, App.input_limits.composer_bytes, io_mod.milliTimestamp());
     }
 
     /// Ends main's draft saver, waiting for its task, and closes the session.
     fn stop(_: *DraftTestLab, app: *App) void {
+        app.main_agent.session_persistence.held_inputs.deinit(app.main_agent.session_persistence.draft.alloc);
         app.main_agent.session_persistence.draft.deinit();
+        app.main_agent.session_persistence.pending_input_restore.deinit();
         if (app.main_agent.session_persistence.v2) |session| session.close();
         app.main_agent.session_persistence.v2 = null;
+    }
+
+    /// Ends the session as a crash would leave it, with no exit write, and
+    /// opens it again in an empty box: the draft opens, and the log's unsent
+    /// inputs restore.
+    fn reopen(self: *DraftTestLab, app: *App) !void {
+        const alloc = app.alloc;
+        const persistence = &app.main_agent.session_persistence;
+        const sid = try alloc.dupe(u8, persistence.v2.?.id());
+        defer alloc.free(sid);
+        self.stop(app);
+        try app.input_runtime.textReplacementState().replace(alloc, "");
+        persistence.draft.alloc = alloc;
+        const v2 = try @import("core/session/session_adapter.zig").Session.resumeSession(alloc, &self.store, .{ .id = sid }, self.home, .app);
+        persistence.v2 = v2;
+        try persistence.pending_input_restore.queue(v2.id(), v2.pendingInputsReader());
+        draftTicksUntilIdle(app);
+        try persistence.pending_input_restore.startQueued();
+        @import("core/app/restore_test_controls.zig").awaitRunning(&persistence.pending_input_restore);
+        try App.SessionAppRuntime.pollPendingInputRestore(app, &app.main_agent);
+    }
+
+    /// Writes main's draft file as a write that landed just before a crash.
+    fn writeDraft(self: *DraftTestLab, app: *App, draft: draft_file.Draft) !void {
+        var dir = try self.openDraftFolder(app);
+        defer dir.close();
+        try draft_file.store(app.alloc, io_mod.getIo(), &dir, draft, App.input_limits.composer_bytes, io_mod.milliTimestamp());
+    }
+
+    /// The ids of the unsent inputs main's session log keeps. Caller frees them.
+    fn unsentInputs(_: *DraftTestLab, app: *App) ![]u64 {
+        var pending = try app.main_agent.session_persistence.v2.?.pendingAcceptedInputs(app.alloc);
+        defer pending.deinit(app.alloc);
+        return app.alloc.dupe(u64, pending.ids);
+    }
+
+    /// Opens a turn whose prompt is `prompt`, then gives the prompt back as
+    /// the worker does after a refused request. Returns the unsent input
+    /// the log keeps it as.
+    fn giveBack(self: *DraftTestLab, app: *App, prompt: []const u8) !u64 {
+        const v2 = app.main_agent.session_persistence.v2.?;
+        const taken = try v2.recordInputAccepted(prompt);
+        try v2.appendProgress(.{ .text = @constCast(prompt), .input_id = taken }, .{}, .{});
+        const deps = app_callbacks.Bindings(App).agentRuntimeDeps(app, &app.main_agent);
+        try deps.give_back_prompt.?(deps.ctx, prompt, taken);
+        const unsent = try self.unsentInputs(app);
+        defer app.alloc.free(unsent);
+        try std.testing.expectEqual(@as(usize, 1), unsent.len);
+        try std.testing.expect(unsent[0] > taken);
+        return unsent[0];
     }
 
     fn openDraftFolder(_: *DraftTestLab, app: *App) !io_mod.VerifiedDir {
@@ -15423,10 +15476,20 @@ const DraftTestLab = struct {
         var dir = try self.openDraftFolder(app);
         defer dir.close();
         const loaded = try draft_file.load(app.alloc, io_mod.getIo(), &dir, App.input_limits.composer_bytes, io_mod.milliTimestamp());
-        defer if (loaded == .text) app.alloc.free(loaded.text);
+        defer if (loaded == .draft) loaded.draft.deinit(app.alloc);
         const want = expected orelse return std.testing.expect(loaded == .none);
-        try std.testing.expect(loaded == .text);
-        try std.testing.expectEqualStrings(want, loaded.text);
+        try std.testing.expect(loaded == .draft);
+        try std.testing.expectEqualStrings(want, loaded.draft.text);
+    }
+
+    /// The unsent inputs the draft file names. Caller frees them.
+    fn draftInputs(self: *DraftTestLab, app: *App) ![]u64 {
+        var dir = try self.openDraftFolder(app);
+        defer dir.close();
+        const loaded = try draft_file.load(app.alloc, io_mod.getIo(), &dir, App.input_limits.composer_bytes, io_mod.milliTimestamp());
+        if (loaded != .draft) return app.alloc.alloc(u64, 0);
+        app.alloc.free(loaded.draft.text);
+        return loaded.draft.inputs;
     }
 };
 
@@ -15670,6 +15733,110 @@ test "a menu that sets main's draft aside in the input runtime leaves the saved 
     try std.testing.expectEqualStrings("main draft", input.edit_state.input.items);
     App.SessionAppRuntime.flushDraftForExit(&app, &app.main_agent);
     try lab.expectDraft(&app, "main draft");
+}
+
+fn expectIds(app: *App, expected: []const u64, got: []u64) !void {
+    defer app.alloc.free(got);
+    try std.testing.expectEqualSlices(u64, expected, got);
+}
+
+test "a given-back prompt waits in the session log until main's draft file names it, and the log then withdraws it" {
+    const alloc = std.testing.allocator;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    try lab.start(&app, null);
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const persistence = &app.main_agent.session_persistence;
+    const prompt = "  fix the login\n\nkeep tabs  ";
+
+    const unsent = try lab.giveBack(&app, prompt);
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+    try std.testing.expectEqualStrings(prompt, app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualSlices(u64, &.{unsent}, persistence.held_inputs.of(draft_saver.HeldInputs.sessionKey(persistence.v2.?.id())));
+    try expectIds(&app, &.{unsent}, try lab.unsentInputs(&app));
+
+    // The box has been still for the quiet time: the write names the
+    // prompt, and once it landed the log withdraws it.
+    draftTick(&app);
+    persistence.draft.changed_ms -= draft_saver.quiet_ms;
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, prompt);
+    try expectIds(&app, &.{unsent}, try lab.draftInputs(&app));
+    try expectIds(&app, &.{}, try lab.unsentInputs(&app));
+    try std.testing.expectEqual(@as(usize, 0), persistence.held_inputs.of(draft_saver.HeldInputs.sessionKey(persistence.v2.?.id())).len);
+
+    // The next write names no input, and a reopen shows the prompt once.
+    persistence.draft.changed_ms -= draft_saver.quiet_ms;
+    draftTicksUntilIdle(&app);
+    try expectIds(&app, &.{}, try lab.draftInputs(&app));
+    try lab.expectDraft(&app, prompt);
+    try lab.reopen(&app);
+    try std.testing.expectEqualStrings(prompt, app.input_runtime.edit_state.input.items);
+}
+
+test "a crash before main's draft names a given-back prompt brings it back once from the log, and later reopens bring no copy" {
+    const alloc = std.testing.allocator;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    try lab.start(&app, null);
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const persistence = &app.main_agent.session_persistence;
+    const prompt = "delete the old module";
+
+    // The crash comes after the log write, before the box or the draft took it.
+    const unsent = try lab.giveBack(&app, prompt);
+    try lab.reopen(&app);
+    try std.testing.expectEqualStrings(prompt, app.input_runtime.edit_state.input.items);
+    // The restored prompt waits in the log until the draft names it, as a given-back one does.
+    try expectIds(&app, &.{unsent}, try lab.unsentInputs(&app));
+    draftTick(&app);
+    persistence.draft.changed_ms -= draft_saver.quiet_ms;
+    draftTicksUntilIdle(&app);
+    try expectIds(&app, &.{}, try lab.unsentInputs(&app));
+
+    for (0..3) |_| {
+        try lab.reopen(&app);
+        try std.testing.expectEqualStrings(prompt, app.input_runtime.edit_state.input.items);
+        try expectIds(&app, &.{}, try lab.unsentInputs(&app));
+    }
+}
+
+test "a crash after main's draft names a given-back prompt, before the log withdraws it, shows it once from the draft" {
+    const alloc = std.testing.allocator;
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    try lab.start(&app, null);
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const prompt = "investigate the module\ndo not delete anything";
+
+    const unsent = try lab.giveBack(&app, prompt);
+    // The draft holds the prompt, edited, and names its input; the crash
+    // comes before the log withdraws it.
+    try lab.writeDraft(&app, .{ .text = "investigate the module\ndo not delete anything, edited", .inputs = &.{unsent} });
+    try lab.reopen(&app);
+    try std.testing.expectEqualStrings("investigate the module\ndo not delete anything, edited", app.input_runtime.edit_state.input.items);
+    try expectIds(&app, &.{}, try lab.unsentInputs(&app));
+
+    // A person who cleared the given-back prompt before the crash gets nothing back.
+    const second = try lab.giveBack(&app, "second prompt");
+    try lab.writeDraft(&app, .{ .text = "", .inputs = &.{second} });
+    try lab.reopen(&app);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try expectIds(&app, &.{}, try lab.unsentInputs(&app));
 }
 
 test "a terminal paste event's text that is dropped leaves an open menu's selection where it was" {
@@ -23244,7 +23411,7 @@ test "Enter in help opened over a draft runs nothing and gives the draft back" {
     }
 }
 
-test "a failed prompt that lands while help holds a set-aside draft meets the draft" {
+test "a given-back prompt that lands while help holds a set-aside draft follows the draft" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -23258,12 +23425,12 @@ test "a failed prompt that lands while help holds a set-aside draft meets the dr
     try sendTerminalBytes(&app, "\x06");
     try std.testing.expect(app.input_runtime.help_menu.active);
 
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("failed prompt") } });
     try App.tickAgentInContext({}, &app, &app.main_agent);
 
-    // The draft comes back, so the failed prompt is not restored over it.
+    // The draft comes back, and the given-back prompt follows it.
     try std.testing.expect(!app.input_runtime.help_menu.active);
-    try expectHelpShortcutDraft(&app, .typed);
+    try std.testing.expectEqualStrings("keep my draft\n\nfailed prompt", app.input_runtime.edit_state.input.items);
 }
 
 test "a typed /help opens over an empty composer and Esc clears only its query" {
@@ -24154,15 +24321,16 @@ test "Esc on a key field that takes keys closes it and drops the prompt that wai
     for (std.enums.values(OpenKeyField)) |field| try expectKeyFieldCloseCancelsWaitingPrompt(field, .escape);
 }
 
-test "a failed prompt that lands while a key field takes keys leaves the field open and masked, and waits in the draft a worker's prompt set aside" {
+test "a given-back prompt that lands while a key field takes keys leaves the field open and masked, and waits after the draft a worker's prompt set aside" {
     const alloc = std.testing.allocator;
     const Case = struct { field: OpenKeyField, draft: []const u8, after_esc: []const u8 };
     const cases = [_]Case{
+        // A field the person opened set no draft aside: the prompt stays in
+        // its session's log, which this app has none of.
         .{ .field = .vercel_key, .draft = "keep my draft", .after_esc = "" },
         .{ .field = .google_key, .draft = "keep my draft", .after_esc = "" },
-        // The person's own draft stays, as a draft typed while the turn
-        // retried does.
-        .{ .field = .google_worker_prompt, .draft = "keep my draft", .after_esc = "keep my draft" },
+        // The person's own draft stays, and the prompt follows it.
+        .{ .field = .google_worker_prompt, .draft = "keep my draft", .after_esc = "keep my draft\n\nfailed prompt" },
         .{ .field = .google_worker_prompt, .draft = "", .after_esc = "failed prompt" },
     };
     for (cases) |case| {
@@ -25101,7 +25269,7 @@ test "a failed or launch prompt that fx puts in the composer opens the $ list of
     }
 }
 
-test "a failed prompt that closes a model picker over a $ draft gives the draft back with its $ list, unless Esc hid it" {
+test "a given-back prompt that closes a model picker over a $ draft gives the draft back and follows it" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |esc_hid_list| {
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -25128,8 +25296,9 @@ test "a failed prompt that closes a model picker over a $ draft gives the draft 
 
         errdefer std.debug.print("esc_hid_list={} composer=\"{s}\"\n", .{ esc_hid_list, app.input_runtime.edit_state.input.items });
         try std.testing.expect(app.input_runtime.model_picker_draft == null);
-        try std.testing.expectEqualStrings("use $de", app.input_runtime.edit_state.input.items);
-        try expectSkillListAt(&app, if (esc_hid_list) null else "use ".len);
+        // The prompt follows the draft, and the cursor, at its end, is in no `$` word.
+        try std.testing.expectEqualStrings("use $de\n\nfailed prompt", app.input_runtime.edit_state.input.items);
+        try expectSkillListAt(&app, null);
     }
 }
 
@@ -25428,7 +25597,7 @@ test "a failed prompt of the agent the agent list opened on stays with it while 
     try std.testing.expect(app.agent_on_screen == other);
     try app.input_runtime.edit_state.setText(alloc, "oth");
 
-    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("main failed prompt") });
+    try app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("main failed prompt") } });
     try App.tickAgentInContext({}, &app, &app.main_agent);
 
     // The list stays open on the agent it previews, its search stays, and

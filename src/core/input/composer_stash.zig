@@ -108,6 +108,45 @@ pub const State = struct {
         self.entities.discardPendingAutoSeparator();
     }
 
+    /// Puts `text` after the stash's own draft, `separator` between, so
+    /// neither is lost, as one fresh edit: after the text it shows, or after
+    /// the draft history browsing set aside behind a recalled entry, which
+    /// Down brings back. A recalled entry the person edited is a draft of
+    /// its own, so browsing ends and the text follows it. An empty draft
+    /// takes `text` alone (`fillEmpty`). Changes nothing and returns false
+    /// when the draft would pass `max_bytes`.
+    pub fn appendToDraft(self: *State, alloc: Allocator, separator: []const u8, text: []const u8, max_bytes: usize) Allocator.Error!bool {
+        if (self.history_nav.index != null) {
+            if (self.history_nav.draft) |*draft| if (draft.text.items.len > 0 or draft.pasted_blocks.items.len > 0) {
+                if (draft.text.items.len + separator.len + text.len > max_bytes) return false;
+                try draft.text.ensureUnusedCapacity(alloc, separator.len + text.len);
+                draft.text.appendSliceAssumeCapacity(separator);
+                draft.text.appendSliceAssumeCapacity(text);
+                return true;
+            };
+            if (!self.history_nav.recallEdited(self.edit.text_revision)) {
+                if (text.len > max_bytes) return false;
+                try self.fillEmpty(alloc, text);
+                return true;
+            }
+            self.history_nav.deinit(alloc);
+        }
+        if (!self.holdsInput()) {
+            if (text.len > max_bytes) return false;
+            try self.fillEmpty(alloc, text);
+            return true;
+        }
+        const existing = self.edit.input.items;
+        if (existing.len + separator.len + text.len > max_bytes) return false;
+        const joined = try std.mem.concat(alloc, u8, &.{ existing, separator, text });
+        defer alloc.free(joined);
+        try self.edit.setText(alloc, joined);
+        self.edit_history.reset(alloc);
+        self.vertical_navigation.reset();
+        self.entities.discardPendingAutoSeparator();
+        return true;
+    }
+
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.edit.deinit(alloc);
         self.entities.deinit(alloc);
@@ -410,4 +449,49 @@ test "filling an empty composer stash clears column intent, a pending separator,
     try std.testing.expect(stash.history_nav.draft == null);
     try std.testing.expectEqual(@as(?usize, null), stash.history_nav.index);
     try std.testing.expectEqual(@as(usize, 0), stash.edit_history.undo_stack.items.len);
+}
+
+test "a given-back prompt follows a stash's own draft, or the draft history browsing set aside, and never passes the limit" {
+    const alloc = std.testing.allocator;
+    var stash: State = .{};
+    defer stash.deinit(alloc);
+    try std.testing.expect(try stash.appendToDraft(alloc, "\n\n", "first", 64));
+    try std.testing.expectEqualStrings("first", stash.edit.input.items);
+    try std.testing.expect(try stash.appendToDraft(alloc, "\n\n", "second", 64));
+    try std.testing.expectEqualStrings("first\n\nsecond", stash.edit.input.items);
+    try std.testing.expect(!try stash.appendToDraft(alloc, "\n\n", "0123456789" ++ "0123456789" ++ "0123456789" ++ "0123456789" ++ "0123456789" ++ "0123456789", 64));
+    try std.testing.expectEqualStrings("first\n\nsecond", stash.edit.input.items);
+
+    // Browsing shows a recalled entry over a draft it set aside: the prompt
+    // follows that draft, which Down brings back.
+    var prompts: composer_history.State = .{};
+    defer prompts.deinit(alloc);
+    try prompts.installTextEntries(alloc, &.{"recalled"});
+    prompts.index = 0;
+    prompts.draft = .{};
+    try prompts.draft.?.text.appendSlice(alloc, "typed before Up");
+    var browsing: State = .{ .history_nav = prompts.takeNavigation() };
+    defer browsing.deinit(alloc);
+    try browsing.edit.setText(alloc, "recalled");
+    browsing.history_nav.recall_revision = browsing.edit.text_revision;
+    try std.testing.expect(try browsing.appendToDraft(alloc, "\n\n", "prompt", 64));
+    try std.testing.expectEqualStrings("recalled", browsing.edit.input.items);
+    try std.testing.expectEqualStrings("typed before Up\n\nprompt", browsing.history_nav.draftView().?.text);
+
+    // An unedited recalled entry over no draft is not the person's: the prompt takes its place.
+    var unedited: State = .{ .history_nav = .{ .index = 0 } };
+    defer unedited.deinit(alloc);
+    try unedited.edit.setText(alloc, "recalled");
+    unedited.history_nav.recall_revision = unedited.edit.text_revision;
+    try std.testing.expect(try unedited.appendToDraft(alloc, "\n\n", "prompt", 64));
+    try std.testing.expectEqualStrings("prompt", unedited.edit.input.items);
+    try std.testing.expect(unedited.history_nav.index == null);
+
+    // An edited one is a draft of its own: browsing ends, and the prompt follows it.
+    var edited: State = .{ .history_nav = .{ .index = 0 } };
+    defer edited.deinit(alloc);
+    try edited.edit.setText(alloc, "recalled, edited");
+    try std.testing.expect(try edited.appendToDraft(alloc, "\n\n", "prompt", 64));
+    try std.testing.expectEqualStrings("recalled, edited\n\nprompt", edited.edit.input.items);
+    try std.testing.expect(edited.history_nav.index == null);
 }

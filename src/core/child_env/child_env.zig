@@ -92,7 +92,7 @@ pub const Tell = struct {
 /// inherited one, so an outer fx's value never passes through. With
 /// `keep_inherited`, fx has no value of its own and leaves the inherited
 /// one, whatever it is.
-pub const Variable = struct {
+const Variable = struct {
     name: []const u8,
     value: ?[]const u8,
     keep_inherited: bool = false,

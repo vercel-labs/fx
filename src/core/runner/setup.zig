@@ -123,7 +123,7 @@ pub const WriteResult = union(enum) {
     canceled,
 };
 
-pub const Discovered = struct {
+const Discovered = struct {
     team: vercel.Team,
     project: ?vercel.Project,
     now_ms: i64,

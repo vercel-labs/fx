@@ -49,7 +49,7 @@ pub const EntryKind = enum {
 
 pub const max_preview_bytes: usize = 1024;
 
-pub const Details = struct {
+const Details = struct {
     last_check_ms: ?i64 = null,
     last_event_ms: ?i64 = null,
     last_exit_code: ?i64 = null,
@@ -71,7 +71,7 @@ pub const Format = enum {
     snapshot,
 };
 
-pub const Baseline = struct {
+const Baseline = struct {
     output_hash: u64,
     exit_code: i64,
 };

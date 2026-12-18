@@ -1901,7 +1901,7 @@ fn resolveFileMutationPreflightAdmission(
 /// does not know keeps only its alias (`tool_mcp_runtime.fallbackPermission`).
 /// A call that has them already, and a call of no MCP tool, stays as it is.
 /// Lives in `arena`.
-pub fn withMcpPermission(input: Input, arena: Allocator, call: ToolCall) tool_mcp_runtime.LookupError!ToolCall {
+fn withMcpPermission(input: Input, arena: Allocator, call: ToolCall) tool_mcp_runtime.LookupError!ToolCall {
     if (call.mcp_permission != null) return call;
     const alias = (try mcpAliasOfCall(input, arena, call)) orelse return call;
     var resolved = call;

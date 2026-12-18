@@ -150,9 +150,15 @@ fn invalidResourceSegment(segment: []const u8) bool {
     return std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..");
 }
 
+const diagnostic_prefix = "skill discovery warning: ";
+
+pub fn isDiagnosticSummary(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, diagnostic_prefix);
+}
+
 pub fn writeDiagnosticSummary(alloc: Allocator, writer: *std.Io.Writer, diagnostics: []const SkillDiagnostic) !void {
     if (diagnostics.len == 0) return;
-    try writer.writeAll("skill discovery warning: ");
+    try writer.writeAll(diagnostic_prefix);
     const shown_count = @min(diagnostics.len, diagnostic_notice_item_count);
     for (diagnostics[0..shown_count], 0..) |diagnostic, index| {
         if (index > 0) try writer.writeAll("; ");
@@ -1390,7 +1396,7 @@ pub fn skillSourceLabel(source: SkillSource) []const u8 {
     };
 }
 
-pub fn skillSourceShortLabel(source: SkillSource) []const u8 {
+fn skillSourceShortLabel(source: SkillSource) []const u8 {
     return switch (source) {
         .workspace_fx => "workspace .fx",
         .workspace_agents => "workspace .agents",

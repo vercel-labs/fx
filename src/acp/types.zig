@@ -364,7 +364,7 @@ pub const GoogleLoginMethods = enum {
     plan_and_key,
 };
 
-pub const AgentCapabilities = struct {
+const AgentCapabilities = struct {
     image_prompts: bool,
     /// Accepts client `mcpServers` on session setup.
     mcp_servers: bool = true,

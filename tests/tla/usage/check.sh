@@ -33,6 +33,24 @@
 # The accounts-simulate-* configs walk larger random behaviors without and
 # with failures, sign-outs and switches.
 #
+# TokenPassUsage: the Token Pass block of /usage, the credits reply beside
+# the usage report for one AI Gateway sign-in. tokenpass-design-a (one more
+# part of the AI Gateway fetch, asked first; fx builds it) and
+# tokenpass-design-b (its own fetch and floor) must pass. tokenpass-current
+# is /usage before the block, and must break RefreshAsksTokenPass. Each
+# tokenpass-mutant-* removes one guard of design a, and the rule it names
+# must catch it:
+#
+#   report-first         credits asked only after a report  CreditsSurviveReportRefusal
+#   null-window          a null window drawn as 0%           WindowOnlyWhenSent
+#   fail-clears          a failed request hides the answer   KeepLastAnswer
+#   fail-hides-report    a credits failure marks the report  ReportSurvivesCreditsFailure
+#   install-any          an answer shown after a switch      StampOwnIdentity
+#   startup-fetch        a request before /usage opens       NoFetchBeforeOpen
+#
+# bun ../drivers/usage/tokenpass/walk.ts --self-check walks the real reader
+# along design a and must reject today's code and six planted bugs.
+#
 # The planted bugs and the runs against real fx TUIs are in ../drivers/usage/:
 #   bun ../drivers/usage/model/model.ts           # base configs and planted bugs
 #   bun test ../drivers/usage/model/              # replay TLC behaviors in tmux
@@ -52,7 +70,12 @@ if [ "$#" -eq 0 ]; then
         accounts-mutant-manual-overlap accounts-mutant-probe-configured \
         accounts-mutant-startup-fetch accounts-mutant-timer-skips-floor \
         accounts-mutant-store-under-current accounts-mutant-keep-entry-on-switch \
-        accounts-mutant-install-any accounts-simulate-ideal accounts-simulate-nonideal
+        accounts-mutant-install-any accounts-simulate-ideal accounts-simulate-nonideal \
+        tokenpass-design-a tokenpass-design-b tokenpass-current \
+        tokenpass-mutant-report-first tokenpass-mutant-null-window \
+        tokenpass-mutant-fail-clears tokenpass-mutant-fail-hides-report \
+        tokenpass-mutant-install-any tokenpass-mutant-startup-fetch \
+        tokenpass-simulate-ideal tokenpass-simulate-nonideal
 fi
 tlc_verdicts "$@" <<'EOF'
 LeanUsage LeanUsageSmall -
@@ -74,4 +97,15 @@ ConnectedAccounts accounts-mutant-keep-entry-on-switch StampOwnIdentity
 ConnectedAccounts accounts-mutant-install-any StampOwnIdentity
 ConnectedAccounts accounts-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 ConnectedAccounts accounts-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
+TokenPassUsage tokenpass-design-a -
+TokenPassUsage tokenpass-design-b -
+TokenPassUsage tokenpass-current RefreshAsksTokenPass
+TokenPassUsage tokenpass-mutant-report-first CreditsSurviveReportRefusal
+TokenPassUsage tokenpass-mutant-null-window WindowOnlyWhenSent
+TokenPassUsage tokenpass-mutant-fail-clears KeepLastAnswer
+TokenPassUsage tokenpass-mutant-fail-hides-report ReportSurvivesCreditsFailure
+TokenPassUsage tokenpass-mutant-install-any StampOwnIdentity
+TokenPassUsage tokenpass-mutant-startup-fetch NoFetchBeforeOpen
+TokenPassUsage tokenpass-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
+TokenPassUsage tokenpass-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 EOF

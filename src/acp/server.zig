@@ -1749,7 +1749,7 @@ fn outboundRefusedLocked(state: *const ServerState) bool {
     return session.cancel_flag.load(.seq_cst);
 }
 
-pub fn closeOutboundOnEof(state: *ServerState) void {
+fn closeOutboundOnEof(state: *ServerState) void {
     state.outbound_mutex.lockUncancelable(io_mod.getIo());
     defer state.outbound_mutex.unlock(io_mod.getIo());
     state.outbound_closed = true;

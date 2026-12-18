@@ -98,8 +98,8 @@ SHARD_PHASES = ("training", "behavior", "measure")
 # few jobs as keep its longest one near its longest single item:
 # verify-tui-resume alone takes about 34 minutes of behavior there. Linux
 # runners have no wait, so Linux uses as many jobs as bring its longest one
-# down to its longest single item: e2e-mcp-stdio, about 10 minutes of
-# training, and verify-tui-resume, about 19 minutes of behavior.
+# down to its longest single item, such as verify-tui-resume (about 19 minutes
+# of behavior).
 SHARD_COUNTS = {
     "aarch64-macos": {"training": 5, "behavior": 7, "measure": 2},
     "aarch64-linux": {"training": 7, "behavior": 9, "measure": 2},

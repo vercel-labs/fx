@@ -199,7 +199,7 @@ fn bound(raw: ?[]const u8, count: bool) Error!?f64 {
     return x;
 }
 
-pub const Option = struct {
+const Option = struct {
     /// A raw JSON string token: what an answer holds.
     value: []const u8,
     title: ?[]const u8,

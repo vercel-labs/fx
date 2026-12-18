@@ -12,6 +12,7 @@
     {"name": "google_session_parse", "module": "fx", "test": "a Google session record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "slack_installation", "module": "fx", "test": "a saved Slack installation loads or is refused on fuzzed bytes, and what loads writes back the same", "iterations": 400000},
     {"name": "usage_cache", "module": "fx", "test": "a usage cache file decodes or reads as absent on fuzzed bytes, and what decodes encodes back the same", "iterations": 400000},
+    {"name": "token_pass_usage", "module": "fx", "test": "a Token Pass credits reply parses or is refused on fuzzed bytes, and what parses round-trips", "iterations": 200000},
     {"name": "google_usage", "module": "fx", "test": "google usage response parses or is refused on fuzzed bytes, and what parses round-trips", "iterations": 400000},
     {"name": "google_http_date", "module": "fx", "test": "HTTP-date parser handles fuzzed bytes and round-trips formatted dates", "iterations": 100000},
     {"name": "google_oauth_callback", "module": "fx", "test": "Google OAuth callback parsers handle fuzzed URLs and targets cleanly", "iterations": 100000},

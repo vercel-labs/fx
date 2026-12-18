@@ -42,7 +42,20 @@ def job_timeout_minutes(workflow: str, job: str) -> int:
     return int(found.group(1))
 
 
-TRAINING_E2E_TESTS = (
+TRAINING_WORKLOADS = (
+    "streaming-tools.ts",
+    "file-search-edits.ts",
+    "markdown-long-transcript.ts",
+    "session-resume-compaction.ts",
+    "mcp-stdio-http.ts",
+    "acp-session.ts",
+    "tui-render-resize.ts",
+    "permissions-prompts.ts",
+)
+
+TRAINING_E2E_TESTS: tuple[str, ...] = ()
+
+VERIFICATION_E2E_TESTS = (
     "cli.test.ts",
     "ask-presentation.test.ts",
     "config-persistence.test.ts",
@@ -75,9 +88,6 @@ TRAINING_E2E_TESTS = (
     "tui-native-clear-recovery.test.ts",
     "tui-gateway-stream-lifecycle.test.ts",
     "tui-tool-story.test.ts",
-)
-
-VERIFICATION_E2E_TESTS = (
     "slack-install.test.ts",
     "auto-mode-reliability.test.ts",
     "sessions.test.ts",
@@ -234,6 +244,32 @@ class PgsoCorpusTests(unittest.TestCase):
             "requires_tmux": True,
             "test_file": test_file,
         }
+
+    def workload_scenario(
+        self,
+        workload_file: str,
+        *,
+        requires_tmux: bool = False,
+        profile_runs: int = 1,
+    ) -> dict[str, object]:
+        return {
+            "name": f"workload-{workload_file.removesuffix('.ts')}",
+            "argv": ["bun", "run", f"./{workload_file}", "{binary}"],
+            "cwd": "scripts/pgso/workloads",
+            "env_set": {"FX_SOUND": "0"},
+            "env_unset": ["AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"],
+            "timeout_seconds": 180,
+            "requires_tmux": requires_tmux,
+            "workload_file": workload_file,
+            "profile_runs": profile_runs,
+        }
+
+    def create_workload_file(self, workload_file: str) -> pathlib.Path:
+        workloads_dir = self.root / "scripts" / "pgso" / "workloads"
+        workloads_dir.mkdir(parents=True, exist_ok=True)
+        path = workloads_dir / workload_file
+        path.write_text("console.log('ok');\n", encoding="utf-8")
+        return path
 
     def test_load_rejects_duplicate_names(self) -> None:
         payload = self.manifest()
@@ -504,13 +540,16 @@ class PgsoCorpusTests(unittest.TestCase):
         )
 
         self.assertEqual(TRAINING_E2E_TESTS, corpus.training_test_files)
+        self.assertEqual(TRAINING_WORKLOADS, corpus.training_workload_files)
         self.assertEqual(VERIFICATION_E2E_TESTS, corpus.verification_test_files)
         self.assertEqual(
             EXCLUDED_E2E_TESTS,
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
         self.assertEqual(
-            len(corpus_module.REQUIRED_DIRECT_COMMANDS) + len(TRAINING_E2E_TESTS),
+            len(corpus_module.REQUIRED_DIRECT_COMMANDS)
+            + len(TRAINING_WORKLOADS)
+            + len(TRAINING_E2E_TESTS),
             len(corpus.scenarios),
         )
         self.assertEqual(
@@ -531,7 +570,7 @@ class PgsoCorpusTests(unittest.TestCase):
             },
         )
         self.assertEqual(
-            ("e2e-cli", "e2e-mcp-auth"),
+            (),
             tuple(
                 scenario.name
                 for scenario in corpus.scenarios
@@ -539,7 +578,7 @@ class PgsoCorpusTests(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            ("verify-oauth-keychain-migration",),
+            ("verify-cli", "verify-mcp-auth", "verify-oauth-keychain-migration"),
             tuple(
                 scenario.name
                 for scenario in corpus.verification_scenarios
@@ -556,6 +595,16 @@ class PgsoCorpusTests(unittest.TestCase):
         self.assertEqual(
             discovered,
             tuple(sorted((*corpus.test_files, *EXCLUDED_E2E_TESTS))),
+        )
+        discovered_workloads = tuple(
+            sorted(
+                path.name
+                for path in (repo_root / "scripts" / "pgso" / "workloads").glob("*.ts")
+            )
+        )
+        self.assertEqual(
+            discovered_workloads,
+            tuple(sorted(corpus.training_workload_files)),
         )
 
     def test_behavior_corpus_adds_verification_only_scenarios(self) -> None:
@@ -859,6 +908,128 @@ class PgsoCorpusTests(unittest.TestCase):
 
         self.assertEqual(1, result.passed)
         self.assertEqual(1, len(calls))
+
+    def test_load_accepts_typed_training_workload_and_validates_contract(self) -> None:
+        self.create_workload_file("demo.ts")
+        payload = self.manifest()
+        scenarios = payload["scenarios"]
+        assert isinstance(scenarios, list)
+        scenarios.append(self.workload_scenario("demo.ts", requires_tmux=True, profile_runs=2))
+
+        loaded = load_corpus(self.write_manifest(payload), repo_root=self.root)
+
+        self.assertEqual(("demo.ts",), loaded.training_workload_files)
+        self.assertEqual("workload", loaded.scenarios[-1].kind)
+        self.assertEqual("direct", loaded.scenarios[0].kind)
+        self.assertEqual(2, loaded.scenarios[-1].profile_runs)
+        self.assertEqual(
+            ("bun", "run", "./demo.ts", str(self.root / "fx")),
+            corpus_module._scenario_argv(loaded.scenarios[-1], self.root / "fx", "bun"),
+        )
+
+    def test_load_rejects_invalid_workload_definitions(self) -> None:
+        self.create_workload_file("demo.ts")
+        (self.root / "tests" / "e2e" / "both.test.ts").write_text("test")
+
+        cases = (
+            ("both test_file and workload_file", lambda s: s.update({"test_file": "both.test.ts"}), "cannot set both test_file and workload_file"),
+            ("test.ts suffix", lambda s: s.update({"workload_file": "demo.test.ts", "argv": ["bun", "run", "./demo.test.ts", "{binary}"]}), "invalid corpus workload file"),
+            ("path separator", lambda s: s.update({"workload_file": "sub/demo.ts", "argv": ["bun", "run", "./sub/demo.ts", "{binary}"]}), "invalid corpus workload file"),
+            ("wrong cwd", lambda s: s.update({"cwd": "tests/e2e"}), "cwd must be scripts/pgso/workloads"),
+            ("mismatched argv", lambda s: s.update({"argv": ["bun", "run", "./demo.ts"]}), "workload command mismatch"),
+            ("keychain disallowed", lambda s: s.update({"allow_keychain": True}), "cannot request Keychain access"),
+            ("expected_exit disallowed", lambda s: s.update({"expected_exit": 1}), "expected_exit is only supported for direct"),
+            ("missing file", lambda s: s.update({"workload_file": "missing.ts", "argv": ["bun", "run", "./missing.ts", "{binary}"]}), "workload file does not exist"),
+        )
+        for label, mutate, pattern in cases:
+            with self.subTest(case=label):
+                payload = self.manifest()
+                scenarios = payload["scenarios"]
+                verification = payload["verification_scenarios"]
+                assert isinstance(scenarios, list) and isinstance(verification, list)
+                verification.append(self.e2e_scenario("both.test.ts"))
+                scenario = self.workload_scenario("demo.ts")
+                mutate(scenario)
+                scenarios.append(scenario)
+                with self.assertRaisesRegex(PgsoError, pattern):
+                    load_corpus(self.write_manifest(payload), repo_root=self.root)
+
+    def test_load_rejects_workload_in_verification_duplicate_and_unclassified(self) -> None:
+        self.create_workload_file("demo.ts")
+
+        with self.subTest(case="workload in verification"):
+            payload = self.manifest()
+            verification = payload["verification_scenarios"]
+            assert isinstance(verification, list)
+            verification.append(self.workload_scenario("demo.ts"))
+            with self.assertRaisesRegex(PgsoError, "only supported in training scenarios"):
+                load_corpus(self.write_manifest(payload), repo_root=self.root)
+
+        with self.subTest(case="duplicate workload"):
+            payload = self.manifest()
+            scenarios = payload["scenarios"]
+            assert isinstance(scenarios, list)
+            first = self.workload_scenario("demo.ts")
+            second = self.workload_scenario("demo.ts")
+            second["name"] = "workload-demo-copy"
+            scenarios.extend([first, second])
+            with self.assertRaisesRegex(PgsoError, "duplicate corpus workload file"):
+                load_corpus(self.write_manifest(payload), repo_root=self.root)
+
+        with self.subTest(case="unclassified root workload file"):
+            self.create_workload_file("orphan.ts")
+            payload = self.manifest()
+            scenarios = payload["scenarios"]
+            assert isinstance(scenarios, list)
+            scenarios.append(self.workload_scenario("demo.ts"))
+            with self.assertRaisesRegex(PgsoError, "unclassified PGSO workload file: orphan.ts"):
+                load_corpus(self.write_manifest(payload), repo_root=self.root)
+
+    def test_training_profile_runs_repeat_workload_with_fresh_home_per_run(self) -> None:
+        self.create_workload_file("demo.ts")
+        payload = self.manifest()
+        scenarios = payload["scenarios"]
+        assert isinstance(scenarios, list)
+        scenarios.append(self.workload_scenario("demo.ts", profile_runs=3))
+        loaded = load_corpus(self.write_manifest(payload), repo_root=self.root)
+        corpus = self.make_corpus(loaded.scenarios[-1])
+
+        result, calls, merges, _, _ = self.run_fixture(corpus)
+
+        self.assertEqual(1, result.passed)
+        self.assertEqual(3, len(calls))
+        self.assertEqual(3, result.merged_raw_profiles)
+        homes = [call["env"]["HOME"] for call in calls]
+        self.assertEqual(3, len(set(homes)))
+        self.assertTrue(all(home.endswith(f"workload-demo-run-{i:03d}") for i, home in enumerate(homes, 1)))
+        self.assertEqual(3, len(merges[0]))
+
+    def test_tmux_workload_failure_is_not_retried(self) -> None:
+        self.create_workload_file("tmux-demo.ts")
+        payload = self.manifest()
+        scenarios = payload["scenarios"]
+        assert isinstance(scenarios, list)
+        scenarios.append(self.workload_scenario("tmux-demo.ts", requires_tmux=True))
+        loaded = load_corpus(self.write_manifest(payload), repo_root=self.root)
+        corpus = self.make_corpus(loaded.scenarios[-1])
+        binary = self.root / "workload-candidate-fx"
+        binary.write_bytes(b"candidate")
+        calls = 0
+
+        def command_runner(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            raise PgsoError("workload boom")
+
+        with mock.patch("scripts.pgso.corpus._cleanup_tmux"), self.assertRaises(CorpusRunError):
+            run_behavior_corpus(
+                corpus,
+                binary,
+                self.root / "workload-behavior-output",
+                command_runner=command_runner,
+            )
+
+        self.assertEqual(1, calls)
 
     def test_run_cleans_the_isolated_tmux_server(self) -> None:
         marker = self.root / "tmux-cleaned"
@@ -2726,8 +2897,8 @@ class PgsoCorpusListOutputTests(unittest.TestCase):
         with contextlib.redirect_stdout(stdout):
             self.assertEqual(0, corpus_module.main(["--manifest", str(repo / "scripts/pgso/corpus.json"), "--list"]))
         corpus = corpus_module.load_corpus(repo / "scripts/pgso/corpus.json")
-        expected = [f"training\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.scenarios]
-        expected += [f"verification\t{scenario.name}\t{scenario.test_file or 'direct'}" for scenario in corpus.verification_scenarios]
+        expected = [f"training\t{scenario.name}\t{corpus_module._scenario_owner(scenario)}" for scenario in corpus.scenarios]
+        expected += [f"verification\t{scenario.name}\t{corpus_module._scenario_owner(scenario)}" for scenario in corpus.verification_scenarios]
         expected.append("intentional exclusions:")
         expected += [f"{test_file}\t{reason}" for test_file, reason in corpus.intentional_exclusions]
         self.assertEqual(expected, stdout.getvalue().splitlines())

@@ -946,13 +946,29 @@ pub const WorkerEvent = union(enum) {
     finish_prompt: *const types.FinishedPrompt,
     session_grant: types.PermissionGrant,
     error_text: *const types.SemanticNotice,
-    /// A turn that can never recover hands the prompt back to the composer.
-    /// Owned by the event; the consumer frees it.
-    restore_failed_prompt: []u8,
-    /// A step-0 root definitive model-rejection wait cancelled with Esc hands
-    /// the original user prompt back to an empty composer. Owned by the event.
-    restore_cancelled_model_rejection_prompt: []u8,
+    /// A turn gave its prompt back to the composer: its session already left
+    /// the turn out, so the prompt is the person's alone. Owned by the event;
+    /// the consumer frees it.
+    prompt_given_back: GivenBackPrompt,
 };
+
+/// A prompt a turn gave back to the composer (`AgentRuntimeDeps.give_back_prompt`).
+pub const GivenBackPrompt = struct {
+    text: []u8,
+    /// The unsent input the session log keeps the prompt as, until the draft
+    /// file holds it; null when the session keeps no log.
+    input_id: ?u64 = null,
+    /// The session whose log keeps that input. The prompt goes back only to
+    /// that session's composer; another session leaves it in the log.
+    session_id: ?[]u8 = null,
+    /// Set when the turn kept the prompt too (`AgentRuntimeDeps.copy_prompt_back`):
+    /// the copy goes only to an empty composer, and one after a failure is
+    /// dropped when the person stopped the turn meanwhile.
+    copy: ?PromptCopy = null,
+};
+
+/// Why a turn gave back a copy of its prompt.
+pub const PromptCopy = enum { after_failure, after_cancel };
 
 /// Each event a push adds wakes the app's loop when it sleeps armed
 /// (`loop_wake.zig`), from this one place, so no push can skip the wake.
@@ -8496,8 +8512,18 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .finish_prompt => |finished| .{ .finish_prompt = try boxOrFree(alloc, try types.dupeFinishedPrompt(alloc, finished.*), types.freeFinishedPrompt) },
         .session_grant => |grant| .{ .session_grant = try types.dupePermissionGrant(alloc, grant) },
         .error_text => |notice| .{ .error_text = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
-        .restore_failed_prompt => |text| .{ .restore_failed_prompt = try alloc.dupe(u8, text) },
-        .restore_cancelled_model_rejection_prompt => |text| .{ .restore_cancelled_model_rejection_prompt = try alloc.dupe(u8, text) },
+        .prompt_given_back => |given| .{ .prompt_given_back = try dupeGivenBackPrompt(alloc, given) },
+    };
+}
+
+fn dupeGivenBackPrompt(alloc: std.mem.Allocator, given: GivenBackPrompt) !GivenBackPrompt {
+    const text = try alloc.dupe(u8, given.text);
+    errdefer alloc.free(text);
+    return .{
+        .text = text,
+        .input_id = given.input_id,
+        .session_id = if (given.session_id) |id| try alloc.dupe(u8, id) else null,
+        .copy = given.copy,
     };
 }
 
@@ -8536,8 +8562,10 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             types.freePermissionGrant(alloc, grant);
         },
         .error_text => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
-        .restore_failed_prompt => |text| alloc.free(text),
-        .restore_cancelled_model_rejection_prompt => |text| alloc.free(text),
+        .prompt_given_back => |given| {
+            alloc.free(given.text);
+            if (given.session_id) |id| alloc.free(id);
+        },
         else => {},
     }
 }

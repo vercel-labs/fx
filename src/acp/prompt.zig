@@ -6438,6 +6438,8 @@ fn pushSessionNotice(raw_ctx: *anyopaque, _: []const u8, text: []const u8) !void
 }
 
 fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
+    // Skill discovery already traces each skipped entry. Keep it out of chat.
+    if (skill_runtime.isDiagnosticSummary(text)) return;
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // libfx never shows what fx put in the model's context, so its kernel
     // sends none: its text stays the model's text and the notices it shows,

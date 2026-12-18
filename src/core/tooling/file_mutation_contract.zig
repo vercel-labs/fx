@@ -111,10 +111,6 @@ pub const ResolvedFileMutationTargets = struct {
         return self.canonical_target_path[span.start..span.end];
     }
 
-    pub fn traversalPath(self: ResolvedFileMutationTargets, entry: TraversalDirectory) []const u8 {
-        return self.canonical_target_path[0..entry.path_end];
-    }
-
     pub fn permissionPath(self: ResolvedFileMutationTargets, item: ResolvedPermissionTarget) []const u8 {
         return self.canonical_target_path[0..item.path_end];
     }
@@ -156,10 +152,6 @@ pub const PolicyEvaluatedFileTargets = struct {
 
     pub fn component(self: PolicyEvaluatedFileTargets, span: PathSpan) []const u8 {
         return self.canonical_target_path[span.start..span.end];
-    }
-
-    pub fn traversalPath(self: PolicyEvaluatedFileTargets, entry: TraversalDirectory) []const u8 {
-        return self.canonical_target_path[0..entry.path_end];
     }
 
     pub fn permissionPath(self: PolicyEvaluatedFileTargets, item: EvaluatedPermissionTarget) []const u8 {
