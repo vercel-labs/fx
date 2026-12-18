@@ -197,7 +197,9 @@ for (const variant of ["joined", "stopped", "late"] as const) test.skipIf(!tmuxA
   try {
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText("Start the child task.");
-    await waitForPath(join(workspace, "starts"), TIMEOUT);
+    // `>>` makes the file before printf writes, and the stopped variant ends
+    // the child soon, so the test waits for the line itself.
+    await waitForFileState(join(workspace, "starts"), (state) => (state ?? "").includes("once\n"), { timeoutMs: TIMEOUT, describe: "the line once" });
     // The parent's turn ends with the receipt while its subagent works.
     await session.waitForReplyAndTurnEnd("CHILD_TASK_SENT", TIMEOUT);
     const original = childState();
