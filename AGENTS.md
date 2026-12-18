@@ -147,7 +147,7 @@ Register the kind in `src/core/slash_commands/command_specs.zig`, put help and o
 
 ### Architecture moves
 
-Follow [docs/architecture.md](docs/architecture.md). Only PRs labeled `architecture` may move files listed in `scripts/architecture_move_map.txt` or create or move files into or out of `src/host/`, `src/libfx/`, `src/frontend/`, or `src/bindings/`. Deleting and adding a file elsewhere still counts as a move. Normal edits in place are fine.
+Follow [docs/architecture.md](docs/architecture.md). Only PRs labeled `architecture` may move files listed in `scripts/architecture_move_map.txt` or create or move files into or out of `src/host/`, `src/libfx/`, `src/frontend/`, or `src/bindings/`. The lane check sees a move when git finds the rename, or when a file is deleted and a file with the same name is added; a file deleted and added again with another name and many changes is new code to it. Normal edits in place are fine.
 
 Check `scripts/check-architecture-lane.sh` and `scripts/check-architecture-ratchet.sh`. Keep engine decisions separate from screen code so each can move independently. Remove conflicting imports in place first. Move files in a separate, behavior-preserving PR using `scripts/arch-move.py`. Don't maintain a parallel copy of the implementation.
 
