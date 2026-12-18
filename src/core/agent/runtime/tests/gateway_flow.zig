@@ -6143,7 +6143,7 @@ test "a cancel while a resumed request asks before it resends keeps the text its
     }
 }
 
-test "a provider switch while a resumed request asks before it resends hands its prompt back" {
+test "a provider switch while a resumed request asks before it resends keeps its prompt in the conversation" {
     const alloc = std.testing.allocator;
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
@@ -6161,11 +6161,11 @@ test "a provider switch while a resumed request asks before it resends hands its
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
-    // Nothing goes to the provider the person left, the prompt is back, and
-    // the turn ends as failed, not interrupted: the screen drops an
-    // interrupted turn's events, the restored prompt among them.
+    // Nothing goes to the provider the person left, and the turn ends as
+    // failed. The stopped turn it resumed still holds the prompt, so the
+    // prompt stays there and is not copied into the composer as well.
     try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
-    try expectPromptRestored(&hooks, job);
+    try expectPromptKept(&hooks);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
@@ -13827,7 +13827,7 @@ test "a provider switch never hands a subagent's report back to the composer as 
     // Sent again from the composer, the report would speak as the person.
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
-    try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:user prompt") == null);
+    try expectPromptKept(&hooks);
 }
 
 test "a send fx could not make after its last OS error or out of memory still ends the turn where the person can answer" {
@@ -14774,17 +14774,26 @@ test "processQueuedPrompt ends a rejected request's wait on a provider switch an
     // The request was built for the provider the person left: no resend.
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
     try std.testing.expectEqualStrings("The provider rejected this request · press Esc", needUserText(&hooks).?);
-    var restored_buf: [256]u8 = undefined;
-    const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
-    try std.testing.expect(logIndex(&hooks, restored) != null);
+    try expectPromptRestored(&hooks, job);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
-/// Fails unless the fake host got `job`'s prompt back for its composer.
+/// Fails unless `job`'s prompt went back to the fake host's composer whole,
+/// with the input it came from, and the turn left nothing of itself in the
+/// history, so the next request holds the prompt only if it is sent again
+/// (`PromptReturn`).
 fn expectPromptRestored(hooks: *FakeAgentRuntimeDeps, job: QueuedPrompt) !void {
     var restored_buf: [256]u8 = undefined;
-    const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    const restored = try std.mem.print(&restored_buf, "give_back_prompt:{s}", .{job.prompt});
     try std.testing.expect(logIndex(hooks, restored) != null);
+    try std.testing.expectEqual(job.input_id, hooks.given_back_input_id);
+    // A compaction the turn ran stays: it is fx's own work, not an answer.
+    for (hooks.history_turns.items) |turn| try std.testing.expect(turn == .compacted_summary);
+}
+
+/// Fails if any prompt went back to the fake host's composer.
+fn expectPromptKept(hooks: *const FakeAgentRuntimeDeps) !void {
+    for (hooks.log.items) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry, "give_back_prompt:"));
 }
 
 test "processQueuedPrompt marks definitive 404 model_not_found and restores step-0 prompt on cancel" {
@@ -14809,13 +14818,54 @@ test "processQueuedPrompt marks definitive 404 model_not_found and restores step
     job.model = @constCast("alpha-provider/model-alpha");
     job.prompt = @constCast("  indented rejected prompt  ");
 
+    job.input_id = 41;
+
     try runFakePrompt(&gateway, &hooks, config, job);
 
     try std.testing.expectEqual(@as(usize, 1), hooks.missing_model_wait_sets);
     try std.testing.expectEqual(@as(u64, 0), hooks.missing_model_wait_active_gen);
-    try std.testing.expect(logIndex(&hooks, "restore_cancelled_model_rejection_prompt:  indented rejected prompt  ") != null);
-    try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:  indented rejected prompt  ") == null);
+    // The prompt goes back with its spaces, once, and leaves no interrupted
+    // turn behind it, so a resend holds it once (FXC-5217).
+    try expectPromptRestored(&hooks, job);
+    try std.testing.expectEqual(@as(usize, 1), countLogEntriesWithPrefix(&hooks, "give_back_prompt:"));
+    try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_history_count);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+}
+
+test "Esc on a refused first request keeps the prompt in an interrupted turn when the host cannot take it back" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha-provider/model-alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.give_back_fails = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    hooks.continue_on_need_user = config.cancel_flag;
+    var job = fixture.job();
+    job.model = @constCast("alpha-provider/model-alpha");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // One owner still: the conversation, as before the give-back.
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    try std.testing.expectEqualStrings(job.prompt, hooks.history_turns.items[0].interrupted.user.text);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+}
+
+fn countLogEntriesWithPrefix(hooks: *const FakeAgentRuntimeDeps, prefix: []const u8) usize {
+    var count: usize = 0;
+    for (hooks.log.items) |entry| count += @intFromBool(std.mem.startsWith(u8, entry, prefix));
+    return count;
 }
 
 test "processQueuedPrompt restores the step-0 prompt on a 404 cancel when the turn starts with fx's own note" {
@@ -14847,7 +14897,7 @@ test "processQueuedPrompt restores the step-0 prompt on a 404 cancel when the tu
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
     try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], session_runtime.stale_shell_handles_note) != null);
-    try std.testing.expect(logIndex(&hooks, "restore_cancelled_model_rejection_prompt:prompt after a model change") != null);
+    try expectPromptRestored(&hooks, job);
 }
 
 test "processQueuedPrompt hands the prompt back when a pick's login changes identity, also after fx's own note" {
@@ -14886,7 +14936,7 @@ test "processQueuedPrompt hands the prompt back when a pick's login changes iden
     try std.testing.expectError(error.ModelError, runFakePrompt(&gateway, &hooks, config, job));
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
-    try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:prompt on team a") != null);
+    try expectPromptRestored(&hooks, job);
 }
 
 test "processQueuedPrompt does not restore prompt on cancel for ordinary 400 non-model refusal" {
@@ -14912,12 +14962,8 @@ test "processQueuedPrompt does not restore prompt on cancel for ordinary 400 non
     try runFakePrompt(&gateway, &hooks, config, job);
 
     try std.testing.expectEqual(@as(usize, 0), hooks.missing_model_wait_sets);
-    var restored_buf: [256]u8 = undefined;
-    const restored_failed = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
-    try std.testing.expect(logIndex(&hooks, restored_failed) == null);
-    var cancelled_buf: [256]u8 = undefined;
-    const restored_cancelled = try std.mem.print(&cancelled_buf, "restore_cancelled_model_rejection_prompt:{s}", .{job.prompt});
-    try std.testing.expect(logIndex(&hooks, restored_cancelled) == null);
+    try expectPromptKept(&hooks);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
 }
 
 test "processQueuedPrompt does not restore prompt on step-1 404 cancel after prior tool work" {
@@ -14950,12 +14996,9 @@ test "processQueuedPrompt does not restore prompt on step-1 404 cancel after pri
     try runFakePrompt(&gateway, &hooks, config, job);
 
     try std.testing.expectEqual(@as(usize, 1), hooks.missing_model_wait_sets);
-    var restored_buf: [256]u8 = undefined;
-    const restored_failed = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
-    try std.testing.expect(logIndex(&hooks, restored_failed) == null);
-    var cancelled_buf: [256]u8 = undefined;
-    const restored_cancelled = try std.mem.print(&cancelled_buf, "restore_cancelled_model_rejection_prompt:{s}", .{job.prompt});
-    try std.testing.expect(logIndex(&hooks, restored_cancelled) == null);
+    try expectPromptKept(&hooks);
+    // The tool's work stays in the conversation, with the prompt that asked for it.
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
 }
 
@@ -15266,7 +15309,7 @@ fn expectPickContinued(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, sent
     try std.testing.expectEqualStrings("tok-a1", gateway.request_api_keys.items[0]);
     try std.testing.expectEqualStrings(sent, gateway.request_api_keys.items[1]);
     try std.testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{ .if_needed, .reload }, hooks.credential_refresh_modes.items);
-    try std.testing.expect(logIndex(hooks, "restore_failed_prompt:user prompt") == null);
+    try std.testing.expect(logIndex(hooks, "give_back_prompt:user prompt") == null);
 }
 
 /// Whether a system notice the run pushed holds `text`.
@@ -15329,7 +15372,7 @@ test "a model pick stops, sends nothing, and says why when it cannot prove the t
         try std.testing.expectError(error.ModelError, runChangedFxLoginPick(&gateway, &hooks, proof));
 
         try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
-        try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:user prompt") != null);
+        try std.testing.expect(logIndex(&hooks, "give_back_prompt:user prompt") != null);
         try std.testing.expect(hasSystemNotice(&hooks, credentials.turn_account_unproven_restored_message));
     }
 }
@@ -15925,7 +15968,7 @@ test "processQueuedPrompt keeps the turn error when saving the failed turn also 
     try std.testing.expect(std.mem.find(u8, trace, "err=TestCheckpointWriteFailed persist_err=TestHistoryWriteFailed") != null);
 }
 
-test "processQueuedPrompt hands the prompt back and saves the turn as failed when the user switches models" {
+test "processQueuedPrompt hands the prompt back and leaves the turn out of the history when the user switches models" {
     var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer hooks.deinit();
     const choices = [_]runtime_deps.OutOfCreditsChoice{.switch_model};
@@ -15936,9 +15979,24 @@ test "processQueuedPrompt hands the prompt back and saves the turn as failed whe
         .{ .status = .forbidden, .err_body = out_of_credits_body },
         .{ .content = "MUST_NOT_RUN" },
     }, true);
-    // As a failure with partial reply text does, the prompt goes back to the
-    // composer and the turn is saved as failed.
-    try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:user prompt") != null);
+    // No model answered, so the prompt moves to the composer: the turn
+    // saves nothing, and a resend from the composer holds the prompt once.
+    var fixture = PromptFixture{};
+    try expectPromptRestored(&hooks, fixture.job());
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt keeps the prompt in a failed turn when the user switches models and the host cannot take it back" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+    const choices = [_]runtime_deps.OutOfCreditsChoice{.switch_model};
+    hooks.out_of_credits_choices = &choices;
+    hooks.give_back_fails = true;
+
+    try runSavedTurnFailure(&hooks, &.{
+        .{ .status = .forbidden, .err_body = out_of_credits_body },
+        .{ .content = "MUST_NOT_RUN" },
+    }, true);
     try expectOneFailedTurn(&hooks);
 }
 
@@ -16839,7 +16897,7 @@ test "processQueuedPrompt hands the prompt back and opens the model picker when 
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
     var restored_buf: [256]u8 = undefined;
-    const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    const restored = try std.mem.print(&restored_buf, "give_back_prompt:{s}", .{job.prompt});
     // The prompt is back before the picker opens, so the picker keeps it.
     const restore_index = logIndex(&hooks, restored).?;
     const picker_index = logIndex(&hooks, "event:open_model_picker").?;
@@ -16880,7 +16938,7 @@ test "processQueuedPrompt opens the provider picker for an AI Gateway 402 and en
     try std.testing.expectEqualStrings("Out of credits", needUserText(&hooks).?);
     try expectWaitingReason(&hooks, "AI Gateway requires a positive credit balance");
     var restored_buf: [256]u8 = undefined;
-    const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    const restored = try std.mem.print(&restored_buf, "give_back_prompt:{s}", .{job.prompt});
     // The picker opens while the request waits; the switch then hands the
     // prompt back.
     const picker_index = logIndex(&hooks, "event:open_provider_picker").?;
@@ -16925,7 +16983,7 @@ test "processQueuedPrompt opens the provider picker at the Google plan's monthly
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.daily_limit_count);
     var restored_buf: [256]u8 = undefined;
-    const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+    const restored = try std.mem.print(&restored_buf, "give_back_prompt:{s}", .{job.prompt});
     // The picker opens while the request waits; the switch then hands the
     // prompt back.
     const picker_index = logIndex(&hooks, "event:open_provider_picker").?;
@@ -16971,7 +17029,7 @@ test "processQueuedPrompt handles Google daily limit on plan and api-key routes 
         try std.testing.expectEqual(@as(?bool, true), hooks.daily_limit_last_offer_api_key);
         try std.testing.expectEqualStrings("Usage limit reached · resets in 5 h 18 min", needUserText(&hooks).?);
         var restored_buf: [256]u8 = undefined;
-        const restored = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
+        const restored = try std.mem.print(&restored_buf, "give_back_prompt:{s}", .{job.prompt});
         const restore_index = logIndex(&hooks, restored).?;
         const picker_index = logIndex(&hooks, "event:open_google_api_key_picker").?;
         try std.testing.expect(restore_index < picker_index);

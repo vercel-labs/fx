@@ -938,14 +938,31 @@ const StepCancel = struct {
     step_ctx: TraceContext,
     stop_state: *CommonStopState,
     finish_trace: *PromptFinishTrace,
-    origin: runtime_config.TurnOrigin,
+    prompt_return: PromptReturn,
+    /// The step's index in the turn, 0 for its first.
+    step: usize,
 
-    /// A provider switch ended the wait that just stopped: the prompt goes
-    /// back to the composer (`restorePromptAfterSwitch`). The caller ends the
-    /// turn as failed, since an interrupted turn's events, its restored prompt
-    /// among them, are dropped.
-    fn handBackIfSwitched(self: *const StepCancel, request_recovery: *const runtime_request_recovery.RequestRecovery) void {
-        if (request_recovery.endedForSwitch()) restorePromptAfterSwitch(self.deps, self.job.*, self.origin);
+    /// A provider switch ended the wait that just stopped. The request was
+    /// built for the provider the person left, so it never resends: an
+    /// unanswered prompt goes back to the composer to send on the new one
+    /// (`PromptReturn`). The caller ends the turn as failed, since an
+    /// interrupted turn's events are dropped.
+    fn handBackIfSwitched(
+        self: *const StepCancel,
+        request_recovery: *const runtime_request_recovery.RequestRecovery,
+        stream_ctx: *const runtime_assistant_stream.StreamChunkContext,
+    ) void {
+        if (!request_recovery.endedForSwitch()) return;
+        debug_trace.logf("recovery", "provider switch ended the waiting request", .{});
+        _ = self.prompt_return.giveBackUnanswered(self.job.*, self.answeredNothing(stream_ctx));
+    }
+
+    /// Whether no model answered the turn yet (`nothingAnsweredYet`): no
+    /// text in this attempt or one cut off before it, and no answer the
+    /// turn keeps for a stop.
+    fn answeredNothing(self: *const StepCancel, stream_ctx: *const runtime_assistant_stream.StreamChunkContext) bool {
+        const wrote = stream_ctx.raw_text.items.len > 0 or stream_ctx.interruption_source_or("").len > 0 or self.stop_state.retained_candidate != null;
+        return nothingAnsweredYet(self.step, self.within_turn_suffix.items, wrote, stream_ctx.saw_tool_start);
     }
 
     /// Ends the turn as failed after a provider switch ended its request's
@@ -1006,12 +1023,26 @@ const StepCancel = struct {
     /// queued for the next turn (RULES.md R3.8) and the turn is saved as
     /// interrupted.
     fn endWithSteering(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin, steering_allowed: bool) !CancelledStepEnd {
+        return self.endOrGiveBack(partial_assistant, origin, steering_allowed, false);
+    }
+
+    /// Ends the step as `endWithSteering` does. With `give_back`, a cancel
+    /// that no steering joins gives the turn's prompt back to the composer
+    /// in place of saving the turn (`PromptReturn`), as Esc does on a
+    /// request no model answered; a prompt that cannot go back keeps the
+    /// turn's save.
+    fn endOrGiveBack(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin, steering_allowed: bool, give_back: bool) !CancelledStepEnd {
         runtime_telemetry.traceCancelObserved(self.step_ctx, false);
         // Nothing more comes of the step's calls, so their Ctrl+O lines that
         // still wait show first, before steering that takes the request's
         // place or the turn's end, as a resume shows them.
         self.finalization.showWaitingRows();
         if (steering_allowed and try self.joinSteering(partial_assistant)) return .steered;
+        if (give_back and self.prompt_return.giveBackUnanswered(self.job.*, true)) {
+            try self.finalization.finish(.interrupted, null, null);
+            self.finish_trace.finish("given_back");
+            return .interrupted;
+        }
         try self.interrupt(partial_assistant, origin);
         return .interrupted;
     }
@@ -1104,7 +1135,7 @@ const StepCancel = struct {
             if (try request_recovery.waitForSend() != null) return if (steered) .steered_resend else .resend;
             if (request_recovery.budgetExhausted()) return .stopped;
             if (request_recovery.waitsForUser()) {
-                self.handBackIfSwitched(request_recovery);
+                self.handBackIfSwitched(request_recovery, stream_ctx);
                 return .stopped;
             }
             runtime_telemetry.traceCancelObserved(self.step_ctx, false);
@@ -9659,9 +9690,6 @@ fn pushUnsafeNoRetryStatus(
     });
 }
 
-/// A turn that can never recover hands the user's prompt back to the composer
-/// so nothing typed is lost. Only genuine user turns restore: resumed recovery
-/// jobs and subagent turns keep their own state.
 /// fx's words for why it could not send a request, cut to what the status
 /// line takes, with a mark where it was cut, so a long reason still shows.
 /// Borrows `buf`.
@@ -9684,22 +9712,64 @@ test "a reason too long for the status line is cut at a whole character, with a 
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
 }
 
-fn restorePromptAfterTerminalFailure(
+/// Gives a turn's prompt back to the person's composer when no model
+/// answered it, so the person owns it again and the conversation does not:
+/// the host leaves the turn out and keeps the prompt as an unsent input in
+/// one write (`AgentRuntimeDeps.give_back_prompt`), and the next request
+/// holds it only if the person sends it again (`tests/tla/session/GiveBack.tla`
+/// NoDoubleInstruction). A turn whose prompt cannot go back keeps it, as before.
+const PromptReturn = struct {
     deps: *const AgentRuntimeDeps,
-    job: QueuedPrompt,
-    config: Config,
-) void {
-    if (job.resumed.checkpoint != null) return;
-    handPromptBack(deps, job, config.origin);
+    agent: *runtime_agent.Agent,
+    /// The allocator of `agent`'s toolbox menu.
+    agent_alloc: Allocator,
+    finalization: *TurnFinalizationGuard,
+    origin: runtime_config.TurnOrigin,
+    /// The turn's end flags that its later saves check: once the prompt went
+    /// back, none of them saves the turn.
+    persisted: *bool,
+    materializing: *bool,
+
+    /// Gives `job`'s prompt back if nothing answered it (`nothingAnsweredYet`).
+    /// Returns whether it went back, now or earlier in the turn.
+    fn giveBackUnanswered(self: PromptReturn, job: QueuedPrompt, answered_nothing: bool) bool {
+        if (self.finalization.given_back) return true;
+        if (!answered_nothing or !givesPromptBack(job, self.origin)) return false;
+        const give_back = self.deps.give_back_prompt orelse return false;
+        give_back(self.deps.ctx, job.prompt, job.input_id) catch |err| {
+            debug_trace.logf("agent", "prompt kept in the turn turn_id={d} prompt_bytes={d} reason=give_back_failed err={s}", .{ self.finalization.turn_id, job.prompt.len, @errorName(err) });
+            return false;
+        };
+        self.finalization.given_back = true;
+        self.persisted.* = true;
+        self.materializing.* = true;
+        forgetConversationRecords(self.agent, self.agent_alloc, self.finalization);
+        debug_trace.logf("agent", "prompt given back turn_id={d} prompt_bytes={d}", .{ self.finalization.turn_id, job.prompt.len });
+        return true;
+    }
+};
+
+/// Whether `job`'s prompt can go back to the composer whole. Only the
+/// person's own prompt to the main conversation goes back: the composer
+/// sends what it holds as their words, so a subagent's report or a parent's
+/// task would speak as them (R4.4). The composer cannot take images back,
+/// and a turn a relaunch resumed continues one an earlier run started, so
+/// both keep their prompt.
+fn givesPromptBack(job: QueuedPrompt, origin: runtime_config.TurnOrigin) bool {
+    if (origin != .root or job.author != .user or job.delivery != .ordinary) return false;
+    if (job.images.len > 0) return false;
+    if (job.resumed.checkpoint != null or job.resumed.request != null or job.resumed.stop != null) return false;
+    return std.mem.trim(u8, job.prompt, " \t\r\n").len > 0;
 }
 
-/// A provider switch ended the request while it waited for the person. The
-/// request was built for the provider they left, so it never resends; the
-/// prompt goes back to the composer to send on the new one, also for a turn
-/// a relaunch resumed, since the person chose to leave its request.
-fn restorePromptAfterSwitch(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
-    debug_trace.logf("recovery", "provider switch ended the waiting request; its prompt goes back to the composer", .{});
-    handPromptBack(deps, job, origin);
+/// A turn left out of the conversation takes with it what it saved once
+/// for the whole conversation: the project rules and the toolbox menu it
+/// sent first (D93, D103). So the next turn saves them again, and a resume
+/// sends what that turn sent. The runtime context and the effort come from
+/// the history each turn (D94, D106).
+fn forgetConversationRecords(agent: *runtime_agent.Agent, agent_alloc: Allocator, finalization: *const TurnFinalizationGuard) void {
+    if (finalization.saved_sent_rules != null) agent.sent_rules.unsaved = true;
+    if (finalization.saved_toolbox_menu != null) agent.toolbox_menu.clear(agent_alloc);
 }
 
 /// Whether the turn is still at its first request with nothing from the
@@ -9730,51 +9800,15 @@ test "only fx's own notes leave a first request unanswered" {
     try std.testing.expect(!nothingAnsweredYet(0, &.{runtime_update}, false, true));
 }
 
-/// Puts a rejected main-chat prompt back in the composer after the person
-/// cancels a step-0 definitive model-unavailable wait with Esc, without
-/// withdrawing `job.input_id` (the cancelled turn commits as interrupted) and
-/// without trimming the user-authored prompt's leading or trailing whitespace.
-fn restorePromptAfterCancelledModelRejection(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
-    if (origin != .root or job.author != .user) return;
-    const restore = deps.restore_cancelled_model_rejection_prompt orelse return;
-    if (std.mem.trim(u8, job.prompt, " \t\r\n").len == 0) return;
-    restore(deps.ctx, job.prompt) catch |err| {
-        debug_trace.logf("agent", "failed to restore cancelled model-rejection prompt err={s}", .{@errorName(err)});
-    };
-}
-
-/// Puts the main conversation's prompt back in the composer and withdraws
-/// its accepted input. A subagent has no composer, and only the person's own
-/// prompt goes back: the composer sends what it holds as the person's words,
-/// so a subagent's report or a parent's task would speak as them (R4.4).
-fn handPromptBack(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
-    if (origin != .root or job.author != .user) return;
-    const restore = deps.restore_failed_prompt orelse return;
-    const prompt = std.mem.trim(u8, job.prompt, " \t\r\n");
-    if (prompt.len == 0) return;
-    restore(deps.ctx, prompt) catch |err| {
-        debug_trace.logf("agent", "failed to restore terminal-failure prompt err={s}", .{@errorName(err)});
-        return;
-    };
-    if (comptime runtime_profile.host.durable_sessions) {
-        if (job.input_id) |input_id| {
-            if (deps.withdraw_accepted_input) |withdraw| {
-                withdraw(deps.ctx, input_id) catch |err| {
-                    debug_trace.logf("agent", "failed to withdraw restored terminal-failure prompt err={s}", .{@errorName(err)});
-                };
-            }
-        }
-    }
-}
-
 /// Whether a turn that a failure ends with nothing else to save ends in the
 /// log as failed, with the user's message: some of it reached the log, and
 /// left open, a later launch would call it interrupted and send it again
 /// (`tests/tla/recovery/Resume.tla` EndFail). A request fx closed for a
 /// closed window keeps its turn open with a clean record for the next
-/// launch to resume (Close).
+/// launch to resume (Close). A turn whose prompt went back has nothing left
+/// in the log to end (`PromptReturn`).
 fn endsSavedTurnAsFailed(finalization: *const TurnFinalizationGuard, request_closed: bool) bool {
-    return finalization.state == .open and finalization.turn_saved and !request_closed;
+    return finalization.state == .open and finalization.turn_saved and !request_closed and !finalization.given_back;
 }
 
 /// The error a failed turn reports when the write that ends it fails too.
@@ -13071,6 +13105,15 @@ fn processQueuedPromptLoop(
         .interrupted_persisted_out = interrupted_persisted_ptr,
     };
     defer result_scope.release();
+    const prompt_return: PromptReturn = .{
+        .deps = deps,
+        .agent = agent,
+        .agent_alloc = lifecycle.outcome_allocator,
+        .finalization = finalization,
+        .origin = config.origin,
+        .persisted = &interrupted_persisted,
+        .materializing = &stop_state.terminal_materializing,
+    };
     var silent_tool_steps: usize = 0;
     var continuation_injected = false;
     // The last reply stopped for `other` with nothing in it and was answered
@@ -13244,7 +13287,8 @@ fn processQueuedPromptLoop(
             .step_ctx = step_ctx,
             .stop_state = stop_state,
             .finish_trace = &finish_trace,
-            .origin = config.origin,
+            .prompt_return = prompt_return,
+            .step = step,
         };
         // What ran since the last check, such as the turn's prompt image
         // save, can be a host wait that a one-thread host does not pulse.
@@ -13503,7 +13547,7 @@ fn processQueuedPromptLoop(
                 // dropped with its other events (`tests/tla/recovery/Resume.tla`
                 // EndFail).
                 if (request_recovery.endedForSwitch()) {
-                    step_cancel.handBackIfSwitched(&request_recovery);
+                    step_cancel.handBackIfSwitched(&request_recovery, &stream_ctx);
                     try step_cancel.endTurnForSwitch(&request_recovery, &stream_ctx);
                     return;
                 }
@@ -13605,8 +13649,7 @@ fn processQueuedPromptLoop(
                     root_model_pick_retry,
                 ) catch |err| switch (err) {
                     error.IdentityChanged, error.FxLoginAccountUnproven => {
-                        const restores_prompt = nothingAnsweredYet(step, within_turn_suffix.items, stream_ctx.raw_text.items.len > 0, stream_ctx.saw_tool_start);
-                        if (restores_prompt) restorePromptAfterTerminalFailure(deps, job, config);
+                        const restores_prompt = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
                         if (err == error.FxLoginAccountUnproven) try deps.pushTurnFailureNotice(if (restores_prompt)
                             credentials.turn_account_unproven_restored_message
                         else
@@ -14723,7 +14766,7 @@ fn processQueuedPromptLoop(
                         .cause = failure_cause,
                         .diagnostic = failure_diagnostic,
                     });
-                    restorePromptAfterTerminalFailure(deps, job, config);
+                    _ = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
                 }
                 try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
                 try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
@@ -15322,11 +15365,11 @@ fn processQueuedPromptLoop(
                             continue;
                         },
                         .switch_model => {
-                            // The prompt goes back to the composer before the
-                            // picker opens, so the picker keeps it as the
-                            // draft and the user can send it again on the new
-                            // model.
-                            restorePromptAfterTerminalFailure(deps, job, config);
+                            // An unanswered prompt goes back to the composer
+                            // before the picker opens, so the picker keeps it
+                            // as the draft and the user can send it again on
+                            // the new model.
+                            _ = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
                             try deps.push_event(deps.ctx, .open_model_picker);
                             // A subagent has no composer to send from again:
                             // its wait stays open across the picker, and the
@@ -15346,18 +15389,18 @@ fn processQueuedPromptLoop(
                             }
                         },
                         .use_gemini_api_key => {
-                            restorePromptAfterTerminalFailure(deps, job, config);
+                            _ = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
                             try deps.push_event(deps.ctx, .open_google_api_key_picker);
                         },
                         // The request was built for the provider the person
-                        // left, so it ends on its failure and the prompt goes
-                        // back to the composer to send on the new one
-                        // (`tests/tla/recovery/Resume.tla` EndFail).
-                        .provider_switched => restorePromptAfterSwitch(deps, job, config.origin),
+                        // left, so it ends on its failure and an unanswered
+                        // prompt goes back to the composer to send on the new
+                        // one (`tests/tla/recovery/Resume.tla` EndFail).
+                        .provider_switched => {
+                            _ = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
+                        },
                         .cancelled => {
-                            cancelled_model_rejection = model_rejected and
-                                job.resumed.checkpoint == null and
-                                nothingAnsweredYet(step, within_turn_suffix.items, stream_ctx.raw_text.items.len > 0, stream_ctx.saw_tool_start);
+                            cancelled_model_rejection = model_rejected and step_cancel.answeredNothing(&stream_ctx);
                         },
                     }
                 }
@@ -15394,19 +15437,19 @@ fn processQueuedPromptLoop(
                 // came as it waited to resend or for the person, so its
                 // steering joins the step.
                 const steering_joins_this_step = response_failure != null or settled_disposition != .completed;
-                switch (try step_cancel.endWithSteering(
+                // Esc on a request a model refused before it answered gives
+                // the prompt back in place of an interrupted turn.
+                switch (try step_cancel.endOrGiveBack(
                     stream_ctx.interruption_source_or(attempt_completion.content orelse ""),
                     .turn,
                     steering_joins_this_step or agent_steps.allowsStep(config.agent_step_limit, step + 1),
+                    cancelled_model_rejection,
                 )) {
                     .steered => {
                         steering_joins_step = steering_joins_this_step;
                         continue :agent_steps_loop;
                     },
-                    .interrupted => {
-                        if (cancelled_model_rejection) restorePromptAfterCancelledModelRejection(deps, job, config.origin);
-                        return;
-                    },
+                    .interrupted => return,
                 }
             }
 
@@ -15767,7 +15810,7 @@ fn processQueuedPromptLoop(
                 });
                 if (attempt_completion.provider_failure_cause == .non_retryable) {
                     try deps.pushTurnFailureNotice(try providerRefusalText(arena, gateway_model, attempt_completion, finish_reason.label()));
-                    restorePromptAfterTerminalFailure(deps, job, config);
+                    _ = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
                     const failed_assistant_source = stream_ctx.interruption_source_or("");
                     if (stop_state.retained_candidate == null and
                         std.mem.trim(u8, failed_assistant_source, " \t\r\n").len > 0)
@@ -15797,7 +15840,7 @@ fn processQueuedPromptLoop(
                             diagnostic,
                         );
                     }
-                    restorePromptAfterTerminalFailure(deps, job, config);
+                    _ = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
                 }
 
                 if (finish_reason == .content_filter) {
@@ -15982,6 +16025,13 @@ fn processQueuedPromptLoop(
                     "http_error",
                     null,
                 );
+                return;
+            }
+            // The prompt went back to the composer: the turn's notes go with
+            // it, and nothing of the turn is saved (`PromptReturn`).
+            if (finalization.given_back) {
+                try finalization.finish(.failed, null, null);
+                finish_trace.finish("http_error");
                 return;
             }
             if (try runtime_finalization.finishExecutionOnlyFailureIfNeeded(
@@ -20055,7 +20105,7 @@ test "eb03: append_steering_guidance carries SteeringMessage.input_id onto ChatM
     try std.testing.expectEqual(@as(?u64, null), suffix.items[1].input_id);
 }
 
-test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and restorePromptAfterTerminalFailure" {
+test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and the prompt's give-back" {
     const support = @import("tests/support.zig");
     const alloc = std.testing.allocator;
     const Capture = struct {
@@ -20063,8 +20113,8 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
         piece_count: usize = 0,
         checkpoint_ids: [2]?u64 = @splat(null),
         checkpoint_count: usize = 0,
-        withdrawn_id: ?u64 = null,
-        restored_count: usize = 0,
+        taken_id: ?u64 = null,
+        given_back_count: usize = 0,
 
         fn appendPiece(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -20077,13 +20127,10 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
             self.checkpoint_count += 1;
         }
         fn clearCheckpoint(_: *anyopaque) !void {}
-        fn restorePrompt(raw: *anyopaque, _: []const u8) !void {
+        fn giveBack(raw: *anyopaque, _: []const u8, taken: ?u64) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.restored_count += 1;
-        }
-        fn withdrawInput(raw: *anyopaque, id: u64) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.withdrawn_id = id;
+            self.given_back_count += 1;
+            self.taken_id = taken;
         }
     };
 
@@ -20097,8 +20144,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
         .set = Capture.setCheckpoint,
         .clear = Capture.clearCheckpoint,
     };
-    test_deps.restore_failed_prompt = Capture.restorePrompt;
-    test_deps.withdraw_accepted_input = Capture.withdrawInput;
+    test_deps.give_back_prompt = Capture.giveBack;
 
     var guard = TurnFinalizationGuard.init(&test_deps, 10, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
     defer guard.deinit();
@@ -20165,10 +20211,25 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     try std.testing.expectEqual(@as(usize, 2), capture.checkpoint_count);
     for (0..2) |i| try std.testing.expectEqual(@as(?u64, 64), capture.checkpoint_ids[i]);
 
-    var fixture = support.PromptFixture{};
-    restorePromptAfterTerminalFailure(&test_deps, job, fixture.config());
-    try std.testing.expectEqual(@as(usize, 1), capture.restored_count);
-    try std.testing.expectEqual(@as(?u64, 64), capture.withdrawn_id);
+    var agent: runtime_agent.Agent = .{};
+    var persisted = false;
+    var materializing = false;
+    const prompt_return: PromptReturn = .{
+        .deps = &test_deps,
+        .agent = &agent,
+        .agent_alloc = alloc,
+        .finalization = &guard,
+        .origin = .root,
+        .persisted = &persisted,
+        .materializing = &materializing,
+    };
+    try std.testing.expect(!prompt_return.giveBackUnanswered(job, false));
+    try std.testing.expectEqual(@as(usize, 0), capture.given_back_count);
+    try std.testing.expect(prompt_return.giveBackUnanswered(job, true));
+    try std.testing.expect(prompt_return.giveBackUnanswered(job, true));
+    try std.testing.expectEqual(@as(usize, 1), capture.given_back_count);
+    try std.testing.expectEqual(@as(?u64, 64), capture.taken_id);
+    try std.testing.expect(guard.given_back and persisted and materializing);
 
     var notice_fake = support.FakeAgentRuntimeDeps.init(alloc);
     defer notice_fake.deinit();

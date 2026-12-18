@@ -4229,6 +4229,22 @@ pub const Session = struct {
         if (comptime !durable_sessions_enabled) return 0;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const accepted = try self.acceptedInputLine(arena.allocator(), text, images);
+        _ = try self.write(&.{accepted.line});
+        self.next_input_id = accepted.id +| 1;
+        return accepted.id;
+    }
+
+    const AcceptedInputLine = struct { id: u64, line: sm.Event };
+
+    /// The `input_accepted` line for `text`, with the id it takes: strictly
+    /// above `last_seq` and any earlier id on this handle. A text larger than
+    /// `max_inline_piece_bytes` goes to a session blob, as `itemAs` does, when
+    /// the session is live on disk. The caller holds `mutex`; the line's
+    /// slices live in `a` or borrow `text`.
+    fn acceptedInputLine(self: *Session, a: Allocator, text: []const u8, images: []const types.ImageAttachment) !AcceptedInputLine {
         const known_last_seq = blk: {
             self.host.write_lock.lockUncancelable(io_mod.getIo());
             defer self.host.write_lock.unlock(io_mod.getIo());
@@ -4236,37 +4252,67 @@ pub const Session = struct {
         };
         const next_from_seq = std.math.add(u64, known_last_seq, 1) catch return error.InvalidArgument;
         const input_id = @max(self.next_input_id, next_from_seq);
-
-        var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
         const image_refs = try buildAcceptedImageRefs(a, images);
-
         if (text.len > max_inline_piece_bytes) {
             if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidArgument;
             if (self.handle.putBlob(text)) |hash| {
-                const refs = [_][]const u8{&hash};
-                _ = try self.write(&.{.{ .input_accepted = .{
+                const hash_copy = try a.dupe(u8, &hash);
+                const refs = try a.alloc([]const u8, 1);
+                refs[0] = hash_copy;
+                return .{ .id = input_id, .line = .{ .input_accepted = .{
                     .id = input_id,
-                    .text = try blobRefData(a, &hash),
-                    .blobs = &refs,
+                    .text = try blobRefData(a, hash_copy),
+                    .blobs = refs,
                     .images = image_refs,
-                } }});
-                self.next_input_id = input_id +| 1;
-                return input_id;
+                } } };
             } else |err| switch (err) {
                 // Before turn 1, the session is held in memory without a blobs directory.
                 error.InvalidTransition => {},
                 else => return err,
             }
         }
-        _ = try self.write(&.{.{ .input_accepted = .{
+        return .{ .id = input_id, .line = .{ .input_accepted = .{
             .id = input_id,
             .text = text,
             .images = image_refs,
-        } }});
-        self.next_input_id = input_id +| 1;
-        return input_id;
+        } } };
+    }
+
+    /// Gives the open turn's prompt back to the person in one write: `text`
+    /// becomes an unsent input again, `taken`, the input the turn took it
+    /// from, is withdrawn, and the open turn is dropped as superseded, so no
+    /// reader keeps it and nothing resumes it. The unsent input comes first,
+    /// so a write cut short still keeps the prompt. With no open turn, as
+    /// when the turn's prompt never reached the log, only the inputs change.
+    /// A crash before the write keeps the turn, after it the unsent input,
+    /// never both (`tests/tla/session/GiveBack.tla` NoDoubleInstruction, NoLoss). Returns the
+    /// unsent input's id. Allocates no returned memory.
+    pub fn giveBackOpenTurn(self: *Session, text: []const u8, taken: ?u64) !u64 {
+        if (comptime !durable_sessions_enabled) return 0;
+        const result = give: {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            break :give self.giveBackOpenTurnLocked(text, taken);
+        };
+        return holdIfRefused(result);
+    }
+
+    /// `giveBackOpenTurn`, with `mutex` held.
+    fn giveBackOpenTurnLocked(self: *Session, text: []const u8, taken: ?u64) !u64 {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const accepted = try self.acceptedInputLine(a, text, &.{});
+        var inputs: std.ArrayList(sm.Event) = .empty;
+        try inputs.append(a, accepted.line);
+        if (taken) |taken_id| try inputs.append(a, .{ .input_withdrawn = .{ .id = taken_id } });
+        if (self.turn_open) {
+            try self.dropOpenTurnLockedAfter("given_back", inputs.items);
+        } else {
+            _ = try self.write(inputs.items);
+        }
+        self.next_input_id = accepted.id +| 1;
+        return accepted.id;
     }
 
     fn buildAcceptedImageRefs(
@@ -5070,12 +5116,19 @@ pub const Session = struct {
     /// `dropOpenTurn`, with `mutex` held.
     fn dropOpenTurnLocked(self: *Session, reason: []const u8) !void {
         if (!self.turn_open) return;
+        return self.dropOpenTurnLockedAfter(reason, &.{});
+    }
+
+    /// `dropOpenTurnLocked` for an open turn, with `before` written ahead of
+    /// the drop in the same batch.
+    fn dropOpenTurnLockedAfter(self: *Session, reason: []const u8, before: []const sm.Event) !void {
+        std.debug.assert(self.turn_open);
         const token = self.turn_token;
         // The supersede marks the open turn's captures as not written, so they are counted first.
         const dropped = self.droppedCaptureCounts(token);
         // A continuation fx leaves out is given up: its close says where the history starts now.
         if (self.open_continued) self.given_up_start = self.givenUpStart();
-        try self.supersedeOpenTurn(reason);
+        try self.supersedeOpenTurnAfter(reason, before);
         if (token != 0) {
             self.logDroppedCaptures("dropped_turn", dropped);
             self.clearCapturesOf(token);
@@ -5090,15 +5143,22 @@ pub const Session = struct {
     /// (D98). A given-up continuation's close carries its history start
     /// (`given_up_start`), also when a later write closes it.
     fn supersedeOpenTurn(self: *Session, reason: []const u8) !void {
+        return self.supersedeOpenTurnAfter(reason, &.{});
+    }
+
+    /// `supersedeOpenTurn`, with `before` written ahead of the close in the
+    /// same batch.
+    fn supersedeOpenTurnAfter(self: *Session, reason: []const u8, before: []const sm.Event) !void {
         debug_trace.logf("session", "event=sessions_v2_turn_superseded session={s} reason={s}", .{ self.id(), reason });
         const was_continued = self.open_continued;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
-        const data = if (self.given_up_start) |start| try jsonValue(arena.allocator(), start) else "{}";
-        _ = try self.write(&.{
+        const a = arena.allocator();
+        const data = if (self.given_up_start) |start| try jsonValue(a, start) else "{}";
+        _ = try self.write(try std.mem.concat(a, sm.Event, &.{ before, &.{
             .{ .item = .{ .type = superseded_type, .data = data } },
             .{ .turn_interrupted = .failed },
-        });
+        } }));
         self.given_up_start = null;
         self.supersedes += 1;
         self.turn_open = false;
@@ -19297,6 +19357,74 @@ test "a dropped open turn leaves no history entry and nothing to resume" {
     try testing.expectEqual(@as(usize, 1), restored.history.len);
     try testing.expectEqualStrings("kept", restored.history[0].assistant.user.text);
     try testing.expectEqual(@as(?Session.InterruptedRequest, null), try r.interruptedRequest());
+}
+
+test "a prompt given back leaves the conversation and waits as an unsent input, in one write" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var recorder = WriteBatchRecorder{ .alloc = testing.allocator };
+    recorder.install();
+    defer recorder.uninstall();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("kept") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
+    const prompt = "  rejected prompt\n\nsecond line  ";
+    const taken = try s.recordInputAccepted(prompt);
+    try s.appendProgress(.{ .text = @constCast(prompt), .input_id = taken }, .{}, .{});
+
+    const before = recorder.batches.items.len;
+    const unsent = try s.giveBackOpenTurn(prompt, taken);
+    try testing.expect(unsent > taken);
+    try testing.expectEqual(before + 1, recorder.batches.items.len);
+    const batch = recorder.batches.items[before].entries;
+    try testing.expectEqual(@as(usize, 4), batch.len);
+    try testing.expect(batch[0].kind == .input_accepted);
+    try testing.expectEqual(@as(?u64, unsent), batch[0].input_id);
+    try testing.expect(batch[1].kind == .input_withdrawn);
+    try testing.expectEqual(@as(?u64, taken), batch[1].input_id);
+    try testing.expectEqualStrings(superseded_type, batch[2].item_type.?);
+    try testing.expect(batch[3].kind == .turn_interrupted);
+
+    var pending = try s.pendingAcceptedInputs(testing.allocator);
+    defer pending.deinit(testing.allocator);
+    try testing.expectEqualSlices(u64, &.{unsent}, pending.ids);
+    try testing.expectEqualStrings(prompt, pending.texts[0]);
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), restored.history.len);
+    try testing.expectEqualStrings("kept", restored.history[0].assistant.user.text);
+    try testing.expectEqual(@as(?Session.InterruptedRequest, null), try r.interruptedRequest());
+    var reopened_pending = try r.pendingAcceptedInputs(testing.allocator);
+    defer reopened_pending.deinit(testing.allocator);
+    try testing.expectEqualSlices(u64, &.{unsent}, reopened_pending.ids);
+}
+
+test "a large prompt given back keeps its whole text in a blob, and with no open turn only the inputs change" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("kept") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
+    const large = try testing.allocator.alloc(u8, max_inline_piece_bytes + 100);
+    defer testing.allocator.free(large);
+    @memset(large, 'x');
+    large[0] = '\n';
+    const taken = try s.recordInputAccepted(large);
+    const unsent = try s.giveBackOpenTurn(large, taken);
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, s.id(), superseded_type));
+    var pending = try s.pendingAcceptedInputs(testing.allocator);
+    defer pending.deinit(testing.allocator);
+    try testing.expectEqualSlices(u64, &.{unsent}, pending.ids);
+    try testing.expectEqualStrings(large, pending.texts[0]);
 }
 
 test "a dropped open turn discards its held workspace captures, so the next turn writes none of them" {

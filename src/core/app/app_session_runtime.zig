@@ -99,6 +99,8 @@ const status_note = @import("../output/status_note.zig");
 
 /// The note when a kept draft comes back to a box that cannot take it with
 /// what was typed meanwhile.
+const given_back_kept_in_log = "The prompt that was not sent could not go back in the box. It comes back when you open this chat again.";
+const given_back_not_kept = "The prompt that was not sent could not go back in the box, so it was not kept.";
 const draft_did_not_fit = "The unsent text kept from before did not fit in the box with what you typed, so it was not put back.";
 const BackgroundSessionPolicy = session_persistence.BackgroundSessionPolicy;
 const LiveSessionWait = session_persistence.LiveSessionWait;
@@ -1306,12 +1308,33 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        pub fn withdrawAcceptedInput(agent: *AppAgent, input_id: u64) !void {
-            if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
+        /// Where a given-back prompt waits in the session log: its unsent
+        /// input, and the session that keeps it. Both null when the agent
+        /// keeps no log. Owns `session_id`.
+        pub const GivenBackInput = struct {
+            input_id: ?u64 = null,
+            session_id: ?[]u8 = null,
+
+            pub fn deinit(self: *GivenBackInput) void {
+                if (self.session_id) |id| std.heap.c_allocator.free(id);
+                self.* = .{};
+            }
+        };
+
+        /// The worker's `give_back_prompt`: the session leaves the open turn
+        /// out and keeps `prompt` as an unsent input in place of `taken`, in
+        /// one write (`Session.giveBackOpenTurn`). An error leaves the log as
+        /// it was, and the turn keeps its prompt.
+        pub fn giveBackOpenTurn(agent: *AppAgent, prompt: []const u8, taken: ?u64) !GivenBackInput {
+            if (comptime !runtime_profile.allows(App, .durable_sessions) or !agents.hasAgentField(App, "session_persistence")) return .{};
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-            const v2 = agent.session_persistence.v2 orelse return;
-            try v2.recordInputWithdrawn(input_id);
+            const v2 = agent.session_persistence.v2 orelse return .{};
+            const session_id = try std.heap.c_allocator.dupe(u8, v2.id());
+            errdefer std.heap.c_allocator.free(session_id);
+            const input_id = try v2.giveBackOpenTurn(prompt, taken);
+            debug_trace.logf("session", "event=prompt_given_back bytes={d} input={d} taken={?d}", .{ prompt.len, input_id, taken });
+            return .{ .input_id = input_id, .session_id = session_id };
         }
 
         /// Starts the session an instance opens with. In a profile, it starts
@@ -3459,9 +3482,34 @@ pub fn Runtime(comptime App: type) type {
             // field mid-key or leave with the line. They wait in the log
             // until the entry lets the composer go.
             if (provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) return;
+            // The draft file shows the prompts it names in their place, which
+            // is known once it opened.
+            if (draftOpensLater(app, agent)) return;
             const task = restore.takeCompleted() orelse return;
             defer task.deinit();
             try applyPendingInputRestore(app, agent, task);
+        }
+
+        pub fn keyEntryHoldsComposer(app: *App) bool {
+            return provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app);
+        }
+
+        fn draftOpensLater(app: *App, agent: *AppAgent) bool {
+            if (comptime !keepsDrafts()) return false;
+            if (agent != &app.main_agent) return false;
+            const v2 = agent.session_persistence.v2 orelse return false;
+            return agent.session_persistence.draft.opensLater(v2.draftKey());
+        }
+
+        /// The unsent inputs the main conversation's draft file named when
+        /// it opened for `v2`, which it shows in their place. Caller frees
+        /// them with the saver's allocator.
+        fn takeDraftNamedInputs(app: *App, agent: *AppAgent, v2: *session_adapter.Session) ?[]u64 {
+            if (comptime !keepsDrafts()) return null;
+            if (agent != &app.main_agent) return null;
+            const saver = &agent.session_persistence.draft;
+            if (saver.bindsAnother(v2.draftKey())) return null;
+            return saver.takeOpenedInputs();
         }
 
         /// Keeps the main conversation's unsent text in its session's draft
@@ -3475,13 +3523,17 @@ pub fn Runtime(comptime App: type) type {
             const agent = &app.main_agent;
             const v2 = agent.session_persistence.v2 orelse return;
             const saver = &agent.session_persistence.draft;
+            const was_busy = saver.busy();
             saver.collect();
             // A task that runs ends on its own; the loop looks again soon (R2.1).
             if (saver.busy()) return;
+            if (was_busy) withdrawHeldInputs(agent, v2, .kept);
             const now_ms = io_mod.milliTimestamp();
             const max_bytes = App.input_limits.composer_bytes;
             const key = v2.draftKey();
             if (saver.bindsAnother(key)) return moveDraft(app, saver, v2, key, max_bytes, now_ms);
+            // A draft this window does not write never names the held inputs.
+            if (!saver.ready) withdrawHeldInputs(agent, v2, .all);
             if (saver.offered) |kept| {
                 const holder = ownDraftHolder(app) orelse return;
                 if (own_draft.boxIsOwn(holder)) {
@@ -3502,7 +3554,7 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 };
                 defer app.alloc.free(text);
-                saver.note(revision, text, now_ms);
+                saver.note(revision, text, heldInputs(agent, v2), now_ms);
             }
             if (!saver.saveDue(now_ms)) return;
             const text = own_draft.text(app.alloc, holder) catch |err| {
@@ -3510,7 +3562,89 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer app.alloc.free(text);
-            saver.startSave(text, max_bytes, now_ms);
+            saver.startSave(text, heldInputs(agent, v2), max_bytes, now_ms);
+        }
+
+        /// Tells the person that a prompt a turn gave back could not go in
+        /// the composer, and whether its session keeps it for the next open.
+        pub fn noteGivenBackPromptNotPlaced(app: *App, kept_in_log: bool) void {
+            const body = if (kept_in_log) given_back_kept_in_log else given_back_not_kept;
+            status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = body }) catch |err| {
+                debug_trace.logf("worker", "event=given_back_note_failed err={s}", .{@errorName(err)});
+            };
+        }
+
+        /// The unsent inputs of `v2`'s log whose prompts the box holds.
+        fn heldInputs(agent: *AppAgent, v2: *session_adapter.Session) []const u64 {
+            return agent.session_persistence.held_inputs.of(draft_saver.HeldInputs.sessionKey(v2.id()));
+        }
+
+        /// The box holds a prompt that waits in `v2`'s log as `input_id`,
+        /// which fx gave back or a reopen restored: the log keeps it until
+        /// the draft file names it (`withdrawHeldInputs`). Where this window
+        /// writes no draft, or past what a draft names, the log withdraws it
+        /// at once, so a later open never brings back a prompt the person
+        /// sent or cleared.
+        pub fn holdInput(app: *App, agent: *AppAgent, input_id: u64) void {
+            if (comptime !runtime_profile.allows(App, .durable_sessions) or !agents.hasAgentField(App, "session_persistence")) return;
+            const persistence = &agent.session_persistence;
+            const v2 = persistence.v2 orelse return;
+            if (comptime keepsDrafts()) {
+                // The box's revision may not change, as when the prompt
+                // follows a draft history browsing set aside.
+                if (agent == &app.main_agent) persistence.draft.forgetNote();
+                if (draftHoldsInputs(app, agent, v2)) {
+                    if (persistence.held_inputs.hold(persistence.draft.alloc, draft_saver.HeldInputs.sessionKey(v2.id()), input_id)) {
+                        return;
+                    } else |err| {
+                        debug_trace.logf("draft", "event=input_not_held input={d} err={s}", .{ input_id, @errorName(err) });
+                    }
+                }
+            }
+            persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer persistence.write_mutex.unlock(io_mod.getIo());
+            v2.recordInputWithdrawn(input_id) catch |err| {
+                debug_trace.logf("session", "event=input_withdrawn_write_failed id={d} err={s}", .{ input_id, @errorName(err) });
+            };
+        }
+
+        /// Whether `agent`'s box keeps a draft file this window writes, which
+        /// can name the inputs it holds: only the main conversation's does.
+        fn draftHoldsInputs(app: *App, agent: *AppAgent, v2: *session_adapter.Session) bool {
+            if (comptime !keepsDrafts()) return false;
+            return agent == &app.main_agent and agent.session_persistence.draft.writesFor(v2.draftKey());
+        }
+
+        /// Which held inputs the log withdraws: those the draft file now
+        /// names, as the draft keeps their prompts from here on, or all of
+        /// them, when this window writes no draft that could name them.
+        const HeldWithdrawal = enum { kept, all };
+
+        fn withdrawHeldInputs(agent: *AppAgent, v2: *session_adapter.Session, which: HeldWithdrawal) void {
+            const persistence = &agent.session_persistence;
+            const session = draft_saver.HeldInputs.sessionKey(v2.id());
+            var all: [draft_saver.HeldInputs.capacity]u64 = undefined;
+            const held = persistence.held_inputs.of(session);
+            if (held.len == 0) return;
+            @memcpy(all[0..held.len], held);
+            const named = switch (which) {
+                .kept => persistence.draft.keptInputs(),
+                .all => all[0..held.len],
+            };
+            var buf: [draft_saver.HeldInputs.capacity]u64 = undefined;
+            const taken = persistence.held_inputs.takeNamed(session, named, &buf);
+            if (taken.len == 0) return;
+            persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer persistence.write_mutex.unlock(io_mod.getIo());
+            v2.recordInputsWithdrawn(taken) catch |err| {
+                // A draft that names them shows them in their place at a reopen.
+                debug_trace.logf("draft", "event=held_inputs_withdraw_failed count={d} which={s} err={s}", .{ taken.len, @tagName(which), @errorName(err) });
+                if (which == .kept) persistence.held_inputs.putBack(taken);
+                return;
+            };
+            debug_trace.logf("draft", "event=held_inputs_withdrawn count={d} which={s}", .{ taken.len, @tagName(which) });
+            // The next write names only the inputs still held.
+            persistence.draft.forgetNote();
         }
 
         fn keepsDrafts() bool {
@@ -3580,7 +3714,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
             defer saver.deinit();
-            if (agent.session_persistence.v2 == null) return;
+            const v2 = agent.session_persistence.v2 orelse return;
+            // Held inputs the box cannot name stay in the log for the next open.
             const holder = ownDraftHolder(app) orelse return;
             // Before the join: the open's read of a kept draft can end only now.
             const untaken = saver.settleForExit() orelse "";
@@ -3594,7 +3729,8 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             defer app.alloc.free(last);
-            saver.flushForExit(last, App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            saver.flushForExit(last, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            withdrawHeldInputs(agent, v2, .kept);
         }
 
         fn applyPendingInputRestore(
@@ -3633,6 +3769,19 @@ pub fn Runtime(comptime App: type) type {
             };
             const pending = &(task.pending orelse return);
             if (pending.ids.len == 0 and pending.unreadable_ids.len == 0) return;
+            // The draft shows the prompts it names, so they are withdrawn
+            // without a second copy (`tests/tla/session/GiveBack.tla`
+            // OnceAfterReopen).
+            const draft_named = takeDraftNamedInputs(app, agent, v2);
+            defer if (draft_named) |ids| agent.session_persistence.draft.alloc.free(ids);
+            const shown_by_draft: []const u64 = draft_named orelse &.{};
+            var restored_count: usize = 0;
+            for (pending.ids) |id| {
+                if (std.mem.findScalar(u64, shown_by_draft, id) == null) restored_count += 1;
+            }
+            if (restored_count < pending.ids.len) {
+                debug_trace.logf("session", "event=pending_inputs_shown_by_draft count={d}", .{pending.ids.len - restored_count});
+            }
 
             var combined_text: std.ArrayList(u8) = .empty;
             defer combined_text.deinit(app.alloc);
@@ -3650,7 +3799,7 @@ pub fn Runtime(comptime App: type) type {
             var next_image_id: usize = if (has_images_owner) agent.next_image_id else 1;
             var failed_images: usize = 0;
 
-            if (pending.ids.len > 0) {
+            if (restored_count > 0) {
                 // The prompts are withdrawn from the log below, so they must
                 // land in the person's own draft: a menu that borrows the
                 // composer as its query would drop them when it closes, and
@@ -3663,8 +3812,11 @@ pub fn Runtime(comptime App: type) type {
                 }
                 const existing_len = if (has_composer) app.input_runtime.edit_state.input.items.len else 0;
                 const base_offset: usize = if (existing_len > 0) existing_len + 2 else 0;
-                for (pending.texts, pending.images, 0..) |prompt_text, prompt_images, prompt_index| {
-                    if (prompt_index > 0) try combined_text.appendSlice(app.alloc, "\n\n");
+                var staged_count: usize = 0;
+                for (pending.ids, pending.texts, pending.images, 0..) |prompt_id, prompt_text, prompt_images, prompt_index| {
+                    if (std.mem.findScalar(u64, shown_by_draft, prompt_id) != null) continue;
+                    if (staged_count > 0) try combined_text.appendSlice(app.alloc, "\n\n");
+                    staged_count += 1;
                     const prompt_verified: []const bool = if (prompt_index < task.image_verified.len)
                         task.image_verified[prompt_index]
                     else
@@ -3715,19 +3867,33 @@ pub fn Runtime(comptime App: type) type {
             }
             if (comptime @hasDecl(App, "writeDomainNotice")) {
                 var notice_buf: [288]u8 = undefined;
-                if (formatRestoreNotice(&notice_buf, pending.texts.len, failed_images, pending.unreadable_ids.len)) |body| {
-                    app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = body }, true) catch |err| {
+                if (formatRestoreNotice(&notice_buf, restored_count, failed_images, pending.unreadable_ids.len)) |body| {
+                    if (body.len > 0) app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = body }, true) catch |err| {
                         debug_trace.logf("session", "event=restore_notice_failed err={s}", .{@errorName(err)});
                     };
                 } else |err| {
                     debug_trace.logf("session", "event=restore_notice_failed err={s}", .{@errorName(err)});
                 }
             }
+            // A restored prompt of text alone waits in the log until the
+            // draft file names it, as a given-back prompt does; the draft
+            // keeps no image, so one with images leaves the log at once.
+            var withdrawn: std.ArrayList(u64) = .empty;
+            defer withdrawn.deinit(app.alloc);
+            try withdrawn.ensureTotalCapacity(app.alloc, pending.ids.len);
+            const holds = has_composer and draftHoldsInputs(app, agent, v2);
+            for (pending.ids, pending.images) |id, images| {
+                if (holds and images.len == 0 and std.mem.findScalar(u64, shown_by_draft, id) == null) {
+                    holdInput(app, agent, id);
+                } else {
+                    withdrawn.appendAssumeCapacity(id);
+                }
+            }
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-            if (pending.ids.len > 0) {
-                v2.recordInputsWithdrawn(pending.ids) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_batch_failed count={d} err={s}", .{ pending.ids.len, @errorName(err) });
+            if (withdrawn.items.len > 0) {
+                v2.recordInputsWithdrawn(withdrawn.items) catch |err| {
+                    debug_trace.logf("session", "event=input_withdrawn_batch_failed count={d} err={s}", .{ withdrawn.items.len, @errorName(err) });
                 };
             }
             if (pending.unreadable_ids.len > 0) {
@@ -3742,7 +3908,7 @@ pub fn Runtime(comptime App: type) type {
         /// as Down past the newest entry ends it: the draft comes back, and
         /// the prompts follow it. The recalled entry stays in history; an
         /// edit made to it is dropped, as Down drops it, and traced.
-        fn returnToBrowsedDraft(app: *App, agent: *AppAgent, comptime has_images_owner: bool) !void {
+        pub fn returnToBrowsedDraft(app: *App, agent: *AppAgent, comptime has_images_owner: bool) !void {
             const input = &app.input_runtime;
             const index = input.composer_history.activeIndex() orelse return;
             const shown = input.edit_state.input.items;

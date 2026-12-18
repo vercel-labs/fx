@@ -1012,6 +1012,10 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Records each prompt the runtime hands back to the composer.
     capture_restored_prompts: bool = false,
     restored_prompts: std.ArrayList([]u8) = .empty,
+    /// The host fails each give-back, so the turn keeps its prompt.
+    give_back_fails: bool = false,
+    /// The input the last give-back said the turn took its prompt from.
+    given_back_input_id: ?u64 = null,
     cancel_on_recovery_reservation: ?*std.atomic.Value(bool) = null,
     cancel_on_settled_checkpoint: ?*std.atomic.Value(bool) = null,
     route_recovery_status_error_attempt: ?usize = null,
@@ -1264,8 +1268,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 .set = setRecoveryCheckpoint,
                 .clear = clearRecoveryCheckpoint,
             } else null,
-            .restore_failed_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreFailedPrompt else null,
-            .restore_cancelled_model_rejection_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreCancelledModelRejectionPrompt else null,
+            .give_back_prompt = if (self.capture_restored_prompts or self.record_restored_prompt or self.give_back_fails) giveBackPrompt else null,
             .confirm_session_writer = confirmSessionWriter,
             .propagate_grant = @This().propagateGrant,
             .push_event = pushEvent,
@@ -1346,18 +1349,11 @@ pub const FakeAgentRuntimeDeps = struct {
         self.recovery_checkpoint_clears += 1;
     }
 
-    fn restoreFailedPrompt(raw: *anyopaque, prompt: []const u8) !void {
+    fn giveBackPrompt(raw: *anyopaque, prompt: []const u8, taken: ?u64) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        if (self.record_restored_prompt) try self.record("restore_failed_prompt:{s}", .{prompt});
-        if (!self.capture_restored_prompts) return;
-        const owned = try self.alloc.dupe(u8, prompt);
-        errdefer self.alloc.free(owned);
-        try self.restored_prompts.append(self.alloc, owned);
-    }
-
-    fn restoreCancelledModelRejectionPrompt(raw: *anyopaque, prompt: []const u8) !void {
-        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        if (self.record_restored_prompt) try self.record("restore_cancelled_model_rejection_prompt:{s}", .{prompt});
+        if (self.give_back_fails) return error.TestGiveBackFailed;
+        if (self.record_restored_prompt) try self.record("give_back_prompt:{s}", .{prompt});
+        self.given_back_input_id = taken;
         if (!self.capture_restored_prompts) return;
         const owned = try self.alloc.dupe(u8, prompt);
         errdefer self.alloc.free(owned);

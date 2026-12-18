@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import {
   fakeGatewayFinalText,
+  isComposerLine,
   isEmptyComposerLine,
   lastComposerLine,
   startDynamicFakeGateway,
@@ -653,7 +654,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   );
 
   test(
-    "a failed prompt while a shortcut's /usage is open keeps a draft history browsing set aside behind the empty composer",
+    "a given-back prompt while a shortcut's /usage is open follows a draft history browsing set aside behind the empty composer",
     async () => {
       let releaseFail!: () => void;
       const failGate = new Promise<void>((r) => {
@@ -694,10 +695,18 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendHexBytes(["06"]);
       await session.waitForText("tab period", TIMEOUT);
 
-      // The failed prompt closes /usage and finds the composer holding the draft.
+      // The failed prompt closes /usage, browsing gives the draft back as
+      // Down would, and the prompt follows it.
       releaseFail();
-      await session.waitForPane((pane) => !pane.includes("tab period"), TIMEOUT);
-      expect(await composerAfterDown(session)).toBe("keep my browsed draftZ");
+      const back = await session.waitForPane(
+        (pane) => !pane.includes("tab period") && liveComposerLine(pane).includes("failing prompt"),
+        TIMEOUT,
+      );
+      const composerRows = back.split("\n").filter(isComposerLine);
+      expect(composerRows.findLastIndex((row) => row.includes("keep my browsed draft"))).toBeLessThan(
+        composerRows.findLastIndex((row) => row.includes("failing prompt")),
+      );
+      expect(await composerAfterDown(session)).toBe("failing promptZ");
     },
     TIMEOUT * 2,
   );

@@ -555,15 +555,14 @@ pub const AgentRuntimeDeps = struct {
     /// recovery, as `fx ask --json` does, forgets the previous request's
     /// here. Null: the host keeps no per-request report.
     begin_route_recovery_request: ?*const fn (ctx: *anyopaque) void = null,
-    /// A turn that can never recover hands the user's prompt back to the
-    /// composer so nothing typed is lost. Null: host keeps the prompt as-is.
-    restore_failed_prompt: ?*const fn (ctx: *anyopaque, prompt: []const u8) anyerror!void = null,
-    /// A step-0 root definitive model-rejection wait cancelled with Esc hands
-    /// the original user prompt back to an empty composer during cancelled drain.
-    restore_cancelled_model_rejection_prompt: ?*const fn (ctx: *anyopaque, prompt: []const u8) anyerror!void = null,
-    /// Records `input_withdrawn` when a failed turn hands a queued prompt back
-    /// to the composer so resume does not restore it a second time.
-    withdraw_accepted_input: ?*const fn (ctx: *anyopaque, input_id: u64) anyerror!void = null,
+    /// Gives the running turn's prompt back to the person's composer, as its
+    /// one owner from now on: the host's session leaves the turn out and
+    /// keeps `prompt` as an unsent input in place of `taken`, the input the
+    /// turn took it from, in one write, then puts the prompt in the composer
+    /// (`tests/tla/session/GiveBack.tla` NoDoubleInstruction, NoLoss). An error leaves the turn
+    /// as it was: the caller then keeps the prompt in the turn. Null: the
+    /// host has no composer.
+    give_back_prompt: ?*const fn (ctx: *anyopaque, prompt: []const u8, taken: ?u64) anyerror!void = null,
     push_command_output_complete: *const fn (ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) anyerror!void,
     push_http_error: *const fn (ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) anyerror!void,
     /// `rejected_token` is the access token the provider just answered 401

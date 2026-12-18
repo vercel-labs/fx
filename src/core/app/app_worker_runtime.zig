@@ -28,6 +28,7 @@ const types = @import("../shared/types.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const own_draft = @import("../input/own_draft.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const ui_render = @import("../../ui/render.zig");
@@ -782,14 +783,13 @@ pub fn Runtime(comptime App: type) type {
                 .turn_token_update,
                 .turn_phase_update,
                 .diff_block,
-                .restore_failed_prompt,
                 => .drop,
                 .route_recovery_status => .drop,
                 // A stopped turn's calls still show where they happened.
                 .model_call => .admit,
-                // Only step-0 root definitive model-rejection cancels hand back
-                // the original prompt during cancelled drain (never overwriting a draft).
-                .restore_cancelled_model_rejection_prompt => .admit,
+                // The session already left the turn out, so the prompt is
+                // the person's alone, also after a cancel.
+                .prompt_given_back => .admit,
                 // The check stands for the turns after a stopped one.
                 .launch_effort_settled => .admit,
                 .command_output_complete => |lifecycle_id| if (cancelledCommandCompletionMatches(presenter, lifecycle_id))
@@ -2368,7 +2368,7 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         try handlers.error_text(handlers.ctx, notice.*);
                     },
-                    .restore_failed_prompt, .restore_cancelled_model_rejection_prompt => |prompt| try restoreFailedPrompt(app, agent, prompt),
+                    .prompt_given_back => |given| try putGivenBackPrompt(app, agent, given),
                 }
                 applied = true;
             }
@@ -2377,15 +2377,62 @@ pub fn Runtime(comptime App: type) type {
             try handlers.tool_lifecycle.finish_batch(app.alloc);
         }
 
-        /// Puts a failed prompt back into an empty composer as one fresh
-        /// edit, so Undo and Down find nothing from before it. A draft typed
-        /// while the turn retried stays, and the prompt is not restored.
-        fn restoreFailedPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !void {
+        /// Puts a prompt a turn gave back into its composer. Its session
+        /// already left the turn out, so the prompt is the person's alone:
+        /// it never replaces a draft typed meanwhile and is never dropped,
+        /// but follows that draft, as a kept draft does
+        /// (`own_draft.separator`). The session log keeps it as an unsent
+        /// input until the draft file holds it (`holdInput`). A prompt of a
+        /// session this agent no longer shows, or one the composer cannot
+        /// take, stays in that log, and the session's next open restores it.
+        fn putGivenBackPrompt(app: *App, agent: *AppAgent, given: worker_runtime.GivenBackPrompt) !void {
+            const Session = app_session_runtime.Runtime(App);
+            const has_session = comptime agents.hasAgentField(App, "session_persistence");
+            if (comptime has_session) {
+                if (given.session_id) |session_id| {
+                    const active = Session.activeSessionId(agent);
+                    if (active == null or !std.mem.eql(u8, active.?, session_id)) {
+                        debug_trace.logf("worker", "event=given_back_prompt_left_in_log reason=session_changed bytes={d}", .{given.text.len});
+                        return;
+                    }
+                }
+            }
+            if (!try placeGivenBackPrompt(app, agent, given.text)) {
+                if (given.input_id == null) {
+                    debug_trace.logf("worker", "event=given_back_prompt_dropped reason=not_placed bytes={d}", .{given.text.len});
+                } else {
+                    debug_trace.logf("worker", "event=given_back_prompt_left_in_log reason=not_placed bytes={d}", .{given.text.len});
+                }
+                if (comptime has_session) Session.noteGivenBackPromptNotPlaced(app, given.input_id != null);
+                return;
+            }
+            if (comptime has_session) {
+                if (given.input_id) |input_id| Session.holdInput(app, agent, input_id);
+            }
+        }
+
+        /// Puts `prompt` after the person's own draft: in the composer, once
+        /// the menus that borrow it close and history browsing gives the
+        /// draft back, or in the draft a key entry or another screen set
+        /// aside. False, changing nothing, when it does not fit, or a key
+        /// field's line holds the composer and set no draft aside.
+        fn placeGivenBackPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !bool {
+            const max_bytes = composerLimit(App);
             // The composer and its menus belong to the agent on screen. A
-            // hidden agent's prompt goes back to the draft that agent keeps
-            // until it is on screen again.
-            if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
-            if (giveBackBorrowedComposer(app, "failed_prompt_restored")) app.shell.render_requests.request(.footer);
+            // hidden agent's prompt goes to the draft that agent keeps until
+            // it is on screen again.
+            if (offScreen(app, agent)) {
+                if (comptime !@hasField(App, "agent_on_screen")) return false;
+                const draft = app_agents_runtime.Runtime(App).hiddenDraftOf(app, agent) orelse {
+                    debug_trace.logf("input", "event=given_back_prompt_not_placed reason=no_hidden_draft prompt_bytes={d}", .{prompt.len});
+                    return false;
+                };
+                const appended = draft.holdsInput();
+                if (!try draft.appendToDraft(app.alloc, own_draft.separator, prompt, max_bytes)) return false;
+                debug_trace.logf("input", "event=given_back_prompt_kept_with_hidden_agent prompt_bytes={d} appended={}", .{ prompt.len, appended });
+                return true;
+            }
+            if (giveBackBorrowedComposer(app, "prompt_given_back")) app.shell.render_requests.request(.footer);
             if (comptime @hasField(@TypeOf(app.input_runtime), "model_picker_draft")) {
                 if (app.input_runtime.model_picker_draft) |*set_aside| {
                     // Only a worker's Gemini key prompt whose field still takes
@@ -2393,43 +2440,48 @@ pub fn Runtime(comptime App: type) type {
                     // composer until the field closes, so no key typed after
                     // this lands in the plain composer (R4.8). The prompt
                     // waits in that draft, which comes back when it closes.
-                    if (set_aside.draft.holdsInput()) {
-                        debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=set_aside_draft_occupied prompt_bytes={d}", .{prompt.len});
-                        return;
-                    }
-                    try set_aside.draft.fillEmpty(app.alloc, prompt);
-                    debug_trace.logf("worker", "event=restore_failed_prompt_kept_with_set_aside_draft prompt_bytes={d}", .{prompt.len});
-                    return;
+                    const appended = set_aside.draft.holdsInput();
+                    if (!try set_aside.draft.appendToDraft(app.alloc, own_draft.separator, prompt, max_bytes)) return false;
+                    debug_trace.logf("worker", "event=given_back_prompt_kept_with_set_aside_draft prompt_bytes={d} appended={}", .{ prompt.len, appended });
+                    return true;
                 }
             }
-            if (app.input_runtime.composerHoldsInput()) {
-                debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes={d}", .{prompt.len});
-                return;
+            // A key field's line holds the composer, and text added to it
+            // would end the field mid-key (R4.8).
+            if (app_session_runtime.Runtime(App).keyEntryHoldsComposer(app)) {
+                debug_trace.logf("worker", "event=given_back_prompt_not_placed reason=key_entry prompt_bytes={d}", .{prompt.len});
+                return false;
             }
-            try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
-            app.input_runtime.composer_history.resetNavigation(app.alloc);
+            const input = &app.input_runtime;
+            // History browsing would swap the prompt out on Up or Down.
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                try app_session_runtime.Runtime(App).returnToBrowsedDraft(app, agent, comptime agents.hasAgentField(App, "pending_images") and agents.hasAgentField(App, "next_image_id"));
+            }
+            if (!input.composerHoldsInput()) {
+                // One fresh edit, so Undo and Down find nothing from before it.
+                try input.textReplacementState().replace(app.alloc, prompt);
+                input.composer_history.resetNavigation(app.alloc);
+            } else {
+                const existing_len = input.edit_state.input.items.len;
+                _ = input.edit_state.setCursor(existing_len);
+                const suffix = try std.mem.concat(app.alloc, u8, &.{ own_draft.separator, prompt });
+                defer app.alloc.free(suffix);
+                const inserted = try input.insertionState().insertSliceBounded(app.alloc, suffix, max_bytes);
+                if (inserted == .limit_exceeded) return false;
+                debug_trace.logf("worker", "event=given_back_prompt_appended prompt_bytes={d} draft_bytes={d}", .{ prompt.len, existing_len });
+            }
             syncSkillList(app);
             app.shell.render_requests.request(.footer);
+            return true;
+        }
+
+        fn composerLimit(comptime T: type) usize {
+            if (comptime @hasDecl(T, "input_limits")) return T.input_limits.composer_bytes;
+            return std.math.maxInt(usize);
         }
 
         fn syncSkillList(app: *App) void {
             if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
-        }
-
-        /// Puts a hidden agent's failed prompt into the draft it keeps off
-        /// screen, unless that draft already holds something.
-        fn restoreHiddenFailedPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !void {
-            if (comptime !@hasField(App, "agent_on_screen")) return;
-            const draft = app_agents_runtime.Runtime(App).hiddenDraftOf(app, agent) orelse {
-                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=no_hidden_draft prompt_bytes={d}", .{prompt.len});
-                return;
-            };
-            if (draft.holdsInput()) {
-                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=hidden_draft_occupied prompt_bytes={d}", .{prompt.len});
-                return;
-            }
-            try draft.fillEmpty(app.alloc, prompt);
-            debug_trace.logf("input", "event=restore_failed_prompt_kept_with_hidden_agent prompt_bytes={d}", .{prompt.len});
         }
 
         /// Closes every menu that holds the composer as its query, as Esc
@@ -4171,7 +4223,7 @@ test "core.app_worker_runtime assistant chunk trace is metadata only" {
     try std.testing.expect(std.mem.find(u8, trace, secret) == null);
 }
 
-test "core.app_worker_runtime a failed prompt that closes the /effort menu over a draft redraws the footer and keeps the draft" {
+test "core.app_worker_runtime a given-back prompt that closes the /effort menu over a draft redraws the footer and follows the draft" {
     const alloc = std.testing.allocator;
     var app = FakeApp.init(alloc);
     defer app.deinit();
@@ -4180,16 +4232,16 @@ test "core.app_worker_runtime a failed prompt that closes the /effort menu over 
     try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&levels) }, .auto);
     try app.input_runtime.textReplacementState().replace(alloc, "l");
     app.shell.render_requests = .{};
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("failed prompt") } });
 
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.effort_menu.active);
-    try std.testing.expectEqualStrings("my draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("my draft\n\nfailed prompt", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
 
-test "core.app_worker_runtime a failed prompt over a card's model picker gives the set-aside draft back instead of being dropped" {
+test "core.app_worker_runtime a given-back prompt over a card's model picker gives the set-aside draft back and follows it" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "", "my draft" }) |draft| {
         var app = FakeApp.init(alloc);
@@ -4198,12 +4250,12 @@ test "core.app_worker_runtime a failed prompt over a card's model picker gives t
         app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
         try app.input_runtime.textReplacementState().replace(alloc, "/model ");
         app.shell.render_requests = .{};
-        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("failed prompt") } });
 
         try tickNoop(&app);
 
         try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() != .agent_choice);
-        const expected = if (draft.len == 0) "failed prompt" else draft;
+        const expected = if (draft.len == 0) "failed prompt" else "my draft\n\nfailed prompt";
         try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     }
@@ -4222,7 +4274,7 @@ test "core.app_worker_runtime a failed prompt closes the help and settings menus
             }
             try app.input_runtime.textReplacementState().replace(alloc, query);
             app.shell.render_requests = .{};
-            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("failed prompt") } });
 
             try tickNoop(&app);
 
@@ -7034,41 +7086,43 @@ test "core.app_worker_runtime cancelled drain preserves notification events" {
         ),
     );
     try std.testing.expectEqual(
-        CancelledEventAdmission.drop,
-        Runtime(FakeApp).cancelledEventAdmission(
-            NoopBridge.lifecyclePresenter(&app),
-            .{ .restore_failed_prompt = @constCast("failed prompt") },
-            &.{},
-        ),
-    );
-    try std.testing.expectEqual(
         CancelledEventAdmission.admit,
         Runtime(FakeApp).cancelledEventAdmission(
             NoopBridge.lifecyclePresenter(&app),
-            .{ .restore_cancelled_model_rejection_prompt = @constCast("  rejected prompt  ") },
+            .{ .prompt_given_back = .{ .text = @constCast("  rejected prompt  ") } },
             &.{},
         ),
     );
 }
 
-test "core.app_worker_runtime cancelled drain drops ordinary restore_failed_prompt and restores only cancelled model-rejection prompt" {
+test "core.app_worker_runtime a prompt given back by a session the agent no longer shows stays in that session's log" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+        .text = @constCast("from the other chat"),
+        .input_id = 7,
+        .session_id = @constCast("left-session"),
+    } });
+    try tickNoop(&app);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "core.app_worker_runtime a cancelled drain puts every given-back prompt in the composer, after what it holds, as typed" {
     const alloc = std.testing.allocator;
     var app = FakeApp.init(alloc);
     defer app.deinit();
     app.agent().worker.worker_cancel_requested.store(true, .seq_cst);
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("ordinary failed prompt") });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("  keep outer spaces\n") } });
     try tickNoop(&app);
-    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("  keep outer spaces\n", app.input_runtime.edit_state.input.items);
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_cancelled_model_rejection_prompt = @constCast("  keep outer spaces  ") });
+    // An occupied composer is never overwritten, and the prompt is never dropped.
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("second") } });
     try tickNoop(&app);
-    try std.testing.expectEqualStrings("  keep outer spaces  ", app.input_runtime.edit_state.input.items);
-
-    // An occupied composer is never overwritten by a later restore event.
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_cancelled_model_rejection_prompt = @constCast("do not overwrite") });
-    try tickNoop(&app);
-    try std.testing.expectEqualStrings("  keep outer spaces  ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("  keep outer spaces\n\n\nsecond", app.input_runtime.edit_state.input.items);
 }
 
 test "core.app_worker_runtime cancelled drain skips diff block" {
@@ -9100,7 +9154,7 @@ test "deferred presentation failure traces once, clears deferred_presentation, a
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "deferred finish presentation failed"));
 }
 
-test "B1828 U3: restore_failed_prompt closes /usage with empty search and restores prompt" {
+test "B1828 U3: a given-back prompt closes /usage with empty search and comes back" {
     const alloc = std.testing.allocator;
     var app = FakeApp.init(alloc);
     defer app.deinit();
@@ -9108,14 +9162,14 @@ test "B1828 U3: restore_failed_prompt closes /usage with empty search and restor
     app.input_runtime.usage_menu.active = true;
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("fix the bug") } });
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
     try std.testing.expectEqualStrings("fix the bug", app.input_runtime.edit_state.input.items);
 }
 
-test "B1828 U4: restore_failed_prompt closes /usage with typed search and restores prompt" {
+test "B1828 U4: a given-back prompt closes /usage with typed search and comes back" {
     const alloc = std.testing.allocator;
     var app = FakeApp.init(alloc);
     defer app.deinit();
@@ -9123,14 +9177,14 @@ test "B1828 U4: restore_failed_prompt closes /usage with typed search and restor
     app.input_runtime.usage_menu.active = true;
     try app.input_runtime.textReplacementState().replace(alloc, "op");
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("fix the bug") } });
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
     try std.testing.expectEqualStrings("fix the bug", app.input_runtime.edit_state.input.items);
 }
 
-test "B1828 U5: restore_failed_prompt restores stashed draft over /usage and traces composer_occupied" {
+test "B1828 U5: a given-back prompt over /usage follows the draft it set aside" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9150,21 +9204,21 @@ test "B1828 U5: restore_failed_prompt restores stashed draft over /usage and tra
     app.input_runtime.usage_menu.active = true;
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("fix the bug") } });
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
-    try std.testing.expectEqualStrings("keep draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("keep draft\n\nfix the bug", app.input_runtime.edit_state.input.items);
 
     debug_trace.shutdown();
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=given_back_prompt_appended prompt_bytes=11 draft_bytes=10") != null);
 }
 
-test "restore_failed_prompt over /usage keeps a draft history browsing set aside behind the empty composer" {
+test "a given-back prompt over /usage follows a draft history browsing set aside behind the empty composer" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9187,21 +9241,20 @@ test "restore_failed_prompt over /usage keeps a draft history browsing set aside
     app.input_runtime.stashUsageDraft();
     app.input_runtime.usage_menu.active = true;
 
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{ .text = @constCast("fix the bug") } });
     try tickNoop(&app);
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
-    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
-    const browsed = app.input_runtime.composer_history.draftView();
-    try std.testing.expect(browsed != null);
-    try std.testing.expectEqualStrings("kept draft", browsed.?.text);
+    // Browsing ends as Down past the newest entry ends it, and the prompt follows the draft.
+    try std.testing.expectEqualStrings("kept draft\n\nfix the bug", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.composer_history.activeIndex() == null);
 
     debug_trace.shutdown();
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes=11") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=given_back_prompt_appended prompt_bytes=11 draft_bytes=10") != null);
     try std.testing.expect(std.mem.find(u8, trace, "fix the bug") == null);
 }
 

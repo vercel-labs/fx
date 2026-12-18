@@ -95,6 +95,10 @@ pub const TurnFinalizationGuard = struct {
     /// whose clean record keeps the turn open for the next launch
     /// (`tests/tla/recovery/Resume.tla` Close).
     request_closed: bool = false,
+    /// The turn's prompt went back to the person's composer, and the host
+    /// left the turn out of the conversation (`give_back_prompt`), so the
+    /// turn ends with nothing saved and no history of it.
+    given_back: bool = false,
     /// Shows the Ctrl+O lines of the running step's calls that still wait,
     /// so every line of the turn comes before its end, where a resume shows
     /// them (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved).
@@ -314,6 +318,13 @@ pub const TurnFinalizationGuard = struct {
             );
             return;
         }
+        // The prompt is the person's again, so no save of the turn may bring
+        // it back into the conversation.
+        if (self.given_back) if (finished_prompt) |finished| {
+            debug_trace.logf("agent", "given-back turn's save dropped turn_id={d} dropped=finished_prompt reason=prompt_given_back", .{self.turn_id});
+            types.freeFinishedPrompt(std.heap.c_allocator, finished);
+            return self.finish(outcome, disposition, null);
+        };
 
         self.showWaitingRows();
         self.cleanup_agent_terminal_leases();
