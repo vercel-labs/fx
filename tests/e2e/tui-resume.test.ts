@@ -8463,6 +8463,17 @@ test.skipIf(!tmuxAvailable())(
         .join("");
       expect(writtenBefore).toContain("\x1b]7501;state=working:app=fx");
       expect(writtenBefore).not.toContain("\x1b]7501;state=error");
+      // The turn never ends from the person's view, so the terminal's record
+      // stays working across the restart: the first launch's last root report
+      // is working, and the relaunched one reports only the turn's end before
+      // the quit clears it.
+      const rootReports = (tape: string) =>
+        [...Buffer.concat(readTapeFrames(tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload))
+          .toString("latin1").matchAll(/\x1b\]7501;([^\x1b]*)\x1b\\/g)]
+          .map((match) => match[1]!.replace(/:title=[^:]*/, "").replace(/:msg=.*$/, ""))
+          .filter((report) => !report.includes(":id="));
+      expect(rootReports(tapeBefore).at(-1)).toBe("state=working:app=fx");
+      expect(rootReports(tapeAfter)).toEqual(["state=done:app=fx", "state=clear"]);
       await active.kill();
       active = null;
     } finally {

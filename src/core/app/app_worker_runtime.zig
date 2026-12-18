@@ -1414,6 +1414,19 @@ pub fn Runtime(comptime App: type) type {
             return agent != on_screen;
         }
 
+        /// Once fx exits, or its restart let the held turns go so it can exit,
+        /// the terminal keeps the record it holds: a turn that returns for the
+        /// relaunch goes on after it, so its return is not news
+        /// (`tests/e2e/tui-resume.test.ts` "upgrade ctrl-g during a running
+        /// turn stops it between steps and continues it after the relaunch").
+        fn exitKeepsProgramStatus(app: *const App) bool {
+            if (comptime @hasField(App, "should_exit")) {
+                if (app.should_exit) return true;
+            }
+            if (comptime !@hasDecl(App, "restartReleasing")) return false;
+            return app.restartReleasing();
+        }
+
         /// Tells the terminal what the user would see: a decision prompt,
         /// running work, or the result of the last turn.
         fn reportProgramStatus(
@@ -1424,6 +1437,7 @@ pub fn Runtime(comptime App: type) type {
             now_ms: i64,
         ) void {
             if (offScreen(app, agent)) return;
+            if (exitKeepsProgramStatus(app)) return;
             app.program_status.noteCompaction(compaction);
             var message: program_status.MessageBuilder = .{};
             const activity: program_status.Activity = if (agent.approval_prompt.isActive())
@@ -9284,4 +9298,60 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
     try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
     app.shell.render_requests.animation_next_deadline_ms = 11_000;
     try std.testing.expect(!RT.advanceSubagentWaitBlink(&app, &app.main_agent, 11_000));
+}
+
+test "program status keeps the terminal's record once a restart lets the held turns go or fx exits" {
+    const alloc = std.testing.allocator;
+    const ExitFakeApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent,
+        shell: transcript_runtime.TranscriptRuntime = .{},
+        pacer: assistant_pacer.AssistantPacer = .{},
+        program_status: program_status.Reporter = .{},
+        program_status_reports: std.ArrayList(u8) = .empty,
+        should_exit: bool = false,
+        releasing: bool = false,
+
+        fn writeProgramStatus(self: *@This(), report: []const u8) void {
+            self.program_status_reports.appendSlice(self.alloc, report) catch unreachable;
+        }
+
+        pub fn restartReleasing(self: *const @This()) bool {
+            return self.releasing;
+        }
+    };
+
+    var app: ExitFakeApp = .{
+        .alloc = alloc,
+        .main_agent = .{ .monitors = .{ .alloc = alloc } },
+    };
+    defer {
+        app.main_agent.monitors.deinit();
+        app.main_agent.approval_prompt.deinit(alloc);
+        app.shell.deinit(alloc);
+        app.pacer.deinit(alloc);
+        app.program_status_reports.deinit(alloc);
+    }
+    const RT = Runtime(ExitFakeApp);
+
+    RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_000);
+    try std.testing.expectEqualStrings("\x1b]7501;state=working:app=fx\x1b\\", app.program_status_reports.items);
+    app.program_status_reports.clearRetainingCapacity();
+
+    // The held turn returns only to go on after the relaunch, so the record
+    // stays working and goes to the next fx as working.
+    app.releasing = true;
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_100);
+    try std.testing.expectEqualStrings("", app.program_status_reports.items);
+    try std.testing.expectEqual(@as(?program_status.Held, .working), app.program_status.heldRecord());
+
+    // A failed handoff cancels the restart, and the turn stopped in this fx.
+    app.releasing = false;
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_200);
+    try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
+    app.program_status_reports.clearRetainingCapacity();
+
+    app.should_exit = true;
+    RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_300);
+    try std.testing.expectEqualStrings("", app.program_status_reports.items);
 }

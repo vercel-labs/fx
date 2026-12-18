@@ -169,6 +169,15 @@ pub fn Runtime(comptime App: type) type {
             requestFooterRender(app);
         }
 
+        /// True once the restart let the held turns go: fx exits for the
+        /// relaunch as soon as none runs, and a held turn returns only to go
+        /// on after it. A handoff that fails then cancels the restart
+        /// (`handOffForIdleRestart`).
+        pub fn restartReleasing(app: *const App) bool {
+            if (comptime !supportsYield(App)) return false;
+            return app.upgrader.restart == .releasing;
+        }
+
         /// A prompt sent while the restart waits goes out at once, so a
         /// pending restart never holds it: fx restarts at the next idle moment
         /// (`finishWaitingRestart`) with the relaunch and handoffs Ctrl+G
