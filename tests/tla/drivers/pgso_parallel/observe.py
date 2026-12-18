@@ -40,7 +40,8 @@ def parts(left: str, right: str, reverse: bool) -> bool:
         try:
             distributed.combine_behavior_parts(paths, destination, **combine_arguments())
         except PgsoError:
-            assert not (destination / "manifest.json").exists()
+            if (destination / "manifest.json").exists():
+                raise RuntimeError("a refused combine left a manifest behind")
             return False
         merged = json.loads((destination / "manifest.json").read_bytes())
         return [item["index"] for item in merged["combined_parts"]["evidence"]] == [1, 2]
@@ -60,7 +61,8 @@ def groups(same_host: bool, stale: bool) -> bool:
         try:
             parallel_measure.import_groups(case.source, case.dest, PLAN, **BINDING)
         except PgsoError:
-            assert not case.dest.exists()
+            if case.dest.exists():
+                raise RuntimeError("a refused import left a destination behind")
             return False
         return case.dest.is_dir()
     finally:
