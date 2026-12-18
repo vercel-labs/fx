@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../config/experiment_build.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const mcp_tool_words = @import("../../mcp/tool_words.zig");
@@ -5881,30 +5882,34 @@ fn appendProviderExecutedToolResult(
     );
     const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
     const safe_tool_output = prepared.model_output;
-    const visible_id = stream_ctx.provisional_statuses.visibleId(call);
+    var scoped_call = call;
+    if (scoped_call.step_order == null and stream_ctx.step_id != 0) {
+        scoped_call.step_order = .{ .step_id = stream_ctx.step_id, .ordinal = 0 };
+    }
+    const visible_id = stream_ctx.provisional_statuses.visibleId(scoped_call);
     const ProviderVisibleLifecycle = struct {
         call: ToolCall,
         status_started: bool,
     };
     var provider_visible_lifecycle: ?ProviderVisibleLifecycle = null;
-    if (stream_ctx.provisional_statuses.hasTerminal(call.id)) {
+    if (stream_ctx.provisional_statuses.hasTerminal(scoped_call.id)) {
         // Its row ended when its result streamed in (`finishStreamedProviderCall`).
     } else if (visible_id) |id| {
-        var visible_call = call;
+        var visible_call = scoped_call;
         visible_call.id = id;
         provider_visible_lifecycle = .{
             .call = visible_call,
             .status_started = true,
         };
-    } else if (runtime_tool_presentation.isProviderSearchAlias(call.name)) {
+    } else if (runtime_tool_presentation.isProviderSearchAlias(scoped_call.name)) {
         provider_visible_lifecycle = .{
-            .call = call,
+            .call = scoped_call,
             .status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
                 deps,
                 arena,
                 turn_id,
                 stream_ctx.provisional_statuses.presentation_group_id,
-                call,
+                scoped_call,
                 null,
                 advertised_dynamic_tool_names,
             ),
@@ -7711,7 +7716,11 @@ fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRec
 /// filter, ended by a provider error, cut off before its finish, or one whose
 /// finish does not match its tool calls. It keeps the estimate of the request
 /// it measured, made on `history`, which a resumed process calibrates from.
+/// A failed one keeps what the provider said, with `credential` masked; its
+/// strings are in `arena` or borrowed from `result`.
 fn settledCallRecord(
+    arena: Allocator,
+    credential: ?[]const u8,
     provider: *const model_provider.ProviderId,
     model: []const u8,
     started_ms: i64,
@@ -7725,6 +7734,7 @@ fn settledCallRecord(
         record.outcome = .failed;
         record.failure = failure;
     };
+    if (record.outcome == .failed) record.failure_detail = savedFailureDetail(arena, result.*, credential);
     model_call_record.gateServedModel(&record, std.meta.activeTag(provider.*) == .configured);
     if (request_cost) |cost| {
         var estimate = runtime_prompt_context.estimateOf(cost);
@@ -7732,6 +7742,20 @@ fn settledCallRecord(
         record.request_estimate = estimate;
     }
     return record;
+}
+
+/// What the provider said about a failed call, as its record keeps it, in
+/// `arena`; null when it said nothing. Running out of memory costs the
+/// record only these words.
+fn savedFailureDetail(arena: Allocator, result: runtime_gateway_step.StreamResult, credential: ?[]const u8) ?[]const u8 {
+    const words = runtime_gateway_step.providerFailureWords(arena, result, credential) catch |err| {
+        debug_trace.logf("agent", "model call words dropped err={s} dropped=failure_detail", .{@errorName(err)});
+        return null;
+    } orelse return null;
+    return model_call_record.failureDetail(arena, words) catch |err| {
+        debug_trace.logf("agent", "model call words dropped err={s} dropped=failure_detail", .{@errorName(err)});
+        return null;
+    };
 }
 
 /// What a reply that did not answer its request failed with, in the words of
@@ -7745,6 +7769,37 @@ fn unansweredReply(completion: types.ModelCompletion) ?[]const u8 {
         // Only a turn's finish passes these; a completion never has them.
         .step_limited, .kept_failure => null,
     };
+}
+
+test "a failed call's record keeps the provider's words on one line, with the call's key masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const key = "fixture-secret-key";
+    const gateway: model_provider.ProviderId = .gateway;
+    const not_cancelled: std.atomic.Value(bool) = .init(false);
+    // A stream that an error event ended with status 200, and an HTTP error.
+    const refused: runtime_gateway_step.StreamResult = .{ .completed = .{ .completion = .{
+        .finish_reason = .provider_error,
+        .provider_failure_cause = .non_retryable,
+        .provider_failure_detail = "cyber_policy: This content was flagged for possible cybersecurity risk.\nKey " ++ key ++ " was sent.",
+    } } };
+    const rejected: runtime_gateway_step.StreamResult = .{ .failed = .{
+        .kind = .invalid_request,
+        .http_status = .bad_request,
+        .detail = @constCast("{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"Invalid prompt: flagged as potentially violating our usage policy.\"}}"),
+    } };
+    for ([_]runtime_gateway_step.StreamResult{ refused, rejected }, [_][]const u8{ "cyber_policy: This content was flagged", "invalid_prompt" }) |result, start| {
+        const record = settledCallRecord(arena, key, &gateway, "test/model", 0, &result, &not_cancelled, null, &.{});
+        try std.testing.expectEqual(types.ModelCallOutcome.failed, record.outcome);
+        const detail = record.failure_detail orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.find(u8, detail, start) != null);
+        try std.testing.expect(std.mem.find(u8, detail, key) == null);
+        try std.testing.expect(types.validModelCallText(detail));
+    }
+    // A reply that answered keeps no words.
+    const answered: runtime_gateway_step.StreamResult = .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
+    try std.testing.expectEqual(@as(?[]const u8, null), settledCallRecord(arena, key, &gateway, "m", 0, &answered, &not_cancelled, null, &.{}).failure_detail);
 }
 
 /// The turn's model call sink for requests made outside the step loop, such
@@ -7798,6 +7853,7 @@ fn recordReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, receipt:
 /// the providers record keeps it: with `experimental.provider_usage` off,
 /// fx saves the same totals as before.
 fn recordStoppedReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, evidence: *const runtime_gateway_step.AttemptEvidence) void {
+    if (comptime !experiment_build.included) return;
     const receipt = &(evidence.stopped_receipt orelse return);
     if (!experiments.on(.provider_usage)) return;
     recordReply(deps, job, receipt);
@@ -8032,19 +8088,12 @@ test "discarded completion prose preserves ownership and fails atomically" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
 }
 
-fn isRetryableModelFailure(kind: agent_stream_provider.FailureKind) bool {
-    return switch (kind) {
-        .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => true,
-        else => false,
-    };
-}
-
 test "every HTTP status retries exactly when it is 429 or a 5xx other than 501 and 505, and its failure names that status" {
     var code: u16 = 100;
     while (code <= 999) : (code += 1) {
         const status: std.http.Status = @fromBackingInt(@intCast(code));
         const kind = agent_stream_provider.FailureKind.fromHttpStatus(status);
-        try std.testing.expectEqual(code == 429 or (code >= 500 and code <= 599 and code != 501 and code != 505), isRetryableModelFailure(kind));
+        try std.testing.expectEqual(code == 429 or (code >= 500 and code <= 599 and code != 501 and code != 505), kind.resendable());
         try std.testing.expectEqual(status, failureStatus(.{ .kind = kind, .http_status = status }));
     }
 }
@@ -9599,6 +9648,34 @@ fn restorePromptAfterSwitch(deps: *const AgentRuntimeDeps, job: QueuedPrompt, or
     handPromptBack(deps, job, origin);
 }
 
+/// Whether the turn is still at its first request with nothing from the
+/// model: no finished step, no streamed text, no started tool, and only
+/// notes fx wrote itself in the turn so far, such as the runtime context
+/// update after a model or effort change (D94) or hook context. Only then
+/// is the prompt still the person's to send again.
+fn nothingAnsweredYet(step: usize, within_turn_suffix: []const ChatMessage, streamed_text: bool, tool_started: bool) bool {
+    if (step != 0 or streamed_text or tool_started) return false;
+    for (within_turn_suffix) |message| {
+        if (!message.context_note and !message.recovery_prompt) return false;
+    }
+    return true;
+}
+
+test "only fx's own notes leave a first request unanswered" {
+    const runtime_update: ChatMessage = .{ .role = .system, .content = "model changed", .context_note = true };
+    const hook_context: ChatMessage = .{ .role = .user, .content = "fx hook context", .recovery_prompt = true };
+    const steering: ChatMessage = .{ .role = .user, .content = "also check the tests" };
+    const tool_call: ChatMessage = .{ .role = .assistant, .content = "reading" };
+
+    try std.testing.expect(nothingAnsweredYet(0, &.{}, false, false));
+    try std.testing.expect(nothingAnsweredYet(0, &.{ runtime_update, hook_context }, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{ runtime_update, steering }, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{tool_call}, false, false));
+    try std.testing.expect(!nothingAnsweredYet(1, &.{}, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{runtime_update}, true, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{runtime_update}, false, true));
+}
+
 /// Puts a rejected main-chat prompt back in the composer after the person
 /// cancels a step-0 definitive model-unavailable wait with Esc, without
 /// withdrawing `job.input_id` (the cancelled turn commits as interrupted) and
@@ -9922,7 +9999,7 @@ pub fn processAgentPrompt(
     {
         effective_lifecycle.scope.subagent_id = effective_config.subagent_id;
     }
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (effective_lifecycle.user_hooks) |hooks_runtime| hooks_runtime.refresh();
     }
     agent.startTurn();
@@ -9952,7 +10029,7 @@ pub fn processAgentPrompt(
         const outcome = observedTurnOutcome(observed_error, finalization.outcome);
         // The user's Interrupt hooks run once, after the turn has ended, for a cancel the user
         // made. The cancel flag is no longer read here, so the hooks get no cancel of their own.
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             if (finalization.ended_by_user) {
                 var interrupt_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
                 defer interrupt_arena.deinit();
@@ -10770,7 +10847,7 @@ fn processQueuedPromptInner(
     var turn_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, null, job.permission_mode);
     turn_hooks.sessionStart(arena, job.history.len > 0);
     var prompt_context: ?[]const u8 = null;
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         const person_prompt = config.origin == .root and job.author == .user and job.mail == .none and
             job.resumed.checkpoint == null and job.resumed.request == null;
         if (person_prompt) {
@@ -13206,7 +13283,9 @@ fn processQueuedPromptLoop(
             // Each attempt decides it from the request it builds.
             .response_language_hold_until_completion = false,
             .provisional_statuses = .{
+                .step_id = step_ctx.step_id,
                 .presentation_group_id = presentation_group_id,
+                .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
             },
         };
         step_scope.stream_ctx = &stream_ctx;
@@ -13449,7 +13528,7 @@ fn processQueuedPromptLoop(
                     root_model_pick_retry,
                 ) catch |err| switch (err) {
                     error.IdentityChanged, error.FxLoginAccountUnproven => {
-                        const restores_prompt = step == 0 and within_turn_suffix.items.len == 0 and stream_ctx.raw_text.items.len == 0 and !stream_ctx.saw_tool_start;
+                        const restores_prompt = nothingAnsweredYet(step, within_turn_suffix.items, stream_ctx.raw_text.items.len > 0, stream_ctx.saw_tool_start);
                         if (restores_prompt) restorePromptAfterTerminalFailure(deps, job, config);
                         if (err == error.FxLoginAccountUnproven) try deps.pushTurnFailureNotice(if (restores_prompt)
                             credentials.turn_account_unproven_restored_message
@@ -14611,7 +14690,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -14647,7 +14726,7 @@ fn processQueuedPromptLoop(
                         if (config.cancel_flag.load(.seq_cst)) recordStoppedReply(deps, &job, &replay_evidence);
                         return err;
                     };
-                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",
@@ -14925,7 +15004,7 @@ fn processQueuedPromptLoop(
                 continue;
             }
 
-            if (response_failure) |failure| if (isRetryableModelFailure(failure.kind) and !failure.daily_limit) {
+            if (response_failure) |failure| if (failure.kind.resendable() and !failure.daily_limit) {
                 // 429 and 5xx wait and resend through the recovery module,
                 // which honors the server's Retry-After. Esc during the wait
                 // falls through to the cancel path below.
@@ -15199,11 +15278,8 @@ fn processQueuedPromptLoop(
                         .provider_switched => restorePromptAfterSwitch(deps, job, config.origin),
                         .cancelled => {
                             cancelled_model_rejection = model_rejected and
-                                step == 0 and
-                                within_turn_suffix.items.len == 0 and
-                                stream_ctx.raw_text.items.len == 0 and
-                                !stream_ctx.saw_tool_start and
-                                job.resumed.checkpoint == null;
+                                job.resumed.checkpoint == null and
+                                nothingAnsweredYet(step, within_turn_suffix.items, stream_ctx.raw_text.items.len > 0, stream_ctx.saw_tool_start);
                         },
                     }
                 }
@@ -15604,6 +15680,7 @@ fn processQueuedPromptLoop(
                 const finish_reason = attempt_completion.finish_reason.?;
                 const diagnostic = attempt_failure_diagnostic orelse
                     try providerCompletionDiagnostic(arena, attempt_completion, finish_reason.label());
+                finalization.noteFailure(diagnostic);
                 const replay_safe = providerFailureReplaySafe(attempt_completion, &stream_ctx);
                 debug_trace.eventf("agent", "provider_completion_failed", step_ctx, "finish_reason={s} content_bytes={d} tool_call_count={d}", .{
                     finish_reason.label(),
@@ -15773,6 +15850,10 @@ fn processQueuedPromptLoop(
                 else
                     try httpFailureDetail(arena, failure, job, request_capabilities, request_recovery.canAskUser());
                 try deps.push_http_error(deps.ctx, failureStatus(failure), http_detail, job.credential_source);
+            }
+            const sent_key: ?[]const u8 = if (job.credential_source == .host_managed or active_api_key.len == 0) null else active_api_key;
+            if (try runtime_gateway_step.providerFailureWords(arena, stream_result, sent_key)) |words| {
+                finalization.noteFailure(try prepareExternalFailureDiagnostic(arena, words, "provider_http_error"));
             }
             // The user's StopFailure hooks see the failed request before the turn ends. A detail that
             // cannot be built is traced and the hooks are skipped, so no exit below changes.
@@ -18270,6 +18351,7 @@ fn processQueuedPromptLoop(
                 try types.dupeToolCall(call_allocator, tool_call)
             else
                 tool_call;
+            execution_call.step_order = tool_call.step_order;
             const review_attempt_available = action_permission_mode != .auto or
                 turn_review_cache.reviewAttemptAvailable();
             var review_context = buildReviewTurnContext(
@@ -18824,7 +18906,7 @@ fn processQueuedPromptLoop(
                     );
                 };
             }
-            const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .call_id = execution_call.id };
+            const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = execution_call.id };
             const execution_is_command = runtime_tool_presentation.activityKindForCall(deps.tool_registry, tool_call) == .command;
             var execution_error: ?anyerror = null;
             var execution = deps.executeToolCall(.{

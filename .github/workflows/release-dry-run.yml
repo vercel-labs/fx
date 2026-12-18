@@ -167,6 +167,9 @@ jobs:
               sys.exit(f"candidate SHA-256 {actual} is not the qualified {expected}")
           EOF
 
+      - name: Check stable feature set
+        run: python3 -m scripts.check_stable --run "$RUNNER_TEMP/fx-pgso/candidate/fx"
+
       - name: Smoke-test the candidate
         run: |
           "$RUNNER_TEMP/fx-pgso/candidate/fx" --version
@@ -220,6 +223,9 @@ jobs:
       - name: Restore executable mode
         run: chmod +x "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
 
+      - name: Check stable feature set
+        run: python3 -m scripts.check_stable "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+
       - name: Confirm release eligibility
         run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso-aggregate" >/dev/null
 
@@ -256,6 +262,7 @@ jobs:
 
       - name: Check the unsigned Intel binary
         run: |
+          python3 -m scripts.check_stable zig-out/bin/fx
           file zig-out/bin/fx | tee "$RUNNER_TEMP/fx-file.txt"
           grep -q 'Mach-O 64-bit x86_64 executable' "$RUNNER_TEMP/fx-file.txt"
 

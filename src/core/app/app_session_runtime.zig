@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const collections = @import("../shared/collections.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const agents = @import("../agents/agents.zig");
@@ -3467,11 +3468,11 @@ pub fn Runtime(comptime App: type) type {
         /// file, off the input path (`draft_saver.zig`), and puts a kept
         /// draft back in the box once its session opens. Only the window
         /// that writes the session has `v2`, so only it writes or removes the
-        /// draft. The person's text is the box's, or the draft a menu or
-        /// history browsing set aside behind it (`own_draft.zig`).
-        pub fn collectDraft(app: *App, agent: *AppAgent) void {
+        /// draft. It runs whichever agent is on screen, since main's text
+        /// can wait in a slot meanwhile (`ownDraftHolder`).
+        pub fn collectDraft(app: *App) void {
             if (comptime !keepsDrafts()) return;
-            if (agent != &app.main_agent) return;
+            const agent = &app.main_agent;
             const v2 = agent.session_persistence.v2 orelse return;
             const saver = &agent.session_persistence.draft;
             saver.collect();
@@ -3481,14 +3482,16 @@ pub fn Runtime(comptime App: type) type {
             const max_bytes = App.input_limits.composer_bytes;
             const key = v2.draftKey();
             if (saver.bindsAnother(key)) return moveDraft(app, saver, v2, key, max_bytes, now_ms);
-            if (saver.offered != null) {
+            if (saver.offered) |kept| {
                 const holder = ownDraftHolder(app) orelse return;
                 if (own_draft.boxIsOwn(holder)) {
-                    const text = saver.takeOffered().?;
-                    defer saver.alloc.free(text);
-                    restoreDraft(app, text) catch |err| {
-                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ text.len, @errorName(err) });
+                    // The saver keeps the draft until the box holds it: a
+                    // failed copy is tried again, and no save replaces it.
+                    restoreDraft(app, kept) catch |err| {
+                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ kept.len, @errorName(err) });
+                        return;
                     };
+                    saver.alloc.free(saver.takeOffered().?);
                 }
             }
             const holder = ownDraftHolder(app) orelse return;
@@ -3514,11 +3517,19 @@ pub fn Runtime(comptime App: type) type {
             return @hasField(App, "input_runtime") and @hasField(App, "workspace_root") and @hasDecl(App, "input_limits");
         }
 
-        /// Where the person's own text is now, or null while a secret entry,
-        /// such as an API key, holds the box: then the draft file is left as
-        /// it is.
+        /// Where the main conversation's own text is now: the box, a draft an
+        /// input menu or history browsing set aside behind it, or a slot of
+        /// the agents runtime. Null when that is not known, so the draft file
+        /// is left as it is: while a secret entry, such as an API key, holds
+        /// the box, and once the first instance closed.
         fn ownDraftHolder(app: *App) ?own_draft.Holder {
             if (provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) return null;
+            switch (@import("app_agents_runtime.zig").Runtime(App).mainDraft(app)) {
+                .composer => {},
+                .agent_list => |draft| return .{ .set_aside = .{ .menu = own_draft.agent_list_menu, .composer = own_draft.stashed(draft) } },
+                .hidden_screen => |draft| return .{ .set_aside = .{ .menu = own_draft.hidden_screen_menu, .composer = own_draft.stashed(draft) } },
+                .closed => return null,
+            }
             const menu_holds_box = input_paste_runtime.PasteEditRuntime(App).composerBorrowedAsQuery(app);
             return app.input_runtime.ownDraft(menu_holds_box);
         }
@@ -3563,19 +3574,22 @@ pub fn Runtime(comptime App: type) type {
 
         /// The exit keeps the person's last text itself, after any write
         /// that runs, so the words typed just before a quit survive it. A
-        /// kept draft that the box has not taken yet stays with it.
+        /// kept draft that the box has not taken yet stays with it, after
+        /// that text, as `restoreDraft` would have put it.
         pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
             if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
             defer saver.deinit();
             if (agent.session_persistence.v2 == null) return;
             const holder = ownDraftHolder(app) orelse return;
+            // Before the join: the open's read of a kept draft can end only now.
+            const untaken = saver.settleForExit() orelse "";
             const own = own_draft.text(app.alloc, holder) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
             defer app.alloc.free(own);
-            const last = own_draft.join(app.alloc, own, saver.offered orelse "") catch |err| {
+            const last = own_draft.join(app.alloc, own, untaken) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
@@ -5046,6 +5060,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.pending_cancelled_command = .{
                 .lifecycle_id = .{
                     .turn_id = id.turn_id,
+                    .step_id = id.step_id,
                     .call_id = call_id,
                 },
             };
@@ -8425,8 +8440,8 @@ pub fn Runtime(comptime App: type) type {
         /// Ends the writable session in the user's hooks runtime before it closes. Every close goes through
         /// this or `finalizePersistenceWithResumeHandoff`, so each session ends once.
         fn endHookedSession(app: *App, agent: *AppAgent) void {
-            app_lifecycle.CloseTrace.begin("session_end_hooks");
-            if (comptime !host_target.is_wasm and @hasField(App, "user_hooks")) {
+            if (comptime experiment_build.included and !host_target.is_wasm and @hasField(App, "user_hooks")) {
+                app_lifecycle.CloseTrace.begin("session_end_hooks");
                 if (agent.session_persistence.v2) |v2| {
                     // A close while fx exits reports exit; any other close reports other.
                     const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;
@@ -8487,7 +8502,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(agent.session), "clearWebFetchArtifacts")) {
                 agent.session.clearWebFetchArtifacts();
             }
-            if (comptime @hasDecl(App, "flushMonitorRecordForSession")) {
+            if (comptime experiment_build.included and @hasDecl(App, "flushMonitorRecordForSession")) {
                 if (v2.saved()) {
                     app_lifecycle.CloseTrace.begin("monitor_flush");
                     app.flushMonitorRecordForSession(agent, v2.id());

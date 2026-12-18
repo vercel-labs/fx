@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
+const monitor_supported = @import("../monitor/monitor.zig").supported;
 const turn_marks = @import("../session/turn_marks.zig");
 const question_ui = @import("../../ui/footer/question_ui.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -525,8 +526,7 @@ fn batchContainsTerminalClosure(
         };
         switch (lifecycle.*) {
             .terminal => |terminal| {
-                if (terminal.id.turn_id == id.turn_id and
-                    std.mem.eql(u8, terminal.id.call_id, id.call_id)) return true;
+                if (terminal.id.eql(id)) return true;
             },
             .turn_finished => |finished| {
                 if (finished.turn_id == id.turn_id) return true;
@@ -1095,11 +1095,11 @@ pub fn Runtime(comptime App: type) type {
                 try app.pushCommandOutput(stream, stream.agent(), chunk);
                 return;
             }
-            try pushEvent(app, agent, .{ .command_output = .{
-                .lifecycle_id = lifecycle_id,
-                .stream = stream,
-                .text = @constCast(chunk),
-            } });
+            try pushEvent(app, agent, .{ .command_output = worker_runtime.CommandOutputChunk.init(
+                lifecycle_id,
+                stream,
+                @constCast(chunk),
+            ) });
         }
 
         pub fn pushCommandOutputComplete(app: *App, agent: *AppAgent, lifecycle_id: ?types.ToolLifecycleId) !void {
@@ -1142,37 +1142,35 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn pushWebSearchProgress(app: *App, agent: *AppAgent, call_id: []const u8, progress: types.WebSearchProgress) !void {
-            const turn_id = agent.worker.activeTurnId();
-            if (turn_id == 0 or call_id.len == 0) {
+            const id = agent.worker.activeToolLifecycleId(call_id) orelse {
                 debug_trace.logf(
                     "ui_activity",
                     "web search progress missing active lifecycle identity",
                     .{},
                 );
                 return;
-            }
+            };
             const label = try formatWebSearchProgress(std.heap.c_allocator, progress);
             defer std.heap.c_allocator.free(label);
             try pushToolLifecycle(app, agent, .{ .progress = .{
-                .id = .{ .turn_id = turn_id, .call_id = call_id },
+                .id = id,
                 .text = label,
             } });
         }
 
         pub fn pushWebFetchProgress(app: *App, agent: *AppAgent, call_id: []const u8, progress: types.WebFetchProgress) !void {
-            const turn_id = agent.worker.activeTurnId();
-            if (turn_id == 0 or call_id.len == 0) {
+            const id = agent.worker.activeToolLifecycleId(call_id) orelse {
                 debug_trace.logf(
                     "ui_activity",
                     "web fetch progress missing active lifecycle identity",
                     .{},
                 );
                 return;
-            }
+            };
             const label = try formatWebFetchProgress(std.heap.c_allocator, progress);
             defer std.heap.c_allocator.free(label);
             try pushToolLifecycle(app, agent, .{ .progress = .{
-                .id = .{ .turn_id = turn_id, .call_id = call_id },
+                .id = id,
                 .text = label,
             } });
         }
@@ -1377,7 +1375,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn activeWatchOnAgent(app: *App, agent: *AppAgent) bool {
-            if (comptime !agents.hasAgentField(App, "monitors")) return false;
+            if (comptime !monitor_supported or !agents.hasAgentField(App, "monitors")) return false;
             if (comptime @hasField(App, "monitor_enabled")) {
                 if (!app.monitor_enabled) return false;
             }
@@ -2245,7 +2243,7 @@ pub fn Runtime(comptime App: type) type {
                         };
                     },
                     .command_output => |chunk| {
-                        try handlers.command_output(handlers.ctx, chunk.lifecycle_id, chunk.stream, chunk.text);
+                        try handlers.command_output(handlers.ctx, chunk.lifecycleId(), chunk.stream, chunk.text);
                     },
                     .command_output_complete => |lifecycle_id| {
                         try handlers.command_output_complete(handlers.ctx, lifecycle_id);

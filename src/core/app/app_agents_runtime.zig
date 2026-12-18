@@ -517,7 +517,7 @@ fn instanceStateWithMonitors(
     if (agent.question_prompt.isActive()) return .has_question;
     if (request_waits) return .needs_you;
     if (worker.inFlight(agent)) return .working;
-    if (worker == .live and monitors_enabled and agent.monitors.activity().count > 0) return .monitoring;
+    if (monitor.supported and worker == .live and monitors_enabled and agent.monitors.activity().count > 0) return .monitoring;
     if (agent.finished_unseen) return .finished;
     return switch (last_end) {
         .done => .idle,
@@ -2229,7 +2229,7 @@ pub fn Runtime(comptime App: type) type {
         /// Whether the originating top-level instance for the current screen
         /// has any running monitors to inspect in the combined picker.
         pub fn hasActiveMonitors(app: *App) bool {
-            if (comptime !@hasField(AppAgent, "monitors")) return false;
+            if (comptime !monitor.supported or !@hasField(AppAgent, "monitors")) return false;
             const owner = monitorOwnerAgent(app, monitorOwnerOf(app, app.agent_on_screen)) orelse return false;
             return owner.monitors.totalCount() > 0;
         }
@@ -2416,7 +2416,7 @@ pub fn Runtime(comptime App: type) type {
         fn snapshotOriginMonitors(app: *App, owner: AgentsMenu.MonitorOwner) Allocator.Error![]monitor.menu.Row {
             if (comptime !monitor.supported or !@hasField(AppAgent, "monitors")) return &.{};
             const agent = monitorOwnerAgent(app, owner) orelse return &.{};
-            return agent.monitors.snapshotPickerRows(app.alloc);
+            return agent.monitors.snapshotMenuRows(app.alloc, null, null);
         }
 
         fn findMonitorIndex(rows: []const monitor.menu.Row, id: []const u8) ?usize {
@@ -2440,7 +2440,7 @@ pub fn Runtime(comptime App: type) type {
         const CombinedList = struct {
             agents: std.ArrayList(?*ChildAgent) = .empty,
             monitors: []monitor.menu.Row = &.{},
-            filtered_buf: [monitor.max_monitors]monitor.menu.Row = undefined,
+            filtered_buf: [if (monitor.supported) monitor.max_monitors else 0]monitor.menu.Row = undefined,
             filtered_count: usize = 0,
             selection_status: SelectionStatus = .kept,
 
@@ -2452,6 +2452,7 @@ pub fn Runtime(comptime App: type) type {
             }
 
             fn filteredMonitors(self: *const CombinedList) []const monitor.menu.Row {
+                if (comptime !monitor.supported) return &.{};
                 return self.filtered_buf[0..self.filtered_count];
             }
 
@@ -2471,10 +2472,11 @@ pub fn Runtime(comptime App: type) type {
         /// `menu.selected` against them. Caller owns `out` and calls
         /// `out.deinit(app.alloc)`.
         fn collectCombinedList(app: *App, out: *CombinedList) !void {
+            if (comptime !monitor.supported) return switchList(app, &out.agents);
             const menu = &app.instances.agents_menu;
             try filteredAgentList(app, &out.agents);
             out.monitors = try snapshotOriginMonitors(app, menu.monitor_owner);
-            out.filtered_count = monitor.menu.filterTabRows(out.monitors, .active, searchText(app), &out.filtered_buf).len;
+            out.filtered_count = monitor.menu.filterRows(out.monitors, searchText(app), &out.filtered_buf).len;
             out.selection_status = try resolveCombinedSelection(app, out.agents.items, out.filteredMonitors());
         }
 
@@ -2953,12 +2955,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn monitorsEnabled(app: *const App) bool {
-            if (comptime !agents.hasAgentField(App, "monitors")) return false;
+            if (comptime !monitor.supported or !agents.hasAgentField(App, "monitors")) return false;
             if (comptime @hasField(App, "monitor_enabled")) return app.monitor_enabled;
             return true;
         }
 
         fn agentMonitorActivity(app: *App, agent: *AppAgent) monitor.Registry.Activity {
+            if (comptime !monitor.supported) return .{};
             if (!monitorsEnabled(app)) return .{};
             return agent.monitors.activity();
         }
@@ -3109,8 +3112,9 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| child.status_record.invalidate();
         }
 
-        /// fx painted the screen again, so each record the terminal holds is
-        /// reported again, and still cleared when its subagent's work ends.
+        /// A full reset (RIS) removed the terminal's records, so each record
+        /// fx held is reported again, and still cleared when its subagent's
+        /// work ends.
         pub fn resendSubagentStatus(app: *App) void {
             for (app.child_agents.items) |child| child.status_record.resend();
         }
@@ -3446,7 +3450,7 @@ pub fn Runtime(comptime App: type) type {
             }
             const last: i64 = @intCast(total - 1);
             menu.selected = @intCast(std.math.clamp(@as(i64, @intCast(current)) + delta, 0, last));
-            if (menu.selected < list.agents.items.len) {
+            if (!monitor.supported or menu.selected < list.agents.items.len) {
                 menu.clearSelectedMonitor(app.alloc);
                 const target = list.agents.items[menu.selected];
                 menu.highlight = .{ .agent = target };
@@ -3477,13 +3481,14 @@ pub fn Runtime(comptime App: type) type {
             defer list.deinit(app.alloc);
             try collectCombinedList(app, &list);
 
-            if (list.selection_status == .monitor_gone) {
+            if (monitor.supported and list.selection_status == .monitor_gone) {
                 debug_trace.eventf("host", "agents_menu_submit_ignored", .{}, "reason=monitor_gone", .{});
                 app.shell.render_requests.request(.footer);
                 return true;
             }
 
-            if (menu.selected_monitor_id) |selected_id| {
+            const selected_monitor: ?[]const u8 = if (monitor.supported) menu.selected_monitor_id else null;
+            if (selected_monitor) |selected_id| {
                 const owner_resolved = resolveMonitorOwnerTarget(app, menu.monitor_owner) orelse {
                     debug_trace.eventf("host", "agents_menu_submit_ignored", .{}, "reason=monitor_owner_closed", .{});
                     app.shell.render_requests.request(.footer);
@@ -3586,7 +3591,7 @@ pub fn Runtime(comptime App: type) type {
                     .effort = effortLabel(app, agent, model),
                 });
             }
-            for (filtered_monitors) |mon_row| {
+            if (comptime monitor.supported) for (filtered_monitors) |mon_row| {
                 const summary = monitor.menu.formatSummary(
                     menu.monitor_summaries.addManyAsArrayAssumeCapacity(monitor_summary_bytes),
                     mon_row,
@@ -3600,10 +3605,10 @@ pub fn Runtime(comptime App: type) type {
                     .state_tone = .active,
                     .monitor_summary = summary,
                 });
-            }
+            };
             if (menu.selected >= menu.rows.items.len) menu.selected = menu.rows.items.len -| 1;
             if (menu.rows.items.len == 0) return .{ .rows = menu.rows.items, .search = search };
-            if (menu.selected_monitor_id != null or menu.selected >= list.agents.items.len) {
+            if (monitor.supported and (menu.selected_monitor_id != null or menu.selected >= list.agents.items.len)) {
                 return .{
                     .rows = menu.rows.items,
                     .selected = menu.selected,
@@ -3630,7 +3635,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn hasFullAgentsMenu() bool {
-            if (!@hasField(App, "instances")) return false;
+            if (!monitor.supported or !@hasField(App, "instances")) return false;
             const Instances = @FieldType(App, "instances");
             if (!@hasField(Instances, "agents_menu")) return false;
             return @FieldType(Instances, "agents_menu") == AgentsMenu;
@@ -3749,13 +3754,13 @@ pub fn Runtime(comptime App: type) type {
             var list: CombinedList = .{};
             defer list.deinit(app.alloc);
             try collectCombinedList(app, &list);
-            if (list.selection_status == .monitor_gone) {
+            if (monitor.supported and list.selection_status == .monitor_gone) {
                 menu.close_armed = null;
                 debug_trace.eventf("host", "agents_menu_close_ignored", .{}, "key={s} reason=monitor_gone", .{@tagName(key)});
                 app.shell.render_requests.request(.footer);
                 return true;
             }
-            if (menu.selected_monitor_id != null or menu.selected >= list.agents.items.len) {
+            if (monitor.supported and (menu.selected_monitor_id != null or menu.selected >= list.agents.items.len)) {
                 menu.close_armed = null;
                 debug_trace.eventf("host", "agents_menu_close_ignored", .{}, "key={s} reason=monitor_row", .{@tagName(key)});
                 return true;
@@ -4451,6 +4456,29 @@ pub fn Runtime(comptime App: type) type {
                 if (&child.agent == agent) return &child.screen.draft;
             }
             return null;
+        }
+
+        /// Where `main_agent`'s own draft is now (`mainDraft`).
+        pub const MainDraft = union(enum) {
+            /// The composer, or a draft an input menu set aside in it.
+            composer,
+            /// The draft the agent list set aside when it opened on main.
+            agent_list: *const composer_stash.State,
+            /// Main's screen slot, while another agent is on screen.
+            hidden_screen: *const composer_stash.State,
+            /// The first instance closed, so main keeps no draft.
+            closed,
+        };
+
+        /// Where `main_agent`'s own draft is now. The agent list's search
+        /// box and another agent's screen use the composer meanwhile, and
+        /// neither one's text is main's draft.
+        pub fn mainDraft(app: *const App) MainDraft {
+            if (comptime !@hasField(App, "instances") or !@hasField(App, "main_screen")) return .composer;
+            if (!firstOpen(app)) return .closed;
+            if (app.agent_on_screen != null) return .{ .hidden_screen = &app.main_screen.draft };
+            if (app.instances.agents_menu.draft) |*draft| return .{ .agent_list = draft };
+            return .composer;
         }
 
         fn screenOf(app: *App, child: ?*ChildAgent) *ScreenSlot {
@@ -5995,7 +6023,7 @@ pub fn Runtime(comptime App: type) type {
         /// thread holds its worker.
         fn freeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.managed_executions.deinit();
-            if (comptime agents.hasAgentField(App, "monitors")) agent.monitors.deinit();
+            if (comptime monitor.supported and agents.hasAgentField(App, "monitors")) agent.monitors.deinit();
             // Its waiting prompt and the ones held behind it never reached its worker. Their image snapshot
             // files go with them, unless Up history names them (R3.9).
             _ = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed");

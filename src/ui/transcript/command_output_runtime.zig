@@ -2015,7 +2015,7 @@ pub fn sameLifecycleId(
 ) bool {
     if (lhs) |left| {
         const right = rhs orelse return false;
-        return left.turn_id == right.turn_id and std.mem.eql(u8, left.call_id, right.call_id);
+        return left.eql(right);
     }
     return rhs == null;
 }
@@ -2027,6 +2027,7 @@ fn dupeLifecycleId(
     const id = lifecycle_id orelse return null;
     return .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     };
 }
