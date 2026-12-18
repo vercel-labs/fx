@@ -233,15 +233,6 @@ pub fn commandOutputLineRetainedBytes(text_bytes: usize) usize {
         command_output_source_id_descriptor_bytes;
 }
 
-pub fn commandOutputAdmissionBytes(raw: []const u8) usize {
-    var decoder: command_output_content.Decoder = .{};
-    var sink: CommandOutputAdmissionSink = .{};
-    if (raw.len > 0) sink.beginRecord() catch return std.math.maxInt(usize);
-    decoder.append(raw, &sink) catch return std.math.maxInt(usize);
-    return sink.text_bytes +|
-        sink.record_count *| commandOutputLineRetainedBytes(0);
-}
-
 const CommandOutputAdmissionSink = struct {
     text_bytes: usize = 0,
     current_record_bytes: usize = 0,

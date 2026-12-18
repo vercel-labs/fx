@@ -3268,11 +3268,6 @@ const FakePacer = struct {
     deferred_presentation: ?assistant_pacer.DeferredPresentation = null,
     deferred_started_ns: ?i128 = null,
 
-    fn flushPendingText(self: *FakePacer, callbacks: anytype) !void {
-        _ = callbacks;
-        self.flushed += 1;
-    }
-
     fn hasCompletedAssistantPresentationTail(self: *const FakePacer) bool {
         return self.completed_assistant_presentation_tail;
     }
@@ -3296,11 +3291,6 @@ const FakeSubagents = struct {
 
     fn isViewActive(self: FakeSubagents) bool {
         return self.view_active;
-    }
-
-    fn childConversationRuntime(self: *FakeSubagents) ?*FakeShell {
-        if (!self.view_active) return null;
-        return &self.child_shell;
     }
 
     fn activeRenderRequests(self: *FakeSubagents) *render_request.RenderRequestState {

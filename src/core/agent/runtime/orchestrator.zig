@@ -8088,19 +8088,12 @@ test "discarded completion prose preserves ownership and fails atomically" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
 }
 
-fn isRetryableModelFailure(kind: agent_stream_provider.FailureKind) bool {
-    return switch (kind) {
-        .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => true,
-        else => false,
-    };
-}
-
 test "every HTTP status retries exactly when it is 429 or a 5xx other than 501 and 505, and its failure names that status" {
     var code: u16 = 100;
     while (code <= 999) : (code += 1) {
         const status: std.http.Status = @fromBackingInt(@intCast(code));
         const kind = agent_stream_provider.FailureKind.fromHttpStatus(status);
-        try std.testing.expectEqual(code == 429 or (code >= 500 and code <= 599 and code != 501 and code != 505), isRetryableModelFailure(kind));
+        try std.testing.expectEqual(code == 429 or (code >= 500 and code <= 599 and code != 501 and code != 505), kind.resendable());
         try std.testing.expectEqual(status, failureStatus(.{ .kind = kind, .http_status = status }));
     }
 }
@@ -8350,17 +8343,26 @@ fn waitForAnswer(request_recovery: *runtime_request_recovery.RequestRecovery) !U
 /// Reads the provider, model and capabilities a subagent's continued request
 /// runs with: the pick its worker holds for this one wait, taken so no later
 /// request can use it (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
+/// True when the request now runs with the pick.
 fn applyContinuedSelection(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     job: *QueuedPrompt,
     capabilities: *model_capabilities.Capabilities,
-) !void {
-    const current = deps.continue_selection orelse return;
-    const selection = (try current(deps.ctx, arena)) orelse return;
+) !bool {
+    const current = deps.continue_selection orelse return false;
+    const selection = (try current(deps.ctx, arena)) orelse return false;
     job.provider = selection.provider;
     job.model = selection.model;
     capabilities.* = deps.available_model_capabilities(deps.ctx, job.model);
+    return true;
+}
+
+/// Tells the image route that the turn goes on with a picked model, so the
+/// next request routes images by that model's support, not the refused
+/// model's (`tests/tla/image_route/spec/ImageRoute.tla` ModelChanged).
+fn modelChangedForImages(state: *image_route.State, capabilities: model_capabilities.Capabilities) void {
+    state.* = image_route.step(state.*, .{ .model_changed = capabilities.image_input_support }).state;
 }
 
 /// Applies a generation-matched replacement model for a root/instance
@@ -8392,7 +8394,9 @@ fn continueOnPickedModel(request_recovery: *runtime_request_recovery.RequestReco
     return try request_recovery.waitForSend() != null;
 }
 
-/// Reports a failure that needs the user and waits for their answer.
+/// Reports a failure that needs the user and waits for their answer. With
+/// `pick_wait_open`, the host already opened this failure's wait for a model
+/// pick, so a pick made as soon as the error showed answers it.
 fn waitForUser(
     request_recovery: *runtime_request_recovery.RequestRecovery,
     deps: *const AgentRuntimeDeps,
@@ -8400,12 +8404,17 @@ fn waitForUser(
     failure: agent_stream_provider.Failure,
     job: QueuedPrompt,
     cause_text: ?[]const u8,
+    pick_wait_open: bool,
 ) !UserAnswer {
-    var send = try request_recovery.failed(.{
+    const report: runtime_request_recovery.Failure = .{
         .kind = kind,
         .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
         .cause_text = cause_text,
-    });
+    };
+    var send = if (pick_wait_open)
+        try request_recovery.failedWithPickWait(report)
+    else
+        try request_recovery.failed(report);
     // fx compacts a request that is too long before it reports one, so the
     // module's compacted send would repeat the same request. That send fails
     // the same way without going out, and the module asks the user.
@@ -9636,6 +9645,34 @@ fn restorePromptAfterTerminalFailure(
 fn restorePromptAfterSwitch(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
     debug_trace.logf("recovery", "provider switch ended the waiting request; its prompt goes back to the composer", .{});
     handPromptBack(deps, job, origin);
+}
+
+/// Whether the turn is still at its first request with nothing from the
+/// model: no finished step, no streamed text, no started tool, and only
+/// notes fx wrote itself in the turn so far, such as the runtime context
+/// update after a model or effort change (D94) or hook context. Only then
+/// is the prompt still the person's to send again.
+fn nothingAnsweredYet(step: usize, within_turn_suffix: []const ChatMessage, streamed_text: bool, tool_started: bool) bool {
+    if (step != 0 or streamed_text or tool_started) return false;
+    for (within_turn_suffix) |message| {
+        if (!message.context_note and !message.recovery_prompt) return false;
+    }
+    return true;
+}
+
+test "only fx's own notes leave a first request unanswered" {
+    const runtime_update: ChatMessage = .{ .role = .system, .content = "model changed", .context_note = true };
+    const hook_context: ChatMessage = .{ .role = .user, .content = "fx hook context", .recovery_prompt = true };
+    const steering: ChatMessage = .{ .role = .user, .content = "also check the tests" };
+    const tool_call: ChatMessage = .{ .role = .assistant, .content = "reading" };
+
+    try std.testing.expect(nothingAnsweredYet(0, &.{}, false, false));
+    try std.testing.expect(nothingAnsweredYet(0, &.{ runtime_update, hook_context }, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{ runtime_update, steering }, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{tool_call}, false, false));
+    try std.testing.expect(!nothingAnsweredYet(1, &.{}, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{runtime_update}, true, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{runtime_update}, false, true));
 }
 
 /// Puts a rejected main-chat prompt back in the composer after the person
@@ -12825,7 +12862,8 @@ fn processQueuedPromptLoop(
     var job = initial_job;
     var request_capabilities = initial_request_capabilities;
     // The image route core's turn state. This loop is its shell: it runs each
-    // effect `image_route.step` returns and feeds the result back.
+    // effect `image_route.step` returns and feeds the result back, and tells
+    // it when a pick moves the turn to another model (`modelChangedForImages`).
     var image_route_state = image_route.step(.{}, .{ .turn_started = request_capabilities.image_input_support }).state;
     const history_messages = history_messages_ptr.*;
     var within_turn_suffix = within_turn_suffix_ptr.*;
@@ -13459,12 +13497,13 @@ fn processQueuedPromptLoop(
             var root_model_pick_retry = false;
             if (picked_model) {
                 if (config.origin != .root) {
-                    try applyContinuedSelection(deps, arena, &job, &request_capabilities);
+                    if (try applyContinuedSelection(deps, arena, &job, &request_capabilities)) modelChangedForImages(&image_route_state, request_capabilities);
                 } else {
                     if (!try applyRootContinuedSelection(deps, arena, &job, &request_capabilities, root_wait_gen)) {
                         debug_trace.eventf("recovery", "root_model_pick_aborted", step_ctx, "reason=selection_unavailable_or_stale gen={d}", .{root_wait_gen});
                         return error.ModelError;
                     }
+                    modelChangedForImages(&image_route_state, request_capabilities);
                     root_model_pick_retry = true;
                 }
             }
@@ -13490,7 +13529,7 @@ fn processQueuedPromptLoop(
                     root_model_pick_retry,
                 ) catch |err| switch (err) {
                     error.IdentityChanged => {
-                        if (step == 0 and within_turn_suffix.items.len == 0 and stream_ctx.raw_text.items.len == 0 and !stream_ctx.saw_tool_start) {
+                        if (nothingAnsweredYet(step, within_turn_suffix.items, stream_ctx.raw_text.items.len > 0, stream_ctx.saw_tool_start)) {
                             restorePromptAfterTerminalFailure(deps, job, config);
                         }
                         return error.ModelError;
@@ -14963,7 +15002,7 @@ fn processQueuedPromptLoop(
                 continue;
             }
 
-            if (response_failure) |failure| if (isRetryableModelFailure(failure.kind) and !failure.daily_limit) {
+            if (response_failure) |failure| if (failure.kind.resendable() and !failure.daily_limit) {
                 // 429 and 5xx wait and resend through the recovery module,
                 // which honors the server's Retry-After. Esc during the wait
                 // falls through to the cancel path below.
@@ -15189,7 +15228,7 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null)) {
+                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null, wait_gen != 0)) {
                         .resend => {
                             pending_root_model_wait_gen = wait_gen;
                             stream_result.deinit(arena);
@@ -15237,11 +15276,8 @@ fn processQueuedPromptLoop(
                         .provider_switched => restorePromptAfterSwitch(deps, job, config.origin),
                         .cancelled => {
                             cancelled_model_rejection = model_rejected and
-                                step == 0 and
-                                within_turn_suffix.items.len == 0 and
-                                stream_ctx.raw_text.items.len == 0 and
-                                !stream_ctx.saw_tool_start and
-                                job.resumed.checkpoint == null;
+                                job.resumed.checkpoint == null and
+                                nothingAnsweredYet(step, within_turn_suffix.items, stream_ctx.raw_text.items.len > 0, stream_ctx.saw_tool_start);
                         },
                     }
                 }

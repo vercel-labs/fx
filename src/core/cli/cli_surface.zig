@@ -381,12 +381,6 @@ const LocalSurfaceOptions = struct {
     format: output_contracts.OutputFormat = .text,
 };
 
-fn parseLoginProvider(rest: []const [:0]const u8) !?model_provider.ProviderId {
-    if (rest.len == 0) return null;
-    if (rest.len != 1) return error.InvalidLoginProviderArgs;
-    return provider_catalog.parse(rest[0]) orelse error.InvalidLoginProviderArgs;
-}
-
 const LoginArgs = struct {
     provider: ?model_provider.ProviderId = null,
     /// Paste an AI Gateway or Gemini API key instead of signing in through the browser.
@@ -5246,28 +5240,6 @@ test "runModVerbs's hang-up probe asks the active check, so no write has to fail
     try std.testing.expect(ModVerbsHangUp.check(&gone));
     try std.testing.expect(!err.hungUp());
     try std.testing.expect(!out.hungUp());
-}
-
-const McpCliAuthorization = struct {
-    opener: host.UrlOpener,
-    deps: RunDeps,
-};
-
-fn openTopLevelMcpUrl(
-    raw: ?*anyopaque,
-    alloc: Allocator,
-    url: []const u8,
-) anyerror!bool {
-    const presentation: *const McpCliAuthorization = @ptrCast(@alignCast(raw.?));
-    var encoded_url = try text_utils.encodeTerminalSafe(alloc, url, std.math.maxInt(usize));
-    defer encoded_url.deinit(alloc);
-    try writeStdout(presentation.deps, "Open this URL to authenticate the MCP server:\n");
-    try writeStdout(presentation.deps, encoded_url.bytes);
-    try writeStdout(presentation.deps, "\n\nWaiting for browser authorization...\n");
-    if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) {
-        _ = try presentation.opener.open(alloc, url);
-    }
-    return true;
 }
 
 fn writeMcpProfileWarningIfPresent(
@@ -11251,8 +11223,6 @@ fn clearMcpConfigInspectionForTest(
 }
 
 var mcp_local_inspection_calls_for_test: usize = 0;
-var mcp_profile_add_calls_for_test: usize = 0;
-var mcp_profile_remove_calls_for_test: usize = 0;
 
 test "doctor mcp warns that configured servers were not checked when the MCP host does not load" {
     const alloc = std.testing.allocator;
@@ -11488,19 +11458,6 @@ fn stubLoadStartupState(
     return state;
 }
 
-fn stubLoadStartupStateWithoutCredentials(
-    alloc: Allocator,
-    _: []const u8,
-    default_agent_step_limit: usize,
-) !startup_state.StartupState {
-    var state = startup_state.StartupState{
-        .agent_step_limit = default_agent_step_limit,
-    };
-    errdefer state.deinit(alloc);
-    state.workspace_root = try alloc.dupe(u8, "/tmp/fx");
-    return state;
-}
-
 /// Test stand-ins for the hook reads: the default test deps report nothing read, so no test reads a real profile.
 fn statusHooksNotChecked(_: Allocator, _: bool, _: ?[]const u8, _: []const u8) output_contracts.HooksStatus {
     return .not_checked;
@@ -11539,16 +11496,6 @@ fn stubLoadStartupStatus(
         .permission_mode = config_runtime.default_permission_mode,
         .agent_step_limit = default_agent_step_limit,
     };
-}
-
-fn failingStartupState(
-    _: Allocator,
-    _: oauth_transport.Provider,
-    _: host.SecretStore,
-    _: []const u8,
-    _: usize,
-) !startup_state.StartupState {
-    return error.StartupShouldNotRun;
 }
 
 const ModelFetchProbe = struct {

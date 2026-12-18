@@ -2737,10 +2737,6 @@ const App = struct {
         try self.flushRequestedFrame();
     }
 
-    pub fn flushDirectTerminalShutdownOutcome(self: *App) !void {
-        try RenderAppRuntime.flushRequestedFrame(@as(*Self, self), self.screenAgent());
-    }
-
     fn snapshotAndAdmitInteractivePromptWithSkillBindings(
         self: *App,
         agent: *agents.Agent,
@@ -3203,10 +3199,6 @@ const App = struct {
 
     pub fn wireMcp(self: *App, tc: *tool_runtime.Context) void {
         self.mcp.wire(tc);
-    }
-
-    pub fn addMcpSlack(self: *App) !void {
-        return app_commands.Handlers(App).addSlack(self);
     }
 
     /// The refresh of `agent`'s selected tool, under the agent's own mode and MCP view.
@@ -3744,10 +3736,6 @@ const App = struct {
 
     pub fn isModelCacheFailed(self: *App) bool {
         return self.model_cache.isFailed();
-    }
-
-    pub fn isModelCacheReady(self: *App) bool {
-        return self.model_cache.isReady();
     }
 
     pub fn modelCacheFailure(self: *App) ?model_catalog.FailureCategory {
@@ -4933,17 +4921,6 @@ const App = struct {
     /// main's own question or session change takes the prompt.
     pub fn returnLentQuestion(self: *App) void {
         _ = AgentsAppRuntime.returnQuestion(self);
-    }
-
-    /// Gives the wait card a view holds back to its subagent, before a menu,
-    /// the alternate screen or another screen takes the footer.
-    pub fn returnLentWaitCard(self: *App) void {
-        _ = AgentsAppRuntime.returnWaitCard(self);
-    }
-
-    /// Whether the view on screen shows a wait card.
-    pub fn waitCardShows(self: *const App) bool {
-        return self.wait_card_lender != null;
     }
 
     /// The open agent at address `key`, or null once it closed.
