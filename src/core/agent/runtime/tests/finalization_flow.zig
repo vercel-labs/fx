@@ -2698,9 +2698,6 @@ const provider_search_calls = [_]ToolCall{.{
     .provenance = .provider_executed,
 }};
 
-/// A user Stop hook that lets every reply end.
-const allow_user_stop_hooks_json = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"true\"}]}]}}";
-
 /// The Stop hooks a turn of the tests below runs. The user's hook lets every reply end and keeps each input it
 /// was given (`WorkerTurn.userStopLog`).
 const StopHooks = enum {

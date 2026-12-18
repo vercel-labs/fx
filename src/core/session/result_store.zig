@@ -447,10 +447,6 @@ pub fn storedResultWrapperBytesForHandleLen(handle_len: usize, stored_bytes: usi
         preview_end.len + handle_len + preview_footer.len;
 }
 
-pub fn storedResultWrapperBytes(handle: []const u8, stored_bytes: usize) usize {
-    return storedResultWrapperBytesForHandleLen(handle.len, stored_bytes);
-}
-
 pub fn previewBudgetForStoredHandleLen(handle_len: usize, stored_bytes: usize, inline_cap: usize) usize {
     const wrapper_bytes = storedResultWrapperBytesForHandleLen(handle_len, stored_bytes);
     return @min(inline_cap -| wrapper_bytes, stored_text_max_bytes);

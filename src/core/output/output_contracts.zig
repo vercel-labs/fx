@@ -84,9 +84,6 @@ fn rawJson(v: ?[]const u8) RawJson {
 fn u64Val(v: u64) u64 {
     return v;
 }
-fn optU64Null(v: ?u64) OptU64Null {
-    return .{ .v = v };
-}
 fn optU64Omit(v: ?u64) OptU64Omit {
     return .{ .v = v };
 }

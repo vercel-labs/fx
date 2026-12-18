@@ -14621,13 +14621,6 @@ fn expectPromptRestored(hooks: *FakeAgentRuntimeDeps, job: QueuedPrompt) !void {
     try std.testing.expect(logIndex(hooks, restored) != null);
 }
 
-fn needUserStatus(hooks: *const FakeAgentRuntimeDeps) ?types.RouteRecoveryStatus {
-    for (hooks.route_recovery_statuses.items) |status| {
-        if (status.kind == .need_user) return status;
-    }
-    return null;
-}
-
 test "processQueuedPrompt marks definitive 404 model_not_found and restores step-0 prompt on cancel" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{

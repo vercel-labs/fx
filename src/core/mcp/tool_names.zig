@@ -303,10 +303,6 @@ pub fn permissionNameOf(alloc: Allocator, server: []const u8, tool: []const u8) 
     return buildBaseToolName(alloc, server, tool) catch error.OutOfMemory;
 }
 
-/// The plain alias `tool` on `server` keeps when `Registry` lets it:
-/// `permissionNameOf`.
-pub const plainAliasOf = permissionNameOf;
-
 /// Whether a rule that names `name` names an MCP tool the way only an older
 /// fx did (`hasOlderFxAliasShape`). An allow of it may cover no tool now: an
 /// allow matches a tool's alias, never a name cut short or numbered. A deny

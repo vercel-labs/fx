@@ -1047,15 +1047,6 @@ pub fn gatewayBaseUrl() []const u8 {
     };
 }
 
-pub fn generationBaseUrl() []const u8 {
-    return std.mem.trimEnd(u8, gatewayBaseUrl(), "/");
-}
-
-pub fn isTrustedGenerationOrigin(origin: []const u8) bool {
-    return std.mem.eql(u8, origin, default_gateway_base_url) or
-        isLoopbackHttpUrl(origin);
-}
-
 /// Monotonic request-delivery evidence. It becomes possibly sent before the
 /// first body write so any later transport failure is treated as potentially billed.
 pub const DeliveryCertainty = agent_stream_provider.DeliveryCertainty;

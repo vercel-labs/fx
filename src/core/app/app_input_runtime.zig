@@ -2515,11 +2515,6 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn presentedSubagentApproval(app: *const App) bool {
-            _ = app;
-            return false;
-        }
-
         fn approvalOwnsCurrentSurface(_: *const App, agent: *const AppAgent) bool {
             return agent.approval_prompt.isActive();
         }
@@ -3820,13 +3815,6 @@ pub fn Runtime(comptime App: type) type {
             if (!app.skills.menu.origin.isMention()) return;
             app.skills.closeMenu();
             app.shell.render_requests.request(.footer);
-        }
-
-        fn closeSkillsMenu(app: *App) bool {
-            if (comptime !@hasField(App, "skills")) return false;
-            if (!app.skills.menu.active) return false;
-            app.skills.closeMenu();
-            return true;
         }
 
         /// Opens the model picker on the cached catalog and revalidates it in
@@ -5640,10 +5628,6 @@ const FakeApprovalCancelApp = struct {
         self.agent().pending_images.clearRetainingCapacity();
     }
 
-    fn ensureTrailingBlankRow(self: *FakeApprovalCancelApp) !void {
-        try self.transcript.appendSlice(self.alloc, "\n\n");
-    }
-
     fn writeTranscript(self: *FakeApprovalCancelApp, content: []const u8, redraw: bool) !void {
         _ = redraw;
         try self.transcript.appendSlice(self.alloc, content);
@@ -5728,45 +5712,8 @@ const RoutingSubagents = struct {
         return self.active;
     }
 
-    fn mainApprovalPresented(self: *const RoutingSubagents) bool {
-        return self.main_approval_presented;
-    }
-
     fn count(_: *const RoutingSubagents) usize {
         return 0;
-    }
-
-    fn panelText(_: *RoutingSubagents, alloc: std.mem.Allocator, _: u16, _: u16, _: transcript_runtime.Styles) ![]u8 {
-        return alloc.dupe(u8, "");
-    }
-
-    fn managerPasteActive(self: *const RoutingSubagents) bool {
-        return self.active and self.manager_paste.paste.active();
-    }
-
-    fn beginManagerPaste(self: *RoutingSubagents) void {
-        self.manager_paste.paste.begin(.decision_prompt, std.math.maxInt(usize));
-    }
-
-    fn consumeManagerPasteByte(
-        self: *RoutingSubagents,
-        alloc: std.mem.Allocator,
-        byte: u8,
-    ) !bool {
-        if (!self.managerPasteActive()) return false;
-        try self.manager_paste.paste.consumeByte(alloc, byte);
-        return true;
-    }
-
-    fn settleManagerPasteDeliveryEpoch(
-        self: *RoutingSubagents,
-        _: std.mem.Allocator,
-    ) bool {
-        switch (self.manager_paste.paste.settleDeliveryEpoch()) {
-            .none => return false,
-            .finish => self.manager_paste.paste.resetWithTrace(.decision_prompt_active),
-        }
-        return true;
     }
 };
 
@@ -6520,10 +6467,6 @@ const RoutingFakeApp = struct {
         const depth = self.shell.transcriptPresentationDepth().transition(event);
         _ = try self.shell.setTranscriptPresentationDepth(self.alloc, depth);
         return depth;
-    }
-
-    fn writeSubagentSnapshot(self: *RoutingFakeApp) !void {
-        self.subagents.toggle_view_calls += 1;
     }
 
     pub fn admitPendingApprovalResize(self: *RoutingFakeApp) bool {
@@ -22011,24 +21954,6 @@ const ApprovalOwnershipSubagents = struct {
 
     fn isViewActive(self: *const ApprovalOwnershipSubagents) bool {
         return self.view_active;
-    }
-
-    fn childRouteId(self: *const ApprovalOwnershipSubagents) ?[]const u8 {
-        return self.child_id;
-    }
-
-    fn mainApprovalBinding(
-        self: *const ApprovalOwnershipSubagents,
-        _: u64,
-    ) ?ApprovalOwnershipBinding {
-        return self.presented_binding;
-    }
-
-    fn mainApprovalCardBinding(
-        self: *const ApprovalOwnershipSubagents,
-        _: u64,
-    ) ?ApprovalOwnershipBinding {
-        return self.card_binding;
     }
 };
 

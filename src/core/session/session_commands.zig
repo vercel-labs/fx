@@ -2056,10 +2056,6 @@ pub fn Commands(comptime App: type) type {
             return "";
         }
 
-        fn announceModelSelection(app: *App, agent: *AppAgent) !void {
-            try announceModelSelectionWithContinue(app, agent, false);
-        }
-
         fn announceModelSelectionWithContinue(app: *App, agent: *AppAgent, resumed_wait: bool) !void {
             const selected = provider_runtime.modelOf(app, agent);
             try announceModelSelectionFrom(app, agent, selected, model_capabilities.resolveForApp(App, app, selected), false, resumed_wait);

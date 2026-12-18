@@ -14146,15 +14146,6 @@ fn withoutSpacesForTest(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-fn lastContentCellForTest(grid: *const vt_emulator.Grid, row: u16) vt_emulator.Cell {
-    var col = grid.cols;
-    while (col > 1) : (col -= 1) {
-        const cell = grid.cellAt(row, col).?;
-        if (cell.width > 0 and cell.codepoint != ' ') return cell;
-    }
-    return grid.cellAt(row, 1).?;
-}
-
 test "Ctrl+O tool lines wrap under the detail indent and keep command styling" {
     const alloc = std.testing.allocator;
     const first_command = "printf 'alpha beta gamma delta epsilon zeta eta theta'";

@@ -2500,20 +2500,6 @@ const PendingCall = struct {
     }
 };
 
-fn waitForConnectionsZero(io: std.Io) !void {
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    bridge.mutex.lockUncancelable(io);
-    defer bridge.mutex.unlock(io);
-    while (bridge.connections > 0) {
-        const remaining = deadline - io_mod.milliTimestamp();
-        if (remaining <= 0) return error.TestTimedOut;
-        bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake } }) catch |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => |e| return e,
-        };
-    }
-}
-
 test "a command's call runs after its shell call returns, and only a shell call of its own agent follows it" {
     if (!supported) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -3401,19 +3387,4 @@ test "the bridge holds the lock on its live file while it runs, and removes the 
     endCommandAndUnfollow(registration);
     ended = true;
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, live_path, .{}));
-}
-
-fn stepsNow() u64 {
-    const io = io_mod.getIo();
-    bridge.mutex.lockUncancelable(io);
-    defer bridge.mutex.unlock(io);
-    return bridge.steps;
-}
-
-fn waitForWaitingFollows(want: u32) !void {
-    try waitOnBridge(want, struct {
-        fn done(context: u32) bool {
-            return bridge.waiting_follows >= context;
-        }
-    }.done);
 }

@@ -38,7 +38,6 @@ pub const prompt_file_name = "prompt.md";
 pub const main_name = "main";
 pub const agent_name = "agent";
 
-const subagent_tool = "subagent";
 const wildcard = "*";
 
 pub const Source = enum { home, mod, project, builtin };
