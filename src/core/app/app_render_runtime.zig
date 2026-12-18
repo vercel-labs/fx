@@ -1,4 +1,5 @@
 const std = @import("std");
+const monitor_supported = @import("../monitor/monitor.zig").supported;
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
@@ -1219,7 +1220,7 @@ pub fn Runtime(comptime App: type) type {
                     .marker_phase = shimmer_pos,
                     .reloading = app.mcp.reloading(),
                 } else .{},
-                .monitor_menu = if (comptime @hasField(App, "monitor_menu")) .{
+                .monitor_menu = if (comptime monitor_supported and @hasField(App, "monitor_menu")) .{
                     .state = app.monitor_menu,
                     .filter = app.input_runtime.edit_state.input.items,
                 } else .{},
@@ -2387,7 +2388,10 @@ pub fn Runtime(comptime App: type) type {
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
-                    if (comptime @hasDecl(App, "noteScreenRepainted")) app.noteScreenRepainted();
+                    // A paint keeps the terminal's status records; only a full reset (RIS) removes them.
+                    if (app.shell.history_reset_uses_ris) {
+                        if (comptime @hasDecl(App, "noteStatusRecordsReset")) app.noteStatusRecordsReset();
+                    }
                 }
                 if (transcript_transition == null) {
                     presentation_shell.committed_frame_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(committed_layout);

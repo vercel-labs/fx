@@ -19,6 +19,7 @@ import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { createHeldSseStream, gatewayStreamedCall, sseData } from "./fixtures/tool-stream-parity";
 import {
+  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -3116,7 +3117,9 @@ describe.skipIf(SKIP)("tui: resize", () => {
           expect(countOccurrences(scrollback, marker)).toBe(1);
         }
       };
-      const beforeResize = await session.captureFullScrollback();
+      const beforeResize = await session.waitForStableScrollback(
+        (text) => text.includes(begin) && text.includes(end),
+      );
       assertMarkersExactlyOnce(beforeResize);
 
       await session.resizeWindow(72, 24, 700);
@@ -3914,7 +3917,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await waitForSelectedSlashLabel(session, "/help");
       const shrinkStage = await session.captureFullScrollback();
       expect(shrinkStage).toMatch(/^commands\s*$/m);
-      expect(shrinkStage).toContain("↓ 41 more");
+      expect(shrinkStage).toContain(`↓ ${HELP_COMMAND_COUNT - 3} more`);
       writeFileSync(join(root, "scrollback-after-shrink.txt"), shrinkStage);
 
       await session.resizeWindow(120, 34, 250);
@@ -3926,7 +3929,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         10_000,
       );
       semanticMarkerRows(growStage, [beforeMarker]);
-      expect(growStage).toContain("↓ 39 more");
+      expect(growStage).toContain(`↓ ${HELP_COMMAND_COUNT - 5} more`);
       writeFileSync(join(root, "scrollback-after-grow.txt"), growStage);
 
       await session.sendKeys("C-u");
@@ -4892,11 +4895,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendText("/help");
-      await session.waitForText("Commands 44", 5_000);
+      await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
       await session.resizeWindow(76, 24, 400);
 
       const grid = await session.capturePaneGrid();
-      expect(grid.join("\n")).toContain("Commands 44");
+      expect(grid.join("\n")).toContain(`Commands ${HELP_COMMAND_COUNT}`);
       expect(findInlineHelpPicker(grid)).not.toBeNull();
 
       await session.sendKeys("Escape");
@@ -4914,7 +4917,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
     async () => {
       session = await launchAt(120, 40);
       await session.sendText("/help");
-      await session.waitForText("Commands 44", 5_000);
+      await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
 
       const captureScrollback = () =>
         session!.run(["capture-pane", "-t", session!.name, "-p", "-S", "-"], {
@@ -4922,7 +4925,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
           stdio: "pipe",
         });
       const expectHelpCatalog = (grid: string[]) => {
-        expect(grid.join("\n")).toContain("Commands 44");
+        expect(grid.join("\n")).toContain(`Commands ${HELP_COMMAND_COUNT}`);
         expect(findInlineHelpPicker(grid)).not.toBeNull();
       };
 
@@ -4940,7 +4943,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       const restored = captureScrollback();
       expect(restored.match(/𝒇x v\d+\.\d+\.\d+\b/g)).toHaveLength(1);
       expect(restored.match(/Run \/help for commands/g)).toHaveLength(1);
-      expect(restored).not.toContain("Commands 44");
+      expect(restored).not.toContain(`Commands ${HELP_COMMAND_COUNT}`);
       expect(findFooter(await session.capturePaneGrid())).not.toBeNull();
     },
     TIMEOUT,
@@ -5509,7 +5512,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(await session.captureFullScrollback()).toContain(marker);
 
       await session.sendText("/help");
-      await session.waitForText("Commands 44", 5_000);
+      await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
       await session.resizeWindow(84, 28, 500);
 
       const catalog = await session.capturePaneGrid();
@@ -5523,7 +5526,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       );
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).not.toContain(marker);
-      expect(scrollback).not.toContain("Commands 44");
+      expect(scrollback).not.toContain(`Commands ${HELP_COMMAND_COUNT}`);
       const finalGrid = await session.capturePaneGrid();
       expect(findFooter(finalGrid), finalGrid.join("\n")).not.toBeNull();
 

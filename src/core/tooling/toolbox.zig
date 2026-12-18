@@ -56,7 +56,7 @@ pub const replaced = [_][]const u8{ "capability_search", "mcp_select_tool", "ski
 
 /// Built-in tools fx lists in the menu and runs through toolbox instead of
 /// sending them, unless settings say otherwise.
-pub const default_behind = [_][]const u8{ "install_skill", "monitor" };
+pub const default_behind = if (@import("../config/experiment_build.zig").included) [_][]const u8{ "install_skill", "monitor" } else [_][]const u8{"install_skill"};
 
 /// What a search that names no server looks through, as its row says it.
 pub const all_searched = "skills and tools";

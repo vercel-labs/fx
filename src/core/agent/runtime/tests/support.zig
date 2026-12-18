@@ -753,6 +753,7 @@ pub const FakeAgentRuntimeDeps = struct {
     finalized_turn_id: u64 = 0,
     finalized_outcome: ?types.TurnPresentationOutcome = null,
     finalized_disposition: ?types.ProviderCompletionDisposition = null,
+    finalized_failure: ?types.ModelFailureDiagnostic = null,
     finalization_error: ?anyerror = null,
     /// When set, the host stops steering-detached commands, and this is
     /// its answer to whether an interrupted turn was cancelled by the user.
@@ -1711,12 +1712,13 @@ pub const FakeAgentRuntimeDeps = struct {
         return .cancel;
     }
 
-    fn finalizeTurn(raw: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
+    fn finalizeTurn(raw: *anyopaque, finished: types.TurnFinished) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.finalization_count += 1;
-        self.finalized_turn_id = turn_id;
-        self.finalized_outcome = outcome;
-        self.finalized_disposition = disposition;
+        self.finalized_turn_id = finished.turn_id;
+        self.finalized_outcome = finished.outcome;
+        self.finalized_disposition = finished.disposition;
+        self.finalized_failure = finished.failure;
         try self.record("event:turn_finished", .{});
         if (self.finalization_error) |err| return err;
     }

@@ -1413,6 +1413,166 @@ while :; do sleep 1; done
     expect(writes).toEqual(["MENU_DRAFT_6410".length, "MENU_DRAFT_6410X".length]);
   }, TIMEOUT * 2);
 
+  // The agent list borrows the box as its search, and each agent it shows
+  // has its own box: main's draft waits aside the whole time, so its saved
+  // copy stays on disk, and a crash there keeps it.
+  test("the agent list keeps a saved draft on disk through a search and a preview, and a hard stop there keeps it", async () => {
+    const lab = startDraftLab("fx-draft-agents-", []);
+    const env = { ...lab.env, FX_TEST_INSTANCES: "2", FX_TRACE_SCOPES: "draft,host,input" };
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("LIST_DRAFT_5116");
+    await waitForCondition(() => draftText(lab.newDraft()) === "LIST_DRAFT_5116", "the saved draft");
+    await session.sendKeys("C-x");
+    await session.waitForText(AGENT_LIST_HINT, TIMEOUT);
+    await session.sendLiteral("SRCHQ");
+    await waitForTrace(lab.tracePath, "event=agents_menu_search", TIMEOUT);
+    expect(draftText(lab.newDraft())).toBe("LIST_DRAFT_5116");
+    for (let typed = "SRCHQ".length; typed > 0; typed -= 1) await session.sendKeys("BSpace");
+    await session.sendKeys("Down");
+    await waitForTrace(lab.tracePath, "event=agent_switched", TIMEOUT);
+    expect(draftText(lab.newDraft())).toBe("LIST_DRAFT_5116");
+    await session.resizeWindow(90, 24);
+    await session.waitForText(AGENT_LIST_HINT, TIMEOUT);
+    expect(draftText(lab.newDraft())).toBe("LIST_DRAFT_5116");
+    await killPane(session);
+    const trace = readTrace(lab.tracePath);
+    expect(trace).not.toContain("event=save_started bytes=0");
+    expect(trace).not.toContain("LIST_DRAFT_5116");
+    expect(trace).not.toContain("SRCHQ");
+
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForText("LIST_DRAFT_5116", TIMEOUT);
+    const pane = await session.capturePane();
+    expect(countOccurrences(pane, "LIST_DRAFT_5116")).toBe(1);
+    expect(pane).not.toContain("SRCHQ");
+  }, TIMEOUT * 3);
+
+  // A closed terminal ends fx by a signal, which keeps what the last save
+  // wrote (`draft_saver.zig`): with the agent list open, that is the draft.
+  test("closing the terminal with the agent list open keeps the saved draft", async () => {
+    const lab = startDraftLab("fx-draft-hangup-", []);
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: { ...lab.env, FX_TEST_INSTANCES: "2" } });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("HANGUP_DRAFT_5116");
+    await waitForCondition(() => draftText(lab.newDraft()) === "HANGUP_DRAFT_5116", "the saved draft");
+    await session.sendKeys("C-x");
+    await session.waitForText(AGENT_LIST_HINT, TIMEOUT);
+    process.kill(session.processPid(), "SIGHUP");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    expect(draftText(lab.newDraft())).toBe("HANGUP_DRAFT_5116");
+
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForText("HANGUP_DRAFT_5116", TIMEOUT);
+  }, TIMEOUT * 3);
+
+  // Main's text waits behind another instance's screen. It is saved there,
+  // with the last words typed before the switch, and the other instance's
+  // text never becomes main's draft.
+  test("main's draft typed just before another instance shows is saved while it shows, and never that instance's text", async () => {
+    const lab = startDraftLab("fx-draft-hidden-", []);
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: { ...lab.env, FX_TEST_INSTANCES: "2" } });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("HIDDEN_DRAFT_5116");
+    await waitForCondition(() => draftText(lab.newDraft()) === "HIDDEN_DRAFT_5116", "the saved draft");
+    await session.sendLiteral(" EDITED");
+    await session.sendKeys("C-x");
+    await session.waitForText(AGENT_LIST_HINT, TIMEOUT);
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => !pane.includes(AGENT_LIST_HINT), TIMEOUT);
+    await session.sendLiteral("OTHER_INSTANCE_TEXT");
+    await session.waitForText("OTHER_INSTANCE_TEXT", TIMEOUT);
+    await waitForCondition(() => draftText(lab.newDraft()) === "HIDDEN_DRAFT_5116 EDITED", "main's latest draft saved");
+    process.kill(session.processPid(), "SIGHUP");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    expect(draftText(lab.newDraft())).toBe("HIDDEN_DRAFT_5116 EDITED");
+
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForText("HIDDEN_DRAFT_5116 EDITED", TIMEOUT);
+    expect(await session.capturePane()).not.toContain("OTHER_INSTANCE_TEXT");
+  }, TIMEOUT * 3);
+
+  // `/exit` on another instance's screen quits fx, and the quit keeps the
+  // last words typed in main before the switch.
+  test("/exit on another instance's screen keeps main's latest draft", async () => {
+    const lab = startDraftLab("fx-draft-exit-", []);
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: { ...lab.env, FX_TEST_INSTANCES: "2" } });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("EXIT_DRAFT_5116");
+    await waitForCondition(() => draftText(lab.newDraft()) === "EXIT_DRAFT_5116", "the saved draft");
+    await session.sendLiteral(" EDITED");
+    await session.sendKeys("C-x");
+    await session.waitForText(AGENT_LIST_HINT, TIMEOUT);
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => !pane.includes(AGENT_LIST_HINT), TIMEOUT);
+    await session.sendText("/exit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    expect(draftText(lab.newDraft())).toBe("EXIT_DRAFT_5116 EDITED");
+  }, TIMEOUT * 3);
+
+  // A reopen reads the kept draft in the background. Every reopen shows it
+  // once, and no close, even one before the read ends, changes the file.
+  test("five reopens, some closed at once, each show the kept draft once and leave its file as it was", async () => {
+    const lab = startDraftLab("fx-draft-five-", []);
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendLiteral("FIVE_REOPENS_5117");
+    await waitForCondition(() => draftText(lab.newDraft()) === "FIVE_REOPENS_5117", "the saved draft");
+    await killPane(session);
+    const kept = lab.newDraft();
+    for (let run = 1; run <= 5; run += 1) {
+      session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+      if (run % 2 === 1) {
+        await session.waitForText("FIVE_REOPENS_5117", TIMEOUT);
+        expect(countOccurrences(await session.capturePane(), "FIVE_REOPENS_5117")).toBe(1);
+      }
+      process.kill(session.processPid(), "SIGTERM");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(lab.newDraft()).toBe(kept);
+    }
+  }, TIMEOUT * 6);
+
+  // Unsent text is the person's alone: a turn that runs while it is typed
+  // never carries it, a reopen that puts it back sends nothing, and only
+  // Enter sends it, once.
+  test("text typed while a turn runs is not sent with it, and the draft that comes back is sent only on Enter", async () => {
+    let releaseTurn = () => {};
+    const turnHeld = new Promise<void>((resolve) => { releaseTurn = resolve; });
+    const lab = startDraftLab("fx-draft-unsent-", [
+      async () => {
+        await turnHeld;
+        return fakeGatewayFinalText("UNSENT_TURN_REPLY");
+      },
+      fakeGatewayFinalText("UNSENT_SENT_REPLY"),
+    ]);
+    const carriesDraft = () => gateway!.requests.filter((request) => request.body.includes("UNSENT_WHILE_WORKING")).length;
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("RUN_THE_TURN");
+    await waitForCondition(() => gateway!.requests.length === 1, "the turn's request");
+    await session.sendLiteral("UNSENT_WHILE_WORKING");
+    const id = onlySessionId(lab.home);
+    const sessionDraft = () => {
+      const path = join(sessionDir(lab.home, id), "draft.json");
+      return existsSync(path) ? readFileSync(path, "utf8") : "";
+    };
+    await waitForCondition(() => draftText(sessionDraft()) === "UNSENT_WHILE_WORKING", "the saved draft");
+    releaseTurn();
+    await session.waitForReplyAndTurnEnd("UNSENT_TURN_REPLY", TIMEOUT);
+    expect(carriesDraft()).toBe(0);
+    await killPane(session);
+
+    session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForText("UNSENT_WHILE_WORKING", TIMEOUT);
+    await waitForTrace(lab.tracePath, "event=restored", TIMEOUT);
+    expect(carriesDraft()).toBe(0);
+    await session.sendKeys("Enter");
+    await session.waitForReplyAndTurnEnd("UNSENT_SENT_REPLY", TIMEOUT);
+    expect(carriesDraft()).toBe(1);
+  }, TIMEOUT * 3);
+
   // `/new` sends its own text: the next new session in the workspace starts
   // with an empty box, not with the command or the old draft.
   test("/new in a new session leaves no draft for the next one", async () => {
@@ -1740,6 +1900,14 @@ function startDraftLab(prefix: string, replies: Parameters<typeof startFakeGatew
     FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TRACE_SCOPES: "draft", FX_TRACE_LOG: tracePath,
   };
   return { home, workspace, tracePath, env, newDraft };
+}
+
+/** The agent list's key hint, which shows while the list is open. */
+const AGENT_LIST_HINT = "enter switch";
+
+/** The text a draft file holds, or "" when there is none. */
+function draftText(file: string): string {
+  return file === "" ? "" : JSON.parse(file).text;
 }
 
 /** Ends fx with SIGKILL, as a crash does, and closes its pane. */
