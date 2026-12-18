@@ -682,6 +682,12 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "REX_BIN_DIR",
   "REX_BLOCK",
   "REX_SERVER",
+  // A shell reached over SSH holds these. fx then opens no browser for an MCP
+  // sign-in (`canOpenBrowser` in src/core/mcp_host/verbs.zig) and reads the
+  // terminal as a remote one (`terminal_env.zig`, `inline_images.zig`), which
+  // a CI runner's fx never does. A test of SSH behavior sets them itself.
+  "SSH_CONNECTION",
+  "SSH_TTY",
   // Every other name fx reads, which the test "every FX_ name fx reads from
   // the environment is in DEFAULT_UNSET_ENV_KEYS, except the few the harness
   // passes on purpose" finds. A developer's traces would write to their files
