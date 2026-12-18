@@ -110,7 +110,10 @@ def contributing_subagent_list() -> str:
 class DetectCiNeedTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
-        self.root = pathlib.Path(self.temp.name)
+        # The repository is a folder inside the private one, so a file a test
+        # keeps beside it (`root.parent`) stays private too.
+        self.root = pathlib.Path(self.temp.name) / "repo"
+        self.root.mkdir()
         self.env = {
             "PATH": os.environ["PATH"],
             "HOME": self.temp.name,
@@ -471,8 +474,8 @@ jobs:
         self.write("tests/tla/drivers/a/z.mjs", "export {};\n")
         self.write("tests/tla/drivers/a/commented.ts", "export {};\n")
         self.write("tests/e2e/fixtures/helper.ts", "export const wait = 1;\n")
+        self.assertEqual(pathlib.Path(self.temp.name), self.root.parent)
         (self.root.parent / "outside.ts").write_text("export const far = 1;\n", encoding="utf-8")
-        self.addCleanup((self.root.parent / "outside.ts").unlink)
 
         self.assertEqual(
             {"subagent": {
