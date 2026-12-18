@@ -573,6 +573,10 @@ pub fn Bindings(comptime App: type) type {
                     refreshGatewayCredential
                 else
                     null,
+                .same_fx_login_account = if (comptime @hasField(App, "auth"))
+                    sameFxLoginAccount
+                else
+                    null,
                 .ask_out_of_credits = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerBlocking"))
                     agentAskOutOfCredits
                 else
@@ -715,8 +719,7 @@ pub fn Bindings(comptime App: type) type {
             // only this request sends the login, and the selection stays as
             // it is. Such a login has the request's own account and names no
             // team, so the request keeps its own team.
-            const account_checked = refreshed.account_checked;
-            if (decision == .worker_only) return .{ .token = worker_token, .account_checked = account_checked };
+            if (decision == .worker_only) return .{ .token = worker_token };
             // The login matches the app's current choice, which can be a team
             // the user picked after the request started, so the request sends
             // this team from now on.
@@ -732,8 +735,12 @@ pub fn Bindings(comptime App: type) type {
                 .token = worker_token,
                 .gateway_team = worker_team,
                 .gateway_team_label = worker_team_label,
-                .account_checked = account_checked,
             };
+        }
+
+        fn sameFxLoginAccount(raw_ctx: *anyopaque, alloc: std.mem.Allocator, turn_token: []const u8, new_token: []const u8) !credentials.TurnAccountProof {
+            const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
+            return credentials.sameFxLoginAccount(alloc, appOf(agent).auth.oauthTransport(), turn_token, new_token);
         }
 
         /// Resolves models for `agent`, under its own turn settings.
@@ -1226,7 +1233,7 @@ pub fn Bindings(comptime App: type) type {
             // A test fake may keep no worker copy: it has none to take.
             if (comptime !@hasDecl(@TypeOf(agent.worker), "takeContinueSelection")) return null;
             const selection = agent.worker.takeContinueSelection() orelse return null;
-            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
+            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()), .settings = selection.settings };
         }
 
         fn agentSetMissingModelWait(ctx: *anyopaque, wait: agent_runtime.MissingModelWaitInput) u64 {
@@ -1245,7 +1252,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             if (comptime !@hasDecl(@TypeOf(agent.worker), "takeContinueSelectionForGeneration")) return null;
             const selection = agent.worker.takeContinueSelectionForGeneration(expected_generation) orelse return null;
-            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
+            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()), .settings = selection.settings };
         }
 
         pub fn agentAvailableModelCapabilities(ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -3115,8 +3122,8 @@ test "a long TUI reply queues about one text event per model chunk, not one per 
 }
 
 test "a finished prompt whose snapshot handoff fails is still freed" {
-    // From #5275's deep review: push_event frees the event when it fails,
-    // but a failed handoff returned before the free was set up.
+    // push_event frees the event when it fails, and a handoff that fails
+    // before that point frees it too.
     if (comptime builtin.target.os.tag != .linux or !builtin.target.abi.isGnu()) return error.SkipZigTest;
     const glibc = struct {
         const Mallinfo2 = extern struct {

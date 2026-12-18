@@ -85,7 +85,7 @@ def require_committed(repo_root: pathlib.Path) -> None:
     for entry in entries:
         if len(entry) > 3:
             # A tracked name is outside text: a line break or any other
-            # control byte in it is escaped too (the deep review of #4620).
+            # control byte in it is escaped too.
             changed.append(display(os.fsdecode(entry[3:])))
             # A rename or a copy is followed by its old name, with no status.
             if entry[:1] in (b"R", b"C") or entry[1:2] in (b"R", b"C"):

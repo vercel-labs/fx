@@ -404,7 +404,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (view == .on_screen and pending.phase == .awaiting_frame and sizeRefused(app)) {
                 // fx refuses a pane too small or too large to draw and commits no frame, so no frame can show
                 // the prompt's preview. Adoption writes the prompt's own card, and the first frame after the
-                // pane grows shows it with the reply, as for a band too short for the preview (FXC-4355).
+                // pane grows shows it with the reply, as for a band too short for the preview.
                 _ = pending.markFrameCommitted();
                 debug_trace.eventf(
                     "input",
@@ -4453,7 +4453,7 @@ fn recordedPendingFake(alloc: std.mem.Allocator, text: []const u8) !PendingLifec
     return app;
 }
 
-test "FXC-4084: a waiting prompt and the prompts held behind it are recorded when they leave the composer, and the worker takes each with its one record" {
+test "a waiting prompt and the prompts held behind it are recorded when they leave the composer, and the worker takes each with its one record" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try recordedPendingFake(std.testing.allocator, "first");
     defer app.deinit();
@@ -4481,7 +4481,7 @@ test "FXC-4084: a waiting prompt and the prompts held behind it are recorded whe
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.log.records[0].withdrawn);
 }
 
-test "FXC-4084: Ctrl+C on a waiting prompt withdraws its record, and the prompt held behind it keeps its own" {
+test "Ctrl+C on a waiting prompt withdraws its record, and the prompt held behind it keeps its own" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try recordedPendingFake(std.testing.allocator, "first");
     defer app.deinit();
@@ -4503,7 +4503,7 @@ test "FXC-4084: Ctrl+C on a waiting prompt withdraws its record, and the prompt 
     try std.testing.expectEqual(@as(usize, 2), log.len);
 }
 
-test "FXC-4084: every drop of prompts the worker never had withdraws each record once, so no resume gives them back" {
+test "every drop of prompts the worker never had withdraws each record once, so no resume gives them back" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     const Drop = enum { session_change, exit, close, sign_in_cancelled, queue_failed };
     for (std.enums.values(Drop)) |drop| {
@@ -4538,7 +4538,7 @@ test "FXC-4084: every drop of prompts the worker never had withdraws each record
     }
 }
 
-test "FXC-4084: held prompts the worker refuses withdraw their records, and the ones it took keep theirs" {
+test "held prompts the worker refuses withdraw their records, and the ones it took keep theirs" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try recordedPendingFake(std.testing.allocator, "first");
     defer app.deinit();
@@ -4561,7 +4561,7 @@ test "FXC-4084: held prompts the worker refuses withdraw their records, and the 
     }
 }
 
-test "FXC-4084: past the held prompt cap the prompt that stays in the composer gets no record" {
+test "past the held prompt cap the prompt that stays in the composer gets no record" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try recordedPendingFake(std.testing.allocator, "first");
     defer app.deinit();
@@ -4570,7 +4570,7 @@ test "FXC-4084: past the held prompt cap the prompt that stays in the composer g
     try std.testing.expectEqual(1 + submission_state.held_prompt_cap, app.agent().worker.log.len);
 }
 
-test "FXC-4084: a held prompt's record keeps its whole text, however long, and names its images" {
+test "a held prompt's record keeps its whole text, however long, and names its images" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4592,7 +4592,7 @@ test "FXC-4084: a held prompt's record keeps its whole text, however long, and n
     try std.testing.expectEqual(@as(usize, 1), records[2].images);
 }
 
-test "FXC-4084: a session that saves no log records nothing, and its waiting prompts still reach the worker" {
+test "a session that saves no log records nothing, and its waiting prompts still reach the worker" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
     defer app.deinit();

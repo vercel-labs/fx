@@ -207,8 +207,8 @@ print('{{"ok": true}}')
 
 class McpToolsReadyTests(unittest.TestCase):
     def test_owner_pids_for_waits_for_ps_with_a_deadline(self) -> None:
-        # The deep review of #5017: ps ran with no timeout, so a ps that hung
-        # hung the benchmark. A timeout is raised, never read as "no owner".
+        # ps runs with a timeout, so a ps that hangs cannot hang the
+        # benchmark. A timeout is raised, never read as "no owner".
         from unittest import mock
 
         listed = subprocess.CompletedProcess(["ps"], 0, stdout="", stderr="")
@@ -667,8 +667,8 @@ class McpToolsReadyTests(unittest.TestCase):
                         owner.wait()
 
     def test_the_fixture_thread_is_joined_before_its_socket_closes(self) -> None:
-        # The deep review of #6802: the serve_forever thread was never kept,
-        # so nothing waited for it before the socket closed.
+        # The serve_forever thread is kept, so it is joined before the socket
+        # closes.
         import http.server
         import threading
         from unittest import mock
@@ -711,8 +711,8 @@ class McpToolsReadyTests(unittest.TestCase):
         self.assertFalse(serving_threads[0].is_alive())
 
     def test_two_requests_at_once_get_different_steps(self) -> None:
-        # The deep review of #6802: handler threads read and grew `arrivals`
-        # without a lock, so two requests could both take step 0. The tracer
+        # Handler threads read and grow `arrivals` under a lock, so two
+        # requests never both take step 0. The tracer
         # holds the first request that reaches `arrivals.append` until the
         # other request reaches the lock or `arrivals.append` too.
         import linecache
@@ -817,9 +817,9 @@ def first_signal_check_passes():
 
 
 class PollProcessGoneTests(unittest.TestCase):
-    # The deep review of #5000: os.kill(pid, 0) alone took a zombie for a
-    # running process, so under a subreaper that reaps late the poll waited
-    # out its deadline for a grandchild that had exited.
+    # os.kill(pid, 0) alone takes a zombie for a running process, so under a
+    # subreaper that reaps late the poll would wait out its deadline for a
+    # grandchild that has exited.
 
     def test_a_child_that_exited_and_is_not_reaped_is_gone(self) -> None:
         child = exited_unreaped_child()

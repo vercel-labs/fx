@@ -13,14 +13,14 @@ const text_utils = @import("../shared/text_utils.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const ring_capacity: usize = 128;
-pub const max_session_id_len: usize = 64;
+const max_session_id_len: usize = 64;
 pub const max_model_len: usize = 96;
-pub const max_label_len: usize = 16;
+const max_label_len: usize = 16;
 /// Bytes kept of a turn's prompt: enough to say what the subagent was asked.
-pub const max_prompt_len: usize = 240;
+const max_prompt_len: usize = 240;
 
 /// The outcome label of a turn that has not ended.
-pub const running_label = "running";
+const running_label = "running";
 
 pub const Turn = struct {
     subagent_id: u64 = 0,

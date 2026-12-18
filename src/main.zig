@@ -1225,8 +1225,8 @@ const App = struct {
     /// slice, the payload of a non-null optional and of an error union that
     /// holds no error, the active payload of a tagged union, each element of
     /// an array, and each field of a struct. Padding and data such as an
-    /// integer are never read, so stale stack bytes in them cannot count
-    /// (FXC-3333). Where the type cannot say which bytes are a live pointer,
+    /// integer are never read, so stale stack bytes in them cannot count.
+    /// Where the type cannot say which bytes are a live pointer,
     /// in an untagged or extern union, a packed struct or union, a vector of
     /// pointers, or an array of bytes or words, it reads every aligned word,
     /// as the old check read the whole app.
@@ -6591,11 +6591,11 @@ test "poll timeout stays active 8 ms while a waiting turn has events to draw" {
 }
 
 test "a switch held by a paste or the probe reads the terminal's background before a frame gives it the theme's" {
-    // From #5367's gate (F1): the held switch's frame gave the terminal
-    // holly's background, so the read after the hold found fx's own color,
-    // asked nothing, and the switch settled on a guess. A light terminal that
-    // sends no report then showed holly-dark. The frames and the loop's
-    // passes here are the app's own.
+    // If the held switch's frame gave the terminal holly's background, the
+    // read after the hold would find fx's own color, ask nothing, and settle
+    // the switch on a guess, so a light terminal that sends no report would
+    // show holly-dark. The frames and the loop's passes here are the app's
+    // own.
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const shared_theme = @import("core/shared/theme.zig");
@@ -6686,9 +6686,8 @@ test "a switch held by a paste or the probe reads the terminal's background befo
 }
 
 test "a frame during a paste or the probe keeps the terminal's background, and the frame after it gives the theme's" {
-    // From #5441's gate (F1): a read that ended at its deadline inside the
-    // native clear probe let the next frame give the terminal holly's
-    // background there. tmux derives its color-scheme report from that
+    // A read that ends at its deadline inside the native clear probe does
+    // not let the next frame give the terminal holly's background there. tmux derives its color-scheme report from that
     // background, so the report could reach the held input. The frames and
     // the loop's passes here are the app's own.
     const alloc = std.testing.allocator;
@@ -6778,10 +6777,9 @@ test "a frame during a paste or the probe keeps the terminal's background, and t
 }
 
 test "a switch out of a pin sends the notifications and the scheme request once, after a paste held one for a pin that came back" {
-    // From #5367's deep review (follow-up 1): `off -> geist -> off` during a
-    // paste left the held request, as the loop asks nothing while a pin
-    // holds. The next `off -> geist` sent it at once and the loop sent the
-    // held one again.
+    // `off -> geist -> off` during a paste leaves the held request, as the
+    // loop asks nothing while a pin holds. The next `off -> geist` sends it
+    // once, and the loop does not send the held one again.
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     const shared_theme = @import("core/shared/theme.zig");
@@ -6847,8 +6845,6 @@ test "a switch out of a pin sends the notifications and the scheme request once,
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, sent, ui_terminal.theme_color_scheme_query));
 }
 
-// From #6545's deep review: `/theme` applied its theme at once while a
-// closed agent's handed-off finalize still read the theme on its worker.
 test "/theme waits while a handed-off finalize reads the theme, and its last choice applies once the finalize ends" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -6916,10 +6912,6 @@ test "/theme waits while a handed-off finalize reads the theme, and its last cho
     try std.testing.expectEqualStrings("dark", themes.activeValue());
 }
 
-// From #6627's deep review: a held `/theme` choice applied without the check
-// `/theme` makes, so a file that broke during the hold took the place of the
-// current theme and showed as a theme of the other mode. And a held choice
-// that applied with a warning left the held note in the footer.
 test "a held /theme choice whose file broke keeps the current theme and says why once, and the held note ends with the hold" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -6997,10 +6989,10 @@ test "a held /theme choice whose file broke keeps the current theme and says why
 }
 
 test "the /new scrollback handoff keeps the terminal's background while a switch's read waits to ask" {
-    // From #5441's deep review: a settings change switched the theme during
-    // a paste of /new, and the /new ran before the read's query went out.
-    // The scrollback handoff's frame gave the terminal holly's background,
-    // so the read found fx's color, asked nothing, and a light terminal kept
+    // A settings change switches the theme during a paste of /new, and the
+    // /new runs before the read's query goes out. If the scrollback
+    // handoff's frame gave the terminal holly's background, the read would
+    // find fx's color, ask nothing, and a light terminal would keep
     // holly-dark (`tests/tla/theme/ThemeReads.tla` FrameBg).
     const test_pty = @import("core/shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
@@ -7090,13 +7082,13 @@ test "the /new scrollback handoff keeps the terminal's background while a switch
 }
 
 test "a loop pass that gives the background back keeps it for the owed read when a waiting /new and a switch follow" {
-    // From #5550's deep review: in one `loopCommitFrame` pass, a frame gave
-    // the terminal its own background back (OSC 111), a /new that waited for
-    // the terminal's size settled, and a /theme typed while it waited
-    // replayed and drew at once. That frame read the monitor's note from
-    // before the give-back, that the terminal showed fx's background, so it
-    // wrote holly's over the give-back, and the read the give-back owed
-    // never asked (`tests/tla/theme/ThemeReads.tla` GiveBack, FrameBg).
+    // In one `loopCommitFrame` pass, a frame gives the terminal its own
+    // background back (OSC 111), a /new that waited for the terminal's size
+    // settles, and a /theme typed while it waited replays and draws at once.
+    // That frame must not read the monitor's note from before the give-back,
+    // that the terminal showed fx's background, or it would write holly's
+    // over the give-back, and the read the give-back owed would never ask
+    // (`tests/tla/theme/ThemeReads.tla` GiveBack, FrameBg).
     const test_pty = @import("core/shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -7202,7 +7194,7 @@ test "a loop pass that gives the background back keeps it for the owed read when
 }
 
 test "a /new handoff that is the first frame to keep the terminal's background owes the frame that gives it back" {
-    // From #5550's review (FXC-3839): the handoff notes that it kept the
+    // The handoff notes that it kept the
     // background, so once the read's query is out a frame gives the
     // terminal the theme's background, also when the answer changes nothing.
     const test_pty = @import("core/shared/test_pty.zig");
@@ -15930,7 +15922,7 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     defer sink.close(io_mod.getIo());
     // An idle stdin of the test's own, as `CoordinatorTestApp` has: the
     // frame's input check reads it as fx does, whatever the test process's
-    // own stdin holds (FXC-3654).
+    // own stdin holds.
     const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     defer for (idle_stdin) |fd| {
         _ = std.c.close(fd);
@@ -17216,7 +17208,7 @@ test "the agent list says failed or stopped on a subagent row whose last turn en
     try std.testing.expectEqualStrings("failed", try menuRowState(runtime.menuProjection(app), "failing"));
 }
 
-// From #6337's deep review (FXC-4655): the agent list covers the footer's
+// The agent list covers the footer's
 // approval, so once it closes a yes waits for the frame that shows the
 // approval again, not the frame drawn before the list opened.
 test "closing the agent list over an approval waits for the frame that shows the approval again" {
@@ -17247,9 +17239,6 @@ test "closing the agent list over an approval waits for the frame that shows the
     }
 }
 
-// From #6337's deep review (FXC-4655): a saved-session rule prompt is a new
-// approval, so what a frame showed of an earlier one, whose id can be the
-// same number, says nothing about it, and its Confirm waits for its own frame.
 test "a saved-session rule prompt forgets what the screen showed and waits for its own frame" {
     const alloc = std.testing.allocator;
     const session_permission_state = @import("core/permissions/session_permission_state.zig");
@@ -23591,6 +23580,85 @@ test "the sign-in a view opens for a subagent shows over main's running turn, an
     try std.testing.expectEqual(&app.main_agent, app.signInAgentFor(&app.main_agent));
 }
 
+test "Ctrl+C and Ctrl+D on a subagent's team list over main's running turn step it back, and the agent list goes back, and main's turn runs on" {
+    const alloc = std.testing.allocator;
+    const composer_menu = @import("core/app/composer_menu.zig");
+    const menus = composer_menu.Menus(App);
+    const Surface = enum { team_list, agent_list };
+    for ([_][]const u8{ "\x03", "\x04" }) |key| {
+        for (std.enums.values(Surface)) |surface| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            errdefer std.debug.print("key=0x{x} surface={t} turn_running={} turn_cancel_requested={} exit_armed={} picker_open={} picker_stage={t}\n", .{
+                key[0],
+                surface,
+                app.main_agent.stream.active,
+                app.main_agent.worker.worker_cancel_requested.load(.seq_cst),
+                app.input_runtime.gestures.ctrlCExitArmed(),
+                app.auth.pickerView().active,
+                app.auth.pickerView().stage,
+            });
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.auth.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            defer {
+                app.main_agent.approval_prompt.deinit(alloc);
+                app.main_agent.question_prompt.deinit(alloc);
+            }
+            app.rebindAfterInit(&app.main_agent);
+            const signer = try addTestChildAgent(&app, "signer-id");
+            signer.name = try alloc.dupe(u8, "signer");
+
+            // Main's turn runs, as while it waits for the subagent, and both
+            // wait to send again after a sign-in.
+            app.main_agent.stream.active = true;
+            app.main_agent.submission.retry_after_auth = true;
+            signer.agent.submission.retry_after_auth = true;
+            switch (surface) {
+                // The card's Sign in signed in for the subagent, and its
+                // team list shows over main's turn.
+                .team_list => {
+                    app.auth.openPicker(alloc);
+                    var teams: @import("core/auth/login_flow.zig").TeamSelection = .{};
+                    defer teams.deinit(alloc);
+                    app.auth.openTeamPicker(alloc, &teams);
+                    App.AgentsAppRuntime.noteSignInTarget(&app, &signer.agent);
+                    try std.testing.expectEqual(@as(?composer_menu.Surface, .sign_in), menus.top(&app, &app.main_agent));
+                },
+                .agent_list => {
+                    try App.AgentsAppRuntime.openMenu(&app);
+                    try std.testing.expectEqual(@as(?composer_menu.Surface, .agents), menus.top(&app, &app.main_agent));
+                },
+            }
+
+            try sendTerminalBytes(&app, key);
+
+            // Main's turn is not cancelled, and the key is no exit press.
+            try std.testing.expect(app.main_agent.stream.active);
+            try std.testing.expect(!app.main_agent.worker.worker_cancel_requested.load(.seq_cst));
+            try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+            try std.testing.expect(!app.should_exit);
+            try std.testing.expect(app.main_agent.submission.retry_after_auth);
+            switch (surface) {
+                // The team list steps back to the picker's first screen, as
+                // Esc does there, for the subagent the sign-in is for.
+                .team_list => {
+                    try std.testing.expect(app.auth.pickerView().active);
+                    try std.testing.expectEqual(auth_runtime.PickerStage.root, app.auth.pickerView().stage);
+                    try std.testing.expect(!signer.agent.submission.retry_after_auth);
+                },
+                // Ctrl+C goes back to the agent the list opened on. The list
+                // keeps Ctrl+D, as every key it does not name.
+                .agent_list => try std.testing.expectEqual(key[0] == 4, App.AgentsAppRuntime.menuActive(&app)),
+            }
+        }
+    }
+}
+
 test "on a subagent's own screen, Esc on the sign-in for its wait closes it and ends that wait, as for any turn that waits for a sign-in" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -26902,7 +26970,7 @@ test "the init pointer check reads pointers by type, not stale bytes beside them
 
     // A resumed launch queues its pending inputs with the sequence it read
     // up to. The flag byte of that `?u64` is followed by padding, which can
-    // keep the bytes of an old stack address (FXC-3333).
+    // keep the bytes of an old stack address.
     const restore = &app.main_agent.session_persistence.pending_input_restore;
     defer restore.state = .idle;
     var id = "session".*;

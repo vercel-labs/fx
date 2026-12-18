@@ -35,16 +35,16 @@ pub const Options = struct {
     lock_ops: io_mod.LockOps = .{},
 };
 
-pub const SubagentControlInitError = error{
+const SubagentControlInitError = error{
     OutOfMemory,
     SessionPathUnsafe,
     PrivateStatePermissionsUnsupported,
     SessionChildStoreFailed,
 };
 
-pub const TerminalInitError = SubagentControlInitError;
+const TerminalInitError = SubagentControlInitError;
 
-pub const AdvisoryLockError = error{
+const AdvisoryLockError = error{
     OutOfMemory,
     InvalidManagedChildName,
     SessionChildReadOnly,
@@ -118,7 +118,7 @@ pub const Blobs = struct {
     };
 };
 
-pub const ManagedEntry = struct {
+const ManagedEntry = struct {
     relative_name: []u8,
     display_path: ?[]u8,
 
@@ -129,7 +129,7 @@ pub const ManagedEntry = struct {
     }
 };
 
-pub const ManagedEntryList = struct {
+const ManagedEntryList = struct {
     alloc: Allocator,
     names: [][]u8,
 
@@ -1615,7 +1615,7 @@ fn countEntries(dir: std.Io.Dir) !usize {
     return count;
 }
 
-test "FXC-2762: a FIFO blob is refused at once as a store failure, and the blob open never waits for a writer" {
+test "a FIFO blob is refused at once as a store failure, and the blob open never waits for a writer" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1644,7 +1644,7 @@ test "FXC-2762: a FIFO blob is refused at once as a store failure, and the blob 
     try std.testing.expectError(error.BlobStoreFailed, opened);
 }
 
-test "FXC-2762: a regular blob opens read-only through the regular-file helper" {
+test "a regular blob opens read-only through the regular-file helper" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1907,7 +1907,7 @@ test "retained route handle contains pathname swaps" {
     try std.testing.expectEqual(std.Io.File.Kind.file, contained.kind);
 }
 
-test "FXC-2597: readRangeInto returns each chunk edge size exactly" {
+test "readRangeInto returns each chunk edge size exactly" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

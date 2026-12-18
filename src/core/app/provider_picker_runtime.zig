@@ -2652,7 +2652,7 @@ test "a /provider column follows its text whatever edits and picker keys made it
     // The plan opens one sign-in for each answer that leaves no plan to use:
     // it can't be used now, or there is no saved plan. A switch needs none,
     // and a refusal while work runs opens none, since a sign-in would change
-    // the credential just as the choice would (#5068).
+    // the credential just as the choice would.
     for (sign_ins_by_answer, plan_answers_seen, 0..) |began, seen, index| {
         const answer: PlanAnswer = @fromBackingInt(@intCast(index));
         const expected: usize = switch (answer) {

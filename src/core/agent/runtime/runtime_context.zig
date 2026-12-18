@@ -157,7 +157,7 @@ const Restart = struct {
 
 /// The update note for `current`: every runtime context message, in order.
 /// Caller owns the result.
-pub fn renderUpdate(alloc: Allocator, current: []const ChatMessage) Allocator.Error![]u8 {
+fn renderUpdate(alloc: Allocator, current: []const ChatMessage) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     renderUpdateTo(&out.writer, current) catch return error.OutOfMemory;

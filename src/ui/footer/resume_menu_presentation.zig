@@ -1360,8 +1360,8 @@ test "resume menu escapes terminal control sequences in saved workspace basename
 }
 
 test "a resume menu header cut at the row's edge leaves no style open" {
-    // From #4803's review: the header was cut inside a tab's style with no
-    // reset after it, so on a narrow row the next row drew in that style.
+    // A header cut inside a tab's style ends with a reset, so on a narrow row
+    // the next row never draws in that style.
     const alloc = std.testing.allocator;
     const summaries = [_]session_store.SessionSummary{.{
         .id = @constCast("one"),

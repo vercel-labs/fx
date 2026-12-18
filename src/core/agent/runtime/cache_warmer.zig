@@ -23,7 +23,7 @@ const input_loop_guard = @import("../../shared/input_loop_guard.zig");
 const Allocator = std.mem.Allocator;
 
 /// The request to keep warm. Borrowed for the call; `arm` copies it.
-pub const ArmInput = struct {
+const ArmInput = struct {
     provider: agent_stream_provider.Provider,
     model: []const u8,
     session_id: ?[]const u8,
@@ -118,7 +118,7 @@ const max_ping_ms: i64 = 60_000;
 
 /// How long the process's end waits for the tasks of warmers that agents'
 /// closes left (`finishLeftForExit`).
-pub const exit_wait_ms: i64 = 2_000;
+const exit_wait_ms: i64 = 2_000;
 
 pub const Warmer = struct {
     mutex: std.Io.Mutex = .init,

@@ -1,9 +1,8 @@
 """The `scripts/` files that a script imports, directly or through another of
 them. A workflow that runs a script lists each such file in its
-`pull_request` paths, so a change to a helper alone starts the workflow that
-uses it, as #6082 did for `scripts/zig_verbose.py` (FXC-4337). It lists each
-`scripts/` file that its jobs run, too, such as `scripts/smoke-binary.sh`
-(FXC-4348)."""
+`pull_request` paths, so a change to a helper alone, such as
+`scripts/zig_verbose.py`, starts the workflow that uses it. It lists each
+`scripts/` file that its jobs run, too, such as `scripts/smoke-binary.sh`."""
 
 from __future__ import annotations
 

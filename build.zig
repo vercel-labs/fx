@@ -922,7 +922,7 @@ fn readFuzzCorpora(b: *std.Build) []const FuzzCorpus {
 /// as one more saved input of the target that `selected` names, after its
 /// own. A caller such as scripts/fuzz_nightly.py replays an input this way
 /// without writing it into tests/fuzz/corpus/, where a run stopped before
-/// its cleanup would leave it for every later build to replay (FXC-4208).
+/// its cleanup would leave it for every later build to replay.
 /// The file needs a selected target to join, and is held to a saved input's
 /// size limit.
 fn withFuzzExtraInput(

@@ -2571,7 +2571,7 @@ pub const ModAssetsView = struct {
     mcp: []const ModMcpView = &.{},
 };
 
-pub const max_mod_preview_assets: usize = 32;
+const max_mod_preview_assets: usize = 32;
 
 pub const ModEntrySnapshot = struct {
     name: []const u8,
@@ -7155,9 +7155,6 @@ test "doctor text wraps every header value, and breaks a long word between whole
     while (lines.next()) |line| try std.testing.expect(display_width.visibleWidth(line) <= 50);
 }
 
-// From #5544's deep review (FXC-3890): a mark that a break left alone, such
-// as one between two spaces, took a line of its own, which showed only the
-// indent.
 test "doctor text leaves no blank line for a mark that a break leaves alone" {
     const alloc = std.testing.allocator;
     const a20 = text_utils.repeat("a", 20);

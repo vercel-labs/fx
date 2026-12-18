@@ -43,7 +43,7 @@ pub const Wire = struct {
 };
 
 /// A host's id for a turn, kept in place so copying a journal copies it.
-pub const TurnId = struct {
+const TurnId = struct {
     bytes: [journal.max_turn_id_bytes]u8 = undefined,
     len: u8 = 0,
 

@@ -5,6 +5,7 @@ const builtin_tools = @import("../../../../builtins/tools.zig");
 const builtin_context = @import("../../../../builtins/context.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const types = @import("../../../shared/types.zig");
+const credentials = @import("../../../auth/credentials.zig");
 const full_transcript_metadata = @import("../../../output/full_transcript_metadata.zig");
 const token_estimate = @import("../../../shared/token_estimate.zig");
 const result_store = @import("../../../session/result_store.zig");
@@ -4117,7 +4118,7 @@ test "a GPT-6 compaction during the lower-effort resend after a cut reply names 
     try expectCompactionNamesAnchor(&gateway, &hooks, 1, "high");
     // The compacted part goes as the agent's requests sent it, update included.
     try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"xhigh\"");
-    // The block leads the resend, and the resend itself keeps its lowered effort and sends no update (FXC-1415).
+    // The block leads the resend, and the resend itself keeps its lowered effort and sends no update.
     try expectBodyContains(&gateway, 2, "cmp_1");
     try expectBodyNotContains(&gateway, 2, "\"reasoning\":\"high\"");
     try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
@@ -6620,7 +6621,7 @@ test "steering that comes after a reply the step kept starts the next step" {
     try std.testing.expectEqual(@as(usize, 2), steps.highest);
 }
 
-test "FXC-4690: steering that comes after a reply the last allowed step kept stays queued for the next turn" {
+test "steering that comes after a reply the last allowed step kept stays queued for the next turn" {
     const alloc = std.testing.allocator;
     const steering = [_][]const u8{"STEER_AFTER_REPLY"};
     const completions = [_]FakeCompletion{
@@ -7267,7 +7268,7 @@ const CancelInPulseAfter = struct {
     }
 };
 
-test "FXC-4467: a cancel only the pulse reads, after a resumed turn checks its images, ends the turn at its next check" {
+test "a cancel only the pulse reads, after a resumed turn checks its images, ends the turn at its next check" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" }};
     for ([_]CancelInPulseAfter.Wait{ .image_check, .prompt_image_save, .runtime_context }) |after| {
@@ -11709,8 +11710,8 @@ test "a provider-run search row ends when its result streams in, before the answ
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
     // Rows after a live row stay out of terminal history, so the answer
-    // after the search reaches scrollback only once the search row ends
-    // (FXC-3544). The reply's end does not end the row a second time.
+    // after the search reaches scrollback only once the search row ends.
+    // The reply's end does not end the row a second time.
     var finished: usize = 0;
     var first_finished: ?usize = null;
     var answer: ?usize = null;
@@ -15034,6 +15035,99 @@ test "processQueuedPrompt continues on a model picked as soon as the 404 shows, 
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
 
+test "processQueuedPrompt continues a 404 request with the effort and speed picked with the replacement model" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "beta answer" },
+    };
+    const capabilities: model_capabilities.Capabilities = .{ .context_window = 200_000, .reasoning_efforts = .fromSlice(&gpt6_efforts), .supports_fast_mode = true };
+    const overrides = [_]ModelCapabilityOverride{
+        .{ .model = "alpha", .capabilities = capabilities },
+        .{ .model = "beta", .capabilities = capabilities },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{"beta"};
+    hooks.missing_model_settings = .{ .effort = types.ReasoningEffort.literal("high"), .fast_mode = false, .ultrafast_mode = false };
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
+    job.agent_settings.fast_mode = true;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"low\"");
+    try expectBodyContains(&gateway, 0, "\"speed\":\"fast\"");
+    try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"high\"");
+    try expectBodyNotContains(&gateway, 1, "\"speed\":\"fast\"");
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt continues a GPT-6 404 request with an effort update for the picked effort (D106)" {
+    const alloc = std.testing.allocator;
+    const first = "openai/gpt-6.1-sol";
+    const second = "openai/gpt-6.2";
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'openai/gpt-6.1-sol' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "Done" },
+    };
+    const capabilities: model_capabilities.Capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) };
+    const overrides = [_]ModelCapabilityOverride{
+        .{ .model = first, .capabilities = capabilities },
+        .{ .model = second, .capabilities = capabilities },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var history = [_]HistoryTurn{turnThatAsked(types.ReasoningEffort.literal("high"))};
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{second};
+    hooks.missing_model_settings = .{ .effort = types.ReasoningEffort.literal("xhigh"), .fast_mode = false, .ultrafast_mode = false };
+    var job = fixture.job();
+    job.model = @constCast(first);
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try expectBodyContains(&gateway, 0, effort_update_low);
+    // The session's first effort stays the anchor; the update asks for the pick's.
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"high\"");
+    try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"xhigh\"");
+    try expectBodyNotContains(&gateway, 1, effort_update_low);
+    try expectSavedEffort(&hooks, "xhigh", "xhigh");
+}
+
 test "processQueuedPrompt resumes post-tool root step-1 404 model_not_found without re-running step-0 tool" {
     const alloc = std.testing.allocator;
     const tool_calls = [_]types.ToolCall{.{
@@ -15139,22 +15233,15 @@ test "processQueuedPrompt fails closed when preflight refresh changes gateway_te
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
 }
 
-test "processQueuedPrompt fails closed when preflight refresh runs on fx_login without account_id during root model_picked retry" {
-    const alloc = std.testing.allocator;
-    const completions = [_]FakeCompletion{
-        .{
-            .status = .not_found,
-            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
-        },
-        .{ .content = "MUST_NOT_SEND_UNVERIFIED_ACCOUNT" },
-    };
-    var gateway = FakeGateway.init(alloc, &completions);
-    defer gateway.deinit();
-    var hooks = FakeAgentRuntimeDeps.init(alloc);
-    defer hooks.deinit();
-    hooks.record_restored_prompt = true;
+/// A root model pick after model_not_found on an fx login with no account_id,
+/// whose token changed since the turn began (`tok-a1` then `tok-a2`), as when
+/// an older fx renewed the old one-login record. `proof` is what the host's
+/// check of the two tokens' accounts answers; null leaves the hook unset.
+fn runChangedFxLoginPick(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, proof: ?anyerror!credentials.TurnAccountProof) !void {
     hooks.credential_refresh_tokens = &.{ "tok-a1", "tok-a2" };
     hooks.credential_refresh_teams = &.{ "team_a", "team_a" };
+    hooks.same_fx_login_account_result = proof;
+    hooks.record_restored_prompt = true;
     var fixture = PromptFixture{};
     var continue_flag: std.atomic.Value(bool) = .init(false);
     var pick_flag: std.atomic.Value(bool) = .init(false);
@@ -15169,13 +15256,82 @@ test "processQueuedPrompt fails closed when preflight refresh runs on fx_login w
     job.account_id = null;
     var team_a = "team_a".*;
     job.gateway_team = &team_a;
+    try runFakePrompt(gateway, hooks, config, job);
+}
 
-    try std.testing.expectError(error.ModelError, runFakePrompt(&gateway, &hooks, config, job));
+fn expectPickContinued(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, sent: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+    try std.testing.expectEqualStrings("tok-a1", gateway.request_api_keys.items[0]);
+    try std.testing.expectEqualStrings(sent, gateway.request_api_keys.items[1]);
+    try std.testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{ .if_needed, .reload }, hooks.credential_refresh_modes.items);
+    try std.testing.expect(logIndex(hooks, "restore_failed_prompt:user prompt") == null);
+}
 
-    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
-    var restored_buf: [256]u8 = undefined;
-    const restored_failed = try std.mem.print(&restored_buf, "restore_failed_prompt:{s}", .{std.mem.trim(u8, job.prompt, " \t\r\n")});
-    try std.testing.expect(logIndex(&hooks, restored_failed) != null);
+/// Whether a system notice the run pushed holds `text`.
+fn hasSystemNotice(hooks: *const FakeAgentRuntimeDeps, text: []const u8) bool {
+    for (hooks.system_notices.items) |notice| if (std.mem.find(u8, notice, text) != null) return true;
+    return false;
+}
+
+const model_not_found_alpha: FakeCompletion = .{
+    .status = .not_found,
+    .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+};
+
+test "a model pick sends a changed fx login the issuer names the turn's account" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{ model_not_found_alpha, .{ .content = "PICK_ON_SAME_ACCOUNT" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    try runChangedFxLoginPick(&gateway, &hooks, .same);
+
+    try expectPickContinued(&gateway, &hooks, "tok-a2");
+    try std.testing.expectEqual(@as(usize, 1), hooks.compared_turn_tokens.items.len);
+    try std.testing.expectEqualStrings("tok-a1>tok-a2", hooks.compared_turn_tokens.items[0]);
+}
+
+test "a model pick keeps the turn's own fx login token, without a stop, while later reads check against the turn's account" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{ model_not_found_alpha, .{ .content = "PICK_ON_TURN_TOKEN" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    try runChangedFxLoginPick(&gateway, &hooks, .turn_bound);
+
+    try expectPickContinued(&gateway, &hooks, "tok-a1");
+    try std.testing.expect(!hasSystemNotice(&hooks, credentials.turn_account_unproven_message));
+}
+
+test "a model pick stops, sends nothing, and says why when it cannot prove the turn's fx login account" {
+    const alloc = std.testing.allocator;
+    inline for (.{
+        // A host that cannot compare accounts.
+        @as(?anyerror!credentials.TurnAccountProof, null),
+        // The issuer cannot name the turn's account, or later reads would not
+        // check against it.
+        @as(?anyerror!credentials.TurnAccountProof, .unproven),
+        // The issuer did not answer.
+        @as(?anyerror!credentials.TurnAccountProof, error.UserInfoUnavailable),
+    }) |proof| {
+        const completions = [_]FakeCompletion{ model_not_found_alpha, .{ .content = "MUST_NOT_SEND_UNPROVEN_ACCOUNT" } };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+
+        try std.testing.expectError(error.ModelError, runChangedFxLoginPick(&gateway, &hooks, proof));
+
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+        try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:user prompt") != null);
+        try std.testing.expect(hasSystemNotice(&hooks, credentials.turn_account_unproven_restored_message));
+    }
 }
 
 test "processQueuedPrompt allows identical refreshed fx_login token without account_id on root model_picked retry" {

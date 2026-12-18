@@ -7,12 +7,12 @@
 
 const std = @import("std");
 
-pub const min_every_ms: i64 = 30 * 1000;
-pub const max_every_ms: i64 = 30 * 24 * 60 * 60 * 1000;
+const min_every_ms: i64 = 30 * 1000;
+const max_every_ms: i64 = 30 * 24 * 60 * 60 * 1000;
 pub const run_timeout_ms: usize = 60 * 1000;
 pub const max_prompt_bytes: usize = 4096;
 
-pub const ParseEveryError = error{
+const ParseEveryError = error{
     InvalidFormat,
     OutOfRange,
 };
@@ -60,7 +60,7 @@ pub const RunFingerprint = struct {
     }
 };
 
-pub const SlashAction = union(enum) {
+const SlashAction = union(enum) {
     list,
     stop: []const u8,
     invalid,

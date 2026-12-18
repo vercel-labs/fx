@@ -134,7 +134,7 @@ fn parallelHostPrefixLen(registry: tool_dispatch.Registry, calls: []const ToolCa
     return len;
 }
 
-pub const GroupKind = enum { none, read_only, subagent, host };
+const GroupKind = enum { none, read_only, subagent, host };
 
 pub const LeadingGroup = struct {
     kind: GroupKind = .none,
@@ -155,7 +155,7 @@ pub fn leadingParallelGroup(
     return .{};
 }
 
-pub const ParallelToolResult = struct {
+const ParallelToolResult = struct {
     call_id: []const u8,
     tool_name: []const u8,
     execution: ToolExecutionResult,
@@ -204,7 +204,7 @@ pub const ParallelAttemptObserver = struct {
     notify: ParallelAttemptObserverFn,
 };
 
-pub const ParallelRunOptions = struct {
+const ParallelRunOptions = struct {
     exec_ctx: *anyopaque,
     execute: ParallelExecuteFn,
     format_ctx: *anyopaque,
@@ -1077,7 +1077,7 @@ const CancelAfterCallPulse = struct {
     }
 };
 
-test "FXC-3795: a sequential run pulses before each call, and a cancel the pulse learns of starts no next call" {
+test "a sequential run pulses before each call, and a cancel the pulse learns of starts no next call" {
     // The turn's arena, as the orchestrator passes: it also holds each call's
     // own result after the run copies it.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1123,7 +1123,7 @@ const FailingAfterCancelPulse = struct {
     }
 };
 
-test "FXC-4240: a sequential run pulses no more after a call is cancelled, so a later pulse error cannot fail it" {
+test "a sequential run pulses no more after a call is cancelled, so a later pulse error cannot fail it" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -1157,7 +1157,7 @@ test "FXC-4240: a sequential run pulses no more after a call is cancelled, so a 
     try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
 }
 
-test "FXC-4370: a sequential call the turn's cancel ended is cancelled, and an ordinary error.Cancelled stays a failure" {
+test "a sequential call the turn's cancel ended is cancelled, and an ordinary error.Cancelled stays a failure" {
     for ([_]bool{ true, false }) |turn_cancelled| {
         errdefer std.debug.print("failed case: turn_cancelled={}\n", .{turn_cancelled});
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

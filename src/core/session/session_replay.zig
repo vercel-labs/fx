@@ -16,7 +16,7 @@ pub const CommitPosition = struct {
     through_event_log_bytes: u64,
 };
 
-pub const RecoveryValidation = enum {
+const RecoveryValidation = enum {
     valid,
     invalid,
 };
@@ -191,7 +191,7 @@ pub fn readLineAt(
     return readLineAtWithCancellation(alloc, file, offset, max_end, null);
 }
 
-pub fn readLineAtCancellable(
+fn readLineAtCancellable(
     alloc: Allocator,
     file: std.Io.File,
     offset: u64,
@@ -322,7 +322,7 @@ fn decodeSessionStarted(alloc: Allocator, bytes: []const u8) !session_event.Enve
     return envelope;
 }
 
-pub fn scanCommitPosition(
+fn scanCommitPosition(
     alloc: Allocator,
     file: std.Io.File,
     position: CommitPosition,
@@ -332,7 +332,7 @@ pub fn scanCommitPosition(
     return eventBoundary(position);
 }
 
-pub fn validateCommitPositionForRecovery(
+fn validateCommitPositionForRecovery(
     alloc: Allocator,
     file: std.Io.File,
     position: CommitPosition,
@@ -346,7 +346,7 @@ pub fn validateCommitPositionForRecovery(
     return .valid;
 }
 
-pub fn replayBoundary(
+fn replayBoundary(
     alloc: Allocator,
     file: std.Io.File,
     position: CommitPosition,
@@ -359,7 +359,7 @@ pub fn replayBoundary(
 }
 
 /// Owns `state`; callers must call `deinit` or transfer it with `takeState`.
-pub const ExactReplay = struct {
+const ExactReplay = struct {
     state: session_codec.DurableSessionState,
     position: CommitPosition,
 
@@ -395,7 +395,7 @@ test "exact replay failures preserve exact error types and identities" {
     );
 }
 
-pub fn replayExactPosition(
+fn replayExactPosition(
     alloc: Allocator,
     file: std.Io.File,
     expected_generation: Identifier,
@@ -485,7 +485,7 @@ fn replayPosition(
     };
 }
 
-pub fn replayFromCheckpoint(
+fn replayFromCheckpoint(
     alloc: Allocator,
     file: std.Io.File,
     checkpoint: CommitPosition,

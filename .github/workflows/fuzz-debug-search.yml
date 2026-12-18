@@ -1,7 +1,7 @@
 name: Fuzz debug search
 
 # A Debug fuzz search on Linux x86_64 finds no coverage unless the fuzz step
-# builds with LLVM (FXC-1807), because Zig 0.17.1's self-hosted Debug backend
+# builds with LLVM, because Zig 0.17.1's self-hosted Debug backend
 # emits no coverage tables (`pcs_len was zero`). fuzz.yml runs only ReleaseSafe,
 # so this workflow exercises one short Debug fuzz search when the fuzz build
 # setup or target list changes.

@@ -142,7 +142,7 @@ const Continuation = struct {
 
 /// Folder of the side files older v2 sessions kept, under `~/.fx`; a
 /// session moves out of it on its first writable open (D47).
-pub const files_dir_name = profile_paths.session_files_dir_name;
+const files_dir_name = profile_paths.session_files_dir_name;
 /// Folder of v2 sessions' hosted terminal state, under `~/.fx` (D45).
 pub const terminal_dir_name = profile_paths.terminal_dir_name;
 /// The folder that holds fx's folder (`profile_paths.rootParent`), opened for
@@ -640,7 +640,7 @@ fn traceDiagnostic(_: ?*anyopaque, event: sm.Diagnostic) void {
 // Commands: `fx session {id}`, `fx session recover`, doctor
 
 /// What the session commands report, in the names fx's CLI knows.
-pub const CommandError = error{
+const CommandError = error{
     SessionNotFound,
     InvalidSessionId,
     SessionBusy,
@@ -1147,7 +1147,7 @@ pub const AgentAddress = struct {
 };
 
 /// What `fx session <target>` names, before any session is read.
-pub const SessionTarget = union(enum) {
+const SessionTarget = union(enum) {
     /// No `/`: a session id alone.
     session,
     agent: AgentAddress,
@@ -6408,8 +6408,8 @@ fn putBodies(handle: sm.Session, bodies: []Body) PutBodyError!void {
 /// The side files an ACP client's settings came from, as `acp`'s
 /// `client_instructions.file_name` and `tool_call_identities.file_name`
 /// name them under the `client` folder (D46).
-pub const moved_client_prompt_file = "client/system-prompt.txt";
-pub const moved_tool_identities_file = "client/mcp-tool-identities.json";
+const moved_client_prompt_file = "client/system-prompt.txt";
+const moved_tool_identities_file = "client/mcp-tool-identities.json";
 const moved_client_prompt_max = 64 * 1024;
 const moved_tool_identities_max = 256 * 1024;
 /// Blobs listed on one `moved_files` line: about 270 KiB of hashes.
@@ -7905,7 +7905,7 @@ pub fn convertAll(store: *Store, alloc: Allocator) !ConvertReport {
 
 /// A session an older fx saved as a subagent that no conversion takes, and
 /// why no fx opens it (D88). Its v1 folder is kept as it is.
-pub const KeptChild = struct {
+const KeptChild = struct {
     id: []u8,
     reason: []u8,
     /// Whether its converted copy left something out that its folder
@@ -7913,7 +7913,7 @@ pub const KeptChild = struct {
     keeps: bool = false,
 };
 
-pub fn freeKeptChildren(alloc: Allocator, kept: []KeptChild) void {
+fn freeKeptChildren(alloc: Allocator, kept: []KeptChild) void {
     for (kept) |child| {
         alloc.free(child.id);
         alloc.free(child.reason);
@@ -9473,7 +9473,7 @@ const list_page_size: usize = 256;
 /// out `active_id`. A saved session always has a turn (D2), so each one can
 /// be resumed. Stops with `error.Cancelled` once `cancel` is set. Caller
 /// owns the list and every summary; safe from any thread.
-pub fn listSummaries(
+fn listSummaries(
     store: *Store,
     alloc: Allocator,
     active_id: ?[]const u8,
@@ -14620,8 +14620,8 @@ test "on a full disk, the cancel's mark goes alone into the log's reserve, and c
 }
 
 test "on a disk that filled while the session was live, the cancel's first mark goes alone, and compaction records that wait stay out of it (D117)" {
-    // #5918's deep review: the live session's mark took the records that
-    // waited, so it was no lone mark and the full disk refused it
+    // The live session's mark never takes the records that wait, so it
+    // stays a lone mark that the full disk takes
     // (`tests/tla/turn_cancel/TurnCancel.tla` FullDiskCancelKept,
     // current-full-mark-takes-records). The simulated full disk here
     // refuses no batch this small, so the mark lands either way; the
@@ -14916,7 +14916,7 @@ fn failCommitOf(s: *Session, failing: *std.testing.FailingAllocator, turn: u64, 
 
 test "a turn that writes after a failed commit left a log turn open closes it as superseded, and its synced mark names only itself (D108)" {
     // `tests/tla/turn_cancel/TurnCancel.tla` SyncedMarkNamesItsTurn
-    // (`current-stale-label.cfg`, #5089's review).
+    // (`current-stale-label.cfg`).
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -14944,7 +14944,7 @@ test "a turn that writes after a failed commit left a log turn open closes it as
 
 test "a turn that writes after a marked log turn closes it and never continues it, and resumes after a crash (D108)" {
     // `tests/tla/turn_cancel/TurnCancel.tla` UncancelledResumes
-    // (`current-continue-marked.cfg`, #5232's review).
+    // (`current-continue-marked.cfg`).
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -14975,7 +14975,7 @@ test "a turn that writes after a marked log turn closes it and never continues i
 
 test "a mark asked for a turn before its first write goes into that write, and the open log turn of the turn before stays unmarked (D108)" {
     // `tests/tla/turn_cancel/TurnCancel.tla` SyncedMarkNamesItsTurn
-    // (`current-mark-before-own-write.cfg`, #5232's review).
+    // (`current-mark-before-own-write.cfg`).
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -15003,8 +15003,8 @@ test "a mark asked for a turn before its first write goes into that write, and t
 
 test "a write that fails never gives a log turn to its turn, so that turn's cancel marks no other turn's content (D108)" {
     // `tests/tla/turn_cancel/TurnCancel.tla` SyncedMarkNamesItsTurn
-    // (`current-adopt-before-write.cfg`, #5232's review): the log turn took
-    // the later turn's name before its write landed.
+    // (`current-adopt-before-write.cfg`): the log turn never takes the later
+    // turn's name before its write lands.
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -21369,7 +21369,7 @@ fn openedHistoryAndReports(t: *TestHome, a: Allocator, id: []const u8) ![]u8 {
     return out.written();
 }
 
-test "a snapshot whose report place has a shape this fx can't read opens with the history and report lines of one without a place (FXC-3593)" {
+test "a snapshot whose report place has a shape this fx can't read opens with the history and report lines of one without a place" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -23012,8 +23012,6 @@ fn readTraceForTest(path: []const u8) ![]u8 {
     return io_mod.readFileToEnd(testing.allocator, &trace_file, 64 * 1024);
 }
 
-// From #6780's deep review (FXC-5049): replay dropped a steering handoff item
-// it could not read with no trace of why.
 test "a steering handoff item with other data reads as a cancel, and the trace says it was dropped" {
     var t: TestHome = undefined;
     try t.init();
@@ -28686,9 +28684,8 @@ pub fn testWholeLogReads(id: []const u8) u64 {
 }
 
 test "testWholeLogReads keeps counting after its caller frees the id" {
-    // FXC-3581: the count kept a slice of the caller's id, and a test freed
-    // that id when it ended. A later read compared against the freed bytes,
-    // which crashed a test in the same process.
+    // The count keeps its own copy of the caller's id: a test frees that id
+    // when it ends, and a later read must not compare against freed bytes.
     const first = try testing.allocator.dupe(u8, "whole-log-reads-copy-test-id");
     const before = testWholeLogReads(first);
     testing.allocator.free(first);
@@ -28894,7 +28891,7 @@ test "eb03: fork copies lines 2..S byte-for-byte and appends input_withdrawn for
     }
 }
 
-test "FXC-2254: savedModel and session_adapter heap JSON parsers return OutOfMemory on parse OOM" {
+test "savedModel and session_adapter heap JSON parsers return OutOfMemory on parse OOM" {
     const base_alloc = testing_allocator.no_resize;
 
     // 1. savedModel
@@ -28972,7 +28969,7 @@ test "FXC-2254: savedModel and session_adapter heap JSON parsers return OutOfMem
     }
 }
 
-test "FXC-2254: reportLines returns OutOfMemory on child_report parse OOM" {
+test "reportLines returns OutOfMemory on child_report parse OOM" {
     const base_alloc = testing_allocator.no_resize;
     const FailAt = struct {
         backing: Allocator,
@@ -29046,7 +29043,7 @@ test "FXC-2254: reportLines returns OutOfMemory on child_report parse OOM" {
     try testing.expect(oom_seen > 0);
 }
 
-test "FXC-2254: loadMovedMap and loadRecords return OutOfMemory instead of InvalidSessionFormat on parse OOM" {
+test "loadMovedMap and loadRecords return OutOfMemory instead of InvalidSessionFormat on parse OOM" {
     const base_alloc = testing_allocator.no_resize;
     var t: TestHome = undefined;
     try t.init();
@@ -29128,7 +29125,7 @@ test "FXC-2254: loadMovedMap and loadRecords return OutOfMemory instead of Inval
     try testing.expect(rec_oom);
 }
 
-test "FXC-2245: tool_display_output item persists plain text beside unchanged tool_result bytes, survives fork, and skips invalid or unknown items" {
+test "tool_display_output item persists plain text beside unchanged tool_result bytes, survives fork, and skips invalid or unknown items" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -29264,7 +29261,7 @@ test "FXC-2245: tool_display_output item persists plain text beside unchanged to
     }
 }
 
-test "FXC-2576: a display text above the inline limit saves with a new session's first turn and comes back whole" {
+test "a display text above the inline limit saves with a new session's first turn and comes back whole" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();

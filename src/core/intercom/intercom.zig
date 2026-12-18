@@ -1,6 +1,6 @@
 //! Intercom discovery: how an fx with `experimental.intercom` on offers the
 //! chat it has open to the other fx processes of the same profile on this
-//! computer, and finds theirs, before either chat holds a turn (FXC-4547).
+//! computer, and finds theirs, before either chat holds a turn.
 //!
 //! Who can be found: a chat open in an interactive fx (the terminal app)
 //! that has Intercom on, after it painted its first frame, under the same fx

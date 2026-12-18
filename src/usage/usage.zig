@@ -1304,7 +1304,7 @@ test "a 200 usage answer that quotes the key is wiped before it is freed, by eve
     }
 }
 
-test "FXC-4281: every /usage parse gives back wiped every block that held a quoted secret" {
+test "every /usage parse gives back wiped every block that held a quoted secret" {
     // Safe build modes overwrite every block `free` gives back, so this test
     // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall
     // builds. Escaped, the secret is only in the copies each parse decodes.
@@ -1367,7 +1367,7 @@ test "FXC-4281: every /usage parse gives back wiped every block that held a quot
     }
 }
 
-test "FXC-4281: a sign-in or a fetch whose copy fails part way gives back its bearer wiped" {
+test "a sign-in or a fetch whose copy fails part way gives back its bearer wiped" {
     // Safe build modes overwrite every block `free` gives back, so this test
     // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
     const canary = "usage-canary-4281";

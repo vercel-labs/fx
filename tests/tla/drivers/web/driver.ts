@@ -4,7 +4,7 @@
 // Two sources of hops, both the real code:
 //
 //   - lab.zig runs `fetch` from src/tools/web/http_fetch.zig on DNS answer
-//     sets: a fixed list of edge cases (the DNS64 answers from issue #1184,
+//     sets: a fixed list of edge cases (DNS64 answers,
 //     NAT64 addresses that wrap private ones, the RFC 8215 local-use prefix,
 //     IPv4-compatible and IPv4-mapped forms, answer sets that mix them) and
 //     seeded random sets drawn from a pool that covers every address form.
@@ -154,7 +154,7 @@ function abstractAddress(text: string): Address {
 // --- Cases --------------------------------------------------------------------
 
 const FIXED_CASES: string[][] = [
-  ["64:ff9b::40ef:6d41", "64:ff9b::40ef:7b41", "64.239.123.65", "64.239.109.65"], // issue #1184
+  ["64:ff9b::40ef:6d41", "64:ff9b::40ef:7b41", "64.239.123.65", "64.239.109.65"], // DNS64 answers
   ["64:ff9b::40ef:7b41"],
   ["64.239.123.65", "64:ff9b::7f00:1"],
   ["64:ff9b::40ef:7b41", "64:ff9b::a9fe:a9fe"],

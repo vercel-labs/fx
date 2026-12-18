@@ -8,15 +8,15 @@ const terminal_hangup = @import("../../core/shared/terminal_hangup.zig");
 const contracts = @import("../../core/terminal/contracts.zig");
 
 pub const interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?5522h\x1b[?7l";
-pub const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
+const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
 const tmux_interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[?2004h\x1b[?7l";
-pub const bracketed_paste_enable_sequence = "\x1b[?2004h";
+const bracketed_paste_enable_sequence = "\x1b[?2004h";
 pub const paste_events_disable_sequence = "\x1b[?5522l";
 const bracketed_and_paste_events_enable_sequence = "\x1b[?2004h\x1b[?5522h";
 pub const theme_notification_enable_sequence = "\x1b[?2031h";
 pub const theme_notification_disable_sequence = "\x1b[?2031l";
 pub const theme_color_scheme_query = "\x1b[?996n";
-pub const theme_background_query = "\x1b]11;?\x1b\\";
+const theme_background_query = "\x1b]11;?\x1b\\";
 pub const theme_response_fence_query = "\x1b[c";
 pub const theme_background_query_with_fence = theme_background_query ++ theme_response_fence_query;
 /// Returns the terminal's default text color to its own, after a theme set
@@ -65,7 +65,7 @@ pub fn alternateScreenFrameRestoreSequence(mouse_tracking_active: bool) []const 
         alternate_screen_leave_sequence ++ "\x1b[?25l";
 }
 
-pub fn interactiveModeEnableSequence(tmux: ?[]const u8) []const u8 {
+fn interactiveModeEnableSequence(tmux: ?[]const u8) []const u8 {
     return interactiveModeEnableSequenceWithPasteEvents(tmux, true);
 }
 
@@ -183,9 +183,9 @@ test "layoutFromSize refuses a size fx's grids cannot hold, and takes the larges
 }
 
 test "layoutFromSize keeps the footer's rows inside a terminal of 1 to 3 rows" {
-    // From #5378's review: `fx ask` asks for no footer and has no row
-    // minimum, and its footer rows came from `rows - 3`, which overflowed at
-    // 1 and 2 rows and gave row 0 at 3.
+    // `fx ask` asks for no footer and has no row minimum, so its footer rows
+    // never come from `rows - 3`, which overflows at 1 and 2 rows and gives
+    // row 0 at 3.
     for ([_]u16{ 1, 2, 3 }) |rows| {
         errdefer std.debug.print("rows {d}\n", .{rows});
         for ([_]u16{ 80, contracts.max_grid_side }) |cols| {
@@ -394,7 +394,7 @@ test "a descriptor that was closed is gone, without a crash" {
 }
 
 test "terminalInputGone is false for /dev/zero, a character device that is not a terminal" {
-    // macOS poll reports POLLNVAL for /dev/zero, so it reads as a hang-up there, as it did before #2605.
+    // macOS poll reports POLLNVAL for /dev/zero, so it reads as a hang-up there.
     if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
     const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{});
     defer zero_file.close(io_mod.getIo());

@@ -59,7 +59,7 @@ const FooterPlannerInput = footer_paint_plan.FooterPlannerInput;
 const FooterTranscriptState = footer_paint_plan.FooterTranscriptState;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 
-pub const SurfaceFooterReservation = struct {
+const SurfaceFooterReservation = struct {
     bottom_reserved_rows: u16 = 0,
     place_mid_line_active: bool = false,
     precomputed: bool = false,
@@ -1433,7 +1433,7 @@ pub noinline fn currentSurfaceFooterTranscriptState(shell: *const TranscriptRunt
     };
 }
 
-pub noinline fn resolveSurfaceFooterReservation(
+noinline fn resolveSurfaceFooterReservation(
     alloc: Allocator,
     shell: *TranscriptRuntime,
     force_redraw: *bool,
@@ -1511,7 +1511,7 @@ pub noinline fn resolveSurfaceFooterReservation(
     };
 }
 
-pub noinline fn prepareSurfaceFooterFrameWithReservation(
+noinline fn prepareSurfaceFooterFrameWithReservation(
     alloc: Allocator,
     shell: *TranscriptRuntime,
     metrics: *Metrics,

@@ -47,7 +47,7 @@ pub const LifecycleContext = struct {
     }
 };
 
-pub const StopCheckpoint = struct {
+const StopCheckpoint = struct {
     turn_id: u64,
     step_index: usize,
     assistant_text: []const u8,
@@ -55,14 +55,14 @@ pub const StopCheckpoint = struct {
     can_continue: bool,
 };
 
-pub const PostTurnEndCheckpoint = struct {
+const PostTurnEndCheckpoint = struct {
     turn_id: u64,
     outcome: types.TurnPresentationOutcome,
     provider_disposition: ?types.ProviderCompletionDisposition,
     monitor_events_only: bool = false,
 };
 
-pub const AttentionRequiredCheckpoint = struct {
+const AttentionRequiredCheckpoint = struct {
     turn_id: u64,
     kind: hooks.AttentionKind,
 };

@@ -30,7 +30,7 @@ pub const CommandContext = struct {
     /// leaves it out.
     timeout_ms: ?usize = null,
     /// Monitor recurrence bound into the admission fingerprint so single-command
-    /// approvals never authorize recurring scheduled runs (`vercel-labs/fx/92`).
+    /// approvals never authorize recurring scheduled runs.
     monitor_kind: command_environment.MonitorKind = .none,
     monitor_every: ?[]const u8 = null,
     /// Optional `until` pattern disclosed to ask prompts and auto review.
@@ -199,7 +199,7 @@ pub const PermissionRequirement = enum {
     approval_required,
 };
 
-pub const DefaultApproval = union(enum) {
+const DefaultApproval = union(enum) {
     direct_only: AdmissionFingerprint,
     approval_required: command_effect.ApprovalReason,
 };

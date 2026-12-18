@@ -19,7 +19,7 @@ const Allocator = std.mem.Allocator;
 pub const no_team = "_";
 /// Splits the account part from the team part. A team name never holds it
 /// (`types.validGatewayTeam`), so a key reads back unambiguously.
-pub const account_separator = '.';
+const account_separator = '.';
 /// Two parts of at most 128 bytes and the separator.
 pub const max_key_bytes = 2 * 128 + 1;
 /// The index lists at most this many keys; a longer one is refused.
@@ -97,7 +97,7 @@ pub fn hasAccount(key: []const u8) bool {
 /// A credential id: the account id when the login names its account, else
 /// one fx made (`makeCredentialId`). It names a file or Keychain item, so it
 /// is a valid name (`types.validGatewayTeam`).
-pub fn validCredentialId(credential: []const u8) bool {
+fn validCredentialId(credential: []const u8) bool {
     return types.validGatewayTeam(credential);
 }
 

@@ -233,7 +233,7 @@ pub const AgentStateTone = enum {
 
 /// Whether a row in the combined agent and monitor list represents an agent or
 /// a running monitor of the originating instance.
-pub const AgentsMenuRowKind = enum {
+const AgentsMenuRowKind = enum {
     agent,
     monitor,
 };
@@ -336,7 +336,7 @@ pub const SettingsMenuProjection = struct {
     }
 };
 
-pub const StatuslineMenuProjection = struct {
+const StatuslineMenuProjection = struct {
     active: bool = false,
     selected_index: usize = 0,
     snapshot: settings_catalog.Snapshot = .{},
@@ -641,7 +641,7 @@ pub fn activeCompactCommandMenu(ctx: RenderContext) ?CompactCommandMenuProjectio
     return null;
 }
 
-pub const steering_composer_gap_rows: u16 = 1;
+const steering_composer_gap_rows: u16 = 1;
 pub const max_steering_message_rows: u16 = 2;
 /// Rows a message layout holds: steering previews show two, fork menu
 /// prompts three.
@@ -786,7 +786,7 @@ fn bannerMessages(messages: []const []const u8) BannerMessages {
 
 /// What the banner paints in its rows: the newest messages that fit and, when any message does not show, one
 /// count row above them that counts every one that does not.
-pub const BannerLayout = struct {
+const BannerLayout = struct {
     /// The number the count row shows, or null when it does not show.
     hidden_count: ?usize,
     /// The messages that show, oldest first. The oldest shows only its first `oldest_row_limit` rows.
@@ -1139,8 +1139,7 @@ fn fitStatusLabel(thinking: ActivityProjection.TurnThinking, cols: u16) Activity
     return .{ .turn_thinking = .{ .label = short, .tone = thinking.tone } };
 }
 
-// From #5695's deep review (FXC-3984): no test pinned the status at no
-// columns, where the row draws none of either form, so it keeps the full one.
+// At no columns the row draws neither form, so the status keeps the full one.
 test "a status keeps its full label at no columns" {
     const thinking: ActivityProjection.TurnThinking = .{
         .label = "\u{26a0} Blocked by the content filter \u{b7} press Esc and rephrase",
@@ -1168,8 +1167,6 @@ test "a status shows its short form only when the row is narrower than its text"
     try std.testing.expectEqualStrings(thinking.label, fitStatusLabel(no_short, 20).turn_thinking.label);
 }
 
-// From #5559's deep review (FXC-3984): the check measured the whole label on
-// every frame, so a long status took longer to fit than a short one.
 test "a status reads its label only up to the columns of its row" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;

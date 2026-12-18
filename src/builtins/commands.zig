@@ -1009,7 +1009,7 @@ pub const mcp_approve_options = top_level_registry.optionRange(top_level_packed.
 pub const mod_add_options = top_level_registry.optionRange(top_level_packed.extra.mod_add);
 pub const mod_list_options = top_level_registry.optionRange(top_level_packed.extra.mod_list);
 pub const mod_show_options = top_level_registry.optionRange(top_level_packed.extra.mod_show);
-pub const mod_options = top_level_registry.optionRange(top_level_packed.extra.mod);
+const mod_options = top_level_registry.optionRange(top_level_packed.extra.mod);
 pub const ask_options = top_level_registry.optionRange(top_level_packed.extra.ask);
 pub const launch_wide_options = top_level_registry.optionRange(top_level_packed.extra.launch_wide);
 pub const launch_options = top_level_registry.optionRange(top_level_packed.extra.launch);
@@ -1132,7 +1132,7 @@ pub fn matchesSlashExact(cmd: []const u8, kind: SlashKind) bool {
     return command_specs.matchesSlashExact(slash_registry, cmd, kind);
 }
 
-pub fn isExactSlashCommand(cmd: []const u8) bool {
+fn isExactSlashCommand(cmd: []const u8) bool {
     return slash_registry.matchExact(cmd) != null;
 }
 

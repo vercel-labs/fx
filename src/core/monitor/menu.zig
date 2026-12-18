@@ -36,7 +36,7 @@ pub const LiveState = enum {
     reminder,
 };
 
-pub const RowWarning = union(enum) {
+const RowWarning = union(enum) {
     timed_out,
     failed: i64,
     low_events: u32,
@@ -281,7 +281,7 @@ pub fn remainingEvents(events_emitted: u32) u32 {
 
 /// Highest-priority active warning for a live monitor row:
 /// timeout > failure > low events (<= 10/100 remaining).
-pub fn primaryWarning(row: Row) ?RowWarning {
+fn primaryWarning(row: Row) ?RowWarning {
     if (row.last_timed_out) return .timed_out;
     if (row.last_exit_code) |code| {
         if (code != 0) return .{ .failed = code };
@@ -328,7 +328,7 @@ pub fn formatCountdown(buf: []u8, next_run_ms: i64, now_ms: i64) []const u8 {
 
 /// Local wall-clock time (`HH:MM:SS` on the same local date as `now_ms`, or
 /// `YYYY-MM-DD HH:MM:SS` on a different date). Returns null outside 1970..9999.
-pub fn formatClockTime(buf: []u8, timestamp_ms: i64, now_ms: i64) ?[]const u8 {
+fn formatClockTime(buf: []u8, timestamp_ms: i64, now_ms: i64) ?[]const u8 {
     if (timestamp_ms <= 0) return null;
     const reading = local_time.local(timestamp_ms) orelse return null;
     const same_day = blk: {
@@ -562,7 +562,7 @@ pub fn formatListSummary(buf: []u8, row: Row, now_ms: i64) []const u8 {
     return writer.buffered();
 }
 
-pub fn matchesFilter(row: Row, query: []const u8) bool {
+fn matchesFilter(row: Row, query: []const u8) bool {
     const trimmed = std.mem.trim(u8, query, " \t\r\n");
     if (trimmed.len == 0) return true;
     const reason = row.stop_detail orelse "";

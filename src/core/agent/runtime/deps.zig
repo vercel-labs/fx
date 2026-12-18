@@ -3,6 +3,7 @@ const observation = @import("observation.zig");
 const cache_warmer = @import("cache_warmer.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const auth_runtime = @import("../../auth/auth_runtime.zig");
+const credentials = @import("../../auth/credentials.zig");
 const session_codec = @import("../../session/session_codec.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
@@ -62,7 +63,7 @@ pub const TurnProgress = struct {
 
 /// Borrows checkpoint slices only for the call. A sink must synchronously copy
 /// or serialize anything it retains, including when a save fails.
-pub const RecoveryCheckpointEffect = struct {
+const RecoveryCheckpointEffect = struct {
     set: *const fn (ctx: *anyopaque, checkpoint: session_codec.RecoveryCheckpoint) anyerror!void,
     /// Terminally dead turns clear the durable checkpoint so a later resume
     /// cannot resurrect a turn the product already called stopped.
@@ -70,7 +71,7 @@ pub const RecoveryCheckpointEffect = struct {
 };
 
 /// Presentation only. Called outside history publication's worker critical section.
-pub const CompactionActivityEffect = struct {
+const CompactionActivityEffect = struct {
     begin: *const fn (ctx: *anyopaque, origin: compaction_activity.Origin, turn_id: ?u64) compaction_activity.OperationId,
     running: *const fn (ctx: *anyopaque, id: compaction_activity.OperationId, stage: compaction_activity.Stage) void,
     settle: *const fn (ctx: *anyopaque, id: compaction_activity.OperationId, feedback: compaction_activity.Feedback) void,
@@ -80,7 +81,7 @@ pub const CompactionActivityEffect = struct {
     asked: ?*const fn (ctx: *anyopaque, id: compaction_activity.OperationId) void = null,
 };
 
-pub const ContextCompactionCommitEffect = struct {
+const ContextCompactionCommitEffect = struct {
     commit: *const fn (
         ctx: *anyopaque,
         summary: types.CompactedSummaryHistoryTurn,
@@ -253,9 +254,6 @@ pub const RefreshedGatewayCredential = struct {
     gateway_team: ?[]u8 = null,
     /// That team's slug, which fx shows the user.
     gateway_team_label: ?[]u8 = null,
-    /// An fx login with no account of its own, whose account fx found to be
-    /// the one it had already checked (`credentials.Credential.account_checked`).
-    account_checked: bool = false,
 };
 
 /// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.
@@ -272,7 +270,11 @@ pub const HookNotice = struct {
 pub const CurrentSelection = struct {
     provider: model_provider.ProviderId,
     model: []u8,
+    /// Null: the request keeps the effort and speed it started with.
+    settings: ?PickedSettings = null,
 };
+
+pub const PickedSettings = worker_runtime.PickedSettings;
 
 pub const MissingModelWaitInput = worker_runtime.MissingModelWaitInput;
 
@@ -567,6 +569,11 @@ pub const AgentRuntimeDeps = struct {
     /// `rejected_token` is the access token the provider just answered 401
     /// for, with `.force`; see `auth_runtime.refreshCredentialForAccount`.
     refresh_gateway_credential: ?*const fn (ctx: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: CredentialRefreshMode, expected_account_id: ?[]const u8, rejected_token: ?[]const u8) anyerror!?RefreshedGatewayCredential = null,
+    /// What a model pick may do with `new_token`, an fx login read since the
+    /// turn began, in place of `turn_token`, which the turn sends
+    /// (`credentials.sameFxLoginAccount`). Only the TUI, which continues a
+    /// turn after a model pick, sets it.
+    same_fx_login_account: ?*const fn (ctx: *anyopaque, alloc: Allocator, turn_token: []const u8, new_token: []const u8) anyerror!credentials.TurnAccountProof = null,
     /// Asks the user what to do when the account is out of credits, and
     /// blocks until they answer. Only the TUI sets it.
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,

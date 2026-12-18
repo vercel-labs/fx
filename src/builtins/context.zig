@@ -201,7 +201,7 @@ const rule_reminder_text = "The rules fx added earlier for this folder still app
 /// Body of a `<scoped-rules ... same-as="AGENTS.md">` short reference when a
 /// nested folder's `AGENTS.md` is byte-identical to the active workspace root
 /// `AGENTS.md` already in context.
-pub const reused_root_rules_text =
+const reused_root_rules_text =
     "Same rules as the active root AGENTS.md already in context; they also apply to this scope.";
 
 fn appendReusedRootRule(
@@ -5376,7 +5376,7 @@ test "git info reads branch from HEAD" {
     try std.testing.expectEqual(GitWorktreeState.unknown, info.worktree);
 }
 
-test "FXC-2533: git info refuses a FIFO HEAD, or a link to one, at once instead of waiting for a writer" {
+test "git info refuses a FIFO HEAD, or a link to one, at once instead of waiting for a writer" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |through_link| {
         var tmp = std.testing.tmpDir(.{});
@@ -5404,7 +5404,7 @@ test "FXC-2533: git info refuses a FIFO HEAD, or a link to one, at once instead 
     }
 }
 
-test "FXC-2533: git info refuses a FIFO commondir or config at once" {
+test "git info refuses a FIFO commondir or config at once" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "commondir", "config" }) |name| {
         var tmp = std.testing.tmpDir(.{});
@@ -5432,7 +5432,7 @@ test "FXC-2533: git info refuses a FIFO commondir or config at once" {
     }
 }
 
-test "FXC-2591: a rules file linked to a FIFO is omitted at once instead of waiting for a writer" {
+test "a rules file linked to a FIFO is omitted at once instead of waiting for a writer" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -5462,7 +5462,7 @@ test "FXC-2591: a rules file linked to a FIFO is omitted at once instead of wait
     try std.testing.expectEqual(RuleLoad{ .omitted = .symlink }, loaded);
 }
 
-test "FXC-2591: a rules file that is itself a FIFO is omitted at once" {
+test "a rules file that is itself a FIFO is omitted at once" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;

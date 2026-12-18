@@ -281,15 +281,15 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
-    "FXC-2672: a sequential review hold on a saved session keeps its bounded preview out of later review evidence",
+    "a sequential review hold on a saved session keeps its bounded preview out of later review evidence",
     async () => {
       const root = createIsolatedRoot();
       writeFileSync(
         join(root.workspace, ".fx.json"),
         JSON.stringify({ max_tool_result_bytes: 1024 }),
       );
-      const heldMarker = join(root.workspace, "fxc2672-held-must-not-run");
-      const laterMarker = join(root.workspace, "fxc2672-later-ran");
+      const heldMarker = join(root.workspace, "tst2672-held-must-not-run");
+      const laterMarker = join(root.workspace, "tst2672-later-ran");
       // The reviewer keeps at most 240 bytes of its rationale. Each ESC byte
       // is six characters once the JSON escapes it, so the held result passes
       // 1024 bytes and is stored behind a handle.
@@ -297,27 +297,27 @@ describe("lean auto mode reliability", () => {
       let laterReview = "";
       const gateway = startGateway(
         [
-          commandCall(`touch ${JSON.stringify(heldMarker)}`, "fxc2672_held"),
+          commandCall(`touch ${JSON.stringify(heldMarker)}`, "tst2672_held"),
           (body) => {
             const parts = (JSON.parse(body).prompt ?? []).flatMap(
               (message: { content?: unknown[] }) => message.content ?? [],
             );
             const heldPart = parts.find(
               (part: { type?: string; toolCallId?: string }) =>
-                part.type === "tool-result" && part.toolCallId === "fxc2672_held",
+                part.type === "tool-result" && part.toolCallId === "tst2672_held",
             ) as { output: { value?: string; reason?: string } };
             const heldText = heldPart.output.value ?? heldPart.output.reason ?? "";
             expect(heldText).toContain("<tool_result_preview");
             expect(heldText).not.toContain("\x1b");
-            return commandCall(`touch ${JSON.stringify(laterMarker)}`, "fxc2672_later");
+            return commandCall(`touch ${JSON.stringify(laterMarker)}`, "tst2672_later");
           },
           () => fakeGatewayFinalText("Held result recorded."),
         ],
         [
-          fakeGatewayHeldDecision("fxc2672_hold", rationale),
+          fakeGatewayHeldDecision("tst2672_hold", rationale),
           (body) => {
             laterReview = body;
-            return fakeGatewayPermissionDecision("clear", "fxc2672_later_review");
+            return fakeGatewayPermissionDecision("clear", "tst2672_later_review");
           },
         ],
       );
@@ -338,14 +338,14 @@ describe("lean auto mode reliability", () => {
         (line) =>
           line.kind === "item" &&
           line.type === "tool_result" &&
-          line.data?.call_id === "fxc2672_held",
+          line.data?.call_id === "tst2672_held",
       ).data;
       expect(held).toMatchObject({ completeness: "partial", review_feedback: true });
       const view = await savedSession(root.home, sessionId);
       const heldView = view.history
         .flatMap((turn: any) => turn.execution?.tool_steps ?? [])
         .flatMap((step: any) => step.tool_results ?? [])
-        .find((result: any) => result.tool_call_id === "fxc2672_held");
+        .find((result: any) => result.tool_call_id === "tst2672_held");
       expect(heldView.output).toContain("<tool_result_preview");
       const savedStrings = (value: unknown): string[] =>
         typeof value === "string"
@@ -498,8 +498,8 @@ describe("lean auto mode reliability", () => {
     TIMEOUT * 2,
   );
 
-  // The #4550 deep review: a routine command that reloads the startup files
-  // was checked before its own reload and refused with exit 126 on every try.
+  // A routine command that reloads the startup files is checked after its
+  // own reload, so it is not refused with exit 126 on every try.
   test(
     "a routine command that reloads the startup files runs after one review",
     async () => {

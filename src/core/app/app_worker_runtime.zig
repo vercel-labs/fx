@@ -2706,8 +2706,6 @@ test "core.app_worker_runtime the Token Pass answer comes only from AI Gateway's
     try std.testing.expectEqual(token_pass.Answer.no_pass, app.model_cache.last.?);
 }
 
-// FXC-4463: the query's 160-byte label buffer holds fewer than 117 columns of
-// wide characters, and the label was cut inside a character with no "...".
 test "core.app_worker_runtime the web search row ends a wide query on a whole character with an ellipsis" {
     const alloc = std.testing.allocator;
     const wide = "\u{754c}";
@@ -4122,9 +4120,9 @@ fn dropStaleCredential(_: *anyopaque, _: credentials.Credential) !CredentialEven
 }
 
 test "core.app_worker_runtime a credential event dropped as stale closes no sign-in, and a taken one closes it" {
-    // The deep review of #6142: after the person signed out and opened a new
-    // sign-in, a stale credential event the app dropped still closed it and
-    // said the session continued with another fx session's login.
+    // After the person signs out and opens a new sign-in, a stale credential
+    // event the app drops does not close it or say the session continues
+    // with another fx session's login.
     for ([_]CredentialEvent{ .dropped, .taken }) |outcome| {
         var app = FakeApp.init(std.testing.allocator);
         defer app.deinit();
@@ -7834,7 +7832,7 @@ test "a later turn's synced mark never says Cancelled for an earlier cancel whos
 
 test "an earlier turn's cancel whose log turn a later turn's write closed says Cancelled below, once (D108)" {
     // `tests/tla/turn_cancel/TurnCancel.tla` ShownCancelKept, and Q2 in
-    // `tests/tla/turn_cancel/design/DESIGN.md` (waiting for Pranit): no launch
+    // `tests/tla/turn_cancel/design/DESIGN.md`: no launch
     // resumes a turn whose log turn another turn's write closed.
     var app: NoticeApp = .{ .alloc = std.testing.allocator };
     const agent = app.agent();
@@ -7861,11 +7859,11 @@ test "an earlier turn's cancel whose log turn a later turn's write closed says C
 }
 
 test "when the current turn and an earlier waiting turn are final in one tick, the current turn's line says Cancelled first and the earlier one goes below it (D108)" {
-    // #5962's deep review, follow-up 3: turn 42 is cancelled before its
+    // Turn 42 is cancelled before its
     // first write while turn 41's notice waits below it. That write closes
     // turn 41's log turn and carries turn 42's mark, so both turns are final
-    // at once. Turn 41's "Cancelled" written first became the last line, and
-    // turn 42's "Cancelling…" could no longer be replaced
+    // at once. Turn 41's "Cancelled" written first would become the last
+    // line, and turn 42's "Cancelling…" could no longer be replaced
     // (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows).
     var app: NoticeApp = .{ .alloc = std.testing.allocator };
     const agent = app.agent();
@@ -8040,7 +8038,7 @@ test "an earlier cancel whose mark never syncs releases its line's pin once the 
 }
 
 test "a cancel notice that no slot keeps releases its line's pin and keeps saying Cancelling, on a new cancel and on a later turn's begin (D108)" {
-    // #6146's gate: a pinned line holds the lines after it out of scrollback,
+    // A pinned line holds the lines after it out of scrollback,
     // and a notice that the full list of earlier notices refuses never
     // settles, so its pin must be released, whether a new cancel or a later
     // turn's begin finds the list full (`takeCancelNoticeOnScreen`,
@@ -8093,9 +8091,9 @@ fn fillCancelNotices(app: *TranscriptNoticeApp) !u32 {
 }
 
 test "a cancel notice that a new cancel drops keeps the slot until its line's release succeeds (D108)" {
-    // #6290's deep review: `takeCancelNoticeOnScreen` gave the slot to the
-    // new notice before it released the dropped one's line, so a release
-    // that failed left that line pinned with no notice to release it.
+    // `takeCancelNoticeOnScreen` gives the slot to the new notice only after
+    // it releases the dropped one's line, so a release that fails never
+    // leaves that line pinned with no notice to release it.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8120,9 +8118,9 @@ test "a cancel notice that a new cancel drops keeps the slot until its line's re
 }
 
 test "off the screen, a new cancel notice still takes the slot, and the earlier one's release changes no line of the screen (D108)" {
-    // #6343's gate: the slot holds one notice and goes to the person's latest
-    // cancel. No caller is off the screen since #6350's deep review, which
-    // put the inbox's commands on main's screen, so the earlier line keeps
+    // The slot holds one notice and goes to the person's latest cancel. No
+    // caller is off the screen, since the inbox's commands run on main's
+    // screen, so the earlier line keeps
     // its pin here with no notice left to release it; the release only
     // never touches another agent's transcript.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
@@ -8145,8 +8143,7 @@ test "off the screen, a new cancel notice still takes the slot, and the earlier 
 }
 
 test "a cancel notice that a later turn's begin finds with the list full keeps the slot until its line's release succeeds (D108)" {
-    // #6290's deep review: `finishCancelNotice` emptied the slot before the
-    // release, as the settle did before #6290.
+    // `finishCancelNotice` empties the slot only after the release.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8169,9 +8166,8 @@ test "a cancel notice that a later turn's begin finds with the list full keeps t
 }
 
 test "a cancel notice that a later turn's begin finds with the list full keeps the slot while another agent is on the screen, and releases its line once its own is back (D108)" {
-    // #6350's deep review: `finishCancelNotice`'s release of a notice that
-    // the full list refuses asks whose transcript the screen holds, and no
-    // test showed it.
+    // `finishCancelNotice`'s release of a notice that the full list refuses
+    // asks whose transcript the screen holds.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8195,9 +8191,9 @@ test "a cancel notice that a later turn's begin finds with the list full keeps t
 }
 
 test "a waiting cancel notice releases its line's pin only while its own agent is on the screen, and keeps the line until then (D108)" {
-    // #6146's deep review: the release did not ask whose transcript the
-    // screen holds, so a subagent's notice could release a line of the agent
-    // on the screen, and the notice forgot its line before the release.
+    // The release asks whose transcript the screen holds, so a subagent's
+    // notice never releases a line of the agent on the screen, and the notice
+    // keeps its line until the release.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8217,10 +8213,10 @@ test "a waiting cancel notice releases its line's pin only while its own agent i
 }
 
 test "a cancel notice whose turn is final while another agent is on the screen changes no line of that screen (D108)" {
-    // #6215's test review: the settle paths ask whose transcript the screen
-    // holds, as the release does, and no test showed it. A hidden agent's
-    // ticks run inside `visitScreen`, which puts its own transcript on the
-    // screen, so here the check only keeps a settle off another agent's.
+    // The settle paths ask whose transcript the screen holds, as the release
+    // does. A hidden agent's ticks run inside `visitScreen`, which puts its
+    // own transcript on the screen, so here the check only keeps a settle off
+    // another agent's.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8241,7 +8237,7 @@ test "a cancel notice whose turn is final while another agent is on the screen c
     try std.testing.expect(app.entryLine(slot_line).?.lifecycle_pinned);
     try std.testing.expectEqual(@as(usize, 2), app.count(transcript_runtime.TranscriptRuntime.cancelling_label));
     try std.testing.expectEqual(@as(usize, 0), app.count("Cancelled"));
-    // #6215's deep review: both notices are kept, so once this agent is on
+    // Both notices are kept, so once this agent is on
     // the screen again, each says it.
     try std.testing.expect(agent.cancel_notice != null);
     try std.testing.expectEqual(@as(usize, 1), agent.closing_cancel_notices.len);
@@ -8255,8 +8251,8 @@ test "a cancel notice whose turn is final while another agent is on the screen c
 }
 
 test "a cancel notice whose settle fails keeps the notice, and the next tick says Cancelled (D108)" {
-    // #6215's deep review: the notice was forgotten before its settle, so a
-    // settle that failed left "Cancelling…" pinned for ever.
+    // The notice is kept until its settle succeeds, so a failed settle never
+    // leaves "Cancelling…" pinned for ever.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8307,9 +8303,9 @@ test "a waiting cancel notice whose settle fails stays waiting, and the next tic
 }
 
 test "a waiting cancel notice whose release fails keeps its line, and the next tick releases it (D108)" {
-    // #6146's deep review: the notice forgot its line before the release,
-    // so a release that failed was never tried again and the pin held every
-    // later line out of scrollback.
+    // The notice keeps its line until the release succeeds, so a failed
+    // release is tried again and the pin never holds every later line out of
+    // scrollback.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8329,8 +8325,7 @@ test "a waiting cancel notice whose release fails keeps its line, and the next t
 }
 
 test "a question's cancel says Cancelled on its own pinned line, above a line that came after it (D108)" {
-    // #6146's deep review: only line notices had a test of the in-place
-    // settle above a later line.
+    // The in-place settle above a later line, for a question's notice.
     const alloc = std.testing.allocator;
     var app: TranscriptNoticeApp = .{ .alloc = alloc };
     defer app.deinit();
@@ -8357,11 +8352,11 @@ test "a question's cancel says Cancelled on its own pinned line, above a line th
 }
 
 test "a cancel whose turn is final a tick after an earlier waiting turn's says Cancelled on its own line, which the earlier one's line no longer follows (D108)" {
-    // #6052's deep review: turn 41's notice waits below turn 42, turn 41 is
+    // Turn 41's notice waits below turn 42, turn 41 is
     // final first and says "Cancelled" in a tick of its own, and then turn
-    // 42 is final. Turn 42's settle replaced the transcript's last line,
-    // which turn 41's "Cancelled" then was, so it wrote a second bare
-    // "Cancelled" and its own line kept saying "Cancelling…"
+    // 42 is final. Turn 42's settle must not replace the transcript's last
+    // line, which turn 41's "Cancelled" now is, or it would write a second
+    // bare "Cancelled" while its own line kept saying "Cancelling…"
     // (`tests/tla/turn_cancel/TurnCancel.tla` NoticeLineSettles).
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
@@ -8403,8 +8398,8 @@ test "when an earlier waiting turn and the current turn are final in one tick, e
 }
 
 test "two earlier turns' cancels that wait below a later turn each say Cancelled once their turn is final (D108)" {
-    // #5962's deep review: one earlier notice could wait below a later turn,
-    // so a second was dropped and kept saying "Cancelling…" for ever
+    // More than one earlier notice can wait below a later turn, so a second
+    // is not dropped to keep saying "Cancelling…" for ever
     // (`tests/tla/turn_cancel/TurnCancel.tla` NoticeKept, one_closing_slot).
     var app: NoticeApp = .{ .alloc = std.testing.allocator };
     const agent = app.agent();
@@ -8431,7 +8426,7 @@ test "two earlier turns' cancels that wait below a later turn each say Cancelled
 }
 
 test "of three earlier turns' cancels that wait below a later turn, the middle one says Cancelled first when only its turn is final, and the others keep waiting in order (D108)" {
-    // #6032's deep review: a notice that settles while an older one still
+    // A notice that settles while an older one still
     // waits leaves the others waiting, oldest first
     // (`tests/tla/turn_cancel/TurnCancel.tla` NoticeKept).
     var app: NoticeApp = .{ .alloc = std.testing.allocator };
@@ -8492,7 +8487,7 @@ test "an earlier turn's cancel that a later turn's write settled before the loop
 }
 
 test "a cancel of a later turn never drops an earlier turn's notice that did not settle: it says Cancelled below once that turn is final (D108)" {
-    // Follow-up to #5620's review: a second Esc before the loop's tick.
+    // A second Esc before the loop's tick.
     var app: NoticeApp = .{ .alloc = std.testing.allocator };
     const agent = app.agent();
     defer agent.worker.deinit(std.heap.c_allocator);

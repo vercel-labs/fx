@@ -173,9 +173,8 @@ class TreeTests(unittest.TestCase):
         self.assertEqual(literals.leaks(self.root), {"src/b.zig": [3]})
 
     def test_a_local_name_never_makes_a_literal_an_arena_copy(self) -> None:
-        # From #6328's deep review, items 1 and 2: a binding in a closed
-        # block, in a nested function, or of a struct with an arena field hid
-        # a general allocator's literal.
+        # A binding in a closed block, in a nested function, or of a struct
+        # with an arena field never hides a general allocator's literal.
         shapes = {
             "src/sibling.zig": (
                 "pub fn f(state: *State, gpa: Allocator, a: []const u8, b: []const u8) !Pair {\n"
@@ -202,9 +201,9 @@ class TreeTests(unittest.TestCase):
         self.assertEqual(literals.leaks(self.root), {"src/mixed.zig": [4], "src/nested.zig": [10], "src/sibling.zig": [8]})
 
     def test_a_result_does_not_depend_on_names_or_line_breaks(self) -> None:
-        # From #6328's deep review, items 3 and 4: a non-ASCII quoted name
-        # shifted the parser's byte offsets, and `zig fmt` line breaks hid an
-        # allocator path, so the same code gave different results.
+        # A non-ASCII quoted name does not shift the parser's byte offsets, and
+        # `zig fmt` line breaks do not hide an allocator path, so the same code
+        # gives the same result.
         def body(name: str, owner: str) -> str:
             return (
                 f"const @\"{name}\" = 1;\n"

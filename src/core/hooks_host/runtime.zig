@@ -1660,7 +1660,7 @@ test "a run log line is not written while another writer holds the log lock" {
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, log, .{}));
 }
 
-test "FXC-2627: a FIFO run log fails the append at once, and the lock is still released" {
+test "a FIFO run log fails the append at once, and the lock is still released" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1685,7 +1685,7 @@ test "FXC-2627: a FIFO run log fails the append at once, and the lock is still r
     again.release();
 }
 
-test "FXC-2627: a regular run log takes each appended line in order, and its lock is released after each" {
+test "a regular run log takes each appended line in order, and its lock is released after each" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -1724,7 +1724,7 @@ test "a run log append holds a lock beside the log, so two processes never rotat
     lock_file.close(io);
 }
 
-test "FXC-2612: a FIFO run log is not opened to measure it, and a large log still counts" {
+test "a FIFO run log is not opened to measure it, and a large log still counts" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -329,8 +329,7 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
 
     // Spaces before the cut are dropped, and with them the sequences that go
     // with them. The row leaves out a close that closes nothing and an
-    // opener after its last cell (`link_rows.writeRowText`, #5352's deep
-    // review).
+    // opener after its last cell (`link_rows.writeRowText`).
     const drawn = row[0..text_end];
     var held: ?[]const u8 = null;
     // On a blank row the ellipsis stands at the question's indent.
@@ -370,7 +369,6 @@ fn writeSequences(writer: *std.Io.Writer, text: []const u8, held: *?[]const u8) 
 }
 
 test "a question row cut before its ellipsis closes only a link it holds, at every width" {
-    // From #5352's deep review: the row wrote a close with no link open.
     const alloc = std.testing.allocator;
     for (link_rows.test_texts) |case| {
         // A question row is one line.
@@ -876,7 +874,7 @@ pub fn resolvedAnswers(
 }
 
 /// Terminal block rendered after a completed question batch resolves.
-pub const composeResolvedQuestionAnswers = question_resolution.compose;
+const composeResolvedQuestionAnswers = question_resolution.compose;
 
 fn writeCancelledResolution(writer: *std.Io.Writer) !void {
     try writeCancelResolution(writer, "Cancelled");
@@ -904,10 +902,9 @@ pub fn composeCancelResolution(alloc: std.mem.Allocator, label: []const u8) ![]u
 const unbounded_rows = std.math.maxInt(u16);
 
 test "a question panel row draws no mark on the blanks before its text" {
-    // From #4750's ship gate (FXC-3447): a row whose text starts with a
-    // zero-width mark, such as a question that starts with one or a row that
-    // a wrap starts after a space, drew the mark on its indent, which has no
-    // character of the row's own to mark.
+    // A row whose text starts with a zero-width mark, such as a question
+    // that starts with one or a row that a wrap starts after a space, draws
+    // no mark on its indent, which has no character of the row's own to mark.
     const alloc = std.testing.allocator;
     const vt_emulator = @import("../../core/terminal/engine.zig");
     const options = [_]types.QuestionOption{
@@ -941,21 +938,21 @@ test "a question panel row draws no mark on the blanks before its text" {
 }
 
 test "a question panel draws no mark on a blank before an option label or its description" {
-    // From #4788's review (FXC-3467): the panel left out the marks before a
-    // row's first character, but an option label after its ordinal and a
-    // description after its padding start past it, so their marks joined the
-    // blank before them. The windowed panel, for a short footer, too.
+    // An option label after its ordinal and a description after its padding
+    // start past the row's first character, so the panel leaves out their
+    // marks too, which would join the blank before them. The windowed panel,
+    // for a short footer, too.
     const alloc = std.testing.allocator;
     const vt_emulator = @import("../../core/terminal/engine.zig");
-    // From #4844's ship gate: a label that starts with a space, a no-break
-    // space, or an ideographic space and then a mark kept the mark on it.
+    // Labels that start with a space, a no-break space, or an ideographic
+    // space and then a mark.
     const options = [_]types.QuestionOption{
         .{ .label = "\u{0301}Yes", .description = "\u{0301}go ahead" },
         .{ .label = "\u{0301}No" },
         .{ .label = "Later" },
         .{ .label = " \u{0301}Maybe", .description = " \u{0301}not now" },
         .{ .label = "\u{00A0}\u{0301}Sure", .description = "\u{3000}\u{0301}fine" },
-        // From #4844's deep review: the other Unicode spaces kept the mark.
+        // The other Unicode spaces.
         .{ .label = "\u{202F}\u{0301}Narrow", .description = "\u{2003}\u{0301}em" },
         .{ .label = "\u{205F}\u{0301}Math", .description = "\u{1680}\u{0301}ogham" },
     };
@@ -1003,10 +1000,6 @@ fn columnOfForTest(alloc: Allocator, row: []const u8, cols: u16, codepoint: u21)
     return null;
 }
 
-// From #5544's ship gate (FXC-3840): each wrap of the question panel starts
-// a row at `content_start`, past the zero-width characters that a break left
-// alone. Started at the row's own start, the row drew them, or the break
-// space after them as a blank before its text.
 test "each question panel wrap starts a row past the marks that a break left alone" {
     const alloc = std.testing.allocator;
     const bold = ui_render.bold_style;
@@ -1059,7 +1052,7 @@ test "each question panel wrap starts a row past the marks that a break left alo
 }
 
 test "a question row leaves out raw zero-width controls before its text and keeps everything after it" {
-    // From #4788's review: the row filter's own cases.
+    // The row filter's own cases.
     const alloc = std.testing.allocator;
     const Case = struct { rows: []const u8, want: []const u8 };
     for ([_]Case{
@@ -1266,9 +1259,8 @@ test "tall question panel counts the options outside its window" {
 }
 
 test "a tall question panel's scroll markers fit a narrow terminal" {
-    // From #4844's ship gate: a marker such as `    ↓ 2 more` is 12 columns
-    // wide, and it was never cut, so a windowed panel under 12 columns drew
-    // a row wider than the terminal.
+    // A marker such as `    ↓ 2 more` is 12 columns wide, so a windowed
+    // panel under 12 columns cuts it to keep each row inside the terminal.
     const alloc = std.testing.allocator;
     const Case = struct { question: []const u8, labels: []const []const u8 };
     for ([_]Case{
@@ -1284,7 +1276,7 @@ test "a tall question panel's scroll markers fit a narrow terminal" {
         try prompt.syncFrom(alloc, &entries);
         var markers: usize = 0;
         // Under 8 columns an option row is wider than the panel too, its
-        // indent and ordinal alone (FXC-3560), so the check starts at 8.
+        // indent and ordinal alone, so the check starts at 8.
         var cols: u16 = 8;
         while (cols <= 20) : (cols += 1) {
             const text = try composeQuestionPanelText(alloc, prompt.projection().?, cols, 4);
@@ -1531,8 +1523,8 @@ test "a cut question row closes its link and keeps its indent" {
 }
 
 test "a cut question row with only a mark before its cut is blank" {
-    // From #4712's deep review: a zero-width mark counted as the row's text,
-    // so the row drew it alone before the ellipsis, or on its indent.
+    // A zero-width mark does not count as the row's text, so the row never
+    // draws it alone before the ellipsis, or on its indent.
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     for ([_]struct { row: []const u8, budget: usize }{
@@ -1551,8 +1543,8 @@ test "a cut question row with only a mark before its cut is blank" {
 }
 
 test "a cut question row drops the blank before its cut with the mark after it" {
-    // From #4844's deep review: a mark after a blank the cut drops counted as
-    // text, so the blank came back before the ellipsis with the mark on it.
+    // A mark after a blank the cut drops does not count as text, so the
+    // blank never comes back before the ellipsis with the mark on it.
     // A no-break space and an ideographic space are blanks too.
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
@@ -1640,7 +1632,7 @@ test "a cut question row writes no sequence of the text it leaves out" {
 
     // A link that opens at the end of a row that fits holds no cell, so it
     // is left out and the ellipsis stays out of it, with no empty link
-    // pair (FXC-3739).
+    // pair.
     out.clearRetainingCapacity();
     try writeRowWithEllipsis(&out.writer, "  ab\x1b]8;;https://fx.sh\x1b\\", 40);
     try std.testing.expectEqualStrings("  ab…" ++ ui_render.reset_style, out.written());
@@ -2388,9 +2380,9 @@ test "pasted freeform newlines render as measured continuation rows" {
 }
 
 test "the question panel draws the control bytes of a question, its labels and descriptions as text" {
-    // From FXC-3645 (R4.6): the panel drew a plain question, each label and a
-    // plain description as they came, so an escape in one reached the
-    // terminal. `ask_user_question` makes its own text safe, but fx's own
+    // The panel draws a plain question, each label and a plain description
+    // as text, so no escape in one reaches the terminal (R4.6).
+    // `ask_user_question` makes its own text safe, but fx's own
     // questions can hold outside text, such as the daily limit's model name.
     const alloc = std.testing.allocator;
     const raw = "a \x1b[2J b \x1b[31mred c \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ d \xc2\x9b31m e";

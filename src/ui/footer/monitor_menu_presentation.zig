@@ -41,7 +41,7 @@ pub const Projection = struct {
     }
 };
 
-pub const DetailViewport = struct {
+const DetailViewport = struct {
     total_lines: usize = 0,
     visible_lines: usize = 0,
     max_scroll: usize = 0,

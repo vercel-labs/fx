@@ -48,7 +48,7 @@ var test_termination_grace_ms: ?i64 = null;
 
 /// Test-only: runs in `stopAllAndJoin` after it listed the live commands and before it joins them, the window in
 /// which another call can drop its last hold on one of them.
-pub const StopWindowHook = struct { context: *anyopaque, run: *const fn (*anyopaque) void };
+const StopWindowHook = struct { context: *anyopaque, run: *const fn (*anyopaque) void };
 pub var test_stop_window_hook: ?StopWindowHook = null;
 /// Test-only: set once a call of `joinEntry` holds the entry's join lock and
 /// joins its worker, so a test can start a second join while the first runs.
@@ -172,7 +172,7 @@ pub const TtyCursor = struct {
     }
 };
 
-pub const TtyUpdate = struct {
+const TtyUpdate = struct {
     execution_id: []const u8,
     command: []const u8,
     cwd: ?[]const u8 = null,
@@ -422,7 +422,7 @@ pub fn modelOutputDelta(
     return try alloc.dupe(u8, output_delta);
 }
 
-pub const ListItem = struct {
+const ListItem = struct {
     execution_id: []u8,
     command: []u8,
     state: SnapshotState,
@@ -2813,8 +2813,7 @@ test "process-exit termination joins a command a cancelled foreground wait is al
     defer runtime.deinit();
     // A cooperative stop grants the whole grace to a command that ignores
     // TERM, and process exit kills it at once. The grace is long, so on a
-    // runner of any speed it runs out only when process exit grants it
-    // (FXC-4033).
+    // runner of any speed it runs out only when process exit grants it.
     const grace_ms: i64 = 60_000;
     test_termination_grace_ms = grace_ms;
     defer test_termination_grace_ms = null;
@@ -2886,7 +2885,7 @@ test "process-exit termination joins a command a cancelled foreground wait is al
     errdefer std.debug.print("trace:\n{s}\n", .{trace});
     // Process exit asked for the kill: it escalated the cancel's stop, or
     // the cancel had not stopped the command yet and the first stop was the
-    // kill. A stop whose grace ran out was not killed by it (FXC-4041).
+    // kill. A stop whose grace ran out was not killed by it.
     try std.testing.expect(std.mem.find(u8, trace, "command force-killed reason=force_cancel") != null or
         std.mem.find(u8, trace, "command termination requested source=cancelled force=true") != null);
     try std.testing.expect(std.mem.find(u8, trace, "termination_grace_expired") == null);
@@ -2983,7 +2982,7 @@ test "captured stop returns lost when its worker cannot settle" {
         .{ &runtime, &stop_finished, &stop_lost, &stop_failed },
     );
     // A stop that waits for the worker returns only after the release
-    // below, so this wait only guards against a hang (FXC-4033).
+    // below, so this wait only guards against a hang.
     const settled_before_release = if (stop_finished.waitTimeout(io_mod.getIo(), .{ .duration = .{
         .raw = .fromMilliseconds(state_wait_ms),
         .clock = .awake,
@@ -2998,7 +2997,7 @@ test "captured stop returns lost when its worker cannot settle" {
     // Each poll that runs out lasts a poll at least, so a stop that gives up
     // at its settle deadline runs out at most this many, one more for the
     // milliseconds the deadline check rounds off, on a runner of any speed.
-    // A stop that waited longer runs out more (FXC-4041).
+    // A stop that waited longer runs out more.
     const max_stop_poll_timeouts: usize = @intCast(@divTrunc(captured_stop_settle_timeout_ms, captured_wait_poll_ms) + 1);
     errdefer std.debug.print("the stop ran out {d} polls\n", .{stop_poll_timeouts});
     try std.testing.expect(stop_poll_timeouts <= max_stop_poll_timeouts);
@@ -3564,8 +3563,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
 
 /// The poll the wake-up tests set, longer than any of their commands run, so
 /// a wait that the worker woke runs no poll out, and one that missed its
-/// wake-up runs one out (`test_wait_poll_timeouts`), on a runner of any speed
-/// (FXC-3859, FXC-4041).
+/// wake-up runs one out (`test_wait_poll_timeouts`), on a runner of any speed.
 const wake_test_poll_ms: i64 = 60_000;
 /// How long a test waits for a command's first output. It only guards
 /// against a hang: a loaded runner can take seconds to start a shell.

@@ -591,8 +591,6 @@ describe("fx doctor exit code and output", () => {
     }
   }, TIMEOUT);
 
-  // From #5639's deep review (FXC-4027): a mark that the wrap left alone in a
-  // header value drew a line of only its indent.
   test.skipIf(!tmuxAvailable())("a header value draws no line for a mark that the wrap leaves alone", async () => {
     const r = makeRoot();
     // The folder's name puts a mark between two spaces right where the

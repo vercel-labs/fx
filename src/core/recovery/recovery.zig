@@ -308,7 +308,7 @@ const jitter_floor_percent: u32 = 80;
 /// Consecutive same-kind failures before trying another way. Public so a
 /// host that asks a copy of `State` how it would send next can look this far
 /// ahead.
-pub const escalate_after: u8 = 3;
+const escalate_after: u8 = 3;
 /// Abrupt deaths of one turn, at any point in it, after which fx stops the
 /// turn. A close or a yield is not one (`tests/tla/recovery/Recovery.tla`
 /// CrashLoopStops).
@@ -364,7 +364,7 @@ const short_columns = 46;
 pub const max_cause_text_bytes = 160;
 /// Default retry budget for `fx ask`: 5 minutes from the request's first
 /// failure (`tests/tla/recovery/Recovery.tla` BudgetEnds).
-pub const default_retry_budget_ms: u64 = 5 * 60 * 1_000;
+const default_retry_budget_ms: u64 = 5 * 60 * 1_000;
 /// Shortest budget `FX_TEST_RECOVERY_RETRY_BUDGET_MS` may set.
 pub const min_test_retry_budget_ms: u64 = 100;
 

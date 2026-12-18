@@ -122,7 +122,7 @@ pub const max_header_bytes: usize = 4 * 1024;
 pub const max_arguments_depth: usize = server_json_depth.max_server_json_depth;
 /// The deepest request line: the outer request object plus its arguments. The check runs before the parse
 /// because std.json.Stringify aborts past 256 levels, and the arguments are written back out with it.
-pub const max_request_depth: usize = max_arguments_depth + 1;
+const max_request_depth: usize = max_arguments_depth + 1;
 
 pub const token_hex_len = 2 * @sizeOf(mcp_call.Token);
 

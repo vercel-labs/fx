@@ -23,8 +23,8 @@ type Glyph = { ch: string; style: Style };
 
 const PLAIN: State = { bold: false, dim: false, italic: false, underline: false, reverse: false, fg: "", bg: "" };
 
-// The last form takes every other ECMA-35 escape whole: `\x1b.` left the B
-// of ESC ( B as a cell (FXC-4133).
+// The last form takes every other ECMA-35 escape whole, so the B of ESC ( B
+// is never a cell.
 const ESCAPE = /\x1b\[([0-9;]*)m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]|\x1b[ -/]*[0-~]/g;
 
 function applySgr(state: State, params: string): State {

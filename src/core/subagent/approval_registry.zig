@@ -88,7 +88,7 @@ const Binding = struct {
     }
 };
 
-pub const PendingRequest = struct {
+const PendingRequest = struct {
     request_id: []u8,
     child_id: []u8,
     request: permission_request.OwnedPermissionRequest,

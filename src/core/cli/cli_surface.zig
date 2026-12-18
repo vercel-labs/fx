@@ -151,7 +151,7 @@ const ResumeInvocation = struct {
 const resume_id_alias_prefix = "--resume-";
 pub const upgrade_relaunch_arg = "--upgrade-relaunch";
 
-pub const UpgradeRelaunch = struct {
+const UpgradeRelaunch = struct {
     previous_revision: ?[]u8 = null,
 
     pub fn deinit(self: *UpgradeRelaunch, alloc: Allocator) void {
@@ -1081,7 +1081,7 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
     return .{ .unknown = command };
 }
 
-pub const NonInteractiveLaunch = struct {
+const NonInteractiveLaunch = struct {
     global_args: GlobalLaunchArgs,
     effective_args: []const [:0]const u8,
     command: Command,
@@ -1092,7 +1092,7 @@ pub const NonInteractiveLaunch = struct {
     }
 };
 
-pub const InteractiveLaunchParseResult = union(enum) {
+const InteractiveLaunchParseResult = union(enum) {
     interactive: InteractiveLaunch,
     noninteractive: NonInteractiveLaunch,
 };
@@ -1854,6 +1854,7 @@ fn activateProviderSelection(
         switch (err) {
             error.CredentialStorageUnavailable,
             error.CredentialTemporarilyUnavailable,
+            error.FxLoginAccountCheckUnavailable,
             error.CredentialRefreshPersistenceUncertain,
             error.CredentialAuthorityChanged,
             error.GoogleSignInRequired,
@@ -3915,7 +3916,7 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
 /// `fx mod add` does, so a paste during the sign-in has markers and never
 /// answers the retry question; what the sign-in reads from stdin goes
 /// through the same paste tracker, and the end finishes a paste or line it
-/// read part of (vercel-labs/fx/206, FXC-4585).
+/// read part of.
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
     var decision: decision_line.OneShot = .{};
     decision.beginSpan();
@@ -11865,7 +11866,7 @@ fn readMaskedKeyHangup(_: ?*anyopaque, _: Allocator, _: WriteFn, _: ?*anyopaque)
     return error.TerminalHungUp;
 }
 
-test "FXC-2126: MaskedKeyRawMode.enableFds returns TerminalHungUp when pty master closes" {
+test "MaskedKeyRawMode.enableFds returns TerminalHungUp when pty master closes" {
     // macOS keeps a closed pty a terminal until the read, so this pre-enable race exists only on Linux.
     if (comptime builtin.target.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
     const pty = try openTestPtyPair();
@@ -11875,7 +11876,7 @@ test "FXC-2126: MaskedKeyRawMode.enableFds returns TerminalHungUp when pty maste
     try std.testing.expectError(error.TerminalHungUp, MaskedKeyRawMode.enableFds(pty.slave, pty.slave));
 }
 
-test "FXC-2126: MaskedKeyRawMode.enableFds returns NotATerminal on a pipe" {
+test "MaskedKeyRawMode.enableFds returns NotATerminal on a pipe" {
     if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
@@ -11884,7 +11885,7 @@ test "FXC-2126: MaskedKeyRawMode.enableFds returns NotATerminal on a pipe" {
     try std.testing.expectError(error.NotATerminal, MaskedKeyRawMode.enableFds(pipe[0], pipe[0]));
 }
 
-test "FXC-2126: runGeminiPasteSetup propagates TerminalHungUp from read_masked_key" {
+test "runGeminiPasteSetup propagates TerminalHungUp from read_masked_key" {
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
     defer cap.deinit();
@@ -11904,7 +11905,7 @@ fn writeUnexpected(_: ?*anyopaque, _: []const u8) !void {
     return error.Unexpected;
 }
 
-test "FXC-2271: handleGoogleLoginError propagates terminal gone errors and preserves non-gone messages" {
+test "handleGoogleLoginError propagates terminal gone errors and preserves non-gone messages" {
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
     defer cap.deinit();
@@ -11921,7 +11922,7 @@ test "FXC-2271: handleGoogleLoginError propagates terminal gone errors and prese
     try std.testing.expectEqual(RunResult.handled_failure, try handleGoogleLoginError(alloc, d, error.Unexpected));
 }
 
-test "FXC-2271: promptYesNoConsentRetry propagates OutputReaderGone on write and keeps non-gone failure false" {
+test "promptYesNoConsentRetry propagates OutputReaderGone on write and keeps non-gone failure false" {
     var one_shot: decision_line.OneShot = .{};
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
@@ -11954,7 +11955,7 @@ fn writeBrokenPipe(_: ?*anyopaque, _: []const u8) !void {
     return error.BrokenPipe;
 }
 
-test "FXC-2465: promptYesNoConsentRetry propagates BrokenPipe and OutputReaderGone from the stderr write" {
+test "promptYesNoConsentRetry propagates BrokenPipe and OutputReaderGone from the stderr write" {
     var one_shot: decision_line.OneShot = .{};
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
@@ -11969,7 +11970,7 @@ test "FXC-2465: promptYesNoConsentRetry propagates BrokenPipe and OutputReaderGo
     try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps, &one_shot));
 }
 
-test "FXC-2465: promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed pty on every platform" {
+test "promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed pty on every platform" {
     var one_shot: decision_line.OneShot = .{};
     const test_pty = @import("../shared/test_pty.zig");
     if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;

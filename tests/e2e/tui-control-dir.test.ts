@@ -403,9 +403,10 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
   test(
     "while a subagent's screen is shown, main's answer and cancel from the inbox go to main's transcript, and main's cancel line settles there",
     async () => {
-      // #6350's deep review: the inbox's commands ran on whichever transcript
-      // the screen held, so main's lines landed on the subagent's screen and
-      // main's "Cancelling…" line was pinned there with nothing to settle it.
+      // The inbox's commands run on their own agent's transcript, not on
+      // whichever one the screen holds, so main's lines never land on the
+      // subagent's screen, where main's "Cancelling…" line would have nothing
+      // to settle it.
       root = mkdtempSync(join(tmpdir(), "fx-control-dir-hidden-"));
       const home = join(root, "home");
       const workspace = join(root, "ws");
@@ -628,7 +629,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
     async () => {
       // The signed wait proves what the controller saw; the terminal's own
       // screen proves nothing about a remote person, so a narrow pane that
-      // cannot show the command does not hold a control answer (FXC-4491).
+      // cannot show the command does not hold a control answer.
       root = mkdtempSync(join(tmpdir(), "fx-control-dir-narrow-"));
       const home = join(root, "home");
       const workspace = join(root, "ws");

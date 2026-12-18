@@ -23,7 +23,7 @@ const Allocator = std.mem.Allocator;
 /// The wrapper of V6, run by bash as `bash -c W fx STAMP C cmd`. It applies the local
 /// deletions, stamps the start, makes the folder, and runs the command.
 /// The wrapper's own refusal (V6, L6). A 125 that comes with this line means the command never ran.
-pub const cwd_refused_line = "fx: did not run: the sandbox could not prepare the cwd";
+const cwd_refused_line = "fx: did not run: the sandbox could not prepare the cwd";
 
 pub const wrapper = "for f in .git/fx-delete-*; do [ -f \"$f\" ] || continue; { xargs -0 rm -f -- < \"$f\" && rm -f \"$f\"; } || echo \"fx: could not apply $f\" >&2; done; mkdir -p \"$2\" && touch \"$1\" && sleep 0.05 && cd \"$2\" || { echo '" ++ cwd_refused_line ++ "' >&2; exit 125; }; exec bash -c \"$3\"";
 
@@ -32,12 +32,12 @@ pub const default_timeout_ms: i64 = 18_000_000;
 /// V7: the longest wait from the request being sent to its first command line.
 pub const first_line_ms: i64 = 30_000;
 /// V8: failed reattach attempts in a row before contact is lost (N4).
-pub const reattach_failures_max: u8 = 3;
+const reattach_failures_max: u8 = 3;
 /// The pause before a reattach attempt that follows a failed one. V8 does not set it; it
 /// paces the retries so a dead connection does not spin.
 pub const reattach_pause_ms: i64 = 1_000;
 /// V10: the stop budget is `grace_ms` less this margin.
-pub const stop_margin_ms: i64 = 200;
+const stop_margin_ms: i64 = 200;
 /// V12: the extension cadence while a command streams (20 minutes).
 pub const extend_every_ms: i64 = 20 * 60 * 1000;
 const poll_ns: u64 = 10 * std.time.ns_per_ms;
@@ -213,7 +213,7 @@ const Shared = struct {
 };
 
 /// The stop budget for `grace_ms` (V10): the grace less the margin, and never negative.
-pub fn stopBudget(grace_ms: i64) i64 {
+fn stopBudget(grace_ms: i64) i64 {
     return @max(grace_ms - stop_margin_ms, 0);
 }
 

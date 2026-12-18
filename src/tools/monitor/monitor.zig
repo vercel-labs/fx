@@ -800,7 +800,7 @@ test "start and stop name what they need, and list needs nothing" {
     try expectRefused("{\"action\":\"start\",\"every\":\"5m\",\"prompt\":\"" ++ long_prompt ++ "\"}", "longer than 4096 bytes");
 }
 
-test "FXC-4866: monitor names a field it does not take and a wrong action in one refusal" {
+test "monitor names a field it does not take and a wrong action in one refusal" {
     const fields_note = "; its fields are action, command, every, prompt, until, label, id";
     try expectRefused("{\"mode\":\"list\"}", "monitor has no field \"mode\"; requires string field \"action\"" ++ fields_note);
     try expectRefused("{\"action\":1,\"cmd\":\"x\"}", "monitor has no field \"cmd\"; field \"action\" must be a string" ++ fields_note);

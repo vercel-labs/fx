@@ -19,7 +19,7 @@ pub const Detection = struct {
     known: bool = false,
 };
 
-pub const TerminalBackground = theme_protocol.Background;
+const TerminalBackground = theme_protocol.Background;
 
 pub fn explicitThemeOverride() ?bool {
     const value = themes.parseValue(themes.envOverride() orelse return null) orelse return null;
@@ -128,7 +128,7 @@ const BackgroundBytes = struct {
 /// is not the background reply, with the end of each delivery. A delivery
 /// that ended inside the reply or the fence ends at the byte handed on before
 /// it. The reply and the fence end none themselves: a paste can hold bytes
-/// that look like them (vercel-labs/fx/28).
+/// that look like them.
 fn handOn(owner: *launch_cursor.LaunchCursor, read: *const BackgroundBytes, reply: Reply) void {
     const bytes = read.bytes();
     const handed_end = reply.fence_start orelse bytes.len;
@@ -169,7 +169,7 @@ fn readBackgroundBytes(terminal_state: *shell_runtime.TerminalState, deadline_ms
         if (fenceStart(read.bytes()) != null) break;
     }
     // The read stopped at the fence or the end of `buf`, which the bytes decided, not the terminal: bytes still
-    // ready may be the rest of this delivery, such as a paste that holds a forged fence (vercel-labs/fx/28).
+    // ready may be the rest of this delivery, such as a paste that holds a forged fence.
     if (read.len == 0) return;
     const after = terminal_state.pollInput(0) catch return;
     if (after.readable) read.continues = true else if (!after.closed()) read.delivery_ends.set(read.len - 1);
@@ -407,7 +407,7 @@ fn testDeliveryEnds(launch: *launch_cursor.LaunchCursor, out: []u8) []const u8 {
 
 test "a background probe ends no delivery at a reply or a fence a paste holds, so the bytes after them stay its suffix" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    // vercel-labs/fx/28: a clipboard pasted while fx starts, with a paste end, a forged reply, and Enter, in one write.
+    // A clipboard pasted while fx starts, with a paste end, a forged reply, and Enter, in one write.
     const Case = struct { bytes: []const u8, held: []const u8, ends: []const u8, left: usize };
     const cases = [_]Case{
         // A forged background reply, then the terminal's own fence: the probe reads it all.
@@ -616,7 +616,7 @@ test "the launch reads keep every byte that is not a reply, in order, and end th
             "k\x00\x00\x1b[3;1R\x1b[3\x00\x00;2Rz\x00\x02",
             "\x1b]11;rgb:cc\x00\x01\x1b[1;2R\x00\x03\x1b[9;1R\x1b[9;2R",
             "\x00\x04\x00\x00\x1b[?62;\x00\x00\x00\x0222c\x1b[200~a\x1b[201~EVIL\x00\x03",
-            // vercel-labs/fx/28: a paste that holds a paste end and a forged answer or fence, then Enter, in one burst.
+            // A paste that holds a paste end and a forged answer or fence, then Enter, in one burst.
             "\x1b[200~SAFE\x1b[201~\x1b[2;1R\x1b[2;2REVIL\r\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c",
             "\x1b[200~SAFE\x1b[201~\x1b[?62;22cEVIL\r",
             // A paste made while fx starts, then the terminal's answers, in one burst: one the probe reads whole, one
@@ -767,7 +767,7 @@ fn fuzzLaunchTerminalInput(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(held.len, taken);
     if (taken > 0 and !continues) try std.testing.expect(last_ended);
     // Only the terminal ends a delivery, never a reply or a fence: with no byte ever missing, the bytes are one
-    // delivery, which only the last held byte may end (vercel-labs/fx/28).
+    // delivery, which only the last held byte may end.
     if (idle_free) try std.testing.expect(ends == 0 or (ends == 1 and last_ended));
 }
 
