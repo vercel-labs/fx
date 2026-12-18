@@ -540,18 +540,6 @@ pub const TurnContext = struct {
         _: worker_runtime.WorkerEvent,
     ) void {}
 
-    pub fn resolveLiveAuthority(
-        self: *TurnContext,
-        alloc: Allocator,
-    ) authority_mod.Error!authority_mod.Snapshot {
-        const resolver = self.live_authority orelse
-            return error.HostAuthorityUnavailable;
-        return resolver.resolve(
-            alloc,
-            self.child_id orelse return error.ChildNotAttached,
-        );
-    }
-
     pub fn liveToolAuthorityProvider(
         self: *TurnContext,
     ) runtime_deps.LiveToolAuthorityProvider {
@@ -873,19 +861,6 @@ pub const TurnContext = struct {
         _: []const u8,
         _: runtime_deps.ToolActivityPhase,
     ) !void {}
-
-    pub fn registerApproval(
-        self: *TurnContext,
-        alloc: Allocator,
-        stable_request_id: []const u8,
-        request: permission_request.PermissionRequest,
-        call: types.ToolCall,
-        grants: []const types.PermissionGrant,
-    ) (approval_registry_mod.Error || authority_mod.Error)!void {
-        const child_id = self.child_id orelse return error.ChildNotAttached;
-        const work_id = self.active_work_id orelse return error.StaleRequest;
-        return registerRoutedApproval(self.approvalRoute(child_id, work_id), alloc, stable_request_id, request, call, grants, null);
-    }
 
     pub fn commit(self: *TurnContext, work_id: []const u8, turn: types.HistoryTurn) CommitError!void {
         // The child's own agent saves a hosted run's turns.
