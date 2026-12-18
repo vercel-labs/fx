@@ -1,0 +1,29 @@
+stateDiagram-v2
+  [*] --> Building: dry run starts, local owner
+  Building --> Imported: delivery of an external target accepted for that target
+  Building --> Refused: delivery refused for that target
+  Refused --> Imported: local retry of that target, same bundle, accepted
+  Refused --> Failed: local retry refused too
+  Building --> Waiting: local coordinator offline
+  Waiting --> Building: local coordinator connects
+  Imported --> Checked: all four builds done and both targets accepted
+  Checked --> [*]: dry run passes, nothing signed or published
+  Failed --> [*]: run fails
+  Building --> Stopped: cancelled, expired or disk full
+  Stopped --> [*]
+  Refused --> RerunImported: a local retry re-runs GitHub on a later attempt
+  Building --> EarlyCheck: check needs only the two macOS builds
+  Building --> MissingUpload: check passes without the external imports
+  Building --> UntrustedAccepted: a bad bundle is accepted
+  Building --> ReleaseAccepted: a release-mode bundle is accepted in dry run
+  Refused --> OtherTargetLost: a retry discards the other target's accepted import
+  classDef violation fill:#ffe7e7,color:#600,stroke:#900
+  class EarlyCheck,MissingUpload,UntrustedAccepted,ReleaseAccepted,OtherTargetLost,RerunImported violation
+  %% Each violation state is reached by the planted fault that names its rule in check.sh:
+  %% early-advance, skip-upload, trust-upload, accept-release, shared-retry, rerun.
+  %% The command line refuses --mode release and --run-attempt 2. Those are checked by
+  %% the driver, not the model.
+  %% A new dispatch requires a fresh run ID.
+  %% Events the chart leaves out: the size limits of the inbox download (the inbox unit
+  %% tests cover them, not this model), the wait for a signature before the timeout,
+  %% and reconnects that happen while an import runs.

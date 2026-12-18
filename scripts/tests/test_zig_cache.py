@@ -195,6 +195,7 @@ RELEASE_BUILDS = (
     ".github/workflows/pgso-linux-arm64.yml",
     ".github/workflows/pgso-linux-x86_64.yml",
     ".github/workflows/pgso-macos-arm64.yml",
+    ".github/workflows/receive-pgso.yml",
 )
 NO_CACHE = "use-cache: false"
 # The one Zig setup action these files may use: mlugg/setup-zig at the commit
@@ -216,6 +217,8 @@ RELEASE_CALLS = frozenset({
     "uses: ./.github/workflows/pgso-linux-x86_64.yml",
     "uses: ./.github/workflows/pgso-macos-arm64.yml",
 })
+DRY_RUN_RECEIVER = "uses: ./.github/workflows/receive-pgso.yml"
+CHECK_DRY_RUN_CALLER = 'test "$CALLER" = "$GITHUB_REPOSITORY/.github/workflows/release-dry-run.yml@refs/heads/main"'
 # Each Zig install there is a mlugg/setup-zig uses: line followed by these
 # lines, with nothing between them.
 ZIG_INSTALL_TAIL = ("with:", 'version: "0.17.1"', NO_CACHE)
@@ -239,7 +242,7 @@ def release_cache_problems(files: dict[str, str]) -> list[str]:
     `use-cache: false` or an allowed line; every line that names a setup-zig
     action must be the pinned mlugg/setup-zig uses: line, followed by `with:`,
     the Zig version, and `use-cache: false`; every line that names a workflow
-    must call one of the three PGSO workflows; every line that names a local
+    must call a PGSO workflow or check the dry-run caller; every line that names a local
     action must use setup-pgso or setup-llvm; and the shared setup-zig action,
     which restores main's cache, must not appear at all. It looks for an
     accidental cache, not for one written to hide."""
@@ -255,6 +258,10 @@ def release_cache_problems(files: dict[str, str]) -> list[str]:
                 found.append(f"{name}:{number} names a cache: {line}")
             if "setup-zig" in line.lower() and ".github/actions/setup-zig" not in line.lower() and line != ZIG_USES:
                 found.append(f"{name}:{number} uses a setup-zig action other than the pinned mlugg/setup-zig: {line}")
+            if name == ".github/workflows/release-dry-run.yml" and line == DRY_RUN_RECEIVER:
+                continue
+            if name == ".github/workflows/receive-pgso.yml" and line == CHECK_DRY_RUN_CALLER:
+                continue
             if ".github/workflows/" in line.lower() and line not in RELEASE_CALLS:
                 found.append(f"{name}:{number} calls a workflow other than the PGSO workflows: {line}")
             lowered = line.lower()

@@ -215,7 +215,7 @@ class TriggerAndSafetyTests(unittest.TestCase):
         triggers = top_level_triggers(dry_run())
         self.assertEqual({"schedule", "workflow_dispatch"}, set(triggers))
         self.assertRegex(triggers["schedule"], r'^    - cron: "\d{1,2} \d{1,2} \* \* \*"\n$')
-        self.assertEqual("", triggers["workflow_dispatch"])
+        self.assertRegex(triggers["workflow_dispatch"], r"^    inputs:\n      external_builds:\n        description: .+\n        type: boolean\n        default: false\n$")
 
     def test_has_its_own_concurrency_group_and_never_cancels_a_running_night(self) -> None:
         group, cancel = concurrency(dry_run())
@@ -258,12 +258,16 @@ class ReleaseParityTests(unittest.TestCase):
     def test_package_linux_is_releases_job_without_the_version_check(self) -> None:
         ours = workflow_job(dry_run(), "package-linux")
         theirs = workflow_job(release(), "package-linux")
-        self.assertTrue(has_line(ours, "needs: [select, build-linux-aarch64, build-linux-x86_64]", "    "))
+        self.assertTrue(has_line(ours, "needs: [select, build-linux-aarch64, build-linux-x86_64, receive-linux-x86_64]", "    "))
+        # The dry run selects and checks the source before using the release steps.
+        check = "      - name: Require one evidence artifact\n"
+        ours = ours.replace(check + workflow_step(ours, check), "")
+        ours = ours.replace(" || needs.receive-linux-x86_64.outputs.artifact-id", "")
         # A comment above the next job header reads as the end of this body.
         # Ours checks out the picked commit; Release checks out its own.
         self.assertEqual(
             without_lines(theirs, "    needs:", "    if:", "  #", "        with:").rstrip(),
-            without_lines(ours, "    needs:", "  #", "        with:", f"          ref: {PICKED}").rstrip(),
+            without_lines(ours, "    needs:", "    if:", "  #", "        with:", f"          ref: {PICKED}").rstrip(),
         )
 
     def test_arm64_check_runs_releases_checks_before_signing(self) -> None:
@@ -272,7 +276,8 @@ class ReleaseParityTests(unittest.TestCase):
         for name in ("Require native arm64 host", "Download eligible candidate", "Restore executable mode", "Confirm release eligibility"):
             with self.subTest(name):
                 line = f"      - name: {name}\n"
-                self.assertEqual(workflow_step(theirs, line), workflow_step(ours, line))
+                actual = workflow_step(ours, line).replace(" || needs.receive-macos-arm64.outputs.artifact-id", "")
+                self.assertEqual(workflow_step(theirs, line), actual)
         self.assertTrue(has_line(ours, "runs-on: macos-15", "    "))
         self.assertTrue(has_line(theirs, "runs-on: macos-15", "    "))
 
@@ -329,14 +334,14 @@ class ReleaseParityTests(unittest.TestCase):
                 self.assertTrue(has_line(text, f"{binary} --version"))
                 self.assertTrue(has_line(text, f"{binary} help >/dev/null"))
 
-    def test_report_needs_every_job_and_reports_only_on_main(self) -> None:
+    def test_report_needs_every_nightly_job_and_excludes_external_runs(self) -> None:
         jobs = workflow_jobs(dry_run())
         body = jobs["report"]
         needs = re.search(r"(?m)^    needs:\n((?:      - .*\n)+)", body)
         self.assertIsNotNone(needs)
         listed = {line.strip()[2:] for line in needs.group(1).splitlines()}
-        self.assertEqual(set(jobs) - {"report"}, listed)
-        self.assertTrue(has_line(body, "if: always() && github.ref == 'refs/heads/main'", "    "))
+        self.assertEqual(set(jobs) - {"report", "receive-macos-arm64", "receive-linux-x86_64", "confirm-external"}, listed)
+        self.assertTrue(has_line(body, "if: always() && github.ref == 'refs/heads/main' && !inputs.external_builds", "    "))
         self.assertIn("NEEDS: ${{ toJSON(needs) }}", body)
         self.assertIn("python3 -m scripts.release_dry_run report", body)
 
@@ -450,6 +455,19 @@ class GreenCommitTests(unittest.TestCase):
             )
             outputs = open(output, encoding="utf-8").read() if os.path.exists(output) else ""
         return result, outputs
+
+    def test_external_dispatch_uses_the_run_commit_and_requires_main(self) -> None:
+        result, outputs = self.pick("refs/heads/main", FAKE_GREEN=GREEN_SHA, EXTERNAL_BUILDS="true", GITHUB_RUN_ATTEMPT="1")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(f"sha={HEAD_SHA}\n", outputs)
+        result, outputs = self.pick("refs/heads/test", EXTERNAL_BUILDS="true", GITHUB_RUN_ATTEMPT="1")
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual("", outputs)
+
+    def test_an_external_rerun_cannot_reuse_earlier_inputs(self) -> None:
+        result, outputs = self.pick("refs/heads/main", EXTERNAL_BUILDS="true", GITHUB_RUN_ATTEMPT="2")
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual("", outputs)
 
     def test_main_builds_the_newest_green_commit(self) -> None:
         result, outputs = self.pick("refs/heads/main", FAKE_GREEN=GREEN_SHA)
