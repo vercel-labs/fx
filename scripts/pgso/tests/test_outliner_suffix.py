@@ -27,7 +27,7 @@ from scripts.pgso.toolchain import Toolchain
 def _find_llvm_bin() -> pathlib.Path | None:
     """Locate LLVM 22 `llvm-mc` only in `FX_PGSO_TEST_LLVM_BIN`, Homebrew, or `PATH`.
 
-    Never searches shared temp folders such as `/tmp` (vercel-labs/fx/194).
+    Never searches shared temp folders such as `/tmp`.
     """
     candidates: list[pathlib.Path] = []
     if env := os.environ.get("FX_PGSO_TEST_LLVM_BIN"):

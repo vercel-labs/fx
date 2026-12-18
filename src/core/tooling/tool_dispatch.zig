@@ -1977,7 +1977,7 @@ test "the denied web_search trace masks a whole Google API key that more token b
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
 
     // A real key is `AIza` and 35 bytes; a key that runs into more token
-    // bytes is still a key (vercel-labs/fx/236).
+    // bytes is still a key.
     const call: message.ToolCall = .{ .id = "c1", .name = "web_search", .arguments_json = "{\"query\":\"why AIzaSyD-fake0fake1fake2fake3fake4fake56Suffix7Tail rejected\"}" };
     traceDeniedWebSearch(.{}, call, .user_denied);
     debug_trace.shutdown();
@@ -2120,7 +2120,7 @@ test "unsupportedToolOutputTexts hints only bash using the visible shell tool na
     try std.testing.expectEqualStrings("Unsupported tool: bash", no_shell);
 }
 
-test "FXC-4153: an unknown tool name gets the one offered tool closest to it" {
+test "an unknown tool name gets the one offered tool closest to it" {
     const offered: OfferedTools = .{
         .builtin = &.{ "read_file", "glob_files", "grep_files", "edit_file", "write_file", "shell", "read_tool_result", "web_fetch", "web_search", "toolbox" },
         .dynamic = &.{ "mcp__tracker__create_issue", "mcp__tracker__close_issue" },
@@ -2160,7 +2160,7 @@ test "FXC-4153: an unknown tool name gets the one offered tool closest to it" {
     try std.testing.expectEqual(@as(?[]const u8, null), closestOfferedTool(.{ .builtin = &.{long} }, long[0..max_suggested_name_bytes]));
 }
 
-test "FXC-4153: an unknown tool's text names the closest offered tool, encoded for the model" {
+test "an unknown tool's text names the closest offered tool, encoded for the model" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

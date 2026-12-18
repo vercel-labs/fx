@@ -366,7 +366,7 @@ test "a batch update writes a mod's stderr line before the next mod's result lin
     try std.testing.expect(alpha_line < beta_line);
 }
 
-test "every way out of fx mod add and update ends the span it began, so its settle runs (vercel-labs/fx/214)" {
+test "every way out of fx mod add and update ends the span it began, so its settle runs" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1044,7 +1044,7 @@ noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name
 
 /// A command that may ask on the terminal turns paste mode on before it
 /// fetches, so a paste while it fetches has markers and never answers the
-/// question (vercel-labs/fx/206). `--yes` and fx's shell ask nothing.
+/// question. `--yes` and fx's shell ask nothing.
 fn beginQuestionSpan(c: Context, yes: bool, decision: *decision_line.OneShot) void {
     if (yes or c.surface == .shell) return;
     decision.beginSpan();

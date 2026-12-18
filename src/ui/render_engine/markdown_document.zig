@@ -105,7 +105,7 @@ const markdown_piece_bytes: usize = build_checkpoint.work_quota;
 
 /// `renderRows` that counts its work for `checkpoint`: each piece of the
 /// Markdown as it parses it, then each entry's render, so a pending key stops
-/// a long document (R2.1, FXC-4617).
+/// a long document (R2.1).
 pub fn renderRowsInterruptible(
     alloc: Allocator,
     markdown: []const u8,
@@ -327,7 +327,7 @@ test "markdown document shows control bytes as text and trims blank edge rows" {
     try std.testing.expectEqualStrings("", empty);
 }
 
-// FXC-3828: a Markdown text's rows come from the reply wrap, so a zero-width
+// A Markdown text's rows come from the reply wrap, so a zero-width
 // character that a break leaves alone, as between two spaces or after the
 // last break, makes no row of its own there either.
 test "markdown document rows hold no zero-width characters that a break left alone" {
@@ -337,9 +337,6 @@ test "markdown document rows hold no zero-width characters that a break left alo
     try std.testing.expectEqualStrings("  a\n  b\n  c\n  d\n  e", rows);
 }
 
-// From #5572's deep review (FXC-3993, B1): a footnote whose label does not
-// fit beside its text loses the label, and the zero-width character after
-// it took a row with only the gutter.
 test "markdown footnote rows hold no zero-width characters after a label that does not fit" {
     const alloc = std.testing.allocator;
     const rows = try renderRows(alloc, "See[^1]\n\n[^1]: \u{200b}  abc", 4, .{});
@@ -348,9 +345,6 @@ test "markdown footnote rows hold no zero-width characters after a label that do
     try std.testing.expect(std.mem.find(u8, rows, "\u{200b}") == null);
 }
 
-// From #5572's deep review (FXC-3993, B3): Markdown takes the spaces off a
-// paragraph that starts with spaces and a mark, so the mark came first on
-// its row, and tmux joined it to the gutter.
 test "markdown rows hold no mark that starts a paragraph or a quote's text" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, cols: u16, want: []const u8 };
@@ -368,11 +362,6 @@ test "markdown rows hold no mark that starts a paragraph or a quote's text" {
     try std.testing.expect(std.mem.find(u8, quote, "\u{301}") == null);
 }
 
-// FXC-3864, left out by #5572: the scan for the zero-width characters that
-// start a line began at the line's start, so after a quote's rail or a
-// list's marker it saw no such character, and when the text after them did
-// not fit beside them, the marker's row held only them. The text starts
-// after the marker, so the scan does too.
 test "markdown quote and list rows hold no zero-width characters that start their text" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, without_marks: []const u8, dropped: []const u8 };
@@ -400,11 +389,6 @@ test "markdown quote and list rows hold no zero-width characters that start thei
     };
 }
 
-// FXC-4053: when a quote's rail or a list's marker is wider than the row, it
-// wraps, and its text starts on a later row at the gutter. The blanks and
-// marks that start the text were found from the column after the whole
-// marker, past the row, so they kept a row of only blanks and a mark. They
-// go now with the row break, as they do where the marker fits.
 test "markdown rows after a quote rail or a list marker that wraps hold no row of only blanks and marks" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, without: []const u8 };
@@ -414,9 +398,8 @@ test "markdown rows after a quote rail or a list marker that wraps hold no row o
         .{ .text = "> > \t\u{200b} \u{301}abc", .without = "> > abc" },
         .{ .text = "> \t \u{301}abc", .without = "> abc" },
         .{ .text = "- \t \u{301}abc", .without = "- abc" },
-        // FXC-4136: a list in a quote. The wrap read the rail alone as the
-        // marker, so the bullet was the line's text, and the blanks and the
-        // mark after it kept a row of the rail, a blank, and the mark.
+        // A list in a quote: the marker is the rail and the bullet, so the
+        // blanks and the mark after the bullet keep no row of their own.
         .{ .text = "> - \t \u{301}abc", .without = "> - abc" },
         .{ .text = "> > - \t \u{301}abc", .without = "> > - abc" },
         .{ .text = "> 1. \t \u{301}abc", .without = "> 1. abc" },
@@ -439,11 +422,6 @@ test "markdown rows after a quote rail or a list marker that wraps hold no row o
     }
 }
 
-// From #5857's deep review (FXC-4188): when the marker wraps, the blanks and
-// marks that start its text go where that text starts, and a mark that only
-// a tab comes before goes with the tab (FXC-4024). Without that rule, as in
-// #5857's own tree, `\t\u0301abc` drew its mark on the gutter or on the tab's
-// blank cells and took a row of its own.
 test "markdown rows after a marker that wraps draw no mark that only a tab comes before" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, without: []const u8 };
@@ -457,11 +435,11 @@ test "markdown rows after a marker that wraps draw no mark that only a tab comes
         .{ .text = "- [ ] \t{mark}abc", .without = "- [ ] abc" },
         .{ .text = "- [x] \t{mark}abc", .without = "- [x] abc" },
         // A footnote's continuation line comes right after the definition;
-        // after a blank line, an indented line is a code block (FXC-4213).
+        // after a blank line, an indented line is a code block.
         .{ .text = "a[^1]\n\n[^1]: x\n  \t{mark}abc", .without = "a[^1]\n\n[^1]: x\n  abc" },
-        // FXC-4053's own row: a space after the tab.
+        // A space after the tab.
         .{ .text = "> > \t {mark}abc", .without = "> > abc" },
-        // A list in a quote (FXC-4136).
+        // A list in a quote.
         .{ .text = "> - \t{mark}abc", .without = "> - abc" },
         .{ .text = "> > - \t {mark}abc", .without = "> > - abc" },
     }) |case| for ([_][]const u8{ "\u{301}", "\u{200b}" }) |mark| {
@@ -491,9 +469,8 @@ test "markdown rows after a marker that wraps draw no mark that only a tab comes
     }
 }
 
-// From #5687's deep review (FXC-4045, B-1): a link whose text is only a
-// mark, after a space, opened again on the next row over the plain text
-// there, and no row closed it.
+// A link whose text is only a mark, after a space, does not open again on
+// the next row over the plain text there, where no row would close it.
 test "markdown rows open no link whose text is only a zero-width character" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{
@@ -509,10 +486,6 @@ test "markdown rows open no link whose text is only a zero-width character" {
     };
 }
 
-// From #5687's gate (FXC-4024, F2): a tab that starts a quote's or a list
-// item's text drew blank cells, and the mark after it stayed on them. The
-// tab draws no cell of the text's own, so the mark goes with it, and the
-// rows are those of the text without both.
 test "markdown quote and list rows drop a tab and the mark after it that start their text" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, without: []const u8 };
@@ -520,7 +493,7 @@ test "markdown quote and list rows drop a tab and the mark after it that start t
         .{ .text = "> > \t\u{301}abc", .without = "> > abc" },
         .{ .text = "> \t\u{301}abc", .without = "> abc" },
         .{ .text = "- \t\u{301}abc", .without = "- abc" },
-        // A list in a quote starts its text after the bullet (FXC-4136).
+        // A list in a quote starts its text after the bullet.
         .{ .text = "> - \t\u{301}abc", .without = "> - abc" },
         .{ .text = "> 1. \t\u{301}abc", .without = "> 1. abc" },
     }) |case| for (4..21) |cols_usize| {
@@ -564,7 +537,7 @@ test "markdown document rows each close the styles and links they open" {
 /// Whether the row `line` leaves bold or a link open at its end. Links are
 /// read by the one OSC 8 parser (R1.8): this read an opener with empty
 /// parameters as a close, a close with parameters as an opener, and an OSC 8
-/// with no second `;`, which is no link, as an opener (FXC-4214).
+/// with no second `;`, which is no link, as an opener.
 fn rowLeavesOpen(line: []const u8) struct { bold: bool, link: bool } {
     var bold = false;
     var link: ?[]const u8 = null;
@@ -618,9 +591,8 @@ test "markdown document frees its entries on allocation failure" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
 }
 
-// From #6570's deep review (FXC-4780): the Markdown went to the parser whole
-// after one count, so a key that came in while it parsed waited for all of
-// it (R2.1).
+// A key that comes in while the Markdown parses does not wait for all of it
+// (R2.1).
 test "a key that comes in while the Markdown parses stops the render before it parses the rest" {
     const testing_allocator = @import("../../core/shared/testing_allocator.zig");
     const test_alloc = std.testing.allocator;

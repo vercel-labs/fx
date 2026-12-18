@@ -1049,15 +1049,6 @@ pub fn gatewayBaseUrl() []const u8 {
     };
 }
 
-pub fn generationBaseUrl() []const u8 {
-    return std.mem.trimEnd(u8, gatewayBaseUrl(), "/");
-}
-
-pub fn isTrustedGenerationOrigin(origin: []const u8) bool {
-    return std.mem.eql(u8, origin, default_gateway_base_url) or
-        isLoopbackHttpUrl(origin);
-}
-
 /// Monotonic request-delivery evidence. It becomes possibly sent before the
 /// first body write so any later transport failure is treated as potentially billed.
 pub const DeliveryCertainty = agent_stream_provider.DeliveryCertainty;
@@ -13647,7 +13638,7 @@ test "credits GET returns a whole 200 body" {
     try std.testing.expectEqualStrings("{\"data\":[]}", fetched.body);
 }
 
-test "FXC-4281: credits GET reads an answer at its size cap, refuses one past it, and wipes both" {
+test "credits GET reads an answer at its size cap, refuses one past it, and wipes both" {
     const alloc = std.testing.allocator;
     const note = "{\"note\":\"SECRET_MARK\"}";
     inline for (.{ credits_response_max_bytes, credits_response_max_bytes + 1 }) |body_len| {

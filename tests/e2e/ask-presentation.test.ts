@@ -726,7 +726,7 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
-  // A URL inside the query or fragment shows by the same rule, so its user info stays hidden (FXC-3349).
+  // A URL inside the query or fragment shows by the same rule, so its user info stays hidden.
   test("a FX_GATEWAY_BASE_URL warning hides the user info of a URL inside its query or fragment", async () => {
     const root = createRoot();
     const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
@@ -752,7 +752,7 @@ describe("fx ask presentation", () => {
   }, TIMEOUT);
 
   // A host that holds a `;`, a credential `;` parameter in a nested path, and nested user info that holds a `&`
-  // never show their secret (FXC-3429).
+  // never show their secret.
   test("a FX_GATEWAY_BASE_URL warning hides a URL joined to the next one by `;`, and nested user info that holds a `&`", async () => {
     const cases = [
       { value: "https://example.com/v1?a=https://a.com;token=tok_test_WREG1", shown: "https://example.com/v1?a=[redacted]" },
@@ -761,7 +761,7 @@ describe("fx ask presentation", () => {
       { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "https://example.com/v1?next=https://[redacted]@other.com/x" },
       { value: "https://a.com;b=https://user:tok_test_WADV3@b.com/y", shown: "[redacted URL]" },
       // A host that holds a byte no host name holds, a path that starts with `//` after an empty port or a port, a
-      // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret (FXC-3553).
+      // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret.
       { value: "https://a.com}https://user:tok_test_BYP1@b.com/y", shown: "[redacted URL]" },
       { value: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/p?a=[redacted]" },
       { value: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/p?a=[redacted]" },
@@ -778,7 +778,7 @@ describe("fx ask presentation", () => {
       { value: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/p#[redacted]" },
       { value: "https://a.com:443//user:tok_test_WRP1@b.com/y", shown: "https://a.com:443/[redacted]" },
       // Nested user info that a `&` cuts runs past a `/` or `?` to an `@` in the fragment, or past an earlier `@` to
-      // the last one (FXC-3596).
+      // the last one.
       { value: "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
       { value: "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
       { value: "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
@@ -1400,9 +1400,8 @@ describe("fx ask presentation", () => {
     TIMEOUT,
   );
 
-  // `fx ask` has no footer and no row minimum. Its layout once took the
-  // footer's rows from `rows - 3`, so at 1 or 2 rows fx stopped with an
-  // integer overflow before it asked (#5378's review).
+  // `fx ask` has no footer and no row minimum, so at 1 or 2 rows it takes
+  // no footer rows from `rows - 3` and asks with no integer overflow.
   for (const rows of [1, 2]) {
     test.skipIf(!tmuxAvailable())(
       `fx ask in a terminal of ${rows} ${rows === 1 ? "row" : "rows"} answers and ends with 0`,
@@ -1613,7 +1612,7 @@ describe("fx ask presentation", () => {
       // Each group's only call is its header, and the failed read is marked.
       // These rows came before the resize, and the reply after it starts on
       // the window's bottom row, so they can be above the screen now: each
-      // shows once in the scrollback (FXC-3849).
+      // shows once in the scrollback.
       const once = (text: string) => scrollback.split(text).length - 1;
       expect(once("● Reading fixture.txt")).toBe(1);
       expect(once("Between groups.")).toBe(1);
@@ -1796,7 +1795,7 @@ describe("fx ask presentation", () => {
       const gateway = startFakeGateway([() => held.response]);
       gateways.push(gateway);
       // The terminal's own `^C` echo lands at the cursor, in a cell fx thinks
-      // is blank, and stays there (FXC-2858). This test is about fx's rows, so
+      // is blank, and stays there. This test is about fx's rows, so
       // the terminal does not echo the key.
       const fx = [FX_BIN, "ask", "--auto", "--no-save", "Cancel mid line."].map(shellQuote).join(" ");
       const session = await TmuxSession.create({
@@ -2988,7 +2987,7 @@ describe("fx ask presentation", () => {
   // A window resize while fx ask writes: the terminal moves the rows it
   // already has, so fx ask must not paint them again at the old row numbers.
   // It keeps every finished row as the terminal moved it and goes on below
-  // the last one at the new size, and never clears the screen (FXC-3849).
+  // the last one at the new size, and never clears the screen.
   const resizeRow = (part: string, n: number) => `${part}${n}_ROW ${"word ".repeat(10).trimEnd()}`;
   const resizeRows = (part: string, count: number) =>
     Array.from({ length: count }, (_, n) => resizeRow(part, n)).join("\n\n") + "\n\n";
@@ -3125,11 +3124,10 @@ describe("fx ask presentation", () => {
     TIMEOUT * 2,
   );
 
-  // From #4644's deep review: a reply with a letter that carries more marks
-  // than the terminal engine keeps for one cell ended a TTY `fx ask` with
-  // "combining pool capacity exceeded", and the TUI after it on a resize. The
-  // grids that read the transcript's own bytes drop such marks now, as a
-  // terminal does.
+  // A reply with a letter that carries more marks than the terminal engine
+  // keeps for one cell never ends a TTY `fx ask` with "combining pool
+  // capacity exceeded", nor the TUI after it on a resize. The grids that read
+  // the transcript's own bytes drop such marks, as a terminal does.
   test.skipIf(!tmuxAvailable())(
     "a TTY reply with more marks on a letter than the engine keeps answers",
     async () => {
@@ -3538,8 +3536,8 @@ describe("fx ask presentation", () => {
       expect(review).not.toContain("acme-playground");
 
       await session.sendText("1");
-      // The reply starts at the screen's top after the form's prompt
-      // (FXC-3850), so the line tmux writes for a dead pane can scroll it
+      // The reply starts at the screen's top after the form's prompt,
+      // so the line tmux writes for a dead pane can scroll it
       // into the scrollback before a look at the screen finds it.
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
       expect(await session.captureFullScrollback()).toContain("Team saved.");
@@ -3598,8 +3596,8 @@ describe("fx ask presentation", () => {
       expect(review).toMatch(/^- Team: Decline \(c\)$/m);
 
       await session.sendText("1");
-      // The reply starts at the screen's top after the form's prompt
-      // (FXC-3850), so the line tmux writes for a dead pane can scroll it
+      // The reply starts at the screen's top after the form's prompt,
+      // so the line tmux writes for a dead pane can scroll it
       // into the scrollback before a look at the screen finds it.
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
       expect(await session.captureFullScrollback()).toContain("Team saved.");
@@ -3650,8 +3648,8 @@ describe("fx ask presentation", () => {
       expect(review).not.toContain("- Team: Beta");
 
       await session.sendText("1");
-      // The reply starts at the screen's top after the form's prompt
-      // (FXC-3850), so the line tmux writes for a dead pane can scroll it
+      // The reply starts at the screen's top after the form's prompt,
+      // so the line tmux writes for a dead pane can scroll it
       // into the scrollback before a look at the screen finds it.
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
       expect(await session.captureFullScrollback()).toContain("Team saved.");
@@ -3767,8 +3765,8 @@ describe("fx ask presentation", () => {
       await session.sendText("local-value");
       await session.waitForText("Current values:", MCP_TIMEOUT);
       await session.sendText("1");
-      // The reply starts at the screen's top after the form's prompt
-      // (FXC-3850), so the line tmux writes for a dead pane can scroll it
+      // The reply starts at the screen's top after the form's prompt,
+      // so the line tmux writes for a dead pane can scroll it
       // into the scrollback before a look at the screen finds it.
       await session.waitForText("__FX_EXIT_0__", MCP_TIMEOUT);
 
@@ -4205,15 +4203,15 @@ describe("fx ask web_fetch URLs", () => {
     { id: "fetch_bracket", url: "https://[user:tok_test_A5]foo?x=@host/", shown: "[redacted URL]" },
     { id: "fetch_plain", url: "https://example.com/docs?q=zig", shown: "https://example.com/docs?q=zig" },
     { id: "fetch_user_query", url: "https://user:tok_test_123@example.com/p?q=zig", shown: "https://[redacted]@example.com/p?q=zig" },
-    // A URL inside a query or fragment value shows by the same rule (FXC-3349).
+    // A URL inside a query or fragment value shows by the same rule.
     { id: "fetch_nest_https", url: "https://example.com/p?next=https://user:tok_test_A6@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
     { id: "fetch_nest_frag", url: "https://example.com/p#http://user:tok_test_A7@other.com/x", shown: "https://example.com/p#http://[redacted]@other.com/x" },
     { id: "fetch_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_A8@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
-    // A url that is not a string shows none of it, and its error names no URL (FXC-3432).
+    // A url that is not a string shows none of it, and its error names no URL.
     { id: "fetch_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: "[redacted URL]", errorNamesUrl: false },
     { id: "fetch_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: "[redacted URL]", errorNamesUrl: false },
     // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds a
-    // `&` never show their secret (FXC-3429).
+    // `&` never show their secret.
     { id: "fetch_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
     { id: "fetch_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/x;token=[redacted]" },
     { id: "fetch_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/p?a=[redacted]" },
@@ -4224,7 +4222,7 @@ describe("fx ask web_fetch URLs", () => {
     { id: "fetch_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
     { id: "fetch_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: "[redacted URL]" },
     // A host that holds a byte no host name holds, a path that starts with `//` after an empty port or a port, a
-    // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret (FXC-3553).
+    // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret.
     { id: "fetch_byp1", url: "https://a.com}https://user:tok_test_BYP1@b.com/y", shown: "[redacted URL]" },
     { id: "fetch_byp2", url: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/p?a=[redacted]" },
     { id: "fetch_byp3", url: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/p?a=[redacted]" },
@@ -4240,7 +4238,7 @@ describe("fx ask web_fetch URLs", () => {
     { id: "fetch_byp13", url: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=https://a.com/x%3Btoken=[redacted]" },
     { id: "fetch_byp14", url: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/p#[redacted]" },
     { id: "fetch_rp1", url: "https://example.com:443//user:tok_test_RP1@b.com/y", shown: "https://example.com:443/[redacted]" },
-    // Nested user info that a `&` cuts runs to an `@` in the fragment, or to the last `@` (FXC-3596).
+    // Nested user info that a `&` cuts runs to an `@` in the fragment, or to the last `@`.
     { id: "c_leak_frag_at", url: "https://example.com/p?next=https://user:1234&a/b&tok_test_WF_LEAK1#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
     { id: "c_leak_two_at", url: "https://example.com/p?next=https://user:1234&a@/b&tok_test_WF_LEAK2@other.com/x", shown: "https://example.com/p?next=[redacted]" },
   ];
@@ -4251,7 +4249,7 @@ describe("fx ask web_fetch URLs", () => {
         ...calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "web_fetch", input: { url: call.url } })),
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
       ]),
-      fakeGatewayFinalText("FXC3024_ASK_DONE\n"),
+      fakeGatewayFinalText("TST3024_ASK_DONE\n"),
     ]);
   }
 
@@ -4291,7 +4289,7 @@ describe("fx ask web_fetch URLs", () => {
   }, TIMEOUT * 2);
 
   // A key that a cut marker (`...` or `…`) ends, or that a terminal escape sequence styles, shows masked as a whole
-  // key does, in a fetch's URL and in a tool's arguments (vercel-labs/fx#6588).
+  // key does, in a fetch's URL and in a tool's arguments.
   const cutShortCalls = [
     { id: "cut_path", toolName: "web_fetch", input: { url: "https://example.com/hooks/ghp_SplitSecret123456..." } },
     { id: "cut_query", toolName: "web_fetch", input: { url: "https://example.com/p?x=sk-proj-abc\u2026" } },
@@ -4357,8 +4355,8 @@ describe("fx ask web_fetch URLs", () => {
     }
   }, TIMEOUT * 2);
 
-  // A toolbox run of web_fetch shows its URL as a direct fetch's, whether toolbox carries the run or refuses it
-  // (FXC-4706): a field toolbox does not take, a URL outside `arguments`, spaces around the run's name, which
+  // A toolbox run of web_fetch shows its URL as a direct fetch's, whether toolbox carries the run or refuses it:
+  // a field toolbox does not take, a URL outside `arguments`, spaces around the run's name, which
   // toolbox keeps, and a run of toolbox that carries the fetch.
   const httpUrl = "http://alice:hunter2@example.com/a";
   const toolboxRuns = [
@@ -4378,7 +4376,7 @@ describe("fx ask web_fetch URLs", () => {
           ...toolboxRuns.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "toolbox", input: call.input })),
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
-        fakeGatewayFinalText("FXC4706_ASK_DONE\n"),
+        fakeGatewayFinalText("TST4706_ASK_DONE\n"),
       ]);
       gateways.push(gateway);
       const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the page."], {
@@ -4408,7 +4406,7 @@ describe("fx ask web_fetch URLs", () => {
   }, TIMEOUT * 2);
 
   // A toolbox run of toolbox whose arguments text no reader can tell a run in shows none of it, and a URL's
-  // credentials hide whatever the case of its scheme (FXC-4944). Each secret here is one `maskSecrets` alone misses.
+  // credentials hide whatever the case of its scheme. Each secret here is one `maskSecrets` alone misses.
   const unreadRuns = [
     { id: "run_text_escaped", input: { run: "toolbox", arguments: '{"run":"web_fetch","arguments":{"url":"https:\\/\\/alice:tok_test_U1@example.com\\/a"}' } },
     { id: "run_text_user", input: { run: "toolbox", arguments: '{"run":"web_fetch","arguments":{"url":"https://tok_test_U2@example.com/a"}' } },
@@ -4425,7 +4423,7 @@ describe("fx ask web_fetch URLs", () => {
           ...[...unreadRuns, upperRun].map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "toolbox", input: call.input })),
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
-        fakeGatewayFinalText("FXC4944_ASK_DONE\n"),
+        fakeGatewayFinalText("TST4944_ASK_DONE\n"),
       ]);
       gateways.push(gateway);
       const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the page."], {
@@ -4454,7 +4452,7 @@ describe("fx ask web_fetch URLs", () => {
     "a trace report keeps no URL of a toolbox run of web_fetch that toolbox refuses, as of a web_fetch call",
     async () => {
       const root = createRoot();
-      // `note` is a field toolbox refuses, so the run never reaches the network (FXC-4944).
+      // `note` is a field toolbox refuses, so the run never reaches the network.
       const input = { run: "web_fetch", arguments: { url: "https://TRACE_USERONLY@secret-trace-domain.example.com/private" }, note: 1 };
       const gateway = startFakeGateway([
         fakeGatewaySse([
@@ -4495,7 +4493,7 @@ describe("fx ask web_fetch URLs", () => {
 // terminal did not take and sends it once the terminal takes bytes again,
 // with the TUI's one writer (`src/ui/transcript/io.zig` OwedBytes;
 // `tests/tla/flow_ledger/OwedQueue.tla` OwedDrains), instead of ending with
-// "frame commit failed" (FXC-3846).
+// "frame commit failed".
 describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () => {
   const ROWS = 4000;
   const ROW = /busy-row-(\d{5}) x{40}/;
@@ -4719,7 +4717,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     try {
       // fx ask starts on a terminal that reads, so its startup probe gets
       // its answers before the stop. Answers that come only after the probe
-      // gave up have a test of their own below (FXC-4035).
+      // gave up have a test of their own below.
       writeFileSync(ask.files.go, "");
       reply.send(rowChunks(1, 20)[0]!);
       expect(await waitForCondition(() => /\[frame_commit\] wire_frame /.test(ask.trace()), TIMEOUT)).toBe(true);
@@ -4749,7 +4747,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
 
   // A resize after a stopped terminal read again the frame it had cut: fx
   // ask sends what it owes first, and the next frame splits at the last
-  // finished row at the new size (FXC-3849). A terminal that resizes before
+  // finished row at the new size. A terminal that resizes before
   // it reads a frame already in flight still lands that frame's rows at the
   // old row numbers, which no choice of fx's can undo; only frames that
   // never draw finished rows at fixed rows would.
@@ -4791,8 +4789,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
 
   test("answers to fx ask's startup probe that come after it gave up are not echoed into its output or left for the shell", async () => {
     // The terminal is stopped before fx ask starts, so the probe gives up
-    // before any answer comes, and the terminal answers once it reads again
-    // (FXC-4035).
+    // before any answer comes, and the terminal answers once it reads again.
     const ask = await waitingOnStoppedTerminal({ readLeftover: true });
     process.kill(ask.serverPid, "SIGCONT");
     const exit = await waitForFileState(ask.files.exit, (state) => state !== null && state.trim() !== "", {
@@ -4808,7 +4805,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     expect(scrollback).not.toMatch(/\[\?[0-9;]*c|\[[0-9]+;[0-9]+R|\]11;rgb/);
     expect(rowsShown(scrollback)).toEqual(Array.from({ length: ROWS }, (_, i) => i + 1));
     // The shell reads none of the answers. Keys typed around them have
-    // tests of their own below (vercel-labs/fx/141).
+    // tests of their own below.
     expect(LEFTOVER.exec(scrollback)?.[1]).toBe("");
     // fx ask held the quiet mode for the answers and read them at its end.
     expect(ask.trace()).toContain("[ask] late probe answers owed");
@@ -4946,7 +4943,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
   /// Ctrl+Z stops fx ask while its stopped terminal took only the reply's
   /// first `before` rows, and `fg` continues it once the terminal reads
   /// again: every row of the reply must show once, in order, and fx ask
-  /// exits 0 (FXC-3850). With `fill`, the terminal takes no byte after
+  /// exits 0. With `fill`, the terminal takes no byte after
   /// those rows.
   async function ctrlZWhileOwed(options: { rows: number; height: number; before: number; fill: boolean }) {
     const ask = await startBusyAsk({ jobControl: true, held: true, rows: options.rows, height: options.height });
@@ -5044,7 +5041,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
   }, TIMEOUT * 4);
 });
 
-// fx ask on a terminal this test plays (vercel-labs/fx/141). The late probe
+// fx ask on a terminal this test plays. The late probe
 // answers are taken only as whole deliveries of owed replies, so a reply
 // forged inside pasted text never leaves the paste's tail for a prompt, and
 // a paste never approves by itself.
@@ -5191,7 +5188,7 @@ describe("fx ask's late probe answers and pasted text", () => {
   // A resize splits fx ask's live area without a question to the terminal,
   // so it reads no input: a paste that started before it keeps its start
   // marker for the paste guard, and a "y" in the paste's late rest answers
-  // no question (vercel-labs/fx/246, FXC-3849).
+  // no question.
   test("a paste that starts before a resize and ends after the approval prompt shows approves nothing", async () => {
     const ask = await startOnTestTerminal();
     await answerProbe(ask.pty);
@@ -5214,7 +5211,7 @@ describe("fx ask's late probe answers and pasted text", () => {
   const OPEN_LINE_NOTICE = "Waiting for the end of a line before fx exits. Press Enter to go on.";
 
   /// A paste's end marker may be forged, so fx ask reads the line after the
-  /// last one it read to its end before it exits (vercel-labs/fx/250): waits
+  /// last one it read to its end before it exits: waits
   /// until fx says so, then presses Enter.
   async function pressEnterAtLineWait(pty: PtySession) {
     expect(await pty.waitForOutput((output) => output.includes(OPEN_LINE_NOTICE), TIMEOUT)).toBe(true);
@@ -5307,8 +5304,8 @@ describe("fx ask's late probe answers and pasted text", () => {
   test("a cursor answer behind a late background reply and a long device attributes reply still reaches the probe, so no answer stays owed and keys reach the shell", async () => {
     const ask = await startOnTestTerminal({ replyOnly: true });
     expect(await ask.pty.waitForOutput((output) => output.includes("\x1b[6n"), TIMEOUT)).toBe(true);
-    // 25 and 39 bytes: together they filled the probe's old 64-byte buffer,
-    // so the answer behind them was cut (vercel-labs/fx#5870 review F2).
+    // 25 and 39 bytes: together they fill a 64-byte buffer, so a probe with
+    // such a fixed buffer would cut the answer behind them.
     const background = "\x1b]11;rgb:0000/0000/0000\x1b\\";
     const attributes = "\x1b[?64;1;2;4;6;9;15;16;17;18;21;22;28;9c";
     expect(background.length + attributes.length).toBe(64);
@@ -5325,7 +5322,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     const ask = await startOnTestTerminal({ replyOnly: true });
     expect(await ask.pty.waitForOutput((output) => output.includes("\x1b[6n"), TIMEOUT)).toBe(true);
     // More bytes than the probe ever held in a fixed buffer: it keeps only
-    // the escape it reads now (vercel-labs/fx#5870 review F2).
+    // the escape it reads now.
     ask.pty.write(`${"x".repeat(1024)}\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c\x1b[1;1R`);
     expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
     ask.pty.write("zq");
@@ -5409,7 +5406,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     const ask = await startOnTestTerminal();
     await answerProbe(ask.pty);
     expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
-    // Made before the person saw the prompt (vercel-labs/fx/160).
+    // Made before the person saw the prompt.
     paste(ask.pty, "y\r");
     ask.release();
     expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]") || ask.pty.exited() !== null, TIMEOUT)).toBe(true);
@@ -5422,7 +5419,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     const ask = await startOnTestTerminal({ mcp: true, firstChoice: true });
     await answerProbe(ask.pty);
     expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
-    // Typed before the person saw the question (vercel-labs/fx/160).
+    // Typed before the person saw the question.
     ask.pty.write("1\r");
     ask.release();
     expect(await ask.pty.waitForOutput((output) => output.includes("Choose a number or enter a value:"), MCP_TIMEOUT)).toBe(true);
@@ -5473,7 +5470,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(await pty.waitForOutput(() => prompts() >= 1, TIMEOUT)).toBe(true);
     await pty.waitForOutput((output) => pasteModeOn(output), 5_000);
     // The paste's first line, then a pause in transit longer than any quiet
-    // timer, then its "y" line and its end (vercel-labs/fx/166).
+    // timer, then its "y" line and its end.
     pty.write("\x1b[200~no\r");
     await Bun.sleep(600);
     pty.write("y\r\x1b[201~");
@@ -5536,8 +5533,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
     // The terminal's start marker, a forged end marker in the pasted text,
     // about 92 KB of padded "y" lines, and the real end marker: the rest
-    // after the forged marker is still arriving when the prompt shows
-    // (vercel-labs/fx/175).
+    // after the forged marker is still arriving when the prompt shows.
     ask.pty.write(`\x1b[200~\x1b[201~${`${" ".repeat(15)}y\r`.repeat(5_400)}\x1b[201~`);
     ask.release();
     expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]") || ask.pty.exited() !== null, TIMEOUT)).toBe(true);
@@ -5550,8 +5546,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     const ask = await startOnTestTerminal();
     await probeGaveUp(ask.trace);
     // About 24 KB: more than one bounded read of the late answers takes, so
-    // its rest is still unread when the prompt shows (vercel-labs/fx#5870
-    // review B2, and the ship gate's repro of a bound without this rule).
+    // its rest is still unread when the prompt shows.
     // Each line is spaces, then "y": a line the read's bound cuts still
     // reads as "y", so only the rule stops it.
     paste(ask.pty, `\x1b[1;1R${`${" ".repeat(15)}y\r`.repeat(1_412)}`);
@@ -5587,7 +5582,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     await probeGaveUp(ask.trace);
     // The paste waits whole, with its end marker, when fx ask ends: the read
     // of the late answers at the end takes its start marker and stops at its
-    // bound (vercel-labs/fx/188).
+    // bound.
     ask.pty.write(`\x1b[200~${SHELL_LINES}\x1b[201~`);
     ask.release();
     await pressEnterAtLineWait(ask.pty);
@@ -5658,8 +5653,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     ptys.push(pty);
     expect(await pty.waitForOutput((output) => pasteModeOn(output), TIMEOUT)).toBe(true);
     // The terminal's start marker, then pasted text that holds an end
-    // marker of its own, and the paste pauses in transit right after it
-    // (vercel-labs/fx/187).
+    // marker of its own, and the paste pauses in transit right after it.
     pty.write("\x1b[200~no thanks\x1b[201~");
     release();
     expect(await pty.waitForOutput((output) => output.includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
@@ -5722,8 +5716,7 @@ describe("fx ask's late probe answers and pasted text", () => {
       ask.release();
       expect(await ask.pty.waitForOutput(() => ask.prompts() >= 1, TIMEOUT)).toBe(true);
       // The first line, start marker included, is as long as the prompt's
-      // read buffer or longer, so the read cuts it (vercel-labs/fx#6281
-      // review B1, vercel-labs/fx#5971 review B1).
+      // read buffer or longer, so the read cuts it.
       ask.pty.write(`\x1b[200~${"a".repeat(length - 6)}\r`);
       expect(await ask.pty.waitForOutput(() => ask.prompts() >= 2 || ask.pty.exited() !== null, TIMEOUT)).toBe(true);
       // The same paste's next line and its end.
@@ -5738,7 +5731,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     const ask = await startOnTestTerminal();
     expect(await ask.pty.waitForOutput((output) => output.includes("\x1b[6n"), TIMEOUT)).toBe(true);
     // The paste starts while the probe waits for its answers, and the
-    // answers come after it (vercel-labs/fx#6281 review B2a).
+    // answers come after it.
     ask.pty.write("\x1b[200~no thanks\r");
     ask.pty.write(lateAnswers(ask.pty.output()));
     ask.release();
@@ -5753,7 +5746,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     const ask = await startOnTestTerminal({ replyOnly: true });
     expect(await ask.pty.waitForOutput((output) => output.includes("\x1b[6n"), TIMEOUT)).toBe(true);
     // The pasted text holds an end marker and the probe's answers, so the
-    // probe ends inside the paste, before its next line (vercel-labs/fx/240).
+    // probe ends inside the paste, before its next line.
     ask.pty.write(`\x1b[200~no thanks\x1b[201~${lateAnswers(ask.pty.output())}echo PWNED-probe\r\x1b[201~`);
     ask.release();
     await pressEnterAtLineWait(ask.pty);
@@ -5770,7 +5763,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     const probesBefore = probes();
     ask.pty.write("n\r");
     // The presentation asks for the cursor again once the prompt ended; the
-    // paste starts while that probe reads (vercel-labs/fx#6281 review B2b).
+    // paste starts while that probe reads.
     expect(await ask.pty.waitForOutput(() => probes() > probesBefore, TIMEOUT)).toBe(true);
     ask.pty.write("\x1b[200~no thanks\r");
     ask.pty.write("\x1b[1;1R");
@@ -5784,8 +5777,7 @@ describe("fx ask's late probe answers and pasted text", () => {
   test("with no presentation, Ctrl+Z turns bracketed paste mode off and the resume on again", async () => {
     const ask = await startForApprovals({ approvals: 1, presentation: false });
     expect(await ask.pty.waitForOutput((output) => pasteModeOn(output), TIMEOUT)).toBe(true);
-    // Checked by what fx writes after each signal (vercel-labs/fx#6281
-    // review B4, vercel-labs/fx#5971 review B2).
+    // Checked by what fx writes after each signal.
     const count = (needle: string) => ask.pty.output().split(needle).length - 1;
     const offBefore = count("\x1b[?2004l");
     const onBefore = count("\x1b[?2004h");

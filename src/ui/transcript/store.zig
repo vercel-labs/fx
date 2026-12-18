@@ -2301,13 +2301,6 @@ test "entry prefix identity rejects retention and lifecycle reposition" {
     try std.testing.expect(!entryIdsPreservePrefix(&previous, &repositioned));
 }
 
-fn cloneEntries(
-    alloc: Allocator,
-    source: []const TranscriptEntry,
-) !std.ArrayList(TranscriptEntry) {
-    return cloneEntriesCompacting(alloc, source, null);
-}
-
 /// Entries `cloneEntriesCompacting` copied, in tests.
 pub threadlocal var entries_cloned_for_test: usize = 0;
 
@@ -4040,8 +4033,8 @@ fn checkRewritePublicationContinuation(command: bool, retire: bool) !void {
 }
 
 test "a rebase leaves a live group open when the reply that closes it was never painted" {
-    // #6838's deep review: the retained copy kept the source's shown-tail
-    // count, so it projected the reply it does not hold and closed the group.
+    // The retained copy does not keep the source's shown-tail count, so it
+    // never projects the reply it does not hold or closes the group.
     const alloc = std.testing.allocator;
     var runtime = try liveGroupRuntimeForRebase(alloc);
     defer runtime.deinit(alloc);
@@ -4155,9 +4148,8 @@ pub fn settleTranscriptPublication(self: anytype, alloc: Allocator, checkpoint: 
 }
 
 test "a turn's summary after a question's resolution line is a finalized publication entry" {
-    // #6215's deep review: the resolution line's replaceable state stayed on
-    // after the summary, so the summary counted as the replace's own line
-    // and was never a finalized publication entry.
+    // The resolution line's replaceable state ends before the summary, so the
+    // summary never counts as the replace's own line.
     const Runtime = @import("runtime.zig").TranscriptRuntime;
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
@@ -5058,8 +5050,8 @@ fn expectFailedCappedAppendKeepsState(before: []const u8, text: []const u8, cap:
 }
 
 test "appendCappedWithinCapacity that fails an allocation leaves the list and the replaceable line as they were" {
-    // #6343's deep review: both of its trimming branches changed the list
-    // and the replaceable line before the append that can fail.
+    // Both of its trimming branches change the list and the replaceable line
+    // only after the append that can fail.
     // The trim branch: the cut would take the first line, before the line's start.
     try expectFailedCappedAppendKeepsState("one\ntwo\n", "three\n", 12, 4);
     // The oversized branch: the text alone is over the cap, and its kept
@@ -5131,8 +5123,7 @@ fn appendRowInPlace(runtime: *FloorTestRuntime, owner: Allocator, alloc: Allocat
 }
 
 test "an in-place write that fails an allocation leaves the dirty floor as it was" {
-    // #6369's deep review: these writes noted their change before the steps
-    // that can fail, and their rollback did not take the note back.
+    // These writes note their change only after the steps that can fail.
     try expectFailedWriteKeepsFloor(updateFirstRow);
     try expectFailedWriteKeepsFloor(replaceFirstStatus);
     try expectFailedWriteKeepsFloor(appendRowInPlace);
@@ -5151,8 +5142,8 @@ fn initReplyWithNoSpareRoom(runtime: *FloorTestRuntime, alloc: Allocator) !*Assi
 }
 
 test "a streamed chunk that fails an allocation leaves the reply and the dirty floor as they were" {
-    // #6413's deep review: the chunk noted its reply as changed before the
-    // reservations that can fail.
+    // The chunk notes its reply as changed only after the reservations that
+    // can fail.
     const alloc = testing_allocator.no_resize;
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
@@ -5174,8 +5165,8 @@ test "a streamed chunk that fails an allocation leaves the reply and the dirty f
 }
 
 test "a frozen tail's text that fails an allocation leaves the reply, the dirty floor, and the byte count as they were" {
-    // #6413's deep review: the freeze counted the text and noted the reply
-    // as changed before the append that can fail.
+    // The freeze counts the text and notes the reply as changed only after
+    // the append that can fail.
     const alloc = testing_allocator.no_resize;
     var runtime = FloorTestRuntime{ .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
     defer runtime.deinit(alloc);
@@ -5194,8 +5185,8 @@ test "a frozen tail's text that fails an allocation leaves the reply, the dirty 
 }
 
 test "a frozen tail's text never joins a reply hidden from the inline transcript" {
-    // #6571's deep review: the freeze added the text to any trailing reply,
-    // also one a display clear hid, so the text never showed.
+    // The freeze never adds the text to a trailing reply that a display clear
+    // hid, where the text would never show.
     const alloc = std.testing.allocator;
     var runtime = FloorTestRuntime{ .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
     defer runtime.deinit(alloc);

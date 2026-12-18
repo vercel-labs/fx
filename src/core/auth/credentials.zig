@@ -882,6 +882,9 @@ pub fn savedCredentialMayExist(
     provider: model_provider.ProviderId,
     preferred: ?Source,
 ) bool {
+    // Every Gateway source loads the endpoint's key file first (`loadSource`),
+    // and an unusable setting must reach the read to say why.
+    if (provider == .gateway and gateway_endpoint.isSet()) return true;
     const sources: []const Source = switch (provider) {
         .gateway => if (effectivePreferred(.gateway, preferred)) |source| &.{source} else &.{ .fx_login, .stored_key },
         .google => if (effectivePreferred(.google, preferred)) |source| &.{source} else &.{ .google_subscription, .gemini_api_key },
@@ -937,6 +940,32 @@ test "a saved credential may exist unless each source the read tries is missing"
     try std.testing.expect(savedCredentialMayExist(host.unavailable_secret_store, .google, null));
     try std.testing.expect(savedCredentialMayExist(host.unavailable_secret_store, .google, .google_subscription));
     try std.testing.expect(!savedCredentialMayExist(host.unavailable_secret_store, .google, .gemini_api_key));
+}
+
+test "a gateway endpoint is a saved Gateway credential when nothing else is saved" {
+    const Missing = struct {
+        fn presence(_: ?*anyopaque) host.SecretStorePresence {
+            return .missing;
+        }
+    };
+    var store = host.unavailable_secret_store;
+    store.presence_fn = Missing.presence;
+    var home: @import("stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(std.testing.allocator);
+    defer home.deinit();
+    try std.testing.expect(!savedCredentialMayExist(store, .gateway, null));
+
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    try std.testing.expect(savedCredentialMayExist(store, .gateway, null));
+    try std.testing.expect(savedCredentialMayExist(store, .gateway, .fx_login));
+    try std.testing.expect(savedCredentialMayExist(store, .gateway, .stored_key));
+    try std.testing.expect(savedCredentialMayExist(store, .gateway, .chatgpt_subscription));
+    // The read names why a setting cannot be used, so it still runs.
+    gateway_endpoint.test_setting = .{ .unusable = error.GatewayEndpointKeyFileInsecure };
+    try std.testing.expect(savedCredentialMayExist(store, .gateway, null));
+    // The setting moves only the Gateway.
+    try std.testing.expect(!savedCredentialMayExist(store, .google, .google_subscription));
 }
 
 /// Shared admission for reading a saved OAuth credential.

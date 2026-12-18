@@ -434,7 +434,7 @@ fn openWrittenTestFile(dir: std.Io.Dir, name: []const u8, bytes: []const u8) !st
     return dir.openFile(std.testing.io, name, .{});
 }
 
-test "FXC-2444: readBoundedRecord reads a Linux /proc file that reports size 0" {
+test "readBoundedRecord reads a Linux /proc file that reports size 0" {
     if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/proc/self/status", .{});
     defer file.close(std.testing.io);
@@ -443,7 +443,7 @@ test "FXC-2444: readBoundedRecord reads a Linux /proc file that reports size 0" 
     try std.testing.expect(std.mem.startsWith(u8, bytes, "Name:"));
 }
 
-test "FXC-2444: readBoundedRecord accepts exactly max_record_bytes and rejects one more" {
+test "readBoundedRecord accepts exactly max_record_bytes and rejects one more" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const exact = try std.testing.allocator.alloc(u8, max_record_bytes);
@@ -466,7 +466,7 @@ test "FXC-2444: readBoundedRecord accepts exactly max_record_bytes and rejects o
     );
 }
 
-test "FXC-2444: readBoundedManifest reads a Linux /proc file that reports size 0" {
+test "readBoundedManifest reads a Linux /proc file that reports size 0" {
     if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/proc/self/status", .{});
     defer file.close(std.testing.io);

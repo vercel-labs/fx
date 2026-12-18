@@ -270,7 +270,11 @@ pub const HookNotice = struct {
 pub const CurrentSelection = struct {
     provider: model_provider.ProviderId,
     model: []u8,
+    /// Null: the request keeps the effort and speed it started with.
+    settings: ?PickedSettings = null,
 };
+
+pub const PickedSettings = worker_runtime.PickedSettings;
 
 pub const MissingModelWaitInput = worker_runtime.MissingModelWaitInput;
 

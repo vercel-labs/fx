@@ -3127,6 +3127,132 @@ test "processQueuedPrompt routes images natively whenever the catalog lists visi
     }
 }
 
+test "a model picked for a refused request routes the turn's image by the picked model's support" {
+    const alloc = std.testing.allocator;
+    const Direction = enum { vision_to_plain, plain_to_vision, plain_to_unlisted_vision, vision_to_plain_without_tool };
+    const not_found: FakeCompletion = .{
+        .status = .not_found,
+        .err_body = "{\"error\":{\"message\":\"Model 'refused' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+    };
+    // A vision model reads the image on its first request and calls a tool;
+    // its next request is the one refused, so no new image rides on it.
+    const read_calls = [_]ToolCall{toolCall("call_read_once", "read_file", "{\"path\":\"README.md\"}")};
+    const read_file_tools = [_]tool_dispatch.Tool{builtin_tools.read_file};
+    const vision_calls = [_]ToolCall{toolCall("call_pick_vision", "vision", "{\"image_ids\":[1],\"focus\":\"inspect\"}")};
+    const vision_reply = "{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"text route evidence\",\"visible_text\":[],\"details\":[]}]}";
+    const vision: model_capabilities.Capabilities = .{ .image_input_support = .native, .supports_vision = true };
+    const plain: model_capabilities.Capabilities = .{ .image_input_support = .non_native };
+    for ([_]runtime_config.TurnOrigin{ .root, .subagent }) |origin| {
+        for (std.enums.values(Direction)) |direction| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const image_path = try writeTestImagePath(alloc, &tmp);
+            defer alloc.free(image_path);
+            const image = try testCapturedImage(alloc, &tmp, image_path, 1);
+            defer types.freeImageAttachment(alloc, image);
+            var images = [_]types.ImageAttachment{image};
+            const refused, const refused_caps, const picked, const picked_caps = switch (direction) {
+                .vision_to_plain, .vision_to_plain_without_tool => .{ "test/refused-vision", vision, "test/picked-plain", plain },
+                .plain_to_vision, .plain_to_unlisted_vision => .{ "test/refused-plain", plain, "test/picked-vision", vision },
+            };
+            const capability_overrides = [_]ModelCapabilityOverride{
+                .{ .model = refused, .capabilities = refused_caps },
+                .{ .model = picked, .capabilities = picked_caps },
+            };
+            // The catalog fx holds lists the picked model, except where the
+            // turn must ask the catalog about it after the pick.
+            const unlisted = [_]ModelCapabilityOverride{ capability_overrides[0], .{ .model = picked, .capabilities = .{ .image_input_support = .unknown } } };
+            const listed = if (direction == .plain_to_unlisted_vision) unlisted[0..] else capability_overrides[0..];
+            const to_plain = [_]FakeCompletion{
+                .{ .tool_calls = &read_calls },
+                not_found,
+                .{ .tool_calls = &vision_calls },
+                .{ .content = vision_reply },
+                .{ .content = "Text route answer" },
+            };
+            const to_vision = [_]FakeCompletion{ not_found, .{ .content = "Native route answer" } };
+            var gateway = FakeGateway.init(alloc, switch (direction) {
+                .vision_to_plain => to_plain[0..],
+                .vision_to_plain_without_tool => to_plain[0..2],
+                .plain_to_vision, .plain_to_unlisted_vision => to_vision[0..],
+            });
+            defer gateway.deinit();
+            var hooks = FakeAgentRuntimeDeps.init(alloc);
+            defer hooks.deinit();
+            hooks.capability_overrides = &capability_overrides;
+            hooks.available_capability_overrides = listed;
+            hooks.tool_registry = .{ .tools = switch (direction) {
+                .vision_to_plain => vision_and_read_file_tools[0..],
+                .vision_to_plain_without_tool => read_file_tools[0..],
+                .plain_to_vision, .plain_to_unlisted_vision => test_support.vision_agent_test_tools[0..],
+            } };
+            var vision_runtime = VisionAgentToolRuntime{ .alloc = alloc };
+            defer vision_runtime.deinit();
+            var executor = VisionAndReadExecutor{ .vision = vision_runtime.delegate() };
+            hooks.execute_delegate = executor.delegate();
+            var fixture = PromptFixture{};
+            var continue_flag: std.atomic.Value(bool) = .init(false);
+            var pick_flag: std.atomic.Value(bool) = .init(false);
+            var config = fixture.config();
+            const picks = [_][]const u8{picked};
+            if (origin == .root) {
+                config.recovery_continue_flag = &continue_flag;
+                config.recovery_model_pick_flag = &pick_flag;
+                hooks.pick_on_need_user = &pick_flag;
+                hooks.missing_model_picks = &picks;
+            } else {
+                pickForSubagentWait(&hooks, &config, &continue_flag, &pick_flag, picked, null);
+            }
+            var job = fixture.job();
+            job.model = @constCast(refused);
+            job.prompt = @constCast("Describe the attached image.");
+            job.images = &images;
+            job.authorized_image_catalog = &images;
+
+            switch (direction) {
+                .vision_to_plain_without_tool => {
+                    // No route reaches the picked model, and the turn says so
+                    // instead of sending the image to a model that cannot read it.
+                    try std.testing.expectError(error.SubscriptionNativeImageUnavailable, runFakePrompt(&gateway, &hooks, config, job));
+                    try expectRequestModels(&gateway, &.{ refused, refused });
+                },
+                .vision_to_plain => {
+                    try runFakePrompt(&gateway, &hooks, config, job);
+                    // The tool step is not run again, and its result stays.
+                    try expectRequestModels(&gateway, &.{ refused, refused, picked, "google/gemini-2.5-flash", picked });
+                    try expectBodyContains(&gateway, 0, "\"type\":\"file\"");
+                    try expectBodyContains(&gateway, 2, "ordinary read contents");
+                    // The picked model reads no images: the image stays out of
+                    // the request and waits for the vision tool.
+                    try expectBodyContains(&gateway, 2, "\"toolChoice\":{\"type\":\"required\"}");
+                    try expectBodyContains(&gateway, 2, "\"name\":\"vision\"");
+                    try expectBodyContains(&gateway, 2, "[Image #1]");
+                    try expectBodyNotContains(&gateway, 2, "\"type\":\"file\"");
+                    try expectBodyContains(&gateway, 3, "\"type\":\"file\"");
+                    try expectBodyContains(&gateway, 4, "text route evidence");
+                    try expectBodyNotContains(&gateway, 4, "\"type\":\"file\"");
+                    try std.testing.expectEqualStrings("Text route answer", hooks.finish_assistant_text.?);
+                },
+                .plain_to_vision, .plain_to_unlisted_vision => {
+                    try runFakePrompt(&gateway, &hooks, config, job);
+                    try expectRequestModels(&gateway, &.{ refused, picked });
+                    try expectBodyContains(&gateway, 0, "\"name\":\"vision\"");
+                    try expectBodyNotContains(&gateway, 0, "\"type\":\"file\"");
+                    try expectBodyContains(&gateway, 1, "\"type\":\"file\"");
+                    try expectBodyContains(&gateway, 1, test_image_base64);
+                    try expectBodyNotContains(&gateway, 1, "\"name\":\"vision\"");
+                    try std.testing.expectEqualStrings("Native route answer", hooks.finish_assistant_text.?);
+                    // The turn asked the catalog about the picked model only
+                    // when the catalog it held did not list it.
+                    var asked_picked = false;
+                    for (hooks.capability_queries.items) |model| asked_picked = asked_picked or std.mem.eql(u8, model, picked);
+                    try std.testing.expectEqual(direction == .plain_to_unlisted_vision, asked_picked);
+                },
+            }
+        }
+    }
+}
+
 test "processQueuedPrompt rejects unadvertised native-route Vision calls before permission or execution" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3992,7 +4118,7 @@ test "a GPT-6 compaction during the lower-effort resend after a cut reply names 
     try expectCompactionNamesAnchor(&gateway, &hooks, 1, "high");
     // The compacted part goes as the agent's requests sent it, update included.
     try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"xhigh\"");
-    // The block leads the resend, and the resend itself keeps its lowered effort and sends no update (FXC-1415).
+    // The block leads the resend, and the resend itself keeps its lowered effort and sends no update.
     try expectBodyContains(&gateway, 2, "cmp_1");
     try expectBodyNotContains(&gateway, 2, "\"reasoning\":\"high\"");
     try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
@@ -6495,7 +6621,7 @@ test "steering that comes after a reply the step kept starts the next step" {
     try std.testing.expectEqual(@as(usize, 2), steps.highest);
 }
 
-test "FXC-4690: steering that comes after a reply the last allowed step kept stays queued for the next turn" {
+test "steering that comes after a reply the last allowed step kept stays queued for the next turn" {
     const alloc = std.testing.allocator;
     const steering = [_][]const u8{"STEER_AFTER_REPLY"};
     const completions = [_]FakeCompletion{
@@ -7142,7 +7268,7 @@ const CancelInPulseAfter = struct {
     }
 };
 
-test "FXC-4467: a cancel only the pulse reads, after a resumed turn checks its images, ends the turn at its next check" {
+test "a cancel only the pulse reads, after a resumed turn checks its images, ends the turn at its next check" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" }};
     for ([_]CancelInPulseAfter.Wait{ .image_check, .prompt_image_save, .runtime_context }) |after| {
@@ -11584,8 +11710,8 @@ test "a provider-run search row ends when its result streams in, before the answ
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
     // Rows after a live row stay out of terminal history, so the answer
-    // after the search reaches scrollback only once the search row ends
-    // (FXC-3544). The reply's end does not end the row a second time.
+    // after the search reaches scrollback only once the search row ends.
+    // The reply's end does not end the row a second time.
     var finished: usize = 0;
     var first_finished: ?usize = null;
     var answer: ?usize = null;
@@ -14661,13 +14787,6 @@ fn expectPromptRestored(hooks: *FakeAgentRuntimeDeps, job: QueuedPrompt) !void {
     try std.testing.expect(logIndex(hooks, restored) != null);
 }
 
-fn needUserStatus(hooks: *const FakeAgentRuntimeDeps) ?types.RouteRecoveryStatus {
-    for (hooks.route_recovery_statuses.items) |status| {
-        if (status.kind == .need_user) return status;
-    }
-    return null;
-}
-
 test "processQueuedPrompt marks definitive 404 model_not_found and restores step-0 prompt on cancel" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
@@ -14877,6 +14996,136 @@ test "processQueuedPrompt resumes root 404 model_not_found once on replacement m
     try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
     try std.testing.expectEqualStrings("gamma", gateway.request_models.items[2]);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt continues on a model picked as soon as the 404 shows, before fx reports the failure" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "beta answer" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_interactive_notices = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    // The pick lands as the error shows, between the wait's registration
+    // and the failure report. A wait whose pick is lost could end only on
+    // Esc, which this guard presses so the test cannot hang.
+    hooks.pick_at_error_notice = &pick_flag;
+    hooks.cancel_on_stranded_pick = config.cancel_flag;
+    hooks.missing_model_picks = &.{"beta"};
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try std.testing.expectEqualStrings("alpha", gateway.request_models.items[0]);
+    try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt continues a 404 request with the effort and speed picked with the replacement model" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "beta answer" },
+    };
+    const capabilities: model_capabilities.Capabilities = .{ .context_window = 200_000, .reasoning_efforts = .fromSlice(&gpt6_efforts), .supports_fast_mode = true };
+    const overrides = [_]ModelCapabilityOverride{
+        .{ .model = "alpha", .capabilities = capabilities },
+        .{ .model = "beta", .capabilities = capabilities },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{"beta"};
+    hooks.missing_model_settings = .{ .effort = types.ReasoningEffort.literal("high"), .fast_mode = false, .ultrafast_mode = false };
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
+    job.agent_settings.fast_mode = true;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"low\"");
+    try expectBodyContains(&gateway, 0, "\"speed\":\"fast\"");
+    try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"high\"");
+    try expectBodyNotContains(&gateway, 1, "\"speed\":\"fast\"");
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt continues a GPT-6 404 request with an effort update for the picked effort (D106)" {
+    const alloc = std.testing.allocator;
+    const first = "openai/gpt-6.1-sol";
+    const second = "openai/gpt-6.2";
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'openai/gpt-6.1-sol' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "Done" },
+    };
+    const capabilities: model_capabilities.Capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) };
+    const overrides = [_]ModelCapabilityOverride{
+        .{ .model = first, .capabilities = capabilities },
+        .{ .model = second, .capabilities = capabilities },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var history = [_]HistoryTurn{turnThatAsked(types.ReasoningEffort.literal("high"))};
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{second};
+    hooks.missing_model_settings = .{ .effort = types.ReasoningEffort.literal("xhigh"), .fast_mode = false, .ultrafast_mode = false };
+    var job = fixture.job();
+    job.model = @constCast(first);
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try expectBodyContains(&gateway, 0, effort_update_low);
+    // The session's first effort stays the anchor; the update asks for the pick's.
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"high\"");
+    try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"xhigh\"");
+    try expectBodyNotContains(&gateway, 1, effort_update_low);
+    try expectSavedEffort(&hooks, "xhigh", "xhigh");
 }
 
 test "processQueuedPrompt resumes post-tool root step-1 404 model_not_found without re-running step-0 tool" {

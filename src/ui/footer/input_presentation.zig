@@ -1386,8 +1386,8 @@ test "composer badge labels a later-turn image with its own id" {
 }
 
 test "composer rows that run out of memory while an image badge grows are freed" {
-    // From #4679's deep review: the badge hands the row to a writer, and a
-    // write that failed left the writer holding the row's bytes.
+    // The badge hands the row to a writer, and a failed write must not leave
+    // the writer holding the row's bytes.
     const path = "/tmp/" ++ text_utils.repeat("p", 300) ++ ".png";
     const images = [_]types.ImageAttachment{
         .{ .id = 2, .path = @constCast(path), .media_type = @constCast("image/png") },
@@ -1906,9 +1906,8 @@ test "footer suppresses slash rows for streaming model-shaped input" {
     try std.testing.expect(slashCompletionPickerCount(generic_ctx, false, false, false) > 0);
 }
 
-// From #5695's deep review (FXC-4044): the hint row measured its whole left
-// text on every frame only to see whether it fit, so a long hint cost each
-// frame more than a short one (R2.1). It reads now only up to its columns.
+// The hint row reads its left text only up to its columns to see whether it
+// fits, so a long hint costs a frame no more than a short one (R2.1).
 test "the hint row reads its left text only up to the columns it has" {
     const alloc = std.testing.allocator;
     var reads: [2][2]usize = undefined;

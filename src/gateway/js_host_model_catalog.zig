@@ -108,7 +108,7 @@ fn fetchWith(
     return .{ .catalog = catalog };
 }
 
-test "FXC-4107: a browser catalog answer that quotes a secret goes back wiped, a refusal too" {
+test "a browser catalog answer that quotes a secret goes back wiped, a refusal too" {
     const credentials = @import("../core/auth/credentials.zig");
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     const QuotingHost = struct {

@@ -5,7 +5,7 @@
 # config's expected verdict.
 #
 # current-*.cfg is the code on main: current-stuck and current-cut show the
-# two faults the review of #4694 found, and current-holds the properties it
+# two faults the code has, and current-holds the properties it
 # keeps. design-a drops the kept paint when fx reads a new size, and holds
 # only while every signal is read on its own; design-a-coalesced shows the
 # bounce it misses. design-b drops it when a resize signal arrives and must
@@ -21,14 +21,13 @@
 # even a bounce fx read once at its own size (RepaintsAfterBurst);
 # current-bounce shows the code before that fix leaves the screen as the
 # terminal moved it. Each mutant-*.cfg plants one bug: the stale copy of the
-# queued-reset fact (#4694), the paint kept across a size change (#4694), the
-# owed flag read as the queued fact (#4665), a second reset for a queued one
-# (before #4694), the settle's read keeping the paint (mutant-settle-keeps-cut,
+# queued-reset fact, the paint kept across a size change, the owed flag read
+# as the queued fact, a second reset for a queued one, the settle's read keeping the paint (mutant-settle-keeps-cut,
 # in design-c), and no replay for the read that recovers from an unreadable
 # size at fx's own size (mutant-recovery-skips-replay). design-c-resume and
 # design-c-resume-burst add Ctrl+Z, after which fx reads a size that changed
-# while it was stopped, with no signal, and must pass; the code before
-# FXC-3729 kept the dimensions flag as it was, so it committed a frame at a
+# while it was stopped, with no signal, and must pass; earlier code
+# kept the dimensions flag as it was, so it committed a frame at a
 # size it read as one it cannot draw (mutant-resume-paints-at-bad) and held
 # frames for good at a size that fits again (mutant-resume-stays-held).
 # SIM_RUNS sets the random runs (default 20000).

@@ -350,7 +350,7 @@ test "a cancel the pulse learns of counts, and a host with no pulse reads the fl
     try std.testing.expect(try cancelledAfterPulse(&cancel_flag, null));
 }
 
-test "FXC-4370: a turn already cancelled counts as cancelled with no pulse" {
+test "a turn already cancelled counts as cancelled with no pulse" {
     const FailingPulse = struct {
         runs: usize = 0,
 

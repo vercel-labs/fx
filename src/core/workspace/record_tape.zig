@@ -747,8 +747,8 @@ test "Parser.next returns TruncatedFramePayload for non-overflowing truncated pa
 }
 
 test "Parser.next returns TruncatedFramePayload for a payload length past the end of the address space" {
-    // From #5509's review (FXC-3983): on a 32-bit target, the frame's start
-    // plus a payload length near 4 GiB wrapped past the end of `usize`.
+    // On a 32-bit target, the frame's start plus a payload length near 4 GiB
+    // wraps past the end of `usize`.
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(testing.allocator);
 

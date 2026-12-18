@@ -1096,7 +1096,7 @@ test "append open follows a symlink to a regular file, but not under no_follow" 
     try std.testing.expectEqualStrings("through link", bytes);
 }
 
-test "FXC-2689: openAppendNoFollow refuses a FIFO at once and never waits for a reader" {
+test "openAppendNoFollow refuses a FIFO at once and never waits for a reader" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }
@@ -1119,7 +1119,7 @@ test "FXC-2689: openAppendNoFollow refuses a FIFO at once and never waits for a 
     try std.testing.expectError(error.DurablePathUnsafe, opened);
 }
 
-test "FXC-2689: openAppendNoFollow creates a missing file with mode 0600 and appends to it" {
+test "openAppendNoFollow creates a missing file with mode 0600 and appends to it" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.SkipZigTest;
     }
@@ -2323,8 +2323,8 @@ fn tcsetattrErrno(fd: std.posix.fd_t, action: std.posix.TCSA, term: *const std.p
 /// yet, as TCSAFLUSH does, without TCSAFLUSH's wait for the output already
 /// written to reach the terminal. A terminal that reads nothing, such as a
 /// stalled window or a slow link, holds that wait for as long as it reads
-/// nothing on macOS, whose pty queues the output, and with it fx's exit
-/// (FXC-3566). The output stays queued, in order, for when it reads again.
+/// nothing on macOS, whose pty queues the output, and with it fx's exit.
+/// The output stays queued, in order, for when it reads again.
 /// Every change of fx's own terminal mode that drops unread input goes
 /// through here.
 pub fn setTerminalMode(fd: std.posix.fd_t, term: std.posix.termios) std.posix.TermiosSetError!void {
@@ -2340,7 +2340,7 @@ extern "c" fn tcflush(fd: c_int, queue_selector: c_int) c_int;
 
 /// Drops the input that waits on the terminal `fd`, unread, and returns
 /// whether the terminal took the drop. Only fx ask's exit uses it, for the
-/// rest of a paste that must not reach the shell (vercel-labs/fx/188).
+/// rest of a paste that must not reach the shell.
 /// Async-signal-safe: one ioctl or tcflush(3).
 pub fn dropQueuedInput(fd: std.posix.fd_t) bool {
     while (true) switch (dropUnreadInputErrno(fd)) {
@@ -3077,7 +3077,7 @@ test "copyFileAtomic copies through temp file and cleans up" {
     }
 }
 
-test "FXC-2533: copyFileAtomic refuses a FIFO source at once instead of waiting for a writer" {
+test "copyFileAtomic refuses a FIFO source at once instead of waiting for a writer" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3470,7 +3470,7 @@ test "timed advisory lock reports unsupported without unlocked fallback" {
     );
 }
 
-test "FXC-2317: readFileToEnd reads a file that grows between size check and data read without panicking" {
+test "readFileToEnd reads a file that grows between size check and data read without panicking" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3575,7 +3575,7 @@ test "readFileToEnd leaves none of a file's bytes in the reader's buffer after a
     try std.testing.expect(!SeenReadBuffer.holds(read_buffer_needle));
 }
 
-test "FXC-2317: readFileToEnd reads from offset 0 after writing through the same handle" {
+test "readFileToEnd reads from offset 0 after writing through the same handle" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3589,7 +3589,7 @@ test "FXC-2317: readFileToEnd reads from offset 0 after writing through the same
     try std.testing.expectEqualStrings("hello", data);
 }
 
-test "FXC-2317: readFileToEnd preserves appendRemaining max_bytes boundary at 0, cap, and cap+1" {
+test "readFileToEnd preserves appendRemaining max_bytes boundary at 0, cap, and cap+1" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3605,7 +3605,7 @@ test "FXC-2317: readFileToEnd preserves appendRemaining max_bytes boundary at 0,
     try std.testing.expectEqualStrings("0123456789", ok);
 }
 
-test "FXC-2317: readFileToEnd reads a Linux /proc file whose reported size is 0" {
+test "readFileToEnd reads a Linux /proc file whose reported size is 0" {
     if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var file = try std.Io.Dir.openFileAbsolute(getIo(), "/proc/self/status", .{});
@@ -3617,7 +3617,7 @@ test "FXC-2317: readFileToEnd reads a Linux /proc file whose reported size is 0"
     try std.testing.expect(std.mem.startsWith(u8, data, "Name:"));
 }
 
-test "FXC-2444: readFileToEnd reads files of 8191, 8192 and 8193 bytes whole" {
+test "readFileToEnd reads files of 8191, 8192 and 8193 bytes whole" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3637,7 +3637,7 @@ test "FXC-2444: readFileToEnd reads files of 8191, 8192 and 8193 bytes whole" {
     }
 }
 
-test "FXC-2444: readFileToEnd reads a file of about three blocks" {
+test "readFileToEnd reads a file of about three blocks" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3650,7 +3650,7 @@ test "FXC-2444: readFileToEnd reads a file of about three blocks" {
     try std.testing.expectEqualSlices(u8, bytes, data);
 }
 
-test "FXC-2444: readFileToEnd returns an empty file under a positive cap" {
+test "readFileToEnd returns an empty file under a positive cap" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3660,7 +3660,7 @@ test "FXC-2444: readFileToEnd returns an empty file under a positive cap" {
     try std.testing.expectEqual(@as(usize, 0), data.len);
 }
 
-test "FXC-2444: readFileToEnd reads an unseekable pipe after its write end closes" {
+test "readFileToEnd reads an unseekable pipe after its write end closes" {
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
     var read_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
@@ -3674,7 +3674,7 @@ test "FXC-2444: readFileToEnd reads an unseekable pipe after its write end close
     try std.testing.expectEqualSlices(u8, &payload, data);
 }
 
-test "FXC-2444: readFileToEnd makes no second reservation after a short read" {
+test "readFileToEnd makes no second reservation after a short read" {
     const testing_allocator = @import("testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

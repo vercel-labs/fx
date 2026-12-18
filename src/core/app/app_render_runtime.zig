@@ -3617,8 +3617,6 @@ test "freeing the kept themes records that the named theme no longer shows" {
     try std.testing.expect(!shared_theme.sourceShown());
 }
 
-// From #6064's deep review: past the exit's handover, a closed agent's
-// finalize still ran and read the named theme while the exit freed it.
 test "the kept themes stay while a handed-off finalize still reads them, and go once it ended" {
     const alloc = std.testing.allocator;
     const FakeApp = struct {
@@ -3813,9 +3811,9 @@ const PinExitTestApp = struct {
 };
 
 test "a switch out of a pinned theme during a paste or the native clear probe writes no theme byte until it ends" {
-    // From #5329's deep review: a settings change that left a pin during a
-    // bracketed paste wrote the theme notifications and the color-scheme
-    // request, and the terminal's `CSI ?997;1n` went into the paste (R3.8).
+    // A settings change that leaves a pin during a bracketed paste holds the
+    // theme notifications and the color-scheme request, so the terminal's
+    // `CSI ?997;1n` never goes into the paste (R3.8).
     // After the paste the loop sends what the switch held, and then the read's
     // query, so the read's guess waits for the report.
     const alloc = std.testing.allocator;
@@ -3861,12 +3859,11 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
 }
 
 test "a switch whose query cannot be written while a paste's switch holds its scheme request still reads the terminal for the guess" {
-    // From #5860's deep review: a switch during a paste held its scheme
-    // request, and after the paste a second switch's background query failed
-    // to write before that switch sent the held request. The failed read kept
-    // COLORFGBG's guess for the request's report but cleared the mark, so the
-    // loop never read the terminal again and nothing settled the guess
-    // (`tests/tla/theme/ThemeReads.tla` Deadline).
+    // A switch during a paste holds its scheme request, and after the paste a
+    // second switch's background query fails to write before that switch
+    // sends the held request. The failed read keeps COLORFGBG's guess for the
+    // request's report, and the loop still reads the terminal again, so the
+    // guess settles (`tests/tla/theme/ThemeReads.tla` Deadline).
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3916,7 +3913,7 @@ test "a switch whose query cannot be written while a paste's switch holds its sc
 }
 
 test "a switch out of a pinned theme writes no theme byte while nothing reads the terminal's replies" {
-    // From #5329's deep review: with the monitor not started, a reply would
+    // With the monitor not started, a reply would
     // be typed into the composer, and the loop never turns the notifications
     // on for such a terminal either.
     const alloc = std.testing.allocator;
@@ -3941,7 +3938,7 @@ test "a switch out of a pinned theme writes no theme byte while nothing reads th
 }
 
 test "a switch out of a pinned theme whose redraw fails notes no terminal mode" {
-    // From #5298's first follow-up: COLORFGBG settles at once with no
+    // COLORFGBG settles at once with no
     // terminal to read, but the failed redraw puts the pin back, so the mode
     // stays unknown (`redrawLeavingPin`).
     const alloc = std.testing.allocator;
@@ -3963,10 +3960,10 @@ test "a switch out of a pinned theme whose redraw fails notes no terminal mode" 
 }
 
 test "a switch out of a pinned theme takes the mode fx learned, else the terminal's, else COLORFGBG's, else the pinned theme's" {
-    // From FXC-3652: a launch with the theme pinned never learns the
-    // terminal's mode, so a switch out of the pin took the pinned theme's,
-    // and in a light terminal `/theme geist` showed geist's dark variant.
-    // From #5298's gate: COLORFGBG waits for the terminal, which may answer.
+    // A launch with the theme pinned never learns the terminal's mode, so a
+    // switch out of the pin that took the pinned theme's would show geist's
+    // dark variant for `/theme geist` in a light terminal.
+    // COLORFGBG waits for the terminal, which may answer.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4007,10 +4004,10 @@ test "a switch out of a pinned theme takes the mode fx learned, else the termina
 }
 
 test "a switch out of a pinned theme in a dark terminal with a light COLORFGBG draws only the dark variant" {
-    // From #5298's gate: COLORFGBG said light, so the switch drew geist's
-    // light variant, and the terminal's dark reply then retinted it. In 256
-    // colors that retint cannot tell inline code from the slots that share
-    // its light color, so the code kept a wrong color.
+    // COLORFGBG says light, but the switch waits for the terminal's dark
+    // reply and draws only geist's dark variant: in 256 colors a retint
+    // cannot tell inline code from the slots that share its light color, so
+    // the code would keep a wrong color.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4104,11 +4101,11 @@ test "a switch out of a pinned theme follows the terminal's background reply, wh
 }
 
 test "a switch out of a pinned theme into a pair with its own background reads the terminal's background, not fx's" {
-    // From #5298's deep review: the switch only marked the read, the frame
-    // gave the terminal holly's own background, and the next tick then
-    // asked nothing and took COLORFGBG at once. A dark terminal with a
-    // stale light COLORFGBG swapped to holly-light, a light terminal stayed
-    // on holly-dark, and a late dark report drew dark, light, then dark.
+    // The frame gives the terminal holly's own background, so the switch
+    // reads the terminal's background before that frame, not after it and
+    // not from COLORFGBG. Else a dark terminal with a stale light COLORFGBG
+    // swaps to holly-light, a light terminal stays on holly-dark, and a late
+    // dark report draws dark, light, then dark.
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5744,10 +5741,6 @@ fn approvalCommitForTest(request_id: u64) interaction_state.ApprovalScreenCommit
     };
 }
 
-// From #6337's deep review (FXC-4655): the shown approval is what the
-// terminal holds now. A frame that drew no approval, such as the agent
-// list over it, or a write that may have reached the terminal in part,
-// takes it away; a frame stopped for input before it wrote leaves it.
 test "an approval stays shown only until a frame that does not show it reaches the terminal" {
     for ([_]CoordinatorFault{ .committed, .preparation_error, .input_pending, .terminal_partial_write, .shadow_feed_failed }) |fault| {
         var app: CoordinatorFaultTestApp = .{};
@@ -6256,7 +6249,7 @@ const CoordinatorTestApp = struct {
     terminal: shell_runtime.TerminalState = .{},
     /// The pipe whose read end `init` makes the terminal's stdin, so no test
     /// reads the test process's own: at end of file it always reads as input
-    /// waiting, and a frame stopped before it drew (FXC-3654). No end is
+    /// waiting, and a frame stopped before it drew. No end is
     /// written, so the terminal stays idle; `deinit` closes both.
     idle_input: [2]std.posix.fd_t = .{ -1, -1 },
     shell: transcript_runtime.TranscriptRuntime,
@@ -6421,10 +6414,10 @@ const CoordinatorTestApp = struct {
 };
 
 test "CoordinatorTestApp.init gives the app an idle stdin of its own" {
-    // From #5295's deep review (FXC-3669): under `zig build test` stdin is
+    // Under `zig build test` stdin is
     // an open pipe, so no other test there would see a fixture that reads
     // the test process's own stdin, which at end of file reads as input
-    // waiting and stops each frame before it draws (FXC-3654).
+    // waiting and stops each frame before it draws.
     if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var app = try CoordinatorTestApp.init(.{ .alloc = std.testing.allocator, .shell = .{} });
     defer app.deinit();
@@ -9522,9 +9515,6 @@ test "core.app_render_runtime restores file review before rendering a generic ap
     );
 }
 
-// From #6337's deep review (FXC-4655): a frame that stops for a key before
-// it writes leaves the terminal as it was, so the approval it showed stays
-// shown and that key can still answer it.
 test "a frame stopped for input before it writes keeps an inline approval shown" {
     if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -10368,7 +10358,7 @@ test "an approval screen larger than any one write a busy terminal takes still r
     try std.testing.expectEqual(want_grid.cursor_visible, got_grid.cursor_visible);
 }
 
-/// What each row of a busy terminal's reply shows (FXC-3248): East Asian
+/// What each row of a busy terminal's reply shows: East Asian
 /// Wide characters, or emoji joined by ZWJ, whose width terminals disagree
 /// on, so every such row is written whole.
 const BusyRowKind = enum { cjk, emoji_zwj };

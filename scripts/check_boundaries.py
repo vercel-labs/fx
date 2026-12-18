@@ -221,8 +221,8 @@ class TargetPickScan:
     name is read through a constant, a branch, `++`, or a multiline string,
     and a comment or another string is no name. Not read, as before: an
     @field name that only a run gives, such as a call's result, a `switch`,
-    a labeled block, `@as`, a parameter, or a constant of another file
-    (FXC-3876); store work named through a constant bound to `Store` or to
+    a labeled block, `@as`, a parameter, or a constant of another file;
+    store work named through a constant bound to `Store` or to
     `Store.open`; and a pick beside store work outside any function. A
     `switch` or a labeled block that holds a pick, and a value in
     parentheses or `comptime` that holds one, is an alias even when it only
@@ -242,7 +242,7 @@ class TargetPickScan:
 
 TMUX_DOOR_MESSAGE = (
     "fx runs no tmux command, in code or in tests: a unit test that ran tmux itself cleared a live pane's "
-    "history on the developer's server (FXC-3256). Remove the tmux call:"
+    "history on the developer's server. Remove the tmux call:"
 )
 
 # A literal HTTP method, as std.http.Client.request's first argument.
@@ -439,15 +439,11 @@ class StartDoor:
     exceptions: tuple[tuple[str, str, str], ...] = ()
 
 
-# The ticket that moves the raw thread starts from before the thread-start
-# check to owned std.Io tasks.
-THREAD_START_NEXT = "FXC-3245"
-
 # The functions whose raw thread start, or detach, predates the thread-start
-# check; FXC-3245 moves each to an owned std.Io task and off this list. The
+# check; each still has to move to an owned std.Io task and off this list. The
 # closer's thread is kept apart: it ends the process, so nothing waits for it.
-# The rule read only the code above each file's first test until FXC-3695,
-# which listed the starts below it too; some are helpers that only tests call.
+# The rule reads every line outside the top-level tests, so the list holds
+# starts below a file's first test too; some are helpers that only tests call.
 THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/acp/server.zig", "startPromptWithInputId"),
     ("src/builtins/gateway/typesafe_permission_reviewer.zig", "start"),
@@ -875,7 +871,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         ),
     ),
     "thread-start": (
-        # Every line outside the top-level tests (FXC-3695): production code
+        # Every line outside the top-level tests: production code
         # below a file's first test starts threads too.
         DoorScan(
             "src",
@@ -883,8 +879,8 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             (),
             "Every thread fx starts has one owner that stops it and waits for it (RULES.md R3.9): run new background "
             "work as a std.Io task (io.concurrent or std.Io.Group) that its owner awaits or cancels, not with "
-            f"std.Thread.spawn or .detach(). The sites in the rule's list predate this check, and {THREAD_START_NEXT} "
-            "moves them:",
+            "std.Thread.spawn or .detach(). The sites in the rule's list predate this check and still have to move "
+            "to owned std.Io tasks:",
             allowed_in=THREAD_STARTS_BEFORE,
         ),
     ),
@@ -953,7 +949,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             TMUX_DOOR_MESSAGE,
             outside_tests=False,
             # Only a string holds a shell command's text, so text after a
-            # string, such as a comment, is not one (#4482 deep review F4).
+            # string, such as a comment, is not one.
             view="strings",
         ),
     ),
@@ -1036,7 +1032,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             # The old check took any value in parentheses or `comptime` that
             # holds a pick, such as `comptime @intFromBool(pick) > 0`; so does
             # this one, but for an `if` that chooses by the pick and a builtin
-            # that takes only its type (#5814).
+            # that takes only its type.
             wrapped_not_alias_kinds=("if", "if_simple", "@TypeOf", "@typeInfo", "@typeName", "@sizeOf", "@bitSizeOf", "@alignOf"),
             # @field(if (host_target.is_wasm) A else B, "name") picks by
             # the target but gives the name `name`, which picks nothing.
@@ -1306,8 +1302,8 @@ class Tree:
         that cannot be read elsewhere in the tree fails only a rule that reads
         it. Outside a repository git's error is
         the one shown, whatever the order a rule checks its paths in: a rule
-        path is not in the tree there only because git cannot say what is
-        (#6286's review). git is asked for the whole tree, never for `path`,
+        path is not in the tree there only because git cannot say what is.
+        git is asked for the whole tree, never for `path`,
         which can hold a NUL byte. Every check of a rule path starts here."""
         self.listing(".")
         need_plain(path)
@@ -1646,7 +1642,7 @@ def alias_write_lines(rule: DoorScan, code_lines: list[str], functions: Iterable
 def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
     patterns = [re.compile(pattern) for pattern in rule.patterns]
     # A rule that reads only calls needs no code view, which costs most of a
-    # scan of all of src/ in time and memory (#5335's review).
+    # scan of all of src/ in time and memory.
     code = bool(patterns) or rule.alias is not None
     found = []
     # git is asked first, so outside a repository its error is the one shown.

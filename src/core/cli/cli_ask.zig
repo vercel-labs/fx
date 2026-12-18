@@ -2648,7 +2648,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     const run_paste_mode = beginRunPasteMode();
     defer if (run_paste_mode) ask_presentation.endPasteMode();
     // Before the mode goes off: the shell gets no rest of a paste fx read
-    // part of (vercel-labs/fx/188).
+    // part of.
     defer if (run_paste_mode) ask_presentation.settleOpenPasteAtExit();
     if (options.output_mode.isTerminal()) {
         presenter = ask_presentation.Runtime.init(alloc, .{
@@ -5761,7 +5761,7 @@ fn askTerminalMcpQuestionAnswers(
     // The person answers one prompt at a time, and stdin has one reader: a
     // command's approval prompt lets the presentation go while it waits, so
     // only this lock keeps a question from reading an answer meant for it,
-    // also with no presentation (vercel-labs/fx#5971 review B2). Taken before
+    // also with no presentation. Taken before
     // the presentation's lock, as the approval prompt takes it, and given
     // back before the answers are freed.
     ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
@@ -6705,7 +6705,7 @@ fn promptRealPermissionApproval(
     if (stop) |ends| if (ends.isSet()) return error.Cancelled;
 
     // Only keys typed after the prompt showed approve: what waits now came
-    // before it (vercel-labs/fx/160).
+    // before it.
     const before = dropWaitingDecisionInput("before the approval prompt");
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
     try write_stderr(stderr_ctx, label);
@@ -6779,7 +6779,7 @@ fn dropWaitingDecisionInput(reason: []const u8) decision_line.Drop {
 
 /// `dropWaitingDecisionInput` from fx ask's input `fd`.
 /// Whether the drop left a line open goes to `fx_ask_line_open`, so fx ask's
-/// end reads its rest (vercel-labs/fx/228).
+/// end reads its rest.
 pub fn dropWaitingDecisionInputFrom(fd: std.posix.fd_t, reason: []const u8) decision_line.Drop {
     const marks = ask_presentation.paste_marks;
     const drop = decision_line.dropWaiting(fd, &marks.fx_ask_stdin, &marks.fx_ask_read_cut, reason);
@@ -8686,7 +8686,7 @@ fn promptFromPipeForTest(alloc: Allocator, bytes: []const u8, resource_byte_limi
     return readPromptFromFile(alloc, read_end, resource_byte_limit);
 }
 
-test "FXC-2444: readPromptFromFile reads a Linux /proc file that reports size 0" {
+test "readPromptFromFile reads a Linux /proc file that reports size 0" {
     if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/proc/self/status", .{});
     defer file.close(io_mod.getIo());
@@ -8695,7 +8695,7 @@ test "FXC-2444: readPromptFromFile reads a Linux /proc file that reports size 0"
     try std.testing.expect(std.mem.startsWith(u8, input, "Name:"));
 }
 
-test "FXC-2444: readPromptFromFile reads a piped prompt and keeps the exact resource limit" {
+test "readPromptFromFile reads a piped prompt and keeps the exact resource limit" {
     const alloc = std.testing.allocator;
     const piped = try promptFromPipeForTest(alloc, "piped prompt\n", 64);
     defer alloc.free(piped);
@@ -13865,7 +13865,7 @@ test "an answer write that finds the stdout terminal hung up sets the hang-up fl
     var stdout: TestCapture = .{};
     defer stdout.deinit(std.testing.allocator);
     var ctx: AskContext = undefined;
-    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
     ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
     ctx.deps.write_stdout = HungUpStdout.write;
@@ -14144,7 +14144,7 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
     );
     defer presenter.deinit();
     var ctx: AskContext = undefined;
-    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
     ctx.presenter = &presenter;
     const Expected = @TypeOf(presenter.activity_row);
@@ -14236,10 +14236,9 @@ const ScriptedStdin = struct {
 };
 
 test "an MCP question reads its answers only while it owns the terminal's prompt lock, so an open approval prompt never reads them" {
-    // From #5415's security review: a command's approval prompt lets the
-    // presentation go while it waits, so a question that took only the
-    // presentation could read stdin beside it, and a `y` meant for one could
-    // answer the other.
+    // A command's approval prompt lets the presentation go while it waits,
+    // so a question that took only the presentation could read stdin beside
+    // it, and a `y` meant for one could answer the other.
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
     defer stdout_capture.deinit(alloc);
@@ -14303,8 +14302,8 @@ test "an MCP question that ends before its last answer returns null and frees th
 }
 
 test "an MCP question writes its text, labels, and descriptions terminal-safe, whatever the server's checks left" {
-    // From #5283's deep review: the prompt wrote them raw, safe only because
-    // the elicitation code cleans each field first.
+    // The prompt never counts on the elicitation code to clean each field
+    // first.
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
     defer stdout_capture.deinit(alloc);
@@ -15580,7 +15579,7 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
         .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
     });
     var ctx: AskContext = undefined;
-    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
     ctx.alloc = alloc;
     ctx.cfg = testConfig();
