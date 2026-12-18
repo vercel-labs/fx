@@ -14916,6 +14916,8 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
       expiredLogin?: boolean;
       /** Every model in the catalog takes images. */
       vision?: boolean;
+      /** More models the catalog lists, after the three above. */
+      extraModels?: string[];
     },
   ) {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-model-recovery-${name}-`)));
@@ -14957,40 +14959,48 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
             ...(hasAlpha ? [modelEntry(ALPHA, options.vision)] : []),
             modelEntry(BETA, options.vision),
             modelEntry(GAMMA, options.vision),
+            ...(options.extraModels ?? []).map((id) => modelEntry(id, options.vision)),
           ];
         },
         classifierDecision: "clear",
       },
     );
 
-    const tmuxSession = await TmuxSession.create({
-      cmd: `${shellQuote(FX_BIN)} --model ${shellQuote(ALPHA)}`,
-      cwd: workspace,
-      width: 140,
-      height: 40,
-      stderrPath,
-      isolated: true,
-      env: {
-        HOME: home,
-        TMPDIR: dir,
-        FX_DISABLE_KEYCHAIN: "1",
-        FX_E2E_DISABLE_DOTENV: "1",
-        FX_TEST_SKIP_ONBOARDING: "1",
-        FX_AUTO_UPGRADE: "0",
-        FX_SOUND: "0",
-        FX_PERMISSION_MODE: "full-access",
-        FX_GATEWAY_BASE_URL: host.baseUrl,
-        FX_GATEWAY_CHAT_URL: host.chatUrl,
-        FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
-        FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
-        FX_OAUTH_CLIENT_ID: "test-client",
-        FX_NO_OPEN_BROWSER: "1",
-      },
-    });
-    await tmuxSession.waitForComposer(TIMEOUT);
+    const env = {
+      HOME: home,
+      TMPDIR: dir,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_E2E_DISABLE_DOTENV: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl,
+      FX_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_NO_OPEN_BROWSER: "1",
+    };
+    const sessions: TmuxSession[] = [];
+    const open = async (args: string, stderr: string) => {
+      const session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} ${args}`,
+        cwd: workspace,
+        width: 140,
+        height: 40,
+        stderrPath: stderr,
+        isolated: true,
+        env,
+      });
+      sessions.push(session);
+      await session.waitForComposer(TIMEOUT);
+      return session;
+    };
+    const tmuxSession = await open(`--model ${shellQuote(ALPHA)}`, stderrPath);
 
     const cleanup = async () => {
-      await tmuxSession.kill();
+      for (const session of sessions) await session.kill();
       host.stop();
       issuer.stop();
       rmSync(dir, { recursive: true, force: true });
@@ -14998,6 +15008,8 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
 
     return {
       tmuxSession,
+      /** Starts fx again in the same profile and workspace, with `args`. */
+      relaunch: (args: string, stderr: string) => open(args, stderr),
       host,
       sent,
       home,
@@ -15608,6 +15620,203 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
       }
     },
     TIMEOUT * 4,
+  );
+
+  const GPT6 = "openai/gpt-6.2";
+  const REJECTED = "The provider rejected this request · press Esc";
+
+  /** The effort updates one outgoing request carries, in order (D106). */
+  function effortUpdates(body: string): string[] {
+    return [...body.matchAll(/"reasoningEffortUpdate":"(\w+)"/g)].map((match) => match[1]!);
+  }
+
+  /** The model, effort, and speed the last turn context in one outgoing request names. */
+  function lastTurnContext(body: string): { model?: string; effort?: string; fast?: string } {
+    const texts: string[] = [];
+    const collect = (value: unknown) => {
+      if (typeof value === "string") texts.push(value);
+      else if (Array.isArray(value)) value.forEach(collect);
+      else if (value && typeof value === "object") Object.values(value).forEach(collect);
+    };
+    collect(JSON.parse(body).prompt);
+    const text = texts.join("\n");
+    const last = (pattern: RegExp) => [...text.matchAll(pattern)].at(-1)?.[1];
+    return { model: last(/^model: (\S+)$/gm), effort: last(/^effort: (\S+)$/gm), fast: last(/^fast_mode: (\S+)$/gm) };
+  }
+
+  /** Types `/model` with `settings` and waits for fx to say it switched, which it may have said for the model before. */
+  async function switchModel(session: TmuxSession, model: string, settings: string): Promise<void> {
+    const line = `Switched to ${model} (`;
+    const count = async () => (await session.captureFullScrollback()).split(line).length;
+    const before = await count();
+    await session.sendText(`/model ${model} ${settings}`);
+    const started = Date.now();
+    while ((await count()) <= before) {
+      if (Date.now() - started > TIMEOUT) throw new Error(`timed out waiting for "${line}"`);
+      await Bun.sleep(50);
+    }
+  }
+
+  /** Types `text` and waits for the turn to end on `model`'s reply; returns the request that got it. */
+  async function typeAndWaitForReply(
+    run: { tmuxSession: TmuxSession; sent: Array<{ model: string; status: number; body: string }> },
+    text: string,
+    model: string,
+  ) {
+    const before = run.sent.length;
+    await run.tmuxSession.sendText(text);
+    const answered = () => run.sent.findIndex((req, index) => index >= before && req.model === model && req.status === 200);
+    await waitForCondition(() => answered() >= 0, `a reply from ${model}`);
+    const index = answered();
+    await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_${index + 1}_${model}`, TIMEOUT);
+    return run.sent[index]!;
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "a refused request that goes on on a GPT-6 model names the session's anchor and sends the picked effort as its update (D106)",
+    async () => {
+      const run = await launchModelRecoveryTui("continue-settings-to-gpt6", {
+        denyAlpha: () => true,
+        catalogHasAlpha: () => true,
+        extraModels: [GPT6],
+      });
+      try {
+        await switchModel(run.tmuxSession, GPT6, "high normal");
+        const first = await typeAndWaitForReply(run, "MREC_TO_GPT6_ONE", GPT6);
+        expect(requestSettings(first.body)).toEqual({ reasoning: "high", speed: undefined });
+        expect(effortUpdates(first.body)).toEqual([]);
+
+        await switchModel(run.tmuxSession, ALPHA, "low normal");
+        await run.tmuxSession.sendText("MREC_TO_GPT6_TWO");
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, REJECTED], TIMEOUT);
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "low", speed: undefined });
+        const continued = await typeAndWaitForReply(run, `/model ${GPT6} medium normal`, GPT6);
+        // The request keeps the session's first effort, so GPT-6 keeps its
+        // prompt cache, and the pick rides as the turn's update.
+        expect(requestSettings(continued.body)).toEqual({ reasoning: "high", speed: undefined });
+        expect(effortUpdates(continued.body)).toEqual(["medium"]);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a refused GPT-6 request that goes on on another model saves no effort update for later GPT-6 turns to replay (D106)",
+    async () => {
+      let denyGpt6 = false;
+      const run = await launchModelRecoveryTui("continue-settings-from-gpt6", {
+        denyAlpha: () => true,
+        catalogHasAlpha: () => true,
+        extraModels: [GPT6],
+        onRequest: ({ model }) => (denyGpt6 && model === GPT6 ? modelNotFound(GPT6) : undefined),
+      });
+      try {
+        await switchModel(run.tmuxSession, GPT6, "high normal");
+        await typeAndWaitForReply(run, "MREC_FROM_GPT6_ONE", GPT6);
+
+        denyGpt6 = true;
+        await run.tmuxSession.sendText("MREC_FROM_GPT6_TWO");
+        await run.tmuxSession.waitForAllText([`Model '${GPT6}' not found`, REJECTED], TIMEOUT);
+        const picked = await typeAndWaitForReply(run, `/model ${BETA} medium normal`, BETA);
+        expect(requestSettings(picked.body)).toEqual({ reasoning: "medium", speed: undefined });
+        expect(effortUpdates(picked.body)).toEqual([]);
+
+        // Back on GPT-6 at the anchor's effort: the turn beta answered saved
+        // no update, so the request replays none and needs none of its own.
+        denyGpt6 = false;
+        await switchModel(run.tmuxSession, GPT6, "high normal");
+        const back = await typeAndWaitForReply(run, "MREC_FROM_GPT6_THREE", GPT6);
+        expect(requestSettings(back.body)).toEqual({ reasoning: "high", speed: undefined });
+        expect(effortUpdates(back.body)).toEqual([]);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "every step after a replacement pick sends the picked effort and speed, and its turn context names them",
+    async () => {
+      let betaSteps = 0;
+      const run = await launchModelRecoveryTui("continue-settings-steps", {
+        denyAlpha: () => true,
+        catalogHasAlpha: () => true,
+        onRequest: ({ model, body }) => {
+          if (model !== BETA || !body.includes("MREC_STEPS")) return undefined;
+          betaSteps += 1;
+          return betaSteps === 1 ? fakeGatewayToolCall("read_after_pick", "read_file", { path: "notes.txt" }) : undefined;
+        },
+      });
+      try {
+        writeFileSync(join(run.workspace, "notes.txt"), "NOTES_AFTER_PICK\n");
+        await run.tmuxSession.sendText(`/model ${ALPHA} low fast`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+        await run.tmuxSession.sendText("MREC_STEPS");
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, REJECTED], TIMEOUT);
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "low", speed: "fast" });
+        await run.tmuxSession.sendText(`/model ${BETA} high normal`);
+        await waitForCondition(() => betaSteps === 2, "beta's step after the tool");
+        const steps = run.sent.filter((req) => req.model === BETA && req.body.includes("MREC_STEPS"));
+        expect(steps).toHaveLength(2);
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_${run.sent.indexOf(steps[1]!) + 1}_${BETA}`, TIMEOUT);
+        for (const req of steps) expect(requestSettings(req.body)).toEqual({ reasoning: "high", speed: undefined });
+        // The second step carries the tool's result, and its turn context
+        // tells the model what it now runs with, not what alpha had.
+        expect(steps[1]!.body).toContain("NOTES_AFTER_PICK");
+        expect(lastTurnContext(steps[1]!.body)).toEqual({ model: BETA, effort: "high", fast: "false" });
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a request killed after a pick of normal speed resumes on the picked model at normal speed",
+    async () => {
+      const held: HoldState = { started: false, cancelled: false };
+      const run = await launchModelRecoveryTui("continue-settings-resume", {
+        denyAlpha: () => true,
+        catalogHasAlpha: () => true,
+        onRequest: ({ model, body }) => {
+          if (model !== BETA || !body.includes("MREC_RESUME") || held.started) return undefined;
+          return heldGatewayResponse(held);
+        },
+      });
+      try {
+        await run.tmuxSession.sendText(`/model ${ALPHA} low fast`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+        await run.tmuxSession.sendText("MREC_RESUME");
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, REJECTED], TIMEOUT);
+        await run.tmuxSession.sendText(`/model ${BETA} high normal`);
+        await waitForCondition(() => held.started, "the continued request on beta");
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "high", speed: undefined });
+
+        const pid = run.tmuxSession.processPid();
+        process.kill(pid, "SIGKILL");
+        await waitForCondition(() => !isProcessAlive(pid), "fx to die");
+        const before = run.sent.length;
+        const resumed = await run.relaunch("--resume last", `${run.stderrPath}.resumed`);
+        const resumedIndex = () => run.sent.findIndex((req, index) => index >= before && req.body.includes("MREC_RESUME"));
+        await waitForCondition(() => resumedIndex() >= 0, "the resumed request");
+        const index = resumedIndex();
+        // The resumed request goes on with the pick, never alpha's speed.
+        expect(run.sent[index]!.model).toBe(BETA);
+        expect(requestSettings(run.sent[index]!.body)).toEqual({ reasoning: "high", speed: undefined });
+        await resumed.waitForReplyAndTurnEnd(`REPLY_${index + 1}_${BETA}`, TIMEOUT);
+        expect(run.sent.slice(before).map((req) => req.model)).toEqual([BETA]);
+        expect(readFileSync(`${run.stderrPath}.resumed`, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
   );
 
   /** The PNG images one outgoing request carries. */

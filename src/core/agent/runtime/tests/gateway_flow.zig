@@ -15128,6 +15128,322 @@ test "processQueuedPrompt continues a GPT-6 404 request with an effort update fo
     try expectSavedEffort(&hooks, "xhigh", "xhigh");
 }
 
+const alpha_not_found = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}";
+
+/// Runs `job`, made by `fixture`, on its root path, where the first 404
+/// waits for the person, who picks `picked` with `settings`.
+fn runRootPick(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, fixture: *PromptFixture, job: QueuedPrompt, picked: []const []const u8, settings: runtime_deps.PickedSettings) !void {
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = picked;
+    hooks.missing_model_settings = settings;
+    try runFakePrompt(gateway, hooks, config, job);
+}
+
+test "a 404 request that goes on on a GPT-6 model picked with its effort names the anchor and sends the pick as an update (D106)" {
+    const alloc = std.testing.allocator;
+    const second = "openai/gpt-6.2";
+    const completions = [_]FakeCompletion{
+        .{ .status = .not_found, .err_body = alpha_not_found },
+        .{ .content = "Done" },
+    };
+    const capabilities: model_capabilities.Capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) };
+    const overrides = [_]ModelCapabilityOverride{
+        .{ .model = "alpha", .capabilities = capabilities },
+        .{ .model = second, .capabilities = capabilities },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var history = [_]HistoryTurn{turnThatAsked(types.ReasoningEffort.literal("high"))};
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
+    job.history = &history;
+
+    try runRootPick(&gateway, &hooks, &fixture, job, &.{second}, .{ .effort = types.ReasoningEffort.literal("xhigh"), .fast_mode = false, .ultrafast_mode = false });
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"low\"");
+    try expectBodyNotContains(&gateway, 0, "reasoningEffortUpdate");
+    try std.testing.expectEqualStrings(second, gateway.request_models.items[1]);
+    // The session's first effort stays the request's own, and the pick goes
+    // as the turn's update.
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"high\"");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, gateway.request_bodies.items[1], "\"reasoningEffortUpdate\":\"xhigh\""));
+    try expectSavedEffort(&hooks, "xhigh", "xhigh");
+}
+
+test "a 404 request that goes on on a GPT-6 model the held catalog does not describe reads its levels before the turn decides (D106)" {
+    const alloc = std.testing.allocator;
+    const second = "openai/gpt-6.2";
+    const completions = [_]FakeCompletion{
+        .{ .status = .not_found, .err_body = alpha_not_found },
+        .{ .content = "Done" },
+    };
+    const listed: model_capabilities.Capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) };
+    // What the host holds: alpha in full, the picked model with no levels.
+    const available = [_]ModelCapabilityOverride{
+        .{ .model = "alpha", .capabilities = listed },
+        .{ .model = second, .capabilities = .{ .context_window = 400_000 } },
+    };
+    const resolved = [_]ModelCapabilityOverride{
+        .{ .model = "alpha", .capabilities = listed },
+        .{ .model = second, .capabilities = listed },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &available;
+    hooks.capability_overrides = &resolved;
+    var history = [_]HistoryTurn{turnThatAsked(types.ReasoningEffort.literal("high"))};
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
+    job.history = &history;
+
+    try runRootPick(&gateway, &hooks, &fixture, job, &.{second}, .{ .effort = types.ReasoningEffort.literal("xhigh"), .fast_mode = false, .ultrafast_mode = false });
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.capability_queries.items.len);
+    try std.testing.expectEqualStrings(second, hooks.capability_queries.items[0]);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"high\"");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, gateway.request_bodies.items[1], "\"reasoningEffortUpdate\":\"xhigh\""));
+    try expectSavedEffort(&hooks, "xhigh", "xhigh");
+}
+
+test "a model picked with Fast that the held catalog does not confirm reads its support before the request drops Fast" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .not_found, .err_body = alpha_not_found },
+        .{ .content = "Done" },
+    };
+    const fast = model_capabilities.resolveCapabilities("alpha", .{ .supports_fast_mode = true });
+    const unconfirmed = model_capabilities.resolveCapabilities("beta", .{ .supports_fast_mode = false });
+    const available = [_]ModelCapabilityOverride{
+        .{ .model = "alpha", .capabilities = fast },
+        .{ .model = "beta", .capabilities = unconfirmed },
+    };
+    const resolved = [_]ModelCapabilityOverride{
+        .{ .model = "alpha", .capabilities = fast },
+        .{ .model = "beta", .capabilities = model_capabilities.resolveCapabilities("beta", .{ .supports_fast_mode = true }) },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &available;
+    hooks.capability_overrides = &resolved;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+
+    try runRootPick(&gateway, &hooks, &fixture, job, &.{"beta"}, .{ .effort = job.agent_settings.effort, .fast_mode = true, .ultrafast_mode = false });
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try expectBodyNotContains(&gateway, 0, "\"speed\":\"fast\"");
+    try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
+    try expectBodyContains(&gateway, 1, "\"speed\":\"fast\"");
+}
+
+test "a cancel while a picked model's capabilities are read sends nothing more and ends the turn as cancelled" {
+    const alloc = std.testing.allocator;
+    const second = "openai/gpt-6.2";
+    const completions = [_]FakeCompletion{
+        .{ .status = .not_found, .err_body = alpha_not_found },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" },
+    };
+    const listed: model_capabilities.Capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) };
+    const available = [_]ModelCapabilityOverride{
+        .{ .model = "alpha", .capabilities = listed },
+        .{ .model = second, .capabilities = .{ .context_window = 400_000 } },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &available;
+    hooks.capability_overrides = &available;
+    var fixture = PromptFixture{};
+    hooks.cancel_first_capability_resolution = &fixture.cancel_flag;
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
+
+    try runRootPick(&gateway, &hooks, &fixture, job, &.{second}, .{ .effort = types.ReasoningEffort.literal("xhigh"), .fast_mode = false, .ultrafast_mode = false });
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.capability_queries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+    try std.testing.expect(hooks.history_turns.items[hooks.history_turns.items.len - 1] == .interrupted);
+}
+
+test "a GPT-6 404 request that goes on on another model picked with its effort keeps no GPT-6 effort state (D106)" {
+    const alloc = std.testing.allocator;
+    const first = "openai/gpt-6.1-sol";
+    const completions = [_]FakeCompletion{
+        .{ .status = .not_found, .err_body = "{\"error\":{\"message\":\"Model 'openai/gpt-6.1-sol' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}" },
+        .{ .content = "Done" },
+    };
+    const capabilities: model_capabilities.Capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) };
+    const overrides = [_]ModelCapabilityOverride{
+        .{ .model = first, .capabilities = capabilities },
+        .{ .model = "beta", .capabilities = capabilities },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var history = [_]HistoryTurn{turnThatAsked(types.ReasoningEffort.literal("high"))};
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(first);
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
+    job.history = &history;
+
+    try runRootPick(&gateway, &hooks, &fixture, job, &.{"beta"}, .{ .effort = types.ReasoningEffort.literal("medium"), .fast_mode = false, .ultrafast_mode = false });
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try expectBodyContains(&gateway, 0, effort_update_low);
+    try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"medium\"");
+    try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
+    // The turn ran on a model that takes no effort updates, so it saves
+    // none, and a later GPT-6 turn never counts one it did not send.
+    try expectSavedEffort(&hooks, null, null);
+}
+
+test "a 404 after a reply cut while it reasoned goes on at the effort picked with the replacement model" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .finish_reason = .length },
+        .{ .status = .not_found, .err_body = alpha_not_found },
+        .{ .content = "Done" },
+    };
+    const capabilities: model_capabilities.Capabilities = .{ .context_window = 200_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) };
+    const overrides = [_]ModelCapabilityOverride{
+        .{ .model = "alpha", .capabilities = capabilities },
+        .{ .model = "beta", .capabilities = capabilities },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.agent_settings.effort = types.ReasoningEffort.literal("medium");
+
+    try runRootPick(&gateway, &hooks, &fixture, job, &.{"beta"}, .{ .effort = types.ReasoningEffort.literal("high"), .fast_mode = false, .ultrafast_mode = false });
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"medium\"");
+    // alpha's resend after its cut reasons less.
+    try std.testing.expectEqualStrings("alpha", gateway.request_models.items[1]);
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"low\"");
+    // The lower effort was alpha's; beta runs at the effort picked with it.
+    try std.testing.expectEqualStrings("beta", gateway.request_models.items[2]);
+    try expectBodyContains(&gateway, 2, "\"reasoning\":\"high\"");
+}
+
+test "a model picked after the old model's errors dropped Fast sends Fast again when the pick asks for it" {
+    const alloc = std.testing.allocator;
+    const first = "anthropic/claude-opus-4.6";
+    const second = "anthropic/claude-fable-5.2";
+    const unexplained = unclearProviderError(.unexplained_error_finish, null);
+    const completions = [_]FakeCompletion{
+        unexplained,
+        unexplained,
+        unexplained,
+        .{ .status = .not_found, .err_body = "{\"error\":{\"message\":\"Model 'anthropic/claude-opus-4.6' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}" },
+        .{ .content = "Done" },
+    };
+    const overrides = [_]ModelCapabilityOverride{
+        .{ .model = first, .capabilities = model_capabilities.resolveCapabilities(first, .{ .supports_fast_mode = true }) },
+        .{ .model = second, .capabilities = model_capabilities.resolveCapabilities(second, .{ .supports_fast_mode = true }) },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(first);
+    job.agent_settings.fast_mode = true;
+
+    try runRootPick(&gateway, &hooks, &fixture, job, &.{second}, .{ .effort = job.agent_settings.effort, .fast_mode = true, .ultrafast_mode = false });
+
+    try std.testing.expectEqual(@as(usize, 5), gateway.request_models.items.len);
+    const fast_speed = "\"speed\":\"fast\"";
+    for (0..3) |index| try expectBodyContains(&gateway, index, fast_speed);
+    // The third error dropped Fast for the first model's resend.
+    try expectBodyNotContains(&gateway, 3, fast_speed);
+    try std.testing.expectEqualStrings(second, gateway.request_models.items[4]);
+    try expectBodyContains(&gateway, 4, fast_speed);
+}
+
+test "a recovery checkpoint after a model pick names the speed picked with it as the requested one" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_after_pick", "read_file", "{\"path\":\"a\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .status = .not_found, .err_body = alpha_not_found },
+        .{ .tool_calls = &calls },
+        .{ .content = "Done" },
+    };
+    const capabilities = model_capabilities.resolveCapabilities("alpha", .{ .supports_fast_mode = true });
+    const overrides = [_]ModelCapabilityOverride{
+        .{ .model = "alpha", .capabilities = capabilities },
+        .{ .model = "beta", .capabilities = capabilities },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    hooks.enable_recovery_checkpoint = true;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.agent_settings.fast_mode = true;
+
+    try runRootPick(&gateway, &hooks, &fixture, job, &.{"beta"}, .{ .effort = job.agent_settings.effort, .fast_mode = false, .ultrafast_mode = false });
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
+    try expectBodyContains(&gateway, 0, "\"speed\":\"fast\"");
+    for (1..3) |index| {
+        try std.testing.expectEqualStrings("beta", gateway.request_models.items[index]);
+        try expectBodyNotContains(&gateway, index, "\"speed\":\"fast\"");
+    }
+    // Every save after the pick names the person's selection as normal speed,
+    // so a resume sees no selection change and stays at normal speed.
+    var after_pick: usize = 0;
+    for (hooks.recovery_checkpoints.items) |checkpoint| {
+        if (!std.mem.eql(u8, checkpoint.authority.model, "beta")) continue;
+        after_pick += 1;
+        try std.testing.expect(!checkpoint.requested_fast_mode);
+        try std.testing.expect(!checkpoint.fast_mode);
+    }
+    try std.testing.expect(after_pick > 0);
+}
+
 test "processQueuedPrompt resumes post-tool root step-1 404 model_not_found without re-running step-0 tool" {
     const alloc = std.testing.allocator;
     const tool_calls = [_]types.ToolCall{.{
