@@ -1016,7 +1016,7 @@ pub fn secretValueCovers(text: []const u8, index: usize) bool {
 }
 
 /// The text that replaces each secret span in masked output.
-const redaction_marker = "[redacted]";
+pub const redaction_marker = "[redacted]";
 
 /// `maskSecrets` for fixed buffers, as `maskSecretsCutShortInto` uses it. It
 /// writes the masked `text` into `out` and returns the part that was written.

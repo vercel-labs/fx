@@ -7802,6 +7802,26 @@ test "a failed call's record keeps the provider's words on one line, with the ca
     try std.testing.expectEqual(@as(?[]const u8, null), settledCallRecord(arena, key, &gateway, "m", 0, &answered, &not_cancelled, null, &.{}).failure_detail);
 }
 
+test "a failed call's record masks a password field in an error object it saves as JSON" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gateway: model_provider.ProviderId = .gateway;
+    const not_cancelled: std.atomic.Value(bool) = .init(false);
+    const password = "opaque-pass-value-7Qm2";
+    // A stream that ended with status 200 on an error object with no code or
+    // message, which the client saves rendered as JSON.
+    const refused: runtime_gateway_step.StreamResult = .{ .completed = .{ .completion = .{
+        .finish_reason = .provider_error,
+        .provider_failure_cause = .non_retryable,
+        .provider_failure_detail = "{\"type\":\"upstream_auth\",\"password\":\"" ++ password ++ "\"}",
+    } } };
+    const record = settledCallRecord(arena, "fixture-secret-key", &gateway, "test/model", 0, &refused, &not_cancelled, null, &.{});
+    const detail = record.failure_detail orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, detail, "upstream_auth") != null);
+    try std.testing.expect(std.mem.find(u8, detail, password) == null);
+}
+
 /// The turn's model call sink for requests made outside the step loop, such
 /// as compaction (`model_call_record.Sink`).
 const TurnModelCalls = struct {
