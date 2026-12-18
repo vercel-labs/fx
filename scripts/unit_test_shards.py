@@ -303,7 +303,7 @@ def module_door_problems(src: pathlib.Path = SRC) -> list[str]:
     for module in _modules_in(src):
         folder = src / module.folder[len("src/") :]
         door = src / module.door[len("src/") :]
-        lines = zig_text.read(door).split("\n")
+        lines = zig_text.lines(zig_text.read(door))
         start = next((n for n, line in enumerate(lines) if line == "test {"), None)
         block: list[str] = []
         if start is not None:
