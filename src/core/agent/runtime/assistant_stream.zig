@@ -1220,7 +1220,7 @@ const BacktickRuns = struct {
                 continue;
             }
             const run = runLength(text, i, '`');
-            if (run <= max_code_span_backticks) self.last_start[run] = i + 1;
+            if (run <= max_code_span_backticks) self.last_start[run] = @max(self.last_start[run], i + 1);
             if (run == len) return i;
             i += run;
         }
@@ -1229,12 +1229,21 @@ const BacktickRuns = struct {
     }
 };
 
-const EmphasisRun = struct { at: usize, len: usize };
+const EmphasisRun = struct {
+    at: usize,
+    /// Stars not yet used by a pair.
+    len: usize,
+    /// The run's length before any pairing, for the rule of 3.
+    original: usize,
+    /// The run can also close.
+    both: bool,
+};
 
 /// Pairs star runs in `text[from..to]` by CommonMark's flanking rules: a run
 /// opens when text follows it and closes when text comes before it. A closer
-/// uses as many stars as the nearest opener has, so `**a***b*` pairs fully. A
-/// run with spaces on both sides, or one with no partner, is literal text.
+/// uses as many stars as the nearest opener has, so `**a***b*` pairs fully,
+/// and skips an opener that CommonMark's rule of 3 forbids. A run with spaces
+/// on both sides, or one with no partner, is literal text.
 /// `openers` carries open runs across code spans, so `**`x`**` pairs.
 fn markEmphasisPairs(alloc: Allocator, text: []const u8, from: usize, to: usize, drop: []bool, openers: *std.ArrayList(EmphasisRun)) Allocator.Error!void {
     var i = from;
@@ -1248,10 +1257,13 @@ fn markEmphasisPairs(alloc: Allocator, text: []const u8, from: usize, to: usize,
         const after: u8 = if (i + len >= text.len) ' ' else text[i + len];
         const opens = !isMarkdownSpace(after) and (!isMarkdownPunct(after) or isMarkdownSpace(before) or isMarkdownPunct(before));
         const closes = !isMarkdownSpace(before) and (!isMarkdownPunct(before) or isMarkdownSpace(after) or isMarkdownPunct(after));
-        var rest: EmphasisRun = .{ .at = i, .len = len };
+        var rest: EmphasisRun = .{ .at = i, .len = len, .original = len, .both = opens and closes };
         if (closes) {
-            while (rest.len > 0 and openers.items.len > 0) {
-                const top = &openers.items[openers.items.len - 1];
+            while (rest.len > 0) {
+                const index = matchingOpener(openers.items, rest) orelse break;
+                // Openers between the pair can no longer close anything.
+                openers.shrinkRetainingCapacity(index + 1);
+                const top = &openers.items[index];
                 const used = @min(top.len, rest.len);
                 @memset(drop[top.at + top.len - used ..][0..used], true);
                 @memset(drop[rest.at..][0..used], true);
@@ -1264,6 +1276,22 @@ fn markEmphasisPairs(alloc: Allocator, text: []const u8, from: usize, to: usize,
         if (rest.len > 0 and opens) try openers.append(alloc, rest);
         i += len;
     }
+}
+
+/// The nearest opener that `closer` may pair with. CommonMark's rule of 3:
+/// when either run can both open and close, their original lengths may not
+/// add up to a multiple of 3 unless both are multiples of 3.
+fn matchingOpener(openers: []const EmphasisRun, closer: EmphasisRun) ?usize {
+    var index = openers.len;
+    while (index > 0) {
+        index -= 1;
+        const opener = openers[index];
+        const sum = opener.original + closer.original;
+        const forbidden = (opener.both or closer.both) and sum % 3 == 0 and
+            !(opener.original % 3 == 0 and closer.original % 3 == 0);
+        if (!forbidden) return index;
+    }
+    return null;
 }
 
 fn isMarkdownSpace(byte: u8) bool {
@@ -2917,6 +2945,9 @@ test "normalizeAssistantTextForDisplay keeps stars and backticks that are not Ma
         .{ "Hello *", "Hello *" },
         .{ "**Step 1:\nDo it**", "Step 1:\nDo it" },
         .{ "**a***b*", "ab" },
+        .{ "*a**b***", "ab" },
+        .{ "**a*b***", "ab" },
+        .{ "Use ``` to fence; `a``b` and ``c`d``", "Use ``` to fence; a``b and c`d" },
         .{ "*one*\n\n*two*", "one\n\ntwo" },
         .{ "**open\n\nclose**", "**open\n\nclose**" },
     }) |case| {
