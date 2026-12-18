@@ -257,6 +257,8 @@ function startAuthFixtureOnce(
     scopesSupportedJson?: string;
     /** The authorization server publishes no metadata, so a sign-in can't find where to go. */
     omitAuthorizationMetadata?: boolean;
+    /** Answer the metadata's well-known URL with a 302 to this path, where the metadata is served, or to this URL. */
+    metadataMovedTo?: string;
     /** With `registration`, the registration endpoint refuses every client. */
     refuseRegistration?: boolean;
     resourceAtOrigin?: boolean;
@@ -369,6 +371,50 @@ function startAuthFixtureOnce(
       ? new Response(answer.body, { status: answer.status, headers: { "content-type": "application/json" } })
       : Response.json(answer.body, { status: answer.status });
 
+  /** The authorization server metadata, which a moved well-known URL serves too. */
+  const authorizationMetadata = async (origin: string) => {
+    if (options.omitAuthorizationMetadata) return new Response("not found", { status: 404 });
+    if (options.discoveryDelayMs) await Bun.sleep(options.discoveryDelayMs);
+    const query = [
+      ...(options.authorizationEndpointPad ? [`pad=${"a".repeat(options.authorizationEndpointPad)}`] : []),
+      ...(options.authorizationEndpointMarks ? [`marks=${options.authorizationEndpointMarks}`] : []),
+    ].join("&");
+    const metadata = {
+      issuer: origin,
+      authorization_endpoint: `${origin}/authorize${query ? `?${query}` : ""}`,
+      token_endpoint: options.tokenEndpoint ?? `${origin}/token`,
+      revocation_endpoint: `${origin}/revoke`,
+      ...(options.omitScopes
+        ? {}
+        : { scopes_supported: ["tools.read", "tools.call", "offline_access"] }),
+      grant_types_supported: ["authorization_code", "refresh_token"],
+      token_endpoint_auth_methods_supported: ["none"],
+      code_challenge_methods_supported: ["S256"],
+      authorization_response_iss_parameter_supported: true,
+      ...(options.registration ? { registration_endpoint: `${origin}/register` } : {}),
+      ...(options.clientIdMetadataDocuments ? { client_id_metadata_document_supported: true } : {}),
+    };
+    if (options.pkceMethodsJson !== undefined || options.scopesSupportedJson !== undefined) {
+      // Raw text, which JSON.stringify can't write for an escape, since it never escapes a letter.
+      let text = JSON.stringify(metadata);
+      if (options.pkceMethodsJson !== undefined) {
+        text = text.replace('"code_challenge_methods_supported":["S256"]', `"code_challenge_methods_supported":${options.pkceMethodsJson}`);
+      }
+      if (options.scopesSupportedJson !== undefined) {
+        text = text.replace('"scopes_supported":["tools.read","tools.call","offline_access"]', `"scopes_supported":${options.scopesSupportedJson}`);
+      }
+      return new Response(text, { headers: { "content-type": "application/json" } });
+    }
+    if (options.authorizationMetadataContentType) {
+      return new Response(JSON.stringify(metadata), {
+        headers: {
+          "content-type": options.authorizationMetadataContentType,
+        },
+      });
+    }
+    return Response.json(metadata);
+  };
+
   const server = Bun.serve({
     port: 0,
     idleTimeout: 30,
@@ -466,46 +512,11 @@ function startAuthFixtureOnce(
         });
       }
       if (url.pathname === "/.well-known/oauth-authorization-server") {
-        if (options.omitAuthorizationMetadata) return new Response("not found", { status: 404 });
-        if (options.discoveryDelayMs) await Bun.sleep(options.discoveryDelayMs);
-        const query = [
-          ...(options.authorizationEndpointPad ? [`pad=${"a".repeat(options.authorizationEndpointPad)}`] : []),
-          ...(options.authorizationEndpointMarks ? [`marks=${options.authorizationEndpointMarks}`] : []),
-        ].join("&");
-        const metadata = {
-          issuer: origin,
-          authorization_endpoint: `${origin}/authorize${query ? `?${query}` : ""}`,
-          token_endpoint: options.tokenEndpoint ?? `${origin}/token`,
-          revocation_endpoint: `${origin}/revoke`,
-          ...(options.omitScopes
-            ? {}
-            : { scopes_supported: ["tools.read", "tools.call", "offline_access"] }),
-          grant_types_supported: ["authorization_code", "refresh_token"],
-          token_endpoint_auth_methods_supported: ["none"],
-          code_challenge_methods_supported: ["S256"],
-          authorization_response_iss_parameter_supported: true,
-          ...(options.registration ? { registration_endpoint: `${origin}/register` } : {}),
-          ...(options.clientIdMetadataDocuments ? { client_id_metadata_document_supported: true } : {}),
-        };
-        if (options.pkceMethodsJson !== undefined || options.scopesSupportedJson !== undefined) {
-          // Raw text, which JSON.stringify can't write for an escape, since it never escapes a letter.
-          let text = JSON.stringify(metadata);
-          if (options.pkceMethodsJson !== undefined) {
-            text = text.replace('"code_challenge_methods_supported":["S256"]', `"code_challenge_methods_supported":${options.pkceMethodsJson}`);
-          }
-          if (options.scopesSupportedJson !== undefined) {
-            text = text.replace('"scopes_supported":["tools.read","tools.call","offline_access"]', `"scopes_supported":${options.scopesSupportedJson}`);
-          }
-          return new Response(text, { headers: { "content-type": "application/json" } });
-        }
-        if (options.authorizationMetadataContentType) {
-          return new Response(JSON.stringify(metadata), {
-            headers: {
-              "content-type": options.authorizationMetadataContentType,
-            },
-          });
-        }
-        return Response.json(metadata);
+        if (options.metadataMovedTo) return Response.redirect(new URL(options.metadataMovedTo, origin).href, 302);
+        return await authorizationMetadata(origin);
+      }
+      if (options.metadataMovedTo && url.pathname === options.metadataMovedTo) {
+        return await authorizationMetadata(origin);
       }
       if (url.pathname === "/authorize") {
         authorizationRequests += 1;
@@ -6049,6 +6060,39 @@ describe("MCP login", () => {
     expect(auth.authorizationRequests).toBe(0);
     expect(auth.tokenExchanges).toBe(0);
     expect(existsSync(join(root.home, ".fx", "mcp-credentials", "credentials-v3.json"))).toBe(false);
+  }, 30_000);
+
+  // A hosted issuer that moved its RFC 8414 document answers the well-known URL
+  // with a 302 to another path on its own origin. Before, discovery read the
+  // redirect as the document and ended without a sign-in address.
+  test("fx mcp login follows a same-origin redirect to the authorization server's metadata", async () => {
+    const moved = "/as/oauth-authorization-server";
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { metadataMovedTo: moved });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.stderr).toBe("");
+    expectExit0(login);
+    expect(login.stdout).toContain("Signed in to fixture.");
+    expect(auth.requests.filter((r) => r.path === "/.well-known/oauth-authorization-server").length).toBe(1);
+    expect(auth.requests.filter((r) => r.path === moved).length).toBe(1);
+  }, 30_000);
+
+  // A redirect to another origin would take the sign-in to a server the
+  // discovery rules never chose, so it is refused, and the words say which
+  // address was refused and why.
+  test("fx mcp login refuses a metadata redirect to another origin, naming it", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { metadataMovedTo: "http://127.0.0.1:1/metadata" });
+    const root = createRoot(auth);
+    const login = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env: v2Env(root), timeoutMs: 20_000 });
+    expect(login.code).not.toBe(0);
+    const said = `${login.stdout}${login.stderr}`;
+    expect(said).toContain("its sign-in metadata redirects where fx won't follow");
+    expect(said).toContain("http://127.0.0.1:1/metadata: another origin");
+    expect(existsSync(root.openLog)).toBe(false);
+    expect(auth.authorizationRequests).toBe(0);
+    expect(auth.tokenExchanges).toBe(0);
   }, 30_000);
 
   // MongoDB's deployed server answers server/discover with a session error

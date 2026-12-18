@@ -17,6 +17,7 @@ const trace = @import("../io/trace.zig");
 const wire = @import("../protocol/wire.zig");
 
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 pub const Options = struct {
     /// A pre-registered client for this server's authorization server,
@@ -64,6 +65,9 @@ pub const Failure = enum {
     /// Its metadata came as something other than JSON; the message names
     /// what (RFC 8414 §3.2, RFC 9728 §3.2).
     metadata_not_json,
+    /// Its metadata moved, and the redirect was one discovery won't follow;
+    /// the message names the address and why.
+    metadata_redirect,
 };
 
 /// Why the server refused a token fx sent: the status, and the `error` and
@@ -124,6 +128,15 @@ pub const fetch_base: u64 = 3 << 62;
 /// `probe`: the request a sign-in sends first, for the server's challenge.
 const Stage = enum { idle, probe, resource_metadata, server_metadata, registration, token };
 
+/// Why discovery passed over what an authorization server gave: an address fx
+/// won't contact, metadata that isn't JSON, or a redirect it won't follow.
+const DiscoveryRefusal = union(enum) {
+    insecure,
+    internal,
+    not_json,
+    redirect: discovery.RedirectRefusal,
+};
+
 /// What a refresh needs, from the sign-in that brought the tokens.
 const Credential = struct {
     token_endpoint: []const u8,
@@ -171,6 +184,11 @@ pub const Auth = struct {
     redirect_uri: []const u8 = "",
     candidates: []const []const u8 = &.{},
     candidate: usize = 0,
+    /// The URL of the metadata request in flight: the candidate, or where it
+    /// moved to.
+    fetch_url: []const u8 = "",
+    /// How many redirects that request has followed.
+    redirects: u8 = 0,
     prm: ?discovery.ResourceMetadata = null,
     meta: ?discovery.ServerMetadata = null,
     pkce: oauth.Pkce = undefined,
@@ -180,9 +198,11 @@ pub const Auth = struct {
     /// Why the code wasn't redeemed, in the token endpoint's words.
     token_error: ?[]const u8 = null,
     /// Why this discovery passed over an authorization server, if it did.
-    discovery_refusal: ?enum { insecure, internal, not_json } = null,
+    discovery_refusal: ?DiscoveryRefusal = null,
     /// The Content-Type of metadata refused as `not_json`, in the flow arena.
     refused_media: []const u8 = "",
+    /// The address of a refused redirect and why, in the flow arena.
+    refused_redirect: []const u8 = "",
     pending_code: ?[]const u8 = null,
     flow_key: u64 = 0,
     refresh_key: u64 = 0,
@@ -594,6 +614,7 @@ pub const Auth = struct {
                 a.meta = null;
                 a.discovery_refusal = null;
                 a.refused_media = "";
+                a.refused_redirect = "";
                 a.candidates = try discovery.resourceMetadataUrls(a.flow_arena.allocator(), a.server_url, a.challenge_url);
                 a.candidate = 0;
                 try a.fetchCandidate(.resource_metadata);
@@ -627,8 +648,13 @@ pub const Auth = struct {
                         .insecure => .insecure_endpoint,
                         .internal => .internal_endpoint,
                         .not_json => .metadata_not_json,
+                        .redirect => .metadata_redirect,
                     } else why,
-                    .message = if (f.show_error) a.response_error else if (f.stage == .redemption) a.token_error else if (refusal == .not_json) a.refused_media else null,
+                    .message = if (f.show_error) a.response_error else if (f.stage == .redemption) a.token_error else if (refusal) |r| switch (r) {
+                        .not_json => a.refused_media,
+                        .redirect => a.refused_redirect,
+                        else => null,
+                    } else null,
                 } });
             },
             .refused => try a.actions.append(a.gpa, .{ .sign_in_failed = .{ .why = .refused } }),
@@ -643,13 +669,15 @@ pub const Auth = struct {
             // The authorization server's metadata only from hosts discovery may reach.
             if (stage == .server_metadata) if (discovery.refusal(url, a.server_url)) |r| {
                 a.discovery_refusal = switch (r) {
-                    .insecure => .insecure,
-                    .internal => .internal,
+                    .insecure => .{ .insecure = {} },
+                    .internal => .{ .internal = {} },
                 };
                 continue;
             };
             a.stage = stage;
             a.flow_key = a.newKey();
+            a.fetch_url = url;
+            a.redirects = 0;
             a.client.fetch(a.flow_key, .get, url, null, "", &.{.{ .name = "accept", .value = "application/json" }}) catch continue;
             return;
         }
@@ -743,11 +771,12 @@ pub const Auth = struct {
     }
 
     /// The answer to one of this module's requests. False when `key` isn't one.
-    /// `answer` lasts only until the client's next `next`; what is read from it
-    /// is read from a copy kept as long as it's needed. `media` is its
-    /// Content-Type: metadata must be JSON; `challenge` its
-    /// `WWW-Authenticate`, which only a sign-in's probe reads.
-    pub fn fetched(a: *Auth, key: u64, status: u16, media: []const u8, challenge: ?[]const u8, answer: []const u8) Error!bool {
+    /// `answer` and `location` last only until the client's next `next`; what
+    /// is read from them is read from a copy kept as long as it's needed.
+    /// `media` is its Content-Type: metadata must be JSON; `challenge` its
+    /// `WWW-Authenticate`, which only a sign-in's probe reads; `location` its
+    /// `Location`, which only a metadata fetch follows.
+    pub fn fetched(a: *Auth, key: u64, status: u16, media: []const u8, challenge: ?[]const u8, location: ?[]const u8, answer: []const u8) Error!bool {
         if (key == 0) return false;
         if (key == a.revoke_key) {
             a.revoke_key = 0;
@@ -761,6 +790,11 @@ pub const Auth = struct {
         if (key != a.flow_key) return key >= fetch_base;
         a.flow_key = 0;
         const fa = a.flow_arena.allocator();
+        // A metadata document that moved is fetched where it now is.
+        if ((a.stage == .resource_metadata or a.stage == .server_metadata) and moved(status)) {
+            try a.metadataMoved(a.stage, location);
+            return true;
+        }
         // A token answer is read from a scratch copy that goes back wiped as
         // this returns: `keepCredential` keeps its own copies of the tokens.
         var scratch: std.heap.ArenaAllocator = .init(a.client.wipingAllocator());
@@ -774,7 +808,7 @@ pub const Auth = struct {
         // Metadata that came as something else isn't read; the sign-in
         // names what came if no other candidate has JSON.
         if ((a.stage == .resource_metadata or a.stage == .server_metadata) and status == 200 and !http.isJson(media)) {
-            a.discovery_refusal = .not_json;
+            a.discovery_refusal = .{ .not_json = {} };
             a.refused_media = try fa.dupe(u8, media);
             try a.fetchCandidate(a.stage);
             return true;
@@ -820,8 +854,8 @@ pub const Auth = struct {
                     return true;
                 } else |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.InsecureEndpoint => a.discovery_refusal = .insecure,
-                    error.InternalEndpoint => a.discovery_refusal = .internal,
+                    error.InsecureEndpoint => a.discovery_refusal = .{ .insecure = {} },
+                    error.InternalEndpoint => a.discovery_refusal = .{ .internal = {} },
                     else => {},
                 };
                 try a.fetchCandidate(.server_metadata);
@@ -847,6 +881,46 @@ pub const Auth = struct {
             },
         }
         return true;
+    }
+
+    /// Whether `status` says the answer is somewhere else.
+    fn moved(status: u16) bool {
+        return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
+    }
+
+    /// A metadata document's answer said it moved: fetch it there when
+    /// discovery may follow, else record why not and take the next candidate.
+    fn metadataMoved(a: *Auth, stage: Stage, location: ?[]const u8) Error!void {
+        const fa = a.flow_arena.allocator();
+        // The answer's own copy goes with it, so the next request's URL is
+        // the flow's to keep.
+        const given = try fa.dupe(u8, location orelse return a.refuseRedirect(stage, "", .malformed));
+        switch (try discovery.redirect(fa, a.fetch_url, given, a.redirects, a.server_url)) {
+            .to => |next| {
+                a.redirects += 1;
+                a.stage = stage;
+                a.flow_key = a.newKey();
+                a.fetch_url = next;
+                a.client.fetch(a.flow_key, .get, next, null, "", &.{.{ .name = "accept", .value = "application/json" }}) catch return a.fetchCandidate(stage);
+            },
+            .refused => |why| try a.refuseRedirect(stage, given, why),
+        }
+    }
+
+    /// Records a redirect discovery won't follow, with the address it named,
+    /// and moves on to the next candidate.
+    fn refuseRedirect(a: *Auth, stage: Stage, to: []const u8, why: discovery.RedirectRefusal) Error!void {
+        const wa = a.flow_arena.allocator();
+        const said = switch (why) {
+            .another_origin => "another origin",
+            .insecure => "plain HTTP, not HTTPS",
+            .internal => "an internal address",
+            .too_many => "more redirects than fx follows",
+            .malformed => "no address fx can fetch",
+        };
+        a.discovery_refusal = .{ .redirect = why };
+        a.refused_redirect = if (to.len == 0) try wa.dupe(u8, said) else try std.mem.concat(wa, u8, &.{ to, ": ", said });
+        try a.fetchCandidate(stage);
     }
 
     fn onRefreshAnswer(a: *Auth, status: u16, body: []const u8) Error!void {
@@ -1032,7 +1106,7 @@ fn expectRefusalWiped(answer: []const u8) !void {
         a.flow.phase = .redeeming;
         a.stage = .token;
         a.flow_key = a.newKey();
-        try testing.expect(try a.fetched(a.flow_key, 400, "application/json", null, answer));
+        try testing.expect(try a.fetched(a.flow_key, 400, "application/json", null, null, answer));
         try testing.expectEqual(@as(usize, 1), a.actions.items.len);
         const failed = a.actions.items[0].sign_in_failed;
         try testing.expectEqual(Failure.redemption, failed.why);
@@ -1131,7 +1205,7 @@ test "a refresh answer's tokens are held once, not again in the sign-in's arena"
     try testing.expect(try h.auth.restore(try heldLogin(&buffer, "s", "none")));
     try h.auth.sendRefresh();
     // Written as escapes, so reading it decodes a copy of its own.
-    try testing.expect(try h.auth.fetched(h.auth.refresh_key, 200, "application/json", null, "{\"access_token\":\"at2\",\"token_type\":\"Bearer\",\"refresh_token\":\"\\u0053ECRET_MARK-rotated\"}"));
+    try testing.expect(try h.auth.fetched(h.auth.refresh_key, 200, "application/json", null, null, "{\"access_token\":\"at2\",\"token_type\":\"Bearer\",\"refresh_token\":\"\\u0053ECRET_MARK-rotated\"}"));
     try testing.expectEqualStrings("SECRET_MARK-rotated", h.auth.refresh_token.?);
     try testing.expectEqual(@as(usize, 1), scan.holding());
 }
@@ -1178,7 +1252,7 @@ test "a sign-in's token answer leaves its tokens held once, not again in the sig
     a.stage = .token;
     a.flow_key = a.newKey();
     // Written as escapes, so reading it decodes a copy of its own.
-    try testing.expect(try a.fetched(a.flow_key, 200, "application/json", null, "{\"access_token\":\"at2\",\"token_type\":\"Bearer\",\"refresh_token\":\"\\u0053ECRET_MARK-redeemed\"}"));
+    try testing.expect(try a.fetched(a.flow_key, 200, "application/json", null, null, "{\"access_token\":\"at2\",\"token_type\":\"Bearer\",\"refresh_token\":\"\\u0053ECRET_MARK-redeemed\"}"));
     try testing.expectEqualStrings("SECRET_MARK-redeemed", a.refresh_token.?);
     try testing.expectEqual(@as(usize, 1), scan.holding());
 }
@@ -1216,7 +1290,7 @@ test "the next sign-in gives back the last one's refusal, which quotes its code"
     a.flow.phase = .redeeming;
     a.stage = .token;
     a.flow_key = a.newKey();
-    try testing.expect(try a.fetched(a.flow_key, 400, "application/json", null, "{\"error\":\"invalid_grant\",\"error_description\":\"" ++ refused_token ++ " was refused\"}"));
+    try testing.expect(try a.fetched(a.flow_key, 400, "application/json", null, null, "{\"error\":\"invalid_grant\",\"error_description\":\"" ++ refused_token ++ " was refused\"}"));
     try testing.expect(scan.holding() > 0);
     try a.signIn("http://127.0.0.1:9/callback");
     try testing.expectEqual(@as(usize, 0), scan.holding());
@@ -1332,7 +1406,7 @@ test "a refresh the host decides waits for it, and ends however it does: replace
             .answered => {
                 a.refresh_due = false;
                 a.refresh_key = a.newKey();
-                _ = try a.fetched(a.refresh_key, 200, "application/json", null, "{\"access_token\":\"at3\",\"token_type\":\"Bearer\",\"refresh_token\":\"rt3\",\"expires_in\":3600}");
+                _ = try a.fetched(a.refresh_key, 200, "application/json", null, null, "{\"access_token\":\"at3\",\"token_type\":\"Bearer\",\"refresh_token\":\"rt3\",\"expires_in\":3600}");
                 try testing.expectEqual(@as(usize, 3), actions.len);
                 try testing.expect(actions.*[0] == .save);
                 try testing.expect(actions.*[1] == .post and actions.*[1].post.key == 1);
@@ -1343,7 +1417,7 @@ test "a refresh the host decides waits for it, and ends however it does: replace
             .refused => {
                 a.refresh_due = false;
                 a.refresh_key = a.newKey();
-                _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+                _ = try a.fetched(a.refresh_key, 400, "application/json", null, null, "{\"error\":\"invalid_grant\"}");
                 try testing.expect(actions.*[0] == .save);
                 try testing.expect(actions.*[actions.len - 1] == .refresh_ended);
                 try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
@@ -1353,7 +1427,7 @@ test "a refresh the host decides waits for it, and ends however it does: replace
             .refused_200 => {
                 a.refresh_due = false;
                 a.refresh_key = a.newKey();
-                _ = try a.fetched(a.refresh_key, 200, "application/json", null, "{\"ok\":false,\"error\":\"invalid_refresh_token\"}");
+                _ = try a.fetched(a.refresh_key, 200, "application/json", null, null, "{\"ok\":false,\"error\":\"invalid_refresh_token\"}");
                 try testing.expect(actions.*[0] == .save);
                 try testing.expect(actions.*[actions.len - 1] == .refresh_ended);
                 try testing.expectEqual(@as(?[]const u8, null), a.authorization(a.gate.gen));
@@ -1364,7 +1438,7 @@ test "a refresh the host decides waits for it, and ends however it does: replace
             .failed_200 => {
                 a.refresh_due = false;
                 a.refresh_key = a.newKey();
-                _ = try a.fetched(a.refresh_key, 200, "application/json", null, "{\"ok\":false,\"error\":\"internal_error\"}");
+                _ = try a.fetched(a.refresh_key, 200, "application/json", null, null, "{\"ok\":false,\"error\":\"internal_error\"}");
                 for (actions.*) |x| try testing.expect(x != .save);
                 try testing.expect(actions.*[actions.len - 1] == .refresh_ended);
                 try testing.expectEqualStrings("rt", a.refresh_token.?);
@@ -1373,7 +1447,7 @@ test "a refresh the host decides waits for it, and ends however it does: replace
             .failed_429 => {
                 a.refresh_due = false;
                 a.refresh_key = a.newKey();
-                _ = try a.fetched(a.refresh_key, 429, "application/json", null, "{\"error\":\"slow_down\"}");
+                _ = try a.fetched(a.refresh_key, 429, "application/json", null, null, "{\"error\":\"slow_down\"}");
                 for (actions.*) |x| try testing.expect(x != .save);
                 try testing.expect(actions.*[actions.len - 1] == .refresh_ended);
                 try testing.expectEqualStrings("rt", a.refresh_token.?);
@@ -1411,7 +1485,7 @@ test "a refused refresh asks for a sign-in naming the refusal, and so does a log
         a.refresh_key = a.newKey();
         var answer: [160]u8 = undefined;
         // The description names a token; only the code and status go on.
-        _ = try a.fetched(a.refresh_key, status, "application/json", null, try std.mem.print(&answer, "{{\"error\":\"{s}\",\"error_description\":\"rt-{s} was used\"}}", .{ code, access }));
+        _ = try a.fetched(a.refresh_key, status, "application/json", null, null, try std.mem.print(&answer, "{{\"error\":\"{s}\",\"error_description\":\"rt-{s} was used\"}}", .{ code, access }));
         var asked: usize = 0;
         for (actions.*) |x| if (x == .needs_sign_in) {
             asked += 1;
@@ -1439,11 +1513,11 @@ test "a refused refresh says whether its token went out before in a refresh that
         if (unanswered_first) {
             // No answer, as a timeout ends it: the tokens stay, and the same refresh token goes out again.
             a.refresh_key = a.newKey();
-            _ = try a.fetched(a.refresh_key, 0, "", null, "");
+            _ = try a.fetched(a.refresh_key, 0, "", null, null, "");
             try testing.expect(a.refresh_token != null);
         }
         a.refresh_key = a.newKey();
-        _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+        _ = try a.fetched(a.refresh_key, 400, "application/json", null, null, "{\"error\":\"invalid_grant\"}");
         const refused = a.lastRefusal() orelse return error.TestUnexpectedResult;
         try testing.expectEqual(unanswered_first, refused.resent);
         // The dropped tokens take the fact with them.
@@ -1462,16 +1536,16 @@ test "a refresh answered with a new access token, but no new refresh token, ends
         "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
     try testing.expect(try a.restore(saved));
     a.refresh_key = a.newKey();
-    _ = try a.fetched(a.refresh_key, 0, "", null, "");
+    _ = try a.fetched(a.refresh_key, 0, "", null, null, "");
     try testing.expect(a.refresh_unanswered);
     // The server took the same refresh token again (RFC 6749 lets it keep it): the refresh with no answer
     // didn't use it up, so a later refusal of it says nothing about that one.
     a.refresh_key = a.newKey();
-    _ = try a.fetched(a.refresh_key, 200, "application/json", null, "{\"access_token\":\"at2\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
+    _ = try a.fetched(a.refresh_key, 200, "application/json", null, null, "{\"access_token\":\"at2\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
     try testing.expectEqualStrings("rt-1", a.refresh_token.?);
     try testing.expect(!a.refresh_unanswered);
     a.refresh_key = a.newKey();
-    _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+    _ = try a.fetched(a.refresh_key, 400, "application/json", null, null, "{\"error\":\"invalid_grant\"}");
     try testing.expect(!(a.lastRefusal() orelse return error.TestUnexpectedResult).resent);
 }
 
@@ -1488,7 +1562,7 @@ test "a sign-out, or a discarded login, forgets the refused refresh before it" {
         try testing.expect(try a.restore(saved));
         // The refresh is refused while no request waits for it, so no sign-in was asked for with its reason.
         a.refresh_key = a.newKey();
-        _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+        _ = try a.fetched(a.refresh_key, 400, "application/json", null, null, "{\"error\":\"invalid_grant\"}");
         try testing.expect(a.lastRefusal() != null);
         if (discard) try a.discardLogin() else try a.signOut();
         try testing.expectEqual(@as(?oauth.Refusal, null), a.lastRefusal());
@@ -1515,7 +1589,7 @@ test "a sign-in at a new authorization server forgets the refused refresh and th
     _ = try a.ended(1, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
     a.refresh_due = false;
     a.refresh_key = a.newKey();
-    _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+    _ = try a.fetched(a.refresh_key, 400, "application/json", null, null, "{\"error\":\"invalid_grant\"}");
     try testing.expect(a.lastRefusal() != null);
     try testing.expect(a.rejection_status != 0);
     // The login came from one authorization server; the next sign-in finds another, so the old tokens go.
@@ -1714,7 +1788,7 @@ test "a refused refresh keeps its own reason, a server's acceptance clears the r
     a.actions.clearRetainingCapacity();
     a.refresh_due = false;
     a.refresh_key = a.newKey();
-    _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+    _ = try a.fetched(a.refresh_key, 400, "application/json", null, null, "{\"error\":\"invalid_grant\"}");
     const refresh_refused = neededSignIn(&a).?;
     try testing.expectEqualStrings("invalid_grant", refresh_refused.refused.?.code);
     // The refusal that ended the login says more than the token it would have replaced.
@@ -1788,7 +1862,7 @@ test "a login that asked for more scopes and then drops asks for a sign-in again
     _ = try a.ended(2, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
     a.refresh_due = false;
     a.refresh_key = a.newKey();
-    _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+    _ = try a.fetched(a.refresh_key, 400, "application/json", null, null, "{\"error\":\"invalid_grant\"}");
     const dropped = neededSignIn(&a) orelse return error.TestUnexpectedResult;
     try testing.expect(!dropped.step_up);
     try testing.expectEqualStrings("invalid_grant", (dropped.refused orelse return error.TestUnexpectedResult).code);
@@ -1818,7 +1892,7 @@ test "a sign-out, or a discarded login, after a drop asks for a sign-in again at
         _ = try a.ended(key, .{ .rejected = .{ .status = 401, .challenge = "Bearer error=\"invalid_token\"" } });
         a.refresh_due = false;
         a.refresh_key = a.newKey();
-        _ = try a.fetched(a.refresh_key, 400, "application/json", null, "{\"error\":\"invalid_grant\"}");
+        _ = try a.fetched(a.refresh_key, 400, "application/json", null, null, "{\"error\":\"invalid_grant\"}");
         try testing.expect(neededSignIn(&a) != null);
         if (discard) try a.discardLogin() else try a.signOut();
         // The next request goes out with no login, and its 401 asks for a sign-in again.
@@ -1858,4 +1932,209 @@ test "a saved credential whose endpoints discovery may not reach is ignored" {
     try testing.expectEqualStrings("Bearer at", a.authorization(a.gate.gen).?);
     try testing.expectEqualStrings("https://auth.example.com/token", a.cred.?.token_endpoint);
     try testing.expectEqualStrings("https://auth.example.com/revoke", a.cred.?.revocation_endpoint.?);
+}
+
+// ---- Discovery redirects ----
+
+/// How long a test waits for an answer before it fails (`RULES.md` R7.3).
+const answer_wait_ms = 5_000;
+
+/// One answer a fake server gives to the request for `target`.
+const Route = struct {
+    target: []const u8,
+    status: []const u8,
+    /// Header lines, each ending in CRLF.
+    headers: []const u8 = "",
+    body: []const u8 = "",
+};
+
+/// The targets a fake server was asked for, in the order it answered them.
+const Asked = struct {
+    targets: [8][96]u8 = undefined,
+    lens: [8]usize = @splat(0),
+    count: std.atomic.Value(u8) = .init(0),
+
+    fn seen(s: *const Asked) usize {
+        return s.count.load(.monotonic);
+    }
+
+    fn at(s: *const Asked, i: usize) []const u8 {
+        return s.targets[i][0..s.lens[i]];
+    }
+
+    /// Prints the targets answered so far, for a test that has to say why it
+    /// failed.
+    fn print(s: *const Asked) void {
+        std.debug.print("asked for {d} targets\n", .{s.seen()});
+        for (0..s.seen()) |i| std.debug.print("  {s}\n", .{s.at(i)});
+    }
+
+    fn record(s: *Asked, target: []const u8) []const u8 {
+        const i = s.count.load(.monotonic);
+        if (i >= s.targets.len) return target[0..0];
+        s.lens[i] = @min(target.len, s.targets[i].len);
+        @memcpy(s.targets[i][0..s.lens[i]], target[0..s.lens[i]]);
+        s.count.store(i + 1, .monotonic);
+        return s.at(i);
+    }
+};
+
+/// Reads one request's head on `r` and records its target in `asked`.
+fn readTarget(r: *Io.Reader, asked: *Asked) ![]const u8 {
+    const line = try r.takeDelimiterInclusive('\n');
+    const head = std.mem.trimEnd(u8, line, "\r\n");
+    const field = std.mem.findScalar(u8, head, ' ') orelse return error.TestUnexpectedRequest;
+    const rest = head[field + 1 ..];
+    const end = std.mem.findScalar(u8, rest, ' ') orelse return error.TestUnexpectedRequest;
+    while (true) {
+        const header = try r.takeDelimiterInclusive('\n');
+        if (header.len <= 2) break;
+    }
+    return asked.record(rest[0..end]);
+}
+
+/// Answers `count` requests on `server`, each with the route for its target,
+/// on a connection of its own.
+fn serveRoutes(server: *Io.net.Server, asked: *Asked, count: usize, routes: []const Route) !void {
+    for (0..count) |_| {
+        const stream = try server.accept(std.testing.io);
+        var in: [2048]u8 = undefined;
+        var r = stream.reader(std.testing.io, &in);
+        const target = readTarget(&r.interface, asked) catch |err| {
+            stream.close(std.testing.io);
+            return err;
+        };
+        const route: Route = found: {
+            for (routes) |route| {
+                if (std.mem.eql(u8, route.target, target)) break :found route;
+            }
+            break :found .{ .target = target, .status = "404 Not Found" };
+        };
+        var out: [1024]u8 = undefined;
+        var w = stream.writer(std.testing.io, &out);
+        w.interface.print("HTTP/1.1 {s}\r\n{s}content-length: {d}\r\nconnection: close\r\n\r\n", .{ route.status, route.headers, route.body.len }) catch {};
+        w.interface.writeAll(route.body) catch {};
+        w.interface.flush() catch {};
+        stream.close(std.testing.io);
+    }
+}
+
+/// Answers the sign-in's requests until it reaches an action.
+fn answerSignIn(client: *http.Client, a: *Auth) !?Action {
+    while (a.actions.items.len == 0) switch (try client.next(answer_wait_ms)) {
+        .fetched => |f| _ = try a.fetched(f.key, f.status, f.media, f.challenge, f.location, f.body),
+        .timeout => return null,
+        else => {},
+    };
+    return a.actions.items[0];
+}
+
+test "discovery follows a redirect to the authorisation server's metadata on the same origin" {
+    const testing = std.testing;
+    var loopback: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try loopback.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+    var origin_buf: [64]u8 = undefined;
+    const origin = try std.mem.print(&origin_buf, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
+    // A hosted plugin's MCP endpoint, which is also its issuer.
+    var server_url_buf: [96]u8 = undefined;
+    const server_url = try std.mem.print(&server_url_buf, "{s}/plugin/mcp", .{origin});
+    var prm_buf: [256]u8 = undefined;
+    const prm = try std.mem.print(&prm_buf, "{{\"resource\":\"{s}\",\"authorization_servers\":[\"{s}\"]}}", .{ server_url, server_url });
+    var meta_buf: [512]u8 = undefined;
+    const meta = try std.mem.print(&meta_buf, "{{\"issuer\":\"{s}\",\"authorization_endpoint\":\"{s}/authorize\",\"token_endpoint\":\"{s}/token\",\"code_challenge_methods_supported\":[\"S256\"]}}", .{ server_url, origin, origin });
+    const routes = [_]Route{
+        .{ .target = "/.well-known/oauth-protected-resource/plugin/mcp", .status = "200 OK", .headers = "content-type: application/json\r\n", .body = prm },
+        // The metadata moved, to another path of the same origin: discovery follows it.
+        .{ .target = "/.well-known/oauth-authorization-server/plugin/mcp", .status = "301 Moved Permanently", .headers = "content-type: text/html\r\nlocation: /as/oauth-authorization-server/plugin/mcp\r\n", .body = "<html>moved</html>" },
+        .{ .target = "/as/oauth-authorization-server/plugin/mcp", .status = "200 OK", .headers = "content-type: application/json\r\n", .body = meta },
+    };
+    var asked: Asked = .{};
+    var serving = try testing.io.concurrent(serveRoutes, .{ &server, &asked, routes.len + 2, &routes });
+    // The test checks what the sign-in did; an error the server task returns
+    // once it is cancelled after that changes nothing it checks.
+    defer serving.cancel(testing.io) catch {};
+
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = server_url });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, server_url, .{ .client_id = "c1" }, null);
+    defer a.deinit();
+    // The challenge says where the resource metadata is, so no probe goes out.
+    a.challenge_url = try testing.allocator.dupe(u8, "/.well-known/oauth-protected-resource/plugin/mcp");
+    try a.signIn("http://127.0.0.1:9/callback");
+    const action = (try answerSignIn(&client, &a)) orelse {
+        asked.print();
+        return error.TestTimeout;
+    };
+    const link = switch (action) {
+        .authorize => |url| url,
+        .sign_in_failed => |f| {
+            // A sign-in that failed where this test expects a browser to open
+            // says which targets it asked for.
+            std.debug.print("the sign-in failed: {s}\n", .{@tagName(f.why)});
+            asked.print();
+            return error.TestUnexpectedResult;
+        },
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expect(std.mem.startsWith(u8, link, origin));
+    try testing.expectEqual(@as(usize, 3), asked.seen());
+    try testing.expectEqualStrings("/as/oauth-authorization-server/plugin/mcp", asked.at(2));
+}
+
+test "discovery refuses a metadata redirect to another origin, naming it and why" {
+    const testing = std.testing;
+    // The origin the metadata would send the sign-in to, which fx never asks.
+    var elsewhere: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var other = try elsewhere.listen(testing.io, .{ .reuse_address = true });
+    defer other.deinit(testing.io);
+    var other_buf: [64]u8 = undefined;
+    const other_origin = try std.mem.print(&other_buf, "http://127.0.0.1:{d}", .{other.socket.address.getPort()});
+
+    var loopback: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try loopback.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+    var origin_buf: [64]u8 = undefined;
+    const origin = try std.mem.print(&origin_buf, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
+    var server_url_buf: [96]u8 = undefined;
+    const server_url = try std.mem.print(&server_url_buf, "{s}/plugin/mcp", .{origin});
+    var prm_buf: [256]u8 = undefined;
+    const prm = try std.mem.print(&prm_buf, "{{\"resource\":\"{s}\",\"authorization_servers\":[\"{s}\"]}}", .{ server_url, server_url });
+    var moved_buf: [160]u8 = undefined;
+    const moved = try std.mem.print(&moved_buf, "content-type: text/html\r\nlocation: {s}/as\r\n", .{other_origin});
+    const routes = [_]Route{
+        .{ .target = "/.well-known/oauth-protected-resource/plugin/mcp", .status = "200 OK", .headers = "content-type: application/json\r\n", .body = prm },
+        .{ .target = "/.well-known/oauth-authorization-server/plugin/mcp", .status = "302 Found", .headers = moved, .body = "<html>moved</html>" },
+        .{ .target = "/.well-known/openid-configuration/plugin/mcp", .status = "404 Not Found", .headers = "content-type: text/plain\r\n", .body = "not found" },
+        .{ .target = "/plugin/mcp/.well-known/openid-configuration", .status = "404 Not Found", .headers = "content-type: text/plain\r\n", .body = "not found" },
+    };
+    var asked: Asked = .{};
+    var serving = try testing.io.concurrent(serveRoutes, .{ &server, &asked, routes.len + 2, &routes });
+    defer serving.cancel(testing.io) catch {};
+
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = server_url });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, server_url, .{ .client_id = "c1" }, null);
+    defer a.deinit();
+    a.challenge_url = try testing.allocator.dupe(u8, "/.well-known/oauth-protected-resource/plugin/mcp");
+    try a.signIn("http://127.0.0.1:9/callback");
+    const action = (try answerSignIn(&client, &a)) orelse {
+        asked.print();
+        return error.TestTimeout;
+    };
+    switch (action) {
+        .sign_in_failed => |f| {
+            try testing.expectEqual(Failure.metadata_redirect, f.why);
+            // The words name the address it refused and why it refused it.
+            try testing.expect(std.mem.find(u8, f.message.?, other_origin) != null);
+            try testing.expect(std.mem.find(u8, f.message.?, "another origin") != null);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    // Nothing was asked of the other origin: the sign-in went on with the
+    // candidates it had, and its words kept the first refusal.
+    try testing.expectEqual(@as(usize, 4), asked.seen());
+    try testing.expectEqualStrings("/.well-known/openid-configuration/plugin/mcp", asked.at(2));
 }

@@ -4263,6 +4263,7 @@ fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u
         .insecure_endpoint => "its sign-in server uses plain HTTP, not HTTPS",
         .internal_endpoint => "its sign-in server points at an internal address fx won't contact",
         .metadata_not_json => "its sign-in metadata isn't JSON",
+        .metadata_redirect => "its sign-in metadata redirects where fx won't follow",
     };
     // Every byte the terminal-safe encoding turns into a space, at either end,
     // and dots at the end, cut again after the 300-byte cut, so the words
