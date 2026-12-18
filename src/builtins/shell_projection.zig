@@ -4,6 +4,8 @@
 
 const std = @import("std");
 const build_options = @import("build_options");
+const host_target = @import("../core/hosts/target.zig");
+const builtin_gateway = if (build_options.builtin_tools and !host_target.is_wasm) @import("gateway.zig") else struct {};
 const builtin_tools = @import("tools.zig");
 const modes = @import("modes.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
@@ -24,10 +26,11 @@ pub fn buildModelToolProjection(
     options: tool_projection.Options,
     variant: ShellVariant,
 ) !tool_projection.EffectiveToolProjection {
+    const effective = applyWebSearchAvailability(options);
     const tools = (try swappedTools(alloc, tool_set, variant)) orelse
-        return registry.buildModelToolProjection(alloc, tool_set, mode_id, options);
+        return registry.buildModelToolProjection(alloc, tool_set, mode_id, effective);
     defer alloc.free(tools);
-    return registry.buildModelToolProjection(alloc, withTools(tool_set, tools), mode_id, options);
+    return registry.buildModelToolProjection(alloc, withTools(tool_set, tools), mode_id, effective);
 }
 
 /// Builds for a set with no mode, the path the TUI uses. The default variant
@@ -38,10 +41,23 @@ pub fn buildModelToolProjectionForSet(
     options: tool_projection.Options,
     variant: ShellVariant,
 ) !tool_projection.EffectiveToolProjection {
+    const effective = applyWebSearchAvailability(options);
     const tools = (try swappedTools(alloc, tool_set, variant)) orelse
-        return tool_projection.buildModelToolProjectionForSet(alloc, tool_set, options);
+        return tool_projection.buildModelToolProjectionForSet(alloc, tool_set, effective);
     defer alloc.free(tools);
-    return tool_projection.buildModelToolProjectionForSet(alloc, withTools(tool_set, tools), options);
+    return tool_projection.buildModelToolProjectionForSet(alloc, withTools(tool_set, tools), effective);
+}
+
+fn withWebSearchDisabled(options: tool_projection.Options, disabled: bool) tool_projection.Options {
+    if (!disabled or !options.web_search_available) return options;
+    var out = options;
+    out.web_search_available = false;
+    return out;
+}
+
+fn applyWebSearchAvailability(options: tool_projection.Options) tool_projection.Options {
+    if (comptime !build_options.builtin_tools or host_target.is_wasm) return options;
+    return withWebSearchDisabled(options, builtin_gateway.webSearchDisabled());
 }
 
 /// A copy of the tool list with its `shell` tool replaced. Null when the
@@ -115,4 +131,19 @@ test "the default variant is the plain projection, and each runner variant adds 
     const process_shell = functionNamed(process_only, "shell") orelse return error.TestUnexpectedResult;
     try std.testing.expect(hasProperty(process_shell, "runner"));
     try std.testing.expect(!hasProperty(process_shell, "tty"));
+}
+
+test "withWebSearchDisabled removes web_search from both mode and set projections" {
+    const alloc = std.testing.allocator;
+    const tool_set = builtin_tools.advertisement_set;
+    const opts = withWebSearchDisabled(.{ .permission_mode = .yolo }, true);
+    try std.testing.expect(!opts.web_search_available);
+
+    var by_mode = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", opts, .{});
+    defer by_mode.deinit(alloc);
+    try std.testing.expect(!tool_projection.containsName(by_mode.advertised_names, "web_search"));
+
+    var by_set = try buildModelToolProjectionForSet(alloc, tool_set, opts, .{});
+    defer by_set.deinit(alloc);
+    try std.testing.expect(!tool_projection.containsName(by_set.advertised_names, "web_search"));
 }

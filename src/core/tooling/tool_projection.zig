@@ -17,6 +17,8 @@ pub const Options = struct {
     subagent_available: bool = false,
     /// Whether this surface runs monitors: only the terminal UI does.
     monitor_available: bool = false,
+    /// Whether built-in web search is offered; false hides it even in full-access mode.
+    web_search_available: bool = true,
     /// Whether this agent's questions reach someone who can answer them:
     /// the person at the terminal, an ACP client that shows forms, or the
     /// agent's parent. fx's question tool is offered only then.
@@ -552,6 +554,7 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
     if (!includeBuiltinForKind(tool.name, kind, tool_set)) return false;
     if (std.mem.eql(u8, tool.name, "subagent") and !options.subagent_available) return false;
     if (std.mem.eql(u8, tool.name, "monitor") and !options.monitor_available) return false;
+    if (tool.executor_kind == .web_search and !options.web_search_available) return false;
     if (tool.executor_kind == .ask_user_question and !options.questions_answerable) return false;
     // fx calls vision by name while attached images wait; it is never offered.
     if (std.mem.eql(u8, tool.name, "vision")) return false;
@@ -964,4 +967,32 @@ test "toolbox leaves out a tool behind it that a rule denies, as the tools list 
         for (case.listed) |name| try expectContainsName(projection.toolbox_builtins, name);
         for (case.left_out) |name| try expectNotContainsName(projection.toolbox_builtins, name);
     }
+}
+
+test "web_search_available false hides web_search from direct tools, guidance, and toolbox even in full-access mode" {
+    const alloc = std.testing.allocator;
+    const tools = [_]tool_dispatch.Tool{ test_read_file, test_web_search };
+    const set = testToolSetForRegistry(&tools);
+    const behind = [_][]const u8{"web_search"};
+
+    var enabled = try buildModelToolProjectionForSet(alloc, set, .{ .permission_mode = .yolo });
+    defer enabled.deinit(alloc);
+    try expectContainsName(enabled.advertised_names, "web_search");
+    try std.testing.expect(std.mem.find(u8, enabled.custom_guidance, test_web_search.description) != null);
+
+    var disabled = try buildModelToolProjectionForSet(alloc, set, .{
+        .permission_mode = .yolo,
+        .web_search_available = false,
+    });
+    defer disabled.deinit(alloc);
+    try expectNotContainsName(disabled.advertised_names, "web_search");
+    try std.testing.expect(std.mem.find(u8, disabled.custom_guidance, test_web_search.description) == null);
+
+    var disabled_toolbox = try buildModelToolProjectionForSet(alloc, set, .{
+        .permission_mode = .yolo,
+        .web_search_available = false,
+        .behind_toolbox = &behind,
+    });
+    defer disabled_toolbox.deinit(alloc);
+    try expectNotContainsName(disabled_toolbox.toolbox_builtins, "web_search");
 }
