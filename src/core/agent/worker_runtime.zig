@@ -1005,6 +1005,15 @@ pub const HeadSegmentScan = union(enum) {
 /// trace, because a cut model id would name another model.
 pub const continue_model_max_bytes: usize = durable_model.max_bytes;
 
+/// The effort and speed the agent had when the person picked a model for its
+/// waiting request. The continued request runs with them, as the line that
+/// announces the pick says.
+pub const PickedSettings = struct {
+    effort: types.ReasoningEffort,
+    fast_mode: bool,
+    ultrafast_mode: bool,
+};
+
 /// The provider and model a waiting request continues with, owned by the
 /// worker that received it.
 pub const ContinueSelection = struct {
@@ -1013,6 +1022,7 @@ pub const ContinueSelection = struct {
     model: [continue_model_max_bytes]u8 = undefined,
     /// Non-zero for a root/instance missing-model wait pick; 0 for subagents.
     wait_generation: u64 = 0,
+    settings: ?PickedSettings = null,
 
     pub fn modelText(self: *const ContinueSelection) []const u8 {
         return self.model[0..self.model_len];
@@ -4718,7 +4728,18 @@ pub const WorkerRuntime = struct {
         @memcpy(selection.model[0..model.len], model);
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        selection.settings = self.pickedSettingsLocked();
         self.continue_selection = selection;
+    }
+
+    /// The effort and speed a pick made now continues with: the person's
+    /// choice has already set them on this worker.
+    fn pickedSettingsLocked(self: *const WorkerRuntime) PickedSettings {
+        return .{
+            .effort = self.agent_turn_settings.effort,
+            .fast_mode = self.agent_turn_settings.fast_mode,
+            .ultrafast_mode = self.agent_turn_settings.ultrafast_mode,
+        };
     }
 
     /// Takes the selection set above, for one continue: the worker forgets it,
@@ -4839,6 +4860,7 @@ pub const WorkerRuntime = struct {
             .provider = pick.provider,
             .model_len = pick.model.len,
             .wait_generation = held.generation,
+            .settings = self.pickedSettingsLocked(),
         };
         @memcpy(selection.model[0..pick.model.len], pick.model);
         held.consumed = true;
@@ -6441,6 +6463,42 @@ fn discardQueuedPrompt(
         image_attachments.deleteUnreferencedImageSnapshots(prompt.images, retained_images);
     }
     freeQueuedPrompt(alloc, prompt);
+}
+
+test "a model pick for a waiting request carries the effort and speed the agent has then" {
+    var runtime = WorkerRuntime{};
+    runtime.active_turn_id = 3;
+    runtime.agent_turn_settings.effort = types.ReasoningEffort.literal("high");
+    runtime.agent_turn_settings.ultrafast_mode = true;
+    const gen = runtime.beginMissingModelWait(.{
+        .turn_id = 3,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .model = "alpha",
+        .account_id = null,
+        .gateway_team = null,
+    });
+    try std.testing.expect(runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .model = "beta",
+    }));
+    const root = (runtime.takeContinueSelectionForGeneration(gen) orelse return error.TestExpectedSelection).settings.?;
+    try std.testing.expectEqualStrings("high", root.effort.label());
+    try std.testing.expect(!root.fast_mode);
+    try std.testing.expect(root.ultrafast_mode);
+
+    // A subagent view's pick carries them the same way.
+    runtime.agent_turn_settings.fast_mode = true;
+    runtime.agent_turn_settings.ultrafast_mode = false;
+    runtime.setContinueSelection(.gateway, "gamma");
+    const view = (runtime.takeContinueSelection() orelse return error.TestExpectedSelection).settings.?;
+    try std.testing.expectEqualStrings("high", view.effort.label());
+    try std.testing.expect(view.fast_mode);
+    try std.testing.expect(!view.ultrafast_mode);
 }
 
 test "tryContinueMissingModelWait validates identity, rejects same/overlong/stale/repeated picks, and claims once" {

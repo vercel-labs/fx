@@ -8369,13 +8369,24 @@ fn applyContinuedSelection(
     arena: Allocator,
     job: *QueuedPrompt,
     capabilities: *model_capabilities.Capabilities,
+    picked_settings: *?runtime_deps.PickedSettings,
 ) !bool {
     const current = deps.continue_selection orelse return false;
     const selection = (try current(deps.ctx, arena)) orelse return false;
     job.provider = selection.provider;
     job.model = selection.model;
     capabilities.* = deps.available_model_capabilities(deps.ctx, job.model);
+    picked_settings.* = selection.settings;
     return true;
+}
+
+/// The effort and speed picked with a replacement model become the job's, so
+/// the continued request and the rest of its turn run with them.
+fn applyPickedSettings(job: *QueuedPrompt, settings: runtime_deps.PickedSettings) void {
+    job.agent_settings.effort = settings.effort;
+    job.agent_settings.effort_if_unlisted = null;
+    job.agent_settings.fast_mode = settings.fast_mode;
+    job.agent_settings.ultrafast_mode = settings.ultrafast_mode;
 }
 
 /// Tells the image route that the turn goes on with a picked model, so the
@@ -8394,6 +8405,7 @@ fn applyRootContinuedSelection(
     job: *QueuedPrompt,
     capabilities: *model_capabilities.Capabilities,
     expected_generation: u64,
+    picked_settings: *?runtime_deps.PickedSettings,
 ) !bool {
     const take = deps.take_missing_model_selection orelse return false;
     const selection = (try take(deps.ctx, arena, expected_generation)) orelse return false;
@@ -8401,6 +8413,7 @@ fn applyRootContinuedSelection(
     if (selection.model.len == 0 or std.mem.eql(u8, selection.model, job.model)) return false;
     job.model = selection.model;
     capabilities.* = deps.available_model_capabilities(deps.ctx, job.model);
+    picked_settings.* = selection.settings;
     return true;
 }
 
@@ -13100,7 +13113,7 @@ fn processQueuedPromptLoop(
             return error.RecoveryCredentialAuthorityChanged;
         }
     }
-    const route_fast_mode = if (selection_changed)
+    var route_fast_mode = if (selection_changed)
         selected_fast_mode
     else if (job.resumed.checkpoint) |checkpoint|
         checkpoint.fast_mode
@@ -13177,7 +13190,7 @@ fn processQueuedPromptLoop(
         current_step_index = step + 1;
         const resend_effort = length_resend_effort;
         length_resend_effort = null;
-        const step_effort = resend_effort orelse job.agent_settings.effort;
+        var step_effort = resend_effort orelse job.agent_settings.effort;
         if (deps.observer) |observer| if (!joined_by_steering) observer.beginStep(current_step_index);
         var step_scope: StepExitScope = .{
             .deps = deps,
@@ -13515,16 +13528,37 @@ fn processQueuedPromptLoop(
             const root_wait_gen = pending_root_model_wait_gen;
             pending_root_model_wait_gen = 0;
             var root_model_pick_retry = false;
+            var picked_settings: ?runtime_deps.PickedSettings = null;
             if (picked_model) {
                 if (config.origin != .root) {
-                    if (try applyContinuedSelection(deps, arena, &job, &request_capabilities)) modelChangedForImages(&image_route_state, request_capabilities);
+                    if (try applyContinuedSelection(deps, arena, &job, &request_capabilities, &picked_settings)) modelChangedForImages(&image_route_state, request_capabilities);
                 } else {
-                    if (!try applyRootContinuedSelection(deps, arena, &job, &request_capabilities, root_wait_gen)) {
+                    if (!try applyRootContinuedSelection(deps, arena, &job, &request_capabilities, root_wait_gen, &picked_settings)) {
                         debug_trace.eventf("recovery", "root_model_pick_aborted", step_ctx, "reason=selection_unavailable_or_stale gen={d}", .{root_wait_gen});
                         return error.ModelError;
                     }
                     modelChangedForImages(&image_route_state, request_capabilities);
                     root_model_pick_retry = true;
+                }
+            }
+            if (picked_settings) |settings| {
+                // The effort and speed picked with the model apply from this
+                // request on, as the line that announced the pick says.
+                applyPickedSettings(&job, settings);
+                step_effort = resend_effort orelse job.agent_settings.effort;
+                route_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
+                // A turn whose model takes effort changes as messages asks
+                // for the picked effort with its update, which can change
+                // only while no step of the turn has a reply (D106), as after
+                // a compaction.
+                if (finalization.turn_effort != null and !hasAssistantStep(within_turn_suffix.items[compacted_suffix_len..])) {
+                    const asked = job.agent_settings.effort;
+                    const history = if (active_compaction_handoff != null) compaction_history else sentHistory(initial_job);
+                    const decision = try effort_anchor_state.decide(arena, history, request_capabilities.reasoning_efforts.slice(), asked);
+                    finalization.turn_effort = asked;
+                    effort_anchor = decision.anchor;
+                    finalization.effort_update = decision.update;
+                    current_user_effective.effort_update = decision.update;
                 }
             }
             gateway_model = job.model;
