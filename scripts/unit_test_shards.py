@@ -289,6 +289,37 @@ def module_tests(src: pathlib.Path = SRC) -> dict[str, str]:
     return found
 
 
+# A line of a door's top-level `test {` block that imports a file, as
+# scripts/arch-move.py writes it for a file it moves into the module.
+_DOOR_TEST_IMPORT = re.compile(r'^[ \t]*_ = @import\("([^"]+)"\);[ \t]*$')
+
+
+def module_door_problems(src: pathlib.Path = SRC) -> list[str]:
+    """Each file with named tests in a named module's folder that the door's
+    top-level `test {` block does not import. Zig runs a file's tests only
+    when a test reaches it, so a file the door merely exports runs none,
+    and fx's own test list leaves these files out (test_names)."""
+    found = []
+    for module in _modules_in(src):
+        folder = src / module.folder[len("src/") :]
+        door = src / module.door[len("src/") :]
+        lines = zig_text.read(door).split("\n")
+        start = next((n for n, line in enumerate(lines) if line == "test {"), None)
+        block: list[str] = []
+        if start is not None:
+            end = next((n for n in range(start + 1, len(lines)) if lines[n] == "}"), len(lines))
+            block = lines[start + 1 : end]
+        tested = {(door.parent / match.group(1)).resolve() for line in block if (match := _DOOR_TEST_IMPORT.match(line)) is not None}
+        for path in sorted(folder.rglob("*.zig")):
+            if path != door and _named_tests(path) and path.resolve() not in tested:
+                relative = path.relative_to(door.parent).as_posix()
+                found.append(
+                    f"src/{path.relative_to(src).as_posix()} has named tests, but the `test {{` block of {module.door} "
+                    f'does not import it, so the module\'s test build skips them: add `_ = @import("{relative}");` to it'
+                )
+    return found
+
+
 def test_files(src: pathlib.Path = SRC) -> dict[str, int]:
     """Maps each file with named tests in fx's own test binary to its number
     of named tests."""
@@ -765,7 +796,7 @@ def run(argv: list[str]) -> int:
             show_error("error", error)
             return 2
         run_seconds = read_weights()
-        found = line_breaks + imports_problems(SRC, files) + outside + timeout_problems() + weights_problems(files, run_seconds) + problems(files, int(argv[2]), names, run_seconds)
+        found = line_breaks + imports_problems(SRC, files) + outside + module_door_problems(SRC) + timeout_problems() + weights_problems(files, run_seconds) + problems(files, int(argv[2]), names, run_seconds)
         # A problem names paths and imports from the repository.
         for line in found:
             print(display(line), file=sys.stderr)

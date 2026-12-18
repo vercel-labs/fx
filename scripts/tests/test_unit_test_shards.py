@@ -1834,6 +1834,35 @@ class NamedModuleTestsTest(unittest.TestCase):
                 src = self.tree(pathlib.Path(tmp), door)
                 self.assertEqual(found, shards.outside_problems(shards.module_tests(src), src=src))
 
+    def test_a_module_file_the_doors_test_block_does_not_import_fails_check(self) -> None:
+        # From test-review-1 of #6991: an export alone reaches the file, but
+        # the module's test build then runs none of its tests.
+        missing = "src/protocol/codec.zig has named tests, but the `test {` block of src/protocol/protocol.zig does not import it"
+        for door, found in (
+            (self.DOOR, []),
+            ('pub const codec = @import("codec.zig");\n\ntest {}\n', [missing]),
+            ('pub const codec = @import("codec.zig");\n\ntest {\n    _ = codec;\n}\n', [missing]),
+            ('pub const codec = @import("codec.zig");\n', [missing]),
+            ('// _ = @import("codec.zig");\ntest {\n}\n', [missing]),
+        ):
+            with self.subTest(door=door), tempfile.TemporaryDirectory() as tmp:
+                src = self.tree(pathlib.Path(tmp), door)
+                problems = shards.module_door_problems(src)
+                self.assertEqual(len(found), len(problems), problems)
+                for needle, problem in zip(found, problems):
+                    self.assertIn(needle, problem)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self.tree(pathlib.Path(tmp), 'test {\n    _ = @import("wire/inner.zig");\n    _ = @import("codec.zig");\n}\n')
+            (src / "protocol" / "wire").mkdir()
+            (src / "protocol" / "wire" / "inner.zig").write_text('test "inner" {}\n', encoding="utf-8")
+            self.assertEqual([], shards.module_door_problems(src))
+        self.assertEqual([], shards.module_door_problems())
+
+    def test_check_runs_the_door_proof(self) -> None:
+        with mock.patch.object(shards, "module_door_problems", return_value=["planted door problem"]), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(1, shards.run(["unit_test_shards", "check", "3"]))
+        self.assertIn("planted door problem", err.getvalue())
+
     def test_the_outside_proof_takes_the_module_files_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(shards.OUTSIDE_FX_TESTS, clear=True):
             src = self.tree(pathlib.Path(tmp), "test {}\n")
