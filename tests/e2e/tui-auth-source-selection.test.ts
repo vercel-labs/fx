@@ -5822,10 +5822,11 @@ for (const key of ["Enter", "Escape"] as const) {
   );
 }
 
-// Ctrl+C on that sign-in arms the exit, as on the sign-in alone, and keeps
-// the search help holds in the composer under it (R3.8).
+// Ctrl+C on that sign-in steps it back, as Esc does, and goes no further: it
+// arms no exit and stops no turn, and the search help holds in the composer
+// under it stays (R3.8).
 tmuxTest(
-  "Ctrl+C on a sign-in that opens over help arms the exit and keeps help's search",
+  "Ctrl+C on a sign-in that opens over help steps it back as Esc does and keeps help's search",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-signin-over-help-ctrl-c-"));
     stderrPath = join(home, "stderr.log");
@@ -5871,25 +5872,27 @@ tmuxTest(
     releaseRefresh();
     await session.waitForText("Vercel team · Search:", TIMEOUT);
 
-    // It also ends the request that waits for the sign-in, and the picker
-    // stays, as on the sign-in alone.
+    // Ctrl+C goes back to the picker's setup step, as Esc does, the next one
+    // closes it, and help is there with its search.
     await session.sendKeys("C-c");
-    await waitForTrace(tracePath, "ctrl_c_exit_hint_armed");
-    const armed = await session.waitForText("press ctrl+c again to exit", TIMEOUT);
-    expect(armed).toContain("Vercel team · Search:");
-    expect(armed.split("\n").some((line) => line.trim() === "┃ mod")).toBe(true);
-
-    // Esc goes back to the picker's setup step, the next one closes it, and
-    // help is there with its search.
-    await session.sendKeys("Escape");
-    await session.waitForPane((text) => !text.includes("Vercel team · Search:") && text.includes("Credential source"), TIMEOUT);
-    await session.sendKeys("Escape");
+    const setup = await session.waitForPane(
+      (text) => !text.includes("Vercel team · Search:") && text.includes("Credential source"),
+      TIMEOUT,
+    );
+    expect(setup).not.toContain("press ctrl+c again to exit");
+    expect(setup.split("\n").some((line) => line.trim() === "┃ mod")).toBe(true);
+    await session.sendKeys("C-c");
     const help = await session.waitForPane(
       (text) => !text.includes("Credential source") && text.includes("/model"),
       TIMEOUT,
     );
+    expect(help).not.toContain("press ctrl+c again to exit");
     expect(help.split("\n").some((line) => line.trim() === "┃ mod")).toBe(true);
-    expect(readFileSync(tracePath, "utf8")).not.toContain("draft cleared reason=ctrl_c");
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace).not.toContain("draft cleared reason=ctrl_c");
+    expect(trace).not.toContain("ctrl_c_exit_hint_armed");
+    expect(trace).not.toContain("cancel active operation");
+    expect(trace).not.toContain("reason=ctrl_c_pending_submission");
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -7263,13 +7266,12 @@ tmuxTest(
   "a terminal paste event on a key field that opens over the agent list fills the field and keeps the list",
   async () => {
     const tracePath = await openSignInOverAgentList("fx-tui-signin-over-agents-paste-event-", "input,auth,clipboard");
-    // Ctrl+C ends the request that waits for the sign-in, so Esc goes back
-    // to the picker's setup step instead of ending the sign-in. From there,
-    // Connections opens the Gemini key field, still over the list.
+    // Ctrl+C goes back to the picker's setup step, as Esc does, and stops no
+    // turn. From there, Connections opens the Gemini key field, still over
+    // the list.
     await session.sendKeys("C-c");
-    await waitForTrace(tracePath, "ctrl_c_exit_hint_armed");
-    await session.sendKeys("Escape");
-    await session.waitForPane((pane) => pane.includes("› Vercel team") && pane.includes("Credential source"), TIMEOUT);
+    const setup = await session.waitForPane((pane) => pane.includes("› Vercel team") && pane.includes("Credential source"), TIMEOUT);
+    expect(setup).not.toContain("press ctrl+c again to exit");
     for (const row of ["› Model provider", "› Connections"]) {
       await session.sendKeys("Up");
       await session.waitForText(row, TIMEOUT);
