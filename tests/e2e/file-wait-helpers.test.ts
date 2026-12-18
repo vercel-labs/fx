@@ -7,6 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { shownFileState, waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
+import { pidWrittenTo } from "./process-alive";
 import { makeFifo } from "./hooks-helpers";
 
 const CHILD_LIMIT_MS = 10_000;
@@ -206,6 +207,32 @@ describe("shownFileState", () => {
 });
 
 describe("waitForFileState", () => {
+  // FXC-4386: the pid wait and the path waits put the path in their first line,
+  // and the pid wait the file's text, as they were, so DEL and the C1 controls
+  // reached the log raw.
+  test("a failed wait quotes a path or pid text with a control character in it", async () => {
+    const folder = tempFolder();
+    const pidPath = join(folder, "bad\u009b2J.pid");
+    writeFileSync(pidPath, "bad\u009b2J\u007f");
+    const failureOf = async (wait: Promise<unknown>): Promise<string> => {
+      try {
+        await wait;
+      } catch (error) {
+        return (error as Error).message;
+      }
+      throw new Error("the wait did not fail");
+    };
+    const failures = [
+      await failureOf(pidWrittenTo(pidPath, { timeoutMs: 50 })),
+      await failureOf(waitForFileState(pidPath, () => false, { timeoutMs: 50 })),
+      await failureOf(waitForPath(join(folder, "never\u007f\u001b[2J"), 50)),
+    ];
+    // Only the newlines between their lines are control characters.
+    for (const failure of failures) expect(failure.replaceAll("\n", "")).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    expect(failures[0]).toContain(`it holds "bad\\u009b2J\\u007f"`);
+    expect(failures[2]).toContain(`waiting for "${folder}/never\\u007f\\u001b[2J"`);
+  });
+
   test("reads a file's text, a folder's sorted names, and null for nothing", async () => {
     const folder = tempFolder();
     const file = join(folder, "z.txt");
