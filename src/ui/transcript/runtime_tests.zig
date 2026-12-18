@@ -11836,6 +11836,172 @@ test "transcript lifecycle identity updates are idempotent and atomic" {
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.entries.items.len);
 }
 
+test "same-turn repeated call id across steps reconciles distinct rows and preserves same-step collision check" {
+    const alloc = std.testing.allocator;
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+
+    const step1 = types.ToolLifecycleId{ .turn_id = 1, .step_id = 1, .call_id = "same" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = step1,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = step1,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = step1,
+        .outcome = .{ .kind = .completed, .summary = "Read p0 step 1" },
+        .result = "RESULT_1",
+    } });
+    const entry1 = runtime.toolActivityRecord(step1).?.entry_id;
+
+    // Step 2 repeats canonical id "same" with a distinct provisional alias ("fx_stream_1").
+    const step2_alias = types.ToolLifecycleId{ .turn_id = 1, .step_id = 2, .call_id = "fx_stream_1" };
+    const step2 = types.ToolLifecycleId{ .turn_id = 1, .step_id = 2, .call_id = "same" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = step2_alias,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    const entry2 = runtime.toolActivityRecord(step2_alias).?.entry_id;
+    try std.testing.expect(entry2 != entry1);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = step2,
+        .reconciles_provisional_call_id = "fx_stream_1",
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    try std.testing.expect(runtime.toolActivityRecord(step2_alias) == null);
+    try std.testing.expectEqual(entry2, runtime.toolActivityRecord(step2).?.entry_id);
+    try std.testing.expectEqual(entry1, runtime.toolActivityRecord(step1).?.entry_id);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = step2,
+        .outcome = .{ .kind = .completed, .summary = "Read p0 step 2" },
+        .result = "RESULT_2",
+    } });
+
+    // Step 3 repeats canonical id "same" without a provisional alias ("whole" shape).
+    const step3 = types.ToolLifecycleId{ .turn_id = 1, .step_id = 3, .call_id = "same" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = step3,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    const entry3 = runtime.toolActivityRecord(step3).?.entry_id;
+    try std.testing.expect(entry3 != entry1 and entry3 != entry2);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = step3,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = step3,
+        .outcome = .{ .kind = .completed, .summary = "Read p0 step 3" },
+        .result = "RESULT_3",
+    } });
+
+    // Every step keeps its own transcript row and result without overwriting earlier steps.
+    try std.testing.expectEqualStrings("RESULT_1", runtime.toolDetailForEntry(entry1).?.result.?);
+    try std.testing.expectEqualStrings("RESULT_2", runtime.toolDetailForEntry(entry2).?.result.?);
+    try std.testing.expectEqualStrings("RESULT_3", runtime.toolDetailForEntry(entry3).?.result.?);
+
+    // Genuine same-step reconciliation collision is still rejected.
+    const step4_alias = types.ToolLifecycleId{ .turn_id = 1, .step_id = 4, .call_id = "alias" };
+    const step4_target = types.ToolLifecycleId{ .turn_id = 1, .step_id = 4, .call_id = "target" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = step4_alias,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = step4_target,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    try std.testing.expectError(
+        error.LifecycleReconciliationCollision,
+        runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = step4_target,
+            .reconciles_provisional_call_id = "alias",
+            .tool_name = "read_file",
+            .activity_kind = .read,
+        } }),
+    );
+
+    _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{ .turn_id = 1, .outcome = .completed } });
+    try runtime.finishLifecycleBatch(alloc);
+    try std.testing.expectEqual(@as(usize, 0), runtime.toolActivityRecordCount());
+    try std.testing.expectEqual(@as(usize, 0), runtime.lifecyclePinCount());
+}
+
+test "same-turn repeated shell call keeps command output blocks separate across steps" {
+    const alloc = std.testing.allocator;
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+    var metrics = types.Metrics{};
+
+    const styles = commandOutputTestStyles();
+    const step1 = types.ToolLifecycleId{ .turn_id = 1, .step_id = 1, .call_id = "same" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = step1,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"printf step1\"}}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, styles, step1, .stdout, "step-1-output\n", true);
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, styles, step1, true);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = step1,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf step1" },
+        .result = "step-1-output\n",
+    } });
+    const entry1 = runtime.toolActivityRecord(step1).?.entry_id;
+
+    const step2_alias = types.ToolLifecycleId{ .turn_id = 1, .step_id = 2, .call_id = "fx_stream_1" };
+    const step2 = types.ToolLifecycleId{ .turn_id = 1, .step_id = 2, .call_id = "same" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = step2_alias,
+        .tool_name = "shell",
+        .activity_kind = .command,
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = step2,
+        .reconciles_provisional_call_id = "fx_stream_1",
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"printf step2\"}}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, styles, step2, .stdout, "step-2-output\n", true);
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, styles, step2, true);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = step2,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf step2" },
+        .result = "step-2-output\n",
+    } });
+    const entry2 = runtime.toolActivityRecord(step2).?.entry_id;
+
+    try std.testing.expect(entry1 != entry2);
+    try std.testing.expectEqual(@as(usize, 2), runtime.notebook.command_output_blocks.items.len);
+    try std.testing.expectEqual(@as(u64, 1), runtime.notebook.command_output_blocks.items[0].lifecycle_id.?.step_id);
+    try std.testing.expectEqual(@as(u64, 2), runtime.notebook.command_output_blocks.items[1].lifecycle_id.?.step_id);
+    try std.testing.expectEqualStrings("step-1-output", runtime.notebook.command_output_blocks.items[0].lines.items[0].text);
+    try std.testing.expectEqualStrings("step-2-output", runtime.notebook.command_output_blocks.items[1].lines.items[0].text);
+    const detail1 = runtime.toolDetailForEntry(entry1).?;
+    const detail2 = runtime.toolDetailForEntry(entry2).?;
+    try std.testing.expect(detail1.command_output_entry_id != null);
+    try std.testing.expect(detail2.command_output_entry_id != null);
+    try std.testing.expect(detail1.command_output_entry_id.? != detail2.command_output_entry_id.?);
+    try std.testing.expectEqualStrings("step-1-output\n", detail1.result.?);
+    try std.testing.expectEqualStrings("step-2-output\n", detail2.result.?);
+}
+
 test "authoritative lifecycle can place a provisional row after the latest transcript entry" {
     const alloc = std.testing.allocator;
     var runtime = lifecycleTestRuntime();
@@ -13652,6 +13818,14 @@ test "streaming assistant finality keeps soft wraps of a partial hard line mutab
 }
 
 test "finality floor holds unfenced tool turn across quiet ticks and settles after the fence" {
+    try expectUnfencedToolGroup(true);
+}
+
+test "a tall live tool group with all results releases on the first paint and not again" {
+    try expectUnfencedToolGroup(false);
+}
+
+fn expectUnfencedToolGroup(first_running: bool) !void {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(60, 10, 4),
@@ -13681,6 +13855,7 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
             .tool_name = "read_file",
             .activity_kind = .read,
         } });
+        if (first_running and index == 0) continue;
         _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
             .id = id,
             .outcome = .{ .kind = .completed, .summary = "Read one file" },
@@ -13689,6 +13864,7 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
     try runtime.finishLifecycleBatch(alloc);
     try std.testing.expectEqual(@as(u64, 0), runtime.finalizedToolTurnWatermark());
 
+    if (!first_running) runtime.tail_preview_max_rows = runtime.layout.content_bottom;
     var live_source = try runtime.prepareTranscriptSource(alloc, null);
     defer live_source.deinit(alloc);
     var live_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &live_source);
@@ -13696,16 +13872,27 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
     try commitPreparedForTest(&runtime, alloc, &live_source, &live_prepared);
 
     const held = runtime.transcript_commit_state.stable;
-    try std.testing.expect(held.visual_offset > held.history_visual_offset);
+    if (first_running) {
+        try std.testing.expect(held.visual_offset > held.history_visual_offset);
+    } else {
+        try std.testing.expect(held.visual_offset > 0);
+        try std.testing.expectEqual(held.visual_offset, held.history_visual_offset);
+    }
 
-    // Quiet ticks over the unchanged flow release nothing: byte stability
-    // is not finality while the turn is unfenced.
+    // A quiet tick must neither replay finished rows nor release an active call.
     var quiet_source = try runtime.prepareTranscriptSource(alloc, null);
     defer quiet_source.deinit(alloc);
     var quiet_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &quiet_source);
     defer quiet_prepared.deinit(alloc);
     const quiet_facts = runtime.planTranscriptScroll(&quiet_prepared);
     try std.testing.expect(quiet_facts.source_compatible);
+    if (!first_running) {
+        try std.testing.expectEqual(@as(u32, 0), quiet_facts.semantic_rows);
+        try std.testing.expect(!quiet_facts.finality_hold);
+        try commitPreparedForTest(&runtime, alloc, &quiet_source, &quiet_prepared);
+        try std.testing.expectEqual(held.visual_offset, runtime.transcript_commit_state.stable.history_visual_offset);
+        return;
+    }
     try std.testing.expectEqual(@as(u32, 0), quiet_facts.semantic_rows);
     try std.testing.expect(quiet_facts.finality_hold);
 
@@ -13735,6 +13922,10 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
     // The fence and the final mutation arrive in one batch: the first
     // post-fence frame is byte-incompatible and must hold (zero release),
     // re-anchoring on the final flow.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = .{ .turn_id = 2, .call_id = "t2-call-00" },
+        .outcome = .{ .kind = .completed, .summary = "Read one file" },
+    } });
     _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{
         .turn_id = 2,
         .outcome = .completed,
@@ -15922,7 +16113,7 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
     } });
     _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{
         .id = .{ .turn_id = 1, .call_id = "w1" },
-        .text = "Pending write ./dir/alpha.txt",
+        .text = "Writing ./dir/alpha.txt",
     } });
     // Normalized relative and exact workspace-root absolute paths match;
     // different paths or bare basename suffixes never fall back or false-match.
@@ -15937,7 +16128,7 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
     {
         var normal = try runtime.cachedTranscriptSource(alloc);
         defer normal.deinit(alloc);
-        try std.testing.expect(std.mem.find(u8, normal.bytes, "Pending write") != null);
+        try std.testing.expect(std.mem.find(u8, normal.bytes, "Writing ") != null);
     }
 
     // While file approval owns the screen, omitting w1 leaves the prompt without
@@ -15949,7 +16140,7 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
         defer second.deinit(alloc);
         try std.testing.expectEqual(first.bytes.ptr, second.bytes.ptr);
         try std.testing.expect(std.mem.find(u8, first.bytes, "Update notes") != null);
-        try std.testing.expect(std.mem.find(u8, first.bytes, "Pending write") == null);
+        try std.testing.expect(std.mem.find(u8, first.bytes, "Writing ") == null);
     }
 
     // Adding another call in the same presentation group keeps that call visible when w1 is omitted.
@@ -15962,7 +16153,7 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
     } });
     _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{
         .id = .{ .turn_id = 1, .call_id = "w2" },
-        .text = "Pending write beta.txt",
+        .text = "Writing beta.txt",
     } });
     try std.testing.expectEqual(w1_id, runtime.pendingFileToolEntryId(alloc, "write_file", "dir/alpha.txt").?);
     const w2_id = runtime.pendingFileToolEntryId(alloc, "write_file", "beta.txt") orelse
@@ -15972,7 +16163,7 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
     {
         var review_ctx = try runtime.cachedTranscriptSourceOmittingEntry(alloc, w1_id);
         defer review_ctx.deinit(alloc);
-        try std.testing.expect(std.mem.find(u8, review_ctx.bytes, "Pending write") != null);
+        try std.testing.expect(std.mem.find(u8, review_ctx.bytes, "Writing ") != null);
         try std.testing.expect(std.mem.find(u8, review_ctx.bytes, "alpha.txt") == null);
         try std.testing.expect(std.mem.find(u8, review_ctx.bytes, "beta.txt") != null);
     }
@@ -16001,9 +16192,9 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
     {
         var settled = try runtime.cachedTranscriptSource(alloc);
         defer settled.deinit(alloc);
-        try std.testing.expect(std.mem.find(u8, settled.bytes, "Pending write ./dir/alpha.txt") == null);
+        try std.testing.expect(std.mem.find(u8, settled.bytes, "Writing ./dir/alpha.txt") == null);
         try std.testing.expect(std.mem.find(u8, settled.bytes, "alpha.txt") != null);
-        try std.testing.expect(std.mem.find(u8, settled.bytes, "Pending write beta.txt") != null);
+        try std.testing.expect(std.mem.find(u8, settled.bytes, "Writing beta.txt") != null);
     }
     try std.testing.expectEqual(@as(?u32, null), runtime.pendingFileToolEntryId(alloc, "write_file", "dir/alpha.txt"));
     try std.testing.expectEqual(w2_id, runtime.pendingFileToolEntryId(alloc, "write_file", "beta.txt").?);

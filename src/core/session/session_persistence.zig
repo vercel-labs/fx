@@ -2017,8 +2017,7 @@ pub const PendingCancelledCommand = struct {
     command_artifact_handle: ?[]u8 = null,
 
     pub fn matches(self: PendingCancelledCommand, id: types.ToolLifecycleId) bool {
-        return self.lifecycle_id.turn_id == id.turn_id and
-            std.mem.eql(u8, self.lifecycle_id.call_id, id.call_id);
+        return self.lifecycle_id.eql(id);
     }
 
     pub fn discard(self: *PendingCancelledCommand, alloc: Allocator) void {

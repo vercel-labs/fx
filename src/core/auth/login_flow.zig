@@ -2411,6 +2411,7 @@ pub fn loadTeamSelection(
 
         var loaded = (try mutation.load(alloc)) orelse return LoginError.NoSession;
         errdefer loaded.deinit(alloc);
+        try credentials.readyOldLoginForPick(alloc, transport, &mutation, &loaded);
         if (loaded.expired(io_mod.milliTimestamp())) {
             try credentials.refreshFxSession(alloc, transport, &mutation, &loaded);
         }

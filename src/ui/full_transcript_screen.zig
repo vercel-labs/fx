@@ -9203,11 +9203,11 @@ fn renderProjectionWindow(
 
 const LifecycleContext = struct {
     pub fn hash(_: LifecycleContext, id: types.ToolLifecycleId) u64 {
-        return std.hash.Wyhash.hash(id.turn_id, id.call_id);
+        return id.hash();
     }
 
     pub fn eql(_: LifecycleContext, lhs: types.ToolLifecycleId, rhs: types.ToolLifecycleId) bool {
-        return lhs.turn_id == rhs.turn_id and std.mem.eql(u8, lhs.call_id, rhs.call_id);
+        return lhs.eql(rhs);
     }
 };
 

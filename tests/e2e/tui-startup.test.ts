@@ -20,6 +20,8 @@ import {
   runFx,
 } from "../evals/eval-helpers";
 import {
+  expectedBuild,
+  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeShellRun,
@@ -80,7 +82,7 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText("Commands 47", 5_000);
+      const pane = await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
       expect(pane).toContain("[All]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
@@ -292,8 +294,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
 
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -352,8 +353,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "session.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -412,8 +412,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FIXTURE_REPLY_OK"));
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -647,8 +646,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "resize.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({

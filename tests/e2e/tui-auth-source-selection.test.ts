@@ -26,7 +26,7 @@ import { readWholeTape } from "./render-lab/tape";
 import { tapeHoldsText } from "./tape-writes";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
 import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
-import { anyFxLoginStored, fxLoginCredentialPath, fxLoginStoreSnapshot, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
+import { anyFxLoginStored, fxLoginCredentialPath, fxLoginStoreSnapshot, fxLoginTokensPath, oldFxRecord, signInKeyedFxLogin, storedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
@@ -438,9 +438,9 @@ function writeKeyedSeededFxLogin(
   });
 }
 
-/** The login fx reads now: the login store's last choice. */
+/** The login fx reads now: the login store's last choice, else the old record. */
 function savedFxLogin(testHome: string): Record<string, string | number> {
-  const saved = storedKeyedFxLogin(testHome);
+  const saved = storedFxLogin(testHome);
   if (!saved) throw new Error(`no fx login is stored: ${JSON.stringify(fxLoginStoreSnapshot(testHome))}`);
   return saved;
 }
@@ -592,6 +592,9 @@ function startFakeOAuth(
     /** Holds every device code token answer until it settles, as a token
      * request already on the wire. */
     tokenGate?: Promise<void>;
+    /** Serves userinfo, as Vercel does: the account a bearer token belongs
+     * to, or null for a 401. Discovery advertises it only when set. */
+    userinfo?: (authorization: string | null) => string | null;
   } = {},
 ) {
   const providerDetail = `provider rejected ${LOGIN_TOKEN}, ${ENV_TOKEN}, and seeded-refresh-token`;
@@ -626,7 +629,13 @@ function startFakeOAuth(
             token_endpoint: `${baseUrl}/oauth/token`,
             revocation_endpoint:
               revocationEndpoint ?? `${baseUrl}/oauth/revoke`,
+            ...(options.userinfo ? { userinfo_endpoint: `${baseUrl}/userinfo` } : {}),
           });
+        case "/userinfo": {
+          const account = options.userinfo?.(request.headers.get("authorization")) ?? null;
+          if (account === null) return Response.json({ error: "invalid_token" }, { status: 401 });
+          return Response.json({ sub: account });
+        }
         case "/oauth/device": {
           const form = await request.formData();
           const clientId = form.get("client_id");
@@ -1831,9 +1840,9 @@ for (const otherProvider of ["codex", "grok"] as const) {
     });
     await session.waitForComposer(TIMEOUT);
     await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "fx login");
-    // fx moved the seeded login into the login store at start; a second
-    // link makes its tokens' file one fx no longer reads.
-    const credentialPath = fxLoginCredentialPath(home)!;
+    // A second link makes the file that holds the login's tokens, the old
+    // record fx reads in place, one fx no longer reads.
+    const credentialPath = fxLoginTokensPath(home)!;
     expect(credentialPath).not.toBeNull();
     linkSync(credentialPath, join(home, "login.alias"));
     await session.sendText("/logout");
@@ -2885,7 +2894,7 @@ for (const { what, provider, notice } of [
       const firstAgain = await session.captureFullScrollback();
       expect(firstAgain).not.toContain("not changed: you left this chat");
       expect(firstAgain).not.toContain("Provider preparation cancelled");
-      expect(storedKeyedFxLogin(home)?.team_id).toBe("team_alpha");
+      expect(storedFxLogin(home)?.team_id).toBe("team_alpha");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } catch (err) {
       console.error(await session.captureFullScrollback());
@@ -2955,7 +2964,7 @@ for (const { what, provider, notice, other } of [
       const screen = await session.waitForText(notice, TIMEOUT);
       expect(screen).not.toContain(other);
       releaseList();
-      expect(storedKeyedFxLogin(home)?.team_id).toBe("team_alpha");
+      expect(storedFxLogin(home)?.team_id).toBe("team_alpha");
       expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).provider).toBe(provider);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } catch (err) {
@@ -6451,7 +6460,7 @@ tmuxTest(
 // it to the hidden turn, so the turn never sends it with its own team. A new
 // fx files it in the login store under the key of no team, which the hidden
 // turn's key is not; an old fx saves its one-login record, which the hidden
-// turn's next read moves into the store the same way.
+// turn reads in place, refuses as another key's, and leaves to the old fx.
 for (const saver of ["new", "old"] as const) {
   tmuxTest(
     saver === "new"
@@ -6506,8 +6515,12 @@ for (const saver of ["new", "old"] as const) {
       await waitUntil(() => checked() || sentOtherToken().length > 0, "the hidden turn's check of the saved login");
       expect(sentOtherToken()).toEqual([]);
       expect(checked()).toBe(true);
-      if (saver === "old") expect(traceSinceSave()).toContain("old login moved to the login store");
-      expect(storedKeyedFxLogin(home!)?.access_token).toBe(otherToken);
+      if (saver === "old") {
+        expect(oldFxRecord(home!)?.access_token).toBe(otherToken);
+        expect(storedKeyedFxLogin(home!)).toBeNull();
+      } else {
+        expect(storedKeyedFxLogin(home!)?.access_token).toBe(otherToken);
+      }
       expect(traceSinceSave()).not.toContain("signed in; continuing the waiting request");
       expect(completionRequestsWith("FORK_SIGN_IN_CHILD_DONE")).toHaveLength(1);
       expect(session.isAlive()).toBe(true);
@@ -7508,7 +7521,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a sign-in that opens while a hook holds a card's model pick lets the allowed switch reach the subagent",
+  "[dev-experiment:hooks] a sign-in that opens while a hook holds a card's model pick lets the allowed switch reach the subagent",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-hook-gate-auth-"));
     const workspace = join(home, "ws");
@@ -7673,12 +7686,14 @@ async function startRefusedCards(
   const workspace = join(home, "ws");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(join(workspace, ".fx"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
-  writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify({ hooks: typeof hooks === "function" ? hooks(workspace) : hooks }));
-  // The person trusts the folder, which turns on every hook in it, so each hook the test names runs.
-  const trusted = await runFx(["hook", "trust", "--json"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
-  expect(trusted.code).toBe(0);
-  expect(JSON.parse(trusted.stdout).trusted).toEqual(expect.arrayContaining(ids));
+  if (ids.length > 0) {
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify({ hooks: typeof hooks === "function" ? hooks(workspace) : hooks }));
+    // The person trusts the folder, which turns on every hook in it, so each hook the test names runs.
+    const trusted = await runFx(["hook", "trust", "--json"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
+    expect(trusted.code).toBe(0);
+    expect(JSON.parse(trusted.stdout).trusted).toEqual(expect.arrayContaining(ids));
+  }
   stderrPath = join(home, "stderr.log");
   writeFileSync(stderrPath, "");
   const tracePath = join(home, "trace.log");
@@ -7789,7 +7804,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a hook that checks a card's model pick keeps the card away until it decides, so Esc twice stops the check and not the subagent",
+  "[dev-experiment:hooks] a hook that checks a card's model pick keeps the card away until it decides, so Esc twice stops the check and not the subagent",
   async () => {
     const { card, tracePath } = await startRefusedCards(
       { PreModelSwitch: [{ hooks: [{ type: "command", id: "model-holder", command: "sleep 30" }] }] },
@@ -7820,7 +7835,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a hook that checks one subagent's card pick lends no other subagent's card beside it, so Esc twice stops the check",
+  "[dev-experiment:hooks] a hook that checks one subagent's card pick lends no other subagent's card beside it, so Esc twice stops the check",
   async () => {
     const { card, workspace, tracePath } = await startRefusedCards(
       (ws) => ({
@@ -7857,7 +7872,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "closing a subagent from the agent list while a hook checks its card pick ends the check and lends the next card",
+  "[dev-experiment:hooks] closing a subagent from the agent list while a hook checks its card pick ends the check and lends the next card",
   async () => {
     const { card, workspace } = await startRefusedCards(
       (ws) => ({
@@ -7920,7 +7935,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a PostModelSwitch hook's notice shows on main's screen when a card's pick switches the subagent",
+  "[dev-experiment:hooks] a PostModelSwitch hook's notice shows on main's screen when a card's pick switches the subagent",
   async () => {
     const { card, tracePath } = await startRefusedCards(
       {
@@ -7943,7 +7958,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a PostModelSwitch result of a first instance closed while its hook runs is dropped, not shown on the instance left",
+  "[dev-experiment:hooks] a PostModelSwitch result of a first instance closed while its hook runs is dropped, not shown on the instance left",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-closed-first-switch-"));
     const workspace = join(home, "ws");
@@ -13665,10 +13680,10 @@ tmuxTest(
       AI_GATEWAY_API_KEY: undefined,
     });
     await session.waitForComposer(TIMEOUT);
-    // fx moved the seeded login into the login store at start: a folder in
+    // fx reads the seeded login, the old record, in place: a folder in
     // place of its tokens' file makes the sign-out's removal fail.
-    const authPath = fxLoginCredentialPath(home)!;
-    expect(authPath.startsWith(join(fxDir, "credentials"))).toBe(true);
+    const authPath = fxLoginTokensPath(home)!;
+    expect(authPath).toBe(join(fxDir, "auth.json"));
     rmSync(authPath);
     mkdirSync(authPath, { mode: 0o700 });
 
@@ -13972,6 +13987,99 @@ tmuxTest(
 );
 
 tmuxTest(
+  "an older fx's sign-in as another account pauses the chat until the person confirms, and it resumes without running its tool again",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-older-fx-account-"));
+    stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
+    writeFileSync(stderrPath, "");
+    writeFileSync(join(home, "notes.txt"), "OLDER_FX_NOTE_CONTENT\n");
+    const accounts: Record<string, string> = {
+      [`Bearer ${LOGIN_TOKEN}`]: "user_x",
+      "Bearer older-fx-other-access": "user_y",
+      [`Bearer ${ACQUIRED_LOGIN_TOKEN}`]: "user_x",
+    };
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+      teams: [{ id: "team_123", slug: "team-harness", name: "Team Harness" }],
+      userinfo: (authorization) => (authorization ? accounts[authorization] ?? null : null),
+    });
+    const issuerUrl = oauth.issuerUrl;
+    let chatRequests = 0;
+    gateway = startDynamicFakeGateway((body) => {
+      chatRequests += 1;
+      if (!body.includes("OLDER_FX_NOTE_CONTENT")) {
+        return fakeGatewayToolCall("call_read_notes", "read_file", { path: join(home!, "notes.txt") });
+      }
+      if (chatRequests === 2) {
+        // An older fx signs in as another account while the tool's result is
+        // on its way, and the gateway refuses the token this chat had.
+        writeFileSync(join(home!, ".fx", "auth.json"), JSON.stringify({
+          version: 1,
+          issuer: issuerUrl,
+          client_id: "test-client",
+          access_token: "older-fx-other-access",
+          refresh_token: "older-fx-other-refresh",
+          expires_at_ms: Date.now() + 60 * 60 * 1000,
+          scope: "openid",
+          token_type: "Bearer",
+          team_id: "team_other",
+        }) + "\n", { mode: 0o600 });
+        return new Response(JSON.stringify({ error: { message: "Invalid token", type: "authentication_error" } }), { status: 401 });
+      }
+      return fakeGatewayFinalText("OLDER_FX_RESUMED");
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, issuerUrl, "team_123");
+
+    session = await startFx(home, stderrPath, gateway, issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "auth,input",
+    });
+    await session.waitForComposer(TIMEOUT);
+    const prompt = "READ_NOTES_THEN_ANSWER";
+    await session.sendText(prompt);
+    // The chat stops before it sends with the other account's login, says
+    // why, and fx opens the sign-in that confirms the person's account.
+    const paused = await session.waitForPane(
+      (pane) =>
+        pane.includes("An older fx changed the login. Confirm your account to continue.") &&
+        pane.includes("Team Harness"),
+      TIMEOUT,
+    );
+    expect(await session.captureFullScrollback()).toContain(prompt);
+    expect(paused).not.toContain("older-fx-other-access");
+    expect(chatRequests).toBe(2);
+    for (const request of gateway.requests) {
+      expect(request.headers.get("authorization")).not.toBe("Bearer older-fx-other-access");
+    }
+    // The older fx keeps its login: the record holds its tokens and team.
+    // This chat never learned its account (no renewal yet), so fx cannot
+    // check it and asks instead.
+    const record = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
+    expect(record.refresh_token).toBe("older-fx-other-refresh");
+    expect(record.team_id).toBe("team_other");
+
+    await session.sendKeys("Enter");
+    await session.waitForReplyAndTurnEnd("OLDER_FX_RESUMED", TIMEOUT);
+    expect(chatRequests).toBe(3);
+    const resumed = gateway.requests[gateway.requests.length - 1]!;
+    expect(resumed.headers.get("authorization")).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
+    expect(resumed.body).toContain("OLDER_FX_NOTE_CONTENT");
+    // The completed tool call goes out as it was before the pause: the
+    // resumed request carries the call and its result as often as the
+    // refused one did, so the tool did not run again.
+    const refused = gateway.requests[gateway.requests.length - 2]!;
+    const mentions = (body: string) => body.split("call_read_notes").length - 1;
+    expect(mentions(refused.body)).toBeGreaterThan(0);
+    expect(mentions(resumed.body)).toBe(mentions(refused.body));
+    expect(resumed.body.split("OLDER_FX_NOTE_CONTENT").length).toBe(refused.body.split("OLDER_FX_NOTE_CONTENT").length);
+    // The older fx's login is still its own after the person signed in here.
+    expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).refresh_token).toBe("older-fx-other-refresh");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "permanent fx login failure enters repair without retrying or losing the prompt",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-auth-repair-"));
@@ -14141,7 +14249,7 @@ tmuxTest(
     oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
       tokenDelayMs: 5_000,
       beforeRefreshResponse() {
-        credentialPath = fxLoginCredentialPath(home!);
+        credentialPath = fxLoginTokensPath(home!);
         chmodSync(credentialPath!, 0o400);
       },
     });
@@ -14528,7 +14636,7 @@ tmuxTest(
     expect(firstFailure).not.toContain("sign in again");
     expect(gateway.requests).toHaveLength(0);
     expect(gateway.modelRequests).toHaveLength(1);
-    const kept = storedKeyedFxLogin(home);
+    const kept = storedFxLogin(home);
     expect(kept?.refresh_token).toBe("acquired-refresh-token");
     expect(kept?.access_token).toBe(LOGIN_TOKEN);
     expect(oauth.requests.map((request) => `${request.method} ${request.path}`)).toEqual([
@@ -16241,10 +16349,11 @@ tmuxTest(
     expect(scrollback).not.toContain("could not reach AI Gateway");
     expect(scrollback).not.toContain("could not be loaded");
     // The pick is the last chosen login in the login store, which a fresh
-    // fx starts on once the setting is removed.
+    // fx starts on once the setting is removed. Its entry names the old
+    // record, which stays where an old fx reads it.
     const auth = storedKeyedFxLogin(home);
     expect(auth?.team_id).toBe("team_tp");
-    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(true);
     expect(savedCredentialSource(home)).toBe("fx_login");
     // The provider is unchanged: the team applies once the setting is removed.
     expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).provider).toBe("codex");

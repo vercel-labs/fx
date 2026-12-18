@@ -14,6 +14,7 @@ import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { closeStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
   droppedPath,
+  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   hasEmptyComposer,
@@ -373,7 +374,7 @@ tmuxTest(
     await waitForExactComposerRow(active, "┃ /");
 
     await active.sendKeys("Enter");
-    await active.waitForText("Commands 46", READY_TIMEOUT);
+    await active.waitForText(`Commands ${HELP_COMMAND_COUNT}`, READY_TIMEOUT);
     await active.sendKeys("Escape");
     await active.waitForPane(
       (pane) => hasEmptyComposer(pane) && !pane.includes("enter open"),
@@ -2337,7 +2338,7 @@ tmuxTest(
       READY_TIMEOUT,
     );
     await active.resizeWindow(80, 24, 300);
-    await active.waitForText("Commands 46", READY_TIMEOUT);
+    await active.waitForText(`Commands ${HELP_COMMAND_COUNT}`, READY_TIMEOUT);
     expect(gateway?.requests).toHaveLength(0);
     expectCleanStderr();
   },

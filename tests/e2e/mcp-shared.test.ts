@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
-import { fakeGatewayFinalText, fakeGatewayToolCall, processRuns, psStateRuns, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
+import { expectedBuild, fakeGatewayFinalText, fakeGatewayToolCall, processRuns, psStateRuns, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
 
 // Sessions share a stdio MCP server through one owner process: one copy per
 // launch config, one owner per profile, and a project server per repo.
@@ -386,9 +386,9 @@ describe("shared MCP servers", () => {
     expect(seenOwners).toContain(runningOwners[0]!);
     expect(runningOwners).toHaveLength(1);
     // The server runs under the owner, and hears the same client a session's
-    // own copy sends: fx, with the version this binary prints. The 2026 first
+    // own copy sends: fx, with its app version. The 2026 first
     // request carries it in its metadata; `initialize` is the legacy fallback.
-    const version = (await runFx(["--version"])).stdout.trim();
+    const { version } = expectedBuild();
     const discover = readWire(root.wire).find((entry) => entry.message.method === "server/discover");
     expect(discover?.message.params?._meta?.["io.modelcontextprotocol/clientInfo"]).toEqual({ name: "fx", version });
 

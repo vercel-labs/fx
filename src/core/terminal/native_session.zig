@@ -16,6 +16,7 @@ const process_provider_mod = @import(
 const process_tree = @import("../execution/process_tree.zig");
 const io_mod = @import("../shared/io.zig");
 const child_env = @import("../child_env/child_env.zig");
+const experiments = @import("../config/experiments.zig");
 const env_secrets = @import("../config/env_secrets.zig");
 const env_settings = @import("../config/env_settings.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -1967,7 +1968,7 @@ const Session = struct {
         // agent's rule; a startup file can still set one again.
         var environment = try io_mod.cloneEnvironMap(self.alloc);
         defer environment.deinit();
-        child_env.removeBridgeNames(&environment);
+        child_env.removeBridgeNames(&environment, .{ .identity = experiments.on(.child_cooperation) });
         _ = env_secrets.removeFrom(&environment);
         // The launcher makes its own session; the door lists it as a
         // terminal's launcher until `reapLauncher` or `deinit` collects it.

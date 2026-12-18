@@ -88,12 +88,14 @@ pub const ToolDetailRecord = struct {
     /// beside earlier non-provisional calls. Live memory only (R3.5).
     step_order: ?types.ToolStepOrder = null,
     /// True once an interactive question prompt opened for this provisional
-    /// `ask_user_question` call, so its `● Pending question` row hides instead
+    /// `ask_user_question` call, so its `● Writing a question` row hides instead
     /// of sitting above the open prompt or leaving `● Asked` / duplicate
     /// `▪ Cancelled` behind. Live memory only (R3.5).
     superseded_by_question_prompt: bool = false,
     /// The first call of a child row already painted in the compact transcript.
     compact_row_shown: bool = false,
+    /// First entry of the finished group this call belongs to in native scrollback.
+    compact_sealed_group: ?u32 = null,
     fallback_disposition: ?ToolFallbackDisposition = null,
     lifecycle_id: ?types.ToolLifecycleId = null,
     presentation_group_id: ?types.ToolPresentationGroupId = null,
@@ -102,6 +104,10 @@ pub const ToolDetailRecord = struct {
     /// (src/core/subagent/reports.zig, Row), not a call main made. Its call
     /// has no id, so only this mark tells the two apart.
     subagent_report: bool = false,
+    /// Whether that report row shows a monitor's message, not a subagent's
+    /// (src/core/subagent/reports.zig, Row.from_monitor). Set only with
+    /// `subagent_report`.
+    from_monitor: bool = false,
     /// Whether the call, a shell check, found its session's command ended,
     /// which its status (`Observed`) does not say when the command passed
     /// (`checkFoundCommandEnded` in src/core/agent/runtime/tool_presentation.zig).

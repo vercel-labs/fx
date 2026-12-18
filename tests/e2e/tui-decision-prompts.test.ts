@@ -1229,26 +1229,15 @@ async function compactedRulesAfterAnswer(
   return payload.entries.map((entry: { text: string }) => entry.text);
 }
 
-type ExpectedOrderRow = string | { live: string[]; resumed: string[] };
-
-function groupedReadRows(first: string, second: string): ExpectedOrderRow {
-  return {
-    live: ["● Read files", `├ Read ${first}`, `└ Read ${second}`],
-    resumed: [`● Read ${first}, ${second}`],
-  };
-}
-
 /// Reads three files around answered questions, then checks the rows the turn
 /// leaves, live and again after `--resume last`.
 async function expectAnsweredQuestionOrder(
   responses: GatewayResponse[],
-  expected: ExpectedOrderRow[],
+  expected: string[],
   questions = 1,
   settings: Record<string, unknown> = {},
   heldGate?: ReturnType<typeof heldToolCalls>,
 ) {
-  const expectedLive = expected.flatMap((row) => (typeof row === "string" ? [row] : row.live));
-  const expectedResumed = expected.flatMap((row) => (typeof row === "string" ? [row] : row.resumed));
   const ctx = await launchScenario(responses, "input", {}, "auto", undefined, {}, settings);
   try {
     for (const name of ORDER_FILES) writeFileSync(join(ctx.root.workspace, name), `${name}\n`);
@@ -1266,12 +1255,22 @@ async function expectAnsweredQuestionOrder(
     heldGate?.close();
   }
   const live = await waitForGridState(ctx.session, "live answered question order", hasOrderSummary, TIMEOUT);
-  expect(answeredQuestionRows(live)).toEqual(expectedLive);
+  expect(answeredQuestionRows(live)).toEqual(expected);
+  if (questions > 1) await ctx.session.resizeWindow(120, 60);
+  const full = await fullTranscriptRows(ctx.session, ORDER_DONE);
+  expect(full.filter((row) => row.startsWith("● Read "))).toEqual(ORDER_FILES.map((name) => `● Read ${name}`));
+  await ctx.session.sendKeys("C-o");
+  await waitForGridState(
+    ctx.session,
+    "live transcript closed",
+    (grid) => !grid.some((row) => row.includes("esc close")) && hasOrderSummary(grid),
+    TIMEOUT,
+  );
   await assertProcessAliveAndClean(ctx);
 
   session = await resumeLastSession(ctx);
   const resumed = await waitForGridState(session, "resumed answered question order", hasOrderSummary, TIMEOUT);
-  expect(answeredQuestionRows(resumed)).toEqual(expectedResumed);
+  expect(answeredQuestionRows(resumed)).toEqual(expected);
   expect(readFileSync(ctx.stderrPath, "utf8")).toBe("");
 }
 
@@ -5194,11 +5193,10 @@ sys.stdin.read()
     },
     TIMEOUT,
   );
-
   test(
     "calls after an answered question draw below it, live and after resume",
     async () => {
-      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "└ Pending read third.txt");
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed");
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerQuestionCall(),
@@ -5210,7 +5208,7 @@ sys.stdin.read()
         "● Read first.txt",
         `  1) ${QUESTION_PROMPT}`,
         "     Run tests",
-        groupedReadRows("second.txt", "third.txt"),
+        "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
       ], 1, {}, heldThird);
     },
@@ -5220,7 +5218,7 @@ sys.stdin.read()
   test(
     "a question asked through toolbox draws as a direct one, live and after resume",
     async () => {
-      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "└ Pending read third.txt");
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed");
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerToolCalls([TOOLBOX_QUESTION_CALL]),
@@ -5232,7 +5230,7 @@ sys.stdin.read()
         "● Read first.txt",
         `  1) ${QUESTION_PROMPT}`,
         "     Run tests",
-        groupedReadRows("second.txt", "third.txt"),
+        "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
       ], 1, TOOLBOX_QUESTION_SETTINGS, heldThird);
       await expectResumedFullTranscriptQuestion();
@@ -5243,7 +5241,7 @@ sys.stdin.read()
   test(
     "a question streamed through toolbox draws as a direct one, live and after resume",
     async () => {
-      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "└ Pending read third.txt", true);
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed", true);
       await expectAnsweredQuestionOrder([
         streamedToolCalls([readCall("read_1", "first.txt")]),
         streamedToolCalls([TOOLBOX_QUESTION_CALL]),
@@ -5255,7 +5253,7 @@ sys.stdin.read()
         "● Read first.txt",
         `  1) ${QUESTION_PROMPT}`,
         "     Run tests",
-        groupedReadRows("second.txt", "third.txt"),
+        "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
       ], 1, TOOLBOX_QUESTION_SETTINGS, heldThird);
       await expectResumedFullTranscriptQuestion();
@@ -5527,7 +5525,7 @@ sys.stdin.read()
   test(
     "prose before the calls after an answered question keeps them below it, live and after resume",
     async () => {
-      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "└ Pending read third.txt");
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed");
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerQuestionCall(),
@@ -5544,7 +5542,7 @@ sys.stdin.read()
         `  1) ${QUESTION_PROMPT}`,
         "     Run tests",
         "  Reading the second file.",
-        groupedReadRows("second.txt", "third.txt"),
+        "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
       ], 1, {}, heldThird);
     },
@@ -5579,7 +5577,7 @@ sys.stdin.read()
   test(
     "streamed calls after an answered question draw below it, live and after resume",
     async () => {
-      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "└ Pending read third.txt", true);
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed", true);
       await expectAnsweredQuestionOrder([
         streamedToolCalls([readCall("read_1", "first.txt")]),
         streamedToolCalls([QUESTION_CALL]),
@@ -5591,7 +5589,7 @@ sys.stdin.read()
         "● Read first.txt",
         `  1) ${QUESTION_PROMPT}`,
         "     Run tests",
-        groupedReadRows("second.txt", "third.txt"),
+        "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
       ], 1, {}, heldThird);
     },
@@ -5603,7 +5601,7 @@ sys.stdin.read()
     async () => {
       const heldSecond = heldToolCalls(
         [readCall("read_2", "second.txt"), QUESTION_CALL],
-        "└ Pending read second.txt",
+        "Preparing to read second.txt",
         false,
         true,
       );
@@ -5614,7 +5612,7 @@ sys.stdin.read()
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
-        groupedReadRows("first.txt", "second.txt"),
+        "● Read first.txt, second.txt",
         `  1) ${QUESTION_PROMPT}`,
         "     Run tests",
         "● Read third.txt",
@@ -5624,7 +5622,6 @@ sys.stdin.read()
     TIMEOUT * 2,
   );
 });
-
 describe("terminal status signals on a direct PTY", () => {
   test(
     "Ghostty PTY keeps the OSC 0 title plain and emits OSC 9;4 progress and OSC 7501 across approval and clears on exit",
@@ -5686,10 +5683,12 @@ describe("terminal status signals on a direct PTY", () => {
   );
 
   test(
-    "an open question box, its footer, and its status report come back after Ctrl+L and a same-size SIGWINCH",
+    "an open question box and its footer come back after Ctrl+L and a same-size SIGWINCH, and the status record stays as the terminal holds it",
     async () => {
       // A terminal attached again, as by dtach, starts blank and asks fx to
-      // draw again with Ctrl+L or a SIGWINCH at the size fx already had.
+      // draw again with Ctrl+L or a SIGWINCH at the size fx already had. A
+      // paint changes no state, so it writes no status report: a terminal
+      // stamps each report it gets, and Rex sorts sessions by that time.
       const root = createIsolatedRoot("ask");
       const gateway = startFakeGateway([
         outerToolCalls([{ id: "redraw_question", name: "ask_user_question", input: JSON.parse(VALID_QUESTION_ARGUMENTS) }]),
@@ -5712,11 +5711,12 @@ describe("terminal status signals on a direct PTY", () => {
         }),
       });
       const blocked = "\x1b]7501;state=blocked:kind=question:app=fx:msg=";
+      const statusReport = "\x1b]7501;";
       const footerHint = "enter answer";
       const paintedAgain = async (from: number) =>
         await pty.waitForOutput((out) => {
           const after = out.slice(from);
-          return after.includes(QUESTION_PROMPT) && after.includes(footerHint) && after.includes(blocked);
+          return after.includes(QUESTION_PROMPT) && after.includes(footerHint);
         }, TIMEOUT / 6);
       try {
         expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
@@ -5730,11 +5730,13 @@ describe("terminal status signals on a direct PTY", () => {
         pty.write("\x0c");
         expect(await paintedAgain(beforeCtrlL)).toBe(true);
         expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+        expect(pty.output().slice(beforeCtrlL)).not.toContain(statusReport);
 
         const beforeWinch = pty.output().length;
         process.kill(pty.pid, "SIGWINCH");
         expect(await paintedAgain(beforeWinch)).toBe(true);
         expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+        expect(pty.output().slice(beforeWinch)).not.toContain(statusReport);
 
         // The question is still open and still answers.
         pty.write("2");
@@ -5744,16 +5746,15 @@ describe("terminal status signals on a direct PTY", () => {
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.requests[1]!.body).toContain("Run tests");
 
-        // A redraw after the turn ended reports the result the user saw as
-        // idle, so a host that notifies on `done` does not notify again.
-        const idle = "\x1b]7501;state=idle:app=fx\x1b\\";
-        const done = "\x1b]7501;state=done:app=fx\x1b\\";
+        // A redraw after the turn ended writes no report either, so a host
+        // neither notifies again nor shows the session as active.
         for (const redraw of [() => pty.write("\x0c"), () => process.kill(pty.pid, "SIGWINCH")]) {
           expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
           const before = pty.output().length;
           redraw();
-          expect(await pty.waitForOutput((out) => out.slice(before).includes(idle), TIMEOUT / 6)).toBe(true);
-          expect(pty.output().slice(before)).not.toContain(done);
+          expect(await pty.waitForOutput((out) => out.length > before, TIMEOUT / 6)).toBe(true);
+          expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+          expect(pty.output().slice(before)).not.toContain(statusReport);
         }
         pty.write("/quit\r");
         expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });

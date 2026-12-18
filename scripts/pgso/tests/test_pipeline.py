@@ -1531,7 +1531,7 @@ print('{{}}')""",
             self.assertNotIn(flag, benchmark_object)
             self.assertIn(flag, measured_benchmark_object)
 
-    def test_candidate_object_and_signing_contract(self) -> None:
+    def candidate_tools(self):
         actions = self.root / "candidate-actions.txt"
         runtime = self.root / "libcompiler_rt.a"
         runtime.write_bytes(b"compiler runtime")
@@ -1620,7 +1620,10 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
             codesign=codesign,
         )
         self.paths.profile_use_bitcode.write_bytes(b'profile-use bitcode')
+        return toolchain, actions, runtime
 
+    def test_candidate_object_and_signing_contract(self) -> None:
+        toolchain, actions, runtime = self.candidate_tools()
         link_candidate(
             toolchain,
             self.paths,
@@ -1673,6 +1676,46 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
             sha256_file(runtime),
             (self.paths.logs / "candidate-layout.json").read_text(),
         )
+
+    def test_temporal_link_retries_only_misordering_and_checks_the_second_map(self) -> None:
+        toolchain, actions, _ = self.candidate_tools()
+        self.paths.profile_use_object.write_bytes(b"object")
+        self.paths.profile_use_ir.write_text("")
+        obj = self.paths.profile_use_object
+        header = f"# Object files:\n[ 1] {obj}\n# Sections:\n0x1000 0x10 __TEXT __text\n# Symbols:\n"
+        correct = header + "0x1000 0x8 [ 1] _alpha\n0x1008 0x8 [ 1] _beta\n"
+        reversed_order = header + "0x1000 0x8 [ 1] _beta\n0x1008 0x8 [ 1] _alpha\n"
+        link_map = self.paths.logs / "candidate-link.map"
+        first, second = reversed_order, correct
+
+        def run(argv, **kwargs):
+            result = runner.run_checked(argv, **kwargs)
+            if argv[0] == str(toolchain.tools.apple_ld):
+                link_map.write_text(first if "-deduplicate" in argv else second)
+            return result
+
+        with mock.patch.object(macos, "run_checked", side_effect=run), mock.patch.object(
+            macos, "order_outlined_ir_helpers", return_value=(("_alpha", "_beta"), {}),
+        ):
+            macos._link_temporal_candidate(toolchain, self.paths)
+            links = [s for s in actions.read_text().splitlines() if s.startswith("link ")]
+            self.assertEqual(2, len(links))
+            self.assertIn(" -deduplicate ", links[0])
+            self.assertEqual(links[0].replace(" -deduplicate ", " -no_deduplicate "), links[1])
+            layout = json.loads((self.paths.logs / "candidate-layout.json").read_text())
+            self.assertFalse(layout["deduplicate"])
+            self.assertIn("temporal function order", layout["deduplication_fallback"])
+            self.assertEqual(sha256_file(link_map), layout["link_map_sha256"])
+            self.assertEqual(16, layout["ordered_bytes"])
+            self.assertEqual(reversed_order, (self.paths.logs / "candidate-link-deduplicated.map").read_text())
+
+            second = reversed_order
+            with self.assertRaisesRegex(PgsoError, "temporal function order"):
+                macos._link_temporal_candidate(toolchain, self.paths)
+            first, second = "broken map", correct
+            with self.assertRaisesRegex(PgsoError, "incomplete candidate linker map"):
+                macos._link_temporal_candidate(toolchain, self.paths)
+            self.assertEqual(5, sum(line.startswith("link ") for line in actions.read_text().splitlines()))
 
     def zeroext_link(self, paths, target="aarch64-macos", *, production=False, fail="", timeouts=None):
         from scripts.pgso import pipeline

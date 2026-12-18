@@ -109,13 +109,7 @@ pub const Regex = struct {
             next.seen = StateSet.empty;
             const byte = text[pos];
             for (current.states[0..current.count]) |pc| {
-                const takes = switch (self.program[pc]) {
-                    .byte => |wanted| wanted == byte,
-                    .any => true,
-                    .class => |class_index| self.classes[class_index].isSet(byte),
-                    else => false,
-                };
-                if (takes) addState(self.program, &next, &stack, pc + 1, pos + 1, text.len);
+                if (self.takes(pc, byte)) addState(self.program, &next, &stack, pc + 1, pos + 1, text.len);
             }
 
             const held = current;
@@ -124,12 +118,77 @@ pub const Regex = struct {
             pos += 1;
         }
     }
+
+    fn takes(self: *const Regex, pc: u16, byte: u8) bool {
+        return switch (self.program[pc]) {
+            .byte => |wanted| wanted == byte,
+            .any => true,
+            .class => |i| self.classes[i].isSet(byte),
+            else => false,
+        };
+    }
+};
+
+/// The same state machine as matches, but the caller supplies the end of
+/// the text separately. Borrows the compiled regex. Reuse for each line.
+pub const Stream = struct {
+    re: Regex,
+    lists: [2]StateList = undefined,
+    stack: [max_program_insts]u16 = undefined,
+    active: u1 = 0,
+    pos: usize = 0,
+
+    pub fn reset(self: *Stream) void {
+        self.pos = 0;
+        const current = &self.lists[self.active];
+        current.clear();
+        addState(self.re.program, current, &self.stack, 0, 0, null);
+    }
+
+    pub fn isDead(self: *const Stream) bool {
+        return self.lists[self.active].count == 0;
+    }
+
+    pub fn isMatched(self: *const Stream) bool {
+        // The compiler emits exactly one match instruction, at the end.
+        return self.lists[self.active].seen.isSet(self.re.program.len - 1);
+    }
+
+    pub fn feedByte(self: *Stream, byte: u8) void {
+        if (self.isMatched() or self.isDead()) return;
+        const current = &self.lists[self.active];
+        self.active ^= 1;
+        const next = &self.lists[self.active];
+        next.clear();
+        self.pos += 1;
+        for (current.states[0..current.count]) |pc| {
+            if (self.re.takes(pc, byte)) addState(self.re.program, next, &self.stack, pc + 1, self.pos, null);
+        }
+        addState(self.re.program, next, &self.stack, 0, self.pos, null);
+    }
+
+    pub fn finish(self: *Stream) bool {
+        if (self.isMatched()) return true;
+        const current = &self.lists[self.active];
+        self.active ^= 1;
+        const next = &self.lists[self.active];
+        next.clear();
+        for (current.states[0..current.count]) |pc| {
+            if (self.re.program[pc] == .assert_end) addState(self.re.program, next, &self.stack, pc + 1, self.pos, self.pos);
+        }
+        return self.isMatched();
+    }
 };
 
 const StateList = struct {
     states: [max_program_insts]u16,
     count: usize,
     seen: StateSet,
+
+    fn clear(self: *StateList) void {
+        self.count = 0;
+        self.seen = StateSet.empty;
+    }
 };
 
 fn addState(
@@ -138,7 +197,7 @@ fn addState(
     stack: *[max_program_insts]u16,
     start: u16,
     pos: usize,
-    len: usize,
+    len: ?usize,
 ) void {
     if (list.seen.isSet(start)) return;
     list.seen.set(start);
@@ -172,7 +231,13 @@ fn addState(
                     pc = target;
                 },
                 .assert_end => {
-                    if (pos != len) break;
+                    if (len == null) {
+                        // Only a real end of line can advance this assertion.
+                        list.states[list.count] = pc;
+                        list.count += 1;
+                        break;
+                    }
+                    if (pos != len.?) break;
                     const target = pc + 1;
                     if (list.seen.isSet(target)) break;
                     list.seen.set(target);
@@ -1007,5 +1072,21 @@ test "diagnose identifies unsupported constructs with exact byte offsets and ret
 
     for ([_][]const u8{ "", "(?:foo|bar)", "\\(", "[{]", "a\\{", "[Ee]rror", "^done[.!]?$", "a\\{2\\}" }) |valid| {
         try std.testing.expect(diagnose(valid) == null);
+    }
+}
+
+test "regex stream agrees with whole text on anchors across repeated resets" {
+    const alloc = std.testing.allocator;
+    const patterns = [_][]const u8{ "", "^$", "$^", "$", "^a$", "a$b", "^(a$)+$", "^($+)*$", "a$$", "foo\\d+$" };
+    const inputs = [_][]const u8{ "", "a", "aa", "ab", "foo42", "xfoo42y" };
+    for (patterns) |pattern| {
+        var re = try compile(alloc, pattern);
+        defer re.deinit(alloc);
+        var stream: Stream = .{ .re = re };
+        for (inputs) |text| {
+            stream.reset();
+            for (text) |byte| stream.feedByte(byte);
+            try std.testing.expectEqual(re.matches(text), stream.finish());
+        }
     }
 }

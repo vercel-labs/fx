@@ -36,6 +36,8 @@ import {
 } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import {
+  buildChannel,
+  expectedBuild,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -52,7 +54,7 @@ import {
 import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
 import { PtySession } from "./pty-session";
 import { startFakeIssuer } from "./fx-login-fakes";
-import { anyFxLoginStored, fxLoginStoreSnapshot, lastFxLoginKey, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
+import { anyFxLoginStored, fxLoginStoreSnapshot, lastFxLoginKey, oldFxRecord, signInKeyedFxLogin, storedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import { startRemoteSetupFixture } from "./remote-setup-fixture";
 import {
   codexBreakdownBody,
@@ -138,13 +140,6 @@ async function fileAppears(path: string): Promise<boolean> {
 
 function maxLineWidth(text: string): number {
   return Math.max(...text.split(/\r?\n/).map((line) => Bun.stringWidth(line)));
-}
-
-function sourceVersion(): string {
-  const source = readFileSync(join(REPO_ROOT, "src/version.zig"), "utf8");
-  const match = source.match(/pub const version = "([^"]+)";/);
-  if (!match) throw new Error("src/version.zig version declaration not found");
-  return match[1];
 }
 
 function doctorSessionDiagnosticsLimit(): number {
@@ -486,7 +481,7 @@ describe("cli: help", () => {
       expect(stdout).not.toContain("\x1b]2;");
       expect(stdout).not.toContain("\x1b]9;4;");
       expect(stdout).toStartWith(
-        `𝒇x v${sourceVersion()}\nFast, native coding agent for the terminal.\n`,
+        `𝒇x v${expectedBuild().version}\nFast, native coding agent for the terminal.\n`,
       );
       expect(stdout.match(/𝒇x/g) ?? []).toHaveLength(1);
       expect(stdout).toContain("fx starts an interactive session by default.");
@@ -599,7 +594,7 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
     async () => {
       const home = realpathSync(createIsolatedTestHome());
       try {
-        for (const experiment of [false, true]) {
+        for (const experiment of buildChannel === "dev" ? [false, true] : [false]) {
           if (experiment) enableChildCooperation(home);
           for (const args of [
             ["session", "--help"],
@@ -620,6 +615,7 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
             expect({ experiment, row: /^\s+current\s+Inspect the session of the fx agent that runs this command, from FX_SESSION_ID and FX_AGENT$/m.test(r.stdout) }).toEqual({ experiment, row: experiment });
             expect({ experiment, named: r.stdout.includes("FX_SESSION_ID") }).toEqual({ experiment, named: experiment });
             expect({ experiment, row: /^\s+info \[--json\]\s+Ask the live fx session what this command runs in and what it may ask$/m.test(r.stdout) }).toEqual({ experiment, row: experiment });
+            expect(/^\s+status TEXT\s+/m.test(r.stdout)).toBe(experiment);
           }
         }
       } finally {
@@ -811,7 +807,7 @@ describe("cli: version", () => {
       async () => {
         const r = await runFx([alias]);
         expect(r.code).toBe(0);
-        expect(r.stdout).toBe(`${sourceVersion()}\n`);
+        expect(r.stdout).toBe(`${expectedBuild().cli}\n`);
         expect(r.stderr).toBe("");
       },
       TIMEOUT,
@@ -4786,7 +4782,7 @@ describe("cli: closed terminal", () => {
           },
         });
         expect(result).toEqual({ status: 129, stderr: "" });
-        const persisted = storedKeyedFxLogin(home) ?? {};
+        const persisted = storedFxLogin(home) ?? {};
         expect(persisted.team_id).toBe("team_old");
       } finally {
         issuer.stop(true);
@@ -5721,7 +5717,9 @@ describe("cli: status", () => {
           [["config", "set", "models.codex", "gpt-5.5"], "fx config: can't change models.codex with fx config; use /model in a session\n"],
           [
             ["config", "set", "experimental", "true"],
-            "fx config: can't change experimental with fx config; set experimental.hooks, experimental.intercom, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution\n",
+            buildChannel === "dev"
+              ? "fx config: can't change experimental with fx config; set experimental.hooks, experimental.intercom, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution\n"
+              : "fx config: unknown setting experimental\nusage: fx config [list|get <key>|set <key> <value>|unset <key>|schema [--project]] [--global|--workspace] [--show-origin] [--json]\n",
           ],
           [
             ["config", "set", "sound", "true"],
@@ -5882,7 +5880,7 @@ describe("cli: status", () => {
         const defaults = await runFx(["config", "get", "tool_placement.install_skill"], { cwd, env });
         expect([defaults.code, defaults.stdout, defaults.stderr]).toEqual([0, "on_demand\n", ""]);
         const monitorDefault = await runFx(["config", "get", "tool_placement.monitor"], { cwd, env });
-        expect([monitorDefault.code, monitorDefault.stdout]).toEqual([0, "on_demand\n"]);
+        expect([monitorDefault.code, monitorDefault.stdout]).toEqual(buildChannel === "dev" ? [0, "on_demand\n"] : [1, ""]);
         const shellDefault = await runFx(["config", "get", "tool_placement.shell"], { cwd, env });
         expect([shellDefault.code, shellDefault.stdout]).toEqual([0, "always\n"]);
         const set = await runFx(["config", "set", "tool_placement.web_search", "On_Demand"], { cwd, env });
@@ -5986,8 +5984,8 @@ describe("cli: status", () => {
 
         // A set changes only its own entry, so an older fx still reads the rest.
         const monitor = await runFx(["config", "set", "tool_placement.monitor", "always"], { cwd, env });
-        expect(monitor.code).toBe(0);
-        expect(settings()).toEqual({ ...older, tool_placement: { ...older.tool_placement, monitor: "always" } });
+        expect(monitor.code).toBe(buildChannel === "dev" ? 0 : 2);
+        expect(settings()).toEqual(buildChannel === "dev" ? { ...older, tool_placement: { ...older.tool_placement, monitor: "always" } } : older);
 
         const doctor = await runFx(["doctor", "config"], { cwd, env });
         expect(doctor.code).toBe(0);
@@ -6543,7 +6541,7 @@ describe("cli: status", () => {
         expect(json).toHaveProperty("history_turns");
         expect(json).toHaveProperty("agent_step_limit");
         expect(json.update_channel).toBe("stable");
-        expect(json.build_channel).toBe("stable");
+        expect(json.build_channel).toBe(buildChannel);
         expect(json.build_revision).toMatch(/^[0-9a-f]{12}$/);
       } finally {
         cleanupIsolatedTestHome(home);
@@ -6575,7 +6573,7 @@ describe("cli: status", () => {
         expect(JSON.parse(result.stdout.trim())).toMatchObject({
           kind: "status",
           update_channel: "dev",
-          build_channel: "stable",
+          build_channel: buildChannel,
         });
       } finally {
         rmSync(root, { recursive: true, force: true });
@@ -12173,7 +12171,7 @@ describe("cli: ask input validation", () => {
     }
   }, 60_000);
 
-  test("a subagent's commands name the chat and the subagent, main's name only the chat, and both name the outer chat", async () => {
+  test("[dev-experiment:child_cooperation] a subagent's commands name the chat and the subagent, main's name only the chat, and both name the outer chat", async () => {
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
       enableChildCooperation(home);
@@ -12233,7 +12231,7 @@ describe("cli: ask input validation", () => {
     }
   }, 180_000);
 
-  test("with experimental.remove_env_secrets on, the agent's and a subagent's commands lose secret names but env_allow's, and fx keeps its own key", async () => {
+  test("[dev-experiment:remove_env_secrets] with experimental.remove_env_secrets on, the agent's and a subagent's commands lose secret names but env_allow's, and fx keeps its own key", async () => {
     // Prints `SECRETS=<FAKE_OPENAI_API_KEY>/<NPM_TOKEN>/<ALLOWED_TOKEN>/<PLAIN_VALUE>/<STARTUP_SECRET>`, with `unset` for each one the command lacks.
     const command =
       "printf '%s=%s/%s/%s/%s/%s' SECRETS \"${FAKE_OPENAI_API_KEY-unset}\" \"${NPM_TOKEN-unset}\" \"${ALLOWED_TOKEN-unset}\" \"${PLAIN_VALUE-unset}\" \"${STARTUP_SECRET-unset}\"";
@@ -12307,7 +12305,7 @@ describe("cli: ask input validation", () => {
     }
   }, 240_000);
 
-  test("a command of an fx that no other fx started gets no FX_PARENT_SESSION_ID, nor an inherited one", async () => {
+  test("[dev-experiment:child_cooperation] a command of an fx that no other fx started gets no FX_PARENT_SESSION_ID, nor an inherited one", async () => {
     // FX_SESSION_ID that is not a session id names no outer chat.
     const cases: Array<{ name: string; inherited: Record<string, string> }> = [
       { name: "top", inherited: { FX_PARENT_SESSION_ID: "stale-parent" } },
@@ -12350,7 +12348,7 @@ describe("cli: ask input validation", () => {
     }
   }, 180_000);
 
-  test("every command gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
+  test("[dev-experiment:child_cooperation] every command gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
     const version = spawnFxSync(["--version"], { encoding: "utf8" }).stdout.trim();
     expect(version.length).toBeGreaterThan(0);
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
@@ -12452,7 +12450,7 @@ describe("cli: ask input validation", () => {
     }
   }, 180_000);
 
-  test("with experimental.child_cooperation on, fx session info names each command's own agent while the main agent's command and a subagent's command run at once", async () => {
+  test("[dev-experiment:child_cooperation] with experimental.child_cooperation on, fx session info names each command's own agent while the main agent's command and a subagent's command run at once", async () => {
     const home = realpathSync(createIsolatedTestHome());
     enableChildCooperation(home);
     const go = join(home, "go");
@@ -12492,7 +12490,7 @@ describe("cli: ask input validation", () => {
     }
   }, 120_000);
 
-  test("with experimental.child_cooperation on, fx session info tells a command its chat and agent, also with no MCP tools, in plain, user, and terminal commands", async () => {
+  test("[dev-experiment:child_cooperation] with experimental.child_cooperation on, fx session info tells a command its chat and agent, also with no MCP tools, in plain, user, and terminal commands", async () => {
     const version = spawnFxSync(["--version"], { encoding: "utf8" }).stdout.trim();
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
@@ -12552,7 +12550,7 @@ describe("cli: ask input validation", () => {
     }
   }, 180_000);
 
-  test("fx session info and status exit 3 outside fx and after their command ended, and are session ids while the experiment is off", async () => {
+  test("[dev-experiment:child_cooperation] fx session info and status exit 3 outside fx and after their command ended, and are session ids while the experiment is off", async () => {
     const home = realpathSync(createIsolatedTestHome());
     const saved = join(home, "saved-access");
     const gateway = startFakeGateway([
@@ -12611,7 +12609,117 @@ describe("cli: ask input validation", () => {
     }
   }, 120_000);
 
-  test("with experimental.child_cooperation on, fx session status shows a command's status line in fx ask's stream events and plain text, at most once a second there, and the model never reads it", async () => {
+  test("only on dev with experimental.child_cooperation on, a command gets its access as FX_SOCKET and FX_TOKEN beside the older names, never an outer fx's, and fx session info reads the new pair first, then the older one; with it off, a person's own FX_SOCKET and FX_TOKEN pass through, and an outer fx's never do", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const out = join(home, "names");
+    mkdirSync(out);
+    const fx = '"$FX_BIN"';
+    // Each name's value, or "unset".
+    const show = (file: string) =>
+      `printf 'FX_SOCKET=%s\\nFX_TOKEN=%s\\nFX_MCP_CALL_SOCKET=%s\\nFX_MCP_CALL_TOKEN=%s\\n' "\${FX_SOCKET-unset}" "\${FX_TOKEN-unset}" "\${FX_MCP_CALL_SOCKET-unset}" "\${FX_MCP_CALL_TOKEN-unset}" > '${out}/${file}'`;
+    // `fx session info` with each pair alone, with both, with the older pair
+    // wrong, with the new pair wrong, and with none.
+    const ask = (name: string, prefix: string) => `${prefix}${fx} session info --json > '${out}/${name}.json' 2> '${out}/${name}.err'; echo $? > '${out}/${name}.code'`;
+    const onCommand = [
+      show("on.txt"),
+      ask("both", ""),
+      ask("new", "env -u FX_MCP_CALL_SOCKET -u FX_MCP_CALL_TOKEN "),
+      ask("old", "env -u FX_SOCKET -u FX_TOKEN "),
+      ask("old-wrong", "FX_MCP_CALL_SOCKET=/nonexistent/s FX_MCP_CALL_TOKEN=00 "),
+      ask("new-wrong", "FX_SOCKET=/nonexistent/s "),
+      ask("new-no-token", "env -u FX_TOKEN "),
+      ask("none", "env -u FX_SOCKET -u FX_TOKEN -u FX_MCP_CALL_SOCKET -u FX_MCP_CALL_TOKEN "),
+    ].join("; ");
+    const onGateway = startFakeGateway([
+      fakeGatewayToolCall("names_on", "shell", { request: { action: "run", command: onCommand, profile: "clean" } }),
+      fakeGatewayFinalText("NAMES ON\n"),
+    ]);
+    const offGateway = startFakeGateway([
+      fakeGatewayToolCall("names_off", "shell", { request: { action: "run", command: show("off.txt"), profile: "clean" } }),
+      fakeGatewayFinalText("NAMES OFF\n"),
+    ]);
+    const offOuterGateway = startFakeGateway([
+      fakeGatewayToolCall("names_off_outer", "shell", { request: { action: "run", command: show("off-outer.txt"), profile: "clean" } }),
+      fakeGatewayFinalText("NAMES OFF OUTER\n"),
+    ]);
+    // An outer fx's command started this fx, so fx's own environment holds
+    // that command's access under every name.
+    const outer = {
+      FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "outer-token",
+      FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "outer-token",
+    };
+    // A person's own FX_SOCKET and FX_TOKEN, for another tool.
+    const own = { ...outer, FX_SOCKET: "/tmp/own-tool/s", FX_TOKEN: "own-token" };
+    const envFor = (gateway: ReturnType<typeof startFakeGateway>, inherited: Record<string, string>) => ({
+      HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "names-fake-gateway-key", FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_PERMISSION_MODE: "full-access", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      ...inherited,
+    });
+    const namesNotSet = { FX_SOCKET: "unset", FX_TOKEN: "unset", FX_MCP_CALL_SOCKET: "unset", FX_MCP_CALL_TOKEN: "unset" };
+    const names = (file: string) => Object.fromEntries(
+      readFileSync(join(out, file), "utf8").trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+    );
+    const read = (name: string) => ({
+      code: Number(readFileSync(join(out, `${name}.code`), "utf8").trim()),
+      stdout: readFileSync(join(out, `${name}.json`), "utf8"),
+      stderr: readFileSync(join(out, `${name}.err`), "utf8"),
+    });
+    try {
+      enableChildCooperation(home);
+      const on = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(onGateway, outer), timeoutMs: 60_000 });
+      expect({ code: on.code, stderr: on.stderr }).toMatchObject({ code: 0 });
+      const given = names("on.txt");
+      if (buildChannel === "dev") {
+        // The same access under both pairs, this fx's own, never the outer one.
+        expect(given.FX_SOCKET).toBe(given.FX_MCP_CALL_SOCKET);
+        expect(given.FX_TOKEN).toBe(given.FX_MCP_CALL_TOKEN);
+        expect(given.FX_SOCKET).not.toBe(outer.FX_SOCKET);
+        expect(given.FX_SOCKET).toStartWith("/");
+        expect(given.FX_TOKEN).toMatch(/^[0-9a-f]{64}$/);
+        const chat = onlySessionId(home);
+        for (const name of ["both", "new", "old", "old-wrong"]) {
+          const answer = read(name);
+          expect({ name, code: answer.code, stderr: answer.stderr }).toEqual({ name, code: 0, stderr: "" });
+          expect({ name, session: JSON.parse(answer.stdout).session_id }).toEqual({ name, session: chat });
+        }
+        // A wrong new pair is not passed over for the older one, and with no pair fx is out of reach.
+        for (const name of ["new-wrong", "new-no-token", "none"]) {
+          const answer = read(name);
+          expect({ name, code: answer.code }).toEqual({ name, code: 3 });
+          expect(answer.stderr).toStartWith("fx session info: ");
+        }
+        // A socket with no token names the missing variable.
+        expect(read("new-no-token").stderr).toStartWith("fx session info: FX_TOKEN is missing or is not a token fx gave this command.");
+      } else {
+        expect(given).toEqual(namesNotSet);
+      }
+
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { child_cooperation: false } }));
+      const off = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(offGateway, own), timeoutMs: 60_000 });
+      expect({ code: off.code, stderr: off.stderr }).toMatchObject({ code: 0 });
+      // With the experiment off, fx leaves FX_SOCKET and FX_TOKEN as they
+      // are, so a person's own reach the command, and it owns only the older
+      // names: with no MCP tools the bridge registers no command
+      // (mcp-stdio.test.ts has the case with tools), and an outer fx's
+      // access under them never passes through.
+      expect(names("off.txt")).toEqual({ FX_SOCKET: own.FX_SOCKET, FX_TOKEN: own.FX_TOKEN, FX_MCP_CALL_SOCKET: "unset", FX_MCP_CALL_TOKEN: "unset" });
+
+      // An outer fx with the experiment on gave its command the same access
+      // under both pairs, so the new names that hold the older names' values
+      // are that fx's, and go with the older names.
+      const offOuter = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(offOuterGateway, outer), timeoutMs: 60_000 });
+      expect({ code: offOuter.code, stderr: offOuter.stderr }).toMatchObject({ code: 0 });
+      expect(names("off-outer.txt")).toEqual(namesNotSet);
+    } finally {
+      onGateway.stop();
+      offGateway.stop();
+      offOuterGateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 120_000);
+
+  test("[dev-experiment:child_cooperation] with experimental.child_cooperation on, fx session status shows a command's status line in fx ask's stream events and plain text, at most once a second there, and the model never reads it", async () => {
     const home = realpathSync(createIsolatedTestHome());
     enableChildCooperation(home);
     // Twenty statuses as fast as the command sends them, then a clear. The
@@ -16389,7 +16497,7 @@ describe("fx login Token Pass status", () => {
     }, TIMEOUT);
   }
 
-  test("fx login vercel moves an old fx's one-login record into the login store first, and keeps it there unchanged when AI Gateway refuses the new login's team", async () => {
+  test("fx login vercel leaves an old fx's one-login record in place and unchanged when AI Gateway refuses the new login's team", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-refused-old-")));
     const issuer = startCliLoginIssuer({ id: "team_denied", slug: "denied-team", name: "Denied Team" });
     const { gateway, modelRequests } = startGatewayRefusingNewLogin(403);
@@ -16398,11 +16506,11 @@ describe("fx login Token Pass status", () => {
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
       expect(r.code).toBe(1);
       expect(r.stderr).toBe("fx login: Denied Team (denied-team) cannot use AI Gateway: the new login has no access to the team (HTTP 403). fx kept your earlier login.\n");
-      // The sign-in's first read moved the old record into the store, where
-      // it is the only login, as it was; nothing of the new login is saved.
-      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
-      expect(lastFxLoginKey(home)).toBe("team_old");
-      expect(storedKeyedFxLogin(home)).toMatchObject({
+      // The old record stays the old fx's, as it was, and the only login;
+      // nothing of the new login is saved.
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(true);
+      expect(lastFxLoginKey(home)).toBeNull();
+      expect(oldFxRecord(home)).toMatchObject({
         issuer: issuer.issuerUrl,
         access_token: SEEDED_GATEWAY_TOKEN,
         refresh_token: "seeded-refresh-token",
@@ -16410,7 +16518,7 @@ describe("fx login Token Pass status", () => {
         team_slug: "vercel-labs",
       });
       const files = fxLoginStoreSnapshot(home);
-      expect(Object.keys(files).filter((file) => file.startsWith("logins/"))).toEqual(["logins/team_old.json"]);
+      expect(Object.keys(files).filter((file) => file.startsWith("logins/"))).toEqual([]);
       expect(JSON.stringify(files)).not.toContain("cli-login-token");
       expect(JSON.stringify(files)).not.toContain("cli-refresh-token");
       expect(modelRequests).toEqual([{ authorization: "Bearer cli-login-token", teamId: "team_denied" }]);
@@ -16639,12 +16747,11 @@ describe("fx login Token Pass status", () => {
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
       expect(r.code, r.stderr).toBe(0);
       expect(r.stdout).toContain("Signed in to Vercel.");
-      // The first read moved the old record into the login store; the new
-      // login is filed under its own team and chosen last.
-      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      // The new login is filed under its own team and chosen last; the old
+      // record stays the old fx's, unchanged.
       expect(lastFxLoginKey(home)).toBe("team_new");
       expect(storedKeyedFxLogin(home)).toMatchObject({ team_id: "team_new", access_token: "cli-login-token" });
-      expect(storedKeyedFxLogin(home, "team_old")).toMatchObject({ team_id: "team_old", access_token: SEEDED_GATEWAY_TOKEN });
+      expect(oldFxRecord(home)).toMatchObject({ team_id: "team_old", access_token: SEEDED_GATEWAY_TOKEN });
       expect(issuer.revocations.map((form) => form.token)).not.toContain("cli-refresh-token");
       expect(modelRequests.length).toBeGreaterThanOrEqual(1);
     } finally {
@@ -16923,8 +17030,7 @@ describe("fx login Token Pass status", () => {
           .filter((message) => message.role === "system")
           .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
           .join("\n");
-        // The E2E binary is a stable build, as the --version test above expects.
-        expect(system).toContain(`<fx-turn-context>\nfx_version: ${sourceVersion()}\nfx_channel: stable\nworkspace_root: `);
+        expect(system).toContain(`<fx-turn-context>\nfx_version: ${expectedBuild().version}\nfx_channel: ${buildChannel}\nworkspace_root: `);
         expect(system).toContain("Check versions when they matter");
         expect(system).toContain("For help using fx, consult https://fx.sh/llms.txt when needed.");
         expect(system).not.toContain("fetch https://fx.sh/llms.txt first");
@@ -19424,7 +19530,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     }
   }
 
-  test("a hang-up at the copy question of a shell command's runner setup ends the turn with 129", async () => {
+  test("[dev-experiment:sandbox_execution] a hang-up at the copy question of a shell command's runner setup ends the turn with 129", async () => {
     const home = realpathSync(createIsolatedTestHome());
     const workspace = join(home, "work");
     mkdirSync(workspace);

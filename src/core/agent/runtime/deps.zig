@@ -165,7 +165,7 @@ pub const ToolActivityRecorder = struct {
     }
 };
 
-fn acknowledgePromptFinalization(_: *anyopaque, _: u64, _: types.TurnPresentationOutcome, _: ?types.ProviderCompletionDisposition) !void {}
+fn acknowledgePromptFinalization(_: *anyopaque, _: types.TurnFinished) !void {}
 fn discardToolLifecycle(_: *anyopaque, _: types.ToolLifecycleEvent) !void {}
 fn discardRouteRecoveryStatus(_: *anyopaque, _: types.RouteRecoveryStatus) !void {}
 fn localAvailableModelCapabilities(_: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -253,6 +253,9 @@ pub const RefreshedGatewayCredential = struct {
     gateway_team: ?[]u8 = null,
     /// That team's slug, which fx shows the user.
     gateway_team_label: ?[]u8 = null,
+    /// An fx login with no account of its own, whose account fx found to be
+    /// the one it had already checked (`credentials.Credential.account_checked`).
+    account_checked: bool = false,
 };
 
 /// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.
@@ -270,6 +273,8 @@ pub const CurrentSelection = struct {
     provider: model_provider.ProviderId,
     model: []u8,
 };
+
+pub const MissingModelWaitInput = worker_runtime.MissingModelWaitInput;
 
 pub const AgentRuntimeDeps = struct {
     /// One turn in its host's record of cancels (`turn_cancel`).
@@ -350,7 +355,7 @@ pub const AgentRuntimeDeps = struct {
     /// Samples host-owned root permission mode at an action boundary.
     snapshot_root_permission_mode: ?*const fn (ctx: *anyopaque) PermissionMode = null,
     tool_activity_recorder: ?ToolActivityRecorder = null,
-    finalize_turn: *const fn (ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) anyerror!void = acknowledgePromptFinalization,
+    finalize_turn: *const fn (ctx: *anyopaque, finished: types.TurnFinished) anyerror!void = acknowledgePromptFinalization,
     /// Classifies one observed steering boundary. Continued text is arena-owned
     /// non-authoritative context; handoff leaves the prompt host-owned.
     take_steering_boundary: ?*const fn (
@@ -551,6 +556,9 @@ pub const AgentRuntimeDeps = struct {
     /// A turn that can never recover hands the user's prompt back to the
     /// composer so nothing typed is lost. Null: host keeps the prompt as-is.
     restore_failed_prompt: ?*const fn (ctx: *anyopaque, prompt: []const u8) anyerror!void = null,
+    /// A step-0 root definitive model-rejection wait cancelled with Esc hands
+    /// the original user prompt back to an empty composer during cancelled drain.
+    restore_cancelled_model_rejection_prompt: ?*const fn (ctx: *anyopaque, prompt: []const u8) anyerror!void = null,
     /// Records `input_withdrawn` when a failed turn hands a queued prompt back
     /// to the composer so resume does not restore it a second time.
     withdraw_accepted_input: ?*const fn (ctx: *anyopaque, input_id: u64) anyerror!void = null,
@@ -569,6 +577,16 @@ pub const AgentRuntimeDeps = struct {
     /// from the worker's own copy so the worker thread never touches the
     /// view's strings. Null: the request keeps the job's model.
     continue_selection: ?*const fn (ctx: *anyopaque, alloc: Allocator) anyerror!?CurrentSelection = null,
+    /// Records an active root/instance definitive `model_not_found` wait with
+    /// its verified identity so a deliberate different `/model` pick can resume
+    /// only this failed model call once. Returns the wait generation (0 on drop).
+    set_missing_model_wait: ?*const fn (ctx: *anyopaque, wait: MissingModelWaitInput) u64 = null,
+    /// Clears a previously recorded root/instance missing-model wait when the
+    /// wait exits, preventing late or stale selections from firing.
+    clear_missing_model_wait: ?*const fn (ctx: *anyopaque, generation: u64) void = null,
+    /// Takes the generation-matched replacement selection for a root/instance
+    /// missing-model wait. Returns null when absent or stale (fail closed).
+    take_missing_model_selection: ?*const fn (ctx: *anyopaque, alloc: Allocator, expected_generation: u64) anyerror!?CurrentSelection = null,
     /// A request that waited for a sign-in found the login another fx
     /// process stored, and sends again with no answer from the host. The TUI
     /// marks the turn as working for Herdr. Null: nothing marks it.

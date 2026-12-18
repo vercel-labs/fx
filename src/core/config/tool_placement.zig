@@ -8,6 +8,7 @@
 //! A settings file may keep them forever (RULES.md R3.5); the command line
 //! takes them with a warning until the release its caller names.
 const std = @import("std");
+const experiment_build = @import("experiment_build.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 
@@ -105,9 +106,14 @@ pub const Tool = enum {
     read_tool_result,
 
     pub fn parse(name: []const u8) ?Tool {
+        if (disabled(name)) return null;
         return std.meta.stringToEnum(Tool, name);
     }
 };
+
+pub fn disabled(name: []const u8) bool {
+    return !experiment_build.included and std.mem.eql(u8, name, "monitor");
+}
 
 pub const tool_count = @typeInfo(Tool).@"enum".field_names.len;
 
@@ -115,6 +121,7 @@ pub const tool_count = @typeInfo(Tool).@"enum".field_names.len;
 pub const movable_list = blk: {
     var out: []const u8 = "";
     for (@typeInfo(Tool).@"enum".field_names, 0..) |name, index| {
+        if (disabled(name)) continue;
         out = out ++ (if (index > 0) ", " else "") ++ name;
     }
     break :blk out;
@@ -123,8 +130,13 @@ pub const movable_list = blk: {
 /// Each tool's setting key, such as `tool_placement.web_search`.
 pub const setting_keys = blk: {
     var keys: [tool_count][]const u8 = undefined;
-    for (@typeInfo(Tool).@"enum".field_names, 0..) |name, index| keys[index] = "tool_placement." ++ name;
-    break :blk keys;
+    var count = 0;
+    for (@typeInfo(Tool).@"enum".field_names) |name| {
+        if (disabled(name)) continue;
+        keys[count] = "tool_placement." ++ name;
+        count += 1;
+    }
+    break :blk keys[0..count].*;
 };
 
 /// The tool a `tool_placement.<tool>` key names, or null for any other key.
@@ -206,6 +218,7 @@ pub fn parseJsonObject(value: std.json.Value) ParseError!Overrides {
     var result: Overrides = .{};
     var iterator = value.object.iterator();
     while (iterator.next()) |entry| {
+        if (disabled(entry.key_ptr.*)) continue;
         const tool = Tool.parse(entry.key_ptr.*) orelse return error.UnknownToolPlacementTool;
         if (entry.value_ptr.* != .string) return error.InvalidToolPlacementValue;
         result.set(tool, Placement.parse(entry.value_ptr.string) orelse return error.InvalidToolPlacementValue);
@@ -245,6 +258,7 @@ pub const OlderEntries = struct {
         _ = parseJsonObject(value) catch return;
         var iterator = value.object.iterator();
         while (iterator.next()) |entry| {
+            if (disabled(entry.key_ptr.*)) continue;
             const placement = read(entry.value_ptr.string).?;
             if (!placement.older or self.len == self.items.len) continue;
             self.items[self.len] = .{

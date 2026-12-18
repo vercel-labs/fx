@@ -32,6 +32,28 @@ export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, plainEnv } from "../evals/eval-help
 
 let sessionCounter = 0;
 
+export const buildChannel = process.env.FX_E2E_BUILD_CHANNEL ?? "stable";
+export const HELP_COMMAND_COUNT = buildChannel === "dev" ? 46 : 44;
+
+// Protocols use the app version. Only the CLI and terminal add a dev build label.
+export function expectedBuild() {
+  const source = readFileSync(join(REPO_ROOT, "src/version.zig"), "utf8");
+  const version = source.match(/pub const version = "([^"]+)";/)?.[1];
+  if (!version) throw new Error("src/version.zig version declaration not found");
+  const revision = buildChannel === "dev"
+    ? execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim()
+    : "";
+  const label = revision ? `${version}-${revision.slice(0, 7)}` : version;
+  return {
+    version,
+    cli: revision ? `${label} (dev)` : label,
+    banner: revision ? `${label} [dev]` : label,
+    upgrade: revision ? `dev ${revision} (v${version}) (changes)` : `v${version} (notes)`,
+    notes: revision ? `https://github.com/vercel-labs/fx/commit/${revision}` : `https://fx.sh/changelog#v${version}`,
+    linkLabel: revision ? "changes" : "notes",
+  };
+}
+
 export const FAKE_GATEWAY_MODEL = "openai/gpt-5";
 const TMUX_CAPTURE_MAX_BUFFER = 32 * 1024 * 1024;
 const TMUX_HEX_CHUNK_BYTES = 256;
@@ -992,6 +1014,7 @@ export function startUpgradeServer(
   root: string,
   argvLogPath: string,
   options: {
+    stableVersion?: string;
     revision?: string;
     /** The dev release's build number in dev.json; left out when unset. */
     build?: number;
@@ -1044,14 +1067,15 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
   let devChecks = 0;
   const stableRevision = revision;
   archiveFor(revision);
-  const stableArchiveRoute = `/v9.9.9/fx-${platform}.tar.gz`;
+  const stableVersion = options.stableVersion ?? "9.9.9";
+  const stableArchiveRoute = `/v${stableVersion}/fx-${platform}.tar.gz`;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       const path = new URL(request.url).pathname;
       const devArchiveRoute = `/dev/${revision}/fx-${platform}.tar.gz`;
-      if (path === "/latest.txt") return new Response("v9.9.9\n");
+      if (path === "/latest.txt") return new Response(`v${stableVersion}\n`);
       if (path === "/dev.json") {
         devChecks += 1;
         return Response.json(build === undefined ? { version: "9.9.9", commit: revision } : { version: "9.9.9", commit: revision, build });

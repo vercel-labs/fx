@@ -12,6 +12,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -23,7 +24,8 @@ import { waitForFileState, waitForPath, withoutEscapes } from "./fixtures/shared
 import { CYBER_POLICY_LINK, CYBER_POLICY_REFUSAL } from "./fixtures/provider-refusals";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
-import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
+import { bearer, FX_LOGIN_TEAM_ID, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
+import { signInKeyedFxLogin } from "./fx-login-store";
 import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
 import {
@@ -37,6 +39,7 @@ import {
   contentText,
 } from "./conditional-guidance-oracle";
 import {
+  HELP_COMMAND_COUNT,
   composerContains,
   fakeGatewayFinalText,
   fakeGatewayPermissionDecision,
@@ -1779,7 +1782,7 @@ async function runCanonicalLifecycleFixture(
     reachedFinal = settled.matched;
     if (reachedFinal) {
       await session.sendText("/help");
-      const help = await waitForPaneOrDone(session, "Commands 46", donePath);
+      const help = await waitForPaneOrDone(session, `Commands ${HELP_COMMAND_COUNT}`, donePath);
       helpVisible = help.matched;
       requestCountAfterHelp = queuedGateway.requests.length;
       if (helpVisible) {
@@ -2241,6 +2244,65 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     }, TIMEOUT * 2);
   }
+
+  test("/trace names a refusal's words and the cause that ended it without a resend", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refusal-trace-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    // The provider refuses inside a stream that started with status 200.
+    const refusal = fakeGatewaySse([
+      { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+      { type: "finish", finishReason: { unified: "error" } },
+    ]);
+    const queuedGateway = startFakeGateway([refusal], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = queuedGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-refusal-trace-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Review this code.");
+    await session.waitForPane((pane) => pane.replace(/\s+/g, " ").includes(`The provider refused the request to ${MODEL}.`), TIMEOUT);
+    expect(queuedGateway.requests).toHaveLength(1);
+
+    // The refused prompt comes back to the composer; clear it before the command.
+    await session.sendKeys("C-u");
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/trace");
+    const report = await waitForNewTraceReport(root);
+    const failed = report.all("failed_network_call");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.status).toBe(200);
+    expect(failed[0]!.outcome).toBe("provider_failure");
+    expect(failed[0]!.failure_cause).toBe("non_retryable");
+    expect(String(failed[0]!.gateway_error).startsWith("cyber_policy: This content was flagged for possible cybersecurity risk.")).toBe(true);
+    expect(String(failed[0]!.gateway_error)).not.toContain("fake-refusal-trace-key");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
 
   test("two empty replies that stop for another reason show the stop and its reason instead of Done.", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-empty-other-")));
@@ -2729,6 +2791,81 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       { model: picked, pngs: 1 },
       { model: picked, pngs: 0 },
     ]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("a subagent the provider refuses tells its parent the provider's words, not agent_turn_failed", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-child-refusal-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+
+    // The child's only request is refused inside a stream with status 200.
+    let report: string | undefined;
+    let childRequests = 0;
+    const refusalGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("Subagent failed")) {
+        report = body;
+        return fakeGatewayFinalText("REFUSAL_MAIN_DONE");
+      }
+      if (body.includes('"main_call_1"')) return fakeGatewayFinalText("REFUSAL_SENT");
+      if (body.includes("REFUSAL_CHILD_TASK")) {
+        childRequests++;
+        return fakeGatewaySse([
+          { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+          { type: "finish", finishReason: { unified: "error" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        {
+          type: "tool-call",
+          toolCallId: "main_call_1",
+          toolName: "subagent",
+          input: { request: { action: "message", agent: "reviewer", message: "REFUSAL_CHILD_TASK: review the code" } },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = refusalGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-child-refusal-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_GATEWAY_BASE_URL: refusalGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: refusalGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: refusalGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${refusalGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ask a subagent to review the code.");
+    await session.waitForReplyAndTurnEnd("REFUSAL_MAIN_DONE", TIMEOUT);
+    expect(childRequests).toBe(1);
+    // The parent's model reads the provider's words in the subagent's result.
+    expect(report).toContain("cyber_policy: This content was flagged for possible cybersecurity risk.");
+    expect(report).not.toContain("agent_turn_failed");
+    // The person sees them on the subagent's failed line too.
+    const scrollback = (await session.captureFullScrollback()).replace(/\s+/g, " ");
+    expect(scrollback).toContain("reviewer failed");
+    expect(scrollback).toContain("cyber_policy: This content was flagged");
+    expect(scrollback).not.toContain("agent_turn_failed");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
     await session.sendText("/quit");
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -4508,7 +4645,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       held: '{"path":"a.md"',
       rest: "}",
       input: { path: "a.md" },
-      whileHeld: "● Pending read a.md",
+      whileHeld: "● Preparing to read a.md",
       done: "● Read a.md",
     },
     {
@@ -4517,7 +4654,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       held: '{"pat',
       rest: 'tern":"alpha"}',
       input: { pattern: "alpha" },
-      whileHeld: "● Pending search",
+      whileHeld: "● Preparing to search",
       done: "● Searched alpha",
     },
   ]) {
@@ -4640,7 +4777,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The control's pending row names the file once its path is complete.
       await session!.sendText("Read the notes again.");
       await waitForCondition(() => control.started, "the held control read");
-      await session!.waitForText("● Pending read notes.txt", TIMEOUT);
+      await session!.waitForText("● Preparing to read notes.txt", TIMEOUT);
       control.release?.();
       await session!.waitForReplyAndTurnEnd(controlSentinel, TIMEOUT);
       await session!.waitForStableComposer(TIMEOUT);
@@ -4700,7 +4837,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // call without claiming execution before finish.
       const streaming = await waitForScrollback(
         session!,
-        (value) => value.includes("● Pending match *.md"),
+        (value) => value.includes("● Preparing to match *.md"),
         "the toolbox row reading as its pending tool while its arguments stream in",
       );
       expect(streaming).not.toContain("Running glob_files");
@@ -4783,7 +4920,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // without claiming execution before finish.
       const unnamed = await waitForScrollback(
         session!,
-        (value) => value.includes("● Pending fetch"),
+        (value) => value.includes("● Preparing to fetch"),
         "the pending fetch row while the run names only its tool",
       );
       expect(unnamed).not.toContain("Running web_fetch");
@@ -4793,7 +4930,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       sendTarget?.();
       const named = await waitForScrollback(
         session!,
-        (value) => value.includes("● Pending fetch page · 127.0.0.1"),
+        (value) => value.includes("● Preparing to fetch page · 127.0.0.1"),
         "the toolbox run's pending row naming web_fetch's page while its arguments stream in",
       );
       expect(named).not.toContain("Running web_fetch");
@@ -4858,7 +4995,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "a subagent call keeps its pending row as its arguments and result arrive",
+    "a subagent call updates its existing row as its arguments and result arrive",
     async () => {
       const finalSentinel = "FX_SUBAGENT_PENDING_ROW_COMPLETE";
       const encoder = new TextEncoder();
@@ -4866,9 +5003,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       let heartbeats = 0;
       let sendRest: (() => void) | undefined;
       let sendFinish: (() => void) | undefined;
+      const startSecond = Promise.withResolvers<void>();
       const { stderrPath } = await launchRouteRecoveryTui("fx-tui-subagent-pending-row-", [
         () => fakeGatewayToolCall("status_first", "subagent", { action: "status" }),
-        () =>
+        () => startSecond.promise.then(() =>
           new Response(
             new ReadableStream<Uint8Array>({
               start(controller) {
@@ -4902,15 +5040,18 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
               },
             }),
             { headers: { "content-type": "text/event-stream" } },
-          ),
+          )),
         () => fakeGatewayFinalText(finalSentinel),
       ]);
       const treeRows = (pane: string) =>
         pane.split("\n").map((line) => line.trim()).filter((line) => /^(●|├|└) /.test(line));
       await session!.sendText("Check the subagents twice.");
-      // The second call stays visible alongside the first until it finishes.
+      // The second call updates the existing group while pending, then folds
+      // with the first once it finishes, matching resume.
       const frames: string[][] = [];
       await waitForScrollback(session!, (value) => value.includes("Checked subagents"), "the first status row");
+      startSecond.resolve();
+      await waitForScrollback(session!, (value) => value.includes("Preparing a subagent request · 1 completed"), "the pending subagent row");
       for (let i = 0; i < 15; i += 1) {
         const seen = heartbeats;
         await waitForCondition(() => heartbeats > seen, "a heartbeat of the held subagent arguments");
@@ -4923,6 +5064,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await waitForCondition(() => heartbeats > seen, "a heartbeat of the held subagent call after its tool call");
         frames.push(treeRows(await session!.capturePane()));
       }
+      const beforeFinish = frames.length;
       sendFinish?.();
       for (let i = 0; i < 200; i += 1) {
         const pane = await session!.capturePane();
@@ -4931,11 +5073,20 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await new Promise((resolve) => setTimeout(resolve, 30));
       }
       for (const frame of frames) expect(frame.some((row) => row.includes("Managing"))).toBe(false);
-      expect(frames.some((frame) => frame.some((row) => row === "└ Pending subagent"))).toBe(true);
+      const isPendingRow = (row: string) => row === "● Preparing a subagent request · 1 completed";
+      expect(frames.some((frame) => frame.some(isPendingRow))).toBe(true);
+      const firstPending = frames.findIndex((frame) => frame.some(isPendingRow));
+      for (const frame of frames.slice(firstPending, beforeFinish)) {
+        expect(frame).toEqual(["● Preparing a subagent request · 1 completed"]);
+        expect(frame.some((row) => row.includes("Checking"))).toBe(false);
+      }
       const last = frames[frames.length - 1];
-      const firstPending = frames.findIndex((frame) => frame.includes("└ Pending subagent"));
-      for (const frame of frames.slice(firstPending)) expect(frame).toHaveLength(3);
-      expect(last.slice(1)).toEqual(["├ Checked subagents", "└ Checked subagents"]);
+      expect(last).toEqual(["● Checked subagents"]);
+      await session!.sendKeys("C-o");
+      const full = await session!.waitForAllText(["esc close · pgup/pgdn scroll", finalSentinel], TIMEOUT);
+      expect(countOccurrences(full, "● checked subagents")).toBe(2);
+      await session!.sendKeys("C-o");
+      await session!.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
@@ -5989,7 +6140,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Read both fixture files across recovery.");
       try {
-        await session!.waitForText("└ Pending read after.txt", TIMEOUT);
+        await session!.waitForText("Preparing to read after.txt · 1 completed", TIMEOUT);
         expect(queuedGateway.requests).toHaveLength(12);
         secondRead.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
       } finally {
@@ -5999,9 +6150,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests).toHaveLength(13);
-      expect(scrollback).toContain("● Read files\n├ Read before.txt\n└ Read after.txt");
+      expect(scrollback).toContain("● Read before.txt, after.txt");
+      expect(scrollback).not.toContain("Preparing to read");
       expect(scrollback).not.toContain("Pending read");
       expect(scrollback).toContain(finalText);
+      await session!.sendKeys("C-o");
+      await session!.waitForAllText(["esc close · pgup/pgdn scroll", "● Read after.txt", "recovered on try 11"], TIMEOUT);
+      await session!.sendKeys("PageUp");
+      await session!.waitForAllText(["esc close · pgup/pgdn scroll", "● Read before.txt", "retrying (try 2)"], TIMEOUT);
+      await session!.sendKeys("C-o");
+      await session!.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT * 2,
@@ -10252,7 +10410,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read both fixtures.");
       try {
-        await session.waitForText("└ Pending read two.txt", TIMEOUT);
+        await session.waitForText("Preparing to read one.txt, two.txt", TIMEOUT);
         readBatch.sendRaw(sseData({
           type: "finish",
           finishReason: { unified: "tool-calls", raw: "tool-calls" },
@@ -10270,9 +10428,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(line_index).toBeGreaterThan(previous_index);
         previous_index = line_index;
       }
-      // Both painted reads keep their live rows; resume folds them into one.
-      expect(scrollback).toContain("● Read files\n├ Read one.txt\n└ Read two.txt");
+      // Live and resumed share the same compact read row; Ctrl+O keeps each call.
+      expect(scrollback).toContain("● Read one.txt, two.txt");
+      expect(scrollback).not.toContain("Preparing to read");
       expect(scrollback).not.toContain("Pending read");
+      await session.sendKeys("C-o");
+      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "● Read one.txt", "● Read two.txt"], TIMEOUT);
+      expect(full).toContain("● Read one.txt");
+      expect(full).toContain("● Read two.txt");
+      await session.sendKeys("C-o");
+      await session.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       await session.sendText("/quit");
@@ -10397,7 +10562,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "reads of more of two saved files keep their live rows and share a compact row on resume",
+    "reads of more of two saved files share one compact row live and on resume",
     async () => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-read-more-rows-")));
       const home = join(root, "home");
@@ -10471,7 +10636,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read both reference files, then read more of each.");
       try {
-        await session.waitForText("└ Pending read of more output from rules.md", TIMEOUT);
+        await session.waitForText("Preparing to read more output from SKILL.md, rules.md", TIMEOUT);
         moreBatch.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
       } finally {
         moreBatch.close();
@@ -10479,21 +10644,26 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
       const lines = (await session.captureFullScrollback()).split("\n").map((line) => line.trim());
 
-      // Each painted read keeps its live row by file name; neither repeats the
-      // full path nor says the group searched.
-      expect(lines.filter((line) => /^[●├└] Read more output from /.test(line))).toEqual([
-        "├ Read more output from SKILL.md",
-        "└ Read more output from rules.md",
-      ]);
+      // Live shares the same compact row as resume by file name; neither
+      // repeats the full path nor says the group searched.
+      expect(lines.some((line) => /^[●├└] Read more output from SKILL\.md, rules\.md$/.test(line))).toBe(true);
       expect(lines.filter((line) => line.includes("Read more output from /"))).toEqual([]);
       expect(lines.filter((line) => /^● .*[Ss]earched/.test(line))).toEqual([]);
+      // The full paths can wrap or truncate. Check each result by its content.
+      await session.resizeWindow(160, 95);
+      await session.sendKeys("C-o");
+      const full = await session.waitForAllText(["esc close · pgup/pgdn scroll", "SKILL_LINE_00093", "RULES_LINE_00093"], TIMEOUT);
+      expect(countOccurrences(full, "● Read more output from ")).toBe(2);
+      expect(countOccurrences(full, 'start_byte="4096"')).toBe(2);
+      await session.sendKeys("C-o");
+      await session.waitForComposer(TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
 
-      // On resume no live rows have been painted, so both files share one row.
+      // Resume uses the same row as the live view.
       const resumedStderr = join(root, "resumed-stderr.log");
       session = await TmuxSession.create({
         cmd: `${shellQuote(FX_BIN)} --resume last`,
@@ -10515,7 +10685,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "searches of one saved file keep their live rows and share a compact row on resume",
+    "searches of one saved file share one compact row live and on resume",
     async () => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-saved-search-rows-")));
       const home = join(root, "home");
@@ -10600,34 +10770,26 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       session = await TmuxSession.create({ cwd: workspace, width: 140, height: 35, stderrPath, env });
       const toolRows = (pane: string) =>
         pane.split("\n").map((line) => line.trim()).filter((line) => /^[●├└] /.test(line));
-      const pendingRows = [
-        '├ Pending search of reference-notes.md output for "alpha"',
-        '├ Pending search of reference-notes.md output for "beta"',
-        '└ Pending search of reference-notes.md output for "gamma"',
-      ];
+      const pendingRow = '● Preparing to search reference-notes.md output for "alpha", "beta", "gamma"';
       const done = '● Searched reference-notes.md output for "alpha", "beta", "gamma"';
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read the notes, then search them.");
-      await session.waitForText(pendingRows[2], TIMEOUT);
-      // While the calls wait before finish, each pending call keeps its own
-      // row naming the file and its query: never the handle, and never claiming
+      await session.waitForText(pendingRow, TIMEOUT);
+      // While the calls wait before finish, the preparing group names the
+      // file and its queries in one row: never the handle, and never claiming
       // execution before finish.
       for (let frame = 0; frame < 30; frame += 1) {
         const rows = toolRows(await session.capturePane());
         expect(rows.filter((row) => row.includes("result-"))).toEqual([]);
         expect(rows.filter((row) => /Searching|Reading/.test(row))).toEqual([]);
-        for (const pendingRow of pendingRows) expect(rows).toContain(pendingRow);
+        expect(rows.filter((row) => row.includes("output for "))).toEqual([pendingRow]);
       }
       sendRest?.();
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
       const live = toolRows(await session.captureFullScrollback());
-      expect(live.filter((row) => row.includes("output for "))).toEqual([
-        '├ Searched reference-notes.md output for "alpha"',
-        '├ Searched reference-notes.md output for "beta"',
-        '└ Searched reference-notes.md output for "gamma"',
-      ]);
-      expect(live.filter((row) => row.includes("/reference-notes.md") || row.includes("result-") || row.includes("Searching") || row.includes("Pending"))).toEqual([]);
+      expect(live.filter((row) => row.includes("output for "))).toEqual([done]);
+      expect(live.filter((row) => row.includes("/reference-notes.md") || row.includes("result-") || row.includes("Searching") || row.includes("Preparing") || row.includes("Pending"))).toEqual([]);
 
       // Ctrl+O keeps core's row for each search, by the file's path.
       await session.sendKeys("C-o");
@@ -10973,7 +11135,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read the notes, then search them.");
-      await session.waitForText('Pending search of reference-notes.md output for "beta"', TIMEOUT);
+      await session.waitForText('Preparing to search reference-notes.md output for "alpha", "beta"', TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText(cancelled[1], TIMEOUT);
       await session.waitForStableComposer(TIMEOUT);
@@ -12453,7 +12615,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the prepared command summary fixture.");
       try {
-        await session.waitForText("● 3 pending tool calls", TIMEOUT);
+        await session.waitForText("● Writing 3 commands", TIMEOUT);
         batch.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
       } finally {
         batch.close();
@@ -12461,8 +12623,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
 
       const compact = await session.captureFullScrollback();
-      // Each painted command keeps its row. Only resume groups all three.
-      const liveRows = `● Ran commands ✓\n├ Ran printf\n├ Ran pwd\n└ Ran ${thirdCommand}`;
+      // Live and resumed group all three commands into one compact row.
+      const liveRows = "● Ran pwd, printf · 3 calls ✓";
       expect(compact).toContain(liveRows);
       expect(withoutWorkspaceStatusline(compact)).not.toContain(workspace);
       expect(compact).not.toContain(`Ran ${firstCommand}`);
@@ -14694,3 +14856,689 @@ test.skipIf(!tmuxAvailable())("oversized paused code block shows received rows o
     failEndGate.release();
   }
 }, 90_000);
+
+describe("root-chat model-switch recovery after definitive model_not_found", () => {
+  const ALPHA = "alpha-provider/model-alpha";
+  const BETA = "beta-provider/model-beta";
+  const GAMMA = "gamma-provider/model-gamma";
+  const SYNTH_LOGIN_LABEL = "a1";
+  const SYNTH_TOKEN = `tok-${SYNTH_LOGIN_LABEL}-1`;
+
+  function modelEntry(id: string): FakeGatewayModel {
+    return {
+      id,
+      type: "language",
+      tags: ["reasoning", "tool-use"],
+      reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+      fast_options: [{ type: "toggle" }],
+    };
+  }
+
+  function modelNotFound(model: string): Response {
+    return new Response(
+      JSON.stringify({
+        error: {
+          message: `Model '${model}' not found`,
+          type: "model_not_found",
+          code: "model_not_found",
+        },
+      }),
+      { status: 404, headers: { "content-type": "application/json" } },
+    );
+  }
+
+  function loginLabel(headers: Headers): string {
+    const token = bearer(headers);
+    return token.match(/^tok-([a-z0-9]+)-\d+$/)?.[1] ?? "unknown";
+  }
+
+  async function launchModelRecoveryTui(
+    name: string,
+    options: {
+      denyAlpha: () => boolean;
+      catalogHasAlpha: () => boolean;
+      onRequest?: (req: { body: string; headers: Headers; model: string; team: string; login: string }) => Response | null | undefined;
+      /** The fake Vercel issuer's options, such as userinfo. */
+      issuer?: Parameters<typeof startFakeIssuer>[0];
+      /** The saved login starts past its refresh deadline, so the first
+       * prompt renews it. */
+      expiredLogin?: boolean;
+    },
+  ) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-model-recovery-${name}-`)));
+    const home = join(dir, "home");
+    const workspace = join(dir, "workspace");
+    const stderrPath = join(dir, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: ALPHA, auto_upgrade: false }));
+
+    const issuer = startFakeIssuer(options.issuer);
+    writeFxLogin(home, issuer.issuerUrl, SYNTH_TOKEN, options.expiredLogin ? { expiresAtMs: Date.now() - 60_000 } : {});
+    const sent: Array<{ model: string; team: string; login: string; status: number; body: string }> = [];
+    let catalogResponsesWithoutAlpha = 0;
+
+    const host = startDynamicFakeGateway(
+      async (body) => {
+        const req = host.requests.at(-1)!;
+        const model = req.headers.get("ai-language-model-id") ?? "";
+        const team = req.headers.get("x-vercel-ai-gateway-team") ?? "";
+        const login = loginLabel(req.headers);
+        const custom = options.onRequest?.({ body, headers: req.headers, model, team, login });
+        if (custom) {
+          sent.push({ model, team, login, status: custom.status, body });
+          return custom;
+        }
+        if (options.denyAlpha() && model === ALPHA) {
+          sent.push({ model, team, login, status: 404, body });
+          return modelNotFound(ALPHA);
+        }
+        sent.push({ model, team, login, status: 200, body });
+        return fakeGatewayFinalText(`REPLY_${sent.length}_${model}`);
+      },
+      {
+        models: () => {
+          const hasAlpha = options.catalogHasAlpha();
+          if (!hasAlpha) catalogResponsesWithoutAlpha += 1;
+          return [
+            ...(hasAlpha ? [modelEntry(ALPHA)] : []),
+            modelEntry(BETA),
+            modelEntry(GAMMA),
+          ];
+        },
+        classifierDecision: "clear",
+      },
+    );
+
+    const tmuxSession = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --model ${shellQuote(ALPHA)}`,
+      cwd: workspace,
+      width: 140,
+      height: 40,
+      stderrPath,
+      isolated: true,
+      env: {
+        HOME: home,
+        TMPDIR: dir,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_E2E_DISABLE_DOTENV: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: host.baseUrl,
+        FX_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+        FX_OAUTH_CLIENT_ID: "test-client",
+        FX_NO_OPEN_BROWSER: "1",
+      },
+    });
+    await tmuxSession.waitForComposer(TIMEOUT);
+
+    const cleanup = async () => {
+      await tmuxSession.kill();
+      host.stop();
+      issuer.stop();
+      rmSync(dir, { recursive: true, force: true });
+    };
+
+    return {
+      tmuxSession,
+      host,
+      sent,
+      home,
+      issuer,
+      workspace,
+      catalogResponsesWithoutAlpha: () => catalogResponsesWithoutAlpha,
+      stderrPath,
+      cleanup,
+    };
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "typed /model during definitive 404 model_not_found (alpha absent from catalog) resumes failed call once, handles second 404 without looping, and never sends on same or invalid model",
+    async () => {
+      let denyAlpha = false;
+      let denyBeta = false;
+      const run = await launchModelRecoveryTui("design-b-typed", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => false,
+        onRequest: ({ model }) => {
+          if (denyBeta && model === BETA) return modelNotFound(BETA);
+          return undefined;
+        },
+      });
+      try {
+        // Control: initial turn on team A with alpha succeeds.
+        await run.tmuxSession.sendText("MREC_B_INIT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+
+        // Definitive 404 model_not_found on alpha (also absent from returned catalog).
+        denyAlpha = true;
+        const prompt1 = "MREC_B_TYPED_PROMPT";
+        await run.tmuxSession.sendText(prompt1);
+        await run.tmuxSession.waitForAllText(
+          [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+          TIMEOUT,
+        );
+        expect(run.sent).toHaveLength(2);
+
+        // Opening and cancelling /model picker proves catalog without ALPHA was fetched and sends nothing.
+        await run.tmuxSession.sendText("/model");
+        const pickerPane = await run.tmuxSession.waitForAllText(["esc close", BETA, GAMMA], TIMEOUT);
+        expect(run.catalogResponsesWithoutAlpha()).toBeGreaterThanOrEqual(1);
+        const pickerSection = pickerPane.slice(pickerPane.lastIndexOf("models"));
+        expect(pickerSection).toContain(BETA);
+        expect(pickerSection).toContain(GAMMA);
+        expect(pickerSection).not.toContain(ALPHA);
+        await run.tmuxSession.sendKeys("Escape");
+        await run.tmuxSession.waitForPane((pane) => !pane.includes("esc close") && hasEmptyComposer(pane), TIMEOUT);
+        expect(run.sent).toHaveLength(2);
+
+        // Choosing the SAME rejected model or an UNLISTED/INVALID typed model sends NOTHING.
+        await run.tmuxSession.sendText(`/model ${ALPHA}`);
+        await run.tmuxSession.waitForText(`Next turn will use ${ALPHA} (`, TIMEOUT);
+        await run.tmuxSession.sendText("/model invalid-provider/not-in-catalog");
+        await run.tmuxSession.waitForText("Next turn will use invalid-provider/not-in-catalog (", TIMEOUT);
+        expect(run.sent).toHaveLength(2);
+
+        // Deliberate valid DIFFERENT model (beta) resumes the failed call ONCE on the same turn — no Esc, no second Enter!
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        const resumedPane = await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_3_${BETA}`, TIMEOUT);
+        expect(resumedPane).toContain(`Continuing with ${BETA} (`);
+        expect(resumedPane).not.toContain(`Next turn will use ${BETA} (`);
+        expect(resumedPane).not.toContain("Waiting request still targets");
+        expect(resumedPane).not.toContain("Model unavailable · Enter retries");
+
+        expect(run.sent.map((c) => `${c.login}/${c.team}/${c.model}/${c.status}`)).toEqual([
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${ALPHA}/200`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${ALPHA}/404`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${BETA}/200`,
+        ]);
+        expect(run.sent[2]!.body).toContain(prompt1);
+
+        // Second model rejection: beta ALSO fails with 404 -> waits again (no loop!) -> deliberate pick of gamma succeeds once.
+        denyBeta = true;
+        const prompt2 = "MREC_B_SECOND_404";
+        await run.tmuxSession.sendText(prompt2);
+        await run.tmuxSession.waitForAllText(
+          [`Model '${BETA}' not found`, "The provider rejected this request · press Esc"],
+          TIMEOUT,
+        );
+        expect(run.sent).toHaveLength(4);
+        // Picking gamma resumes step 0 once on gamma.
+        await run.tmuxSession.sendText(`/model ${GAMMA} low normal`);
+        const gammaPane = await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_5_${GAMMA}`, TIMEOUT);
+        expect(gammaPane).toContain(`Continuing with ${GAMMA} (`);
+        expect(gammaPane).not.toContain(`Next turn will use ${GAMMA} (`);
+        expect(run.sent.map((c) => `${c.login}/${c.team}/${c.model}/${c.status}`)).toEqual([
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${ALPHA}/200`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${ALPHA}/404`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${BETA}/200`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${BETA}/404`,
+          `${SYNTH_LOGIN_LABEL}/${FX_LOGIN_TEAM_ID}/${GAMMA}/200`,
+        ]);
+        expect(run.sent[4]!.body).toContain(prompt2);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  // An older fx shares the same login and rewrites it while the turn waits
+  // for a model pick: fx checks the account before the turn goes on
+  // (`LoginPerTeam.tla` NoSilentAccountSwitch, NoSilentMove).
+  const accountOf = (token: string): string | null =>
+    token.startsWith("tok-a1-") || token.startsWith("tok-c1-") ? "user_x" : token.startsWith("tok-b1-") ? "user_y" : null;
+
+  function olderFxRewritesLogin(home: string, accessToken: string, teamId: string, issuerUrl: string): void {
+    const path = join(home, ".fx", "auth.json");
+    writeFileSync(`${path}.older`, JSON.stringify({
+      version: 1,
+      issuer: issuerUrl,
+      client_id: "test-client",
+      access_token: accessToken,
+      refresh_token: `${accessToken}-refresh`,
+      expires_at_ms: Date.now() + 60 * 60 * 1000,
+      scope: "openid offline_access use:ai-gateway",
+      token_type: "Bearer",
+      team_id: teamId,
+    }) + "\n", { mode: 0o600 });
+    renameSync(`${path}.older`, path);
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "a model pick after a 404 goes on with the chat's own team when an older fx renewed the same account's login and picked another team",
+    async () => {
+      let denyAlpha = false;
+      let refuseRenewedToken = false;
+      const run = await launchModelRecoveryTui("older-fx-same-account", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => false,
+        expiredLogin: true,
+        issuer: { refresh: (count) => `tok-a1-${count + 1}`, userinfo: accountOf },
+        onRequest: ({ headers }) => (refuseRenewedToken && bearer(headers) === "tok-a1-2" ? unauthorized() : undefined),
+      });
+      try {
+        // The first prompt renews the old login, which learns its account.
+        await run.tmuxSession.sendText("MREC_OLDER_INIT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+        expect(JSON.parse(readFileSync(join(run.home, ".fx", "auth.json"), "utf8")).fx_account).toBe("user_x");
+
+        denyAlpha = true;
+        const prompt = "MREC_OLDER_SAME_ACCOUNT";
+        await run.tmuxSession.sendText(prompt);
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+
+        // While the turn waits, the older fx renews the login and picks
+        // another team; the gateway no longer takes this chat's token.
+        olderFxRewritesLogin(run.home, "tok-a1-9", "team_other", run.issuer.issuerUrl);
+        refuseRenewedToken = true;
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        const pane = await run.tmuxSession.waitForReplyAndTurnEnd(`_${BETA}`, TIMEOUT);
+        expect(pane).toContain(`Continuing with ${BETA} (`);
+        expect(pane).not.toContain("An older fx changed the login");
+
+        const last = run.sent.at(-1)!;
+        expect(`${last.login}/${last.team}/${last.model}/${last.status}`).toBe(`a1/${FX_LOGIN_TEAM_ID}/${BETA}/200`);
+        expect(bearer(run.host.requests.at(-1)!.headers)).toBe("tok-a1-9");
+        expect(last.body).toContain(prompt);
+        expect(run.sent.some((call) => call.team === "team_other")).toBe(false);
+        // The older fx keeps its login and team; fx only noted the account.
+        const record = JSON.parse(readFileSync(join(run.home, ".fx", "auth.json"), "utf8"));
+        expect(record.access_token).toBe("tok-a1-9");
+        expect(record.team_id).toBe("team_other");
+        expect(record.fx_account).toBe("user_x");
+        expect(run.issuer.refreshes).toHaveLength(1);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a model pick after a post-tool 404 pauses when an older fx signed in as another account, and after the sign-in the turn goes on with the picked model and runs its tool once",
+    async () => {
+      let denyAlpha = false;
+      let refuseRenewedToken = false;
+      let phase: "idle" | "emit_write" | "after_tool" = "idle";
+      let writeToolCalls = 0;
+      const run = await launchModelRecoveryTui("older-fx-other-account", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => false,
+        expiredLogin: true,
+        issuer: { refresh: (count) => `tok-a1-${count + 1}`, userinfo: accountOf, deviceSignIn: { accessToken: "tok-c1-1" } },
+        onRequest: ({ body, headers, model }) => {
+          if (refuseRenewedToken && bearer(headers) === "tok-a1-2") return unauthorized();
+          if (phase === "emit_write" && body.includes("MREC_OLDER_TOOL_PROMPT")) {
+            phase = "after_tool";
+            writeToolCalls += 1;
+            return fakeGatewayToolCall("call_write_older", "write_file", { path: "older.txt", content: "OLDER_V1\n" });
+          }
+          if (phase === "after_tool" && model === ALPHA) return modelNotFound(ALPHA);
+          return undefined;
+        },
+      });
+      try {
+        await run.tmuxSession.sendText("MREC_OLDER_INIT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+
+        // The tool runs once, then the next request on alpha gets a 404.
+        phase = "emit_write";
+        await run.tmuxSession.sendText("MREC_OLDER_TOOL_PROMPT");
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+        const writtenPath = join(run.workspace, "older.txt");
+        expect(readFileSync(writtenPath, "utf8")).toBe("OLDER_V1\n");
+        writeFileSync(writtenPath, "OLDER_V1\nSENTINEL_AFTER_404\n");
+
+        // While the turn waits, an older fx signs in as another account.
+        olderFxRewritesLogin(run.home, "tok-b1-1", "team_other", run.issuer.issuerUrl);
+        refuseRenewedToken = true;
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        await run.tmuxSession.waitForText("An older fx changed the login. Confirm your account to continue.", TIMEOUT);
+        expect(run.host.requests.some((request) => bearer(request.headers).startsWith("tok-b1-"))).toBe(false);
+
+        // fx opens the sign-in itself; confirming the account continues the
+        // same turn on the picked model, with the tool's result.
+        const resumed = await run.tmuxSession.waitForPane(
+          (pane) => pane.includes("Example Team") || pane.includes("POST_OLDER_RESUMED") || /REPLY_\d+_beta/.test(pane),
+          TIMEOUT,
+        );
+        if (resumed.includes("Example Team") && !/REPLY_\d+_/.test(resumed.slice(resumed.lastIndexOf("Example Team")))) {
+          await run.tmuxSession.sendKeys("Enter");
+        }
+        const done = await run.tmuxSession.waitForReplyAndTurnEnd(`_${BETA}`, TIMEOUT);
+        expect(done).toContain("REPLY_");
+        const last = run.sent.at(-1)!;
+        expect(`${last.login}/${last.team}/${last.model}/${last.status}`).toBe(`c1/${FX_LOGIN_TEAM_ID}/${BETA}/200`);
+        expect(last.body).toContain("call_write_older");
+        expect(writeToolCalls).toBe(1);
+        expect(readFileSync(writtenPath, "utf8")).toBe("OLDER_V1\nSENTINEL_AFTER_404\n");
+        expect(run.host.requests.some((request) => bearer(request.headers).startsWith("tok-b1-"))).toBe(false);
+        // The older fx keeps its login.
+        expect(JSON.parse(readFileSync(join(run.home, ".fx", "auth.json"), "utf8")).access_token).toBe("tok-b1-1");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "post-tool 404 via interactive picker runs tool once, plus Esc prompt/draft preservation and ordinary 400 / transient 503 / idle controls",
+    async () => {
+      let denyAlpha = false;
+      let ordinaryBadRequest = false;
+      let transientDropsLeft = 0;
+      let toolPhase: "idle" | "emit_write" | "fail_step1" | "done" = "idle";
+      let writeToolCalls = 0;
+      const run = await launchModelRecoveryTui("design-b-picker-and-controls", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => true,
+        onRequest: ({ body, model }) => {
+          if (toolPhase === "emit_write" && body.includes("MREC_B_TOOL_PROMPT")) {
+            toolPhase = "fail_step1";
+            writeToolCalls += 1;
+            return fakeGatewayToolCall("call_write_once", "write_file", {
+              path: "edited.txt",
+              content: "ATLAS_TITLE_V1\n",
+            });
+          }
+          if (toolPhase === "fail_step1" && model === ALPHA) {
+            return modelNotFound(ALPHA);
+          }
+          if (toolPhase === "fail_step1" && model === BETA) {
+            toolPhase = "done";
+            return fakeGatewayFinalText("POST_TOOL_RESUMED_ON_BETA");
+          }
+          if (ordinaryBadRequest) {
+            ordinaryBadRequest = false;
+            return new Response(
+              JSON.stringify({ error: { message: "unsupported parameter" } }),
+              { status: 400, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (transientDropsLeft > 0) {
+            transientDropsLeft -= 1;
+            return new Response("upstream unavailable", { status: 503 });
+          }
+          return undefined;
+        },
+      });
+      try {
+        // Control 1: idle switch works cleanly.
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        await run.tmuxSession.waitForText(`Switched to ${BETA} (`, TIMEOUT);
+        await run.tmuxSession.sendText("MREC_B_IDLE");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${BETA}`, TIMEOUT);
+        await run.tmuxSession.sendText(`/model ${ALPHA} low normal`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+
+        // Control 2: ordinary HTTP 400 non-model rejection + /model switch does NOT auto-resume and keeps canonical notice/status.
+        ordinaryBadRequest = true;
+        await run.tmuxSession.sendText("MREC_B_ORDINARY_400");
+        await run.tmuxSession.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+        const callsBeforeOrdinarySwitch = run.sent.length;
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        await run.tmuxSession.waitForPane(
+          (pane) =>
+            pane.includes(`Next turn will use ${BETA} (`) &&
+            pane.includes("The provider rejected this request · press Esc"),
+          TIMEOUT,
+        );
+        expect(run.sent).toHaveLength(callsBeforeOrdinarySwitch);
+        await run.tmuxSession.sendKeys("Escape");
+        const afterOrdinaryEsc = await run.tmuxSession.waitForPane(
+          (pane) =>
+            !pane.includes("The provider rejected this request · press Esc") &&
+            pane.includes("Cancelled") &&
+            hasEmptyComposer(pane),
+          TIMEOUT,
+        );
+        expect(lastComposerLine(afterOrdinaryEsc)).not.toContain("MREC_B_ORDINARY_400");
+        await run.tmuxSession.sendText(`/model ${ALPHA} low normal`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+
+        // Control 3: transient 503 recovers normally without model-missing treatment.
+        transientDropsLeft = 1;
+        await run.tmuxSession.sendText("MREC_B_TRANSIENT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_4_${ALPHA}`, TIMEOUT);
+
+        // Post-tool 404 recovery via interactive /model picker: step 0 writes edited.txt ONCE,
+        // step 1 hits 404 on ALPHA, interactive pick of BETA finishes step 1 WITHOUT re-running write_file!
+        toolPhase = "emit_write";
+        const callsBeforeToolTurn = run.sent.length;
+        await run.tmuxSession.sendText("MREC_B_TOOL_PROMPT");
+        await run.tmuxSession.waitForAllText(
+          [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+          TIMEOUT,
+        );
+        expect(writeToolCalls).toBe(1);
+        const editedPath = join(run.workspace, "edited.txt");
+        expect(readFileSync(editedPath, "utf8")).toBe("ATLAS_TITLE_V1\n");
+        expect(run.sent).toHaveLength(callsBeforeToolTurn + 2);
+        // Append a sentinel line after step 0's write so any replay of write_file
+        // during recovery would overwrite it.
+        writeFileSync(editedPath, "ATLAS_TITLE_V1\nSENTINEL_AFTER_404\n");
+
+        // Pick BETA via the interactive /model picker with positive stage waits
+        // so no stray Enter can land on an empty composer after the picker closes.
+        await run.tmuxSession.sendText("/model");
+        await run.tmuxSession.waitForAllText(["esc close", BETA], TIMEOUT);
+        await run.tmuxSession.sendLiteral("model-beta");
+        await run.tmuxSession.waitForAllText(["esc close", BETA], TIMEOUT);
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForPane(
+          (pane) => (lastComposerLine(pane)?.includes(`/model ${BETA}`) ?? false) && pane.includes("high"),
+          TIMEOUT,
+        );
+        const effortLine = lastComposerLine(await run.tmuxSession.capturePane()) ?? "";
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForPane(
+          (pane) => ((lastComposerLine(pane) ?? "") !== effortLine) && pane.includes("fast"),
+          TIMEOUT,
+        );
+        await run.tmuxSession.sendKeys("Enter");
+        const postToolPane = await run.tmuxSession.waitForReplyAndTurnEnd("POST_TOOL_RESUMED_ON_BETA", TIMEOUT);
+        expect(postToolPane).toContain(`Continuing with ${BETA} (`);
+        expect(writeToolCalls).toBe(1);
+        expect(readFileSync(editedPath, "utf8")).toBe("ATLAS_TITLE_V1\nSENTINEL_AFTER_404\n");
+        expect(run.sent.slice(callsBeforeToolTurn).map((c) => `${c.model}/${c.status}`)).toEqual([
+          `${ALPHA}/200`,
+          `${ALPHA}/404`,
+          `${BETA}/200`,
+        ]);
+        const resumedPayload = parseGatewayRequest(run.sent.at(-1)!.body);
+        const hasToolResult = resumedPayload.prompt.some(
+          (message) =>
+            message.role === "tool" &&
+            Array.isArray(message.content) &&
+            message.content.some((part) => (part as { toolCallId?: string }).toolCallId === "call_write_once"),
+        );
+        expect(hasToolResult).toBe(true);
+
+        // Esc on step-0 404 keeps prompt in empty composer and never overwrites an existing draft.
+        denyAlpha = true;
+        await run.tmuxSession.sendText(`/model ${ALPHA} low normal`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+
+        const escPrompt = "MREC_B_ESC_KEEP_PROMPT";
+        await run.tmuxSession.sendText(escPrompt);
+        await run.tmuxSession.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+        await run.tmuxSession.sendKeys("Escape");
+        await run.tmuxSession.waitForPane(
+          (pane) =>
+            !pane.includes("The provider rejected this request · press Esc") &&
+            pane.includes("Cancelled") &&
+            (lastComposerLine(pane)?.includes(escPrompt) ?? false),
+          TIMEOUT,
+        );
+        await run.tmuxSession.sendKeys("C-u");
+        await run.tmuxSession.waitForPane((pane) => hasEmptyComposer(pane), TIMEOUT);
+
+        // Existing draft preserved when Esc ends a 404 wait.
+        await run.tmuxSession.sendText("MREC_B_DRAFT_REJECTED");
+        await run.tmuxSession.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+        await run.tmuxSession.sendLiteral("KEEP_EXISTING_DRAFT");
+        await run.tmuxSession.waitForPane((pane) => lastComposerLine(pane)?.includes("KEEP_EXISTING_DRAFT") ?? false, TIMEOUT);
+        await run.tmuxSession.sendKeys("Escape");
+        const afterDraftEsc = await run.tmuxSession.waitForPane(
+          (pane) =>
+            !pane.includes("The provider rejected this request · press Esc") &&
+            pane.includes("Cancelled") &&
+            (lastComposerLine(pane)?.includes("KEEP_EXISTING_DRAFT") ?? false),
+          TIMEOUT,
+        );
+        expect(lastComposerLine(afterDraftEsc)).not.toContain("MREC_B_DRAFT_REJECTED");
+
+        // Every request stayed on the original synthetic login and team.
+        for (const call of run.sent) {
+          expect(call.login).toBe(SYNTH_LOGIN_LABEL);
+          expect(call.team).toBe(FX_LOGIN_TEAM_ID);
+        }
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "refresh-due fx_login during definitive 404 wait refreshes and resumes for known account_id, and fails closed with prompt restore for unverifiable legacy token rotation",
+    async () => {
+      const cases = [
+        {
+          name: "known",
+          accountId: "acct_x1" as string | undefined,
+          initialToken: "tok-initial-known-1",
+          refreshedToken: (count: number) => `tok-refreshed-known-${count}`,
+          prompt: "MREC_REFRESH_KNOWN_ACCT",
+          expectResumed: true,
+        },
+        {
+          name: "legacy",
+          accountId: undefined as string | undefined,
+          initialToken: "tok-initial-legacy-1",
+          refreshedToken: (count: number) => `tok-unverifiable-legacy-${count}`,
+          prompt: "MREC_REFRESH_LEGACY_FAIL_CLOSED",
+          expectResumed: false,
+        },
+      ];
+
+      for (const tc of cases) {
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-model-recovery-refresh-${tc.name}-`)));
+        const home = join(dir, "home");
+        const workspace = join(dir, "workspace");
+        const stderrPath = join(dir, "stderr.log");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: ALPHA, auto_upgrade: false }));
+
+        const issuer = startFakeIssuer({ refresh: tc.refreshedToken });
+        // Leave enough margin for slow CI startup so request 1 is fresh before crossing the 60s skew.
+        const refreshDueAtMs = Date.now() + 6_000;
+        if (tc.accountId) {
+          signInKeyedFxLogin(home, {
+            issuer: issuer.issuerUrl,
+            client_id: "test-client",
+            access_token: tc.initialToken,
+            refresh_token: "seeded-refresh-token",
+            expires_at_ms: refreshDueAtMs + 60_000,
+            scope: "openid offline_access use:ai-gateway",
+            token_type: "Bearer",
+            team_id: FX_LOGIN_TEAM_ID,
+            team_slug: "example-team",
+            account_id: tc.accountId,
+          });
+        } else {
+          writeFxLogin(home, issuer.issuerUrl, tc.initialToken, {
+            expiresAtMs: refreshDueAtMs + 60_000,
+          });
+        }
+
+        const sent: Array<{ model: string; team: string; token: string; status: number }> = [];
+        const host = startDynamicFakeGateway(
+          async () => {
+            const req = host.requests.at(-1)!;
+            const model = req.headers.get("ai-language-model-id") ?? "";
+            const team = req.headers.get("x-vercel-ai-gateway-team") ?? "";
+            const token = bearer(req.headers);
+            if (model === ALPHA) {
+              sent.push({ model, team, token, status: 404 });
+              return modelNotFound(ALPHA);
+            }
+            sent.push({ model, team, token, status: 200 });
+            return fakeGatewayFinalText(`REFRESHED_RECOVERY_${model}`);
+          },
+          { models: () => [modelEntry(ALPHA), modelEntry(BETA)], classifierDecision: "clear" },
+        );
+
+        const session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --model ${shellQuote(ALPHA)}`,
+          cwd: workspace,
+          width: 140,
+          height: 36,
+          isolated: true,
+          stderrPath,
+          env: {
+            HOME: home,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_PERMISSION_MODE: "yolo",
+            FX_GATEWAY_BASE_URL: host.baseUrl,
+            FX_GATEWAY_CHAT_URL: host.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+            NO_COLOR: "1",
+          },
+        });
+        try {
+          await session.waitForStableComposer(TIMEOUT);
+          await session.sendText(tc.prompt);
+          await session.waitForAllText(
+            [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+            TIMEOUT,
+          );
+          expect(issuer.refreshes.length).toBe(0);
+          expect(sent).toEqual([{ model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 }]);
+
+          await session.waitForPane(() => Date.now() >= refreshDueAtMs + 500, TIMEOUT);
+          await session.sendText(`/model ${BETA} low normal`);
+
+          if (tc.expectResumed) {
+            const resumedPane = await session.waitForReplyAndTurnEnd(`REFRESHED_RECOVERY_${BETA}`, TIMEOUT);
+            expect(resumedPane).toContain(`Continuing with ${BETA} (`);
+            expect(issuer.refreshes.length).toBe(1);
+            expect(sent).toEqual([
+              { model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 },
+              { model: BETA, team: FX_LOGIN_TEAM_ID, token: "tok-refreshed-known-1", status: 200 },
+            ]);
+          } else {
+            await session.waitForPane(
+              (pane) =>
+                !pane.includes("The provider rejected this request · press Esc") &&
+                (lastComposerLine(pane)?.includes(tc.prompt) ?? false),
+              TIMEOUT,
+            );
+            expect(issuer.refreshes.length).toBe(1);
+            expect(sent).toEqual([{ model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 }]);
+          }
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          await session.kill();
+          host.stop();
+          issuer.stop();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 4,
+  );
+});

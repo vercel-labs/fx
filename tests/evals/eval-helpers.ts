@@ -660,6 +660,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_RECORD_INPUT",
   "FX_MCP_CALL_SOCKET",
   "FX_MCP_CALL_TOKEN",
+  "FX_SOCKET",
+  "FX_TOKEN",
   // The fx session that started a developer's tmux server, the subagent in
   // it, the fx outside that one, or that fx's binary, would reach every
   // test's fx.
@@ -670,6 +672,9 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // A terminal that supports program resume, such as Rex, gives each shell a
   // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",
+  // An update restart hands the next fx the status record the terminal holds,
+  // and a test's fx that got one would skip its first status report.
+  "FX_RELAUNCH_PROGRAM_STATUS",
   // A Rex tab gives each shell these, and a test's fx must never reach the
   // developer's Rex through them.
   "REX_BIN_DIR",

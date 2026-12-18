@@ -128,12 +128,24 @@
       "job": "diagnostics",
       "stability": "stable"
     },
+    "FX_RELAUNCH_PROGRAM_STATUS": {
+      "job": "internal",
+      "stability": "internal"
+    },
     "FX_REVIEW_MODEL": {
       "job": "setting-override",
       "stability": "stable",
       "reader": "src/core/config/config_runtime.zig"
     },
     "FX_SESSION_ID": {
+      "job": "integration",
+      "stability": "experimental"
+    },
+    "FX_SOCKET": {
+      "job": "integration",
+      "stability": "experimental"
+    },
+    "FX_TOKEN": {
       "job": "integration",
       "stability": "experimental"
     },
@@ -651,6 +663,7 @@
     "LC_TERMINAL_VERSION",
     "NO_COLOR",
     "PATH",
+    "PREFIX",
     "REX_BIN_DIR",
     "REX_BLOCK",
     "REX_SERVER",

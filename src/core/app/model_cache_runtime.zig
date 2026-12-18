@@ -131,12 +131,14 @@ const AppliedFetch = union(enum) {
                 boolLabel(ready.provenance.anonymous_fallback_used),
                 boolLabel(ready.provenance.fallback_failure != null),
             }),
-            .failed => |failed| diagnostics.recordModelCatalogEvent(true, .load, "outcome=failed category={s} status={d} retryable={s} anonymous_fallback={s} kept_previous_catalog={s}", .{
+            .failed => |failed| diagnostics.recordModelCatalogEvent(true, .load, "outcome=failed category={s} status={d} retryable={s} anonymous_fallback={s} kept_previous_catalog={s}{s}{s}", .{
                 @tagName(failed.outcome.failure.category),
                 if (failed.outcome.failure.http_status) |status| @backingInt(status) else 0,
                 boolLabel(failed.outcome.failure.retryable),
                 boolLabel(failed.outcome.anonymous_fallback_used),
                 boolLabel(failed.kept_previous),
+                if (failed.outcome.failure.cause != null) " err=" else "",
+                if (failed.outcome.failure.cause) |err| @errorName(err) else "",
             }),
         }
     }
@@ -603,6 +605,9 @@ pub const Runtime = struct {
     /// the query was held: the list it waits for is not the one it named a
     /// model of, so the query is dropped, never applied.
     held_model_query_stale: bool = false,
+    /// Active missing-model wait generation captured when `held_model_query`
+    /// was submitted (0 means no wait existed at submission).
+    held_model_query_wait_gen: u64 = 0,
 
     pub fn init(alloc: Allocator, models_path: []const u8) Self {
         return .{
@@ -1020,10 +1025,15 @@ pub const Runtime = struct {
     /// Keeps `query` until the catalog load ends, in place of any query held
     /// before it: the newest `/model <name>` wins.
     pub fn holdModelQuery(self: *Self, query: []const u8) !void {
+        return self.holdModelQueryWithWaitGen(query, 0);
+    }
+
+    pub fn holdModelQueryWithWaitGen(self: *Self, query: []const u8, wait_gen: u64) !void {
         const copy = try self.alloc.dupe(u8, query);
         self.dropHeldModelQuery("replaced");
         self.held_model_query = copy;
         self.held_model_query_stale = false;
+        self.held_model_query_wait_gen = wait_gen;
     }
 
     /// Frees a held query, if any, and says why in the trace.
@@ -1033,6 +1043,7 @@ pub const Runtime = struct {
         self.alloc.free(query);
         self.held_model_query = null;
         self.held_model_query_stale = false;
+        self.held_model_query_wait_gen = 0;
     }
 
     /// Marks a held query as one to drop: its catalog was reset or replaced,
@@ -1049,11 +1060,16 @@ pub const Runtime = struct {
         return self.held_model_query != null;
     }
 
+    pub fn heldModelQueryWaitGen(self: *const Self) u64 {
+        return if (self.held_model_query != null) self.held_model_query_wait_gen else 0;
+    }
+
     /// The held query, which the caller then owns, or null.
     pub fn takeHeldModelQuery(self: *Self) ?[]u8 {
         const query = self.held_model_query orelse return null;
         self.held_model_query = null;
         self.held_model_query_stale = false;
+        self.held_model_query_wait_gen = 0;
         return query;
     }
 
@@ -3814,6 +3830,30 @@ test "a launch effort waits for a catalog whose load is due or runs, and a reque
     runtime.state = .idle;
     runtime.fetch_in_flight = false;
     runtime.catalog_source = .network;
+}
+
+test "trace keeps the DNS error and category for a failed Gateway catalog load" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const alloc = std.testing.allocator;
+    const env = try TestEnv.install(alloc, "http://localhost:8080/private-path");
+    defer env.deinit();
+    var lookup = @import("../../gateway/stuck_lookup_testing.zig").StuckLookups.install();
+    defer lookup.deinit();
+    lookup.release();
+
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    const result = model_catalog.fetchWithPublicFallback(test_builtin_gateway.model_catalog_provider, alloc, .{
+        .access = authenticatedCatalogAccess("private-key", "team_private"),
+        .endpoint = "/v1/models",
+    });
+    try std.testing.expect(runtime.completeFetch(runtime.fetch_generation, result));
+
+    var events: [1]diagnostics.ModelCatalogEvent = undefined;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotFailedModelCatalogEvents(&events));
+    try std.testing.expectEqualStrings("load", events[0].name());
+    try std.testing.expectEqualStrings("outcome=failed category=transport status=0 retryable=false anonymous_fallback=false kept_previous_catalog=false err=UnknownHostName", events[0].detail());
 }
 
 test "model cache request resolution records lookup misses for the trace report" {

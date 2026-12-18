@@ -1,4 +1,5 @@
 const std = @import("std");
+const monitor_supported = @import("../monitor/monitor.zig").supported;
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
@@ -1146,7 +1147,8 @@ pub fn Runtime(comptime App: type) type {
                 else
                     0,
                 .shells = if (comptime agents.hasAgentField(App, "managed_executions")) agent.managed_executions.runningShellCount() else 0,
-                .monitors = monitorCount(app, agent),
+                .monitors = subagent_wait.monitors.count,
+                .reminders = subagent_wait.monitors.reminders,
             };
             return .{
                 .slash_registry = app.slashRegistry(),
@@ -1219,7 +1221,7 @@ pub fn Runtime(comptime App: type) type {
                     .marker_phase = shimmer_pos,
                     .reloading = app.mcp.reloading(),
                 } else .{},
-                .monitor_menu = if (comptime @hasField(App, "monitor_menu")) .{
+                .monitor_menu = if (comptime monitor_supported and @hasField(App, "monitor_menu")) .{
                     .state = app.monitor_menu,
                     .filter = app.input_runtime.edit_state.input.items,
                 } else .{},
@@ -1299,6 +1301,7 @@ pub fn Runtime(comptime App: type) type {
                 .background = background,
                 .subagent_wait = subagent_wait.label,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
+                .monitor_wait_active = subagent_wait.monitors.count > 0 and subagent_wait.label.len > 0,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
@@ -1356,12 +1359,6 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             return items;
-        }
-
-        /// The running monitors of the agent on screen.
-        fn monitorCount(app: *App, agent: *AppAgent) usize {
-            if (comptime !@hasField(App, "monitor_enabled") or !agents.hasAgentField(App, "monitors")) return 0;
-            return if (app.monitor_enabled) agent.monitors.count() else 0;
         }
 
         /// The speed the open `/model` column previews: the one Enter would
@@ -2392,7 +2389,10 @@ pub fn Runtime(comptime App: type) type {
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
-                    if (comptime @hasDecl(App, "noteScreenRepainted")) app.noteScreenRepainted();
+                    // A paint keeps the terminal's status records; only a full reset (RIS) removes them.
+                    if (app.shell.history_reset_uses_ris) {
+                        if (comptime @hasDecl(App, "noteStatusRecordsReset")) app.noteStatusRecordsReset();
+                    }
                 }
                 if (transcript_transition == null) {
                     presentation_shell.committed_frame_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(committed_layout);
@@ -9226,7 +9226,7 @@ test "core.app_render_runtime file approval omits active pending write so prompt
     } });
     _ = try app.shell.applyToolLifecycle(alloc, .{ .progress = .{
         .id = .{ .turn_id = 1, .call_id = "w_comb" },
-        .text = "Pending write combining-visibility.txt",
+        .text = "Writing combining-visibility.txt",
     } });
 
     // Subagent and command approvals must not hide the active session's pending file row.
@@ -9264,7 +9264,7 @@ test "core.app_render_runtime file approval omits active pending write so prompt
     try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.file_approval, app.terminal.alternate_screen_owner);
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Create the combining fixture"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "visibility-marker"));
-    try std.testing.expect(!try coordinatorGridContains(app.shell.shadow_vt.?.*, "Pending write"));
+    try std.testing.expect(!try coordinatorGridContains(app.shell.shadow_vt.?.*, "Writing combining-visibility.txt"));
 
     // With an assistant reply too, resizing to 70x18 shows prompt, reply, and approval without pending duplication.
     app.agent().approval_prompt.clear(alloc);
@@ -9294,7 +9294,7 @@ test "core.app_render_runtime file approval omits active pending write so prompt
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "Create the combining fixture"));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "I will write that file now."));
     try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "visibility-marker"));
-    try std.testing.expect(!try coordinatorGridContains(app.shell.shadow_vt.?.*, "Pending write"));
+    try std.testing.expect(!try coordinatorGridContains(app.shell.shadow_vt.?.*, "Writing combining-visibility.txt"));
 }
 
 test "core.app_render_runtime file approvals commit the alternate screen for each request" {

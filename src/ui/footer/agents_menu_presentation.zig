@@ -1,6 +1,7 @@
 //! Activity shows a tree on Agents and All. Searches, Shells and Monitors are flat.
 
 const std = @import("std");
+const monitor_supported = @import("../../core/monitor/monitor.zig").supported;
 const display_width = @import("../../core/shared/display_width.zig");
 const picker_presentation = @import("picker_presentation.zig");
 const render_input = @import("render_input.zig");
@@ -166,7 +167,7 @@ fn emptyMessage(projection: AgentsMenuProjection) ?[]const u8 {
     if (projection.rows.len != 0 or projection.search.len != 0) return null;
     return switch (projection.tab) {
         .shells => "No shells are running.",
-        .monitors => "No monitors are running.",
+        .monitors => if (monitor_supported) "No monitors are running." else null,
         else => null,
     };
 }
@@ -277,7 +278,7 @@ fn tabLabel(tab: render_input.ActivityTab) []const u8 {
         .agents => "Agents",
         .all => "All",
         .shells => "Shells",
-        .monitors => "Monitors",
+        .monitors => if (monitor_supported) "Monitors" else "",
     };
 }
 
@@ -506,14 +507,38 @@ const armed_instance_hint_variants = [_][]const u8{
     "press delete again to close this session",
 };
 
+const monitor_hint_variants = [_][]const u8{
+    "↑↓ preview     tab category     enter controls     delete stop     esc back",
+    "↑↓ preview  tab category  enter controls  delete stop  esc back",
+    "tab category  enter controls  delete stop  esc back",
+    "enter controls  delete stop  esc back",
+    "enter controls  esc back",
+    "enter controls",
+};
+
+const monitor_search_hint_variants = [_][]const u8{
+    "↑↓ preview     tab category     enter controls     esc clear",
+    "tab category  enter controls  esc clear",
+    "enter controls  esc clear",
+    "enter controls",
+};
+
 pub fn hintVariants(projection: AgentsMenuProjection) []const []const u8 {
     if (projection.rows.len == 0) return if (projection.search.len > 0) &.{ "tab category     esc clear", "esc clear" } else &.{ "tab category     esc back", "esc back" };
     const kind = projection.rows[projection.selected].kind;
+    if (monitor_supported and kind == .monitor and !projection.selected_closable) {
+        if (projection.search.len > 0) return &.{ "↑↓ preview     tab category     enter details     esc clear", "enter details  esc clear", "enter details" };
+        return &.{ "↑↓ preview     tab category     enter details     esc back", "enter details  esc back", "enter details" };
+    }
     if (projection.close_armed) return switch (kind) {
         .agent => if (projection.selected_instance) &armed_instance_hint_variants else &armed_hint_variants,
         .shell => &.{"press delete again to stop this shell"},
-        .monitor => &.{"press delete again to stop this monitor"},
+        .monitor => if (monitor_supported) &.{"press delete again to stop this monitor"} else &.{"esc back"},
     };
+    if (monitor_supported and kind == .monitor) {
+        if (projection.search.len > 0) return &monitor_search_hint_variants;
+        return &monitor_hint_variants;
+    }
     if (kind != .agent) {
         if (projection.search.len > 0) return &.{ "↑↓ preview     tab category     esc clear", "tab category  esc clear", "esc clear" };
         if (!projection.selected_closable) return &.{ "↑↓ preview     tab category     esc back", "tab category  esc back", "esc back" };
@@ -527,7 +552,7 @@ pub fn hintVariants(projection: AgentsMenuProjection) []const []const u8 {
 test "agents menu hints run strictly widest to narrowest, so every variant can show" {
     // The footer shows the first variant that fits, so a variant no narrower
     // than the one before it never shows.
-    for ([_][]const []const u8{ &hint_variants, &closable_hint_variants, &search_hint_variants }) |variants| {
+    for ([_][]const []const u8{ &hint_variants, &closable_hint_variants, &search_hint_variants, &monitor_hint_variants, &monitor_search_hint_variants }) |variants| {
         for (variants[1..], 0..) |variant, index| {
             try std.testing.expect(display_width.visibleWidth(variant) < display_width.visibleWidth(variants[index]));
         }
@@ -1084,6 +1109,34 @@ test "Activity tabs count their own rows and flatten only shells and monitors" {
             try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line.items) <= width);
         }
     }
+}
+
+test "Activity monitor Enter opens controls while search hides stop" {
+    var view: AgentsMenuProjection = .{ .rows = &preview_test_rows, .selected = 2, .selected_closable = true };
+    try std.testing.expectEqualStrings("↑↓ preview     tab category     enter controls     delete stop     esc back", hintVariants(view)[0]);
+    view.search = "log";
+    try std.testing.expectEqualStrings("↑↓ preview     tab category     enter controls     esc clear", hintVariants(view)[0]);
+}
+
+test "Activity ended monitors offer read-only details even during search or after an armed stop" {
+    var view: AgentsMenuProjection = .{
+        .tab = .monitors,
+        .monitors_enabled = true,
+        .rows = &.{.{ .kind = .monitor, .name = "log-watch", .title = "tail -f app.log", .state = "ended" }},
+    };
+    try expectRows(view, 60, 1, &.{"  log-watch  monitor  tail -f app.log  ended"});
+    try std.testing.expectEqualStrings("↑↓ preview     tab category     enter details     esc back", hintVariants(view)[0]);
+    for ([_][]const u8{ "", "log" }) |search| {
+        view.search = search;
+        for ([_]bool{ false, true }) |armed| {
+            view.close_armed = armed;
+            for (hintVariants(view)) |hint| {
+                try std.testing.expect(std.mem.find(u8, hint, "enter details") != null);
+                try std.testing.expect(std.mem.find(u8, hint, "delete") == null);
+            }
+        }
+    }
+    try std.testing.expectEqualStrings("↑↓ preview     tab category     enter details     esc clear", hintVariants(view)[0]);
 }
 
 test "Activity tty hints omit stop and Enter" {
