@@ -4351,7 +4351,7 @@ test "a PostModelSwitch hook's context is queued for the session's next turn onl
     try std.testing.expect(turn.takeSessionNotes(arena) == null);
 }
 
-test "FXC-2296: toolCallsJson allocation sweep returns OutOfMemory and never WriteFailed" {
+test "toolCallsJson allocation sweep returns OutOfMemory and never WriteFailed" {
     const calls = [_]types.ToolCall{
         .{ .id = "c1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" },
         .{ .id = "c2", .name = "edit_file", .arguments_json = "{not json" },
@@ -4370,7 +4370,7 @@ test "FXC-2296: toolCallsJson allocation sweep returns OutOfMemory and never Wri
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{&calls});
 }
 
-test "FXC-2296: toolResponseValue returns OutOfMemory on parse OOM and string fallback on invalid JSON" {
+test "toolResponseValue returns OutOfMemory on parse OOM and string fallback on invalid JSON" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     const result = toolResponseValue(failing.allocator(), "{\"ok\":true}");
     try std.testing.expectError(error.OutOfMemory, result);

@@ -357,7 +357,7 @@ fn writeJoinedLeadingSystem(alloc: std.mem.Allocator, writer: *std.Io.Writer, me
 /// OpenAI refuses an on-demand compaction request whose output limit is set
 /// below this: "'compaction_trigger' requires 'max_output_tokens' to be at
 /// least 20000 when specified" (AI Gateway, December 2026). A refused
-/// request costs the session its provider block (FXC-1456).
+/// request costs the session its provider block.
 const openai_compaction_min_output_tokens: u32 = 20_000;
 
 fn buildGatewayRequestBodyValidated(
@@ -1274,7 +1274,7 @@ test "split provider completion retains metadata with each canonical assistant u
 /// which holds more than blanks, or an OpenAI `openai.compaction` item with
 /// its ID and its sealed content. Anything else, such as the other
 /// provider's block or a reply that answered instead of compacting, is not
-/// a block (FXC-4524).
+/// a block.
 pub fn holdsCompactionBlock(alloc: std.mem.Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool {
     if (parts_json.len > types.ProviderReplay.max_bytes) return false;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1391,7 +1391,7 @@ const provider_compaction_block_buffer_bytes = 2048;
 /// A reply fx takes for a block goes back to its provider as that block,
 /// with the identity the provider gave it: never a request without the
 /// block, and never a replay that fx refuses, which would fail every later
-/// request of the session (FXC-4524).
+/// request of the session.
 fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

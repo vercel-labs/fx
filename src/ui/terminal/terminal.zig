@@ -183,9 +183,9 @@ test "layoutFromSize refuses a size fx's grids cannot hold, and takes the larges
 }
 
 test "layoutFromSize keeps the footer's rows inside a terminal of 1 to 3 rows" {
-    // From #5378's review: `fx ask` asks for no footer and has no row
-    // minimum, and its footer rows came from `rows - 3`, which overflowed at
-    // 1 and 2 rows and gave row 0 at 3.
+    // `fx ask` asks for no footer and has no row minimum, so its footer rows
+    // never come from `rows - 3`, which overflows at 1 and 2 rows and gives
+    // row 0 at 3.
     for ([_]u16{ 1, 2, 3 }) |rows| {
         errdefer std.debug.print("rows {d}\n", .{rows});
         for ([_]u16{ 80, contracts.max_grid_side }) |cols| {
@@ -394,7 +394,7 @@ test "a descriptor that was closed is gone, without a crash" {
 }
 
 test "terminalInputGone is false for /dev/zero, a character device that is not a terminal" {
-    // macOS poll reports POLLNVAL for /dev/zero, so it reads as a hang-up there, as it did before #2605.
+    // macOS poll reports POLLNVAL for /dev/zero, so it reads as a hang-up there.
     if (comptime builtin.target.os.tag != .linux) return error.SkipZigTest;
     const zero_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/zero", .{});
     defer zero_file.close(io_mod.getIo());

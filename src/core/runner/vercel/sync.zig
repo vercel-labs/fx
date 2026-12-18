@@ -968,7 +968,7 @@ fn expectFailed(outcome: sandbox.Outcome(Result)) !sandbox.Failure {
     };
 }
 
-test "FXC-2597: hashFile hashes a repository file at each read chunk edge" {
+test "hashFile hashes a repository file at each read chunk edge" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

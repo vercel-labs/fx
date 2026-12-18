@@ -341,14 +341,7 @@ pub const Runtime = struct {
         };
         for (set_aside, 0..) |maybe_draft, menu| {
             const draft = maybe_draft orelse continue;
-            return .{ .set_aside = .{ .menu = @intCast(menu), .composer = .{
-                .edit = &draft.edit,
-                .pasted = draft.entities.pasted_blocks.items,
-                .browsing = if (draft.history_nav.index != null) .{
-                    .set_aside = draft.history_nav.draftView(),
-                    .recall_edited = draft.history_nav.recallEdited(draft.edit.text_revision),
-                } else null,
-            } } };
+            return .{ .set_aside = .{ .menu = @intCast(menu), .composer = own_draft.stashed(draft) } };
         }
         if (menu_holds_box) return .empty;
         return .{ .box = .{

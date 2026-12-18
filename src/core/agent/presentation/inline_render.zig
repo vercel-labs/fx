@@ -549,7 +549,7 @@ fn lineBreakTagAt(text: []const u8, start: usize) LineBreakTag {
 /// still pair with later bytes, so it and everything after it wait. The last
 /// word waits too, since later bytes can still join it, and so does a wide
 /// character at the very end, which a skin tone or a combining mark can still
-/// join (FXC-2779). `text` is the line as it renders, its terminal-safe copy:
+/// join. `text` is the line as it renders, its terminal-safe copy:
 /// a control byte that the copy escapes can change which marks pair.
 pub fn decidedOpenLength(alloc: Allocator, text: []const u8) !usize {
     var tokens: std.ArrayList(Token) = .empty;
@@ -650,7 +650,7 @@ fn pairSpans(alloc: Allocator, tokens: []const Token, matches: []const Match) ![
 /// is no end, nor is one inside a link or a code span, which shows as one. A
 /// last word with nothing after it is not whole, since later bytes can join
 /// it, nor is a word end that the next code point joins, such as a ZWJ, a
-/// skin tone, or a combining mark (FXC-2779).
+/// skin tone, or a combining mark.
 fn wholeWordsEnd(text: []const u8, cut: usize, tokens: []const Token, spans: []const PairSpan) usize {
     var atomic = AtomicTokens{ .text = text, .tokens = tokens };
     var next_span: usize = 0;

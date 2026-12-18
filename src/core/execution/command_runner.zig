@@ -2901,7 +2901,7 @@ test "user profile command with an approval from an earlier shell epoch does not
     try std.testing.expectEqual(@as(?i64, 126), stale.command_result.?.exit_code);
     try std.testing.expect(std.mem.find(u8, stale.output, "changed after it was approved") != null);
     // The agent and the person see why nothing ran, as they see a command's
-    // own stderr (the #4550 deep review).
+    // own stderr.
     try std.testing.expect(live.contains(.stderr, approval_reset_text));
     try std.testing.expect(accepted.contains(.stderr, approval_reset_text));
     std.Io.Dir.accessAbsolute(io_mod.getIo(), marker_path, .{}) catch |err| {
@@ -8362,7 +8362,7 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     try std.testing.expectEqual(@as(u32, 0), cleanup_kills);
 }
 
-test "FXC-2260: ProcessObserver.abort test cleans up started observer on early error" {
+test "ProcessObserver.abort test cleans up started observer on early error" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;

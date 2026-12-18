@@ -2573,7 +2573,7 @@ pub const Grid = struct {
         try out.print("\x1b[{d};{d}H", .{ row, col });
         try emitSgrTransition(out, cell.style);
         // From the link the terminal holds, which an SGR reset keeps, so a
-        // close goes out only when a link is open (FXC-3787).
+        // close goes out only when a link is open.
         try emitHyperlinkTransition(out, self, self.current_style.hyperlink_id, cell.style.hyperlink_id);
         try emitCodepoint(out, cell.codepoint);
         if (self.combiningSuffix(cell.combining_suffix_id)) |suffix| try out.writeAll(suffix);
@@ -2622,8 +2622,8 @@ pub const Grid = struct {
     }
 
     test "append pending wrap restore closes a link only when one is open" {
-        // FXC-3787: the restore wrote a link close before an unlinked margin
-        // cell with no link open, once for each append after a full row.
+        // The restore writes no link close before an unlinked margin cell
+        // with no link open, on any append after a full row.
         const alloc = std.testing.allocator;
         const open = "\x1b]8;;https://example.com\x1b\\";
         const close = "\x1b]8;;\x1b\\";
@@ -2781,7 +2781,7 @@ pub const Grid = struct {
     /// `diffBand` for a terminal that holds `held_link`, 0 for none, where
     /// `prev` may not know it: a band written earlier in the same frame
     /// closed the link `prev` holds. A close goes out only while the terminal
-    /// holds a link, and the band leaves none open (FXC-3804).
+    /// holds a link, and the band leaves none open.
     pub fn diffBandHoldingLink(
         prev: Grid,
         next: Grid,
@@ -2830,7 +2830,7 @@ pub const Grid = struct {
                 // of it. What the terminal then shows depends only on these
                 // bytes, so once it takes all of them the row is whole, as any
                 // other row is, and a cut never makes fx distrust a row above
-                // the one it fell in (FXC-3248).
+                // the one it fell in.
                 if (!cur_style.eql(.{})) {
                     try out.writeAll("\x1b[0m");
                     cur_style = .{};
@@ -3758,7 +3758,7 @@ fn applyHyperlinkRemap(style: *Style, remap: []const u32) void {
 
 /// Transitions between OSC 8 hyperlinks without closing a valid active link
 /// first. `prev_id` is the link the terminal holds, 0 for none: a close goes
-/// out only when it holds one (FXC-3787).
+/// out only when it holds one.
 fn emitHyperlinkTransition(out: *std.Io.Writer, grid: Grid, prev_id: u32, next_id: u32) !void {
     // OSC 8 permits opening a new link without explicitly closing the active one.
     if (next_id == 0) {
@@ -3983,8 +3983,6 @@ test "with colors off, a 38, 48, or 58 cut short takes only itself, as applySgr 
     }
 }
 
-// From #6048's review (FXC-4316): an OSC 8 with no second `;` links
-// nothing on the terminal, but the neutral writer dropped it as a link.
 test "with styles off, an OSC 8 that the terminal reads as no link passes as any other sequence" {
     const cases = [_]struct { in: []const u8, none: []const u8 }{
         .{ .in = "a\x1b]8;id=1\x07b", .none = "a\x1b]8;id=1\x07b" },
@@ -3992,7 +3990,7 @@ test "with styles off, an OSC 8 that the terminal reads as no link passes as any
         .{ .in = "a\x1b]8;\x07b", .none = "a\x1b]8;\x07b" },
         .{ .in = "a\x1b]8;;https://a.example\x07b\x1b]8;;\x07c", .none = "abc" },
         .{ .in = "a\x1b]8;id=1;https://a.example/b;c\x1b\\b\x1b]8;;\x1b\\c", .none = "abc" },
-        // From #6516's deep review (FXC-4757): a whole OSC 8 that opens no
+        // A whole OSC 8 that opens no
         // link must not stop the links after it from being taken out.
         .{ .in = "a\x1b]8;id=1\x07b\x1b]8;;https://a.example\x07c\x1b]8;;\x07d", .none = "a\x1b]8;id=1\x07bcd" },
         .{ .in = "a\x1b]8;id=1\x1b\\b\x1b]8;;https://a.example\x1b\\c\x1b]8;;\x1b\\d", .none = "a\x1b]8;id=1\x1b\\bcd" },
@@ -4010,9 +4008,6 @@ test "with styles off, an OSC 8 that the terminal reads as no link passes as any
     }
 }
 
-// From #6088's review (FXC-4340): the neutral writer ended an OSC 8 at an ESC
-// that no `\` follows, where the terminal reads on to its BEL or ST, so it
-// kept the link's opener and left the link open.
 test "with styles off, an OSC 8 ends at its BEL or ST, past an ESC inside it" {
     const cases = [_]struct { in: []const u8, none: []const u8 }{
         .{ .in = "\x1b]8;;https://a.example\x1b[31m\x07x\x1b]8;;\x07", .none = "x" },
@@ -4032,9 +4027,6 @@ test "with styles off, an OSC 8 ends at its BEL or ST, past an ESC inside it" {
     }
 }
 
-// From #6186's deep review (FXC-4608): each OSC 8 opener that no BEL or ST
-// ends read on to the end of the bytes, so many of them took quadratic time.
-// Twice the openers read at most twice the bytes.
 test "with styles off, many OSC 8 openers that nothing ends are read in linear time" {
     for ([_]RawStyles{ .none, .no_colors }) |styles| {
         var read: [2]usize = undefined;
@@ -5349,10 +5341,6 @@ test "SGR truecolor 38;2;R;G;B" {
     try testing.expect(c.style.fg.eql(.{ .rgb = .{ .r = 10, .g = 20, .b = 30 } }));
 }
 
-// From #6135's gate (FXC-4359): SGR 58, the underline color, took none of its
-// color's operands, so the 3 of `58;5;3` turned italic on, and the 1;2;3 of
-// `58;2;1;2;3` bold, dim, and italic. The grid draws no underline color, so 58
-// takes its operands as 38 and 48 do and changes nothing.
 test "SGR 58 takes its color's operands and sets no attribute" {
     const cases = [_]struct { in: []const u8, want: Style }{
         .{ .in = "\x1b[58;5;3mx", .want = .{} },
@@ -6200,7 +6188,6 @@ test "a grid that drops what passes its limits draws on past a long link, string
 }
 
 test "a string a grid drops ends where a terminal ends it, in any reads, and the next link works" {
-    // From #4644's review: the drop's edges had no tests of their own.
     const alloc = testing.allocator;
     const past = text_utils.repeat("x", max_string_bytes + 8);
     const close = "\x1b]8;;\x1b\\";
@@ -6247,9 +6234,8 @@ test "a string a grid drops ends where a terminal ends it, in any reads, and the
 }
 
 test "a link opener too long to keep ends the link open before it, in any reads" {
-    // From #4772's ship gate: a dropped opener applied nothing, so the text
-    // after it kept the link open before it, and drew linked to an address
-    // that is not its own.
+    // A dropped opener still ends the link before it, or the text after it
+    // would draw linked to an address that is not its own.
     const alloc = testing.allocator;
     const past = text_utils.repeat("x", max_string_bytes + 8);
     const short = "\x1b]8;;https://short.example\x1b\\";
@@ -6285,7 +6271,6 @@ test "a link opener too long to keep ends the link open before it, in any reads"
 }
 
 test "a link the pool cannot hold fails a strict grid, and draws unlinked in a grid that drops" {
-    // From #4644's review: a full pool failed the feed even under `.drop`.
     const alloc = testing.allocator;
     // Each link holds its own cell, so compacting the pool frees none, and
     // the longest links fill its bytes after about a thousand.
@@ -6701,7 +6686,7 @@ test "OSC 10 sets the default text color the grid records, OSC 110 clears it, an
     // A query or a color form fx never writes keeps the record.
     try grid.feed("\x1b]10;?\x1b\\\x1b]10;rgb:ff/ff/ff\x07\x1b]10;#zzzzzz\x07");
     // `std.fmt.parseInt` reads a sign and underscores; a color holds six hex
-    // digits and nothing else (deep review of #6470: F1).
+    // digits and nothing else.
     try grid.feed("\x1b]10;#+12345\x07\x1b]10;#12_345\x07");
     try testing.expectEqual(@as(?u24, 0xc80df5), grid.default_foreground);
     var copy = try Grid.init(testing.allocator, 10, 2);

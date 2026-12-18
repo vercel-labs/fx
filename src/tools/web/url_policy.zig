@@ -732,7 +732,7 @@ test "web_fetch relative redirect resolves before admission and malformed locati
     try std.testing.expectError(error.MalformedLocation, redirectTarget(alloc, current, "https://exa mple.com/"));
 }
 
-test "FXC-2539: redirect normalization returns OutOfMemory at every allocation index" {
+test "redirect normalization returns OutOfMemory at every allocation index" {
     const alloc = testing_allocator.no_resize;
 
     var current = try normalize(alloc, "https://example.com/a/b/page");
@@ -1037,7 +1037,7 @@ const fuzz_ampersand_passwords = [_][]const u8{ "pw", "1234", "" };
 /// the authority or the user info at, but that user info can run past.
 const fuzz_user_info_breaks = [_][]const u8{ "", "a/b&", "a@/b&" };
 /// The same in a query or fragment, where a `?` is no end of it either. In
-/// the path, a `?` starts the query, which shows by its own rule (FXC-3605).
+/// the path, a `?` starts the query, which shows by its own rule.
 const fuzz_pairs_user_info_breaks = fuzz_user_info_breaks ++ [_][]const u8{ "a?b&", "a@?b&" };
 /// The `@` that can end such user info: in the nested URL, or after the `#`
 /// that starts the fragment of the URL it is nested in.
@@ -1185,7 +1185,7 @@ fn fuzzUrlReader(_: void, smith: *std.testing.Smith) anyerror!void {
     try expectReaderLaws(alloc, built.items, fuzz_marker);
 }
 
-/// F1 to F5 of the FXC-3024 URL reader for one input.
+/// F1 to F5 of the URL reader for one input.
 fn expectReaderLaws(alloc: Allocator, text: []const u8, marker: ?[]const u8) !void {
     var shown: std.Io.Writer.Allocating = .init(alloc);
     defer shown.deinit();

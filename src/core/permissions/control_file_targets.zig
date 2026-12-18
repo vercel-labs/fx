@@ -53,6 +53,10 @@ const person_only_files = [_][]const []const u8{
 /// The files of an agent profile, `agents/<name>/<file>` in fx's folder.
 const profile_files = [_][]const u8{ "profile.json", "prompt.md" };
 
+/// The folder in fx's folder whose every file needs the person: saved monitors, their approvals, and their logs. A
+/// reopen restarts the monitors fx recorded there, so a file there could otherwise run a command (finding /284).
+const person_only_folder = "monitors";
+
 /// What `target`, a canonical path from the file tools' resolver, is. A control file is named in three forms, and any
 /// one makes the change a change to a control file:
 ///
@@ -113,6 +117,11 @@ fn check(arena: std.mem.Allocator, workspace_root: []const u8, written: ?[]const
             .resolved, .nothing => {},
             .unchecked => |place| unchecked = unchecked orelse place,
         }
+        switch (try resolveUnder(arena, folder.resolved, &.{person_only_folder})) {
+            .resolved => |path| if (isInside(path, target)) return .{ .control = .person_only },
+            .nothing => {},
+            .unchecked => |place| unchecked = unchecked orelse place,
+        }
         switch (try checkAgents(arena, folder.resolved, target)) {
             .profile => return .{ .control = .person_only },
             .unchecked => |place| unchecked = unchecked orelse place,
@@ -141,7 +150,14 @@ fn placeUnder(root: []const u8, path: []const u8) ?Control {
     }
     if (partsEqual(rest, &.{"settings.json"})) return .settings;
     if (isProfileFile(rest)) return .person_only;
+    if (isInsideFolderNamed(rest, person_only_folder)) return .person_only;
     return null;
+}
+
+/// Whether `rest`, a path relative to fx's folder, lies inside its top folder `name`.
+fn isInsideFolderNamed(rest: []const u8, name: []const u8) bool {
+    const slash = std.mem.findScalar(u8, rest, '/') orelse return false;
+    return slash + 1 < rest.len and std.ascii.eqlIgnoreCase(rest[0..slash], name);
 }
 
 /// A control location resolved as the file tools resolve a target.
@@ -772,6 +788,35 @@ test "a control file or folder that is a symlink is the file it points to" {
         .{ .path = "home/.fx/settings.json", .control = .settings },
     };
     for (cases) |case| {
+        std.testing.expectEqual(case.control, try fx.classifyAt(alloc, case.path)) catch |err| {
+            std.debug.print("path {s}\n", .{case.path});
+            return err;
+        };
+    }
+}
+
+test "monitor records and logs are control files by their place and through a symlinked monitors folder" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/monitors-real");
+    try fx.link(alloc, "home/dotfiles/monitors-real", "home/.fx/monitors", true);
+
+    const Case = struct { path: []const u8, control: Control };
+    for ([_]Case{
+        // A missing record, its approvals, and its log count by their place under fx's folder.
+        .{ .path = "home/.fx/monitors/session-a.json", .control = .person_only },
+        .{ .path = "home/.fx/MONITORS/session-a.json", .control = .person_only },
+        .{ .path = "home/.fx/monitors/session-a/mon-1.log", .control = .person_only },
+        // A change straight to the folder the symlink leads to counts too.
+        .{ .path = "home/dotfiles/monitors-real/session-b.json", .control = .person_only },
+        .{ .path = "home/dotfiles/monitors-real/session-b/mon-2.log.1", .control = .person_only },
+        // Names beside it are not fx's monitors.
+        .{ .path = "home/.fx/monitors.json", .control = .none },
+        .{ .path = "home/dotfiles/monitors-notes.md", .control = .none },
+    }) |case| {
         std.testing.expectEqual(case.control, try fx.classifyAt(alloc, case.path)) catch |err| {
             std.debug.print("path {s}\n", .{case.path});
             return err;

@@ -2886,8 +2886,6 @@ test "run command activity projects line boundaries without changing other bytes
     }
 }
 
-// FXC-4463: the query's 160-byte label buffer holds fewer than 117 columns of
-// wide characters, and the label was cut inside a character with no "...".
 test "fx ask's web search line ends a wide query on a whole character with an ellipsis" {
     const alloc = std.testing.allocator;
     const wide = "\u{754c}";
@@ -3617,7 +3615,7 @@ fn formatWebSearchActionDetailForSweep(alloc: Allocator, args: std.json.ObjectMa
     alloc.free(detail);
 }
 
-test "FXC-2427: formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
+test "formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"query\":\"current Zig release\",\"blocked_domains\":[\"spam.example\"]}", .{});
     defer parsed.deinit();
     // Every allocation fails in turn, and nothing leaks.

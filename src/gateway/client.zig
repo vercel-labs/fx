@@ -19,6 +19,7 @@ const io_mod = @import("../core/shared/io.zig");
 const select_watch = @import("../core/shared/select_watch.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const types = @import("../core/shared/types.zig");
+const error_codes = @import("error_codes.zig");
 const atomic_value = @import("../core/mcp/atomic_value.zig");
 const json_comparison = @import("../core/shared/json_comparison.zig");
 const sse = @import("sse.zig");
@@ -1046,15 +1047,6 @@ pub fn gatewayBaseUrl() []const u8 {
             return gateway_endpoint.baseUrl() orelse default_gateway_base_url;
         },
     };
-}
-
-pub fn generationBaseUrl() []const u8 {
-    return std.mem.trimEnd(u8, gatewayBaseUrl(), "/");
-}
-
-pub fn isTrustedGenerationOrigin(origin: []const u8) bool {
-    return std.mem.eql(u8, origin, default_gateway_base_url) or
-        isLoopbackHttpUrl(origin);
 }
 
 /// Monotonic request-delivery evidence. It becomes possibly sent before the
@@ -5047,63 +5039,6 @@ fn providerFailureCause(root: std.json.Value) ?types.ProviderFailureCause {
     return null;
 }
 
-/// Error codes a resend can outlive: server errors, overload, and upstream
-/// timeouts. The gateway fixtures pair `provider_error` and
-/// `no_available_providers` with HTTP 503, and Anthropic documents
-/// `timeout_error` as a 504.
-const transient_provider_error_codes = [_][]const u8{
-    "server_error",
-    "internal_server_error",
-    "api_error",
-    "provider_error",
-    "provider_down",
-    "provider_unavailable",
-    "no_available_providers",
-    "service_unavailable",
-    "bad_gateway",
-    "overloaded",
-    "overloaded_error",
-    "timeout_error",
-    "gateway_timeout",
-    // The gateway's upstream stream ended before its last chunk: a resend
-    // gets a new upstream stream.
-    "gateway_stream_terminated",
-};
-
-const rate_limit_error_codes = [_][]const u8{
-    "rate_limit_exceeded",
-    "rate_limit_error",
-    "rate_limited",
-    "too_many_requests",
-};
-
-/// Error codes a resend cannot fix, because the request, its credentials, or
-/// the account is the problem: the codes this repository's gateway and
-/// provider fixtures carry, and the providers' standard authentication,
-/// permission, and not-found codes.
-const non_retryable_error_codes = [_][]const u8{
-    "invalid_request_error",
-    "invalid_prompt",
-    "context_length_exceeded",
-    "authentication_error",
-    "permission_error",
-    "model_not_found",
-    "api_key_required",
-    "credit_card_required",
-    // AI Gateway's out-of-credits code, which its 402 sends too
-    // (`gateway_error_format.zig`).
-    "insufficient_funds",
-    "RestrictedProvidersError",
-    "no_providers_available",
-};
-
-/// Error codes for a used-up quota or spend cap. Providers send them with
-/// HTTP 429, but waiting does not restore the quota, so they end the turn like
-/// any other code a resend cannot fix.
-const quota_error_codes = [_][]const u8{
-    "insufficient_quota",
-};
-
 /// `type` values that name a kind of error rather than the error: the generic
 /// wrapper a provider body nests its real error under, and the AI SDK's error
 /// class names. They count as no code.
@@ -5214,16 +5149,9 @@ fn statusCodeFieldIsAbsentOr(object: std.json.ObjectMap, status: i64) bool {
 
 fn recognizedCodeClass(code: []const u8) ?ErrorEventClass {
     if (std.mem.eql(u8, code, "gateway_stream_timeout")) return .stream_timeout;
-    for (transient_provider_error_codes) |transient| {
-        if (std.mem.eql(u8, code, transient)) return .transient;
-    }
-    for (rate_limit_error_codes) |rate_limit| {
-        if (std.mem.eql(u8, code, rate_limit)) return .rate_limited;
-    }
-    for (non_retryable_error_codes ++ quota_error_codes) |non_retryable| {
-        if (std.mem.eql(u8, code, non_retryable)) return .non_retryable;
-    }
-    return null;
+    const kind = error_codes.kindOf(code) orelse return null;
+    if (kind == .rate_limited) return .rate_limited;
+    return if (kind.resendable()) .transient else .non_retryable;
 }
 
 /// The failure kind of an HTTP error response: `kind`, the provider's reading
@@ -5248,10 +5176,7 @@ fn errorBodyNamesQuota(alloc: std.mem.Allocator, body: []const u8) bool {
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return false;
     defer parsed.deinit();
     const code = providerErrorEventCode(parsed.value) orelse return false;
-    for (quota_error_codes) |quota| {
-        if (std.mem.eql(u8, code, quota)) return true;
-    }
-    return false;
+    return error_codes.kindOf(code) == .quota_exhausted;
 }
 
 /// An HTTP status an event carries in place of a code: a 5xx
@@ -7511,6 +7436,10 @@ test "errorEventClass retries only server errors, overload, and upstream timeout
         .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"RestrictedProvidersError\",\"message\":\"restricted\"}}", .class = .non_retryable },
         .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"something_new\",\"message\":\"unknown\"}}", .class = .non_retryable },
         .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"gateway_stream_timeout\",\"message\":\"too long\"}}", .class = .stream_timeout },
+        // Codes other providers send for the same failures read the same way.
+        .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"resource_exhausted\",\"message\":\"slow down\"}}", .class = .rate_limited },
+        .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"unavailable\",\"message\":\"down\"}}", .class = .transient },
+        .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"internal\",\"message\":\"oops\"}}", .class = .transient },
         // No code: `statusCode` on the event, its error, or `error.param`
         // classifies the event.
         .{ .event = "{\"type\":\"error\",\"error\":{\"message\":\"upstream down\",\"statusCode\":503}}", .class = .transient },
@@ -13709,7 +13638,7 @@ test "credits GET returns a whole 200 body" {
     try std.testing.expectEqualStrings("{\"data\":[]}", fetched.body);
 }
 
-test "FXC-4281: credits GET reads an answer at its size cap, refuses one past it, and wipes both" {
+test "credits GET reads an answer at its size cap, refuses one past it, and wipes both" {
     const alloc = std.testing.allocator;
     const note = "{\"note\":\"SECRET_MARK\"}";
     inline for (.{ credits_response_max_bytes, credits_response_max_bytes + 1 }) |body_len| {

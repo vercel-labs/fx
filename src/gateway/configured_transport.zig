@@ -656,7 +656,7 @@ fn testParseAllocations(alloc: Allocator) !void {
     }
 }
 
-test "FXC-4281: a model list that quotes a secret gives back wiped every block of its parse" {
+test "a model list that quotes a secret gives back wiped every block of its parse" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // Escaped, the secret is only in the copies the parse decodes.
     const body =

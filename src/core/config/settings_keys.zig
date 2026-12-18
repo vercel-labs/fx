@@ -494,7 +494,7 @@ pub fn findUnknown(alloc: Allocator, root: std.json.Value, file: File) ![]Unknow
     return findUnknownFor(alloc, root, file, experiment_build.included);
 }
 
-pub fn findUnknownFor(
+fn findUnknownFor(
     alloc: Allocator,
     root: std.json.Value,
     file: File,

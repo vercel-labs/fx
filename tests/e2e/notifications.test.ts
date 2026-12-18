@@ -296,7 +296,7 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForText("Approve? [y/N]", TIMEOUT);
       expect(existsSync(marker)).toBe(false);
       await session.sendText("n");
-      // The reply starts at the screen's top after the prompt (FXC-3850),
+      // The reply starts at the screen's top after the prompt,
       // so tmux's dead-pane line can scroll it off the pane.
       await session.waitForScrollbackText("NOTIFICATION_ASK_PERMISSION_COMPLETE", TIMEOUT);
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
@@ -1049,6 +1049,9 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
       await session.kill();
 
+      // A reopen restarts saved monitors; this test covers only the monitor
+      // the resumed turn starts, so the crashed one's record goes.
+      rmSync(join(fixture.home, ".fx", "monitors"), { recursive: true, force: true });
       resumed = true;
       writeFileSync(stderrPath, "");
       session = await TmuxSession.create({

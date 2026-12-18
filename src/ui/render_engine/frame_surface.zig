@@ -1078,8 +1078,8 @@ test "frame surface writeAnsiBandNoWrap clamps printable footer overflow" {
 }
 
 test "frame surface draws a row with a link or marks past the engine's limits, unlinked" {
-    // From FXC-3348: a footer row with a 5 KB link, such as a server's
-    // sign-in address, failed its frame, and fx ended with "out of memory".
+    // A footer row with a 5 KB link, such as a server's sign-in address,
+    // keeps its frame, and fx does not end with "out of memory".
     var shadow = try shadowGrid(std.testing.allocator, 8, 6);
     defer shadow.deinit();
     var surface = try FrameSurface.initFromShadow(std.testing.allocator, testPlan(.transcript), shadow);
@@ -1094,7 +1094,7 @@ test "frame surface draws a row with a link or marks past the engine's limits, u
 }
 
 test "a band the terminal engine cannot read ends its frame under its own name, and the trace names why" {
-    // From #4644's review: such a band ended fx with "out of memory".
+    // Such a band does not end fx with "out of memory".
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

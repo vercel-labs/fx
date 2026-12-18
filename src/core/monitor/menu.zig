@@ -13,8 +13,6 @@ pub const live_refresh_interval_ms: i64 = 1_000;
 
 pub const Screen = enum { list, detail };
 
-pub const Tab = enum { active, recent };
-
 pub const Action = enum {
     stop,
     pause,
@@ -63,7 +61,6 @@ pub const Row = struct {
     log_path: ?[]const u8 = null,
     has_log_file: bool = false,
     status: monitor.Status = .running,
-    stop_reason: ?monitor.StopReason = null,
     stop_detail: ?[]const u8 = null,
     run_active: bool = false,
 
@@ -74,13 +71,12 @@ pub const Row = struct {
 
 /// Returns the keyboard actions available for `row`. Running monitors keep
 /// `.stop` first to preserve Enter-to-stop; stopping allows `.stop` only;
-/// paused puts `.resume` first; ended monitors are read-only with no actions.
+/// paused puts `.resume` first.
 pub fn actionsFor(row: Row) []const Action {
     return switch (row.status) {
         .running => if (row.kind == .scheduled_command) &.{ .stop, .pause, .check_now } else &.{ .stop, .pause },
         .stopping => &.{.stop},
         .paused => &.{ .@"resume", .stop },
-        .ended => &.{},
     };
 }
 
@@ -100,7 +96,6 @@ pub fn actionIndex(row: Row, action: ?Action) ?usize {
 pub const State = struct {
     active: bool = false,
     screen: Screen = .list,
-    tab: Tab = .active,
     selected: usize = 0,
     window_start: usize = 0,
     open_id: ?[]u8 = null,
@@ -156,21 +151,14 @@ pub const State = struct {
         return null;
     }
 
-    pub fn hasRecentRows(self: State) bool {
-        for (self.rows) |row| {
-            if (row.status == .ended) return true;
-        }
-        return false;
-    }
-
     /// Replaces cached rows while keeping selection pinned to the same monitor
     /// ID within the active filtered list. Keep the selected action by value.
-    /// Only a completed pause selects its inverse. When a monitor ends, its
-    /// detail becomes read-only with no selected action.
+    /// Only a completed pause selects its inverse. When the open monitor
+    /// ends, the menu goes back to the list.
     pub fn replaceRows(self: *State, alloc: Allocator, next: []Row, filter: []const u8) void {
         var prev_id_buf: [64]u8 = undefined;
-        var tab_buf: [monitor.max_menu_rows]Row = undefined;
-        const prev_rows = filterTabRows(self.rows, self.tab, filter, &tab_buf);
+        var rows_buf: [monitor.max_monitors]Row = undefined;
+        const prev_rows = filterRows(self.rows, filter, &rows_buf);
         const prev_selected_id: ?[]const u8 = if (self.selected < prev_rows.len and prev_rows[self.selected].id.len <= prev_id_buf.len) blk: {
             const id = prev_rows[self.selected].id;
             @memcpy(prev_id_buf[0..id.len], id);
@@ -179,9 +167,6 @@ pub const State = struct {
 
         self.clearRows(alloc);
         self.rows = next;
-        if (self.tab == .recent and !self.hasRecentRows()) {
-            self.tab = .active;
-        }
         if (self.screen != .list) {
             if (self.openRow()) |row| {
                 // A running process can pass through stopping before the next refresh.
@@ -202,7 +187,7 @@ pub const State = struct {
                 self.clearFeedback(alloc);
             }
         }
-        const next_rows = filterTabRows(self.rows, self.tab, filter, &tab_buf);
+        const next_rows = filterRows(self.rows, filter, &rows_buf);
         if (next_rows.len == 0) {
             self.selected = 0;
             self.window_start = 0;
@@ -269,20 +254,7 @@ fn statusWord(status: monitor.Status) []const u8 {
         .running => "running",
         .stopping => "stopping",
         .paused => "paused",
-        .ended => "ended",
     };
-}
-
-pub fn formatStopReason(buf: []u8, row: Row) []const u8 {
-    const reason = row.stop_reason orelse return "ended";
-    var writer = std.Io.Writer.fixed(buf);
-    writer.writeAll(reason.label()) catch return writer.buffered();
-    if (row.stop_detail) |detail| {
-        if (detail.len > 0) {
-            fmt_rt.print(&writer, " ({s})", .{detail}) catch return writer.buffered();
-        }
-    }
-    return writer.buffered();
 }
 
 pub fn effectiveLiveState(row: Row) LiveState {
@@ -498,15 +470,9 @@ pub fn formatWarning(buf: []u8, row: Row, compact: bool) []const u8 {
     return writer.buffered();
 }
 
-/// Builds the short list-row summary for active, stopping, paused, and ended rows.
+/// Builds the short list-row summary for active, stopping, and paused rows.
 pub fn formatSummary(buf: []u8, row: Row) []const u8 {
     var writer = std.Io.Writer.fixed(buf);
-    if (row.status == .ended) {
-        var reason_buf: [128]u8 = undefined;
-        const reason = formatStopReason(&reason_buf, row);
-        fmt_rt.print(&writer, "{s} · {d}/{d}", .{ reason, row.events_emitted, monitor.max_events }) catch return writer.buffered();
-        return writer.buffered();
-    }
     var has_prefix = false;
     if (row.status == .stopping) {
         if (row.stop_detail) |detail| {
@@ -542,7 +508,7 @@ pub fn formatSummary(buf: []u8, row: Row) []const u8 {
     return writer.buffered();
 }
 
-/// Builds the list-row summary: paused/stopping/ended use controls' concise
+/// Builds the list-row summary: paused/stopping use controls' concise
 /// status summary, while running monitors include priority warning, live state,
 /// cadence, next countdown (including reminders) or elapsed time, event usage,
 /// and `until`.
@@ -599,8 +565,7 @@ pub fn formatListSummary(buf: []u8, row: Row, now_ms: i64) []const u8 {
 fn matchesFilter(row: Row, query: []const u8) bool {
     const trimmed = std.mem.trim(u8, query, " \t\r\n");
     if (trimmed.len == 0) return true;
-    var reason_buf: [128]u8 = undefined;
-    const reason = if (row.status == .ended) formatStopReason(&reason_buf, row) else (row.stop_detail orelse "");
+    const reason = row.stop_detail orelse "";
     var warn_buf: [64]u8 = undefined;
     const warn_text = if (row.status == .running) formatWarning(&warn_buf, row, false) else "";
     var tokens = std.mem.tokenizeAny(u8, trimmed, " \t\r\n");
@@ -620,16 +585,11 @@ fn matchesFilter(row: Row, query: []const u8) bool {
     return true;
 }
 
-pub fn filterTabRows(rows: []const Row, tab: Tab, query: []const u8, out: []Row) []const Row {
+pub fn filterRows(rows: []const Row, query: []const u8, out: []Row) []const Row {
     const trimmed = std.mem.trim(u8, query, " \t\r\n");
     var count: usize = 0;
     for (rows) |row| {
         if (count >= out.len) break;
-        const in_tab = switch (tab) {
-            .active => row.status != .ended,
-            .recent => row.status == .ended,
-        };
-        if (!in_tab) continue;
         if (trimmed.len == 0 or matchesFilter(row, trimmed)) {
             out[count] = row;
             count += 1;
@@ -765,22 +725,21 @@ test "monitor controls: menu actions, stopping state, filtered selection preserv
     after_filter_update[1] = try testRow(alloc, "mon-3", "gamma prod", .stream, .running);
     state.replaceRows(alloc, after_filter_update, "prod");
     try std.testing.expectEqual(@as(usize, 0), state.selected);
-    var fbuf: [monitor.max_menu_rows]Row = undefined;
-    const kept = filterTabRows(state.rows, .active, "prod", &fbuf);
+    var fbuf: [monitor.max_monitors]Row = undefined;
+    const kept = filterRows(state.rows, "prod", &fbuf);
     try std.testing.expectEqualStrings("mon-3", kept[state.selected].id);
 
-    // Anti-stale-action: Stop selected on running mon-3 clears to null if mon-3 ends in background.
+    // Anti-stale-action: when mon-3 ends in the background while its detail
+    // is open with Stop selected, the menu goes back to the list.
     try state.openDetail(alloc, kept[0]);
     try std.testing.expectEqual(@as(?Action, .stop), state.selected_action);
 
-    const ended_update = try alloc.alloc(Row, 2);
+    const ended_update = try alloc.alloc(Row, 1);
     ended_update[0] = try testRow(alloc, "mon-1", "alpha", .stream, .running);
-    ended_update[1] = try testRow(alloc, "mon-3", "gamma prod", .stream, .ended);
-    ended_update[1].stop_reason = .command_ended;
     state.replaceRows(alloc, ended_update, "prod");
-    try std.testing.expectEqual(Screen.detail, state.screen);
+    try std.testing.expectEqual(Screen.list, state.screen);
+    try std.testing.expect(state.open_id == null);
     try std.testing.expectEqual(@as(?Action, null), state.selected_action);
-    try std.testing.expect(!state.detail_action_visible);
 
     // If mon-1 had Stop selected while running and becomes paused, Stop stays Stop (never becomes Resume).
     try state.openDetail(alloc, state.rows[0]);
@@ -935,9 +894,7 @@ test "monitor details: formatListSummary and matchesFilter expose live states, c
     try std.testing.expect(matchesFilter(stream, "watching"));
 }
 
-test "monitor controls depend on status and ended monitors are read-only" {
-    const alloc = std.testing.allocator;
-
+test "monitor controls depend on status" {
     const live_sched = Row{
         .id = @constCast("mon-1"),
         .label = @constCast("ci"),
@@ -979,34 +936,5 @@ test "monitor controls depend on status and ended monitors are read-only" {
             .has_log_file = true,
         };
         try std.testing.expectEqualSlices(Action, &.{ .@"resume", .stop }, actionsFor(paused));
-
-        const ended = Row{
-            .id = @constCast("mon-e"),
-            .label = @constCast("ended"),
-            .kind = kind,
-            .body = @constCast("echo ok"),
-            .status = .ended,
-            .stop_reason = .user_stopped,
-            .has_log_file = true,
-        };
-        try std.testing.expectEqualSlices(Action, &.{}, actionsFor(ended));
-        try std.testing.expect(!hasActions(ended));
-        try std.testing.expectEqual(@as(?usize, null), actionIndex(ended, .stop));
-        try std.testing.expectEqual(@as(?usize, null), actionIndex(ended, .@"resume"));
     }
-
-    // Opening detail on an ended monitor selects no action and marks no action visible.
-    var state: State = .{ .active = true, .tab = .recent };
-    defer state.deinit(alloc);
-    state.rows = try alloc.alloc(Row, 1);
-    state.rows[0] = try testRow(alloc, "mon-9", "done", .scheduled_command, .ended);
-    state.rows[0].stop_reason = .command_ended;
-    try state.openDetail(alloc, state.rows[0]);
-    try std.testing.expectEqual(Screen.detail, state.screen);
-    try std.testing.expectEqual(@as(?Action, null), state.selected_action);
-    try std.testing.expect(!state.detail_action_visible);
-
-    state.syncOpenSelection(state.rows[0], .stop);
-    try std.testing.expectEqual(@as(?Action, null), state.selected_action);
-    try std.testing.expect(!state.detail_action_visible);
 }

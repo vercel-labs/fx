@@ -1876,7 +1876,7 @@ test "command approval screen preserves raw command newlines as rows" {
     try std.testing.expectEqualStrings("    EOF", row_text.items);
 }
 
-// From #6337's deep review (FXC-4655): a command that is empty after its
+// A command that is empty after its
 // environment line shows all there is of it, so a yes needs no wider screen.
 test "a command approval empty after its environment line shows its command" {
     const alloc = std.testing.allocator;
@@ -1894,7 +1894,7 @@ test "a command approval empty after its environment line shows its command" {
     try std.testing.expect(std.mem.find(u8, rendered.bytes, command_hidden_notice) == null);
 }
 
-// From #6337's deep review (FXC-4655): a choice the screen has no row for
+// A choice the screen has no row for
 // is not shown, however short its label.
 test "a command approval screen too short for every choice shows only the labels it paints" {
     const alloc = std.testing.allocator;

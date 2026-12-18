@@ -475,9 +475,9 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertEqual(names, shards._named_tests_in(text))
 
     def test_an_empty_name_on_the_first_line_is_a_name_as_on_any_line(self) -> None:
-        # The deep review of #4337: the first line had its own pattern, which
-        # read `test "" {}` there as no name, None, and problems() then raised
-        # TypeError.
+        # The first line uses the same pattern as any line, so `test "" {}`
+        # there reads as an empty name, not None, and problems() does not
+        # raise TypeError.
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp)
             (src / "a.zig").write_text('test "" {}\n', encoding="utf-8")
@@ -487,9 +487,9 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertEqual(["", "", "x"], shards._named_tests_in('test "" {}\ntest "" {}\ntest x {}\n'))
 
     def test_a_description_is_checked_as_zig_names_it_with_its_escapes_decoded(self) -> None:
-        # The ship gate of #4360: a description kept as written, with
-        # `\x2e` for each dot, hid a test that another folder's filter also
-        # selects, so it compiled and ran in two shards.
+        # Kept as written, with `\x2e` for each dot, a description would hide
+        # a test that another folder's filter also selects, so it would
+        # compile and run in two shards.
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp)
             (src / "core" / "one").mkdir(parents=True)
@@ -696,8 +696,8 @@ class UnitTestShardTests(unittest.TestCase):
                     self.assertIn(f"outside its list{where}: ", found[0])
 
     def test_a_line_outside_the_imports_list_is_named_by_its_line_as_zig_counts_lines(self) -> None:
-        # The deep review of #4337: str.splitlines() broke the header line at
-        # U+2028, so the bad line after it was named line 2, not line 3.
+        # str.splitlines() breaks the header line at U+2028, but the bad line
+        # after it is line 3, as Zig counts, not line 2.
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp)
             (src / shards.IMPORTS_FILE).write_text("//! a\u2028b\ntest {\nconst x = 1;\n}\n", encoding="utf-8")
@@ -863,8 +863,8 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertIn(f"the {UNIT_JOB} job has no Test step", shard_run_problems(broken, listed))
 
     def test_a_deeper_test_step_line_does_not_stand_for_a_renamed_test_step(self) -> None:
-        # The deep review of #5903: with the real step renamed, a deeper
-        # `- name: Test` line, as in a block scalar, matched and hid it.
+        # With the real step renamed, a deeper `- name: Test` line, as in a
+        # block scalar, does not match and hide it.
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         listed = LIST.read_text(encoding="utf-8")
         start, end = workflow_job_span(ci, UNIT_JOB)
@@ -881,8 +881,8 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertEqual([], shard_run_problems(ci.replace("          - shard: 0\n", "          - shard: 0 # first\n", 1), listed))
 
     def test_a_zero_ci_shard_count_is_a_problem(self) -> None:
-        # The deep review of #6428: with no shards, a matrix of only the other
-        # builds matched, so fx's own tests ran nowhere.
+        # With no shards, a matrix of only the other builds must not match,
+        # or fx's own tests would run nowhere.
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         listed = LIST.read_text(encoding="utf-8")
         self.assertEqual(1, ci.count("UNIT_SHARD_COUNT: 3"))
@@ -948,9 +948,9 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertIn("does not write the imports file before the shard build", macos_unit_problems(broken))
 
     def test_a_deeper_signing_step_line_does_not_stand_for_a_signing_step_on_every_shard(self) -> None:
-        # The deep review of #5976: the signing step's pattern was not anchored,
-        # so a deeper copy, as in a block scalar, hid a real signing step
-        # that runs on every shard.
+        # The signing step's pattern is anchored, so a deeper copy, as in a
+        # block scalar, does not hide a real signing step that runs on every
+        # shard.
         workflow = MACOS_YML.read_text(encoding="utf-8")
         start, end = workflow_job_span(workflow, "unit")
         decoy = "  " + MACOS_SIGNING_STEP + MACOS_SIGNING_GATE + "        run: echo\n"
@@ -1072,8 +1072,8 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertIn("imports src/missing\\xff.zig, which is gone", stderr.getvalue())
 
     def test_each_character_python_takes_as_a_line_break_and_zig_does_not_is_refused_on_its_line(self) -> None:
-        # The deep review of #4221: with one of these in a comment or string,
-        # the scripts that read src/ line by line count lines unlike Zig.
+        # With one of these in a comment or string, the scripts that read
+        # src/ line by line count lines unlike Zig.
         names = {
             "\u0085": "a next line character (U+0085)",
             "\u2028": "a line separator (U+2028)",
@@ -1093,9 +1093,9 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertEqual([f"src/core/a.zig:2: holds {name}, {tail}", f"src/core/a.zig:4: holds {name}, {tail}"], found)
 
     def test_a_carriage_return_between_tokens_is_refused_where_zig_reads_white_space(self) -> None:
-        # The test review of #4337: Zig reads a lone carriage return between
-        # tokens as white space, so this file holds a test that a reader of
-        # lines starts in the middle of its line.
+        # Zig reads a lone carriage return between tokens as white space, so
+        # this file holds a test that a reader of lines starts in the middle
+        # of its line.
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp)
             (src / "a.zig").write_bytes(b'const a = 1;\rtest "x" {}\n')
@@ -1105,8 +1105,8 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertTrue(found[0].startswith("src/a.zig:1: holds a carriage return that no line feed follows, "), found[0])
 
     def test_a_carriage_return_at_the_end_or_before_a_crlf_is_refused_on_its_line(self) -> None:
-        # The deep review of #4337: only the carriage return that no line
-        # feed follows counts, at the end of a file too.
+        # Only the carriage return that no line feed follows counts, at the
+        # end of a file too.
         cases = {
             b'test "x" {}\r': [1],
             b'test "x" {}\r\r\ntest "y" {}\n': [1],
@@ -1122,8 +1122,8 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertEqual(lines, [int(place.split(":")[1]) for place in found], found)
 
     def test_a_file_whose_tests_run_in_another_build_is_checked_for_line_breaks_too(self) -> None:
-        # The deep review of #4337: the files in OUTSIDE_FX_TESTS are left out
-        # of the shards, not out of the check.
+        # The files in OUTSIDE_FX_TESTS are left out of the shards, not out
+        # of the check.
         self.assertIn("fuzz_seed", shards.OUTSIDE_FX_TESTS)
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp)
@@ -1135,8 +1135,8 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertTrue(found[0].startswith("src/fuzz_seed.zig:1: holds a line separator (U+2028), "), found[0])
 
     def test_many_places_in_one_file_are_named_in_one_pass(self) -> None:
-        # The test review of #4337: each line was counted from the start of
-        # the file, so 160,000 places in one file took 31 s.
+        # Each line is counted in one pass, not from the start of the file,
+        # where 160,000 places in one file would take 31 s.
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp)
             (src / "a.zig").write_bytes(("// a\u2028b\n" * 100_000).encode())
@@ -1725,8 +1725,8 @@ class TsanWorkflowTests(unittest.TestCase):
         write = next(line for line in self.TSAN.splitlines(keepends=True) if IMPORTS_WRITE in line)
         cases = {
             "a count the matrix does not match": (self.replaced(self.TSAN, "UNIT_SHARD_COUNT: 4", "UNIT_SHARD_COUNT: 5"), "the matrix is"),
-            # The deep review of #6252: no shards and a matrix of only the
-            # other builds matched, so fx's own tests ran nowhere.
+            # No shards and a matrix of only the other builds must not match,
+            # or fx's own tests would run nowhere.
             "no shards and only the other builds": (
                 self.replaced(self.without_tsan_shards(self.TSAN), "UNIT_SHARD_COUNT: 4", "UNIT_SHARD_COUNT: 0"),
                 "UNIT_SHARD_COUNT is 0, not at least 1",
@@ -1767,8 +1767,8 @@ class TsanWorkflowTests(unittest.TestCase):
             return result, summary.read_text(encoding="utf-8") if summary.exists() else ""
 
     def test_a_report_cut_before_its_summary_line_still_writes_the_whole_summary(self) -> None:
-        # The deep review of #6153: under pipefail the grep for SUMMARY lines,
-        # which finds none, failed the step before it wrote the build summary.
+        # Under pipefail the grep for SUMMARY lines, which finds none, must
+        # not fail the step before it writes the build summary.
         for shell in self.SHELLS:
             with self.subTest(shell=" ".join(shell)):
                 result, summary = self.summarize(self.CUT_REPORT, shell)
@@ -1796,6 +1796,91 @@ class TsanWorkflowTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stdout + result.stderr)
                 self.assertIn("Reports: 0\n", summary)
                 self.assertTrue(summary.endswith("```\nno build summary\n```\n"), summary)
+
+
+class NamedModuleTestsTest(unittest.TestCase):
+    """The files in a named module's folder (scripts/named_modules.py) run in
+    the module's own test build, never in fx's: Zig takes a file
+    into one module only, so src/unit_test_files.zig must leave them out,
+    and the outside proof must find each one reached from the door."""
+
+    DOOR = 'pub const codec = @import("codec.zig");\n\ntest {\n    _ = @import("codec.zig");\n}\n'
+
+    def tree(self, root: pathlib.Path, door: str | None) -> pathlib.Path:
+        src = fake_src(root, {"core/one/file": 2, "protocol/codec": 3})
+        if door is not None:
+            (src / "protocol" / "protocol.zig").write_text(door, encoding="utf-8")
+        return src
+
+    def test_a_file_in_a_named_modules_folder_leaves_fx_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self.tree(pathlib.Path(tmp), self.DOOR)
+            self.assertEqual(["core/one/file"], sorted(shards.test_names(src)))
+            self.assertNotIn("protocol/", shards.imports_text(shards.test_files(src)))
+            self.assertEqual({"protocol/codec": "the protocol module's own tests in zig build test"}, shards.module_tests(src))
+
+    def test_without_its_door_the_folder_is_no_module(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self.tree(pathlib.Path(tmp), None)
+            self.assertEqual(["core/one/file", "protocol/codec"], sorted(shards.test_names(src)))
+            self.assertEqual({}, shards.module_tests(src))
+
+    def test_a_module_file_its_door_does_not_reach_fails_the_outside_proof(self) -> None:
+        for door, found in (
+            (self.DOOR, []),
+            ("test {}\n", ["OUTSIDE_FX_TESTS[src/protocol/codec.zig] is not reachable from protocol/protocol.zig in \"the protocol module's own tests in zig build test\""]),
+        ):
+            with self.subTest(door=door), tempfile.TemporaryDirectory() as tmp:
+                src = self.tree(pathlib.Path(tmp), door)
+                self.assertEqual(found, shards.outside_problems(shards.module_tests(src), src=src))
+
+    def test_a_module_file_the_doors_test_block_does_not_import_fails_check(self) -> None:
+        # An export alone reaches the file, but
+        # the module's test build then runs none of its tests.
+        missing = "src/protocol/codec.zig has named tests, but the `test {` block of src/protocol/protocol.zig does not import it"
+        for door, found in (
+            (self.DOOR, []),
+            ('pub const codec = @import("codec.zig");\n\ntest {}\n', [missing]),
+            ('pub const codec = @import("codec.zig");\n\ntest {\n    _ = codec;\n}\n', [missing]),
+            ('pub const codec = @import("codec.zig");\n', [missing]),
+            ('// _ = @import("codec.zig");\ntest {\n}\n', [missing]),
+        ):
+            with self.subTest(door=door), tempfile.TemporaryDirectory() as tmp:
+                src = self.tree(pathlib.Path(tmp), door)
+                problems = shards.module_door_problems(src)
+                self.assertEqual(len(found), len(problems), problems)
+                for needle, problem in zip(found, problems):
+                    self.assertIn(needle, problem)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self.tree(pathlib.Path(tmp), 'test {\n    _ = @import("wire/inner.zig");\n    _ = @import("codec.zig");\n}\n')
+            (src / "protocol" / "wire").mkdir()
+            (src / "protocol" / "wire" / "inner.zig").write_text('test "inner" {}\n', encoding="utf-8")
+            self.assertEqual([], shards.module_door_problems(src))
+        self.assertEqual([], shards.module_door_problems())
+
+    def test_check_runs_the_door_proof(self) -> None:
+        with mock.patch.object(shards, "module_door_problems", return_value=["planted door problem"]), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(1, shards.run(["unit_test_shards", "check", "3"]))
+        self.assertIn("planted door problem", err.getvalue())
+
+    def test_the_outside_proof_takes_the_module_files_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(shards.OUTSIDE_FX_TESTS, clear=True):
+            src = self.tree(pathlib.Path(tmp), "test {}\n")
+            found = shards.outside_problems(src=src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("src/protocol/codec.zig] is not reachable from protocol/protocol.zig", found[0])
+
+    def test_a_module_without_a_test_build_fails_the_outside_proof(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(shards.TEST_STEP_BUILDS, clear=True):
+            src = self.tree(pathlib.Path(tmp), self.DOOR)
+            found = shards.outside_problems(shards.module_tests(src), src=src, build_zig_text=zig_text.read(REPO_ROOT / "build.zig"))
+            self.assertEqual(["OUTSIDE_FX_TESTS[src/protocol/codec.zig] names 'no build: none in TEST_STEP_BUILDS has the root protocol/protocol.zig', which is not a test_step build"], found)
+
+    def test_the_real_protocol_files_are_proved_in_the_protocol_build(self) -> None:
+        tests = shards.module_tests()
+        self.assertEqual("the protocol module's own tests in zig build test", tests.get("protocol/spec/schemas"))
+        self.assertTrue(all(namespace.startswith("protocol/") for namespace in tests), tests)
+        self.assertFalse(set(tests) & set(shards.test_names()))
 
 
 if __name__ == "__main__":

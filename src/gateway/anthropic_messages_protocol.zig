@@ -9,6 +9,7 @@ const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
+const error_codes = @import("error_codes.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
@@ -1016,18 +1017,14 @@ fn error_type(root: std.json.ObjectMap) ?[]const u8 {
 /// The kind each error type gets when the server sends it as an HTTP status
 /// instead, so recovery treats both the same way.
 fn failure_kind(name: []const u8) stream_provider.FailureKind {
-    const kinds = [_]struct { []const u8, stream_provider.FailureKind }{
-        .{ "invalid_request_error", .invalid_request },
-        .{ "authentication_error", .unauthorized },
-        .{ "permission_error", .forbidden },
-        .{ "request_too_large", .request_too_large },
-        .{ "rate_limit_error", .rate_limited },
-        .{ "api_error", .server_error },
-        .{ "overloaded_error", .server_error },
-        .{ "timeout_error", .gateway_timeout },
-    };
-    for (kinds) |entry| if (std.mem.eql(u8, entry[0], name)) return entry[1];
-    return .provider_error;
+    return error_codes.kindOf(name) orelse .provider_error;
+}
+
+test "an Anthropic error type reads as the same failure as other providers' codes" {
+    try std.testing.expectEqual(stream_provider.FailureKind.server_error, failure_kind("api_error"));
+    try std.testing.expectEqual(stream_provider.FailureKind.rate_limited, failure_kind("rate_limit_exceeded"));
+    try std.testing.expectEqual(stream_provider.FailureKind.quota_exhausted, failure_kind("insufficient_quota"));
+    try std.testing.expectEqual(stream_provider.FailureKind.provider_error, failure_kind("something_new"));
 }
 
 fn object(value: std.json.Value) Error!std.json.ObjectMap {

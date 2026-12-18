@@ -363,7 +363,7 @@ test "install_skill owner reports status when an unsafe root cannot be installed
     try expectContains(output, "No matching skills were installed into fx from");
 }
 
-test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM" {
+test "decode returns OutOfMemory instead of invalid JSON on parse OOM" {
     const alloc = testing_allocator.no_resize;
     const FailOnce = struct {
         backing: Allocator,

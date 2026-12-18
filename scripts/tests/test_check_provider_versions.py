@@ -270,8 +270,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("check-version", re.findall(r"[A-Za-z0-9_-]+", needs.group(1)))
 
     def test_a_deeper_copy_of_the_pin_step_name_is_not_the_step(self) -> None:
-        # The deep review of #6054: a deeper copy of the name line before
-        # `id: check`, as in a block scalar, stood for the step's place.
+        # A deeper copy of the name line before `id: check`, as in a block
+        # scalar, does not stand for the step's place.
         check_version = workflow_job(self.workflow, "check-version")
         decoy = check_version.replace(self.CHECK_STEP_NAME, self.DOC_STEP + "    " + self.STEP_NAME + self.CHECK_STEP_NAME, 1)
         self.assertNotEqual(check_version, decoy)

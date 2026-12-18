@@ -1225,7 +1225,7 @@ fn hashNamed(parent: std.Io.Dir, name: []const u8) ![64]u8 {
 
 const testing = std.testing;
 
-test "FXC-2736: hashNamed hashes a regular file through the regular-file helper" {
+test "hashNamed hashes a regular file through the regular-file helper" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "plain", .data = "abc" });
@@ -1234,7 +1234,7 @@ test "FXC-2736: hashNamed hashes a regular file through the regular-file helper"
     try testing.expectEqualStrings(&expected, &got);
 }
 
-test "FXC-2736: hashNamed refuses a FIFO at once, and its open never waits for a writer" {
+test "hashNamed refuses a FIFO at once, and its open never waits for a writer" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1253,7 +1253,7 @@ test "FXC-2736: hashNamed refuses a FIFO at once, and its open never waits for a
     try testing.expectError(error.DurablePathUnsafe, hashed);
 }
 
-test "FXC-2597: hashNamed hashes a file at each read chunk edge" {
+test "hashNamed hashes a file at each read chunk edge" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const data = try testing.allocator.alloc(u8, io_buffer_bytes + 1);

@@ -553,7 +553,7 @@ test "turn token progress discards a definitely unsent request" {
     }, accumulator.tokenProgress());
 }
 
-test "FXC-2434: formatCompletedToolNamesCompact returns OutOfMemory on allocation failure" {
+test "formatCompletedToolNamesCompact returns OutOfMemory on allocation failure" {
     const names = [_][]u8{ @constCast("read_file"), @constCast("shell") };
     const Sweep = struct {
         fn run(alloc: Allocator, items: []const []u8) !void {
@@ -568,7 +568,7 @@ test "FXC-2434: formatCompletedToolNamesCompact returns OutOfMemory on allocatio
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{names[0..]});
 }
 
-test "FXC-2434: formatHistoryTurnKinds returns OutOfMemory on allocation failure" {
+test "formatHistoryTurnKinds returns OutOfMemory on allocation failure" {
     const turns = [_]HistoryTurn{
         .{ .compacted_summary = .{ .summary = @constCast("earlier work"), .removed_turn_count = 1, .compaction_count = 1 } },
         .{ .compacted_summary = .{ .summary = @constCast("later work"), .removed_turn_count = 2, .compaction_count = 2 } },
@@ -586,7 +586,7 @@ test "FXC-2434: formatHistoryTurnKinds returns OutOfMemory on allocation failure
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{turns[0..]});
 }
 
-test "FXC-2434: formatMessageRoles returns OutOfMemory on allocation failure" {
+test "formatMessageRoles returns OutOfMemory on allocation failure" {
     const messages = [_]ChatMessage{ .{ .role = .user }, .{ .role = .assistant } };
     const Sweep = struct {
         fn run(alloc: Allocator, items: []const ChatMessage) !void {

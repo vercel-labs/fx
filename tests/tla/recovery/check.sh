@@ -383,5 +383,7 @@ ModelRecovery model-recovery-mutation-double-send OneSendPerPick -deadlock
 ModelRecovery model-recovery-mutation-new-turn SameTurnNoExtraTurn -deadlock
 ModelRecovery model-recovery-mutation-subagent-blocked SubagentPreserved -deadlock
 ModelRecovery model-recovery-witness-progress NoFullProgress -deadlock
+ModelRecovery model-recovery-mutation-drops-early-pick NoStrandedPick -deadlock
+ModelRecovery model-recovery-witness-early-claim NoEarlyClaimSent -deadlock
 ModelRecovery model-recovery-simulate simulate -deadlock -simulate num=20000 -depth 20 -seed 1
 EOF

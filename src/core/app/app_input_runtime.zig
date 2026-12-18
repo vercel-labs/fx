@@ -984,7 +984,7 @@ pub fn Runtime(comptime App: type) type {
         /// Ends a late drop at the end of the delivery that carried its
         /// paste's end marker: every byte in that delivery came with the
         /// paste, and only a later delivery holds the person's key
-        /// (`paste_framing.LateRest`, vercel-labs/fx/164). A sequence the
+        /// (`paste_framing.LateRest`). A sequence the
         /// delivery cut short may be the start marker of the paste's next
         /// block, so the drop waits until it finishes or its timeout ends it
         /// and its event routes (`routeQuietTerminalAction`). It waits as
@@ -1002,7 +1002,7 @@ pub fn Runtime(comptime App: type) type {
         /// end it: a paste that stalled over the composer may pause again
         /// in its next block after an approval opens, and a digit it sends
         /// late would approve
-        /// (`paste_framing.LateRest.holdNextBlockForDecision`, vercel-labs/fx/224).
+        /// (`paste_framing.LateRest.holdNextBlockForDecision`).
         /// It says so, since the keys it drops look like the person's.
         fn holdLatePasteForDecision(app: *App, agent: *AppAgent) !void {
             if (!app.input_runtime.late_paste.inNextBlock()) return;
@@ -1091,8 +1091,7 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.late_paste.begin(owner, now);
             // A menu that borrows the composer for its search acts on Enter,
             // as `/settings` sets the permission mode: the paste's rest holds
-            // every key until its end marker, as a decision's does
-            // (vercel-labs/fx#6281 review B3).
+            // every key until its end marker, as a decision's does.
             const holds_to_end = owner == .composer and paste_rt.composerBorrowedAsQuery(app);
             if (holds_to_end) app.input_runtime.late_paste.holdToEndMarker();
             app.terminal_input_runtime.resetEscapeDecoder();
@@ -1295,8 +1294,7 @@ pub fn Runtime(comptime App: type) type {
         /// the next read may finish it: an arrow key's tail then stays an
         /// arrow key, not Esc and text. A late drop that waited for the
         /// sequence at its delivery's end ends only after its event routes,
-        /// so a decision's hold still covers an Esc in that delivery
-        /// (vercel-labs/fx/181).
+        /// so a decision's hold still covers an Esc in that delivery.
         pub fn routeQuietTerminalAction(
             app: *App,
             now: i64,
@@ -1959,14 +1957,18 @@ pub fn Runtime(comptime App: type) type {
             // The sign-in picker or the fork menu over a menu that holds the
             // composer, which an edit closes.
             const covers_menu = composer_menus.keyMenu(app, agent) == null and composer_menus.active(app, agent) != null;
+            // Ctrl+D is no edit on the sign-in picker: the picker steps back
+            // one stage (`ctrlDSurface`) and closes nothing under it.
+            const sign_in_takes_ctrl_d = byte == ctrl_d_byte and composer_menus.signInOnTop(app, agent);
             if (!prompt_holds_keys and
+                !sign_in_takes_ctrl_d and
                 isComposerEditingByte(byte, raw.composer_shortcut) and
                 !activeCatalogMenuOwnsByte(app, agent, byte) and
                 dismissActiveMenusForComposerEdit(app, agent))
             {
                 app.shell.render_requests.request(.footer);
-                // Ctrl+D closed the surface on top, and goes no further: the
-                // menu under it would close too, or fx exit and drop the
+                // Ctrl+D closed the fork menu on top, and goes no further:
+                // the menu under it would close too, or fx exit and drop the
                 // draft the menu set aside (R3.8).
                 if (byte == ctrl_d_byte and covers_menu) return;
             }
@@ -2515,11 +2517,6 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
-        fn presentedSubagentApproval(app: *const App) bool {
-            _ = app;
-            return false;
-        }
-
         fn approvalOwnsCurrentSurface(_: *const App, agent: *const AppAgent) bool {
             return agent.approval_prompt.isActive();
         }
@@ -2879,16 +2876,61 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// What Ctrl+C did in a menu that holds the composer.
+        /// What Ctrl+C did on the surface on top of the footer's menu block.
         const MenuCtrlC = enum {
-            /// The menu closed, so the press is not the first of an exit pair
-            /// and it ends one armed before the menu opened.
+            /// The surface closed or stepped back, so the press is not the
+            /// first of an exit pair and it ends one armed before it opened.
             closed,
             /// `/usage` used up the press itself (`exitUsageMenuIfActive`).
             used,
             /// The press goes on to the exit rules.
             passed,
         };
+
+        /// Ctrl+C on `surface`, the one on top of the footer's menu block,
+        /// which takes the keys. Every surface answers here, so one added to
+        /// `composer_menu.Surface` without an answer fails to compile: a
+        /// surface lets the press reach a running turn behind it only when
+        /// its answer says so.
+        fn ctrlCSurface(app: *App, agent: *AppAgent, surface: composer_menu.Surface) MenuCtrlC {
+            return switch (surface) {
+                .sign_in => if (stepBackSignInPicker(app, agent)) .closed else .passed,
+                // By design Ctrl+C passes on to the exit rules here
+                // (`routeForkQuestionByte`); a separate decision may change it.
+                .fork_question, .fork => .passed,
+                inline .agents, .settings, .mcp, .monitors, .help, .sessions, .model, .effort, .usage, .skills => |menu_surface| ctrlCComposerMenu(app, agent, comptime menu_surface.composerMenu().?),
+            };
+        }
+
+        /// Ctrl+D on `surface`, as `ctrlCSurface` answers Ctrl+C. True when
+        /// the surface took the key, so it neither edits the draft nor exits.
+        fn ctrlDSurface(app: *App, agent: *AppAgent, surface: composer_menu.Surface) bool {
+            return switch (surface) {
+                .sign_in => stepBackSignInPicker(app, agent),
+                // By design Ctrl+D passes on here: the question drops it
+                // first (`routeForkQuestionByte`), and as an edit it closes the
+                // list first (`dismissActiveMenusForComposerEdit`). A separate
+                // decision may change that.
+                .fork_question, .fork => false,
+                inline .agents, .settings, .mcp, .monitors, .help, .sessions, .model, .effort, .usage, .skills => |menu_surface| ctrlDComposerMenu(app, agent, comptime menu_surface.composerMenu().?),
+            };
+        }
+
+        /// Ctrl+C and Ctrl+D on the sign-in picker step it back one stage, in
+        /// every stage, and go no further: a turn under it runs on, even a
+        /// request that waits for this sign-in. That request goes on after
+        /// the sign-in, on Enter, or at its timed retry, and one more Ctrl+C
+        /// on the composer or one Esc ends it; Esc on the picker ends it at
+        /// once (`resolveEscape`). The keys act for the agent the sign-in is
+        /// for, such as the subagent a wait card opened it for, not for the
+        /// turn on screen. Pinned by the tests "Ctrl+C never stops a request
+        /// that waits for its own sign-in: ..." in
+        /// `tests/e2e/tui-auth-source-selection.test.ts`.
+        fn stepBackSignInPicker(app: *App, agent: *AppAgent) bool {
+            if (!popOrCloseAuthPicker(app, signInAgent(app, agent))) return false;
+            app.shell.render_requests.request(.footer);
+            return true;
+        }
 
         /// Ctrl+C in `menu` closes it and drops its search, as Esc does,
         /// instead of arming or starting the exit. `/usage` clears a typed
@@ -2960,7 +3002,7 @@ pub fn Runtime(comptime App: type) type {
                 disarmCtrlCExit(app, "menu_closed");
                 return;
             }
-            if (composer_menus.keyMenu(app, agent)) |menu| switch (ctrlCComposerMenu(app, agent, menu)) {
+            if (composer_menus.top(app, agent)) |surface| switch (ctrlCSurface(app, agent, surface)) {
                 .closed => {
                     disarmCtrlCExit(app, "menu_closed");
                     return;
@@ -2989,7 +3031,7 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("input", "ctrl_c_exit_hint_armed", .{});
 
             if (interrupt_rt.hasActiveOperation(app, agent)) {
-                try interrupt_rt.cancelActiveOperation(app, agent);
+                try interrupt_rt.cancelActiveOperation(app, agent, .{ .key = .ctrl_c });
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -3060,8 +3102,8 @@ pub fn Runtime(comptime App: type) type {
 
         fn handleSemanticCtrlD(app: *App, agent: *AppAgent, max_input_len: usize) !void {
             if (exitModelPickerShortcutIfActive(app, agent, "ctrl_d")) return;
-            if (composer_menus.keyMenu(app, agent)) |menu| {
-                if (ctrlDComposerMenu(app, agent, menu)) return;
+            if (composer_menus.top(app, agent)) |surface| {
+                if (ctrlDSurface(app, agent, surface)) return;
             }
             if (app.input_runtime.edit_state.input.items.len > 0) {
                 try routeComposerShortcutAction(app, agent, .delete_forward, max_input_len);
@@ -3567,7 +3609,7 @@ pub fn Runtime(comptime App: type) type {
             if (!agent.session_persistence.fork_menu.asking()) return false;
             // The question is a decision, so a paste over it can stall and
             // send an Esc byte of its own. While that paste is open, Esc only
-            // closes the question and never forks (vercel-labs/fx/181).
+            // closes the question and never forks.
             if (app.input_runtime.late_paste.holdsDecisionPaste()) {
                 debug_trace.logf("input", "fork question closed reason=decision_paste_open", .{});
                 return cancelForkMenu(app, agent);
@@ -3820,13 +3862,6 @@ pub fn Runtime(comptime App: type) type {
             if (!app.skills.menu.origin.isMention()) return;
             app.skills.closeMenu();
             app.shell.render_requests.request(.footer);
-        }
-
-        fn closeSkillsMenu(app: *App) bool {
-            if (comptime !@hasField(App, "skills")) return false;
-            if (!app.skills.menu.active) return false;
-            app.skills.closeMenu();
-            return true;
         }
 
         /// Opens the model picker on the cached catalog and revalidates it in
@@ -4961,8 +4996,7 @@ pub fn Runtime(comptime App: type) type {
                 .usage => try cycleUsageMenuPeriod(app, delta),
                 .skills => cycleSkillsMenuSource(app, delta),
                 .sessions => try toggleSessionPickerScopeIfActive(app, agent),
-                .effort, .mcp => return .ignored,
-                .monitors => return if (app_monitor_runtime.Runtime(App).cycleMenuTab(app, delta)) .changed else .ignored,
+                .effort, .mcp, .monitors => return .ignored,
             };
             return if (changed) .changed else .passed;
         }
@@ -5247,7 +5281,7 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime @hasField(App, "auth")) {
                         if (app.auth.pickerView().active) app.auth.closePicker(app.alloc);
                     }
-                    try interrupt_rt.cancelActiveOperation(app, agent);
+                    try interrupt_rt.cancelActiveOperation(app, agent, .{ .key = .esc });
                     _ = disarmEscapeClear(app);
                     _ = disarmEscapeInterrupt(app, "recovery_need_user");
                     app.shell.render_requests.request(.footer);
@@ -5255,13 +5289,17 @@ pub fn Runtime(comptime App: type) type {
                 }
                 // Interrupting active work requires a confirming second Esc
                 // within the gesture window. The first press only arms.
+                const first_esc_ms = app.input_runtime.gestures.escapeInterruptArmedAt();
                 const transition = gesture_state.pressEscapeInterrupt(
                     app.input_runtime.gestures,
                     now,
                 );
                 app.input_runtime.gestures = transition.next;
                 if (transition.result == .activated) {
-                    try interrupt_rt.cancelActiveOperation(app, agent);
+                    try interrupt_rt.cancelActiveOperation(app, agent, .{
+                        .key = .esc_esc,
+                        .esc_gap_ms = if (first_esc_ms) |first| std.math.cast(u32, now - first) else null,
+                    });
                 } else {
                     debug_trace.logf(
                         "input",
@@ -5640,10 +5678,6 @@ const FakeApprovalCancelApp = struct {
         self.agent().pending_images.clearRetainingCapacity();
     }
 
-    fn ensureTrailingBlankRow(self: *FakeApprovalCancelApp) !void {
-        try self.transcript.appendSlice(self.alloc, "\n\n");
-    }
-
     fn writeTranscript(self: *FakeApprovalCancelApp, content: []const u8, redraw: bool) !void {
         _ = redraw;
         try self.transcript.appendSlice(self.alloc, content);
@@ -5728,45 +5762,8 @@ const RoutingSubagents = struct {
         return self.active;
     }
 
-    fn mainApprovalPresented(self: *const RoutingSubagents) bool {
-        return self.main_approval_presented;
-    }
-
     fn count(_: *const RoutingSubagents) usize {
         return 0;
-    }
-
-    fn panelText(_: *RoutingSubagents, alloc: std.mem.Allocator, _: u16, _: u16, _: transcript_runtime.Styles) ![]u8 {
-        return alloc.dupe(u8, "");
-    }
-
-    fn managerPasteActive(self: *const RoutingSubagents) bool {
-        return self.active and self.manager_paste.paste.active();
-    }
-
-    fn beginManagerPaste(self: *RoutingSubagents) void {
-        self.manager_paste.paste.begin(.decision_prompt, std.math.maxInt(usize));
-    }
-
-    fn consumeManagerPasteByte(
-        self: *RoutingSubagents,
-        alloc: std.mem.Allocator,
-        byte: u8,
-    ) !bool {
-        if (!self.managerPasteActive()) return false;
-        try self.manager_paste.paste.consumeByte(alloc, byte);
-        return true;
-    }
-
-    fn settleManagerPasteDeliveryEpoch(
-        self: *RoutingSubagents,
-        _: std.mem.Allocator,
-    ) bool {
-        switch (self.manager_paste.paste.settleDeliveryEpoch()) {
-            .none => return false,
-            .finish => self.manager_paste.paste.resetWithTrace(.decision_prompt_active),
-        }
-        return true;
     }
 };
 
@@ -6117,6 +6114,9 @@ const RoutingFakeApp = struct {
     selected_auth_action: ?auth_runtime.AcquisitionAction = null,
     selected_auth_team: ?usize = null,
     prompt_retry_after_auth: bool = false,
+    /// Stands for a sign-in a view opened for a subagent's wait, which
+    /// shows over any turn (`App.signInShowsForSubagent`).
+    sign_in_shows_for_subagent: bool = false,
     upgrade_apply_count: usize = 0,
     upgrade_denied_count: usize = 0,
     suspend_count: usize = 0,
@@ -6257,6 +6257,10 @@ const RoutingFakeApp = struct {
 
     pub fn cancelPromptRetryAfterAuth(self: *RoutingFakeApp, _: anytype) void {
         self.prompt_retry_after_auth = false;
+    }
+
+    pub fn signInShowsForSubagent(self: *const RoutingFakeApp) bool {
+        return self.sign_in_shows_for_subagent;
     }
 
     fn suspendToJobControl(self: *RoutingFakeApp) !void {
@@ -6520,10 +6524,6 @@ const RoutingFakeApp = struct {
         const depth = self.shell.transcriptPresentationDepth().transition(event);
         _ = try self.shell.setTranscriptPresentationDepth(self.alloc, depth);
         return depth;
-    }
-
-    fn writeSubagentSnapshot(self: *RoutingFakeApp) !void {
-        self.subagents.toggle_view_calls += 1;
     }
 
     pub fn admitPendingApprovalResize(self: *RoutingFakeApp) bool {
@@ -7052,6 +7052,112 @@ test "every composer menu answers every key and closes" {
     }
 }
 
+/// Opens `stage` of the sign-in picker as the app reaches it. A stage
+/// added to `auth_runtime.PickerStage` without a way here fails to compile.
+fn openRoutingPickerStage(app: *RoutingFakeApp, stage: auth_runtime.PickerStage) !void {
+    const alloc = app.alloc;
+    app.auth.source_inventory = auth_runtime.SourceSet.initMany(&.{ .ai_gateway_api_key, .fx_login });
+    switch (stage) {
+        .root => app.auth.openPicker(alloc),
+        .connections => {
+            app.auth.openPicker(alloc);
+            try std.testing.expect(app.auth.takePickerChoice(alloc) == null);
+        },
+        .provider => app.auth.openProviderPicker(alloc, .codex),
+        .sign_in => try enterPendingTestSignIn(app, alloc, false),
+        .api_key => app.auth.openApiKeyPicker(alloc),
+        .change_team => {
+            app.auth.openPicker(alloc);
+            var teams: @import("../auth/login_flow.zig").TeamSelection = .{};
+            defer teams.deinit(alloc);
+            app.auth.openTeamPicker(alloc, &teams);
+        },
+        .switch_credential => {
+            app.auth.openPicker(alloc);
+            app.auth.openSwitchCredentialPicker(alloc);
+        },
+    }
+    try std.testing.expectEqual(stage, app.auth.pickerView().stage);
+}
+
+/// Where Esc takes the sign-in picker from `stage`, as
+/// `openRoutingPickerStage` opens it: null when it closes.
+fn routingPickerStageBack(stage: auth_runtime.PickerStage) ?auth_runtime.PickerStage {
+    return switch (stage) {
+        .root, .sign_in, .api_key => null,
+        .connections, .provider, .change_team, .switch_credential => .root,
+    };
+}
+
+test "Ctrl+C and Ctrl+D on whatever the footer's menu block shows over a running turn close it or step it back, and the turn runs on" {
+    const alloc = std.testing.allocator;
+    for ([_]u8{ 3, ctrl_d_byte }) |key| {
+        for (std.enums.values(composer_menu.Surface)) |surface| {
+            // The agent list takes every key ahead of the rest
+            // (`routeAgentsMenuInput`), and RoutingFakeApp has no agent list
+            // runtime. The test "Ctrl+C and Ctrl+D on a subagent's team list
+            // over main's running turn step it back, and the agent list goes
+            // back, and main's turn runs on" in `src/main.zig` walks it.
+            if (surface == .agents) continue;
+            // By design Ctrl+C passes `/fork`'s question and list on to the
+            // exit rules (`routeForkQuestionByte`, and the test "app_input_runtime
+            // Ctrl+C under /fork's question over a key field arms the exit or
+            // stops the turn, ..."). A separate decision may change that.
+            if (surface == .fork_question or surface == .fork) continue;
+            const stages: []const auth_runtime.PickerStage = if (surface == .sign_in)
+                std.enums.values(auth_runtime.PickerStage)
+            else
+                &.{.root};
+            for (stages) |stage| {
+                var app = try RoutingFakeApp.init(alloc);
+                defer app.deinit();
+                errdefer std.debug.print("key=0x{x} surface={t} stage={t} turn_cancel_requested={} exit_armed={} picker_open={} picker_stage={t}\n", .{
+                    key,
+                    surface,
+                    stage,
+                    app.agent().worker.cancel_requested,
+                    app.input_runtime.gestures.ctrlCExitArmed(),
+                    app.auth.pickerView().active,
+                    app.auth.pickerView().stage,
+                });
+                app.agent().stream.active = true;
+                switch (surface) {
+                    .sign_in => {
+                        // A sign-in a view opened for a subagent's wait
+                        // shows over the running turn.
+                        app.sign_in_shows_for_subagent = true;
+                        app.prompt_retry_after_auth = true;
+                        try openRoutingPickerStage(&app, stage);
+                        try std.testing.expect(composer_menu.Menus(RoutingFakeApp).signInPlace(&app, app.agent()) != .hidden);
+                    },
+                    .agents, .fork_question, .fork => unreachable,
+                    else => try openRoutingComposerMenu(&app, surface.composerMenu().?),
+                }
+                if (surface != .sign_in) try std.testing.expectEqual(@as(?composer_menu.Surface, surface), composer_menu.Menus(RoutingFakeApp).top(&app, app.agent()));
+
+                try feedRoutingBytes(&app, &.{key});
+
+                // The key never reaches the turn, and is no exit press.
+                try std.testing.expect(!app.agent().worker.cancel_requested);
+                try std.testing.expect(app.agent().stream.active);
+                try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+                try std.testing.expect(!app.should_exit);
+                switch (surface) {
+                    // The picker steps back, as Esc does there, for the
+                    // agent the sign-in is for.
+                    .sign_in => {
+                        const back = routingPickerStageBack(stage);
+                        try std.testing.expectEqual(back != null, app.auth.pickerView().active);
+                        if (back) |back_stage| try std.testing.expectEqual(back_stage, app.auth.pickerView().stage);
+                        try std.testing.expect(!app.prompt_retry_after_auth);
+                    },
+                    else => try std.testing.expect(!routingSurfaceOpen(&app, surface)),
+                }
+            }
+        }
+    }
+}
+
 test "short monitor: detail consumes unhandled typing while list accepts search input and Ctrl+C restores original draft" {
     const alloc = std.testing.allocator;
     const Menus = composer_menu.Menus(RoutingFakeApp);
@@ -7204,22 +7310,14 @@ test "the sign-in picker the footer draws over a surface takes every key, and th
                     try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
                     try std.testing.expect(app.permission_engine.mode != .auto);
                 },
-                // The picker's choices take no Ctrl+C: it arms the exit, as
-                // over the picker alone.
-                .ctrl_c => {
-                    try feedRoutingBytes(&app, "\x03");
-                    try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
-                    try std.testing.expect(app.auth.pickerView().active);
-                },
-                // Ctrl+D is an edit, which closes the picker as over the
-                // composer, and on the empty composer it exits fx, unless a
-                // menu under the picker holds the composer and the draft it
-                // may have set aside: then closing the picker is all it does.
-                .ctrl_d => {
-                    try feedRoutingBytes(&app, "\x04");
+                // Ctrl+C and Ctrl+D step the picker back, as Esc does, and
+                // go no further: the exit is not armed, fx does not exit, and
+                // the surface under the picker stays.
+                .ctrl_c, .ctrl_d => {
+                    try feedRoutingBytes(&app, if (key == .ctrl_c) "\x03" else "\x04");
                     try std.testing.expect(!app.auth.pickerView().active);
-                    try std.testing.expectEqual(!menu_holds_composer, app.should_exit);
-                    if (surface == .fork) continue;
+                    try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+                    try std.testing.expect(!app.should_exit);
                 },
                 // An edit closes the picker, as over the composer, and the
                 // text is the search of the menu under it.
@@ -7252,7 +7350,7 @@ test "the sign-in picker the footer draws over a surface takes every key, and th
     }
 }
 
-test "Ctrl+C on the sign-in picker over a menu arms the exit and keeps the menu's search, the draft it set aside, and the draft's image" {
+test "Ctrl+C on the sign-in picker over a menu closes the picker only, and keeps the menu's search, the draft it set aside, the draft's image, and the turn" {
     const alloc = std.testing.allocator;
     for ([_]ComposerMenu{ .help, .effort, .usage }) |menu| {
         // Idle, and in a turn that waits for this sign-in.
@@ -7285,8 +7383,12 @@ test "Ctrl+C on the sign-in picker over a menu arms the exit and keeps the menu'
 
             try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
 
-            try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+            try std.testing.expect(!app.auth.pickerView().active);
+            try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
             try std.testing.expect(!app.should_exit);
+            // A turn that waits for this sign-in goes on waiting.
+            try std.testing.expect(!app.agent().worker.cancel_requested);
+            try std.testing.expectEqual(turn_waits, app.agent().stream.active);
             try std.testing.expect(routingComposerMenuActive(&app, menu));
             try std.testing.expectEqualStrings(search, app.input_runtime.edit_state.input.items);
             try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
@@ -12588,7 +12690,7 @@ test "app_input_runtime usage dashboard accepts search typing, refreshes on ctrl
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
-test "FXC-1930: one Esc closes /usage with a typed query, clears the query, and gives back the stashed draft" {
+test "one Esc closes /usage with a typed query, clears the query, and gives back the stashed draft" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -12606,7 +12708,7 @@ test "FXC-1930: one Esc closes /usage with a typed query, clears the query, and 
     try std.testing.expect(app.input_runtime.usage_draft == null);
 }
 
-test "FXC-1930: Esc on a /usage detail with a query goes back to the filtered table, and the next Esc closes" {
+test "Esc on a /usage detail with a query goes back to the filtered table, and the next Esc closes" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -12869,7 +12971,7 @@ test "B1829 T4: Ctrl+C under /usage with search and pasted block clears pasted_b
     try std.testing.expectEqualStrings("keep my prompt", app.input_runtime.usage_draft.?.edit.input.items);
 }
 
-test "FXC-2023 T3: Left arrow under borrowed composer moves cursor instead of stepping back provider or model picker" {
+test "Left arrow under borrowed composer moves cursor instead of stepping back provider or model picker" {
     const alloc = std.testing.allocator;
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -12898,7 +13000,7 @@ test "FXC-2023 T3: Left arrow under borrowed composer moves cursor instead of st
     }
 }
 
-test "FXC-2023 T4: Right arrow under /mcp menu moves cursor without inserting inline slash completion" {
+test "Right arrow under /mcp menu moves cursor without inserting inline slash completion" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -12914,7 +13016,7 @@ test "FXC-2023 T4: Right arrow under /mcp menu moves cursor without inserting in
     try std.testing.expect(app.mcp.hostMenuActive());
 }
 
-test "FXC-2079 T1: Tab under /mcp menu keeps filter text without running inline completions" {
+test "Tab under /mcp menu keeps filter text without running inline completions" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -12928,7 +13030,7 @@ test "FXC-2079 T1: Tab under /mcp menu keeps filter text without running inline 
     try std.testing.expect(app.mcp.hostMenuActive());
 }
 
-test "FXC-2079 T2: insert_newline under /mcp menu stays a no-op like other catalog menus" {
+test "insert_newline under /mcp menu stays a no-op like other catalog menus" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -12940,7 +13042,7 @@ test "FXC-2079 T2: insert_newline under /mcp menu stays a no-op like other catal
     try std.testing.expect(app.mcp.hostMenuActive());
 }
 
-test "FXC-2121: insert_newline under /help and /settings menus leaves filter text unchanged" {
+test "insert_newline under /help and /settings menus leaves filter text unchanged" {
     const alloc = std.testing.allocator;
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -12964,7 +13066,7 @@ test "FXC-2121: insert_newline under /help and /settings menus leaves filter tex
     }
 }
 
-test "FXC-2079 T3: open_all_sessions under /mcp menu stays a no-op like other catalog menus" {
+test "open_all_sessions under /mcp menu stays a no-op like other catalog menus" {
     const alloc = std.testing.allocator;
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -15318,7 +15420,7 @@ test "the control keys /fork's question drops still reach the sign-in picker alo
     }
 }
 
-test "FXC-2133: fork question ignores Ctrl+D, Tab, Ctrl+K, Ctrl+J, and Shift/Alt+Enter" {
+test "fork question ignores Ctrl+D, Tab, Ctrl+K, Ctrl+J, and Shift/Alt+Enter" {
     const alloc = std.testing.allocator;
     const setupQuestion = struct {
         fn init(a: std.mem.Allocator) !RoutingFakeApp {
@@ -15388,7 +15490,7 @@ test "FXC-2133: fork question ignores Ctrl+D, Tab, Ctrl+K, Ctrl+J, and Shift/Alt
     }
 }
 
-test "FXC-2133: wait card blocks Shift+Tab, Super+R, Ctrl+P, Ctrl+T, and Shift/Alt+Enter" {
+test "wait card blocks Shift+Tab, Super+R, Ctrl+P, Ctrl+T, and Shift/Alt+Enter" {
     const alloc = std.testing.allocator;
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -15430,7 +15532,7 @@ test "FXC-2133: wait card blocks Shift+Tab, Super+R, Ctrl+P, Ctrl+T, and Shift/A
     }
 }
 
-test "FXC-2133: waitCardHoldsKeys yields to agent list and empty-draft Ctrl+D behind wait card does not quit" {
+test "waitCardHoldsKeys yields to agent list and empty-draft Ctrl+D behind wait card does not quit" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -15465,7 +15567,7 @@ test "FXC-2133: waitCardHoldsKeys yields to agent list and empty-draft Ctrl+D be
     try std.testing.expectEqual(false, Runtime(AgentsMenuWaitCardApp).waitCardHoldsKeys(&card_app, &card_app.main_agent));
 }
 
-test "FXC-2247: wait card holds Shift+Tab before hidden catalog menu cyclers" {
+test "wait card holds Shift+Tab before hidden catalog menu cyclers" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15508,7 +15610,7 @@ test "FXC-2247: wait card holds Shift+Tab before hidden catalog menu cyclers" {
     try std.testing.expect(std.mem.find(u8, trace, "shift+tab ignored reason=wait_card_holds_keys") != null);
 }
 
-test "FXC-2247: wait card holds Left and Right before hidden usage, settings, and mcp menus" {
+test "wait card holds Left and Right before hidden usage, settings, and mcp menus" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15678,7 +15780,7 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
     try std.testing.expect(std.mem.find(u8, trace, "wait card dropped key action=cursor_right reason=card_holds_keys") != null);
 }
 
-test "FXC-2247: wait card holds Ctrl+R before hidden usage menu reload" {
+test "wait card holds Ctrl+R before hidden usage menu reload" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15702,7 +15804,7 @@ test "FXC-2247: wait card holds Ctrl+R before hidden usage menu reload" {
     try std.testing.expect(std.mem.find(u8, trace, "wait card dropped key byte=0x12 reason=card_holds_keys") != null);
 }
 
-test "FXC-2247: wait card holds Left and Right before hidden /statusline menu while full transcript stays first" {
+test "wait card holds Left and Right before hidden /statusline menu while full transcript stays first" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15751,7 +15853,7 @@ test "FXC-2247: wait card holds Left and Right before hidden /statusline menu wh
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "wait card dropped key action=cursor_right reason=card_holds_keys"));
 }
 
-test "FXC-2247: wait card holds Left and Right before hidden /info panel" {
+test "wait card holds Left and Right before hidden /info panel" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15778,7 +15880,7 @@ test "FXC-2247: wait card holds Left and Right before hidden /info panel" {
     try std.testing.expect(std.mem.find(u8, trace, "wait card dropped key action=cursor_right reason=card_holds_keys") != null);
 }
 
-test "FXC-2247: wait card holds Left and Right before hidden /workspace menu" {
+test "wait card holds Left and Right before hidden /workspace menu" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15836,7 +15938,7 @@ fn hiddenStatusPanelForTest(alloc: std.mem.Allocator) !info_panel.Snapshot {
     };
 }
 
-test "FXC-2429: wait card over hidden /statusline and /status takes Down and Enter for its own choice" {
+test "wait card over hidden /statusline and /status takes Down and Enter for its own choice" {
     const alloc = std.testing.allocator;
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -15875,11 +15977,11 @@ test "FXC-2429: wait card over hidden /statusline and /status takes Down and Ent
     }
 }
 
-test "FXC-2429: wait card over hidden /statusline lets Ctrl+O open the full transcript" {
+test "wait card over hidden /statusline lets Ctrl+O open the full transcript" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var sink = try tmp.dir.createFile(std.testing.io, "fxc-2429-ctrl-o.out", .{ .read = true });
+    var sink = try tmp.dir.createFile(std.testing.io, "tst-2429-ctrl-o.out", .{ .read = true });
     defer sink.close(io_mod.getIo());
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -15892,11 +15994,11 @@ test "FXC-2429: wait card over hidden /statusline lets Ctrl+O open the full tran
     try std.testing.expect(app.agent().wait_card_prompt.isActive());
 }
 
-test "FXC-2429: wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+T, Super+R, and Shift+Enter with a trace" {
+test "wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+T, Super+R, and Shift+Enter with a trace" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const trace_path = try startInputTraceForTest(alloc, tmp, "fxc-2429-drops.log");
+    const trace_path = try startInputTraceForTest(alloc, tmp, "tst-2429-drops.log");
     defer alloc.free(trace_path);
     defer debug_trace.resetForTest();
 
@@ -15936,7 +16038,7 @@ test "FXC-2429: wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+
     }
 }
 
-test "FXC-2429: with no wait card, Down and Up still move a visible /statusline" {
+test "with no wait card, Down and Up still move a visible /statusline" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -15948,7 +16050,7 @@ test "FXC-2429: with no wait card, Down and Up still move a visible /statusline"
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.statusline_menu.selected_index);
 }
 
-test "FXC-2429: with no wait card, Ctrl+O over a visible /statusline stays with the menu, as on main" {
+test "with no wait card, Ctrl+O over a visible /statusline stays with the menu, as on main" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -15959,11 +16061,11 @@ test "FXC-2429: with no wait card, Ctrl+O over a visible /statusline stays with 
     try std.testing.expect(app.input_runtime.statusline_menu.active);
 }
 
-test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held by the card" {
+test "wait card over hidden /settings and /fork traces Super+R as held by the card" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const trace_path = try startInputTraceForTest(alloc, tmp, "fxc-2484-super-r.log");
+    const trace_path = try startInputTraceForTest(alloc, tmp, "tst-2484-super-r.log");
     defer alloc.free(trace_path);
     defer debug_trace.resetForTest();
 
@@ -16000,7 +16102,7 @@ test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held
     try std.testing.expect(std.mem.find(u8, trace, "open_all_sessions ignored reason=fork_menu_active") == null);
 }
 
-test "FXC-2484: wait card over hidden /workspace takes Down and Enter for its own choice" {
+test "wait card over hidden /workspace takes Down and Enter for its own choice" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -19387,7 +19489,7 @@ test "app_input_runtime bytes after an owed reply that follows a paste's end are
     launch.giveUp(.hold_full);
     launch.owed.oweBackground(true);
 
-    // vercel-labs/fx/28: a clipboard that holds a paste end, then bytes shaped like each owed reply, Enter, and a
+    // A clipboard that holds a paste end, then bytes shaped like each owed reply, Enter, and a
     // start marker. The replies release nothing: the Enter is not typed, and the start marker opens no next block.
     try feedRoutingBytes(
         &app,
@@ -22012,24 +22114,6 @@ const ApprovalOwnershipSubagents = struct {
     fn isViewActive(self: *const ApprovalOwnershipSubagents) bool {
         return self.view_active;
     }
-
-    fn childRouteId(self: *const ApprovalOwnershipSubagents) ?[]const u8 {
-        return self.child_id;
-    }
-
-    fn mainApprovalBinding(
-        self: *const ApprovalOwnershipSubagents,
-        _: u64,
-    ) ?ApprovalOwnershipBinding {
-        return self.presented_binding;
-    }
-
-    fn mainApprovalCardBinding(
-        self: *const ApprovalOwnershipSubagents,
-        _: u64,
-    ) ?ApprovalOwnershipBinding {
-        return self.card_binding;
-    }
 };
 
 test "app_input_runtime consumes legacy X10 reports during active file approval" {
@@ -22464,7 +22548,7 @@ test "a bracketed paste that stalls over an approval ends, says the paste is sti
     try std.testing.expectEqualStrings(input_paste_runtime.decision_paste_open_notice, app.notice_body.items);
 
     // Until its end marker, the paste may only have paused: an arrow and an
-    // Enter are dropped, however long the gap (vercel-labs/fx/163).
+    // Enter are dropped, however long the gap.
     try feedRoutingBytes(&app, "\x1b[C\r");
     try std.testing.expectEqual(@as(u8, 0), app.agent().approval_prompt.decision.choice_index);
     try std.testing.expect(app.agent().worker.submitted_permission == null);
@@ -22503,7 +22587,7 @@ test "a bracketed paste that stalls in an approval's amendment drops its part, k
     try std.testing.expect(!app.input_runtime.paste.active());
     try std.testing.expectEqualStrings("keep ", app.agent().approval_prompt.decision.selectedDraft());
     // An amendment is a decision: its Enter approves, so the paste holds the
-    // keys until its end marker, however long the gap (vercel-labs/fx/204).
+    // keys until its end marker, however long the gap.
     try std.testing.expectEqualStrings(input_paste_runtime.decision_paste_open_notice, app.notice_body.items);
     try feedRoutingBytes(&app, "x");
     try std.testing.expectEqualStrings("keep ", app.agent().approval_prompt.decision.selectedDraft());
@@ -22541,7 +22625,7 @@ test "the late rest of a stalled paste never answers an approval, and keys after
         try std.testing.expect(app.agent().worker.submitted_permission == null);
 
         // A quiet gap ends nothing: only the paste's end marker does, with
-        // its delivery (vercel-labs/fx/163).
+        // its delivery.
         at = try stallRoutingPasteAt(&app, at + 1);
         if (std.mem.find(u8, tail, "\x1b[201~") == null) {
             try feedRoutingBytes(&app, "\x1b[C\r");
@@ -22572,7 +22656,7 @@ test "a part of an escape at the end of the late end marker's delivery never joi
     _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
     // One delivery: the paste's late end marker, then the start of an
     // escape, which may be the start marker of the paste's next block, so
-    // the drop waits for it (vercel-labs/fx#6281 review F4).
+    // the drop waits for it.
     try feedRoutingBytes(&app, "\x1b[201~\x1b[1");
     try std.testing.expect(app.input_runtime.late_paste.active());
     try std.testing.expect(app.agent().worker.submitted_permission == null);
@@ -22606,7 +22690,7 @@ test "the late rest of a stalled paste never sends an approval's amendment, and 
         try std.testing.expect(app.agent().approval_prompt.isActive());
         try std.testing.expect(app.agent().worker.submitted_permission == null);
         try std.testing.expectEqualStrings("keep ", app.agent().approval_prompt.decision.selectedDraft());
-        // A quiet gap ends nothing over an amendment (vercel-labs/fx/204).
+        // A quiet gap ends nothing over an amendment.
         if (std.mem.find(u8, tail, "\x1b[201~") == null) {
             try feedRoutingBytes(&app, "x\r");
             try std.testing.expectEqualStrings("keep ", app.agent().approval_prompt.decision.selectedDraft());
@@ -22643,7 +22727,7 @@ test "the late rest of a stalled paste never answers a question, and keys after 
             try feedRoutingBytes(&app, tail);
             at = try stallRoutingPasteAt(&app, at + 1);
             // A choice is a decision: only its paste's end marker ends the
-            // drop (vercel-labs/fx/163). A free-form answer takes text, and
+            // drop. A free-form answer takes text, and
             // a quiet gap ends its drop.
             if (!freeform and std.mem.find(u8, tail, "\x1b[201~") == null) {
                 try feedRoutingBytes(&app, "2");
@@ -23098,7 +23182,7 @@ fn stallRoutingPasteIntoNextBlock(app: *RoutingFakeApp) !void {
 
 test "a decision's stalled paste holds the keys across a quiet gap in its next block, so a late digit or Enter approves or chooses nothing" {
     const alloc = std.testing.allocator;
-    // Each item is one delivery after the pause (vercel-labs/fx/204).
+    // Each item is one delivery after the pause.
     const lates = [_][]const []const u8{ &.{ "1", "\r" }, &.{"\r"}, &.{"y\t\x1b[C\r"} };
     for (std.enums.values(RoutingLateHoldDecision)) |decision| {
         for (lates) |deliveries| {
@@ -23141,7 +23225,7 @@ test "a composer paste's stalled next block holds the keys like a decision's onc
         if (when == .in_next_block) try openRoutingLateHoldDecision(&app, .approval);
 
         // The paste may only have paused again: a quiet gap ends nothing
-        // while a decision shows (vercel-labs/fx/224).
+        // while a decision shows.
         try pauseRoutingLatePaste(&app);
         try std.testing.expect(app.input_runtime.late_paste.active());
         try std.testing.expectEqualStrings(input_paste_runtime.decision_paste_open_notice, app.notice_body.items);
@@ -23221,7 +23305,7 @@ test "a decision's hold outlives its decision, closed from elsewhere or by a can
     for ([_]bool{ false, true }) |in_next_block| {
         // An answer from elsewhere closes the approval. The paste's rest in
         // later reads is still the paste's, so it types and sends nothing,
-        // a slash command included (vercel-labs/fx/219, vercel-labs/fx/181).
+        // a slash command included.
         errdefer std.log.err("in_next_block={}", .{in_next_block});
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
@@ -23257,7 +23341,7 @@ test "a decision's hold outlives its decision, closed from elsewhere or by a can
     }
     {
         // Esc cancels the approval and its turn. The hold carries into the
-        // composer, where typed keys send nothing (vercel-labs/fx/181), and a
+        // composer, where typed keys send nothing, and a
         // new paste ends it. Inside the open block, the new paste's markers
         // are pasted text, so its end marker ends the block and its text is
         // dropped with it.
@@ -23283,7 +23367,7 @@ test "a decision's hold outlives its decision, closed from elsewhere or by a can
     }
     {
         // Ctrl+C denies the approval and the turn goes on: the hold carries
-        // to the next approval (vercel-labs/fx/177), and past the turn's end
+        // to the next approval, and past the turn's end
         // to the next turn's, which only a cancel answers until a new paste.
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
@@ -23403,7 +23487,7 @@ test "an Esc right after the late end marker of a paste that stalled over /fork'
         try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
 
         // The Esc reaches the question while the hold still covers it, so it
-        // closes the question and forks nothing (vercel-labs/fx/181).
+        // closes the question and forks nothing.
         try passRoutingSequenceWait(&app);
         try std.testing.expect(!app.input_runtime.late_paste.active());
         try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
@@ -29002,7 +29086,7 @@ test "app_input_runtime mouse and paste ingress update the idle upgrade quiet ti
     try std.testing.expect(app.upgrader.last_user_input_ms.? > 2_000);
 }
 
-test "FXC-2205: app.mcp-only probes work without mcpHostMenuKey" {
+test "app.mcp-only probes work without mcpHostMenuKey" {
     const McpOnlyFakeApp = struct {
         alloc: std.mem.Allocator,
         input_runtime: core_input_runtime.Runtime = .{},

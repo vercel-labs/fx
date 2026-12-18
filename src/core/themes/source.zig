@@ -431,7 +431,7 @@ fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []con
     return true;
 }
 
-test "FXC-2627: a FIFO theme file counts as present and reads as not a file, without blocking" {
+test "a FIFO theme file counts as present and reads as not a file, without blocking" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

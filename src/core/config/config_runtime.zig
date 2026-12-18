@@ -535,7 +535,7 @@ const max_skill_symlink_authorities: usize = 32;
 const max_env_allow: usize = 64;
 
 /// Profile safeguards that stable builds cannot enforce.
-pub const UnsupportedIsolation = struct {
+const UnsupportedIsolation = struct {
     hooks: bool = false,
     sandbox_execution: bool = false,
     remove_env_secrets: bool = false,

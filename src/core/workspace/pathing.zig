@@ -2798,7 +2798,7 @@ test "ensureParentDirectories creates missing absolute parent directories" {
     parent.close(io_mod.getIo());
 }
 
-test "FXC-2428: device helpers read /dev and /dev/zero without panicking on a negative Darwin dev_t" {
+test "device helpers read /dev and /dev/zero without panicking on a negative Darwin dev_t" {
     if (builtin_mod.target.os.tag != .macos) return error.SkipZigTest;
     const zio = io_mod.getIo();
     var root = try std.Io.Dir.openDirAbsolute(zio, "/", .{});

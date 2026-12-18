@@ -107,7 +107,7 @@ export function outputEvents(records: readonly TapeFrame[]): OutputEvent[] {
 /// A frame fx's output ended: `record` is the write that finished its
 /// SYNC_END. It straddled a resize when the resize came after its SYNC_START's
 /// first byte and before its SYNC_END's last, while its owed tail was still
-/// going out (FXC-3561). It is a cut frame's cleanup (`terminal_diff`
+/// going out. It is a cut frame's cleanup (`terminal_diff`
 /// recoveryBytes) when a RECOVERY_START begins after its start, or after the
 /// frame before it when it has no SYNC_START.
 export type EndedFrame = { record: number; straddled: boolean; cleanup: boolean };
@@ -538,7 +538,7 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
     if (!frame) continue;
     // The rest of a frame that straddled a resize was planned for the old
     // size, so its end is not checked; the resize's replay, a later reset
-    // frame, must show the live view (FXC-3561).
+    // frame, must show the live view.
     if (frame.straddled) continue;
     if (paintsNothing) continue;
     // A cut frame's cleanup ends no frame: the frame after it is the one

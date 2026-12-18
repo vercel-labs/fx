@@ -458,14 +458,6 @@ pub const Runtime = struct {
         return self.projection.snapshot(alloc);
     }
 
-    pub fn clearTerminalProjection(self: *Runtime) bool {
-        const zio = io_mod.getIo();
-        self.mutex.lockUncancelable(zio);
-        defer self.mutex.unlock(zio);
-        const alloc = self.alloc orelse return false;
-        return self.projection.clear(alloc);
-    }
-
     /// Ends the in-flight mark that a start with `retain_in_flight` left on
     /// `session_id`, once its caller has indexed the terminal or given up.
     /// The backend mutex is held only to read the backend, which `deinit`

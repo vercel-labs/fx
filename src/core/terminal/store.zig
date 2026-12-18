@@ -6748,24 +6748,6 @@ fn recovered_session_index(
     return null;
 }
 
-fn replace_test_authority(
-    alloc: Allocator,
-    session: *DurableSession,
-    authority: AuthorityWire,
-) !void {
-    const bytes = try render_json(alloc, authority);
-    defer alloc.free(bytes);
-    const name = try authority_name(alloc, session.record.session_id);
-    defer alloc.free(name);
-    var entry = try (try session.state_capability()).atomicReplace(
-        alloc,
-        .terminal_state,
-        name,
-        bytes,
-    );
-    entry.deinit(alloc);
-}
-
 fn replace_test_close_transaction(
     alloc: Allocator,
     session: *DurableSession,

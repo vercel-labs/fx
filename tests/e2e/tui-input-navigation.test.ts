@@ -170,8 +170,6 @@ function selectedSlashRow(escapes: string): string | null {
   return null;
 }
 
-// FXC-4324: this reader left all but the ESC of an escape it did not read
-// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
 test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
   expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
 });
@@ -2229,9 +2227,9 @@ tmuxTest(
   async () => {
     const active = await startRailSession("tab-space-run", ["TAB_SPACE_REPLY_OK"]);
     // With the message background off, a raw tab draws to the next tab stop,
-    // which fx counts as 0 columns (FXC-2742). At 26 columns a row is cut in
-    // a run of 2 spaces; a kept space there went past the row's end and drew
-    // a blank row.
+    // which fx counts as 0 columns. At 26 columns a row is cut in a run of 2
+    // spaces; a kept space there would go past the row's end and draw a blank
+    // row.
     const words = ["aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff", "gggg", "hhhh"];
     await active.resizeWindow(26, 40);
     await active.pasteText(`aaaa\t  ${words.slice(1).join("  ")}`);

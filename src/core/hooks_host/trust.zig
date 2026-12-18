@@ -1039,7 +1039,7 @@ test "a write lock on a trust file is exclusive until it is released" {
     second.release();
 }
 
-test "FXC-2627: a regular lock file is created, taken, and released for the next writer" {
+test "a regular lock file is created, taken, and released for the next writer" {
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
@@ -1056,7 +1056,7 @@ test "FXC-2627: a regular lock file is created, taken, and released for the next
     second.release();
 }
 
-test "FXC-2627: a FIFO lock file fails the lock at once, and the lock open never waits for a reader" {
+test "a FIFO lock file fails the lock at once, and the lock open never waits for a reader" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);

@@ -2143,7 +2143,7 @@ test "legacy exact and summary readers preserve resource exhaustion" {
     );
 }
 
-test "FXC-2254: parseWorkspaceRoot returns OutOfMemory instead of InvalidSessionFormat on parse OOM" {
+test "parseWorkspaceRoot returns OutOfMemory instead of InvalidSessionFormat on parse OOM" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     try std.testing.expectError(
         error.OutOfMemory,

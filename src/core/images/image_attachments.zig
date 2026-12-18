@@ -3243,7 +3243,7 @@ test "expandPlaceholdersWithBadges maps cursor through badge expansion" {
     }
 }
 
-test "FXC-2597: streamSourceToFile and verifySnapshotFileErr read each transfer chunk edge" {
+test "streamSourceToFile and verifySnapshotFileErr read each transfer chunk edge" {
     const alloc = std.testing.allocator;
     const png_magic = "\x89PNG\r\n\x1a\n";
     const media_type = detectMediaTypeFromBytes(png_magic) orelse return error.TestUnexpectedResult;
@@ -4450,7 +4450,7 @@ fn testCaptureFile(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []c
     return .{ .id = 1, .path = path, .media_type = try alloc.dupe(u8, media_type) };
 }
 
-test "FXC-2591: capture refuses an image path that is a FIFO, or a link to one, without waiting for a writer" {
+test "capture refuses an image path that is a FIFO, or a link to one, without waiting for a writer" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |through_link| {
@@ -4483,7 +4483,7 @@ test "FXC-2591: capture refuses an image path that is a FIFO, or a link to one, 
     }
 }
 
-test "FXC-2612: a FIFO blob path is an unsafe snapshot path, refused without blocking" {
+test "a FIFO blob path is an unsafe snapshot path, refused without blocking" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4508,7 +4508,7 @@ test "FXC-2612: a FIFO blob path is an unsafe snapshot path, refused without blo
     } else |err| try std.testing.expectEqual(error.ImageSnapshotPathUnsafe, err);
 }
 
-test "FXC-2591: loading an image path that is a FIFO, or a link to one, refuses at once instead of waiting for a writer" {
+test "loading an image path that is a FIFO, or a link to one, refuses at once instead of waiting for a writer" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |through_link| {

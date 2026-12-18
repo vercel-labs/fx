@@ -466,7 +466,7 @@ fn createFileAbsolute(path: []const u8, bytes: []const u8) !void {
     try file.writeStreamingAll(io_mod.getIo(), bytes);
 }
 
-test "FXC-2762: a FIFO artifact is refused at once as a corrupt store, and the open never waits for a writer" {
+test "a FIFO artifact is refused at once as a corrupt store, and the open never waits for a writer" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -487,7 +487,7 @@ test "FXC-2762: a FIFO artifact is refused at once as a corrupt store, and the o
     try std.testing.expectError(error.CorruptArtifactStore, opened);
 }
 
-test "FXC-2762: a regular artifact opens through the regular-file helper" {
+test "a regular artifact opens through the regular-file helper" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "artifact-plain.bin", .data = "artifact body" });
@@ -498,7 +498,7 @@ test "FXC-2762: a regular artifact opens through the regular-file helper" {
     try std.testing.expectEqualStrings("artifact body", buffer[0..len]);
 }
 
-test "FXC-2788: a symlink artifact is refused as a corrupt store, and its target is never opened" {
+test "a symlink artifact is refused as a corrupt store, and its target is never opened" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -513,7 +513,7 @@ test "FXC-2788: a symlink artifact is refused as a corrupt store, and its target
     }
 }
 
-test "FXC-2810: a symlinked store folder is refused by contains and read, and the folder it names is never read" {
+test "a symlinked store folder is refused by contains and read, and the folder it names is never read" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const zio = io_mod.getIo();
@@ -544,7 +544,7 @@ test "FXC-2810: a symlinked store folder is refused by contains and read, and th
     }
 }
 
-test "FXC-2810: a store folder swapped for a link after the store is ready takes no write" {
+test "a store folder swapped for a link after the store is ready takes no write" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const zio = io_mod.getIo();
@@ -572,7 +572,7 @@ test "FXC-2810: a store folder swapped for a link after the store is ready takes
     try std.testing.expect((try iter.next(zio)) == null);
 }
 
-test "FXC-2827: the store setup makes web-fetch inside the artifacts folder it checked, even after that name is swapped for a link" {
+test "the store setup makes web-fetch inside the artifacts folder it checked, even after that name is swapped for a link" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const zio = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -601,7 +601,7 @@ test "FXC-2827: the store setup makes web-fetch inside the artifacts folder it c
     try std.testing.expect((try iter.next(zio)) == null);
 }
 
-test "FXC-2827: read gives ArtifactNotFound for a missing artifact, also before the store folder exists, and refuses a bad name" {
+test "read gives ArtifactNotFound for a missing artifact, also before the store folder exists, and refuses a bad name" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

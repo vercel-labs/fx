@@ -4,7 +4,7 @@
 (* (src/core/auth/grok_oauth.zig: completeSignIn, fetchAccountId,          *)
 (* refreshSession, refreshReplacement).                                    *)
 (*                                                                         *)
-(* The issuer follows what the reporters of #461 describe of xAI, which    *)
+(* The issuer follows the reported Team sign-in behavior of xAI, which     *)
 (* this repository cannot check without a Team account: a Team access      *)
 (* token names the Team in its principal_type and principal_id claims,     *)
 (* /oauth2/userinfo refuses a Team token, and a refresh that sends no      *)
@@ -246,8 +246,8 @@ TypeOK ==
 \* A personal account keeps the userinfo path.
 PersonalUsesUserinfo == Personal => "claim" \notin named
 
-\* A sign-in of a usable principal completes (#461: a Team one ended in
-\* GrokUserInfoRequestFailed).
+\* A sign-in of a usable principal completes; a Team one must not end in
+\* GrokUserInfoRequestFailed.
 UsableSignInCompletes ==
     (Done /\ cmd \in {"login", "login_refresh"} /\ kind # "team_bad_id") => login = "signed_in"
 

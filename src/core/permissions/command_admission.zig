@@ -30,7 +30,7 @@ pub const CommandContext = struct {
     /// leaves it out.
     timeout_ms: ?usize = null,
     /// Monitor recurrence bound into the admission fingerprint so single-command
-    /// approvals never authorize recurring scheduled runs (`vercel-labs/fx/92`).
+    /// approvals never authorize recurring scheduled runs.
     monitor_kind: command_environment.MonitorKind = .none,
     monitor_every: ?[]const u8 = null,
     /// Optional `until` pattern disclosed to ask prompts and auto review.
@@ -123,6 +123,9 @@ pub const ShellAuthorizationSource = enum {
     js_host,
     /// A user's PreToolUse hook approved the call.
     hook,
+    /// A saved monitor restarts on reopen or Resume. The approval its start
+    /// got covers the monitor until it ends (R4.2).
+    monitor_start,
 };
 
 pub const CommandExecutionAuthority = union(enum) {

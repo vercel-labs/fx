@@ -416,11 +416,6 @@ const FakeApp = struct {
         self.terminal_clipboard_requests += 1;
     }
 
-    pub fn readClipboardText(self: *FakeApp, _: std.mem.Allocator) !?[]u8 {
-        self.clipboard_text_reads += 1;
-        return null;
-    }
-
     fn deinit(self: *FakeApp) void {
         self.clipboard_read.deinit(self.alloc);
         self.clearPendingImages(&self.main_agent);

@@ -545,8 +545,8 @@ class ShellCommandOverheadCleanupTests(unittest.TestCase):
             self.assertEqual(open_fd_count(), before)
 
     def test_an_interrupt_kills_and_reaps_fx_and_stops_the_fixture(self) -> None:
-        # The deep review of #6802: fx runs in its own session, so Ctrl+C
-        # reaches only the benchmark, and fx was left running.
+        # fx runs in its own session, so Ctrl+C reaches only the benchmark,
+        # which must kill fx itself.
         import signal
         import threading
         from unittest import mock

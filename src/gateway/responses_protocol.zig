@@ -3,6 +3,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const types = @import("../core/shared/types.zig");
+const error_codes = @import("error_codes.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
@@ -1223,10 +1224,12 @@ pub const Reducer = struct {
         return &self.message_items.items[low];
     }
 
-    /// The AI Gateway's SSE classifier differs on purpose: `client.zig` `ErrorEventClass`.
+    /// The AI Gateway's SSE classifier differs on purpose for an error with no
+    /// code: `client.zig` `ErrorEventClass` resends it, and this ends it.
     fn accept_failure(self: *Reducer, alloc: std.mem.Allocator, fields: std.json.ObjectMap) !void {
         self.failure_explained = true;
-        const code = stringField(fields, "code") orelse "provider_error";
+        const named_code = stringField(fields, "code");
+        const code = named_code orelse "provider_error";
         const message = stringField(fields, "message") orelse "Provider response failed";
         // Decoded text, which can quote the key, so each copy here is wiped.
         const masked_code = try chat_completions_protocol.maskedForCut(alloc, code, self.secrets);
@@ -1238,12 +1241,7 @@ pub const Reducer = struct {
         var cut_buf: [types.provider_failure_detail_max_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &cut_buf);
         self.provider_failure_detail = try alloc.dupe(u8, text_utils.cutOutsideLinks(&cut_buf, text));
-        self.provider_failure_cause = if (std.mem.eql(u8, code, "server_error"))
-            null
-        else if (std.mem.eql(u8, code, "rate_limit_exceeded"))
-            .rate_limited
-        else
-            .non_retryable;
+        self.provider_failure_cause = failureCause(named_code);
     }
 
     fn accept_text(
@@ -2068,10 +2066,21 @@ test "Responses incomplete and cancelled endings without a reason are unexplaine
     try std.testing.expectEqual(@as(?types.ProviderFailureCause, null), completion.provider_failure_cause);
 }
 
+/// The cause of a failed response with `code`: null, which resends, for a
+/// failure on the provider's side; `rate_limited` for a rate limit; and
+/// `non_retryable` for any other code, an unknown one, or no code at all.
+fn failureCause(code: ?[]const u8) ?types.ProviderFailureCause {
+    const kind = error_codes.kindOf(code orelse return .non_retryable) orelse return .non_retryable;
+    if (kind == .rate_limited) return .rate_limited;
+    return if (kind.resendable()) null else .non_retryable;
+}
+
 test "Responses terminal failure classification is conservative and diagnostics are bounded" {
     const cases = .{
         .{ "server_error", false },
+        .{ "overloaded_error", false },
         .{ "rate_limit_exceeded", false },
+        .{ "rate_limit_error", false },
         .{ "invalid_prompt", true },
         .{ "unknown_code", true },
     };
@@ -2088,7 +2097,7 @@ test "Responses terminal failure classification is conservative and diagnostics 
         const completion = try stream.finish();
         defer stream.freeCompletion(completion);
         try std.testing.expectEqual(case[1], completion.provider_failure_cause == .non_retryable);
-        if (std.mem.eql(u8, case[0], "rate_limit_exceeded")) {
+        if (std.mem.startsWith(u8, case[0], "rate_limit")) {
             try std.testing.expectEqual(@as(?types.ProviderFailureCause, .rate_limited), completion.provider_failure_cause);
         }
         try std.testing.expect(completion.provider_failure_detail.?.len <= types.provider_failure_detail_max_bytes);

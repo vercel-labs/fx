@@ -356,7 +356,7 @@ test "decodeScalarAlloc reverses writeScalar" {
 test "decodeScalarAlloc leaves other ampersands as they are" {
     const alloc = std.testing.allocator;
     // `std.fmt.parseInt` reads `+a` as 0x0a; an entity holds hex digits and
-    // nothing else (deep review of #6470: F1).
+    // nothing else.
     const text = "AT&T &copy; &#x41; &#x; &#xzz; &#x0a &#x2027; &#x+a; &";
     const decoded = try decodeScalarAlloc(alloc, text);
     defer alloc.free(decoded);
@@ -499,7 +499,7 @@ test "formatModelAndDisplay returns null display when scalar matches plain and p
     try std.testing.expectEqualStrings("Path not found: nowhere\"dir (literal &quot;)", quoted.display.?);
 }
 
-test "FXC-2596: formatModelAndDisplay display writes control bytes as visible escapes and keeps quotes" {
+test "formatModelAndDisplay display writes control bytes as visible escapes and keeps quotes" {
     const alloc = std.testing.allocator;
 
     const texts = try formatModelAndDisplay(alloc, "Path {f}", .{scalar("a\x1b]0;x\x07\n\"b")});

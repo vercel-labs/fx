@@ -9,6 +9,7 @@ Match(o) ==
                 \/ FinishToolAndSend
                 \/ RetryBeforePick
                 \/ (ApplyPick /\ sentCount' = sentCount + 1)
+                \/ DeliverClaim
              /\ reqModel' = o.model /\ reqTeam' = o.team /\ reqAcct' = o.account
              /\ turn' = o.users /\ step' = o.step /\ toolRuns' = o.toolRuns
       [] o.op = "ok" -> ReplyOk
@@ -19,9 +20,11 @@ Match(o) ==
       [] o.op = "cancel" -> UserCancel
 
 TraceInit == Init /\ role = Role /\ idx = 0
-TraceNext == /\ idx < Len(Observed)
-             /\ Match(Observed[idx + 1])
-             /\ idx' = idx + 1
+\* The report to the module has no observation of its own.
+TraceNext == \/ /\ idx < Len(Observed)
+                /\ Match(Observed[idx + 1])
+                /\ idx' = idx + 1
+             \/ ReportFailure /\ UNCHANGED idx
 TraceSpec == TraceInit /\ [][TraceNext]_<<vars, idx>>
 
 \* A trace is accepted only if TLC reaches the end of a finished or cancelled turn.

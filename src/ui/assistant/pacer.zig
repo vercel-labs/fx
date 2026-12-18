@@ -634,7 +634,7 @@ const RestoreLog = struct {
     /// terminal. A line that ends with no style on leaves the terminal
     /// nothing to draw again either, so the log drops what came before it,
     /// and a restore inside the next line's marker holds only that line's
-    /// own SGRs, which the reply wrap reads back exactly (FXC-4335).
+    /// own SGRs, which the reply wrap reads back exactly.
     fn noteLineEnd(self: *RestoreLog, state: SgrState) void {
         if (!state.isActive()) {
             self.clear();
@@ -1040,7 +1040,7 @@ pub const AssistantPacer = struct {
             while (due_count < self.tail_slots.items.len and self.tailAt(due_count).released_target <= self.released_bytes) : (due_count += 1) {}
             if (due_count > 0) {
                 // The steps leave the queue only once the screen shows the
-                // newest due tail, so a failed show is tried again (FXC-4029).
+                // newest due tail, so a failed show is tried again.
                 try reportDueTailSlot(self.tailAt(due_count - 1), cb);
                 self.popOldestTails(due_count);
                 revealed_slots = due_count;
@@ -1735,8 +1735,6 @@ const FlakyCapture = struct {
     }
 };
 
-// FXC-3986 / FXC-4029: a failed emit leaves pending text untouched so the next
-// tick shows all of it in order without loss or timer delay.
 test "a reveal whose emit fails leaves pending bytes queued, and the retry shows them all immediately" {
     const alloc = std.testing.allocator;
     var pacer = AssistantPacer{};
@@ -1827,7 +1825,6 @@ test "a failed emit after a reported tail retries only the remaining bytes witho
     try std.testing.expect(!pacer.hasPending());
 }
 
-// FXC-4029: a tail step stays queued when showing it fails, and the retry shows it.
 test "a tail step whose show fails stays queued, and the retry shows it immediately" {
     const alloc = std.testing.allocator;
     var pacer = AssistantPacer{};
@@ -2386,10 +2383,10 @@ test "theme change retints a queued inline code opener before it is emitted" {
 }
 
 test "a paced tail's closes end the spans their new opens begin on a live flip, also over two flips" {
-    // From #5311's gate: the transcript's retint gives each span it
+    // The transcript's retint gives each span it
     // rewrites the close of its new open. The restore replays the retinted
     // log, so the pacer's tail gives its closes the new opens' closes too,
-    // from the spans the log left open (FXC-3667).
+    // from the spans the log left open.
     const alloc = std.testing.allocator;
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
@@ -2449,10 +2446,9 @@ test "a paced tail's closes end the spans their new opens begin on a live flip, 
 }
 
 test "a flip while whole spans wait in the paced tail draws every line as a render in the new theme" {
-    // From #5311's deep review (BUG3): a flip from a plain inline code style
-    // to a bold one while lines with inline code still waited gave their
-    // opens the bold and kept their old closes, so bold leaked into the rest
-    // of three lines.
+    // A flip from a plain inline code style to a bold one while lines with
+    // inline code still wait gives their closes the new close too, so bold
+    // never leaks into the rest of three lines.
     const alloc = std.testing.allocator;
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
@@ -2634,13 +2630,6 @@ fn logRestoreAfter(text: []const u8, buf: *[RestoreLog.max_bytes]u8) []const u8 
     return buf[0..pacer.restore_log.writeRestore(buf)];
 }
 
-// From #6019's deep review (FXC-4307): a tick that ended inside a quote's
-// rail or a list's marker made the next one start with a reset and the
-// restore log, whose closed dim spans from the lines before ended the
-// wrap's skip of the restore early. So the wrap took a close inside the
-// restore for the rail's, missed the list marker after it, and drew the
-// item's rows as plain quote rows: rows that start under the rail, a
-// bullet alone on its row, and a mark on a tab's blanks.
 test "a paced quoted list draws the rows of the text it paces wherever a tick ends" {
     const alloc = std.testing.allocator;
     const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
@@ -2675,12 +2664,6 @@ test "a paced quoted list draws the rows of the text it paces wherever a tick en
     }
 }
 
-// From #6084's deep review (FXC-4335): the wrap took the `ESC[22m` of a
-// bold and italic theme's marker close, `ESC[39m ESC[22m ESC[23m`, for the
-// whole close; a tick between two SGRs of such a close dropped the marker;
-// and the restore log's closed dim spans from the lines before made the
-// wrap find a close in a level-6 heading that starts as a rail, a bullet,
-// or a box does, so the heading's rows took a marker's indent.
 test "a paced reply draws the rows of the text it paces in every marker style wherever ticks end" {
     const alloc = std.testing.allocator;
     const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
@@ -2756,12 +2739,6 @@ test "a paced reply draws the rows of the text it paces in every marker style wh
     }
 }
 
-// From #6135's ship gate (FXC-4358): deep enough in quote rails, the SGRs
-// of a line pass the restore log's limit, and the log collapses to the
-// state it leaves, so the wrap cannot read its restore exactly. A tick
-// between two SGRs of the bullet's close then left the rest of the close
-// after an unread restore, which the wrap did not look past, and the
-// item's rows lost their indent.
 test "a paced quoted list keeps its markers wherever a tick ends once its restore log passed its limit" {
     const alloc = std.testing.allocator;
     const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
@@ -2805,13 +2782,6 @@ test "a paced quoted list keeps its markers wherever a tick ends once its restor
     };
 }
 
-// From #6171's deep review (FXC-4603): when two ticks ended in one close
-// after the restore log passed its limit, the wrap read both restores and
-// the parts of the close between them as one run, where the rest of the
-// close was not whole, or was whole only in an earlier marker's close
-// inside the second restore. So the item's rows lost their indent. A tick
-// cut only after the close's first SGR also has to find the rest of the
-// close, not the whole close, after the restore (FXC-4505).
 test "a paced quoted list keeps its markers when several ticks end in one close once its restore log passed its limit" {
     const alloc = std.testing.allocator;
     const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
@@ -2899,11 +2869,6 @@ test "a paced quoted list keeps its markers when several ticks end in one close 
     };
 }
 
-// From #6171's deep review (FXC-4603): deep in bold quote rails, a tick that
-// ended in a level-6 heading drawn as `ESC[2m│ ` made the next one start
-// with an unread restore, which holds the rails' `ESC[22m` before the
-// heading's own `ESC[2m`. The wrap took that `ESC[22m` for the close of a
-// dim rail, so the heading's rows took one more rail.
 test "a paced deep quote keeps a heading that starts as a marker as prose wherever a tick ends" {
     const alloc = std.testing.allocator;
     const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
@@ -2945,10 +2910,6 @@ test "a paced deep quote keeps a heading that starts as a marker as prose wherev
     };
 }
 
-// From #6171's deep review (FXC-4603): the wrap read a completed task's
-// close as `ESC[39m` alone and read no pacer restore in its marker, so under
-// a theme whose completed color is also bold, italic, or a background, the
-// task's rows lost the indent of the box's separator.
 test "a paced completed task keeps its indent in every completed style wherever ticks end" {
     const alloc = std.testing.allocator;
     const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
@@ -3034,9 +2995,9 @@ fn cellsWithoutEscapes(alloc: Allocator, rows: []const u8) ![]u8 {
 }
 
 test "a user link or inline code style with an attribute retints on a live theme flip" {
-    // From #4835's ship gate: the foreground kept only its own parameters,
-    // so it no longer matched a theme style that also sets bold or italic,
-    // and a live theme change kept the old color on the rest of the span.
+    // The foreground must still match a theme style that also sets bold or
+    // italic, or a live theme change keeps the old color on the rest of the
+    // span.
     const alloc = std.testing.allocator;
     const Case = struct { slot: enum { link, inline_code }, before: []const u8, after: []const u8, old: []const u8, new: []const u8 };
     for ([_]Case{
@@ -3067,10 +3028,10 @@ test "a user link or inline code style with an attribute retints on a live theme
 }
 
 test "a theme slot's color restores without an attribute the text ended" {
-    // From #4802's review: a restore must not turn on again what the text
+    // A restore must not turn on again what the text
     // turned off. The slot sets bold too, but after the text's 22 only its
     // color comes back, under the new theme. The restore replays the
-    // retinted log (FXC-3667), so it writes the slot's escape and then the
+    // retinted log, so it writes the slot's escape and then the
     // 22: every cell of the span and the first one after it draw as a
     // render in the new theme does, and the state after the restore, and
     // after the whole reply, is a direct render's.
@@ -3106,9 +3067,9 @@ test "a theme slot's color restores without an attribute the text ended" {
 }
 
 test "reverse, blink, and conceal restore with the color they came with" {
-    // From #4835's ship gate: the tracker kept only the color of
-    // `ESC[7;31m`, so the next row lost the reverse video, and a link slot
-    // that sets reverse, blink, or conceal lost it after a theme change.
+    // The tracker keeps more than the color of `ESC[7;31m`, so the next row
+    // keeps the reverse video, and a link slot that sets reverse, blink, or
+    // conceal keeps it after a theme change.
     var sgr: SgrState = .{};
     var opens: [64]u8 = undefined;
     const alloc = std.testing.allocator;
@@ -3155,9 +3116,9 @@ test "reverse, blink, and conceal restore with the color they came with" {
 }
 
 test "a reset after a color mode or an operand with a colon resets the tracker" {
-    // From #4895's review: the tracker took the `5:1` of `38;5:1;0` as the
-    // 5 of `38;5;N`, so the 0 after it was the color's index and no reset,
-    // and a wrapped row reopened the bold. tmux and `sgrEndsStyles` read
+    // The tracker must not take the `5:1` of `38;5:1;0` as the 5 of
+    // `38;5;N`, which makes the 0 after it the color's index and no reset,
+    // so a wrapped row reopens the bold. tmux and `sgrEndsStyles` read
     // the 0 as a reset, and so does a colon inside an operand.
     for ([_][]const u8{ "\x1b[38;5:1;0m", "\x1b[38;2:1;0;0;0m", "\x1b[38;2;1:2;0;0m", "\x1b[38;5;1:0;0m" }) |sequence| {
         errdefer std.debug.print("{s}\n", .{sequence[1..]});
@@ -3175,9 +3136,9 @@ test "a reset after a color mode or an operand with a colon resets the tracker" 
 }
 
 test "a text that opens only a slot's color restores no attribute of the slot" {
-    // From #4835's ship gate: with a bold link slot, a text that opened only
-    // the link's color matched the slot, and a wrapped row's restore wrote
-    // the slot's bold, which the text never set.
+    // With a bold link slot, a text that opens only the link's color does not
+    // match the slot, so a wrapped row's restore never writes the slot's
+    // bold, which the text never set.
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
     var bold_link = shared_theme.fx_dark;
@@ -3203,9 +3164,9 @@ test "a text that opens only a slot's color restores no attribute of the slot" {
 }
 
 test "two theme slots with one color each keep their own retint" {
-    // From #4835's ship gate: a link and an inline code style that share a
-    // color, one of them with bold, matched the slot checked first, so a
-    // link took the inline code's new color after a theme change.
+    // A link and an inline code style that share a color, one of them with
+    // bold, each match their own slot, not the one checked first, so a link
+    // never takes the inline code's new color after a theme change.
     const alloc = std.testing.allocator;
     const Case = struct { link: [2][]const u8, code: [2][]const u8, text: []const u8, new: []const u8, wrong: []const u8 };
     for ([_]Case{
@@ -3227,11 +3188,10 @@ test "two theme slots with one color each keep their own retint" {
 }
 
 test "another slot's style that shares inline code's or the link's color keeps its own retint on a live flip" {
-    // From FXC-3601 (#5182's deep review) and #5239's deep review: the
-    // foreground matched inline code and the link by their color alone, so
-    // a heading with inline code's color, with bold or alone beside inline
-    // code's background, read as inline code, and after a live theme flip
-    // the rest of the heading took inline code's new color.
+    // The foreground matches inline code and the link by more than their
+    // color, so a heading with inline code's color, with bold or alone beside
+    // inline code's background, never reads as inline code, and after a live
+    // theme flip the rest of the heading never takes inline code's new color.
     const alloc = std.testing.allocator;
     const Case = struct { heading: [2][]const u8, slot: [2][]const u8, bold: bool };
     for ([_]Case{
@@ -3270,8 +3230,8 @@ test "another slot's style that shares inline code's or the link's color keeps i
 }
 
 test "a link that a theme change gives a slot with no color restores its attributes" {
-    // From #4835's ship gate: the restore wrote only the slot's color, so a
-    // link whose new slot is `ESC[1m` lost its bold.
+    // The restore writes more than the slot's color, so a link whose new slot
+    // is `ESC[1m` keeps its bold.
     const alloc = std.testing.allocator;
     var before = shared_theme.fx_dark;
     var after = shared_theme.fx_light;
@@ -3284,10 +3244,9 @@ test "a link that a theme change gives a slot with no color restores its attribu
 }
 
 test "a background restores until the text ends it" {
-    // From #4835's review: the restore wrote only the attributes and the
-    // foreground, so a theme's inline code or link background, which the
-    // slot's whole escape used to bring back, was lost on every pacer emit
-    // and wrapped row.
+    // The restore writes the background too, not only the attributes and the
+    // foreground, so a theme's inline code or link background stays on every
+    // pacer emit and wrapped row.
     const alloc = std.testing.allocator;
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
@@ -3339,11 +3298,11 @@ test "a background restores until the text ends it" {
 }
 
 test "a span that crosses pacer ticks takes the new theme's colors after a theme change" {
-    // From #5182's review: when an inline code span or a heading crossed
-    // pacer ticks, each later tick's restore wrote the slot's attributes,
-    // color, and background as escapes of their own, which the transcript's
-    // retint, keyed on each slot's whole escape, does not map, so after
-    // `/theme` the rest of the span kept the old theme's colors.
+    // When an inline code span or a heading crosses pacer ticks, each later
+    // tick's restore must not write the slot's attributes, color, and
+    // background as escapes of their own, which the transcript's retint,
+    // keyed on each slot's whole escape, does not map, or after `/theme` the
+    // rest of the span keeps the old theme's colors.
     const alloc = std.testing.allocator;
     var before = shared_theme.fx_dark;
     before.name = "probe-before";
@@ -3443,11 +3402,11 @@ fn expectPacedSpanRetints(alloc: Allocator, before: shared_theme.Theme, after: s
 }
 
 test "a slot that shares inline code's or the link's color restores whole across pacer ticks and retints as itself" {
-    // From #5239's deep review: a heading with inline code's or the link's
-    // color read as that slot opened only by its color, so each later tick's
-    // restore wrote the heading's bold and color as escapes of their own,
-    // which the transcript's retint does not map, and after `/theme` the
-    // rest of the heading kept the old color.
+    // A heading with inline code's or the link's color must not read as that
+    // slot opened only by its color, or each later tick's restore writes the
+    // heading's bold and color as escapes of their own, which the
+    // transcript's retint does not map, and after `/theme` the rest of the
+    // heading keeps the old color.
     const alloc = std.testing.allocator;
     for ([_]enum { inline_code, link }{ .inline_code, .link }) |slot| {
         errdefer std.debug.print("slot {t}\n", .{slot});
@@ -3474,11 +3433,10 @@ test "a slot that shares inline code's or the link's color restores whole across
 }
 
 test "a slot that sets a background and an attribute but no color restores whole across pacer ticks" {
-    // From #5239's deep review: a restore wrote a slot's escape whole only
-    // when it set a foreground, so a slot such as `{ bg, bold }` restored as
-    // its attribute and its background apart, which the transcript's retint
-    // does not map, and after `/theme` the rest of the span kept the old
-    // background.
+    // A restore writes a slot's escape whole also when it sets no foreground,
+    // so a slot such as `{ bg, bold }` never restores as its attribute and
+    // its background apart, which the transcript's retint does not map, and
+    // after `/theme` the rest of the span takes the new background.
     const alloc = std.testing.allocator;
     const Case = struct { slot: enum { inline_code, link }, styles: [2][]const u8, flags: vt_emulator.StyleFlags };
     for ([_]Case{
@@ -3505,9 +3463,9 @@ test "a slot that sets a background and an attribute but no color restores whole
 }
 
 test "a slot with only a background inside a heading restores both escapes whole across pacer ticks" {
-    // From #5288: inline code `{ bg, bold }` inside a heading restored the
-    // heading's escape whole but the code's background apart, so after
-    // `/theme` the rest of the code kept the old background.
+    // Inline code `{ bg, bold }` inside a heading restores the heading's
+    // escape and the code's background whole, so after `/theme` the rest of
+    // the code takes the new background.
     const alloc = std.testing.allocator;
     const heading = "\x1b[1;38;2;255;0;0m";
     const code = "\x1b[1;48;2;17;34;51m";
@@ -3538,11 +3496,11 @@ test "a slot with only a background inside a heading restores both escapes whole
 }
 
 test "a slot with only a background inside a heading with a background restores both escapes whole across pacer ticks" {
-    // From #5288's gate: inside inline code or a link `{ bg }` in a heading
-    // `{ fg, bg }`, the text's background is the slot's, so the restore
-    // wrote the heading's color apart from its escape, which the
-    // transcript's retint does not map, and after `/theme` the rest of the
-    // span kept the old heading color.
+    // Inside inline code or a link `{ bg }` in a heading `{ fg, bg }`, the
+    // text's background is the slot's, so the restore must not write the
+    // heading's color apart from its escape, which the transcript's retint
+    // does not map, or after `/theme` the rest of the span keeps the old
+    // heading color.
     const alloc = std.testing.allocator;
     const Case = struct { slot: enum { inline_code, link }, heading: [2][]const u8, inner: [2][]const u8, flags: vt_emulator.StyleFlags };
     inline for ([_]Case{
@@ -3599,11 +3557,11 @@ fn flipThemeWhilePacing(alloc: Allocator, pacer: *AssistantPacer, cap: *TestCapt
 }
 
 test "an attribute the text set apart from a slot's escape stays on after live flips change the slot's attributes" {
-    // From #5288's gate: a heading writes its own `ESC[1m` before its slot's
-    // escape. After a flip into a heading style that also sets bold, a later
-    // tick restored that style's escape whole and left the heading's own
-    // bold out, so after a second flip into a style without bold the rest
-    // of the heading lost its bold, which main kept.
+    // A heading writes its own `ESC[1m` before its slot's escape. After a
+    // flip into a heading style that also sets bold, a later tick restores
+    // that style's escape whole and keeps the heading's own bold, so after a
+    // second flip into a style without bold the rest of the heading keeps
+    // its bold.
     const alloc = std.testing.allocator;
     const headings = [_][]const u8{ "\x1b[38;2;255;0;0m", "\x1b[1;38;2;0;255;0m", "\x1b[3;38;2;0;0;255m" };
     var themes: [3]shared_theme.Theme = undefined;
@@ -3655,9 +3613,9 @@ fn headingAroundCode(alloc: Allocator, heading: []const u8, code: []const u8) ![
 }
 
 test "a live flip that gives inline code a foreground draws it in the rest of the span" {
-    // FXC-3667 (a): the restore kept the last escape of each channel, so a
-    // code escape that set only a background before the flip and both
-    // colors after it kept the heading's foreground for the paced rest of
+    // The restore must not keep only the last escape of each channel, or a
+    // code escape that sets only a background before the flip and both
+    // colors after it keeps the heading's foreground for the paced rest of
     // the code.
     const alloc = std.testing.allocator;
     const previous = shared_theme.current();
@@ -3682,8 +3640,8 @@ test "a live flip that gives inline code a foreground draws it in the rest of th
 }
 
 test "a live flip that takes inline code's background shows the heading's background again in the rest of the span" {
-    // FXC-3667 (b): the code's background covered the heading's, so the
-    // restore had no record of the heading's once the code lost its own.
+    // The code's background covers the heading's, so the restore must keep
+    // a record of the heading's for when the code loses its own.
     const alloc = std.testing.allocator;
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
@@ -3841,10 +3799,10 @@ fn nextTextStyles(alloc: Allocator, direct: []const u8, emitted: []const u8) ![2
 }
 
 test "a collapsed restore log takes the new theme's colors on a live flip, also after a flip that collapsed it" {
-    // From #5375's deep review: a log past its bound holds the state's
-    // opens, which write a heading's bold and color as two escapes. No
-    // escape of the flip's map matched them, so the rest of the heading
-    // kept the old theme's color after a live /theme.
+    // A log past its bound holds the state's opens, which write a heading's
+    // bold and color as two escapes. No escape of the flip's map matches
+    // them, yet the rest of the heading must take the new theme's color
+    // after a live /theme.
     const alloc = std.testing.allocator;
     const a = probeTheme("probe-a", "\x1b[1;38;5;196m", "\x1b[38;5;94m");
     const b = probeTheme("probe-b", "\x1b[1;38;5;21m", "\x1b[1;38;5;30m");
@@ -3875,12 +3833,11 @@ test "a collapsed restore log takes the new theme's colors on a live flip, also 
 }
 
 test "a live flip into an open that sets only a color the old one did not still restores it for the rest of the span" {
-    // From #5375's deep review: the restore was written only while the
-    // tracked state was active, and a flip mapped that state color by
-    // color, dropping a color the new open does not set. So a code span
-    // that set only a background before the flip and only a foreground
-    // after it, or a slot of the off theme, whose open ends the foreground,
-    // drew the rest of its text in no style.
+    // A code span that sets only a background before the flip and only a
+    // foreground after it, or a slot of the off theme, whose open ends the
+    // foreground, draws the rest of its text in its new style, not in none:
+    // the restore must not be written only while the tracked state is
+    // active, or map that state color by color.
     const alloc = std.testing.allocator;
     const bg_code = probeTheme("probe-bg-code", "\x1b[38;5;196m", "\x1b[48;5;94m");
     const fg_code = probeTheme("probe-fg-code", "\x1b[48;5;24m", "\x1b[38;5;30m");
@@ -3912,11 +3869,11 @@ test "a live flip into an open that sets only a color the old one did not still 
 }
 
 test "the restore log, the SGR tracker, and the terminal engine read an SGR's reset alike" {
-    // From #5375's deep review: the log read `ESC[38;05;0m` as a reset and
-    // dropped the style the tracker kept, and read a color cut short, as in
-    // `ESC[38;0m`, as no reset, though the tracker and fx's terminal engine
-    // reset there. tmux 3.6 does not reset at `ESC[38;0m`: it takes the 0
-    // as the color's mode and keeps the style (FXC-3778). The engine reads
+    // The log reads `ESC[38;05;0m` as no reset and keeps the style, as the
+    // tracker does, and resets at a color cut short, as in `ESC[38;0m`, as
+    // the tracker and fx's terminal engine do.
+    // tmux 3.6 does not reset at `ESC[38;0m`: it takes the 0
+    // as the color's mode and keeps the style. The engine reads
     // a colon as a semicolon, so for a colon form the tracker, which reads
     // one as tmux does, is the reference.
     const alloc = std.testing.allocator;
@@ -3989,9 +3946,9 @@ fn flipKeepsOldThemeOnFailure(alloc: Allocator, from: shared_theme.Theme, to: sh
 }
 
 test "a live flip that runs out of memory leaves the tracked state, the restore log, and the tail in the old theme" {
-    // From #5375's deep review: the flip changed the state and the log
-    // before it allocated the new tail, so a failed allocation left them in
-    // the new theme and the tail, which the caller keeps, in the old one.
+    // The flip changes the state and the log only after it allocates the new
+    // tail, so a failed allocation never leaves them in the new theme and the
+    // tail, which the caller keeps, in the old one.
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
     const a = probeTheme("probe-a", "\x1b[1;38;5;196m", "\x1b[38;5;94m");
@@ -4000,11 +3957,10 @@ test "a live flip that runs out of memory leaves the tracked state, the restore 
 }
 
 test "words a tick shows after the restore log collapsed take the new theme on a live flip" {
-    // From #5444's live run: a collapsed log held the state's opens, with a
-    // slot's bold and color as two escapes, and the restore before each
-    // later tick wrote them into the transcript, whose retint maps only a
-    // slot's whole escape. After /theme the words of those ticks kept the
-    // old color. fx before #5375 restored each slot's whole escape.
+    // A collapsed log holds the state's opens, with a slot's bold and color
+    // as two escapes, and the restore before each later tick writes them
+    // into the transcript, whose retint maps only a slot's whole escape.
+    // After /theme the words of those ticks must still take the new color.
     const alloc = std.testing.allocator;
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
@@ -4067,12 +4023,12 @@ fn closedSpansThenLongSpan(alloc: Allocator, spans: usize, open: []const u8) ![]
 }
 
 test "a live flip on a collapsed restore log draws the rest of the span in the new open, whatever it sets, and nothing past its close" {
-    // From #5444's deep review (FXC-3798, B1): a flip mapped a collapsed
-    // log's state color by color, while the tail's closes took the spans
-    // of the retinted log. So a span whose open moved from a background to
-    // a foreground, or back, drew the rest of its words in no style; one
-    // whose new open dropped bold kept it, past the span's close too; and
-    // one whose new open added a background or bold missed it.
+    // A flip must not map a collapsed log's state color by color while the
+    // tail's closes take the spans of the retinted log. Else a span whose
+    // open moves from a background to a foreground, or back, draws the rest
+    // of its words in no style; one whose new open drops bold keeps it, past
+    // the span's close too; and one whose new open adds a background or bold
+    // misses it.
     const alloc = std.testing.allocator;
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
@@ -4114,10 +4070,10 @@ test "a live flip on a collapsed restore log draws the rest of the span in the n
 }
 
 test "a collapsed restore writes each color's whole escape in the text's order, so a flip retints it as it retints the text" {
-    // From #5444's deep review (FXC-3798, follow-up 3): a collapsed log
-    // wrote an escape apart, as opens, when the text had ended something it
-    // set or set its background apart, and no escape of a flip's map
-    // matched those opens, so the rest of the span kept the old colors.
+    // A collapsed log never writes an escape apart, as opens, when the text
+    // ended something it set or set its background apart: no escape of a
+    // flip's map matches those opens, and the rest of the span would keep
+    // the old colors.
     const alloc = std.testing.allocator;
     const previous = shared_theme.current();
     defer shared_theme.activate(previous);
@@ -4194,10 +4150,9 @@ test "a collapsed restore writes each color's whole escape in the text's order, 
 }
 
 test "an off code ends an attribute's place apart, so a color's SGR that turns it on again sets it with the color" {
-    // From #5444's deep review (FXC-3798, follow-up 4): `set_apart` was
-    // cleared only for an attribute that was off after the whole SGR, so
-    // bold that `ESC[22;1;38;5;94m` ended and set again with its color
-    // still read as set apart from any color.
+    // `set_apart` clears for an attribute that an off code ends inside the
+    // SGR, so bold that `ESC[22;1;38;5;94m` ends and sets again with its
+    // color no longer reads as set apart from any color.
     var sgr: SgrState = .{};
     sgr.apply("\x1b[1m");
     try std.testing.expect(sgr.set_apart.bold);
@@ -4215,10 +4170,9 @@ test "an off code ends an attribute's place apart, so a color's SGR that turns i
 }
 
 test "the SGR tracker and the retint read a colon parameter alike" {
-    // From #5444's deep review (FXC-3798, B2): the retint took any 38, 48,
-    // or 58 colon form for a color, so after a reset it read
-    // `ESC[0;38:5m` as setting one, while the tracker, as tmux 3.6, reads
-    // a color form only with its mode and all its parts.
+    // The retint, as the tracker and tmux 3.6 do, reads a 38, 48, or 58
+    // colon form as a color only with its mode and all its parts, so after a
+    // reset `ESC[0;38:5m` sets none.
     const Case = struct { form: []const u8, sets: bool };
     for ([_]Case{
         .{ .form = "38:5", .sets = false },
@@ -4253,11 +4207,11 @@ test "the SGR tracker and the retint read a colon parameter alike" {
 }
 
 test "an attributed theme style retints on a live flip, and the restore draws what the retinted text draws" {
-    // From #4835's review: the foreground kept only its color parameters,
-    // but a live theme flip still looked them up by each slot's whole
-    // escape, so a heading or keyword style that also sets bold kept the
-    // old color for the rest of the span. The restore replays the retinted
-    // log (FXC-3667), so a flip into a style that sets bold gives the rest
+    // A live theme flip looks the foreground up by each slot's whole escape,
+    // so the foreground keeps more than its color parameters, or a heading
+    // or keyword style that also sets bold keeps the old color for the rest
+    // of the span. The restore replays the retinted
+    // log, so a flip into a style that sets bold gives the rest
     // of the span that bold, as the transcript's retint gives the shown
     // part and a render in the new theme draws it; a bold the text ended
     // stays off.
@@ -4299,9 +4253,9 @@ test "an attributed theme style retints on a live flip, and the restore draws wh
 }
 
 test "a colon color form that a terminal ignores leaves the foreground" {
-    // From #4835's review: a colon parameter set the foreground to its own
-    // bytes whatever its form, so `ESC[38:5m` replaced red, and the next
-    // row opened no red where tmux kept it. tmux 3.6 applies a colon color
+    // A colon parameter sets the foreground only in a form tmux applies, so
+    // `ESC[38:5m` leaves red, and the next row opens red as tmux keeps it.
+    // tmux 3.6 applies a colon color
     // only with an index after its 5, or three values up to 255 after its
     // 2, alone or after a color space, in at most seven parts
     // (`input_csi_dispatch_sgr_colon`), and ignores any other form whole.
@@ -4334,9 +4288,9 @@ test "a colon color form that a terminal ignores leaves the foreground" {
 }
 
 test "a colon underline or attribute form reads as a terminal reads it" {
-    // From #4835's review: a colon parameter read as the value before its
-    // colon, so `ESC[4:0m`, underline off in T.416, xterm, and tmux, turned
-    // underline on, and the next row opened it. tmux 3.6 reads `4:0` as
+    // A colon parameter reads as its whole form, not the value before its
+    // colon, so `ESC[4:0m`, underline off in T.416, xterm, and tmux, turns
+    // underline off, and the next row opens none. tmux 3.6 reads `4:0` as
     // off and `4:1` to `4:5` as an underline style, and ignores any other
     // colon form whole, such as `4:6`, `4:0:0`, `0:1`, or `3:1`.
     const Case = struct { opens: []const u8, then: []const u8, want: []const u8 };
@@ -4454,12 +4408,12 @@ test "sgr state clears after closing code" {
 }
 
 test "sgr state reads each parameter by its value, as a terminal does" {
-    // From #4802's ship gate: an off code in a multi-parameter SGR, and a
-    // reset with a leading zero, left the style on, so a wrapped tool
-    // status row opened again a style its text had ended.
+    // An off code in a multi-parameter SGR, and a reset with a leading zero,
+    // end the style, so a wrapped tool status row never opens again a style
+    // its text ended.
     const Case = struct { opens: []const u8, then: []const u8, bold: bool, dim: bool = false, italic: bool = false, underline: bool = false, fg: bool = false };
     for ([_]Case{
-        // From #4802's review: a color introducer takes its operands only
+        // A color introducer takes its operands only
         // after a 5 or a 2 that as many parameters follow, so the 0 of
         // `48;0` and `58;0` resets, and a mode is read by its value.
         .{ .opens = "\x1b[1m", .then = "\x1b[48;0m", .bold = false },
@@ -4503,8 +4457,8 @@ test "sgr state reads each parameter by its value, as a terminal does" {
 }
 
 test "a foreground set with an attribute opens again without it once the attribute ends" {
-    // From #4802's review: the foreground kept the whole SGR that set it, so
-    // after `ESC[1;31m` and `ESC[22m` a wrapped row opened bold again.
+    // The foreground does not keep the whole SGR that set it, so after
+    // `ESC[1;31m` and `ESC[22m` a wrapped row never opens bold again.
     const Case = struct { opens: []const u8, end: []const u8, want: []const u8 };
     for ([_]Case{
         .{ .opens = "\x1b[1;31m", .end = "\x1b[22m", .want = "\x1b[31m" },
@@ -5216,11 +5170,11 @@ test "the SGR tracker's opens restore what it read from fuzzed text and fit thei
             // A line end between the open and its close, on a collapsed
             // log, ends the span for the retint.
             sgr_fuzz_closed_spans ++ sgr_flip_theme_a.link_style ++ "\n\x1b[39m\x1b[49m",
-            // The same on a log that did not collapse (FXC-3844).
+            // The same on a log that did not collapse.
             sgr_flip_theme_a.link_style ++ "\n\x1b[39m\x1b[49m",
             // A foreground and a background, then bold on and off past the
             // log's bound: the collapsed log holds each color as an escape
-            // of its own, and the restore writes both (FXC-3844).
+            // of its own, and the restore writes both.
             "\x1b[38;5;1m\x1b[48;5;2m" ++ @import("../../core/shared/text_utils.zig").repeat("\x1b[1m\x1b[22m", 40) ++ "x",
         }) ++ @import("fuzz_corpus").sgr_state.*),
     });
@@ -5351,8 +5305,7 @@ fn expectOpensRestoreSgrState(state: SgrState) !void {
 }
 
 test "every attribute with the longest foreground and background writes exactly max_opens_bytes" {
-    // From #5182's review: no test reached the worst case that sizes
-    // every reopen buffer.
+    // This is the worst case that sizes every reopen buffer.
     const foreground_open = "\x1b[" ++ sgr_longest_foreground ++ "m";
     const background_open = "\x1b[" ++ sgr_longest_background ++ "m";
     try std.testing.expectEqual(shared_theme.max_restorable_open_bytes, foreground_open.len);
@@ -5368,7 +5321,7 @@ test "every attribute with the longest foreground and background writes exactly 
 }
 
 test "a paced block restores every shipped theme slot in either color depth, padded ones whole" {
-    // From FXC-3660: a slot that shares its color with earlier slots now
+    // A slot that shares its color with earlier slots
     // takes as many leading zeros as fit, so its escape grows; the restore
     // after a block boundary still draws it, and writes a one-SGR slot with
     // its own bytes, which the transcript's retint maps.
@@ -5398,10 +5351,9 @@ test "a paced block restores every shipped theme slot in either color depth, pad
 }
 
 test "a slot escape of max_slot_escape_bytes, or longer, retints its background on a live flip, as the restore log draws it" {
-    // From #5182's review and ship gate. A loaded theme gives no slot an
-    // escape longer than `max_slot_escape_bytes`, so the tracker keeps no
-    // longer escape to look up in a flip's map, and the 44-byte slot, set by
-    // hand, kept its old background. Since #5375's deep review a flip takes
+    // A loaded theme gives no slot an escape longer than
+    // `max_slot_escape_bytes`, so the tracker keeps no longer escape to look
+    // up in a flip's map, such as the 44-byte slot set by hand. A flip takes
     // the tracked state from the retinted restore log, which maps the whole
     // escape, so both take the new theme's background, as the restore draws.
     const alloc = std.testing.allocator;
@@ -5432,7 +5384,7 @@ test "a slot escape of max_slot_escape_bytes, or longer, retints its background 
 }
 
 test "a foreground too long to restore leaves no foreground, read or retinted" {
-    // From #4835's review: an open longer than
+    // An open longer than
     // `max_restorable_open_bytes` keeps no foreground, so a row never opens
     // a color its text did not set, or the old color the text replaced.
     const oversized_open = "\x1b[" ++ sgr_oversized_foreground ++ "m";
@@ -5466,7 +5418,7 @@ test "a foreground too long to restore leaves no foreground, read or retinted" {
 }
 
 test "repeated live flips retint a slot's colors to each new theme" {
-    // From #5182's review: a flip keeps the new slot's escape, so the
+    // A flip keeps the new slot's escape, so the
     // next flip finds it in its map. Inline code takes its foreground from
     // the active theme and retints its background; the heading retints both.
     // The restore writes the slot's whole escape or its pieces, so the

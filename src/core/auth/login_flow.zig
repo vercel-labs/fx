@@ -598,7 +598,7 @@ pub const max_manual_code_bytes: usize = 4096;
 /// terminal (`decision_line.OneShot.beginSpan`), what a sign-in reads from
 /// stdin goes through the command's paste tracker too, so the command's end
 /// finishes a paste or line the read took part of before the terminal goes
-/// back (vercel-labs/fx/206, FXC-4585). The command sets it, on the thread
+/// back. The command sets it, on the thread
 /// that reads, and clears it at its end.
 const StdinWatch = struct {
     ctx: *anyopaque,
@@ -614,7 +614,7 @@ pub fn noteStdinBytes(bytes: []const u8) void {
 
 /// `code` without bracketed paste markers, in `buffer`: a code pasted while
 /// paste mode is on comes between `ESC [ 200 ~` and `ESC [ 201 ~`, which are
-/// no part of it (FXC-4585). A code longer than `buffer` is returned as is.
+/// no part of it. A code longer than `buffer` is returned as is.
 fn withoutPasteMarkers(buffer: []u8, code: []const u8) []const u8 {
     if (code.len > buffer.len) return code;
     var kept: usize = 0;
@@ -4892,8 +4892,8 @@ test "a team check that fails waits for every other check of its batch before it
 
 test "a team sign-in keeps the new login only when AI Gateway serves the team with it, and revokes it otherwise" {
     const alloc = std.testing.allocator;
-    // Dec 3, with fx's own client: after SSO the target team is no longer
-    // limited, and Vercel Labs becomes limited instead.
+    // With fx's own client, after SSO the target team is no longer limited,
+    // and Vercel Labs becomes limited instead.
     const signed_in_teams =
         \\{"teams":[
         \\{"id":"team_saml","slug":"internal-playground","name":"Internal Playground","limited":false,"saml":{"enforced":true}},
@@ -6130,7 +6130,7 @@ test "VT-8(e) withheld token HTTP poll has bounded timeout cancel restart and de
     if (deinit_fixture.failure) |err| return err;
 }
 
-test "FXC-2532: a login wait checks the terminal before each slice while the browser prompt is off" {
+test "a login wait checks the terminal before each slice while the browser prompt is off" {
     const alloc = std.testing.allocator;
     var state = LoginPollTestState.init(alloc, &.{});
     state.hang_up_at = 2;
@@ -6143,7 +6143,7 @@ test "FXC-2532: a login wait checks the terminal before each slice while the bro
     try std.testing.expectEqual(@as(usize, 0), state.wait_calls.items.len);
 }
 
-test "FXC-2532: a login wait checks the terminal before each slice after the browser prompt opened" {
+test "a login wait checks the terminal before each slice after the browser prompt opened" {
     const alloc = std.testing.allocator;
     var state = LoginPollTestState.init(alloc, &.{});
     state.hang_up_at = 2;
@@ -6156,7 +6156,7 @@ test "FXC-2532: a login wait checks the terminal before each slice after the bro
     try std.testing.expectEqual(@as(usize, 0), state.wait_calls.items.len);
 }
 
-test "FXC-2532: a login wait checks the terminal before each slice while it waits for Enter" {
+test "a login wait checks the terminal before each slice while it waits for Enter" {
     const alloc = std.testing.allocator;
     var state = LoginPollTestState.init(alloc, &.{});
     state.hang_up_at = 2;
@@ -6170,17 +6170,17 @@ test "FXC-2532: a login wait checks the terminal before each slice while it wait
     try std.testing.expectEqual(@as(usize, 0), state.open_count);
 }
 
-test "FXC-2568: a login poll checks process stdio for a hang-up only when the CLI asks for it" {
+test "a login poll checks process stdio for a hang-up only when the CLI asks for it" {
     const defaults: LoginPollDeps = .{};
     try std.testing.expect(defaults.terminal_hung_up == &unavailableTerminalHungUp);
 }
 
-test "FXC-2595: a login poll reads process stdin for Enter only when the CLI asks for it" {
+test "a login poll reads process stdin for Enter only when the CLI asks for it" {
     const defaults: LoginPollDeps = .{};
     try std.testing.expect(defaults.wait_for_enter == &unavailableWaitForEnter);
 }
 
-test "FXC-2615: an unavailable Enter wait sleeps its timeout before it reports no Enter" {
+test "an unavailable Enter wait sleeps its timeout before it reports no Enter" {
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     try std.testing.expect(!(try unavailableWaitForEnter(null, 25)));
     // The sleep runs on the real clock and this reads the awake clock in whole
@@ -6188,7 +6188,7 @@ test "FXC-2615: an unavailable Enter wait sleeps its timeout before it reports n
     try std.testing.expect(elapsedAwakeMs(started) >= 15);
 }
 
-test "FXC-2532: failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {
+test "failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {
     const test_pty = @import("../shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 

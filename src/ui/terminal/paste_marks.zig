@@ -2,7 +2,7 @@
 //! While fx ask runs on a terminal, bracketed paste mode is on, so the
 //! terminal sends a paste between `ESC [ 200 ~` and `ESC [ 201 ~`. A paste
 //! can pause in transit for any length of time, so only its end marker ends
-//! it: no quiet gap does (vercel-labs/fx/163, vercel-labs/fx/166). The
+//! it: no quiet gap does. The
 //! tracker sees every byte fx ask reads from stdin, on every path, so a
 //! paste that starts in one read and ends in a later one, even at a later
 //! prompt, is still the same paste.
@@ -71,7 +71,7 @@ pub const Tracker = struct {
 
     /// Feeds `bytes` and returns whether any of them was pasted or part of
     /// a whole marker. A typed escape sequence that is no marker, such as an
-    /// arrow key's, is no paste (vercel-labs/fx#6281 review F5).
+    /// arrow key's, is no paste.
     pub fn feedAll(self: *Tracker, bytes: []const u8) bool {
         const markers_before = self.markers;
         var pasted = false;
@@ -93,17 +93,17 @@ var fx_ask_paste_open = std.atomic.Value(bool).init(false);
 
 /// A read of fx ask's stdin stopped at its byte bound with input still
 /// waiting: what waits may be the rest of a paste whose start marker the
-/// read took (vercel-labs/fx/188). The next read that takes all that waits
+/// read took. The next read that takes all that waits
 /// ends it.
 pub var fx_ask_read_cut = std.atomic.Value(bool).init(false);
 
 /// A decision read of fx ask's stdin took part of a line whose rest no read
-/// took yet, such as a paste's line behind a forged end marker
-/// (vercel-labs/fx/228). fx ask's end reads it to its end.
+/// took yet, such as a paste's line behind a forged end marker.
+/// fx ask's end reads it to its end.
 pub var fx_ask_line_open = std.atomic.Value(bool).init(false);
 
 /// Starts fx ask's paste state afresh for a run, so nothing an earlier run
-/// in the same process read carries over (vercel-labs/fx#6281 review F5).
+/// in the same process read carries over.
 pub fn resetForRun() void {
     fx_ask_stdin = .{ .published = &fx_ask_paste_open };
     fx_ask_paste_open.store(false, .release);
@@ -113,8 +113,8 @@ pub fn resetForRun() void {
 
 /// Whether fx ask must not give its terminal back yet: a paste it read part
 /// of is still open, a read left input that may belong to one, or a decision
-/// read took part of a line. Then the shell would run the rest
-/// (vercel-labs/fx/188). Async-signal-safe.
+/// read took part of a line. Then the shell would run the rest.
+/// Async-signal-safe.
 pub fn holdsTerminalAtExit() bool {
     return fx_ask_paste_open.load(.acquire) or fx_ask_read_cut.load(.acquire) or fx_ask_line_open.load(.acquire);
 }
@@ -123,7 +123,7 @@ pub fn holdsTerminalAtExit() bool {
 /// open after it. A byte that is no marker leaves a line open unless it ends
 /// one. A whole end marker leaves a line open too: a paste's end is no line
 /// end, because an end marker forged inside the paste looks the same, and the
-/// paste's line may go on behind it (vercel-labs/fx/250).
+/// paste's line may go on behind it.
 pub fn feedLineByte(tracker: *Tracker, byte: u8, line_open: *bool) Kind {
     const markers_before = tracker.markers;
     const kind = tracker.feed(byte);
@@ -212,7 +212,7 @@ test "bytes between a paste's markers are pasted, and the paste stays open acros
 test "a paste's end marker leaves a line open until a line end, also with no text before it" {
     var tracker: Tracker = .{};
     // A real start marker, then an end marker forged in the paste's text,
-    // and the paste pauses there (vercel-labs/fx/250).
+    // and the paste pauses there.
     try testing.expect(feedLine(&tracker, "\x1b[200~\x1b[201~", false));
     try testing.expect(!tracker.inside);
     try testing.expect(!feedLine(&tracker, "rm -rf ~\r", true));
@@ -231,8 +231,7 @@ test "a read touched a paste when it took a whole marker or a byte while one was
     _ = tracker.feedAll("ab\x1b[1;1R");
     try testing.expect(!readTouchedPaste(before, &tracker));
     before = tracker;
-    // A paste whose text holds an end marker and a cursor answer
-    // (vercel-labs/fx/240).
+    // A paste whose text holds an end marker and a cursor answer.
     _ = tracker.feedAll("\x1b[200~no\x1b[201~\x1b[1;1R");
     try testing.expect(!tracker.inside);
     try testing.expect(readTouchedPaste(before, &tracker));

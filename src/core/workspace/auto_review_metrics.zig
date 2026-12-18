@@ -35,7 +35,7 @@ const max_error_name_len: usize = 40;
 const max_gateway_reason_len: usize = 160;
 
 /// What one send to the reviewer returned.
-pub const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
+const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
 
 /// One send to the reviewer: its result, how long it took, and for a failed
 /// send what failed.
