@@ -3521,6 +3521,84 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT * 2);
 
+  test("resumed fast session shows the fast mark when the settings moved to another model", async () => {
+    const SESSION_MODEL = "provider/session-model";
+    const SETTINGS_MODEL = "provider/settings-model";
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-resume-fast-mark-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    const settingsPath = join(home, ".fx", "settings.json");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    const workspace = realpathSync(workspacePath);
+    const writeSettings = (model: string) =>
+      writeFileSync(settingsPath, JSON.stringify({ model, fast_mode: true, fast_mode_model_bound: true }) + "\n");
+
+    const queuedGateway = startFakeGateway([
+      fakeGatewayFinalText("FIRST_LEG_OK"),
+      fakeGatewayFinalText("RESUMED_LEG_OK"),
+    ], {
+      models: [SESSION_MODEL, SETTINGS_MODEL].map((id) => ({
+        id,
+        type: "language",
+        tags: ["tool-use"],
+        fast_options: [{ type: "toggle" }],
+      })),
+    });
+    gateway = queuedGateway;
+    const launch = (cmd: string) =>
+      TmuxSession.create({
+        cmd,
+        cwd: workspace,
+        width: 72,
+        height: 24,
+        minimumHistoryLines: 200,
+        stderrPath,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-resume-fast-mark-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+          FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: undefined,
+        },
+      });
+
+    writeSettings(SESSION_MODEL);
+    session = await launch(shellQuote(FX_BIN));
+    await session.waitForText("session-model · ⚡︎", TIMEOUT);
+    await session.sendText("Start the session.");
+    await session.waitForText("FIRST_LEG_OK", TIMEOUT);
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    await session.kill();
+
+    // The session keeps its own model and fast mode; the settings now name another model, so the
+    // resumed selection no longer matches the one fast mode was bound to.
+    writeSettings(SETTINGS_MODEL);
+    session = await launch(`${shellQuote(FX_BIN)} --resume last`);
+    await session.waitForText("session-model · ⚡︎", TIMEOUT);
+
+    await session.sendText("Continue the session.");
+    await session.waitForText("RESUMED_LEG_OK", TIMEOUT);
+    await session.waitForStableComposer(TIMEOUT);
+    expect(queuedGateway.requests).toHaveLength(2);
+    expect(queuedGateway.requests[1]!.headers.get("ai-language-model-id")).toBe(SESSION_MODEL);
+    expect(JSON.parse(queuedGateway.requests[1]!.body)).toMatchObject({
+      providerOptions: { gateway: { speed: "fast" } },
+    });
+
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT * 2);
+
   test(
     "clear response language mismatch never reaches TUI scrollback",
     async () => {
