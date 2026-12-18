@@ -1,4 +1,9 @@
-"""Stage a single unsigned rehearsal in a temporary GitHub draft release."""
+"""Stage one unsigned PGSO handoff in a temporary GitHub draft release.
+
+A dry run uses the release-dry-run workflow. A release uses the release
+workflow on a push to main. The draft's tag shows which one it is, and nothing
+here publishes a draft.
+"""
 
 from __future__ import annotations
 
@@ -26,8 +31,11 @@ from scripts.release_handoff import (
 from scripts.zig_imports import display
 
 REPOSITORY = "vercel-labs/fx"
-WORKFLOW = f"{REPOSITORY}/.github/workflows/release-dry-run.yml@refs/heads/main"
+DRY_RUN_WORKFLOW = f"{REPOSITORY}/.github/workflows/release-dry-run.yml@refs/heads/main"
+RELEASE_WORKFLOW = f"{REPOSITORY}/.github/workflows/release.yml@refs/heads/main"
+WORKFLOW = DRY_RUN_WORKFLOW
 WAIT_SECONDS = 3 * 60 * 60
+RELEASE_WAIT_SECONDS = 5 * 60 * 60
 RECHECK_SECONDS = 30
 REQUEST_SECONDS = 30
 ASSET_ATTEMPTS = 3
@@ -62,7 +70,7 @@ def content(response: http.client.HTTPResponse, limit: int) -> bytes:
 
 
 def headers(accept: str) -> dict[str, str]:
-    return {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "User-Agent": "fx-release-dry-run", "Accept": accept}
+    return {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "User-Agent": "fx-release-inbox", "Accept": accept}
 
 
 def api(method: str, endpoint: str, body: dict | None = None) -> dict | None:
@@ -121,18 +129,27 @@ def positive(value: object) -> bool:
 class Draft:
     name: str
     sha: str
+    mode: str = "dry-run"
+
+    @property
+    def wait_seconds(self) -> int:
+        return RELEASE_WAIT_SECONDS if self.mode == "release" else WAIT_SECONDS
 
     @classmethod
     def current(cls) -> Draft:
         env = os.environ
+        workflow = env["GITHUB_WORKFLOW_REF"]
         run = env["GITHUB_RUN_ID"]
         sha = env["GITHUB_SHA"]
-        if (env["GITHUB_REPOSITORY"] != REPOSITORY or env["GITHUB_WORKFLOW_REF"] != WORKFLOW
-                or env["GITHUB_REF"] != "refs/heads/main" or env["GITHUB_EVENT_NAME"] != "workflow_dispatch"
+        if (env["GITHUB_REPOSITORY"] != REPOSITORY or env["GITHUB_REF"] != "refs/heads/main"
                 or env["GITHUB_RUN_ATTEMPT"] != "1" or not re.fullmatch(r"[1-9][0-9]*", run)
                 or not re.fullmatch(r"[0-9a-f]{40}", sha)):
-            raise ValueError("expected a new release dry run on main")
-        return cls(f"fx-staging-dry-run-{run}-1", sha)
+            raise ValueError("expected a new release run on main")
+        if workflow == RELEASE_WORKFLOW and env["GITHUB_EVENT_NAME"] == "push":
+            return cls(f"fx-staging-release-{run}-1", sha, "release")
+        if workflow == DRY_RUN_WORKFLOW and env["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+            return cls(f"fx-staging-dry-run-{run}-1", sha, "dry-run")
+        raise ValueError("expected a new release dry run or a push of the release workflow on main")
 
     def validate(self, doc: dict | None, draft_id: int) -> dict[str, dict]:
         if (not doc or not positive(draft_id) or doc.get("id") != draft_id
@@ -140,6 +157,8 @@ class Draft:
                 or doc.get("target_commitish") != self.sha or doc.get("tag_name") != self.name
                 or doc.get("name") != self.name or doc.get("author", {}).get("login") != "github-actions[bot]"):
             raise ValueError("wrong staging draft, author or commit")
+        if doc.get("published_at") is not None:
+            raise ValueError("staging draft is already published")
         assets = {}
         for row in doc["assets"]:
             name = row["name"]
@@ -195,7 +214,7 @@ class Draft:
                 raise ValueError(f"draft asset digest mismatch: {key}")
             return data
 
-        receive(folder, fetch, timeout=WAIT_SECONDS, target=target)
+        receive(folder, fetch, timeout=self.wait_seconds, target=target)
 
 
 def receive(
@@ -245,7 +264,7 @@ def main() -> None:
         draft_id = draft.create()
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
             print(f"draft-id={draft_id}", file=stream)
-        print(f"Created staging draft {draft_id} for {draft.sha}")
+        print(f"Created {draft.mode} staging draft {draft_id} ({draft.name}) for {draft.sha}")
         return
     if not re.fullmatch(r"[1-9][0-9]*", os.environ["DRAFT_ID"]):
         raise ValueError("invalid draft ID")

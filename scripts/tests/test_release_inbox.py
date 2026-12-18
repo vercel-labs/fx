@@ -1,4 +1,4 @@
-"""Only a manual dry run on main can receive external builds."""
+"""Keep release uploads separate from manual rehearsals on main."""
 
 from __future__ import annotations
 
@@ -12,6 +12,159 @@ import unittest
 from unittest import mock
 
 from scripts.tests.workflow_text import WORKFLOWS, read_workflow, workflow_job
+
+
+class ProductionWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.jobs = read_workflow((WORKFLOWS / "release.yml").read_text())["jobs"]
+
+    def test_release_dispatch_keeps_hosted_builds_and_push_selects_only_two_targets(self):
+        self.assertEqual(self.jobs["check-version"]["outputs"]["external"],
+                         "${{ github.event_name == 'push' && vars.FX_EXTERNAL_BUILDS == 'true' }}")
+        for platform in ("linux-aarch64", "macos-x86_64"):
+            self.assertEqual(self.jobs["build-" + platform]["if"], "needs.check-version.outputs.needed == 'true'")
+        stage = self.jobs["stage-external"]
+        self.assertEqual(stage["environment"], "release-inbox")
+        self.assertIn("needs.check-version.outputs.publish == 'true'", stage["if"])
+        self.assertIn("needs.check-version.outputs.external == 'true'", stage["if"])
+        self.assertIn("scripts.release_inbox create", stage["steps"][-1]["run"])
+        for platform, target in (("linux-x86_64", "x86_64-linux"), ("macos-arm64", "aarch64-macos")):
+            hosted = self.jobs["hosted-" + platform]
+            self.assertEqual(hosted["if"], "needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.external == 'false'")
+            self.assertEqual(hosted["uses"], "./.github/workflows/pgso-" + platform + ".yml")
+            receive = self.jobs["receive-" + platform]
+            self.assertEqual(receive["needs"], ["check-version", "stage-external"])
+            self.assertEqual(receive["if"], "needs.check-version.outputs.external == 'true'")
+            self.assertEqual(receive["uses"], "./.github/workflows/receive-release-pgso.yml")
+            self.assertNotIn("secrets", receive)
+            self.assertEqual(receive["with"]["target"], target)
+            self.assertEqual(receive["with"]["draft-id"], "${{ needs.stage-external.outputs.draft-id }}")
+
+    def test_select_one_successful_producer_by_number_with_no_fallback(self):
+        for platform in ("linux-x86_64", "macos-arm64"):
+            gate = self.jobs["build-" + platform]
+            self.assertEqual(gate["needs"], ["check-version", "hosted-" + platform, "receive-" + platform])
+            self.assertEqual(gate["outputs"]["artifact-id"], "${{ steps.select.outputs.artifact-id }}")
+            self.assertIn("!cancelled()", gate["if"])
+            step = gate["steps"][-1]
+            self.assertEqual(step["env"]["EXTERNAL"], "${{ needs.check-version.outputs.external }}")
+            for key, source in (("HOSTED", "hosted-"), ("RECEIVED", "receive-")):
+                for suffix, field in (("_ID", "outputs.artifact-id"), ("_RESULT", "result")):
+                    self.assertEqual(step["env"][key + suffix], "${{ needs." + source + platform + "." + field + " }}")
+            for external, host, incoming, hosted, received, attempt, expected in (
+                ("false", "success", "skipped", "12", "", "2", "12"),
+                ("true", "skipped", "success", "", "34", "1", "34"),
+                ("true", "success", "skipped", "12", "", "1", None),
+                ("true", "skipped", "success", "", "34", "2", None),
+                ("true", "skipped", "success", "12", "34", "1", None),
+                ("true", "skipped", "failure", "", "34", "1", None),
+                ("true", "skipped", "success", "", "0", "1", None),
+                ("true", "skipped", "success", "", "34,56", "1", None),
+                ("false", "success", "success", "12", "34", "1", None),
+                ("false", "skipped", "success", "", "34", "1", None),
+            ):
+                with self.subTest(platform=platform, host=host, incoming=incoming, attempt=attempt), tempfile.TemporaryDirectory() as tmp:
+                    output = pathlib.Path(tmp) / "output"
+                    env = dict(PATH=os.environ["PATH"], EXTERNAL=external, HOSTED_RESULT=host, RECEIVED_RESULT=incoming, HOSTED_ID=hosted,
+                               RECEIVED_ID=received, GITHUB_RUN_ATTEMPT=attempt, GITHUB_OUTPUT=str(output))
+                    result = subprocess.run(["bash", "-e", "-c", step["run"]], env=env, capture_output=True)
+                    self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
+                    self.assertEqual(output.read_text() if output.exists() else None,
+                                     f"artifact-id={expected}\n" if expected else None)
+
+    def test_release_receiver_isolated_from_dry_runs_and_signing(self):
+        text = (WORKFLOWS / "receive-release-pgso.yml").read_text()
+        job = read_workflow(text)["jobs"]["receive"]
+        self.assertEqual(job["environment"], "release-inbox")
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn("FX_INBOX_SIGNERS", text)
+        self.assertIn("github.event_name == 'push'", job["if"])
+        self.assertIn("github.ref == 'refs/heads/main'", job["if"])
+        guard, checkout, fetch, verify, upload = job["steps"]
+        self.assertEqual(checkout["with"]["persist-credentials"], "false")
+        self.assertEqual(fetch["env"]["DRAFT_ID"], "${{ inputs.draft-id }}")
+        self.assertEqual(verify["env"]["SIGNERS"], "${{ vars.FX_RELEASE_INBOX_SIGNERS }}")
+        self.assertIn("--mode release", verify["run"])
+        self.assertEqual(upload["with"]["retention-days"], "90")
+        self.assertNotIn("candidate/fx", text.split("      - name: Upload verified evidence")[0])
+        for caller, attempt, ok in (("release", "1", True), ("release-dry-run", "1", False), ("release", "2", False)):
+            env = {"CALLER": f"example/repo/.github/workflows/{caller}.yml@refs/heads/main",
+                   "GITHUB_REPOSITORY": "example/repo", "GITHUB_RUN_ATTEMPT": attempt, "TARGET": "x86_64-linux"}
+            result = subprocess.run(["bash", "-e", "-c", guard["run"]], env=env, capture_output=True)
+            self.assertEqual(result.returncode == 0, ok, result.stderr)
+
+
+    def test_release_step_verifies_both_signed_uploads_but_never_rehearsal_bytes(self):
+        from scripts.tests import test_release_handoff as fixtures
+
+        workflow = read_workflow((WORKFLOWS / "receive-release-pgso.yml").read_text())
+        verify = workflow["jobs"]["receive"]["steps"][3]["run"]
+        corpus = fixtures.pgso_corpus.load_corpus(fixtures.DEFAULT_CORPUS, repo_root=fixtures.REPO_ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            key, public = fixtures._generate_ed25519_keypair(root)
+            for target in ("aarch64-macos", "x86_64-linux"):
+                for mode in ("release", "dry-run"):
+                    work = root / target / mode
+                    data = fixtures._write_bundle(work / "incoming", target=target, key_path=key,
+                                                  loaded_corpus=corpus, mode=mode)
+                    env = dict(PATH=os.environ["PATH"], TARGET=target, RUNNER_TEMP=str(work),
+                               GITHUB_SHA=fixtures.TEST_COMMIT, GITHUB_RUN_ID=str(fixtures.TEST_RUN_ID),
+                               GITHUB_RUN_ATTEMPT="1", SIGNERS=f"{fixtures.TEST_SIGNER} {public}")
+                    with self.subTest(target=target, mode=mode):
+                        proc = subprocess.run(["bash", "-e", "-c", verify], cwd=fixtures.REPO_ROOT, env=env, capture_output=True)
+                        staged = work / "fx-pgso-aggregate"
+                        if mode == "release":
+                            self.assertEqual(proc.returncode, 0, proc.stderr)
+                            for name in ("candidate/fx", "manifest.json"):
+                                self.assertEqual((data / name).read_bytes(), (staged / name).read_bytes())
+                        else:
+                            self.assertNotEqual(proc.returncode, 0)
+                            self.assertIn(b"mode mismatch", proc.stderr)
+                            self.assertFalse(staged.exists())
+
+    def test_mac_signing_refuses_changed_bytes_or_wrong_architecture(self):
+        steps = self.jobs["sign-macos"]["steps"]
+        names = [step.get("name") for step in steps]
+        index = names.index("Verify the arm64 bytes before signing")
+        self.assertLess(names.index("Download eligible candidate"), index)
+        self.assertLess(index, names.index("Sign and notarize stable release candidate"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            directory = root / "fx-pgso-aggregate"
+            binary = directory / "candidate/fx"
+            binary.parent.mkdir(parents=True)
+            expected = hashlib.sha256(b"verified").hexdigest()
+            manifest = {"evidence": {"artifacts": {"candidate": {"sha256": expected}}}}
+            (directory / "manifest.json").write_text(json.dumps(manifest))
+            tool = root / "xcrun"
+            tool.write_text('#!/bin/sh\ntest "$1" = lipo && test "$2" = -archs && echo "$ARCH"\n')
+            tool.chmod(0o700)
+            for content, arch, valid in [(b"verified", "arm64", True), (b"changed", "arm64", False),
+                                          (b"verified", "x86_64", False)]:
+                with self.subTest(content=content, arch=arch):
+                    binary.write_bytes(content)
+                    env = dict(RUNNER_TEMP=tmp, ARCH=arch, PATH=tmp + os.pathsep + os.environ["PATH"])
+                    result = subprocess.run(["bash", "-euo", "pipefail", "-c", steps[index]["run"]],
+                                            env=env, capture_output=True)
+                    self.assertEqual(result.returncode == 0, valid, result.stderr)
+
+    def test_production_requires_both_targets_before_signing_or_publishing(self):
+        sign = self.jobs["sign-macos"]
+        self.assertIn("package-linux", sign["needs"])
+        self.assertIn("needs.package-linux.result == 'success'", sign["if"])
+        self.assertIn("needs.build-macos-arm64.result == 'success'", sign["if"])
+        self.assertIn("github.run_attempt == '1'", sign["if"])
+        self.assertEqual(sign["environment"], "apple-signing")
+        self.assertEqual(self.jobs["release"]["environment"], "release")
+        steps = self.jobs["release"]["steps"]
+        names = [s.get("name") for s in steps]
+        cleanup = names.index("Remove the verified release upload draft")
+        self.assertLess(cleanup, names.index("Create git tag"))
+        self.assertEqual(steps[cleanup]["if"], "needs.check-version.outputs.external == 'true'")
+        self.assertIn("scripts.release_inbox discard", steps[cleanup]["run"])
+        self.assertEqual(steps[cleanup]["env"]["DRAFT_ID"], "${{ needs.build-macos-arm64.outputs.draft-id }}")
+        self.assertIn("needs.receive-macos-arm64.outputs.draft-id", self.jobs["build-macos-arm64"]["outputs"]["draft-id"])
 
 
 class ExternalWorkflowTests(unittest.TestCase):
