@@ -1137,28 +1137,34 @@ pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) 
     var base = sanitizeAssistantText(raw_text);
     while (base.len > 0 and isTrimmedAssistantPrefixByte(base[0])) base = base[1..];
 
-    const drop = try alloc.alloc(bool, base.len);
-    defer alloc.free(drop);
-    @memset(drop, false);
-    // Marks pair within a paragraph, so bold can span a single line break.
-    var paragraph_start: usize = 0;
-    var line_start: usize = 0;
-    var lines = std.mem.splitScalar(u8, base, '\n');
-    while (lines.next()) |line| : (line_start += line.len + 1) {
-        if (std.mem.trim(u8, line, " \t\r").len != 0) continue;
-        try markMarkdownPairs(alloc, base[paragraph_start..line_start], drop[paragraph_start..line_start]);
-        paragraph_start = @min(base.len, line_start + line.len + 1);
+    // Only the removed marks are recorded, so memory follows their count, not
+    // the reply's size, and a reply with no marks costs one search.
+    var marks: std.ArrayList(Mark) = .empty;
+    defer marks.deinit(alloc);
+    if (std.mem.findAny(u8, base, "*`") != null) {
+        var openers: std.ArrayList(EmphasisRun) = .empty;
+        defer openers.deinit(alloc);
+        // Marks pair within a paragraph, so bold can span a single line break.
+        var paragraph_start: usize = 0;
+        var line_start: usize = 0;
+        var lines = std.mem.splitScalar(u8, base, '\n');
+        while (lines.next()) |line| : (line_start += line.len + 1) {
+            if (std.mem.trim(u8, line, " \t\r").len != 0) continue;
+            try markMarkdownPairs(alloc, base, paragraph_start, line_start, &marks, &openers);
+            paragraph_start = @min(base.len, line_start + line.len + 1);
+        }
+        try markMarkdownPairs(alloc, base, paragraph_start, base.len, &marks, &openers);
+        std.mem.sort(Mark, marks.items, {}, Mark.before);
     }
-    try markMarkdownPairs(alloc, base[paragraph_start..], drop[paragraph_start..]);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    for (base, drop) |byte, dropped| {
-        if (dropped) continue;
-        out.writer.writeByte(byte) catch |err| switch (err) {
-            error.WriteFailed => return error.OutOfMemory,
-        };
+    var kept_from: usize = 0;
+    for (marks.items) |mark| {
+        try writeAllOrOom(&out.writer, base[kept_from..mark.at]);
+        kept_from = mark.at + mark.len;
     }
+    try writeAllOrOom(&out.writer, base[kept_from..]);
 
     // Trim inside the writer, so the one owned slice is the result: no slice
     // borrows the writer's buffer across toOwnedSlice, and no second
@@ -1167,33 +1173,52 @@ pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) 
     return out.toOwnedSlice();
 }
 
+fn writeAllOrOom(writer: *std.Io.Writer, bytes: []const u8) Allocator.Error!void {
+    writer.writeAll(bytes) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+}
+
+/// Bytes of the reply that a Markdown pair removes.
+const Mark = struct {
+    at: usize,
+    len: usize,
+
+    fn before(_: void, a: Mark, b: Mark) bool {
+        return a.at < b.at;
+    }
+};
+
 /// The longest backtick run that can open a code span; longer runs stay text.
 const max_code_span_backticks = 255;
 
-/// Marks in `drop` the backtick runs that open and close a code span in this
-/// paragraph, and the star runs that open and close emphasis outside them.
-fn markMarkdownPairs(alloc: Allocator, text: []const u8, drop: []bool) Allocator.Error!void {
-    var openers: std.ArrayList(EmphasisRun) = .empty;
-    defer openers.deinit(alloc);
+/// Records in `marks` the backtick runs that open and close a code span in
+/// `text[from..to]`, one paragraph, and the star runs that open and close
+/// emphasis outside them. `openers` is scratch space, empty on return.
+fn markMarkdownPairs(
+    alloc: Allocator,
+    text: []const u8,
+    from: usize,
+    to: usize,
+    marks: *std.ArrayList(Mark),
+    openers: *std.ArrayList(EmphasisRun),
+) Allocator.Error!void {
+    defer openers.clearRetainingCapacity();
     var runs: BacktickRuns = .{};
-    var segment_start: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) {
-        if (text[i] != '`') {
-            i += 1;
-            continue;
-        }
-        const run = runLength(text, i, '`');
-        const close = if (run > max_code_span_backticks) null else runs.closer(text, i, run);
-        if (close) |at| {
-            try markEmphasisPairs(alloc, text, segment_start, i, drop, &openers);
-            @memset(drop[i..][0..run], true);
-            @memset(drop[at..][0..run], true);
-            i = at + run;
+    var segment_start = from;
+    var i = from;
+    while (std.mem.findScalarPos(u8, text[0..to], i, '`')) |at| {
+        const run = runLength(text[0..to], at, '`');
+        const close = if (run > max_code_span_backticks) null else runs.closer(text[0..to], at, run);
+        if (close) |close_at| {
+            try markEmphasisPairs(alloc, text, segment_start, at, marks, openers);
+            try marks.append(alloc, .{ .at = at, .len = run });
+            try marks.append(alloc, .{ .at = close_at, .len = run });
+            i = close_at + run;
             segment_start = i;
-        } else i += run;
+        } else i = at + run;
     }
-    try markEmphasisPairs(alloc, text, segment_start, text.len, drop, &openers);
+    try markEmphasisPairs(alloc, text, segment_start, to, marks, openers);
 }
 
 fn runLength(text: []const u8, at: usize, byte: u8) usize {
@@ -1202,27 +1227,23 @@ fn runLength(text: []const u8, at: usize, byte: u8) usize {
     return end - at;
 }
 
-/// Finds closing backtick runs as cmark does: every scan records the last
+/// Finds closing backtick runs as cmark does: every scan records the furthest
 /// start of each run length it passes, and once a scan reaches the end, a run
 /// with no later run of its length is known to be unclosed without scanning
 /// again. So the whole paragraph is scanned about once.
 const BacktickRuns = struct {
-    /// One past the start of the last run of each length seen; 0 for none.
+    /// One past the furthest start of a run of each length seen; 0 for none.
     last_start: [max_code_span_backticks + 1]usize = @splat(0),
     scanned_to_end: bool = false,
 
     fn closer(self: *BacktickRuns, text: []const u8, open_at: usize, len: usize) ?usize {
         if (self.scanned_to_end and self.last_start[len] <= open_at + 1) return null;
         var i = open_at + len;
-        while (i < text.len) {
-            if (text[i] != '`') {
-                i += 1;
-                continue;
-            }
-            const run = runLength(text, i, '`');
-            if (run <= max_code_span_backticks) self.last_start[run] = @max(self.last_start[run], i + 1);
-            if (run == len) return i;
-            i += run;
+        while (std.mem.findScalarPos(u8, text, i, '`')) |at| {
+            const run = runLength(text, at, '`');
+            if (run <= max_code_span_backticks) self.last_start[run] = @max(self.last_start[run], at + 1);
+            if (run == len) return at;
+            i = at + run;
         }
         self.scanned_to_end = true;
         return null;
@@ -1243,21 +1264,24 @@ const EmphasisRun = struct {
 /// opens when text follows it and closes when text comes before it. A closer
 /// uses as many stars as the nearest opener has, so `**a***b*` pairs fully,
 /// and skips an opener that CommonMark's rule of 3 forbids. A run with spaces
-/// on both sides, or one with no partner, is literal text.
-/// `openers` carries open runs across code spans, so `**`x`**` pairs.
-fn markEmphasisPairs(alloc: Allocator, text: []const u8, from: usize, to: usize, drop: []bool, openers: *std.ArrayList(EmphasisRun)) Allocator.Error!void {
+/// on both sides, or one with no partner, is literal text. `openers` carries
+/// open runs across code spans, so `**`x`**` pairs.
+fn markEmphasisPairs(
+    alloc: Allocator,
+    text: []const u8,
+    from: usize,
+    to: usize,
+    marks: *std.ArrayList(Mark),
+    openers: *std.ArrayList(EmphasisRun),
+) Allocator.Error!void {
     var i = from;
-    while (i < to) {
-        if (text[i] != '*') {
-            i += 1;
-            continue;
-        }
-        const len = @min(runLength(text, i, '*'), to - i);
-        const before: u8 = if (i == 0) ' ' else text[i - 1];
-        const after: u8 = if (i + len >= text.len) ' ' else text[i + len];
+    while (std.mem.findScalarPos(u8, text[0..to], i, '*')) |at| {
+        const len = runLength(text[0..to], at, '*');
+        const before: u8 = if (at == 0) ' ' else text[at - 1];
+        const after: u8 = if (at + len >= text.len) ' ' else text[at + len];
         const opens = !isMarkdownSpace(after) and (!isMarkdownPunct(after) or isMarkdownSpace(before) or isMarkdownPunct(before));
         const closes = !isMarkdownSpace(before) and (!isMarkdownPunct(before) or isMarkdownSpace(after) or isMarkdownPunct(after));
-        var rest: EmphasisRun = .{ .at = i, .len = len, .original = len, .both = opens and closes };
+        var rest: EmphasisRun = .{ .at = at, .len = len, .original = len, .both = opens and closes };
         if (closes) {
             while (rest.len > 0) {
                 const index = matchingOpener(openers.items, rest) orelse break;
@@ -1265,8 +1289,8 @@ fn markEmphasisPairs(alloc: Allocator, text: []const u8, from: usize, to: usize,
                 openers.shrinkRetainingCapacity(index + 1);
                 const top = &openers.items[index];
                 const used = @min(top.len, rest.len);
-                @memset(drop[top.at + top.len - used ..][0..used], true);
-                @memset(drop[rest.at..][0..used], true);
+                try marks.append(alloc, .{ .at = top.at + top.len - used, .len = used });
+                try marks.append(alloc, .{ .at = rest.at, .len = used });
                 top.len -= used;
                 if (top.len == 0) _ = openers.pop();
                 rest.at += used;
@@ -1274,7 +1298,7 @@ fn markEmphasisPairs(alloc: Allocator, text: []const u8, from: usize, to: usize,
             }
         }
         if (rest.len > 0 and opens) try openers.append(alloc, rest);
-        i += len;
+        i = at + len;
     }
 }
 
