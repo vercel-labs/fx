@@ -36,10 +36,13 @@ HOSTILE_SHOWN = "a\\x1b[31m\\u202e\\x0ab\\xff"
 
 
 class GitRepo:
-    """A throwaway git repository for one fixture."""
+    """A throwaway git repository for one fixture, in a `repo` folder inside
+    the private temporary folder it is given, so a file a test keeps beside
+    the repository (`root.parent`) stays in that private folder."""
 
-    def __init__(self, root: pathlib.Path) -> None:
-        self.root = root
+    def __init__(self, folder: pathlib.Path) -> None:
+        self.root = folder / "repo"
+        self.root.mkdir()
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "fixture@example.com")
@@ -77,6 +80,12 @@ class RepoTestCase(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.repo = GitRepo(pathlib.Path(folder.name))
+
+
+class GitRepoTests(unittest.TestCase):
+    def test_a_file_beside_the_repository_stays_in_its_private_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(pathlib.Path(folder), GitRepo(pathlib.Path(folder)).root.parent)
 
 
 def check_file(state: str, *checks: dict) -> str:
