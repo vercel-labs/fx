@@ -1362,6 +1362,9 @@ class ShardAggregationTests(unittest.TestCase):
             },
         }
 
+    def test_empty_measurements_cannot_qualify(self) -> None:
+        self.assertFalse(distributed.measurements_eligible([]))
+
     def test_one_imported_measurement_makes_the_entire_aggregate_diagnostic(self) -> None:
         from scripts.pgso.__main__ import load_read_only_manifest
 
@@ -1386,6 +1389,9 @@ class ShardAggregationTests(unittest.TestCase):
                     (root / phase).mkdir()
                     row = {"diagnostic_run_id": "example-1"} if phase == imported else {}
                     (root / phase / "manifest.json").write_text(json.dumps(row))
+                    if phase == imported:
+                        (root / phase / "native").mkdir()
+                        (root / phase / "native/manifest.json").write_text("{}")
                 with (unittest.mock.patch.object(distributed, "_load_candidate", return_value=candidate),
                       unittest.mock.patch.object(distributed, "aggregate_scenario_shards", return_value={}),
                       unittest.mock.patch.object(distributed, "aggregate_measurement_shards", return_value=[]) as check):

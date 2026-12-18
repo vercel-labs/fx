@@ -1294,6 +1294,11 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
             self.assertEqual("failed", failure["status"])
             self.assertEqual("native-tests", failure["stage"])
 
+    def test_native_run_rejects_an_ineligible_aggregate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(distributed, "measurements_eligible", return_value=False):
+            with self.assertRaisesRegex(PgsoError, "aggregate manifest is not eligible"):
+                self._run_mocked_qualification(pathlib.Path(tmp))
+
     def test_external_timing_groups_are_imported_before_the_normal_aggregate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp).resolve()
@@ -1318,6 +1323,10 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
             self.assertNotIn("measure-01", order)
             self.assertNotIn("measure-02", order)
             self.assertEqual(2, len(list((root / "run/proof").glob("*/*/*/manifest.json"))))
+            with mock.patch.object(distributed, "measurements_eligible", return_value=True):
+                with self.assertRaisesRegex(PgsoError, "imported measurements must produce an ineligible diagnostic manifest"):
+                    self._run_mocked_qualification(root, retry=True, measurements_dir=incoming)
+            self.assertFalse(summary.exists())
             (incoming / "measure-01/host.json").unlink()
             with self.assertRaisesRegex(PgsoError, "measurement evidence"):
                 self._run_mocked_qualification(root, retry=True, measurements_dir=incoming)
