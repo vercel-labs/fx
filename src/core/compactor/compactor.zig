@@ -149,6 +149,8 @@ pub const OwnSummaryReason = union(enum) {
     /// The compaction runs outside a request, so the provider has none to
     /// compact.
     no_request,
+    /// The provider refused the agent's request for the block it carried.
+    refused_block,
 };
 
 /// Appends the chat messages the model saw for `history`. The session owns
@@ -209,6 +211,11 @@ pub const Request = struct {
     /// Refold). The caller sends no conversation, since the conversation
     /// still holds that reasoning.
     fold_every_turn: bool = false,
+    /// The provider refused the agent's request for the compaction block it
+    /// carried, so fx's own summary takes the block's place and the request
+    /// goes again; the caller sends no conversation, since it holds that block
+    /// (`tests/tla/compaction/RefusedBlock.tla` Recover).
+    heals_refused_block: bool = false,
 };
 
 /// Owns everything it points to except the turns it shares with
@@ -287,8 +294,9 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         } else {
             // Overflow recovery and a compaction outside a turn have no
             // request the provider could compact.
-            trace.failure(trace_ctx, .provider_block_failed, "model={s} reason=no_request overflow={}; fx writes its own summary and keeps no turns", .{ caller.model, request.size.overflow });
-            Progress.ownSummary(request.progress, if (request.size.overflow) .overflow_recovery else .no_request);
+            const reason: OwnSummaryReason = if (request.heals_refused_block) .refused_block else if (request.size.overflow) .overflow_recovery else .no_request;
+            trace.failure(trace_ctx, .provider_block_failed, "model={s} reason={s} overflow={}; fx writes its own summary and keeps no turns", .{ caller.model, if (reason == .refused_block) "refused_block" else "no_request", request.size.overflow });
+            Progress.ownSummary(request.progress, reason);
         }
     }
     // A fold already chose every turn, so it keeps none to check.

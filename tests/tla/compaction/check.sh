@@ -105,6 +105,29 @@
 #   open-turn-parts-older-fork-marker an older fork, as built               -
 #   older-fork-no-marker              no marker in new-form lines    SavedTurnExactOrLabeled
 #
+# RefusedBlock.tla is a provider that refuses a block it wrote, at any later
+# request (FXC-4525). fx heals the session by itself: it writes its own
+# summary in place of everything before the running turn, once for the
+# request, saves it, and sends the request again. refused-block-design-a
+# (any refusal of a request that carries a block) and refused-block-design-b
+# (only a refusal fx can tell names the block, on a provider whose error fx
+# reads) must pass; design a is built, since it heals on every provider.
+#
+#   refused-block-current             fx before it: the turn fails, and every
+#                                     later request sends the block again   HealsBlock
+#   refused-block-design-b-silent     design b on a provider whose error fx
+#                                     cannot read                           HealsBlock
+#   refused-block-mutant-keeps-kept   the summary keeps the items after the
+#                                     block raw                             SentAfterRead
+#   refused-block-mutant-forgets-task the summary drops the turn's message  TaskKept
+#   refused-block-mutant-again        every refusal heals, again and again  BoundedRecovery
+#   refused-block-mutant-memory-only  the block leaves only this process's
+#                                     requests, not the saved session       NeverSendsHandled
+#
+# refused-block-drive is the behaviors the driver in
+# tests/tla/drivers/compaction/refused.test.ts runs on a built fx, and the
+# two simulate configs walk 20,000 random behaviors of design a.
+#
 # Usage: ./check.sh [config ...]
 set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/."
@@ -154,4 +177,15 @@ OpenTurnParts open-turn-parts-mutation-a-prewrite-names-none NewerSavedExact -de
 OpenTurnParts open-turn-parts-mutation-resume-keeps-raise OlderReads -deadlock
 OpenTurnParts open-turn-parts-older-fork-marker - -deadlock
 OpenTurnParts open-turn-parts-older-fork-no-marker SavedTurnExactOrLabeled -deadlock
+RefusedBlock refused-block-current HealsBlock -deadlock
+RefusedBlock refused-block-design-a - -deadlock
+RefusedBlock refused-block-design-b - -deadlock
+RefusedBlock refused-block-design-b-silent HealsBlock -deadlock
+RefusedBlock refused-block-mutant-keeps-kept SentAfterRead -deadlock
+RefusedBlock refused-block-mutant-forgets-task TaskKept -deadlock
+RefusedBlock refused-block-mutant-again BoundedRecovery -deadlock
+RefusedBlock refused-block-mutant-memory-only NeverSendsHandled -deadlock
+RefusedBlock refused-block-drive - -deadlock
+RefusedBlock refused-block-simulate-ideal simulate -deadlock -simulate num=20000 -depth 20 -seed 1
+RefusedBlock refused-block-simulate-nonideal simulate -deadlock -simulate num=20000 -depth 20 -seed 1
 VERDICTS
