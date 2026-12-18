@@ -4310,6 +4310,8 @@ pub const ReasoningEffort = union(enum) {
 
 pub const ToolPermissionDenialReason = enum {
     user_denied,
+    parent_denied,
+    parent_unanswered,
     auto_denied,
     review_caution,
     review_evidence_incomplete,

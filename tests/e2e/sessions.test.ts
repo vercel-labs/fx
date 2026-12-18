@@ -5848,13 +5848,17 @@ test("fx ask: main's deny refuses a subagent's approval request with its reason"
   // The child's first step waits until main has saved the turn that sent
   // its message, so its approval request starts main's next turn.
   const hold = holdChildAnswerInOrder(fixture.home);
+  let childAfter: string | null = null;
   const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body) && !body.includes("call_child_shell")) {
       const refused = await hold.answer();
       if (refused) return refused;
       return fakeGatewayToolCall("call_child_shell", "shell", { request: { action: "run", command: "touch approved.txt" } });
     }
-    if (isChildRequest(body)) return fakeGatewayFinalText(body.includes("not in this workspace") ? "CHILD_SAW_DENY" : "CHILD_NO_REASON");
+    if (isChildRequest(body)) {
+      childAfter = body;
+      return fakeGatewayFinalText(body.includes("not in this workspace") ? "CHILD_SAW_DENY" : "CHILD_NO_REASON");
+    }
     if (body.includes("I wait for your approval to run") && !body.includes("call_main_deny")) {
       return fakeGatewayToolCall("call_main_deny", "subagent", { action: "deny", agent: "asker", message: "not in this workspace" });
     }
@@ -5879,6 +5883,10 @@ test("fx ask: main's deny refuses a subagent's approval request with its reason"
     const lines = childLines(fixture.home, output.session_id);
     const childLog = logLines(fixture.home, lines[0].child) as any[];
     expect(JSON.stringify(childLog)).toContain("CHILD_SAW_DENY");
+    expect(childAfter).not.toBeNull();
+    expect(childAfter!).toContain("Permission denied by parent agent");
+    expect(childAfter!).toContain("parent_denied");
+    expect(childAfter!).not.toContain("Permission denied by user");
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
@@ -6037,6 +6045,9 @@ test("fx ask: a subagent's approval request that main leaves unanswered is refus
     expect(existsSync(join(fixture.workspace, "approved.txt"))).toBe(false);
     expect(childAfter).not.toBeNull();
     expect(childAfter!).toContain("ended its turn without answering");
+    expect(childAfter!).toContain("Permission denied because the parent agent did not answer");
+    expect(childAfter!).toContain("parent_unanswered");
+    expect(childAfter!).not.toContain("Permission denied by user");
     const lines = childLines(fixture.home, output.session_id);
     const childLog = logLines(fixture.home, lines[0].child) as any[];
     expect(JSON.stringify(childLog)).toContain("CHILD_SAW_FALLBACK");

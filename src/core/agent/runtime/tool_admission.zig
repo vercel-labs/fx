@@ -83,7 +83,7 @@ pub const TurnReviewCache = struct {
                 if (self.unavailable_reviews < max_turn_unavailable_reviews) self.unavailable_reviews += 1;
                 return;
             },
-            .user_denied, .auto_denied, .policy_denied, .permission_required => return,
+            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => return,
         }
         const exact_id = permissionActionId(call);
         for (self.holds.items) |entry| {
@@ -109,7 +109,7 @@ pub const TurnReviewCache = struct {
                 .exact_id = exact_id,
                 .detail = .evidence_incomplete,
             }),
-            .user_denied, .auto_denied, .review_unavailable, .policy_denied, .permission_required => unreachable,
+            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .review_unavailable, .policy_denied, .permission_required => unreachable,
         }
     }
 
@@ -1277,6 +1277,8 @@ fn permissionOutcomeSource(
 pub noinline fn permissionDeniedStatusLabel(reason: types.ToolPermissionDenialReason) []const u8 {
     return switch (reason) {
         .user_denied => "Denied",
+        .parent_denied => "Denied by parent",
+        .parent_unanswered => "Parent did not answer",
         .auto_denied => "Denied by auto agent",
         .review_caution => "Safety caution",
         .review_evidence_incomplete => "Review evidence incomplete",
