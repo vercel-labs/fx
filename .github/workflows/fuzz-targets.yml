@@ -1,0 +1,85 @@
+name: Fuzz targets
+
+# One group of fuzz targets for .github/workflows/fuzz.yml, which calls this
+# workflow once for each group that `scripts/fuzz_nightly.py matrix` prints.
+# GitHub runs at most 256 jobs from one matrix, so each group is a matrix of
+# its own. A called workflow runs with its caller's event and ref, so the
+# budget and the report below follow fuzz.yml's run.
+
+on:
+  workflow_call:
+    inputs:
+      targets:
+        description: The group's target names, as a JSON list
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Restores main's unit-test cache for the dependencies, compiler_rt, and
+      # libc it keeps. This job never saves a cache.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          # Main saves the unit test cache per shard; the shard with index 0
+          # runs zig build test, the widest build.
+          cache-key: ci-unit-ReleaseSafe-0
+
+      # shell_parity compares fx's parse with sh, dash, bash, and zsh.
+      - name: Install zsh
+        if: matrix.target == 'shell_parity'
+        run: command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+
+      - name: Fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          # Ubuntu has sh, dash, and bash, and the step above adds zsh, so
+          # shell_parity fails here if any of them is missing.
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
+          BUDGET_SECONDS: ${{ github.event_name == 'pull_request' && '120' || '1200' }}
+        run: >-
+          python3 -m scripts.fuzz_nightly run
+          --target "$TARGET"
+          --out fuzz-output
+          --budget-seconds "$BUDGET_SECONDS"
+
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz-output/
+          if-no-files-found: warn
+          retention-days: 30
+
+      # Only main reports, so a dispatch on a branch cannot open issues.
+      - name: Report failure
+        if: failure() && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          python3 -m scripts.fuzz_nightly report
+          --target "$TARGET"
+          --out fuzz-output
+          --repo "$GITHUB_REPOSITORY"
+          --run-url "$RUN_URL"
+          --commit "$GITHUB_SHA"

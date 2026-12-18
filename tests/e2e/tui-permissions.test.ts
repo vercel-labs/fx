@@ -3006,12 +3006,11 @@ try:
     # and wait for the paint fx writes into it; repeat until the terminal
     # cuts that paint with its start kept.
     cut = r"screen paint cut bytes=\d+ resumed_at=\d+ accepted_bytes=\d+ held=(\d+)"
-    stream = bytearray()
     for _ in range(20):
         at = len(trace())
         if not select.select([master], [], [], 15.0)[0]:
             raise TimeoutError("fx wrote nothing to read for 15 s")
-        stream += os.read(master, 4096)
+        os.read(master, 4096)
         wait_trace(at, cut, "a paint into the room one read made")
         if re.search(cut, trace()[at:]).group(1) != "0": break
     else:
@@ -3023,18 +3022,18 @@ try:
     after = bytearray(); deadline = time.monotonic() + 15
     while time.monotonic() < deadline and "Apply this change?" not in after.decode("utf-8", "replace"):
         after += drain(master, 0.1)
-    # The stream holds the first cut paint, the kept one, and what fx wrote
-    # after the bounce. A paint that starts again clears the screen and
-    # writes the kept paint's first row again; a resume past the kept start
-    # writes only the rows after it.
-    stream += after
-    end = stream.find(b"Apply this change?")
+    # after holds the kept cut paint still buffered in the PTY at the bounce,
+    # then what fx wrote after the bounce (the pre-resize cut was already
+    # drained above and may stop before the first marker on a 1 KiB PTY). A
+    # paint that starts again clears the screen and writes the kept paint's
+    # first row again; a resume past the kept start writes only later rows.
+    end = after.find(b"Apply this change?")
     whole = []
-    for m in re.finditer(rb"\x1b\[\?25l\x1b\[H\x1b\[2J", stream[:end]):
-        row = re.compile(rb"_MARKER_(\d{3})_").search(stream, m.end(), end)
-        if row and stream.find(b"\x1b[2J", m.end(), row.start()) < 0: whole.append(int(row.group(1)))
+    for m in re.finditer(rb"\x1b\[\?25l\x1b\[H\x1b\[2J", after[:end]):
+        row = re.compile(rb"_MARKER_(\d{3})_").search(after, m.end(), end)
+        if row and after.find(b"\x1b[2J", m.end(), row.start()) < 0: whole.append(int(row.group(1)))
     print(json.dumps({"whole_paint_first_rows": whole}), file=sys.stderr)
-    print(json.dumps({"repainted_from_kept_start": len(whole) >= 3 and whole[-1] == whole[1], "approval_shown": end >= 0}))
+    print(json.dumps({"repainted_from_kept_start": len(whole) >= 2 and whole[-1] == whole[0], "approval_shown": end >= 0}))
 finally:
     proc.kill(); proc.wait(timeout=5)
 `;

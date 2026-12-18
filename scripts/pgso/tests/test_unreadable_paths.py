@@ -457,7 +457,7 @@ class UnreadablePathTests(unittest.TestCase):
             (write("control"), "could not read the file to place at zig-out/bin/fx: ", lambda path: repository_copy.repository_copy(self.root, "test", {"zig-out/bin/fx": path}).__enter__()),
             (write("opt-size.txt"), "could not read opt-size function list: ", lambda path: pipeline.apply_profile(None, pipeline_paths, model.sha256_file(pipeline_paths.bitcode), opt_size_functions=path)),
             (write("no-merge.txt"), "could not read no-merge function list: ", lambda path: pipeline.rewrite_sparse_constants(toolchain, pipeline_paths, no_merge_functions=path)),
-            (libc, "could not read control link input: ", lambda path: linux._control_link(pipeline_paths)),
+            (libc, "could not read control link input: ", lambda path: linux.read_control_link(pipeline_paths.logs)),
         )
         for path, prefix, check in cases:
             with self.subTest(prefix=prefix):

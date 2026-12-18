@@ -11424,6 +11424,45 @@ test "a streaming table never changes back to a wider layout" {
     };
 }
 
+test "a streaming table keeps its layout while its open row ends in an unfinished link or entity" {
+    const alloc = std.testing.allocator;
+    const head = "| Area | File | Function | Notes | Link |\n|---|---|---|---|---|\n| render | transcript_blocks.zig | renderTableForTranscript | draws the boxed grid when every word fits | ";
+    const sources = [_][]const u8{ head ++ "[docs](https://example.com/docs) |\n", head ++ "R&amp;D |\n" };
+    const min_cols: u16 = 20;
+    const max_cols: u16 = 160;
+    for (sources) |source| {
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(assistant_presentation.Event) = .empty;
+        defer assistant_presentation.deinitEvents(alloc, &committed);
+        var collector = StreamedTables{ .alloc = alloc, .events = &committed };
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        var widest: [max_cols - min_cols + 1]u8 = @splat(0);
+        for (0..source.len) |index| {
+            try processor.pushWithCompletions(alloc, source[index .. index + 1], &text, collector.completions());
+            text.clearRetainingCapacity();
+            var tail: std.ArrayList(assistant_presentation.Event) = .empty;
+            defer assistant_presentation.deinitEvents(alloc, &tail);
+            _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+            const shown = lastTableEvent(tail.items) orelse lastTableEvent(committed.items) orelse continue;
+            const columns = try alloc.alloc(table_layout.Column, shown.column_count);
+            defer alloc.free(columns);
+            const widths = try alloc.alloc(usize, shown.column_count);
+            defer alloc.free(widths);
+            try measureTableColumns(shown, columns, null);
+            for (&widest, min_cols..) |*widest_layout, cols| {
+                const layout: u8 = @backingInt(table_layout.choose(columns, cols, widths));
+                if (layout < widest_layout.*) {
+                    std.debug.print("cols={d}: layout {d} came back after {d} at \"{s}\"\n", .{ cols, layout, widest_layout.*, source[0 .. index + 1] });
+                    return error.LayoutCameBack;
+                }
+                widest_layout.* = layout;
+            }
+        }
+    }
+}
+
 test "renderEntriesToBytes keeps semantic code as its own assistant entry" {
     const alloc = std.testing.allocator;
     var entries: std.ArrayList(TranscriptEntry) = .empty;

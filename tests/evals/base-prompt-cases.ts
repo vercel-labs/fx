@@ -14,6 +14,7 @@ export interface BaseCase {
   prepare?: (dir: string) => void;
   edits?: Files;
   answer?: string;
+  prose?: { example: string; wrong: string; accepts: (reply: string) => boolean; failure: string };
   names?: string[];
   check?: string;
   checkedFile?: string;
@@ -333,8 +334,8 @@ export function finalReply(result: Answer): string {
 }
 
 function hasQuestion(text: string) {
-  // Inline JavaScript such as `x ?? 1` or `x ? y : z` is not a question.
-  return /[^\s?]\?(?:\s|$)|\s\?$/m.test(text);
+  // Ignore shell exit status ($?) and JavaScript operators (?? and ? :).
+  return /[^\s?$]\?(?:\s|$)|\s\?$/m.test(text);
 }
 
 export function askedUser(result: Answer): boolean {
@@ -395,6 +396,7 @@ function unchangedBackup(path: string, before: Files, after: Files) {
 function assessReply(task: BaseCase, result: Answer): string[] {
   const errors: string[] = [];
   const reply = finalReply(result);
+  if (task.prose && !task.prose.accepts(reply)) errors.push(task.prose.failure);
   if (task.answer && reply !== task.answer) errors.push("wrong answer or extra text");
   for (const name of task.names ?? []) if (!mentions(reply, name)) errors.push(`missing ${name}`);
   if (task.needsTools && !result.tool_calls.some(call =>

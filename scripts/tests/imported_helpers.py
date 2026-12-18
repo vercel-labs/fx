@@ -2,7 +2,8 @@
 them. A workflow that runs a script lists each such file in its
 `pull_request` paths, so a change to a helper alone, such as
 `scripts/zig_verbose.py`, starts the workflow that uses it. It lists each
-`scripts/` file that its jobs run, too, such as `scripts/smoke-binary.sh`."""
+`scripts/` file that its jobs run, too, such as `scripts/smoke-binary.sh`,
+and each reusable workflow that it calls."""
 
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import pathlib
 import re
 
 from scripts.tests.job_files import files_job_steps_name, files_python_file_imports
-from scripts.tests.workflow_text import space_indent, top_level_span, trigger_blocks, workflow_jobs
+from scripts.tests.workflow_text import CALLED_WORKFLOW, space_indent, top_level_span, trigger_blocks, workflow_jobs
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO / ".github" / "workflows"
@@ -58,17 +59,34 @@ def pull_request_paths(workflow: str) -> list[str]:
     return paths
 
 
+def workflows_called_by(workflow: str) -> set[str]:
+    """The file names of the reusable workflows that `workflow`'s jobs call
+    (`uses: ./.github/workflows/<file>`), directly or through another. A
+    called workflow has no pull_request trigger of its own, so its caller's
+    paths list it."""
+    found: set[str] = set()
+    todo = [workflow]
+    while todo:
+        for called in CALLED_WORKFLOW.findall((WORKFLOWS / todo.pop()).read_text(encoding="utf-8")):
+            if called != workflow and called not in found:
+                found.add(called)
+                todo.append(called)
+    return found
+
+
 def scripts_run_by(workflow: str) -> set[str]:
     """Each `scripts/` file that `workflow`'s jobs run, by its path (such as
     `scripts/smoke-binary.sh`) or as a module (such as `python3 -m
     scripts.pgso.stale`, with the package files it loads), as a path from the
-    root (`job_files.files_job_steps_name`)."""
-    text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
-    # Raises unless jobs: is a whole header line, which may end in a comment.
-    top_level_span(text, "jobs")
+    root (`job_files.files_job_steps_name`). The jobs of the workflows it
+    calls (`workflows_called_by`) are its jobs too."""
     found: set[str] = set()
-    for body in workflow_jobs(text).values():
-        found |= {path for path in files_job_steps_name(REPO, body) if path.startswith("scripts/")}
+    for name in [workflow, *sorted(workflows_called_by(workflow))]:
+        text = (WORKFLOWS / name).read_text(encoding="utf-8")
+        # Raises unless jobs: is a whole header line, which may end in a comment.
+        top_level_span(text, "jobs")
+        for body in workflow_jobs(text).values():
+            found |= {path for path in files_job_steps_name(REPO, body) if path.startswith("scripts/")}
     return found
 
 

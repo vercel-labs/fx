@@ -205,21 +205,22 @@ pub fn presence() host_contract.SecretStorePresence {
     defer store.close();
     var key: login_store.KeyBuffer = .{};
     if (!boundKey(&key)) {
-        // The index is bounded (`login_store.max_index_bytes`), and so is
-        // what reading it takes. One fx cannot parse names no last key, so
-        // a process that binds none has no login until a sign-in rebuilds
-        // it (`LoginStore.readIndexForChange`).
+        // One fx cannot parse names no last key, so a process that binds
+        // none has no login until a sign-in rebuilds it
+        // (`LoginStore.readIndexForChange`).
         var scratch: [login_store.max_index_read_bytes]u8 = undefined;
-        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        var index = store.readIndex(fixed.allocator()) catch |err| return if (err == error.InvalidLoginIndex) .missing else .unavailable;
-        defer index.deinit(fixed.allocator());
+        var buffer_first: std.heap.BufferFirstAllocator = .init(&scratch, std.heap.page_allocator);
+        const index_alloc = buffer_first.allocator();
+        var index = store.readIndex(index_alloc) catch |err| return if (err == error.InvalidLoginIndex) .missing else .unavailable;
+        defer index.deinit(index_alloc);
         const last = index.last orelse return .missing;
         key.set(last) catch return .unavailable;
     }
     var scratch: [login_store.max_entry_bytes * 2]u8 = undefined;
-    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    var entry = (store.readEntry(fixed.allocator(), key.slice()) catch return .unavailable) orelse return .missing;
-    defer entry.deinit(fixed.allocator());
+    var buffer_first: std.heap.BufferFirstAllocator = .init(&scratch, std.heap.page_allocator);
+    const entry_alloc = buffer_first.allocator();
+    var entry = (store.readEntry(entry_alloc, key.slice()) catch return .unavailable) orelse return .missing;
+    defer entry.deinit(entry_alloc);
     return if (store.credentialPresent(entry.credential)) .present else .missing;
 }
 
@@ -265,10 +266,10 @@ fn requireWritableLoginStore() error{CredentialStorageUnavailable}!void {
     defer store.close();
     try requireWritableInStore(&store.fx_dir, login_index_lock_name, "index_lock");
     try requireWritableInStore(&store.fx_dir, login_index_file_name, "index");
-    // The index and the entry are bounded, and so is what reading them takes.
     var index_scratch: [login_store.max_index_read_bytes]u8 = undefined;
-    var index_fixed = std.heap.FixedBufferAllocator.init(&index_scratch);
-    var index = store.readIndex(index_fixed.allocator()) catch |err| switch (err) {
+    var index_buffer_first: std.heap.BufferFirstAllocator = .init(&index_scratch, std.heap.page_allocator);
+    const index_alloc = index_buffer_first.allocator();
+    var index = store.readIndex(index_alloc) catch |err| switch (err) {
         // One fx cannot parse names no last login, and the sign-in's save
         // rebuilds it from the entries (`LoginStore.readIndexForChange`).
         error.InvalidLoginIndex, error.OutOfMemory => {
@@ -284,17 +285,18 @@ fn requireWritableLoginStore() error{CredentialStorageUnavailable}!void {
             return error.CredentialStorageUnavailable;
         },
     };
-    defer index.deinit(index_fixed.allocator());
+    defer index.deinit(index_alloc);
     const last = index.last orelse return;
     const entry_name = StoreName.of(last, json_suffix);
     try requireWritableInStore(&store.logins_dir, entry_name.slice(), "entry");
     var entry_scratch: [login_store.max_entry_bytes * 2]u8 = undefined;
-    var entry_fixed = std.heap.FixedBufferAllocator.init(&entry_scratch);
-    var entry = (store.readEntry(entry_fixed.allocator(), last) catch |err| {
+    var entry_buffer_first: std.heap.BufferFirstAllocator = .init(&entry_scratch, std.heap.page_allocator);
+    const entry_alloc = entry_buffer_first.allocator();
+    var entry = (store.readEntry(entry_alloc, last) catch |err| {
         debug_trace.logf("auth", "sign-in storage check skipped the last login reason=entry err={t}", .{err});
         return;
     }) orelse return;
-    defer entry.deinit(entry_fixed.allocator());
+    defer entry.deinit(entry_alloc);
     if (!login_store.validKey(entry.credential)) return;
     const lock_name = StoreName.of(entry.credential, lock_suffix);
     try requireWritableInStore(&store.credentials_dir, lock_name.slice(), "credential_lock");
@@ -1664,8 +1666,9 @@ pub fn loginIndexRefusalText(buffer: []u8) ?[]const u8 {
     var store = (LoginStore.open(false) catch return null) orelse return null;
     defer store.close();
     var scratch: [login_store.max_index_read_bytes]u8 = undefined;
-    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-    var index = store.readIndex(fixed.allocator()) catch |err| {
+    var buffer_first: std.heap.BufferFirstAllocator = .init(&scratch, std.heap.page_allocator);
+    const index_alloc = buffer_first.allocator();
+    var index = store.readIndex(index_alloc) catch |err| {
         var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const place = store_file.placeOf(&place_buffer, home, &.{login_index_file_name});
         return switch (err) {
@@ -1675,7 +1678,7 @@ pub fn loginIndexRefusalText(buffer: []u8) ?[]const u8 {
             else => null,
         };
     };
-    index.deinit(fixed.allocator());
+    index.deinit(index_alloc);
     return null;
 }
 
@@ -5220,6 +5223,67 @@ test "a sign-in is refused while the last login's credential or the login index 
     defer index_file.close(std.testing.io);
     try index_file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o400));
     try std.testing.expectError(error.CredentialStorageUnavailable, requireSignInStorage());
+}
+
+/// A Vercel sign-in's login after its team pick: ids and a slug of the
+/// lengths Vercel gives, so its entry is as large as a real one.
+fn fullSizeTestLogin(alloc: Allocator, team_slug: []const u8) !Session {
+    return testLogin(alloc, "token-a", "team_" ++ text_utils.repeat("t", 24), team_slug, text_utils.repeat("a", 24));
+}
+
+test "presence reads a login entry of real size that another fx filed" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "example-team-slug-of-26-ch", text_utils.repeat("s", 128) }) |team_slug| {
+        var home = try StoreTestHome.init(alloc);
+        defer home.deinit(alloc);
+        home.install();
+        var login = try fullSizeTestLogin(alloc, team_slug);
+        defer login.deinit(alloc);
+        try signInAsAnotherFx(alloc, login);
+        try std.testing.expectEqual(host_contract.SecretStorePresence.present, presence());
+        try expectLoadedToken(alloc, "token-a");
+    }
+}
+
+test "a sign-in is refused while the last login's credential of real size cannot be written" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var login = try fullSizeTestLogin(alloc, "example-team-slug-of-26-ch");
+    defer login.deinit(alloc);
+    try signInAsAnotherFx(alloc, login);
+    try requireSignInStorage();
+
+    var credentials = try home.tmp.dir.openDir(std.testing.io, ".fx/credentials", .{});
+    defer credentials.close(std.testing.io);
+    var file = try credentials.openFile(std.testing.io, text_utils.repeat("a", 24) ++ ".json", .{});
+    defer file.close(std.testing.io);
+    try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(0o400));
+    try std.testing.expectError(error.CredentialStorageUnavailable, requireSignInStorage());
+}
+
+test "presence reads a login index with every key fx lists at the longest a key can be" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var login = try testLogin(alloc, "token-a", "team_a", null, "user_x");
+    defer login.deinit(alloc);
+    try signInAsAnotherFx(alloc, login);
+
+    var index: std.ArrayList(u8) = .empty;
+    defer index.deinit(alloc);
+    try index.appendSlice(alloc, "{\"version\":2,\"keys\":[");
+    for (0..login_store.max_index_keys - 1) |n| {
+        try index.print(alloc, "\"{d:0>128}.{s}\",", .{ n, text_utils.repeat("k", 128) });
+    }
+    const last = "user_x.team_a";
+    try index.print(alloc, "\"{s}\"],\"last\":\"{s}\"}}", .{ last, last });
+    try std.testing.expect(index.items.len <= login_store.max_index_bytes);
+    try writeTestIndex(&home, index.items);
+    try std.testing.expectEqual(host_contract.SecretStorePresence.present, presence());
 }
 
 fn writeTestIndex(home: *StoreTestHome, bytes: []const u8) !void {
