@@ -63,6 +63,8 @@ import {
   turnSettled,
   shellQuote,
   rethrowUnlessNothingFound,
+  RUNNING_ROW,
+  toolRowLines,
 } from "./tmux-helpers";
 import { childLines, childWork, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 import { expectPermissionModeContext } from "./permission-mode-context";
@@ -4644,13 +4646,23 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       done: "● Read a.md",
     },
     {
-      name: "a streaming search shows a pending row before its pattern arrives",
+      name: "a streaming search shows no row until its pattern arrives",
       tool: "grep_files",
       held: '{"pat',
       rest: 'tern":"alpha"}',
       input: { pattern: "alpha" },
-      whileHeld: "● Preparing to search",
+      whileHeld: null,
       done: "● Searched alpha",
+    },
+    {
+      // Whole arguments name the call, though no catalog holds the name.
+      name: "a streaming toolbox open of a name fx doesn't hold shows its row once its arguments are whole",
+      tool: "toolbox",
+      held: '{"open":"nope-skill"}',
+      rest: "",
+      input: { open: "nope-skill" },
+      whileHeld: "● Preparing to open nope-skill",
+      done: "● Couldn't",
     },
   ]) {
     test(
@@ -4704,6 +4716,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         const bare = /^(●|├|└) [A-Z][a-z]+$/;
         const held: string[][] = [];
         if (scenario.whileHeld) await session!.waitForText(scenario.whileHeld, TIMEOUT);
+        // A call whose target has not arrived has no row at all.
+        else expect(toolRows(await session!.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT))).toEqual([]);
         for (let frame = 0; frame < 20; frame += 1) {
           const seen = heartbeats;
           await waitForCondition(() => heartbeats > seen, "a heartbeat of the held named-row call");
@@ -4911,13 +4925,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       writeFileSync(join(root!, "workspace", "notes.txt"), "toolbox run notes\n");
 
       await session!.sendText("Fetch the page, search the web, and read the notes.");
-      // Only the run's tool is in, so the pending row names the builtin tool
-      // without claiming execution before finish.
-      const unnamed = await waitForScrollback(
-        session!,
-        (value) => value.includes("● Preparing to fetch"),
-        "the pending fetch row while the run names only its tool",
-      );
+      // Only the run's tool is in, not its page, so the run has no row yet
+      // and claims nothing before finish.
+      const unnamed = await session!.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT);
+      expect(toolRowLines(unnamed)).toEqual([]);
+      expect(unnamed).not.toContain("Preparing to fetch");
       expect(unnamed).not.toContain("Running web_fetch");
       expect(unnamed).not.toContain("Fetching");
       // Its url is in and the rest of its arguments are not, so the pending
@@ -5041,18 +5053,24 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const treeRows = (pane: string) =>
         pane.split("\n").map((line) => line.trim()).filter((line) => /^(●|├|└) /.test(line));
       await session!.sendText("Check the subagents twice.");
-      // The second call updates the existing group while pending, then folds
-      // with the first once it finishes, matching resume.
+      // While its arguments are partial the second call has no row and the
+      // group does not count it. Once they are whole it updates the existing
+      // row, then folds with the first once it finishes, matching resume.
       const frames: string[][] = [];
       await waitForScrollback(session!, (value) => value.includes("Checked subagents"), "the first status row");
       startSecond.resolve();
-      await waitForScrollback(session!, (value) => value.includes("Preparing a subagent request · 1 completed"), "the pending subagent row");
+      await waitForCondition(() => heartbeats > 0, "the held second status call");
+      const unnamed = await session!.waitForSteadyPane((pane) => treeRows(pane).length > 0, TIMEOUT);
+      expect(treeRows(unnamed)).toEqual(["● Checked subagents"]);
       for (let i = 0; i < 15; i += 1) {
         const seen = heartbeats;
         await waitForCondition(() => heartbeats > seen, "a heartbeat of the held subagent arguments");
         frames.push(treeRows(await session!.capturePane()));
       }
+      const beforeRest = frames.length;
       sendRest?.();
+      await waitForScrollback(session!, (value) => value.includes("Preparing a subagent request · 1 completed"), "the subagent row once its arguments are whole");
+      const firstPending = frames.length;
       // The arguments are complete but the call has not run yet.
       for (let i = 0; i < 15; i += 1) {
         const seen = heartbeats;
@@ -5068,9 +5086,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await new Promise((resolve) => setTimeout(resolve, 30));
       }
       for (const frame of frames) expect(frame.some((row) => row.includes("Managing"))).toBe(false);
-      const isPendingRow = (row: string) => row === "● Preparing a subagent request · 1 completed";
-      expect(frames.some((frame) => frame.some(isPendingRow))).toBe(true);
-      const firstPending = frames.findIndex((frame) => frame.some(isPendingRow));
+      for (const frame of frames.slice(0, beforeRest)) expect(frame).toEqual(["● Checked subagents"]);
       for (const frame of frames.slice(firstPending, beforeFinish)) {
         expect(frame).toEqual(["● Preparing a subagent request · 1 completed"]);
         expect(frame.some((row) => row.includes("Checking"))).toBe(false);

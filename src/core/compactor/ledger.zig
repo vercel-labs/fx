@@ -24,8 +24,8 @@ const Allocator = std.mem.Allocator;
 
 /// How the model starts the notes of a turn: `Turn 12`, or `Turn in
 /// progress`.
-pub const turn_label = "Turn";
-pub const in_between_label = "In between:";
+const turn_label = "Turn";
+const in_between_label = "In between:";
 
 /// A turn the notes are asked for, and the tool calls it shows.
 pub const Heading = struct {
@@ -688,7 +688,7 @@ fn sectionHeading(plain: []const u8) ?SectionHeading {
 }
 
 /// What a line of the notes starts, read as `read` reads it.
-pub const LineStart = union(enum) {
+const LineStart = union(enum) {
     /// A note for calls `first` through `last`.
     tools: struct { first: usize, last: usize },
     section: Section,

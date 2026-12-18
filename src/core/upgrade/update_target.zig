@@ -9,7 +9,7 @@ pub const max_manifest_bytes: usize = 4096;
 pub const max_latest_version_bytes: usize = 128;
 pub const max_version_bytes: usize = 32;
 pub const max_revision_bytes: usize = 64;
-pub const display_revision_bytes: usize = 7;
+const display_revision_bytes: usize = 7;
 const min_revision_bytes: usize = display_revision_bytes;
 pub const max_version_label_bytes: usize = max_version_bytes + 1 + display_revision_bytes + " (dev)".len;
 
@@ -187,7 +187,7 @@ pub fn normalizeVersion(raw: []const u8) []const u8 {
     return raw;
 }
 
-pub fn compareVersions(a: []const u8, b: []const u8) std.math.Order {
+fn compareVersions(a: []const u8, b: []const u8) std.math.Order {
     const av = parseVersionParts(a);
     const bv = parseVersionParts(b);
     if (av[0] != bv[0]) return std.math.order(av[0], bv[0]);

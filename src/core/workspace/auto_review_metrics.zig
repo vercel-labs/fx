@@ -15,13 +15,13 @@ const tool_call_metrics = @import("tool_call_metrics.zig");
 
 pub const recent_capacity: usize = 64;
 pub const held_capacity: usize = 32;
-pub const max_tool_name_len: usize = 64;
-pub const max_action_kind_len: usize = 16;
-pub const max_reason_len: usize = 48;
+const max_tool_name_len: usize = 64;
+const max_action_kind_len: usize = 16;
+const max_reason_len: usize = 48;
 /// Bytes kept of the reviewed command, file path, or tool arguments.
-pub const max_action_len: usize = 240;
+const max_action_len: usize = 240;
 /// Bytes kept of the reviewer's rationale.
-pub const max_rationale_len: usize = 1024;
+const max_rationale_len: usize = 1024;
 
 /// Sends kept for one review, as the review's own log keeps them
 /// (`auto_classifier.AttemptLog.capacity`): two minutes of tries can send
@@ -29,13 +29,13 @@ pub const max_rationale_len: usize = 1024;
 /// the rest.
 pub const max_attempts: usize = 16;
 /// Bytes kept of a failed send's error name, such as `ConnectionRefused`.
-pub const max_error_name_len: usize = 40;
+const max_error_name_len: usize = 40;
 /// Bytes kept of AI Gateway's reason for a refused send, as the review's
 /// own log keeps it (`review_retry.max_gateway_reason_bytes`).
-pub const max_gateway_reason_len: usize = 160;
+const max_gateway_reason_len: usize = 160;
 
 /// What one send to the reviewer returned.
-pub const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
+const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
 
 /// One send to the reviewer: its result, how long it took, and for a failed
 /// send what failed.

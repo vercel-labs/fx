@@ -282,7 +282,7 @@ pub fn writeToolCallUpdate(w: *std.Io.Writer, tool_call_id: []const u8, status: 
     try writeToolCallUpdateWithCommandResult(w, tool_call_id, status, content_text, null);
 }
 
-pub fn writeToolCallUpdateWithCommandResult(
+fn writeToolCallUpdateWithCommandResult(
     w: *std.Io.Writer,
     tool_call_id: []const u8,
     status: ToolCallStatus,

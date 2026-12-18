@@ -67,7 +67,7 @@ const SwitchInputsSession = struct {
 };
 
 /// A save-failure notice in the transcript: its entry and the save's error.
-pub const WrittenSaveFailure = struct {
+const WrittenSaveFailure = struct {
     entry_id: u32,
     failure: anyerror,
 };
@@ -546,7 +546,7 @@ pub fn selectionAfterLoadedPage(
 
 /// What the picker does with the session a launch named (D112) after a
 /// poll. Pure.
-pub const LaunchPickStep = enum {
+const LaunchPickStep = enum {
     /// No listing shows its row yet, or an open the person chose runs.
     wait,
     /// Open the selected row, the session's own, as Enter does: its folder
@@ -559,7 +559,7 @@ pub const LaunchPickStep = enum {
     drop,
 };
 
-pub const LaunchPickFacts = struct {
+const LaunchPickFacts = struct {
     load_state: session_catalog.LoadState,
     /// The picker shows v2's sessions while the listing still reads v1's.
     rest_loading: bool,

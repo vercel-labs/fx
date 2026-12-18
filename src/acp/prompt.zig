@@ -118,7 +118,7 @@ const runtime_gateway_step = @import("../core/agent/runtime/gateway_step.zig");
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
 
-pub const no_active_session_rpc_error = jsonrpc.RpcError{
+const no_active_session_rpc_error = jsonrpc.RpcError{
     .code = ErrorCode.invalid_params,
     .message = "No active session",
 };
@@ -2311,7 +2311,7 @@ pub const PromptCommand = enum {
 };
 
 /// What the server found a prompt to be before its worker started.
-pub const Preclassified = union(enum) {
+const Preclassified = union(enum) {
     turn,
     command: PromptCommand,
 };
@@ -2368,7 +2368,7 @@ pub fn promptCommand(
     };
 }
 
-pub fn isManualCompactParams(
+fn isManualCompactParams(
     state: *const server.ServerState,
     session: *const server.ActiveSessionState,
     alloc: Allocator,

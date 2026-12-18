@@ -266,7 +266,7 @@ pub const InputLimits = struct {
 
 pub const default_input_limits: InputLimits = .{};
 
-pub const FinalizeFailure = struct {
+const FinalizeFailure = struct {
     owner: Owner,
     error_name: []const u8,
 };
@@ -285,7 +285,7 @@ pub const ResetReason = union(enum) {
     stalled,
 };
 
-pub const BoundaryState = enum {
+const BoundaryState = enum {
     capturing,
     end_candidate,
 };

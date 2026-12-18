@@ -19,16 +19,16 @@ const std = @import("std");
 pub const max_pattern_bytes: usize = 1024;
 
 /// The most instructions one compiled program may hold.
-pub const max_program_insts: usize = 4096;
+const max_program_insts: usize = 4096;
 
 /// The deepest group nesting a pattern may use.
-pub const max_group_depth: usize = 32;
+const max_group_depth: usize = 32;
 
 /// Errors from compiling a regular expression.
 pub const CompileError = std.mem.Allocator.Error || error{ InvalidPattern, PatternTooLong };
 
 /// Why a pattern was refused by `compile`.
-pub const ProblemKind = enum {
+const ProblemKind = enum {
     inline_flag,
     word_boundary,
     counted_repeat,

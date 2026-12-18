@@ -301,7 +301,7 @@ pub fn settleOpenPasteAtExitOn(fd: std.posix.fd_t) void {
 }
 
 /// How a `[y/N]` prompt's read of an open paste ended.
-pub const PromptPasteEnd = enum { ended, input_gone };
+const PromptPasteEnd = enum { ended, input_gone };
 
 /// A `[y/N]` prompt outside fx ask read part of a paste or, with
 /// `line_open`, of a line: reads and drops the input through `marks` until
@@ -2065,7 +2065,7 @@ fn probeTerminal(
 
 /// The notice that says why `fx ask` shows fx's own colors in place of the
 /// configured theme, held by value so the probe needs no allocator.
-pub const ThemeNotice = struct {
+const ThemeNotice = struct {
     buf: [1024]u8 = undefined,
     len: usize = 0,
 

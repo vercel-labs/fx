@@ -96,7 +96,7 @@ pub const RunOutcome = union(enum) {
     exit: u8,
 };
 
-pub const BeforeInteractiveResult = union(enum) {
+const BeforeInteractiveResult = union(enum) {
     interactive: cli_surface.InteractiveLaunch,
     returned,
     exit: u8,

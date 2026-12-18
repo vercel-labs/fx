@@ -20,15 +20,15 @@ const test_server = @import("test_server.zig");
 const Allocator = std.mem.Allocator;
 
 /// The leading hex digits of the host key (I1).
-pub const host_key_bytes: usize = 8;
+const host_key_bytes: usize = 8;
 /// The random bytes that end a sandbox name, as twelve hex digits (I2).
 const name_random_bytes: usize = 6;
 /// A leftover sandbox older than this is deleted by the sweep (I1).
-pub const sweep_age_ms: i64 = 60 * 60 * 1000;
+const sweep_age_ms: i64 = 60 * 60 * 1000;
 /// The most sandbox names the sweep reads in one run (I1).
-pub const sweep_list_limit: usize = 200;
+const sweep_list_limit: usize = 200;
 /// The newest `runs/` folders kept (I1).
-pub const kept_runs: usize = 20;
+const kept_runs: usize = 20;
 /// The folder under the state folder that holds each isolated run's files (I3).
 pub const runs_dir = "runs";
 const max_name_bytes: usize = 256;
@@ -152,7 +152,7 @@ pub const ListPage = struct {
 
 /// I1: one list reply, its sandboxes with their names and creation times, and the next cursor.
 /// The page is on `arena`.
-pub fn parseListPage(arena: Allocator, bytes: []const u8) reply.ParseError!ListPage {
+fn parseListPage(arena: Allocator, bytes: []const u8) reply.ParseError!ListPage {
     return reply.parseWiped(ListPage, arena, bytes, listPageOf);
 }
 
@@ -196,7 +196,7 @@ fn cursorOf(scratch: Allocator, pagination: ?std.json.Value) reply.ParseError!?[
 /// `running`, and it was created more than an hour before `now_ms`. A sandbox that is still live is
 /// never swept, even when it is old: a run whose runner died stops at its own timeout. The reply
 /// names `created_ms`, so its age is held at the ends of i64 rather than overflowing (R3.1).
-pub fn shouldDelete(item: Listed, prefix: []const u8, now_ms: i64) bool {
+fn shouldDelete(item: Listed, prefix: []const u8, now_ms: i64) bool {
     const status = item.status orelse return false;
     return std.mem.startsWith(u8, item.name, prefix) and
         !std.mem.eql(u8, status, "running") and
@@ -323,7 +323,7 @@ test "a sweep asks for the next page with cursor=, the field the sandbox list re
     try testing.expectEqualStrings("GET /v2/sandboxes?project=prj_1&sortBy=name&namePrefix=fx-&cursor=c2&teamId=team_1 HTTP/1.1", server.line(1));
 }
 
-pub const RunEntry = struct {
+const RunEntry = struct {
     name: []const u8,
     /// The folder's modification time, in milliseconds since the epoch.
     mtime_ms: i64,
@@ -331,7 +331,7 @@ pub const RunEntry = struct {
 
 /// I1: the `runs/` folders beyond the newest `kept_runs`, by folder mtime. It reorders `runs`, newest
 /// first, and returns the old tail.
-pub fn runsToDelete(runs: []RunEntry) []RunEntry {
+fn runsToDelete(runs: []RunEntry) []RunEntry {
     if (runs.len <= kept_runs) return runs[0..0];
     var index: usize = 1;
     while (index < runs.len) : (index += 1) {

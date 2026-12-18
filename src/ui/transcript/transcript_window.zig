@@ -43,7 +43,7 @@ pub const Dir = enum { older, newer };
 
 pub const Range = struct { from: Seq, to: Seq };
 
-pub const CtrlO = struct {
+const CtrlO = struct {
     open: bool = false,
     lo: Seq = 0,
     hi: Seq = 0,
@@ -53,7 +53,7 @@ pub const CtrlO = struct {
     pending_dir: Dir = .older,
 };
 
-pub const LiveSet = struct {
+const LiveSet = struct {
     ids: [max_live]BlockId = undefined,
     len: u16 = 0,
 

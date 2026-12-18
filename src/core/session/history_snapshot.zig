@@ -217,7 +217,7 @@ fn freeAny(alloc: Allocator, comptime T: type, value: T) void {
 //                  encoded ConversationEnvelope
 // ---------------------------------------------------------------------------
 
-pub const FrameMeta = struct {
+const FrameMeta = struct {
     /// Offset of this frame inside the cache file.
     file_offset: u64,
     /// Offset of the corresponding line inside events.jsonl.

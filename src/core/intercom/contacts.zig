@@ -36,7 +36,7 @@ const temp_suffix = ".json.tmp";
 /// The most files one scan looks at. The folder holds a record and a lock
 /// for each chat open in an fx with Intercom on, so this is far more than a
 /// person runs; a scan that meets more lists the first it read and says so.
-pub const max_scan_files = 4096;
+const max_scan_files = 4096;
 /// How many times `take` opens the lock file again after a reader removed
 /// the one it locked. Each retry needs a reader that removed a stale file in
 /// the same instant, so a third is never needed in practice.

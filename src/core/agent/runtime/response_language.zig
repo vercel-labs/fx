@@ -25,7 +25,7 @@ pub const Decision = enum {
     undecidable,
 };
 
-pub const DecisionInput = struct {
+const DecisionInput = struct {
     expected: ?Script,
     candidate: Evidence,
     correction_attempted: bool = false,

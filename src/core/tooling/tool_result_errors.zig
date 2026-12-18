@@ -10,7 +10,7 @@ const tool_dispatch = @import("tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const DetailValue = union(enum) {
+const DetailValue = union(enum) {
     string: []const u8,
     /// A URL as `url_reader.writeDisplay` already shows it. It is written as
     /// it is: a `maskSecrets` pass would cut its tail after a credential key
@@ -26,7 +26,7 @@ pub const Detail = struct {
     value: DetailValue,
 };
 
-pub const ExecutionFailure = struct {
+const ExecutionFailure = struct {
     tool_name: []const u8,
     message: []const u8,
     details: []const Detail = &.{},
@@ -43,7 +43,7 @@ pub const TerminalActionFieldCorrection = struct {
     conflicts: []const TerminalActionFieldConflict,
 };
 
-pub const TerminalActionFieldCorrectionView = struct {
+const TerminalActionFieldCorrectionView = struct {
     invalid_field_count: usize,
 };
 
@@ -155,7 +155,7 @@ pub fn inspectTerminalActionFieldCorrection(
     };
 }
 
-pub const ToolOutputClassification = enum {
+const ToolOutputClassification = enum {
     structured_tool_execution_failed,
     active_legacy_tool_failure,
     adapter_semantic_failure,
@@ -585,7 +585,7 @@ pub fn isToolOutputError(output: []const u8) bool {
     };
 }
 
-pub fn classifyToolOutput(output: []const u8) ToolOutputClassification {
+fn classifyToolOutput(output: []const u8) ToolOutputClassification {
     if (isToolErrorOutputType(output, "tool_execution_failed")) {
         return .structured_tool_execution_failed;
     }

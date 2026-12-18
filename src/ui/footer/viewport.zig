@@ -48,7 +48,7 @@ pub const Geometry = struct {
     }
 };
 
-pub const InputPointerPosition = struct {
+const InputPointerPosition = struct {
     row_index: usize,
     content_column: usize,
 };
@@ -58,7 +58,7 @@ pub const Cursor = struct {
     col: u16,
 };
 
-pub const ComposedFooterRow = struct {
+const ComposedFooterRow = struct {
     row: u16,
     text: std.ArrayList(u8) = .empty,
 

@@ -116,7 +116,7 @@ const CostRequest = struct {
     messages: ?[]const CostMessage = null,
 };
 
-pub const MeasurementError = error{ OutOfMemory, InvalidRequestMeasurement };
+const MeasurementError = error{ OutOfMemory, InvalidRequestMeasurement };
 
 /// Borrows the prepared body and request; releases parsing scratch before returning.
 /// Image payloads are transport bytes, not text. Their initial token cost is unknown.

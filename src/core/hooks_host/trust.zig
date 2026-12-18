@@ -34,7 +34,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const Hash = [Sha256.digest_length]u8;
 /// A hash as hex text: two characters for each byte.
 const hex_length = 2 * Sha256.digest_length;
-pub const HashHex = [hex_length]u8;
+const HashHex = [hex_length]u8;
 
 /// `~/.fx/hooks-trust.json`, or under `$FX_HOME`. The caller owns the result.
 pub fn path(alloc: std.mem.Allocator, home: []const u8) ![]u8 {

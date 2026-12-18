@@ -73,7 +73,7 @@ pub fn formatHttpErrorMessage(alloc: Allocator, status: std.http.Status, detail:
     return formatHttpDiagnostic(alloc, status, detail, httpErrorTitle(status_code), max_published_error_bytes);
 }
 
-pub const HttpErrorNotice = struct {
+const HttpErrorNotice = struct {
     body: []u8,
     codes: []u8,
     /// The Token Pass cause a 403's JSON error message names, read from the

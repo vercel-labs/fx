@@ -10,7 +10,7 @@ const wire = @import("wire.zig");
 const mrtr = @import("mrtr.zig");
 
 /// The longest a list may stay fresh (24 hours, like `rmcp`).
-pub const max_ttl_ms: u32 = 24 * 60 * 60 * 1000;
+const max_ttl_ms: u32 = 24 * 60 * 60 * 1000;
 
 pub const Page = struct {
     /// The raw `tools` array.

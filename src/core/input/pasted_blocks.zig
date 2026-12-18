@@ -41,7 +41,7 @@ pub fn countLines(bytes: []const u8) usize {
     return lines;
 }
 
-pub fn countCodepoints(bytes: []const u8) usize {
+fn countCodepoints(bytes: []const u8) usize {
     var count: usize = 0;
     var i: usize = 0;
     while (i < bytes.len) {
@@ -66,7 +66,7 @@ pub fn formatPlaceholder(buf: []u8, id: usize, line_count: usize) ![]const u8 {
 /// Replace every registered pasted-text span with its matching block content.
 /// If nothing matches, returns `text` and `owned=false` — callers must not free
 /// the result in that case.
-pub const ExpandResult = struct {
+const ExpandResult = struct {
     text: []const u8,
     owned: bool,
 };
@@ -245,7 +245,7 @@ pub fn registeredPlaceholderSpanStartingAt(
     };
 }
 
-pub const PlaceholderSpan = struct { start: usize, end: usize, id: usize };
+const PlaceholderSpan = struct { start: usize, end: usize, id: usize };
 
 /// Maps a byte offset in placeholder-bearing input into the expanded text.
 /// Returns null when the offset lands inside a placeholder span.

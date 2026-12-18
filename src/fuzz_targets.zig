@@ -170,6 +170,7 @@ test {
     _ = @import("core/cli/decision_exit_fuzz.zig");
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
+    _ = @import("ui/transcript/runtime.zig");
     _ = @import("ui/transcript/tool_group_projection.zig");
     _ = @import("core/flight_recorder/reader_fuzz.zig");
     _ = @import("core/flight_recorder/gaps_fuzz.zig");

@@ -11,7 +11,7 @@ const request = @import("request.zig");
 
 pub const Id = request.Id;
 
-pub const max_subs = 4;
+const max_subs = 4;
 
 /// The notification types a filter can ask for, as bits (`bit`): the
 /// list-changed fields of `subscriptions/listen`.

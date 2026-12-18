@@ -34,7 +34,7 @@ pub const ConfiguredServerSnapshot = struct {
     }
 };
 
-pub const LocalConfigSnapshot = struct {
+const LocalConfigSnapshot = struct {
     servers: []ConfiguredServerSnapshot,
     configuration_issues: []ConfigurationIssue,
 

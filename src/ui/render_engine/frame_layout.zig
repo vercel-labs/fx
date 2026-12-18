@@ -8,7 +8,7 @@ const viewport_selection = @import("viewport_selection.zig");
 
 const Layout = types.Layout;
 
-pub const FramePlacementPolicy = enum {
+const FramePlacementPolicy = enum {
     compact_until_full,
 };
 
@@ -184,7 +184,7 @@ pub const SolveInput = struct {
     placement_policy: FramePlacementPolicy = .compact_until_full,
 };
 
-pub const PreservedRowReleasePlan = struct {
+const PreservedRowReleasePlan = struct {
     layout: FrameLayout,
     released_rows: u16,
 };
@@ -244,7 +244,7 @@ pub const FrameLayout = struct {
     }
 };
 
-pub const PaintPlanOptions = struct {
+const PaintPlanOptions = struct {
     footer_rows: footer_layout.FooterRows,
     viewport: viewport_selection.ViewportSelection,
     activity: activity_overlay.ActivityPlacement = .none,

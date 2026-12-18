@@ -19,7 +19,7 @@ else
 
 const Allocator = std.mem.Allocator;
 
-pub const ClockFn = *const fn (*anyopaque) i64;
+const ClockFn = *const fn (*anyopaque) i64;
 
 var default_clock_context: u8 = 0;
 
@@ -115,7 +115,7 @@ fn OwnedText(comptime capacity: usize) type {
 
 /// What one snapshot of the runtime's texts copies: the sign-in, the team, the
 /// model and the URL. The caller frees it with `deinit`.
-pub const OwnedInputs = struct {
+const OwnedInputs = struct {
     api_key: []u8,
     credential_source: ?types.CredentialSource = null,
     gateway_team: ?[]u8 = null,

@@ -217,7 +217,7 @@ const traced_command_names_src = [_][]const u8{
 };
 const traced_command_names = packed_words.pack(traced_command_names_src);
 
-pub const max_alias_target_len: usize = 64;
+const max_alias_target_len: usize = 64;
 
 /// A common command the startup files redefine.
 pub const RedefinedCommand = struct {

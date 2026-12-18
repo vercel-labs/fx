@@ -18,7 +18,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const row_text = @import("../../ui/footer/row_text.zig");
 
 /// Decides tool membership for `tool_set.narrow` from a profile.
-pub const ProfileTools = struct {
+const ProfileTools = struct {
     profile: *const profiles.Profile,
     role: profiles.Role,
     /// The built-in tools the run offers through toolbox.

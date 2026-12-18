@@ -21,7 +21,7 @@ const ModelRow = usage.report.ModelRow;
 const Period = usage.Period;
 
 /// Most model rows on screen at once; the window scrolls over the rest.
-pub const max_model_rows: usize = 10;
+const max_model_rows: usize = 10;
 
 pub const Projection = struct {
     active: bool = false,
@@ -123,19 +123,19 @@ fn messageOnly(p: Projection) bool {
 }
 
 /// A ChatGPT plan through Codex: limits instead of spend.
-pub fn isCodex(p: Projection) bool {
+fn isCodex(p: Projection) bool {
     const s = p.snapshot orelse return false;
     return s.scope == .codex;
 }
 
 /// A Grok plan: its allowance and credits instead of spend.
-pub fn isGrok(p: Projection) bool {
+fn isGrok(p: Projection) bool {
     const s = p.snapshot orelse return false;
     return s.scope == .grok;
 }
 
 /// A Google AI Ultra plan: its monthly allowance and model shares.
-pub fn isGoogle(p: Projection) bool {
+fn isGoogle(p: Projection) bool {
     const s = p.snapshot orelse return false;
     return s.scope == .google;
 }

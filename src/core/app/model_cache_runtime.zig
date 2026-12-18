@@ -87,7 +87,7 @@ const CatalogSource = enum {
 };
 
 /// What the list readers see can say of a model (`Runtime.copyAnswerFor`).
-pub const CopyAnswer = enum {
+const CopyAnswer = enum {
     /// Readers see a list this launch fetched, or a saved copy that lists the
     /// model: that list answers.
     list_answers,

@@ -13,7 +13,7 @@ pub const ProviderSwitchIntent = enum {
     post_oauth,
 };
 
-pub const ProviderSwitchFacts = struct {
+const ProviderSwitchFacts = struct {
     current: model_provider.ProviderId,
     target: model_provider.ProviderId,
     target_credential_ready: bool,
@@ -34,7 +34,7 @@ pub fn decideProviderSwitch(facts: ProviderSwitchFacts) ProviderSwitchDecision {
     return .prepare;
 }
 
-pub const LogoutFacts = struct {
+const LogoutFacts = struct {
     requested: ?model_provider.ProviderId,
     selected: model_provider.ProviderId,
     active_source: ?credentials.Source,
@@ -167,7 +167,7 @@ test "logout fallback excludes inactive removal and disconnected providers" {
     try std.testing.expectEqual([2]?model_provider.ProviderId{ null, null }, logoutFallbackProviders(facts));
 }
 
-pub const SignInCompletionAction = union(enum) {
+const SignInCompletionAction = union(enum) {
     vercel,
     switch_provider: model_provider.ProviderId,
     activate_source: credentials.Source,
@@ -223,14 +223,14 @@ pub fn decideCredentialChange(
     return if (secret_changed) .secret_only else .none;
 }
 
-pub const AuthReplayFacts = struct {
+const AuthReplayFacts = struct {
     authentication_rejected: bool,
     refreshable: bool,
     delivery_safe: bool,
     already_replayed: bool,
 };
 
-pub const AuthReplayDecision = enum {
+const AuthReplayDecision = enum {
     fail,
     refresh_and_replay,
 };

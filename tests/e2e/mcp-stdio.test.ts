@@ -569,19 +569,19 @@ describe("modern MCP stdio compatibility", () => {
       }
       // The tool's own rows; the load before them names the tool definition.
       const toolRows = (pane: string) => pane.split("\n").filter((line) => /^[●├└] /.test(line) && line.includes(TOOL_ROW));
-      // Before any arguments arrive, the third request shows Preparing a tool call
-      // without claiming execution or altering the two completed calls.
-      const beforeTarget = await tui.waitForPane(
-        (pane) => sendTarget !== undefined && pane.includes("Preparing a tool call"),
-        20_000,
-      );
-      expect(beforeTarget).toContain("└ Preparing a tool call · 2 completed");
-      expect(toolRows(beforeTarget)).toEqual([]);
+      // Before any arguments arrive, the third request has no row and nothing
+      // counts it: the tool's row keeps its two completed calls, and nothing
+      // claims execution.
+      await tui.waitForPane(() => sendTarget !== undefined, 20_000);
+      const beforeTarget = await tui.waitForSteadyPane((pane) => /^└ /m.test(pane), 20_000);
+      expect(toolRows(beforeTarget)).toEqual([`└ Used ${TOOL_ROW} ×2`]);
+      expect(beforeTarget).not.toContain("Preparing");
+      expect(beforeTarget).not.toContain("preparing");
       expect(beforeTarget.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
 
-      // Once arguments name the MCP tool, that same pending row updates in
-      // place to the resolved MCP label without leaving a separate toolbox row
-      // or claiming execution before finish.
+      // Once arguments name the MCP tool, the tool's row updates in place to
+      // count the pending call, without a separate toolbox row or claiming
+      // execution before finish.
       sendTarget?.();
       await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Preparing to use ${TOOL_ROW}`), 20_000);
       for (let sample = 0; sample < 6; sample += 1) {
@@ -3839,7 +3839,6 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     },
     60_000,
   );
-
 
   test.skipIf(!tmuxAvailable())(
     "the TUI and the trace name the rejected arguments when an MCP server refuses a call's parameters",

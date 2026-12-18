@@ -51,7 +51,7 @@ pub const Launch = struct {
     builtin: ?Builtin = null,
 };
 
-pub const InvocationError = error{ LocalPlacement, UnknownProfile } || std.mem.Allocator.Error;
+const InvocationError = error{ LocalPlacement, UnknownProfile } || std.mem.Allocator.Error;
 
 /// The one POSIX shell string that runs `command` through the runner in `cwd`. `exec` is the
 /// only word left bare. Every other word is quoted by `command_lex.quoteWord`, which leaves a
