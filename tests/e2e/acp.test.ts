@@ -21907,8 +21907,8 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  test(
-    "ACP keeps valid skills when a malformed neighbor is diagnosed",
+  for (const notices of [false, true]) test(
+    `ACP keeps skill discovery warnings out of chat ${notices ? "with" : "without"} client notices`,
     async () => {
       const root = createIsolatedRoot("fx-acp-skill-diagnostics-");
       const tracePath = join(root.root, "trace.log");
@@ -21931,6 +21931,10 @@ describe("acp: model-independent", () => {
         join(malformedDirectory, "SKILL.md"),
         `---\nname: acp-malformed-neighbor\nname: duplicate-acp-name\n---\n\n${malformedBody}\n`,
       );
+      const managedSkills = join(root.home, ".fx", "skills");
+      mkdirSync(managedSkills, { recursive: true });
+      const linkedDirectory = join(managedSkills, "linked-skill");
+      symlinkSync(validDirectory, linkedDirectory, "dir");
       const gateway = startFakeGateway([
         finalText("ACP skill diagnostic probe complete"),
       ]);
@@ -21943,15 +21947,9 @@ describe("acp: model-independent", () => {
             FX_TRACE_SCOPES: "skill,skills,acp,config",
           },
         });
-        await startAutoSession(client);
-        const result = await runPrompt(
-          client,
-          "Run the ACP skill discovery diagnostic probe.",
-          TIMEOUT,
-        );
-
-        expect(result.promptResult.error).toBeUndefined();
-        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+        const turn = await noticeTurn(client, "Run the ACP skill discovery diagnostic probe.");
+        expect(turn.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(1);
         const request = acpGatewayRequest(gateway.requests[0]!.body);
         const available = acpTaggedBlock(
@@ -21962,7 +21960,7 @@ describe("acp: model-independent", () => {
           .map((message) => acpContentText(message.content))
           .join("\n");
         expect(promptText).toContain(
-          '<skill_discovery_warning skipped_candidate_count="1" incomplete_root_count="0" missing_from_incomplete_roots="0" />',
+          '<skill_discovery_warning skipped_candidate_count="2" incomplete_root_count="0" missing_from_incomplete_roots="0" />',
         );
         expect(acpSkillOpenKeys(gateway.requests[0]!.body, "acp-valid-skill")).toEqual(["acp-valid-skill"]);
         expect(available).not.toContain("acp-malformed-neighbor");
@@ -21974,23 +21972,12 @@ describe("acp: model-independent", () => {
         expect(toolboxSchema?.inputSchema.properties.open.type).toBe("string");
         expect(toolboxSchema?.inputSchema.properties.resource.type).toBe("string");
 
-        const diagnosticNotices = result.messages.filter((message: any) =>
-          message.method === "session/update" &&
-          message.params?.update?.sessionUpdate === "agent_message_chunk" &&
-          message.params.update.content?.text?.includes("skill discovery warning:")
-        );
-        expect(diagnosticNotices).toHaveLength(1);
-        expect(diagnosticNotices[0].params.update.content.text).toContain(
-          malformedDirectory,
-        );
-        expect(diagnosticNotices[0].params.update.content.text).toContain(
-          "metadata is invalid (duplicate_recognized_key)",
-        );
-        expect(diagnosticNotices[0].params.update.content.text).not.toContain(
-          malformedBody,
-        );
+        expect(turn.messages.map((message) => message.text).join("")).toBe("ACP skill diagnostic probe complete");
+        expect(turn.notices).toEqual([]);
 
         const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain(linkedDirectory);
+        expect(trace).toContain("cause=link_not_followed");
         expect(trace).toContain(malformedDirectory);
         expect(trace).toContain("cause=duplicate_recognized_key");
         expect(trace).not.toContain(malformedBody);
