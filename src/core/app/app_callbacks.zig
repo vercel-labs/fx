@@ -1042,13 +1042,9 @@ pub fn Bindings(comptime App: type) type {
             agent.worker.installCooperativePulse(cooperativePulse(agent));
         }
 
-        fn agentFinalizeTurn(ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
+        fn agentFinalizeTurn(ctx: *anyopaque, finished: types.TurnFinished) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try agent.worker.pushTurnFinished(std.heap.c_allocator, .{
-                .turn_id = turn_id,
-                .outcome = outcome,
-                .disposition = disposition,
-            });
+            try agent.worker.pushTurnFinished(std.heap.c_allocator, finished);
         }
 
         /// While the hand-off holds a report or message for this agent, waits on
@@ -3169,7 +3165,7 @@ test "agent deps forward app callbacks through core types" {
 
     const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
     try deps.push_text(deps.ctx, .{ .assistant_rendered = "hello" });
-    try deps.finalize_turn(deps.ctx, 9, .completed, .length_limited);
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 9, .outcome = .completed, .disposition = .length_limited });
     try deps.propagate_history_turn(deps.ctx, .{ .compacted_summary = .{
         .summary = @constCast("summary"),
         .removed_turn_count = 1,
