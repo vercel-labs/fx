@@ -870,6 +870,7 @@ fn streamAgentCompletion(
         const diagnostics = vercel_failure_diagnostics.collect(alloc, payload, detail);
         return .{ .failed = .{
             .kind = kind,
+            .daily_limit = gateway_error_format.namesTokenPassWindowLimit(alloc, result.status, detail orelse ""),
             .http_status = result.status,
             .renews_credential_on_replay = renewed,
             .detail = detail,

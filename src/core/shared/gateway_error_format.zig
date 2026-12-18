@@ -410,6 +410,33 @@ test "namesOutOfCredits reads the credits and quota codes only" {
     try std.testing.expect(!namesOutOfCredits(alloc, ""));
 }
 
+/// Whether an HTTP error is AI Gateway's 429 for a used-up Token Pass 5-hour
+/// limit, read from the message its body shows. Such a refusal lasts until
+/// the window's reset, as a daily limit does until its own.
+pub fn namesTokenPassWindowLimit(alloc: Allocator, status: std.http.Status, detail: []const u8) bool {
+    if (status != .too_many_requests) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail, .{}) catch return false;
+    defer parsed.deinit();
+    const error_object = errorObjectOf(parsed.value) orelse return false;
+    const message = errorCodeAndMessage(error_object).message orelse return false;
+    return token_pass.namesWindowLimit(message);
+}
+
+test "namesTokenPassWindowLimit reads only AI Gateway's 429 for a used-up 5-hour limit" {
+    const alloc = std.testing.allocator;
+    const window_body =
+        \\{"error":{"message":"Your Vercel Token Pass 5-hour limit is used up. It resets in 3h 13m (2026-12-14T23:12:30Z). Upgrade to Token Pass Plus to remove the 5-hour limit: https://vercel.com/acme/~/ai-gateway/token-pass.","type":"rate_limit_exceeded","param":{"name":"RateLimitExceededError","statusCode":429}}}
+    ;
+    try std.testing.expect(namesTokenPassWindowLimit(alloc, .too_many_requests, window_body));
+    // Every other rate limit shares the window's type.
+    try std.testing.expect(!namesTokenPassWindowLimit(alloc, .too_many_requests,
+        \\{"error":{"message":"Rate limit exceeded","type":"rate_limit_exceeded"}}
+    ));
+    try std.testing.expect(!namesTokenPassWindowLimit(alloc, .forbidden, window_body));
+    try std.testing.expect(!namesTokenPassWindowLimit(alloc, .too_many_requests, "Your Vercel Token Pass 5-hour limit is used up."));
+    try std.testing.expect(!namesTokenPassWindowLimit(alloc, .too_many_requests, ""));
+}
+
 /// What an error body's message says when it gives no reason: nothing, or
 /// only the words of HTTP 400 itself.
 const no_cause_messages = [_][]const u8{ "", "Bad Request" };

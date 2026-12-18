@@ -3709,6 +3709,34 @@ describe("acp: model-independent", () => {
   });
 
   test(
+    "an ACP prompt ends at AI Gateway's Token Pass 5-hour limit after one request and says when it resets",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-token-pass-window-");
+      // A rate limit's type, and a retry-after hours away that no resend can beat.
+      const windowMessage =
+        "Your Vercel Token Pass 5-hour limit is used up. It resets in 3h 13m (2026-12-18T23:12:30Z). " +
+        "Upgrade to Token Pass Plus to remove the 5-hour limit: https://vercel.com/acme/~/ai-gateway/token-pass.";
+      const gateway = startDynamicFakeGateway(() =>
+        Response.json(
+          { error: { message: windowMessage, type: "rate_limit_exceeded" } },
+          { status: 429, headers: { "retry-after": "11580" } },
+        )
+      );
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Say hi", TIMEOUT);
+        expect(JSON.stringify(result)).toContain("Token Pass 5-hour limit is used up. It resets in 3h 13m");
+        expect(gateway.requests).toHaveLength(1);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "each ACP tool call has its own toolCallId when the model reuses, repeats, or leaves out ids",
     async () => {
       const root = createIsolatedRoot("fx-acp-call-ids-");

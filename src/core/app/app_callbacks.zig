@@ -1905,10 +1905,11 @@ pub fn Bindings(comptime App: type) type {
             agent.worker.markBeganWork();
         }
 
-        /// Asks what to do when a provider's daily limit is reached. On the
-        /// Google AI Ultra plan every Gemini model shares one monthly
-        /// allowance, so it offers a Gemini API key instead of another model.
-        /// Esc on the picker cancels.
+        /// Asks what to do when a provider's usage limit that resets by itself
+        /// is reached, such as a Gemini API key's daily quota or a Token Pass
+        /// 5-hour limit. On the Google AI Ultra plan every Gemini model shares
+        /// one monthly allowance, so it offers a Gemini API key instead of
+        /// another model. Esc on the picker cancels.
         fn agentAskDailyLimit(
             ctx: *anyopaque,
             model: []const u8,
@@ -1919,9 +1920,9 @@ pub fn Bindings(comptime App: type) type {
             const question = if (on_google_plan)
                 try std.heap.c_allocator.dupe(u8, "Monthly Google AI Ultra plan allowance used up. What should fx do?")
             else if (model.len > 0)
-                try std.heap.c_allocator.print("Daily limit reached for {s}. What should fx do?", .{model})
+                try std.heap.c_allocator.print("Usage limit reached for {s}. What should fx do?", .{model})
             else
-                try std.heap.c_allocator.dupe(u8, "Daily limit reached. What should fx do?");
+                try std.heap.c_allocator.dupe(u8, "Usage limit reached. What should fx do?");
             defer std.heap.c_allocator.free(question);
             const entry = types.QuestionBatchEntry{
                 .question = question,
@@ -4158,12 +4159,13 @@ test "agentAskDailyLimit formats question and options per route with no retry" {
     app.agent().worker.recovery_reply = "Switch to another model";
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, try ask(deps.ctx, "gemini-4-hydrogen", true));
 
-    // API key route: a daily quota per model, so another model, and no key.
+    // API key route: a limit per model, such as a Gemini API key's daily
+    // quota or a Token Pass 5-hour limit, so another model, and no key.
     app.agent().worker.recovery_reply = "Switch to another model";
     const key_choice = try ask(deps.ctx, "gemini-4-hydrogen", false);
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.switch_model, key_choice);
     try std.testing.expectEqualStrings(
-        "Daily limit reached for gemini-4-hydrogen. What should fx do?",
+        "Usage limit reached for gemini-4-hydrogen. What should fx do?",
         app.agent().worker.recovery_question.items,
     );
     try std.testing.expectEqual(@as(usize, 3), app.agent().worker.recovery_options.items.len);

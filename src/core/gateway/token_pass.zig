@@ -417,6 +417,18 @@ pub fn refusalCause(status: u16, message: []const u8, team_has_pass: bool) ?Deni
     };
 }
 
+/// The words AI Gateway's refusal holds when a team's Token Pass 5-hour limit
+/// is used up. Its 429 has no code of its own: the type is the
+/// `rate_limit_exceeded` of every other rate limit.
+const window_limit_marker = "Token Pass 5-hour limit is used up";
+
+/// Whether a Gateway error message says the team's Token Pass 5-hour limit is
+/// used up. Only the window's reset, which the refusal's retry-after names,
+/// lets the request through again, so a resend before then cannot work.
+pub fn namesWindowLimit(message: []const u8) bool {
+    return std.ascii.findIgnoreCase(message, window_limit_marker) != null;
+}
+
 /// What the user can do about `cause`, as one line.
 pub fn deniedHint(cause: DeniedCause) []const u8 {
     return switch (cause) {
@@ -610,6 +622,14 @@ test "token pass: denied causes come from the documented messages" {
     );
     try std.testing.expect(deniedCause("Your team has restricted access to this provider.") == null);
     try std.testing.expect(deniedCause("") == null);
+}
+
+test "token pass: the 5-hour limit refusal reads apart from a rate limit and a used-up pass" {
+    try std.testing.expect(namesWindowLimit("Your Vercel Token Pass 5-hour limit is used up. It resets in 3h 13m (2026-12-14T23:12:30Z). " ++
+        "Upgrade to Token Pass Plus to remove the 5-hour limit: https://vercel.com/acme/~/ai-gateway/token-pass."));
+    try std.testing.expect(!namesWindowLimit("Rate limit exceeded"));
+    try std.testing.expect(!namesWindowLimit("Your Vercel Token Pass credits are used up until your next billing cycle."));
+    try std.testing.expect(!namesWindowLimit(""));
 }
 
 test "token pass: the hints point at the picker and the dashboard" {

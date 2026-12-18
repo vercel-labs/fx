@@ -11667,6 +11667,48 @@ describe("cli: credits", () => {
   );
 
   test(
+    "fx ask stops at AI Gateway's Token Pass 5-hour limit after one request and shows when it resets",
+    async () => {
+      const home = createIsolatedTestHome();
+      // AI Gateway's refusal: the type of every rate limit, the reset in the
+      // message, and a retry-after that a resend cannot beat.
+      const windowMessage =
+        "Your Vercel Token Pass 5-hour limit is used up. It resets in 1m (2026-12-18T23:12:30Z). " +
+        "Upgrade to Token Pass Plus to remove the 5-hour limit: https://vercel.com/acme/~/ai-gateway/token-pass.";
+      const gateway = startDynamicFakeGateway(() =>
+        Response.json(
+          { error: { message: windowMessage, type: "rate_limit_exceeded", param: { name: "RateLimitExceededError", statusCode: 429 } } },
+          { status: 429, headers: { "retry-after": "20" } },
+        )
+      );
+      try {
+        const result = await runFx(["ask", "--no-save", "--model", FAKE_GATEWAY_MODEL, "Say hi"], {
+          env: {
+            AI_GATEWAY_API_KEY: "fake-token-pass-window-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+            // Inside this budget a rate limit would wait 20 s and send again.
+            FX_TEST_RECOVERY_RETRY_BUDGET_MS: "60000",
+          },
+          timeoutMs: 2 * TIMEOUT,
+        });
+        expect(result.code).toBe(1);
+        expect(result.stderr).toContain("Token Pass 5-hour limit is used up. It resets in 1m");
+        expect(gateway.requests).toHaveLength(1);
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    2 * TIMEOUT,
+  );
+
+  test(
     "fx ask --model does not wait for a slow credits check before sending the first model request",
     async () => {
       const home = createIsolatedTestHome();
