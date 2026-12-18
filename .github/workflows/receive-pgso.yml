@@ -3,6 +3,9 @@ name: Receive a dry-run PGSO candidate
 on:
   workflow_call:
     inputs:
+      draft-id:
+        type: string
+        required: true
       target:
         type: string
         required: true
@@ -19,7 +22,8 @@ jobs:
     timeout-minutes: 190
     environment: dry-run-inbox
     permissions:
-      contents: read
+      # GitHub requires push access to see an unpublished draft.
+      contents: write
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     env:
@@ -39,10 +43,10 @@ jobs:
 
       - name: Wait for the signed receipt
         env:
-          INBOX_STORE: ${{ vars.FX_INBOX_STORE }}
-          INBOX_TOKEN: ${{ secrets.FX_INBOX_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ inputs.draft-id }}
         run: |
-          python3 -m scripts.release_inbox --mode dry-run --target "$TARGET" \
+          python3 -m scripts.release_inbox receive --target "$TARGET" \
             --input-dir "$RUNNER_TEMP/incoming"
 
       - name: Verify the candidate and qualification evidence

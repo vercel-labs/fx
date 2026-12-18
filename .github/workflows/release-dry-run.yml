@@ -12,7 +12,7 @@ name: Release dry run
 # Like every run but a release, it builds without fx's Google OAuth client
 # secret, so a nightly artifact never holds it.
 #
-# A manual external rehearsal uses the dry-run inbox and the exact main
+# A manual external rehearsal uses an unpublished staging draft and the exact main
 # commit. Nightly jobs use only GitHub runners. Both paths omit signing,
 # notarization, the tag, the GitHub release, and the CDN. Its own concurrency group keeps it out of Release's stable-release
 # queue, and the PGSO workflows it calls take their groups from this
@@ -123,22 +123,46 @@ jobs:
     with:
       ref: ${{ needs.select.outputs.sha }}
 
-  receive-linux-x86_64:
+  stage-external:
+    name: Create the temporary upload draft
     needs: select
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.select.outputs.external == 'true'
+    environment: dry-run-inbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      draft-id: ${{ steps.create.outputs.draft-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Create an unpublished draft for this run
+        id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.release_inbox create
+
+  receive-linux-x86_64:
+    needs: [select, stage-external]
     if: needs.select.outputs.external == 'true'
     permissions:
-      contents: read
+      contents: write
     uses: ./.github/workflows/receive-pgso.yml
     with:
+      draft-id: ${{ needs.stage-external.outputs.draft-id }}
       target: x86_64-linux
 
   receive-macos-arm64:
-    needs: select
+    needs: [select, stage-external]
     if: needs.select.outputs.external == 'true'
     permissions:
-      contents: read
+      contents: write
     uses: ./.github/workflows/receive-pgso.yml
     with:
+      draft-id: ${{ needs.stage-external.outputs.draft-id }}
       target: aarch64-macos
 
   # Keep the packaging steps in sync with Release after choosing the source.
@@ -370,6 +394,7 @@ jobs:
       - build-linux-aarch64
       - build-linux-x86_64
       - build-macos-arm64
+      - stage-external
       - receive-linux-x86_64
       - receive-macos-arm64
       - package-linux
@@ -391,6 +416,26 @@ jobs:
               if job["result"] != expected:
                   sys.exit(f"{name}: expected {expected}, got {job['result']}")
           PYTHON
+
+  discard-staging:
+    name: Remove the temporary upload draft
+    needs: [stage-external, confirm-external]
+    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.external_builds && needs.confirm-external.result == 'success'
+    environment: dry-run-inbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check the draft identity again before removal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ needs.stage-external.outputs.draft-id }}
+        run: python3 -m scripts.release_inbox discard
 
   report:
     needs:

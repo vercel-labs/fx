@@ -18,7 +18,9 @@ function literal(value: string | boolean): string {
 }
 
 // Check the receiver's decisions against every reachable delivery transition of
-// the model, without a release key or network access.
+// the model, without a release key or network access. The staging draft's
+// creation and discard are GitHub steps: the model checks them, and this test does
+// not reach GitHub.
 test(
   "the dry-run receiver and importer agree with Deliver",
   async () => {

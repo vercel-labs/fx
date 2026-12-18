@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -24,7 +24,8 @@ class ExternalWorkflowTests(unittest.TestCase):
             self.assertIn("if: needs.select.outputs.external != 'true'", native)
             incoming = workflow_job(dry, "receive-" + name)
             self.assertIn("if: needs.select.outputs.external == 'true'", incoming)
-            self.assertIn("needs: select", incoming)
+            self.assertIn("needs: [select, stage-external]", incoming)
+            self.assertIn("draft-id: ${{ needs.stage-external.outputs.draft-id }}", incoming)
             self.assertIn("uses: ./.github/workflows/receive-pgso.yml", incoming)
             self.assertIn("target: " + target, incoming)
         self.assertEqual(2, dry.count("uses: ./.github/workflows/receive-pgso.yml"))
@@ -32,22 +33,40 @@ class ExternalWorkflowTests(unittest.TestCase):
             self.assertNotIn("outputs.external", workflow_job(dry, name))
         self.assertNotIn("receive-pgso", (WORKFLOWS / "release.yml").read_text())
 
-    def test_only_the_download_step_receives_the_private_store_token(self):
+    def test_only_this_dispatch_can_create_and_discard_its_draft(self):
+        dry = (WORKFLOWS / "release-dry-run.yml").read_text()
+        for name, operation in (("stage-external", "create"), ("discard-staging", "discard")):
+            body = workflow_job(dry, name)
+            self.assertIn("environment: dry-run-inbox", body)
+            self.assertIn("github.ref == 'refs/heads/main'", body)
+            self.assertIn("github.event_name == 'workflow_dispatch'", body)
+            self.assertIn("GH_TOKEN: ${{ github.token }}", body)
+            self.assertIn("persist-credentials: false", body)
+            self.assertIn("python3 -m scripts.release_inbox " + operation, body)
+        cleanup = workflow_job(dry, "discard-staging")
+        self.assertIn("needs: [stage-external, confirm-external]", cleanup)
+        self.assertIn("needs.confirm-external.result == 'success'", cleanup)
+        self.assertIn("needs.stage-external.outputs.draft-id", cleanup)
+
+    def test_only_download_uses_the_github_token_in_the_receiver(self):
         text = (WORKFLOWS / "receive-pgso.yml").read_text()
         jobs = read_workflow(text)["jobs"]
         self.assertEqual(set(jobs), {"receive"})
         job = jobs["receive"]
         self.assertEqual(job["environment"], "dry-run-inbox")
-        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertEqual(job["permissions"], {"contents": "write"})
         self.assertIn("github.ref == 'refs/heads/main'", job["if"])
         self.assertIn("github.event_name == 'workflow_dispatch'", job["if"])
-        self.assertEqual(text.count("secrets."), 1)
+        self.assertNotIn("secrets.", text)
+        self.assertEqual(1, text.count("github.token"))
         self.assertNotIn("continue-on-error", text)
         check, checkout, fetch, verify, upload = job["steps"]
         self.assertEqual(checkout["with"]["persist-credentials"], "false")
         self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
-        self.assertEqual(fetch["env"]["INBOX_TOKEN"], "${{ secrets.FX_INBOX_TOKEN }}")
-        self.assertIn("scripts.release_inbox --mode dry-run", fetch["run"])
+        self.assertEqual(fetch["env"]["GH_TOKEN"], "${{ github.token }}")
+        self.assertEqual(fetch["env"]["DRAFT_ID"], "${{ inputs.draft-id }}")
+        self.assertIn("scripts.release_inbox receive", fetch["run"])
+        self.assertNotIn("GH_TOKEN", verify["env"])
         self.assertIn("scripts.release_handoff import-one", verify["run"])
         for part in ("--mode dry-run", "$GITHUB_RUN_ID", "$GITHUB_RUN_ATTEMPT", "$GITHUB_SHA", "$TARGET"):
             self.assertIn(part, verify["run"])
@@ -69,7 +88,7 @@ class ExternalWorkflowTests(unittest.TestCase):
         gate = workflow_job(dry, "confirm-external")
         self.assertIn("if: always() && inputs.external_builds", gate)
         self.assertIn("NEEDS: ${{ toJSON(needs) }}", gate)
-        required = {"select", "build-linux-aarch64", "receive-linux-x86_64", "receive-macos-arm64",
+        required = {"select", "stage-external", "build-linux-aarch64", "receive-linux-x86_64", "receive-macos-arm64",
                     "package-linux", "check-macos-arm64", "build-macos-x86_64", "smoke-macos-x86_64"}
         unused = {"build-macos-arm64", "build-linux-x86_64"}
         self.assertEqual(set(read_workflow("jobs:\n  confirm-external:\n" + gate)["jobs"]["confirm-external"]["needs"]), required | unused)
@@ -126,23 +145,6 @@ class InboxTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.out = pathlib.Path(self.temp.name) / "in"
 
-    def test_only_temporary_read_access_to_the_configured_store(self):
-        def token(**overrides):
-            scope = {"storeId": "store_Example", "operations": ["get"], "validUntil": 1_200_000, **overrides}
-            segment = base64.urlsafe_b64encode(json.dumps(scope).encode()).decode().rstrip("=")
-            return json.dumps({"delegationToken": segment + ".fixture", "clientSigningToken": "fixture-get-key"})
-
-        path = self.inbox.prefix("dry-run", "x86_64-linux", "42", "1", "a" * 40) + "handoff.json.sig"
-        with mock.patch.object(self.inbox.time, "time", return_value=1000):
-            signed = self.inbox.signed_get(path, "store_Example", token())
-            self.assertIn("vercel-blob-signature=EkbLfCL5I2nRvxgHkhJMOTvjQD7nckKQ9RTS0bbZzeg", signed)
-            self.assertNotIn("fixture-get-key", signed)
-            self.assertNotEqual(signed.split("signature=")[-1], self.inbox.signed_get(path + "x", "store_Example", token()).split("signature=")[-1])
-            for bad in ("", "not-json", "[]", "{}", token(storeId="store_Other"), token(operations=["get", "put"]),
-                        token(validUntil=1_000_000), token(validUntil=1_000_000_000)):
-                with self.assertRaisesRegex(ValueError, "invalid dry-run read access"):
-                    self.inbox.signed_get(path, "store_Example", bad)
-
     def test_request_first_waits_for_signature_then_fetches_only_named_files(self):
         fetch = mock.Mock(side_effect=[None, b"sig", b"proof", b"manifest", b"native", b"binary"])
         with mock.patch.object(self.inbox.time, "sleep"):
@@ -167,44 +169,6 @@ class InboxTests(unittest.TestCase):
         with self.assertRaisesRegex(TimeoutError, "timed out"):
             self.inbox.receive(self.out.parent / "other", lambda *args: None, timeout=0)
 
-    def test_reconnects_only_to_the_same_object_after_a_transient_read_failure(self):
-        first, second, third = [mock.MagicMock() for _ in range(3)]
-        first.request.side_effect = ConnectionResetError()
-        second.getresponse.return_value.__enter__.return_value.status = 503
-        response = third.getresponse.return_value.__enter__.return_value
-        response.status = 200
-        response.getheader.return_value = "3"
-        response.read.return_value = b"sig"
-        expected = self.inbox.prefix("dry-run", "aarch64-macos", "42", "1", "a" * 40)
-        self.assertEqual(expected, "/fx-handoff/v1/dry-run/42/1/" + "a" * 40 + "/aarch64-macos/")
-        with (
-            mock.patch.object(self.inbox.http.client, "HTTPSConnection", side_effect=[first, second, third]),
-            mock.patch.object(self.inbox.time, "sleep"),
-        ):
-            data = self.inbox.download("example.invalid", expected + "handoff.json.sig", 16)
-        self.assertEqual(data, b"sig")
-        for connection in (first, second, third):
-            self.assertEqual(connection.request.call_args.args, ("GET", expected + "handoff.json.sig"))
-            self.assertNotIn("headers", connection.request.call_args.kwargs)
-            connection.close.assert_called_once()
-
-    def test_a_rerun_cannot_read_the_inbox(self):
-        with self.assertRaises(ValueError):
-            self.inbox.prefix("dry-run", "x86_64-linux", "42", "2", "a" * 40)
-
-    def test_only_private_store_can_receive_a_read_token(self):
-        self.assertEqual(self.inbox.store_host("store_A1b2c3"), "a1b2c3.private.blob.vercel-storage.com")
-        for value in [
-            "",
-            "../",
-            "x.public.blob.vercel-storage.com",
-            "store_x@outside.local",
-            "store_A\n",
-            "store_",
-        ]:
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                self.inbox.store_host(value)
-
     def test_no_redirects_no_oversize_no_partial_bodies(self):
         for status, data, length in [
             (302, b"abc", 3),
@@ -222,3 +186,91 @@ class InboxTests(unittest.TestCase):
         response.getheader.return_value = "4"
         response.read.return_value = b"1234"
         self.assertEqual(self.inbox.content(response, 4), b"1234")
+
+
+class DraftTests(unittest.TestCase):
+    def setUp(self):
+        from scripts import release_inbox
+
+        self.inbox = release_inbox
+        env = {"GITHUB_REPOSITORY": "vercel-labs/fx", "GITHUB_SHA": "a" * 40,
+               "GITHUB_RUN_ID": "5176", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+               "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_WORKFLOW_REF":
+                   "vercel-labs/fx/.github/workflows/release-dry-run.yml@refs/heads/main"}
+        self.environment = mock.patch.dict(os.environ, env, clear=True)
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        self.draft = release_inbox.Draft.current()
+        self.meta = {"id": 77, "name": "fx-staging-dry-run-5176-1", "tag_name": "fx-staging-dry-run-5176-1",
+                     "target_commitish": "a" * 40, "author": {"login": "github-actions[bot]"},
+                     "draft": True, "prerelease": False, "assets": []}
+        self.assets = [dict(id=i, name=name, digest="sha256:" + hashlib.sha256(b"ok").hexdigest(),
+                            state="uploaded", size=2) for i, name in enumerate(sorted(release_inbox.ASSET_NAMES), 1)]
+
+    def test_only_first_attempt_on_main(self):
+        for key, value in (("GITHUB_RUN_ID", "../1"), ("GITHUB_RUN_ATTEMPT", "2"), ("GITHUB_SHA", "bad"),
+                           ("GITHUB_REPOSITORY", "other/fx"), ("GITHUB_REF", "refs/heads/test"),
+                           ("GITHUB_EVENT_NAME", "push"), ("GITHUB_WORKFLOW_REF", "not-dry-run")):
+            with self.subTest(key=key), mock.patch.dict(os.environ, {key: value}), self.assertRaises(ValueError):
+                self.inbox.Draft.current()
+
+    def test_create_pins_draft_to_this_run_and_never_retries_unknown_write(self):
+        with mock.patch.object(self.inbox, "api", return_value=self.meta) as api:
+            self.assertEqual(77, self.draft.create())
+            api.assert_called_once_with("POST", "releases", {k: self.meta[k] for k in (
+                "tag_name", "name", "target_commitish", "draft", "prerelease")})
+        with mock.patch.object(self.inbox, "api", side_effect=TimeoutError) as api, self.assertRaises(TimeoutError):
+            self.draft.create()
+        api.assert_called_once()
+
+    def test_discard_only_exact_unpublished_and_complete_draft(self):
+        ready = self.meta | {"assets": self.assets}
+        for bad in ({"id": 78}, {"tag_name": "v0.0.20"}, {"target_commitish": "b" * 40}, {"draft": False},
+                    {"name": "wrong"}, {"author": {"login": "other"}}, {"prerelease": True}, {"assets": []},
+                    {"assets": self.assets + [self.assets[0]]}, {"assets": [self.assets[0] | {"name": "extra"}]}):
+            with self.subTest(field=list(bad)), mock.patch.object(self.inbox, "api", return_value=ready | bad) as api:
+                with self.assertRaises(ValueError):
+                    self.draft.discard(77)
+                api.assert_called_once_with("GET", "releases/77")
+        with mock.patch.object(self.inbox, "api", side_effect=[ready, None]) as api:
+            self.draft.discard(77)
+            self.assertEqual(api.call_args_list, [mock.call("GET", "releases/77"), mock.call("DELETE", "releases/77")])
+
+    def test_wait_then_pin_the_exact_asset_ids_and_verify_each_digest(self):
+        target = "aarch64-macos"
+        ready = self.meta | {"assets": self.assets}
+        with mock.patch.object(self.inbox, "api", side_effect=[self.meta, ready]) as api, mock.patch.object(
+            self.inbox, "download", return_value=b"ok"
+        ) as download, tempfile.TemporaryDirectory() as td, mock.patch.object(self.inbox.time, "sleep"):
+            self.draft.receive(77, target, pathlib.Path(td) / "in")
+            self.assertEqual(api.call_count, 2)
+            self.assertEqual({row["id"] for row in self.assets if row["name"].startswith(target)},
+                             {call.args[0] for call in download.call_args_list})
+            self.assertEqual((pathlib.Path(td) / "in/candidate/fx").read_bytes(), b"ok")
+        with mock.patch.object(self.inbox, "api", return_value=ready), mock.patch.object(
+            self.inbox, "download", return_value=b"no"
+        ), tempfile.TemporaryDirectory() as td, self.assertRaises(ValueError):
+            self.draft.receive(77, target, pathlib.Path(td) / "in")
+
+    def test_download_redirect_never_gets_the_github_token(self):
+        first, second = mock.MagicMock(), mock.MagicMock()
+        redirect = first.getresponse.return_value.__enter__.return_value
+        redirect.status = 302
+        redirect.getheader.return_value = "https://release-assets.githubusercontent.com/path?download=fixture"
+        success = second.getresponse.return_value.__enter__.return_value
+        success.status = 200
+        success.getheader.return_value = "2"
+        success.read.return_value = b"ok"
+        with mock.patch.dict(os.environ, GH_TOKEN="test-credential"), mock.patch.object(
+            self.inbox.http.client, "HTTPSConnection", side_effect=[first, second]
+        ):
+            self.assertEqual(self.inbox.download(12, 128), b"ok")
+        self.assertIn("test-credential", str(first.request.call_args))
+        self.assertNotIn("test-credential", str(second.request.call_args))
+        for url in ("http://release-assets.githubusercontent.com/path", "https://other.invalid/path", "//other.invalid"):
+            redirect.getheader.return_value = url
+            with mock.patch.dict(os.environ, GH_TOKEN="test-credential"), mock.patch.object(
+                self.inbox.http.client, "HTTPSConnection", return_value=first
+            ) as connect, self.assertRaises(ValueError):
+                self.inbox.download(12, 128)
+            self.assertEqual(connect.call_count, 1)

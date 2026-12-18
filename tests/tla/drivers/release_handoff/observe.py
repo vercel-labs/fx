@@ -1,9 +1,11 @@
 """Run the dry-run receiver and importer on temporary producers, with no network.
 
-Each external target gets one local import per delivery kind of the model, all
-with `--run-attempt 1`, the only attempt the external dry run accepts. Two more
-cases must be refused at the command line: a release-mode import, and an import of
-a fresh rerun (attempt 2) bundle.
+The coordinator's uploads to GitHub's staging draft are simulated: `fetch_for`
+returns the uploaded files. Each external target gets one import per delivery
+kind of the model, all with `--run-attempt 1`, the only attempt the external dry
+run accepts. Two more cases must be refused at the command line: a release-mode
+import, and an import of a fresh rerun (attempt 2) bundle. The draft's creation
+and discard are GitHub steps. They are checked by the model, not here.
 """
 
 import contextlib
@@ -37,7 +39,8 @@ def fetch_for(source, kind):
             data += b"!"
         if kind == "untrusted" and name == "handoff.json.sig":
             data = b"bad signature"
-        assert len(data) <= limit
+        if len(data) > limit:
+            raise ValueError("oversized test file")
         return data
 
     return fetch
@@ -80,14 +83,17 @@ def import_once(source, root, allowed, target, kind, mode, run_attempt):
     try:
         release_inbox.receive(incoming, fetch_for(source, kind), timeout=RECEIVE_TIMEOUT_S, target=target)
     except ValueError:
-        assert not output.exists()
+        if output.exists():
+            raise RuntimeError("refused input left output behind")
         return False, False
     if run_import(import_args(incoming, output, allowed, target, mode, run_attempt)) != 0:
-        assert not output.exists()
+        if output.exists():
+            raise RuntimeError("refused input left output behind")
         return False, False
     load_read_only_manifest(output)
     receipt = json.loads((output / "verified-handoff.json").read_text())
-    assert receipt["target"] == target and receipt["mode"] == mode
+    if receipt["target"] != target or receipt["mode"] != mode:
+        raise RuntimeError("receiver changed the target or mode")
     return True, receipt["signing_eligible"]
 
 

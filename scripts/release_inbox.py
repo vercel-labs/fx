@@ -1,10 +1,9 @@
-"""Fetch a run's private build files without executing them or authorizing release."""
+"""Stage a single unsigned rehearsal in a temporary GitHub draft release."""
 
 from __future__ import annotations
 
 import argparse
-import base64
-import hmac
+import hashlib
 import http.client
 import json
 import os
@@ -12,12 +11,12 @@ import re
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlsplit
 
 from scripts.pgso import platforms
 from scripts.release_handoff import (
-    ALLOWED_MODES,
     EXTERNAL_TARGETS,
     MAX_HANDOFF_BYTES,
     MAX_MANIFEST_BYTES,
@@ -26,23 +25,26 @@ from scripts.release_handoff import (
 )
 from scripts.zig_imports import display
 
+REPOSITORY = "vercel-labs/fx"
+WORKFLOW = f"{REPOSITORY}/.github/workflows/release-dry-run.yml@refs/heads/main"
 WAIT_SECONDS = 3 * 60 * 60
 RECHECK_SECONDS = 30
 REQUEST_SECONDS = 30
-MAX_READ_ACCESS_MS = 6 * 60 * 60 * 1000
+MAX_RESPONSE_BYTES = 1024 * 1024
+ASSET_HOSTS = {"release-assets.githubusercontent.com", "objects.githubusercontent.com"}
+FILES = ("handoff.json.sig", "handoff.json", "manifest.json", "native-tests.json", "candidate/fx")
 
 
-def store_host(store: str) -> str:
-    if not re.fullmatch(r"store_[a-zA-Z0-9]{1,63}", store):
-        raise ValueError("expected a private Blob store ID")
-    return store[6:].lower() + ".private.blob.vercel-storage.com"
+def asset_name(target: str, name: str) -> str:
+    return target + "-" + name.replace("/", "-")
 
 
-def content(response: http.client.HTTPResponse, limit: int) -> bytes | None:
-    if response.status == 404:
-        return None
+ASSET_NAMES = {asset_name(target, name) for target in EXTERNAL_TARGETS for name in FILES}
+
+
+def content(response: http.client.HTTPResponse, limit: int) -> bytes:
     if response.status != 200:
-        raise ValueError(f"private inbox returned HTTP {response.status}")
+        raise ValueError(f"GitHub download returned HTTP {response.status}")
     length = response.getheader("Content-Length")
     if length is not None and not 0 < int(length) <= limit:
         raise ValueError("invalid release file size")
@@ -52,43 +54,130 @@ def content(response: http.client.HTTPResponse, limit: int) -> bytes | None:
     return data
 
 
-def signed_get(path: str, store: str, token: str) -> str:
-    # Match @vercel/blob presignUrl for a GET at the delegation's own expiry.
+def headers(accept: str) -> dict[str, str]:
+    return {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "User-Agent": "fx-release-dry-run", "Accept": accept}
+
+
+def api(method: str, endpoint: str, body: dict | None = None) -> dict | None:
+    connection = http.client.HTTPSConnection("api.github.com", timeout=REQUEST_SECONDS)
     try:
-        access = json.loads(token)
-        delegation = access["delegationToken"]
-        key = access["clientSigningToken"]
-        if not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", delegation) or not key:
-            raise ValueError
-        scope = json.loads(base64.urlsafe_b64decode(delegation.split(".")[0] + "==="))
-        if scope["storeId"] != store or scope["operations"] != ["get"]:
-            raise ValueError
-        if not 0 < scope["validUntil"] - time.time() * 1000 <= MAX_READ_ACCESS_MS:
-            raise ValueError
-        key_bytes = key.encode("ascii")
-    except (AttributeError, KeyError, RecursionError, TypeError, ValueError, OverflowError):
-        raise ValueError("invalid dry-run read access") from None
-    canonical = f"operation=get\npathname={path.removeprefix('/')}".encode()
-    signature = base64.urlsafe_b64encode(hmac.digest(key_bytes, canonical, "sha256")).rstrip(b"=")
-    return path + "?" + urlencode({"cache": "0", "vercel-blob-delegation": delegation, "vercel-blob-signature": signature})
+        request_headers = headers("application/vnd.github+json")
+        request_headers["Content-Type"] = "application/json"
+        connection.request(method, f"/repos/{REPOSITORY}/{endpoint}", headers=request_headers,
+                           body=json.dumps(body).encode() if body is not None else None)
+        with connection.getresponse() as response:
+            if method == "GET" and response.status in (408, 429, 500, 502, 503, 504):
+                raise ConnectionError("temporary GitHub error")
+            if response.status != {"GET": 200, "POST": 201, "DELETE": 204}[method]:
+                raise ValueError(f"GitHub {method} returned HTTP {response.status}")
+            if method == "DELETE":
+                return None
+            data = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(data) > MAX_RESPONSE_BYTES:
+                raise ValueError("draft metadata too large")
+            result = json.loads(data)
+            if not isinstance(result, dict):
+                raise ValueError("invalid draft response")
+            return result
+    finally:
+        connection.close()
 
 
-def download(host: str, path: str, limit: int) -> bytes | None:
-    for attempt in range(3):
-        connection = http.client.HTTPSConnection(host, timeout=REQUEST_SECONDS)
-        try:
-            connection.request("GET", path)
-            with connection.getresponse() as response:
-                if response.status not in (408, 429, 500, 502, 503, 504):
-                    return content(response, limit)
-        except (http.client.HTTPException, OSError):
-            # A GET can restart at byte zero. Never combine partial bodies.
-            pass
-        finally:
-            connection.close()
-        if attempt < 2:
-            time.sleep(2**attempt)
-    raise ValueError("private inbox unavailable")
+def download(asset_id: int, limit: int) -> bytes:
+    connection = http.client.HTTPSConnection("api.github.com", timeout=REQUEST_SECONDS)
+    try:
+        connection.request("GET", f"/repos/{REPOSITORY}/releases/assets/{asset_id}",
+                           headers=headers("application/octet-stream"))
+        with connection.getresponse() as response:
+            if response.status != 302:
+                return content(response, limit)
+            redirect = urlsplit(response.getheader("Location") or "")
+    finally:
+        connection.close()
+    # Do not forward the workflow token or log the temporary download URL.
+    if redirect.scheme != "https" or redirect.netloc not in ASSET_HOSTS or not redirect.path.startswith("/"):
+        raise ValueError("unexpected release asset redirect")
+    connection = http.client.HTTPSConnection(redirect.netloc, timeout=REQUEST_SECONDS)
+    try:
+        connection.request("GET", redirect.path + "?" + redirect.query)
+        with connection.getresponse() as response:
+            return content(response, limit)
+    finally:
+        connection.close()
+
+
+def positive(value: object) -> bool:
+    return type(value) is int and value > 0
+
+
+@dataclass(frozen=True)
+class Draft:
+    name: str
+    sha: str
+
+    @classmethod
+    def current(cls) -> Draft:
+        env = os.environ
+        run = env["GITHUB_RUN_ID"]
+        sha = env["GITHUB_SHA"]
+        if (env["GITHUB_REPOSITORY"] != REPOSITORY or env["GITHUB_WORKFLOW_REF"] != WORKFLOW
+                or env["GITHUB_REF"] != "refs/heads/main" or env["GITHUB_EVENT_NAME"] != "workflow_dispatch"
+                or env["GITHUB_RUN_ATTEMPT"] != "1" or not re.fullmatch(r"[1-9][0-9]*", run)
+                or not re.fullmatch(r"[0-9a-f]{40}", sha)):
+            raise ValueError("expected a new release dry run on main")
+        return cls(f"fx-staging-dry-run-{run}-1", sha)
+
+    def validate(self, doc: dict | None, draft_id: int) -> dict[str, dict]:
+        if (not doc or not positive(draft_id) or doc.get("id") != draft_id
+                or doc.get("draft") is not True or doc.get("prerelease") is not False
+                or doc.get("target_commitish") != self.sha or doc.get("tag_name") != self.name
+                or doc.get("name") != self.name or doc.get("author", {}).get("login") != "github-actions[bot]"):
+            raise ValueError("wrong staging draft, author or commit")
+        assets = {}
+        for row in doc["assets"]:
+            name = row["name"]
+            if name not in ASSET_NAMES or name in assets or not positive(row["id"]):
+                raise ValueError("unexpected or duplicate draft asset")
+            assets[name] = row
+        return assets
+
+    def create(self) -> int:
+        doc = api("POST", "releases", {"name": self.name, "tag_name": self.name, "target_commitish": self.sha,
+                                       "draft": True, "prerelease": False})
+        if not doc or self.validate(doc, doc["id"]):
+            raise ValueError("expected a new empty staging draft")
+        return doc["id"]
+
+    def discard(self, draft_id: int) -> None:
+        endpoint = f"releases/{draft_id}"
+        assets = self.validate(api("GET", endpoint), draft_id)
+        if assets.keys() != ASSET_NAMES or any(row["state"] != "uploaded" for row in assets.values()):
+            raise ValueError("refusing to discard an incomplete draft")
+        api("DELETE", endpoint)
+
+    def receive(self, draft_id: int, target: str, folder: Path) -> None:
+        assets: dict[str, dict] = {}
+
+        def fetch(name: str, limit: int) -> bytes | None:
+            key = asset_name(target, name)
+            if name == "handoff.json.sig":
+                try:
+                    draft = api("GET", f"releases/{draft_id}")
+                except (OSError, http.client.HTTPException):
+                    return None
+                assets.clear()
+                assets.update(self.validate(draft, draft_id))
+                if key not in assets or assets[key]["state"] == "starter":
+                    return None
+            row = assets.get(key)
+            if not row or row["state"] != "uploaded" or not positive(row["size"]) or row["size"] > limit:
+                raise ValueError(f"invalid draft asset: {key}")
+            data = download(row["id"], row["size"])
+            if len(data) != row["size"] or "sha256:" + hashlib.sha256(data).hexdigest() != row["digest"]:
+                raise ValueError(f"draft asset digest mismatch: {key}")
+            return data
+
+        receive(folder, fetch, timeout=WAIT_SECONDS, target=target)
 
 
 def receive(
@@ -124,42 +213,34 @@ def receive(
     (folder / "handoff.json.sig").write_bytes(signature)
 
 
-def prefix(mode: str, target: str, run: str, attempt: str, commit: str) -> str:
-    if mode not in ALLOWED_MODES or target not in EXTERNAL_TARGETS:
-        raise ValueError("invalid handoff mode or target")
-    if not re.fullmatch(r"[1-9][0-9]*", run) or attempt != "1":
-        raise ValueError("invalid run ID or attempt")
-    if not re.fullmatch(r"[a-f0-9]{40}", commit):
-        raise ValueError("expected full commit SHA")
-    return f"/fx-handoff/v1/{mode}/{run}/{attempt}/{commit}/{target}/"
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", choices=EXTERNAL_TARGETS, required=True)
-    parser.add_argument("--mode", choices=ALLOWED_MODES, required=True)
-    parser.add_argument("--input-dir", type=Path, required=True)
+    operations = parser.add_subparsers(dest="op", required=True)
+    operations.add_parser("create")
+    fetch = operations.add_parser("receive")
+    fetch.add_argument("--target", choices=EXTERNAL_TARGETS, required=True)
+    fetch.add_argument("--input-dir", type=Path, required=True)
+    operations.add_parser("discard")
     args = parser.parse_args()
-    store = os.environ.get("INBOX_STORE", "")
-    host = store_host(store)
-    token = os.environ.get("INBOX_TOKEN", "")
-    path = prefix(
-        args.mode,
-        args.target,
-        os.environ["GITHUB_RUN_ID"],
-        os.environ["GITHUB_RUN_ATTEMPT"],
-        os.environ["GITHUB_SHA"],
-    )
-
-    def fetch(name: str, limit: int) -> bytes | None:
-        return download(host, signed_get(path + name, store, token), limit)
-
-    print(f"Waiting for {args.target} in run {os.environ['GITHUB_RUN_ID']}", flush=True)
-    receive(args.input_dir, fetch, timeout=WAIT_SECONDS, target=args.target)
+    draft = Draft.current()
+    if args.op == "create":
+        draft_id = draft.create()
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+            print(f"draft-id={draft_id}", file=stream)
+        print(f"Created staging draft {draft_id} for {draft.sha}")
+        return
+    if not re.fullmatch(r"[1-9][0-9]*", os.environ["DRAFT_ID"]):
+        raise ValueError("invalid draft ID")
+    draft_id = int(os.environ["DRAFT_ID"])
+    if args.op == "discard":
+        draft.discard(draft_id)
+    else:
+        print(f"Waiting for {args.target} in staging draft {draft_id}", flush=True)
+        draft.receive(draft_id, args.target, args.input_dir)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (KeyError, OSError, ValueError) as error:
+    except (KeyError, OSError, ValueError, http.client.HTTPException) as error:
         sys.exit(f"release_inbox: {display(str(error))}")

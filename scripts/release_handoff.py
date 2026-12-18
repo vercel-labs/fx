@@ -16,7 +16,7 @@ import sys
 import tempfile
 from collections.abc import Sequence
 
-from scripts import check_stable, child_process
+from scripts import check_stable, child_process, zig_text
 from scripts.pgso import corpus as pgso_corpus
 from scripts.pgso import distributed, model, platforms, qualify, toolchain
 from scripts.pgso.runner import entry_text, json_result, show
@@ -259,7 +259,7 @@ def _verify_manifest(manifest: dict, target: str, commit_sha: str, binary: bytes
     artifacts = _mapping(evidence["artifacts"], "PGSO artifacts")
     _require(_integer(artifacts.get("warnings"), "warnings") == 0, "PGSO artifacts contain warnings")
     candidate = _mapping(artifacts.get("candidate"), "PGSO candidate")
-    version_file = (distributed.REPO_ROOT / "src/version.zig").read_text(encoding="utf-8")
+    version_file = zig_text.read(distributed.REPO_ROOT / "src/version.zig")
     version = re.search(r'^pub const version = "([0-9]+\.[0-9]+\.[0-9]+)";', version_file, re.MULTILINE)
     _require(version and candidate.get("version") == version.group(1), "candidate version mismatch")
     _require(candidate.get("sha256") == hashlib.sha256(binary).hexdigest(), "PGSO candidate SHA-256 mismatch")

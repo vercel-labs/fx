@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scripts import check_stable, child_process, release_handoff
+from scripts import check_stable, child_process, release_handoff, zig_text
 from scripts.pgso import corpus as pgso_corpus
 from scripts.pgso import linux, macos, model, qualify, toolchain
 from scripts.pgso.pipeline import GENERATION_FLAGS
@@ -178,7 +178,7 @@ def _build_manifest(
                 "candidate": {
                     "sha256": binary_sha,
                     "size": dataclasses.asdict(artifact_size),
-                    "version": (REPO_ROOT / "src/version.zig").read_text().split('pub const version = "')[1].split('"')[0],
+                    "version": zig_text.read(REPO_ROOT / "src/version.zig").split('pub const version = "')[1].split('"')[0],
                 },
                 "warnings": 0,
             },

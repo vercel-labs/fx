@@ -227,13 +227,18 @@ class TriggerAndSafetyTests(unittest.TestCase):
         self.assertEqual("false", cancel)
         self.assertNotIn("queue:", top_level_block(dry_run(), "concurrency"))
 
-    def test_no_job_waits_for_a_person_or_can_publish(self) -> None:
+    def test_only_staging_jobs_can_write_draft_assets(self) -> None:
         workflow = dry_run()
         self.assertEqual({"contents": "read"}, permissions_entries(workflow, ""))
         for job, body in workflow_jobs(workflow).items():
             with self.subTest(job):
-                self.assertNotIn("environment:", body)
-                self.assertNotRegex(body, r"(contents|packages|id-token|deployments|actions): write")
+                if job in {"stage-external", "discard-staging", "receive-linux-x86_64", "receive-macos-arm64"}:
+                    self.assertIn("contents: write", body)
+                    self.assertNotIn("candidate/fx", body)
+                    self.assertNotRegex(body, r"(packages|id-token|deployments|actions): write")
+                else:
+                    self.assertNotIn("environment:", body)
+                    self.assertNotRegex(body, r"(contents|packages|id-token|deployments|actions): write")
         for forbidden in (
             "secrets.", "embed-google-client-secret", "git push", "git tag", "gh release",
             "action-gh-release", "npm publish", "blob.vercel-storage.com", "sign-and-notarize",
@@ -259,6 +264,10 @@ class ReleaseParityTests(unittest.TestCase):
         ours = workflow_job(dry_run(), "package-linux")
         theirs = workflow_job(release(), "package-linux")
         self.assertTrue(has_line(ours, "needs: [select, build-linux-aarch64, build-linux-x86_64, receive-linux-x86_64]", "    "))
+        self.assertTrue(has_line(theirs, "if: needs.check-version.outputs.needed == 'true'", "    "))
+        self.assertTrue(has_line(ours, "if: ${{ !cancelled() && needs.select.result == 'success' && "
+                                 "needs.build-linux-aarch64.result == 'success' && (needs.build-linux-x86_64.result == 'success' "
+                                 "|| needs.receive-linux-x86_64.result == 'success') }}", "    "))
         # The dry run selects and checks the source before using the release steps.
         check = "      - name: Require one evidence artifact\n"
         ours = ours.replace(check + workflow_step(ours, check), "")
@@ -340,7 +349,7 @@ class ReleaseParityTests(unittest.TestCase):
         needs = re.search(r"(?m)^    needs:\n((?:      - .*\n)+)", body)
         self.assertIsNotNone(needs)
         listed = {line.strip()[2:] for line in needs.group(1).splitlines()}
-        self.assertEqual(set(jobs) - {"report", "receive-macos-arm64", "receive-linux-x86_64", "confirm-external"}, listed)
+        self.assertEqual(set(jobs) - {"report", "receive-macos-arm64", "receive-linux-x86_64", "confirm-external", "stage-external", "discard-staging"}, listed)
         self.assertTrue(has_line(body, "if: always() && github.ref == 'refs/heads/main' && !inputs.external_builds", "    "))
         self.assertIn("NEEDS: ${{ toJSON(needs) }}", body)
         self.assertIn("python3 -m scripts.release_dry_run report", body)

@@ -12,10 +12,13 @@ ReleaseHandoff mutant-release DryRunOnly
 ReleaseHandoff mutant-shared-retry AcceptedStays
 ReleaseHandoff mutant-early AllBuildsFirst
 ReleaseHandoff mutant-rerun SameBundle
+ReleaseHandoff mutant-coordinator-delete DiscardOnlyOnPass
+ReleaseHandoff mutant-discard-failed RetainOnFailure
 ReleaseHandoff reach-checked NotChecked
 ReleaseHandoff reach-failed NotFailed
 ReleaseHandoff reach-isolated-refusal NoIsolatedRefusal
 ReleaseHandoff reach-retry-accepted NoRetriedAccept
+ReleaseHandoff reach-retained NotRetained
 ReleaseHandoff simulate-ideal simulate $sim
 ReleaseHandoff simulate-nonideal simulate $sim
 EOS
