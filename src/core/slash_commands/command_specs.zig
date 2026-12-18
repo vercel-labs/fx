@@ -165,7 +165,7 @@ pub const TopLevelSpec = struct {
     help_title: ?[]const u8 = null,
 };
 
-const TopLevelHelpEntry = struct {
+pub const TopLevelHelpEntry = struct {
     kind: ?TopLevelKind = null,
     usage: []const u8,
     summary: ?[]const u8 = null,

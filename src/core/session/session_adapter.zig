@@ -5386,7 +5386,7 @@ pub const Session = struct {
     /// nothing to the totals. A reply with no counts and no request writes
     /// nothing.
     pub fn recordUsage(self: *Session, reply: session_usage.Reply) !void {
-        if (!experiments.on(.provider_usage)) return self.recordTotals(reply.usage);
+        if (!@import("../config/experiment_build.zig").included or !experiments.on(.provider_usage)) return self.recordTotals(reply.usage);
         if (reply.source == null and std.meta.eql(reply.usage, types.Usage{})) return;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());

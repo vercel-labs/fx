@@ -24,7 +24,8 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
-const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
+const mods_included = @import("../config/experiment_build.zig").native;
+const mods_mod = if (mods_included) @import("../mods/mods.zig") else struct {};
 
 const Allocator = std.mem.Allocator;
 
@@ -137,7 +138,7 @@ pub const Roots = struct {
     pub fn init(arena: Allocator, home: ?[]const u8, workspace_root: ?[]const u8) !Roots {
         return .{
             .home = if (home) |path| try profile_paths.agentsDir(arena, path) else null,
-            .mods_dir = if (comptime build_options.libfx)
+            .mods_dir = if (comptime !mods_included)
                 null
             else if (!experiments.on(.mods))
                 null
@@ -398,7 +399,7 @@ pub fn loadFromMod(
     name: []const u8,
     failure: *?[]const u8,
 ) LoadError!Profile {
-    if (comptime build_options.libfx) return error.ProfileNotFound;
+    if (comptime !mods_included) return error.ProfileNotFound;
     if (!validName(name)) return fail(arena, failure, "profile name '{s}' must use lowercase letters, digits, '-', or '_'", .{name});
     if (std.mem.eql(u8, name, main_name)) return builtin(main_name).?;
     const root_path = mods_dir orelse return error.ProfileNotFound;
@@ -440,7 +441,7 @@ pub fn loadFromMod(
 }
 
 fn loadFromConfiguredMods(arena: Allocator, roots: Roots, owned_name: []const u8, failure: *?[]const u8) LoadError!?Profile {
-    if (comptime build_options.libfx) return null;
+    if (comptime !mods_included) return null;
     if (roots.mod_roots) |mod_roots| {
         return loadFromModRoots(arena, mod_roots, owned_name, failure);
     }
@@ -580,7 +581,7 @@ const ListScanner = struct {
     }
 
     noinline fn scanMods(self: *ListScanner, roots: Roots) Allocator.Error!void {
-        if (comptime build_options.libfx) return;
+        if (comptime !mods_included) return;
         if (roots.mod_roots) |mod_roots| {
             try self.scanModRoots(mod_roots);
             return;
@@ -957,8 +958,8 @@ fn freeEntries(alloc: Allocator, entries: []const Entry) void {
 /// Returns every profile name defined by two or more enabled mods (when not
 /// shadowed by `~/.fx/agents/`), for `fx doctor`. Caller frees each element
 /// via `ModClash.deinit` and the outer slice.
-fn findModClashes(alloc: Allocator, home: ?[]const u8) ![]ModClash {
-    if (comptime build_options.libfx) return &.{};
+pub fn findModClashes(alloc: Allocator, home: ?[]const u8) ![]ModClash {
+    if (comptime !mods_included) return &.{};
     if (!experiments.on(.mods)) return &.{};
     const root_path = if (home) |h| try profile_paths.modsDir(alloc, h) else return &.{};
     defer alloc.free(root_path);
@@ -968,7 +969,7 @@ fn findModClashes(alloc: Allocator, home: ?[]const u8) ![]ModClash {
 }
 
 pub fn findModClashesIn(alloc: Allocator, home_agents: ?[]const u8, mods_dir: []const u8) ![]ModClash {
-    if (comptime build_options.libfx) return &.{};
+    if (comptime !mods_included) return &.{};
 
     const Ctx = struct {
         alloc: Allocator,

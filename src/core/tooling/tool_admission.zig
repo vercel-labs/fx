@@ -4,6 +4,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const builtin_tools_built = build_options.builtin_tools;
+const experiment_build = @import("../config/experiment_build.zig");
 const host_target = @import("../hosts/target.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const vision_contracts = @import("../agent/runtime/vision_contracts.zig");
@@ -215,9 +216,11 @@ pub fn callUsesCommandAuthority(
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
     if (!std.mem.eql(u8, action, expected_action)) return false;
-    if (std.mem.eql(u8, call.name, "monitor")) {
-        // Reminder starts (`every` + `prompt`) run no shell command.
-        return tool_args.monitorStartCommand(args) != null;
+    if (comptime experiment_build.included) {
+        if (std.mem.eql(u8, call.name, "monitor")) {
+            // Reminder starts (`every` + `prompt`) run no shell command.
+            return tool_args.monitorStartCommand(args) != null;
+        }
     }
     return true;
 }
@@ -233,10 +236,11 @@ pub fn permissionNameForTool(
     if (target_kind == .command_cwd) return "run_command";
     // The monitor tool's list and stop are the shell tool's kind of action on
     // the agent's own commands, so the terminal rules cover them too.
-    return if (std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "monitor")) "terminal" else tool_name;
+    return if (std.mem.eql(u8, tool_name, "shell") or (experiment_build.included and std.mem.eql(u8, tool_name, "monitor"))) "terminal" else tool_name;
 }
 
 fn isMonitorReminderStart(arena: Allocator, call: ToolCall) !bool {
+    if (comptime !experiment_build.included) return false;
     if (!std.mem.eql(u8, call.name, "monitor")) return false;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
@@ -282,6 +286,7 @@ pub fn sessionGrantToolNameForCall(
     call: ToolCall,
 ) ![]const u8 {
     const base = try permissionNameForCallWithRegistry(tool_registry, arena, call);
+    if (comptime !experiment_build.included) return base;
     if (!builtin_tools_built or !std.mem.eql(u8, call.name, "monitor")) return base;
     if (!try callUsesCommandAuthority(tool_registry, arena, call)) {
         return if (try isMonitorReminderStart(arena, call)) reminderGrantToolName(arena, call) else base;
@@ -3738,7 +3743,7 @@ pub fn runCommandContext(
     var monitor_kind: command_environment.MonitorKind = .none;
     var monitor_every: ?[]const u8 = null;
     var monitor_until: ?[]const u8 = null;
-    if (std.mem.eql(u8, call.name, "monitor")) {
+    if (experiment_build.included and std.mem.eql(u8, call.name, "monitor")) {
         const every_raw = tool_args.nullablePlaceholderStringArg(args, "every");
         const trimmed_every = if (every_raw) |val| std.mem.trim(u8, val, " \t\r\n") else "";
         if (trimmed_every.len > 0) {
@@ -3772,6 +3777,7 @@ pub const PlaceError = sandbox_policy.PlaceError;
 /// Every refusal fx gives a shell run before it starts begins with this text.
 pub const refusal_prefix = "fx did not run this command: ";
 /// E18: a built-in placement with no launch. It never runs locally.
+const remote_unavailable = refusal_prefix ++ "remote runners are not available in this host.";
 const runner_not_prepared_text = refusal_prefix ++
     "remote setup did not prepare the built-in runner for this run. Run it again.";
 
@@ -3793,8 +3799,13 @@ pub fn placeShellCommand(
     runner: ?sandbox_policy.Request,
     refusal: *sandbox_policy.Refusal,
 ) sandbox_policy.PlaceError!sandbox_policy.Placed {
-    // WASM hosts never load the policy (A4), so every command stays local. The early return keeps the placement code out of the WASM builds.
+    // WASM and native stable builds never load the policy (A4), so local commands stay local
+    // and explicit remote requests fail closed rather than falling back to local execution.
     if (comptime host_target.is_wasm) return .{ .placement = .local };
+    if (comptime !experiment_build.included) {
+        if (runner == .remote) return error.RemoteRunnerUnavailable;
+        return .{ .placement = .local };
+    }
     if (!native) {
         // E11: a host without native tools never sends a command away, so a remote request is refused.
         const remote = if (runner) |request| request == .remote else false;
@@ -3837,6 +3848,10 @@ pub fn shellRunRefusalTexts(
     native: bool,
 ) Allocator.Error!?model_context_encoding.ModelAndDisplay {
     if (comptime host_target.is_wasm) return null;
+    if (comptime !experiment_build.included) {
+        if (fields.runner == .remote) return .{ .model = try arena.dupe(u8, remote_unavailable) };
+        return null;
+    }
     const active = sandbox orelse return null;
     var refusal: sandbox_policy.Refusal = .{};
     const placed = placeShellCommand(sandbox, arena, workspace_root, command, native, fields.runner, &refusal) catch |err| {
@@ -3868,6 +3883,10 @@ pub fn placeErrorText(
     refusal: sandbox_policy.Refusal,
     tty: bool,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    if (comptime !experiment_build.included) {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .model = try arena.dupe(u8, remote_unavailable) };
+    }
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.SandboxConfigInvalid => return try model_context_encoding.formatModelAndDisplay(
@@ -3877,7 +3896,7 @@ pub fn placeErrorText(
         ),
         error.SandboxLoginMissing => return .{ .model = try arena.dupe(u8, sandbox_policy.login_missing_text) },
         error.SandboxRunnerNotPrepared => return .{ .model = try arena.dupe(u8, runner_not_prepared_text) },
-        error.RemoteRunnerUnavailable => return .{ .model = try arena.dupe(u8, refusal_prefix ++ "remote runners are not available in this host.") },
+        error.RemoteRunnerUnavailable => return .{ .model = try arena.dupe(u8, remote_unavailable) },
         error.SandboxWorkspaceUnresolved => return try model_context_encoding.formatModelAndDisplay(
             arena,
             "{s}the workspace folder {f} could not be resolved: {f}",
@@ -3958,7 +3977,7 @@ pub fn traceRefusal(site: []const u8, text: []const u8) void {
 /// fields make impossible away from this machine, or any run while the sandbox
 /// config is invalid or its provider cannot run.
 fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_context_encoding.ModelAndDisplay {
-    if (comptime host_target.is_wasm) return null;
+    if (comptime host_target.is_wasm or !experiment_build.included) return null;
     const active = input.sandbox_policy orelse return null;
     const tool = registeredTool(input, call.name) orelse return null;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
@@ -4072,7 +4091,7 @@ fn commandStateMode(
     arena: Allocator,
     command: command_admission.CommandContext,
 ) ![]const u8 {
-    return switch (command.monitor_kind) {
+    return switch (if (experiment_build.included) command.monitor_kind else command_environment.MonitorKind.none) {
         .none => switch (command.execution_mode) {
             .captured => "foreground",
             .tty => "tty",
@@ -4447,7 +4466,7 @@ fn interactivePermissionRequest(
                 .amendment_allowed = true,
             };
         }
-        const label = switch (context.monitor_kind) {
+        const label = switch (if (experiment_build.included) context.monitor_kind else command_environment.MonitorKind.none) {
             .none => try tool_presentation.formatRunCommandPermissionLabel(
                 arena,
                 context.command,
@@ -4455,7 +4474,7 @@ fn interactivePermissionRequest(
             .stream => try formatMonitorCommandLabel(arena, "monitor.stream", null, context.command),
             .scheduled => try formatMonitorCommandLabel(arena, "monitor.scheduled", context.monitor_every orelse "", context.command),
         };
-        const explanation = try monitorCommandExplanation(arena, context);
+        const explanation = if (comptime !experiment_build.included) null else try monitorCommandExplanation(arena, context);
         return .{
             .label = label,
             .explanation = explanation,
@@ -4467,7 +4486,7 @@ fn interactivePermissionRequest(
             .amendment_allowed = true,
         };
     }
-    if (builtin_tools_built and label_override == null and try isMonitorReminderStart(arena, call)) {
+    if (experiment_build.included and builtin_tools_built and label_override == null and try isMonitorReminderStart(arena, call)) {
         const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
         const every_raw = tool_args.nullablePlaceholderStringArg(args, "every") orelse "";
         const every = std.mem.trim(u8, every_raw, " \t\r\n");

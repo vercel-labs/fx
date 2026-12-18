@@ -39,6 +39,7 @@ import {
   contentText,
 } from "./conditional-guidance-oracle";
 import {
+  HELP_COMMAND_COUNT,
   composerContains,
   fakeGatewayFinalText,
   fakeGatewayPermissionDecision,
@@ -1781,7 +1782,7 @@ async function runCanonicalLifecycleFixture(
     reachedFinal = settled.matched;
     if (reachedFinal) {
       await session.sendText("/help");
-      const help = await waitForPaneOrDone(session, "Commands 44", donePath);
+      const help = await waitForPaneOrDone(session, `Commands ${HELP_COMMAND_COUNT}`, donePath);
       helpVisible = help.matched;
       requestCountAfterHelp = queuedGateway.requests.length;
       if (helpVisible) {
@@ -2790,6 +2791,81 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       { model: picked, pngs: 1 },
       { model: picked, pngs: 0 },
     ]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("a subagent the provider refuses tells its parent the provider's words, not agent_turn_failed", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-child-refusal-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+
+    // The child's only request is refused inside a stream with status 200.
+    let report: string | undefined;
+    let childRequests = 0;
+    const refusalGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("Subagent failed")) {
+        report = body;
+        return fakeGatewayFinalText("REFUSAL_MAIN_DONE");
+      }
+      if (body.includes('"main_call_1"')) return fakeGatewayFinalText("REFUSAL_SENT");
+      if (body.includes("REFUSAL_CHILD_TASK")) {
+        childRequests++;
+        return fakeGatewaySse([
+          { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+          { type: "finish", finishReason: { unified: "error" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        {
+          type: "tool-call",
+          toolCallId: "main_call_1",
+          toolName: "subagent",
+          input: { request: { action: "message", agent: "reviewer", message: "REFUSAL_CHILD_TASK: review the code" } },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    gateway = refusalGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-child-refusal-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_GATEWAY_BASE_URL: refusalGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: refusalGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: refusalGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${refusalGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ask a subagent to review the code.");
+    await session.waitForReplyAndTurnEnd("REFUSAL_MAIN_DONE", TIMEOUT);
+    expect(childRequests).toBe(1);
+    // The parent's model reads the provider's words in the subagent's result.
+    expect(report).toContain("cyber_policy: This content was flagged for possible cybersecurity risk.");
+    expect(report).not.toContain("agent_turn_failed");
+    // The person sees them on the subagent's failed line too.
+    const scrollback = (await session.captureFullScrollback()).replace(/\s+/g, " ");
+    expect(scrollback).toContain("reviewer failed");
+    expect(scrollback).toContain("cyber_policy: This content was flagged");
+    expect(scrollback).not.toContain("agent_turn_failed");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
     await session.sendText("/quit");
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);

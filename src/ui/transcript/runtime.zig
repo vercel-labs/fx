@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const transcript_window_shell = @import("transcript_window_shell.zig");
@@ -6826,7 +6827,7 @@ pub const TranscriptRuntime = struct {
     pub fn deinit(self: *TranscriptRuntime, alloc: Allocator) void {
         self.disableShadowVt();
         self.terminal_owed.deinit();
-        self.inline_images.deinit(alloc);
+        if (comptime experiment_build.included) self.inline_images.deinit(alloc);
         self.screen_paint_cut.deinit(alloc);
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
@@ -7447,11 +7448,11 @@ pub const TranscriptRuntime = struct {
                 progress.id,
                 progress.text,
             ),
-            .command_status => |status| self.applyCommandStatusLifecycle(
+            .command_status => |status| if (comptime experiment_build.included) self.applyCommandStatusLifecycle(
                 alloc,
                 status.id,
                 status.text,
-            ),
+            ) else return null,
             .terminal => |terminal| self.applyTerminalLifecycle(
                 alloc,
                 terminal.id,
@@ -7929,7 +7930,9 @@ pub const TranscriptRuntime = struct {
     ) ![]u8 {
         if (record.phase == .provisional and std.mem.eql(u8, record.tool_name orelse "", name) and !types.isMcpToolName(name)) {
             // The label without the status a command showed after it.
-            if (record.command_status_base) |base| return lifecycleLine(alloc, base);
+            if (comptime experiment_build.included) {
+                if (record.command_status_base) |base| return lifecycleLine(alloc, base);
+            }
             return self.shownToolLine(alloc, record.entry_id);
         }
         return lifecycleStartLine(alloc, name, mcp_tool);
@@ -8032,7 +8035,7 @@ pub const TranscriptRuntime = struct {
                 false,
                 false,
             )) return error.MissingLifecycleTranscriptEntry;
-            record.dropCommandStatusBase(alloc);
+            if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
             activity_runtime.replaceToolName(alloc, record, owned_name);
             record.activity_kind = activity_kind;
             self.commitLifecycleToolDetailStart(
@@ -8144,7 +8147,7 @@ pub const TranscriptRuntime = struct {
                         place_after_current_transcript,
                         alias_record.phase == .provisional and self.hasVisibleAssistantEntryAfter(alias_record.entry_id),
                     )) return error.MissingLifecycleTranscriptEntry;
-                    self.notebook.lifecycle_state.recordPtr(alias).?.dropCommandStatusBase(alloc);
+                    if (comptime experiment_build.included) self.notebook.lifecycle_state.recordPtr(alias).?.dropCommandStatusBase(alloc);
                 }
                 self.notebook.lifecycle_state.rekeyOwned(
                     alloc,
@@ -8193,7 +8196,7 @@ pub const TranscriptRuntime = struct {
                 place_after_current_transcript,
                 record.phase == .provisional and self.hasVisibleAssistantEntryAfter(record.entry_id),
             )) return error.MissingLifecycleTranscriptEntry;
-            record.dropCommandStatusBase(alloc);
+            if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
             const first_authoritative = self.notebook.lifecycle_state.promoteOwned(
                 alloc,
                 record,
@@ -8269,7 +8272,7 @@ pub const TranscriptRuntime = struct {
             false,
             false,
         )) return error.MissingLifecycleTranscriptEntry;
-        record.dropCommandStatusBase(alloc);
+        if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
         return null;
     }
 
@@ -8430,7 +8433,7 @@ pub const TranscriptRuntime = struct {
             if (keeps_cancelled_row) null else check_found_command_ended,
             &owned_resolved_path,
         );
-        self.showToolImages(alloc, record.entry_id, kept_memory);
+        if (comptime experiment_build.included) self.showToolImages(alloc, record.entry_id, kept_memory);
         return null;
     }
 
@@ -8494,7 +8497,7 @@ pub const TranscriptRuntime = struct {
     /// images apart, so it is owed them again.
     pub fn screenChanged(self: *TranscriptRuntime) void {
         self.forgetScreenPaintCut(.alternate_screen_owner_change);
-        self.inline_images.screenChanged();
+        if (comptime experiment_build.included) self.inline_images.screenChanged();
     }
 
     /// Gives the terminal the images it is owed, before the frame whose
@@ -8508,6 +8511,7 @@ pub const TranscriptRuntime = struct {
     /// shows no image's cells (`terminal_diff` cutCleanup); the images wait
     /// for the frame the cut is retried with.
     fn writeOwedImages(self: *TranscriptRuntime, metrics: *Metrics) bool {
+        if (comptime !experiment_build.included) return true;
         if (!self.inline_images.hasOwed()) return true;
         if (self.terminal_owed.frame_cut_open) return true;
         var buf: [inline_images.max_transmit_bytes]u8 = undefined;

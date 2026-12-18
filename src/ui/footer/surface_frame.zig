@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const composer_menu = @import("../../core/app/composer_menu.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -398,7 +399,7 @@ fn openMenuBlockSurfaces(ctx: RenderContext) composer_menu.SurfaceSet {
     open.setPresent(.agents, ctx.agents_menu.active());
     open.setPresent(.settings, ctx.settings_menu.active);
     open.setPresent(.mcp, ctx.mcp_host_menu.active());
-    open.setPresent(.monitors, ctx.monitor_menu.active());
+    if (comptime experiment_build.included) open.setPresent(.monitors, ctx.monitor_menu.active());
     open.setPresent(.help, ctx.help_menu.active);
     open.setPresent(.sessions, ctx.session_menu.active);
     open.setPresent(.fork_question, ctx.fork_menu.active() and ctx.fork_menu.question != null);
@@ -449,7 +450,7 @@ fn buildFooterSurfaceProjection(
     const show_auth_picker = top_surface == .sign_in;
     const show_settings_menu = top_surface == .settings;
     const show_mcp_menu = top_surface == .mcp;
-    const show_monitor_menu = top_surface == .monitors;
+    const show_monitor_menu = experiment_build.included and top_surface == .monitors;
     const show_help_menu = top_surface == .help;
     const show_session_menu = top_surface == .sessions;
     // The fork menu draws its question in place of its list.

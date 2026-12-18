@@ -14,14 +14,15 @@ const pathing = @import("../workspace/pathing.zig");
 const skill_contract = @import("skill_contract.zig");
 const context_limits = @import("../config/context_limits.zig");
 const build_options = @import("build_options");
-const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
+const mods_included = @import("../config/experiment_build.zig").native;
+const mods = if (mods_included) @import("../mods/mods.zig") else struct {};
 
-/// The pins one loader holds (`mods/mod_pins.zig`). Empty in libfx, which has no mods.
-pub const ModPinsSet = if (build_options.libfx) struct {} else mods.ModPins;
+/// The pins one loader holds (`mods/mod_pins.zig`). Empty in libfx and stable builds, which have no mods.
+pub const ModPinsSet = if (!mods_included) struct {} else mods.ModPins;
 /// One mod's skill folder: a pinned version's `skills/`, named after the mod.
-const ModSkillRoot = if (build_options.libfx) struct { mod_name: []const u8, path: []const u8 } else mods.ModRoot;
+pub const ModSkillRoot = if (!mods_included) struct { mod_name: []const u8, path: []const u8 } else mods.ModRoot;
 /// The mod roots of one pin set, owned by the caller.
-const ModSkillRoots = if (build_options.libfx) struct {
+pub const ModSkillRoots = if (!mods_included) struct {
     items: []const ModSkillRoot = &.{},
 
     pub fn deinit(self: *ModSkillRoots, alloc: Allocator) void {
@@ -386,8 +387,8 @@ const CanonicalSkillPaths = struct {
 /// when the path has no parent. A mods folder that cannot be read is logged
 /// and skipped, so the other skills still load. The caller frees the set with
 /// `deinitModPins`.
-fn loadModPinsBeside(alloc: Allocator, skills_dir: []const u8) Allocator.Error!?ModPinsSet {
-    if (comptime build_options.libfx) return null;
+pub fn loadModPinsBeside(alloc: Allocator, skills_dir: []const u8) Allocator.Error!?ModPinsSet {
+    if (comptime !mods_included) return null;
     if (!experiments.on(.mods)) return null;
     const mods_dir = (try profile_paths.modsDirBesideSkills(alloc, skills_dir)) orelse return null;
     defer alloc.free(mods_dir);
@@ -401,19 +402,19 @@ fn loadModPinsBeside(alloc: Allocator, skills_dir: []const u8) Allocator.Error!?
 }
 
 pub fn deinitModPins(alloc: Allocator, pins: *?ModPinsSet) void {
-    if (comptime build_options.libfx) return;
+    if (comptime !mods_included) return;
     if (pins.*) |*set| set.deinit(alloc);
     pins.* = null;
 }
 
 fn loadModRoots(alloc: Allocator, pins: *const ?ModPinsSet) !ModSkillRoots {
-    if (comptime build_options.libfx) return .{};
+    if (comptime !mods_included) return .{};
     if (pins.*) |*set| return try set.roots(alloc, .skills);
     return .{};
 }
 
 fn modPinsStamp(pins: *const ?ModPinsSet) ?u64 {
-    if (comptime build_options.libfx) return null;
+    if (comptime !mods_included) return null;
     if (pins.*) |set| return set.stamp;
     return null;
 }
@@ -614,7 +615,7 @@ fn appendConfiguredSkillRoots(
     if (root_policy.managed_root_source) |source| {
         try appendDupeRoot(alloc, roots, source, skills_dir);
     }
-    if (comptime !build_options.libfx) {
+    if (comptime mods_included) {
         for (mod_roots) |mod_root| {
             try appendModRoot(alloc, roots, mod_root);
         }
@@ -682,7 +683,7 @@ fn collectRootFingerprints(
             .candidate_digest = candidate_digest,
         };
     }
-    if (comptime !build_options.libfx) {
+    if (comptime mods_included) {
         fingerprints[filled] = .{
             .path = try alloc.dupe(u8, "mod pins"),
             .exists = mod_stamp != null,
@@ -1807,8 +1808,8 @@ pub const SkillMenu = struct {
     }
 };
 
-/// The fingerprint slot for the mod pins. libfx has no mods, so it has none.
-const mod_fingerprint_slots: usize = if (build_options.libfx) 0 else 1;
+/// The fingerprint slot for the mod pins. libfx and stable builds have no mods, so they have none.
+const mod_fingerprint_slots: usize = if (!mods_included) 0 else 1;
 
 const RootFingerprint = struct {
     path: []u8,
@@ -2605,7 +2606,7 @@ fn skillMenuSourceFilterIndex(filter: SkillMenuSourceFilter) usize {
 
 /// The pins a generation's skill paths read through, or null when it has none.
 fn pinsOf(generation: *const CatalogGeneration) ?*const ModPinsSet {
-    if (comptime build_options.libfx) return null;
+    if (comptime !mods_included) return null;
     if (generation.catalog.mod_pins) |*set| return set;
     return null;
 }
@@ -2616,7 +2617,7 @@ fn pinsOf(generation: *const CatalogGeneration) ?*const ModPinsSet {
 /// wait on another fx's lock. Plain `deinit` covers shutdown, where no cleanup
 /// runs.
 fn releaseGeneration(cleanups: *std.Io.Group, generation: *CatalogGeneration, current: ?*const ModPinsSet) void {
-    if (comptime !build_options.libfx) {
+    if (comptime mods_included) {
         if (generation.catalog.mod_pins) |pins| {
             generation.catalog.mod_pins = null;
             var set = pins;
@@ -2686,7 +2687,7 @@ pub const Runtime = struct {
         // cleanup's wait for another fx's store lock at once
         // (`mods.acquireRealModLock`), so this keeps fx's exit budget; the
         // next change of the mod collects what a cancelled cleanup left.
-        if (comptime !build_options.libfx) self.cleanups.cancel(io_mod.getIo());
+        if (comptime mods_included) self.cleanups.cancel(io_mod.getIo());
         if (self.refresh_task) |task| {
             task.stop();
             // After the join, so the generation no longer moves.

@@ -672,7 +672,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn supportsMonitorUpgradeCandidates(comptime HostApp: type) bool {
-            if (comptime !agents.hasAgentField(HostApp, "managed_executions")) return false;
+            if (comptime !monitor.supported or !agents.hasAgentField(HostApp, "managed_executions")) return false;
             const ExecType = @FieldType(@FieldType(HostApp, "main_agent"), "managed_executions");
             return @hasDecl(ExecType, "hasUpgradeBlockingExecution") and
                 @hasDecl(HostApp, "monitorUpgradeCandidates") and

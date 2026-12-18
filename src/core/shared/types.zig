@@ -281,6 +281,10 @@ pub const TurnFinished = struct {
     /// How the turn's last model reply ended, when one did. A subagent's
     /// parent reads it to say why a failed turn failed.
     disposition: ?ProviderCompletionDisposition = null,
+    /// The provider's own words for the error that ended a failed turn, such
+    /// as `cyber_policy: This content was flagged...`, masked and cut as a
+    /// status line shows them. Null when no provider error ended it.
+    failure: ?ModelFailureDiagnostic = null,
 };
 
 /// Why a turn failed when its reply was cut off at the output limit, in the
@@ -288,9 +292,11 @@ pub const TurnFinished = struct {
 const output_limit_failure = "output_limit: the reply was cut off at its output-token limit";
 
 /// The failure a turn that ended this way reports, when its own reason says
-/// more than that it failed.
+/// more than that it failed: the provider's error first, then a reply cut
+/// off at the output limit.
 pub fn turnFailureFor(finished: TurnFinished) ?ModelFailureDiagnostic {
     if (finished.outcome != .failed) return null;
+    if (finished.failure) |failure| return failure;
     const disposition = finished.disposition orelse return null;
     return switch (disposition) {
         .length_limited => ModelFailureDiagnostic.init(output_limit_failure),
@@ -306,6 +312,16 @@ test "a turn that a cut reply failed reports the output limit" {
     try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .completed, .disposition = .length_limited }) == null);
     try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .failed }) == null);
     try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .failed, .disposition = .completed }) == null);
+}
+
+test "a turn a provider error ended reports the provider's words before any other reason" {
+    const refusal = ModelFailureDiagnostic.init("cyber_policy: This content was flagged for possible cybersecurity risk.");
+    try std.testing.expectEqualStrings(
+        refusal.view(),
+        turnFailureFor(.{ .turn_id = 1, .outcome = .failed, .disposition = .length_limited, .failure = refusal }).?.view(),
+    );
+    // Only a failed turn reports one.
+    try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .interrupted, .failure = refusal }) == null);
 }
 
 pub const ToolLifecycleId = struct {

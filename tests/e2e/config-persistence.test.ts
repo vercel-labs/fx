@@ -1733,7 +1733,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   test(
-    "live steering v2 reads its switch and fast_talker from the personal profile only and keeps them on save",
+    "[dev-experiment:live_steering] live steering v2 reads its switch and fast_talker from the personal profile only and keeps them on save",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-live-steering-")));
       try {
@@ -1831,7 +1831,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   test(
-    "live steering v2 sends no Talker request and keeps the main effort, with the switch off and on",
+    "[dev-experiment:live_steering] live steering v2 sends no Talker request and keeps the main effort, with the switch off and on",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-live-steering-requests-"));
       const gateway = startFakeGateway(
@@ -1910,7 +1910,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   test(
-    "fx config sets, reads, lists, and unsets sandbox_team and refuses a value that is not a Vercel name",
+    "[dev-experiment:sandbox_execution] fx config sets, reads, lists, and unsets sandbox_team and refuses a value that is not a Vercel name",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-sandbox-config-")));
       try {
@@ -1972,7 +1972,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   test(
-    "fx config saves experimental.intercom as a boolean for on, off, true, and false, keeps other settings, and refuses other words without a write",
+    "[dev-experiment:intercom] fx config saves experimental.intercom as a boolean for on, off, true, and false, keeps other settings, and refuses other words without a write",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-intercom-config-")));
       try {

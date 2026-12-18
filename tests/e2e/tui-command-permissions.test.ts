@@ -4081,7 +4081,7 @@ describe("effect-aware command permissions", () => {
       const prompt = gateway.requests.find((request) => request.body.includes("Say the effort is high."));
       expect(prompt).toBeDefined();
       expect(JSON.parse(prompt!.body)).toMatchObject({ reasoning: "high" });
-      expect(report.records[0]).toMatchObject({ type: "fx_trace", update_channel: "stable" });
+      expect(report.records[0]).toMatchObject({ type: "fx_trace", update_channel: process.env.FX_E2E_BUILD_CHANNEL ?? "stable" });
       const turnCalls = report.all("network_call").filter((call) => call.generation_id === GENERATION_ID);
       expect(turnCalls).toHaveLength(1);
       expect(turnCalls[0]).toMatchObject({

@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
@@ -729,11 +730,11 @@ fn backgroundNote(work: render_input.BackgroundWork, form: BackgroundForm, buf: 
         writer.print("{d} subagent{s}", .{ work.working_subagents, if (work.working_subagents == 1) "" else "s" }) catch return "";
         if (form == .whole) writer.writeAll(" working") catch return "";
     }
-    if (work.monitors > 0) {
+    if (experiment_build.included and work.monitors > 0) {
         if (writer.end > 0) writer.writeAll(" · ") catch return "";
         writer.print("{d} monitor{s}", .{ work.monitors, if (work.monitors == 1) "" else "s" }) catch return "";
     }
-    if (work.reminders > 0) {
+    if (experiment_build.included and work.reminders > 0) {
         if (writer.end > 0) writer.writeAll(" · ") catch return "";
         writer.print("{d} reminder{s}", .{ work.reminders, if (work.reminders == 1) "" else "s" }) catch return "";
     }

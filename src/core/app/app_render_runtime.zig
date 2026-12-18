@@ -1,4 +1,5 @@
 const std = @import("std");
+const monitor_supported = @import("../monitor/monitor.zig").supported;
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
@@ -1219,7 +1220,7 @@ pub fn Runtime(comptime App: type) type {
                     .marker_phase = shimmer_pos,
                     .reloading = app.mcp.reloading(),
                 } else .{},
-                .monitor_menu = if (comptime @hasField(App, "monitor_menu")) .{
+                .monitor_menu = if (comptime monitor_supported and @hasField(App, "monitor_menu")) .{
                     .state = app.monitor_menu,
                     .filter = app.input_runtime.edit_state.input.items,
                 } else .{},
