@@ -51,6 +51,7 @@ import {
   canonicalSubagentIdForStore,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText as finalText,
+  fakeGatewayRoutedFinalText,
   heldFakeGatewayFinalText,
   hasEmptyComposer,
   fakeGatewayPermissionDecision,
@@ -67,6 +68,8 @@ import {
   tmuxAvailable,
   localCreditsEnv,
   tokenPassCatalog,
+  tokenPassServedRouting,
+  tokenPassUsedUpRouting,
   turnSettled,
 } from "./tmux-helpers";
 import {
@@ -4010,6 +4013,64 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  // ACP has no /usage, so the notice names the fx usage command.
+  for (const notices of [true, false]) {
+    test(
+      `ACP ${notices ? "with" : "without"} client notices says once per session that AI Gateway credit paid for a Token Pass reply because the pass is used up`,
+      async () => {
+        const notice = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in fx usage.";
+        const root = createIsolatedRoot("fx-acp-token-pass-used-up-");
+        const gateway = startFakeGateway([
+          fakeGatewayRoutedFinalText("ACP_PASS_PAID", tokenPassServedRouting),
+          fakeGatewayRoutedFinalText("ACP_CREDIT_PAID", tokenPassUsedUpRouting),
+          fakeGatewayRoutedFinalText("ACP_CREDIT_PAID_AGAIN", tokenPassUsedUpRouting),
+        ], {
+          models: tokenPassCatalog(true),
+          usage: tokenPassCreditsReply(true),
+          titleResponses: [finalText("ACP Token Pass Used Up Title")],
+        });
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: "deepseek/deepseek-v4.1-flash" },
+          });
+          await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+          const turns = [];
+          for (const text of ["First.", "Second.", "Third."]) {
+            const { promptResult, messages } = await runPrompt(client, text, TIMEOUT);
+            expect(promptResult.result.stopReason).toBe("end_turn");
+            turns.push({ updates: messages.map((message) => message.params?.update).filter(Boolean), ...noticeUpdates(messages) });
+          }
+          const shown = (turn: (typeof turns)[number]) =>
+            [...turn.notices.map((entry) => entry.title), ...turn.messages.map((message) => message.text)]
+              .filter((text) => text.includes("Token Pass is used up"))
+              .map((text) => text.trim());
+          expect(turns[0]!.messages.map((message) => message.text).join("")).toContain("ACP_PASS_PAID");
+          expect(shown(turns[0]!)).toEqual([]);
+          expect(shown(turns[1]!)).toEqual([notice]);
+          expect(shown(turns[2]!)).toEqual([]);
+          if (notices) expect(turns[1]!.notices).toEqual([{ severity: "info", title: notice }]);
+          else expect(turns[1]!.notices).toEqual([]);
+          // The notice is about the reply, so it follows the reply's text.
+          const updates = turns[1]!.updates;
+          const replyAt = updates.findLastIndex((update: any) =>
+            update.sessionUpdate === "agent_message_chunk" && String(update.content?.text).includes("ACP_CREDIT_PAID"));
+          const noticeAt = updates.findIndex((update: any) => JSON.stringify(update).includes("Token Pass is used up"));
+          expect(replyAt).toBeGreaterThanOrEqual(0);
+          expect(noticeAt).toBeGreaterThan(replyAt);
+          expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id")))
+            .toEqual(Array(3).fill("deepseek/deepseek-v4.1-flash"));
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
 
   test(
     "ACP takes Token Pass from the model list's marks when the credits check fails",

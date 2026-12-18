@@ -231,6 +231,8 @@ pub const FakeCompletion = struct {
     generation_id: ?[]const u8 = null,
     /// The model the reply names, when it names one (`config/served_model.zig`).
     served_model: ?[]const u8 = null,
+    /// AI Gateway credit paid for the reply because the Token Pass is used up.
+    token_pass_used_up: bool = false,
     delivery_ambiguous: bool = false,
     cancel_before_output: bool = false,
     cancel_after_chunks: bool = false,
@@ -538,6 +540,7 @@ pub const FakeGateway = struct {
                 .usage = completion.usage,
                 .generation_id = completion.generation_id,
                 .served_model = completion.served_model,
+                .token_pass_used_up = completion.token_pass_used_up,
             },
         } };
     }
@@ -2613,6 +2616,7 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.session_notice_topics.append(self.alloc, try self.alloc.dupe(u8, topic));
         try self.session_notices.append(self.alloc, try self.alloc.dupe(u8, text));
+        try self.record("session_notice:{s}:{s}", .{ topic, text });
     }
 
     fn interactiveNotice(raw: *anyopaque, notice: types.SemanticNotice) !void {

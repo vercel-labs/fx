@@ -387,6 +387,28 @@ pub fn isTokenPassProvider(provider: []const u8) bool {
     return std.ascii.eqlIgnoreCase(provider, provider_slug);
 }
 
+/// The reason AI Gateway gives for a provider attempt it skipped because the
+/// team's Token Pass is used up for now: the same for a used-up 5-hour window
+/// and a spent monthly pass.
+const used_up_reason = "token_pass_exhausted";
+
+/// Whether a provider attempt that AI Gateway skipped, as a reply's routing
+/// names it, skipped Token Pass because the team's Token Pass is used up. AI
+/// Gateway then serves the model from another provider on AI Gateway credit.
+pub fn skippedAsUsedUp(provider: []const u8, reason: []const u8) bool {
+    return isTokenPassProvider(provider) and std.mem.eql(u8, reason, used_up_reason);
+}
+
+const used_up_notice_lead = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in ";
+
+/// What fx says, once per session, about a reply that AI Gateway credit paid
+/// for because the team's Token Pass is used up. The terminal app names its
+/// /usage.
+pub const used_up_notice = used_up_notice_lead ++ "/usage.";
+
+/// `used_up_notice` for `fx ask` and ACP, which have no /usage.
+pub const plain_used_up_notice = used_up_notice_lead ++ "fx usage.";
+
 /// A call fx makes on its own during a session, beside the session's turns.
 pub const SideCall = enum {
     /// The automatic permission review. It needs reliable structured tool
@@ -707,6 +729,25 @@ test "token pass: the tracker follows what AI Gateway says about the team" {
     try std.testing.expectEqual(Status.unknown, from_credits.status);
     try std.testing.expect(!from_credits.observeNoPass());
     try std.testing.expect(from_credits.observeCredit());
+}
+
+test "token pass: only a skipped token-pass attempt with the used-up reason means the pass is used up" {
+    try std.testing.expect(skippedAsUsedUp("token-pass", "token_pass_exhausted"));
+    try std.testing.expect(skippedAsUsedUp("Token-Pass", "token_pass_exhausted"));
+    try std.testing.expect(!skippedAsUsedUp("deepseek", "token_pass_exhausted"));
+    try std.testing.expect(!skippedAsUsedUp("token-pass", "rate_limited"));
+    try std.testing.expect(!skippedAsUsedUp("token-pass", "TOKEN_PASS_EXHAUSTED"));
+    try std.testing.expect(!skippedAsUsedUp("token-pass", "token_pass_exhausted "));
+    try std.testing.expect(!skippedAsUsedUp("", ""));
+
+    try std.testing.expectEqualStrings(
+        "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in /usage.",
+        used_up_notice,
+    );
+    try std.testing.expectEqualStrings(
+        "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in fx usage.",
+        plain_used_up_notice,
+    );
 }
 
 test "token pass: denied causes come from the documented messages" {

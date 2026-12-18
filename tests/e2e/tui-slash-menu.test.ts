@@ -23,6 +23,7 @@ import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayRoutedFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
@@ -34,6 +35,8 @@ import {
   TmuxSession,
   tmuxAvailable,
   tmuxRawPasteFlags,
+  tokenPassServedRouting,
+  tokenPassUsedUpRouting,
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
@@ -5525,6 +5528,61 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForPane((pane) => !/^models\s/m.test(pane), 5_000);
 
       expect(gateway.requests).toHaveLength(2);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a Token Pass reply that AI Gateway credit paid for, because the pass is used up, says so once per session and points at /usage",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-token-pass-used-up-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const notice = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in /usage.";
+      gateway = startFakeGateway([
+        fakeGatewayRoutedFinalText("PASS_PAID_REPLY", tokenPassServedRouting),
+        fakeGatewayRoutedFinalText("CREDIT_FIRST_LINE\nCREDIT_PAID_REPLY", tokenPassUsedUpRouting),
+        fakeGatewayRoutedFinalText("CREDIT_PAID_AGAIN", tokenPassUsedUpRouting),
+      ], {
+        models: markedPickerModels(),
+        usage: tokenPassCredits(() => true),
+        titleResponses: [fakeGatewayFinalText("Token Pass title")],
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+
+      // The pass paid for the first reply, so nothing is said about credit.
+      await session.sendText("First.");
+      await session.waitForReplyAndTurnEnd("PASS_PAID_REPLY", 10_000);
+      expect(await session.captureFullScrollback()).not.toContain("Token Pass is used up");
+
+      // AI Gateway skipped the used-up pass and billed AI Gateway credit.
+      await session.sendText("Second.");
+      await session.waitForReplyAndTurnEnd("CREDIT_PAID_REPLY", 10_000);
+      await session.waitForText(notice, 10_000);
+
+      // A later reply on credit does not repeat it.
+      await session.sendText("Third.");
+      await session.waitForReplyAndTurnEnd("CREDIT_PAID_AGAIN", 10_000);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback.split(notice).length - 1).toBe(1);
+      // The notice is about the reply, so it follows the reply's last line.
+      expect(scrollback.indexOf("CREDIT_FIRST_LINE")).toBeLessThan(scrollback.indexOf("CREDIT_PAID_REPLY"));
+      expect(scrollback.indexOf("CREDIT_PAID_REPLY")).toBeLessThan(scrollback.indexOf(notice));
+      expect(scrollback.indexOf(notice)).toBeLessThan(scrollback.indexOf("Third."));
+      // The team still has its pass, so the start model stays the Token Pass default.
+      expect(gateway.requests.map(chatModelOf)).toEqual(Array(3).fill("deepseek/deepseek-v4.1-flash"));
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);

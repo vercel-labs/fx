@@ -34,6 +34,7 @@ const open_job = @import("../core/shared/open_job.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
 const served_model = @import("../core/config/served_model.zig");
+const token_pass = @import("../core/gateway/token_pass.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
@@ -5693,6 +5694,34 @@ fn parseSseResolvedProvider(alloc: std.mem.Allocator, root: std.json.Value) ?[]c
     return alloc.dupe(u8, provider_value.string) catch null;
 }
 
+/// Whether finish routing says AI Gateway skipped Token Pass because the
+/// team's Token Pass is used up for now, so another provider served the
+/// request on AI Gateway credit. A request Token Pass served names it as the
+/// final provider. Display-only, like `parseSseResolvedProvider`: absent or
+/// malformed routing reads as false.
+fn parseSseTokenPassUsedUp(root: std.json.Value) bool {
+    if (root != .object) return false;
+    const provider_metadata = root.object.get("providerMetadata") orelse return false;
+    if (provider_metadata != .object) return false;
+    const gateway = provider_metadata.object.get("gateway") orelse return false;
+    if (gateway != .object) return false;
+    const routing = gateway.object.get("routing") orelse return false;
+    if (routing != .object) return false;
+    if (routing.object.get("finalProvider")) |final_provider| {
+        if (final_provider == .string and token_pass.isTokenPassProvider(final_provider.string)) return false;
+    }
+    const skipped = routing.object.get("skippedProviderAttempts") orelse return false;
+    if (skipped != .array) return false;
+    for (skipped.array.items) |attempt| {
+        if (attempt != .object) continue;
+        const provider = attempt.object.get("provider") orelse continue;
+        const reason = attempt.object.get("reason") orelse continue;
+        if (provider != .string or reason != .string) continue;
+        if (token_pass.skippedAsUsedUp(provider.string, reason.string)) return true;
+    }
+    return false;
+}
+
 fn parseSseRoutedModel(alloc: std.mem.Allocator, root: std.json.Value, requested_model: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
     const requested = requested_model orelse return null;
     if (!vercel_model_policy.namesAlias(requested)) return null;
@@ -5951,6 +5980,7 @@ fn consumeSseStreamTracedWithEarly(
     var finish_raw: types.ProviderFinishRaw = .{};
     var finish_usage: types.Usage = .{};
     var finish_service_tier: ?types.ProviderServiceTier = null;
+    var finish_token_pass_used_up = false;
     var finish_debit: gateway_charge.Debit = .absent;
     var generation_metadata_invalid = false;
     var provider_result_identity_failure: ?types.ProviderResultIdentityFailure = null;
@@ -6430,6 +6460,7 @@ fn consumeSseStreamTracedWithEarly(
             scope.finish_resolved_provider = parseSseResolvedProvider(alloc, root);
             scope.finish_routed_model = try parseSseRoutedModel(alloc, root, requested_model);
             finish_service_tier = parseSseServiceTier(root);
+            finish_token_pass_used_up = parseSseTokenPassUsedUp(root);
             if (comptime experiment_build.included) {
                 finish_debit = gateway_charge.read(root);
                 if (finish_debit == .malformed) debug_trace.logf("sse", "finish gateway_cost=malformed", .{});
@@ -6486,6 +6517,7 @@ fn consumeSseStreamTracedWithEarly(
     completion.routed_model = scope.finish_routed_model;
     scope.finish_routed_model = null;
     completion.service_tier = finish_service_tier;
+    completion.token_pass_used_up = finish_token_pass_used_up;
     completion.generation_metadata_invalid = generation_metadata_invalid;
     completion.finish_reason = finish_reason_holder;
     completion.finish_reason_raw = finish_raw;
@@ -6714,6 +6746,106 @@ test "consumeSseStream captures the resolved routing provider" {
     var second_completion = try consumeSseStream(alloc, &second_reader, undefined, Noop.chunk, null, &cancel_flag);
     defer deinitGatewayCompletion(alloc, &second_completion);
     try std.testing.expect(second_completion.resolved_provider == null);
+}
+
+test "a finish's routing says the Token Pass was used up only for a skipped token-pass attempt with the used-up reason" {
+    const alloc = std.testing.allocator;
+    const used_up_attempt = "{\"credentialType\":\"system\",\"provider\":\"token-pass\",\"reason\":\"token_pass_exhausted\"}";
+    const Case = struct { name: []const u8, metadata: []const u8, expected: bool };
+    const cases = [_]Case{
+        .{ .name = "skipped used-up pass", .expected = true, .metadata = "{\"gateway\":{\"routing\":{\"originalModelId\":\"deepseek/deepseek-v4.1-flash\",\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[" ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "after another skipped attempt", .expected = true, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[{\"provider\":\"baseten\",\"reason\":\"rate_limited\"}," ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "no final provider named", .expected = true, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[" ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "served by the pass", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"token-pass\"}}}" },
+        .{ .name = "final provider token-pass despite the skip", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"Token-Pass\",\"skippedProviderAttempts\":[" ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "no skipped attempts", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\"}}}" },
+        .{ .name = "empty skipped attempts", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[]}}}" },
+        .{ .name = "token-pass skipped for another reason", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[{\"provider\":\"token-pass\",\"reason\":\"model_not_featured\"}]}}}" },
+        .{ .name = "another provider skipped as used up", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[{\"provider\":\"baseten\",\"reason\":\"token_pass_exhausted\"}]}}}" },
+        .{ .name = "no routing", .expected = false, .metadata = "{\"gateway\":{\"generationId\":\"gen_01ARZ3NDEKTSV4RRFFQ69G5FAV\"}}" },
+        .{ .name = "routing is not an object", .expected = false, .metadata = "{\"gateway\":{\"routing\":[" ++ used_up_attempt ++ "]}}" },
+        .{ .name = "skipped attempts is an object", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":" ++ used_up_attempt ++ "}}}" },
+        .{ .name = "skipped attempts is a string", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":\"token_pass_exhausted\"}}}" },
+        .{ .name = "an attempt that is not an object", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[\"token-pass\",null,7]}}}" },
+        .{ .name = "a provider that is not a string", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[{\"provider\":[\"token-pass\"],\"reason\":\"token_pass_exhausted\"}]}}}" },
+        .{ .name = "a reason that is not a string", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[{\"provider\":\"token-pass\",\"reason\":1}]}}}" },
+        .{ .name = "an attempt with no reason", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[{\"provider\":\"token-pass\"}]}}}" },
+        .{ .name = "a final provider that is not a string", .expected = true, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":7,\"skippedProviderAttempts\":[" ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "gateway is not an object", .expected = false, .metadata = "{\"gateway\":\"token_pass_exhausted\"}" },
+        .{ .name = "metadata is not an object", .expected = false, .metadata = "null" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        const finish = try alloc.print("{{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"stop\"}},\"providerMetadata\":{s}}}", .{case.metadata});
+        defer alloc.free(finish);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, finish, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.expected, parseSseTokenPassUsedUp(parsed.value));
+    }
+    // A finish with no provider metadata at all, or not an object.
+    var bare = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"finish\"}", .{});
+    defer bare.deinit();
+    try std.testing.expect(!parseSseTokenPassUsedUp(bare.value));
+    var scalar = try std.json.parseFromSlice(std.json.Value, alloc, "\"finish\"", .{});
+    defer scalar.deinit();
+    try std.testing.expect(!parseSseTokenPassUsedUp(scalar.value));
+}
+
+test "a finish's routing reads oversized attempts as not the used-up pass, and finds the used-up one behind many others" {
+    const alloc = std.testing.allocator;
+    const long_word: [64 * 1024]u8 = @splat('x');
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(alloc);
+    try many.appendSlice(alloc, "{\"providerMetadata\":{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[");
+    for (0..10_000) |_| try many.appendSlice(alloc, "{\"provider\":\"baseten\",\"reason\":\"rate_limited\"},");
+    // Oversized texts: the provider and reason must match exactly.
+    try many.print(alloc, "{{\"provider\":\"token-pass{s}\",\"reason\":\"token_pass_exhausted\"}},", .{&long_word});
+    try many.print(alloc, "{{\"provider\":\"token-pass\",\"reason\":\"token_pass_exhausted{s}\"}}", .{&long_word});
+    const without_end = many.items.len;
+    try many.appendSlice(alloc, "]}}}}");
+    var without = try std.json.parseFromSlice(std.json.Value, alloc, many.items, .{});
+    defer without.deinit();
+    try std.testing.expect(!parseSseTokenPassUsedUp(without.value));
+
+    many.shrinkRetainingCapacity(without_end);
+    try many.appendSlice(alloc, ",{\"provider\":\"token-pass\",\"reason\":\"token_pass_exhausted\"}]}}}}");
+    var with = try std.json.parseFromSlice(std.json.Value, alloc, many.items, .{});
+    defer with.deinit();
+    try std.testing.expect(parseSseTokenPassUsedUp(with.value));
+}
+
+test "consumeSseStream marks a reply AI Gateway credit paid for because the Token Pass is used up" {
+    const alloc = std.testing.allocator;
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const Case = struct { routing: []const u8, expected: bool };
+    const cases = [_]Case{
+        .{ .routing = "{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[{\"credentialType\":\"system\",\"provider\":\"token-pass\",\"reason\":\"token_pass_exhausted\"}]}", .expected = true },
+        .{ .routing = "{\"finalProvider\":\"token-pass\"}", .expected = false },
+        .{ .routing = "{\"finalProvider\":\"deepseek\"}", .expected = false },
+    };
+    for (cases) |case| {
+        const payload = try alloc.print(
+            "data: {{\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"hi\"}}\n\n" ++
+                "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"stop\"}},\"providerMetadata\":{{\"gateway\":{{\"routing\":{s}}}}}}}\n\n",
+            .{case.routing},
+        );
+        defer alloc.free(payload);
+        var reader = std.Io.Reader.fixed(payload);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqual(case.expected, completion.token_pass_used_up);
+        try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
+    }
+
+    // A stream that ends without a finish says nothing about Token Pass.
+    var reader = std.Io.Reader.fixed("data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"hi\"}\n\n");
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+    defer deinitGatewayCompletion(alloc, &completion);
+    try std.testing.expect(!completion.token_pass_used_up);
 }
 
 test "a reply to an alias keeps the model the gateway routed it to, and every other reply keeps none" {

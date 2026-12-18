@@ -662,6 +662,44 @@ export function fakeGatewayFinalText(text: string) {
   ]);
 }
 
+// A reply whose finish event carries AI Gateway's routing, as
+// `providerMetadata.gateway.routing`.
+export function fakeGatewayRoutedFinalText(text: string, routing: object) {
+  return fakeGatewaySse([
+    { type: "text-delta", id: "answer_1", delta: text },
+    {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: {
+        inputTokens: { total: 3 },
+        outputTokens: { total: 5 },
+      },
+      providerMetadata: { gateway: { routing } },
+    },
+  ]);
+}
+
+// The routing of a Token Pass model's reply that the team's Token Pass paid for.
+export const tokenPassServedRouting = {
+  originalModelId: "deepseek/deepseek-v4.1-flash",
+  resolvedProvider: "token-pass",
+  canonicalSlug: "deepseek/deepseek-v4.1-flash",
+  finalProvider: "token-pass",
+};
+
+// The routing of a Token Pass model's reply that AI Gateway credit paid for,
+// because the team's Token Pass is used up for now: AI Gateway skipped the
+// Token Pass provider and served the model from another one.
+export const tokenPassUsedUpRouting = {
+  originalModelId: "deepseek/deepseek-v4.1-flash",
+  resolvedProvider: "deepseek",
+  canonicalSlug: "deepseek/deepseek-v4.1-flash",
+  finalProvider: "deepseek",
+  skippedProviderAttempts: [
+    { credentialType: "system", provider: "token-pass", reason: "token_pass_exhausted" },
+  ],
+};
+
 export function heldFakeGatewayFinalText() {
   const encoder = new TextEncoder();
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;

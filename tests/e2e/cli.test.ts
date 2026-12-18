@@ -40,6 +40,7 @@ import {
   expectedBuild,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayRoutedFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
@@ -50,6 +51,8 @@ import {
   TmuxSession,
   tmuxAvailable,
   tokenPassCatalog,
+  tokenPassServedRouting,
+  tokenPassUsedUpRouting,
 } from "./tmux-helpers";
 import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
 import { PtySession } from "./pty-session";
@@ -11469,6 +11472,76 @@ describe("cli: credits", () => {
       } finally {
         stopLookupWait.abort();
         releaseHeld();
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask says once per run that AI Gateway credit paid for a Token Pass reply because the pass is used up, in text and JSON",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "work");
+      mkdirSync(workspace);
+      writeFileSync(join(workspace, "notes.md"), "Token Pass notes\n");
+      const notice = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in fx usage.";
+      const gateway = startFakeGateway([
+        // The text run takes two requests, and AI Gateway credit pays for both.
+        fakeGatewaySse([
+          { type: "tool-call", toolCallId: "notes_1", toolName: "read_file", input: { path: "notes.md" } },
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "tool-calls" },
+            providerMetadata: { gateway: { routing: tokenPassUsedUpRouting } },
+          },
+        ]),
+        fakeGatewayRoutedFinalText("CREDIT_PAID_TEXT_ASK", tokenPassUsedUpRouting),
+        fakeGatewayRoutedFinalText("CREDIT_PAID_JSON_ASK", tokenPassUsedUpRouting),
+        fakeGatewayRoutedFinalText("PASS_PAID_ASK", tokenPassServedRouting),
+      ], {
+        models: tokenPassCatalog(true),
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({ balance: "5.00", token_pass: { remaining: "0" } })
+          : null,
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-token-pass-used-up-ask-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        const count = (text: string) => text.split(notice).length - 1;
+
+        const text = await runFx(["ask", "Read notes.md, then answer."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(text.code, text.stderr).toBe(0);
+        expect(text.stdout).toContain("CREDIT_PAID_TEXT_ASK");
+        expect(count(text.stdout)).toBe(0);
+        expect(count(text.stderr)).toBe(1);
+        expect(text.stderr).toContain(`[notice] ${notice}\n`);
+
+        const json = await runFx(["ask", "--json", "Answer."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(json.code, json.stderr).toBe(0);
+        const result = JSON.parse(json.stdout);
+        expect(result.output).toContain("CREDIT_PAID_JSON_ASK");
+        expect(result.notices.filter((entry: { text: string }) => entry.text === notice))
+          .toEqual([{ topic: "system", tone: "neutral", text: notice }]);
+
+        // A reply the pass paid for says nothing about AI Gateway credit.
+        const paid = await runFx(["ask", "--json", "Answer again."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(paid.code, paid.stderr).toBe(0);
+        expect(JSON.parse(paid.stdout).output).toContain("PASS_PAID_ASK");
+        expect(count(paid.stdout + paid.stderr)).toBe(0);
+        expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id")))
+          .toEqual(Array(4).fill("deepseek/deepseek-v4.1-flash"));
+      } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
       }

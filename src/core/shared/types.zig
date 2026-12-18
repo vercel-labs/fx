@@ -3398,6 +3398,10 @@ pub const ModelCompletion = struct {
     /// the reply named none or the requested model.
     served_model: ?[]const u8 = null,
     routed_model: ?[]const u8 = null,
+    /// AI Gateway skipped Token Pass for this request because the team's
+    /// Token Pass is used up for now, so AI Gateway credit paid for the reply
+    /// (`token_pass.skippedAsUsedUp`).
+    token_pass_used_up: bool = false,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
     /// Gateway generation or resolved-model metadata was malformed or conflicting.
