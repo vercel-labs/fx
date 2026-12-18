@@ -165,7 +165,7 @@ pub const ToolActivityRecorder = struct {
     }
 };
 
-fn acknowledgePromptFinalization(_: *anyopaque, _: u64, _: types.TurnPresentationOutcome, _: ?types.ProviderCompletionDisposition) !void {}
+fn acknowledgePromptFinalization(_: *anyopaque, _: types.TurnFinished) !void {}
 fn discardToolLifecycle(_: *anyopaque, _: types.ToolLifecycleEvent) !void {}
 fn discardRouteRecoveryStatus(_: *anyopaque, _: types.RouteRecoveryStatus) !void {}
 fn localAvailableModelCapabilities(_: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -253,6 +253,9 @@ pub const RefreshedGatewayCredential = struct {
     gateway_team: ?[]u8 = null,
     /// That team's slug, which fx shows the user.
     gateway_team_label: ?[]u8 = null,
+    /// An fx login with no account of its own, whose account fx found to be
+    /// the one it had already checked (`credentials.Credential.account_checked`).
+    account_checked: bool = false,
 };
 
 /// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.
@@ -269,7 +272,11 @@ pub const HookNotice = struct {
 pub const CurrentSelection = struct {
     provider: model_provider.ProviderId,
     model: []u8,
+    /// Null: the request keeps the effort and speed it started with.
+    settings: ?PickedSettings = null,
 };
+
+pub const PickedSettings = worker_runtime.PickedSettings;
 
 pub const MissingModelWaitInput = worker_runtime.MissingModelWaitInput;
 
@@ -352,7 +359,7 @@ pub const AgentRuntimeDeps = struct {
     /// Samples host-owned root permission mode at an action boundary.
     snapshot_root_permission_mode: ?*const fn (ctx: *anyopaque) PermissionMode = null,
     tool_activity_recorder: ?ToolActivityRecorder = null,
-    finalize_turn: *const fn (ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) anyerror!void = acknowledgePromptFinalization,
+    finalize_turn: *const fn (ctx: *anyopaque, finished: types.TurnFinished) anyerror!void = acknowledgePromptFinalization,
     /// Classifies one observed steering boundary. Continued text is arena-owned
     /// non-authoritative context; handoff leaves the prompt host-owned.
     take_steering_boundary: ?*const fn (

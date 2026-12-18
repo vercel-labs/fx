@@ -396,9 +396,8 @@ test "a cut keeps the escapes after the drawn text that only turn styles off" {
 }
 
 test "a cut keeps each style end that the terminal reads as one" {
-    // From #5168's deep review (FXC-3631): the cut read the style ends from
-    // a list of its own, which missed these, so the style stayed on for
-    // what the caller writes next.
+    // The cut reads each of these as a style end, as the terminal does, so no
+    // style stays on for what the caller writes next.
     for ([_][]const u8{ "\x1b[1;0m", "\x1b[00m", "\x1b[022m", "\x1b[38;0m", "\x1b[59m" }) |end| {
         const alloc = std.testing.allocator;
         const text = try std.mem.concat(alloc, u8, &.{ "\x1b[1;4mabc", end, "def" });
@@ -424,8 +423,8 @@ test "a cut that draws nothing writes nothing, not even a style off" {
     // caller's own style before what the caller writes next.
     try expectClipped("\x1b[0m\u{754c}", 1, "");
     try expectClipped("\x1b[22m\x1b]8;;https://fx.sh/a\x1b\\\u{754c}", 1, "");
-    // From #4712's deep review: a zero-width mark fits any width, so the cut
-    // wrote the style or link before it, and the mark, with no column drawn.
+    // A zero-width mark fits any width, but with no column drawn the cut
+    // writes neither the mark nor the style or link before it.
     try expectClipped("\x1b[1m\u{0301}\u{754c}", 1, "");
     try expectClipped("\x1b]8;;https://fx.sh/a\x1b\\\u{0301}\u{754c}", 1, "");
     // A mark after a drawn character stays with it.

@@ -160,7 +160,7 @@ class PlantedBugTests(unittest.TestCase):
         self.assertIn(f"{listed['steps'][0]['job']}: A check that was never written no longer runs", found)
 
     def test_a_plant_goes_into_the_job_inside_jobs(self) -> None:
-        # The deep review of #5903: a job's name outside `jobs:` took the plant.
+        # A job's name outside `jobs:` does not take the plant.
         decoy = "env:\n  checks:\n    steps:\n      - run: decoy\n"
         text = f"on: push\n{decoy}jobs:\n  checks:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: real\n"
         planted = insert_step(text, "checks", "      - run: planted\n")
@@ -168,8 +168,8 @@ class PlantedBugTests(unittest.TestCase):
         self.assertEqual("    runs-on: ubuntu-24.04\n    steps:\n      - run: planted\n      - run: real\n", workflow_job(planted, "checks"))
 
     def test_a_plant_goes_under_the_jobs_own_steps_line(self) -> None:
-        # The deep review of #5976: a deeper `steps:` line, as in a block
-        # scalar, took the plant.
+        # A deeper `steps:` line, as in a block scalar, does not take the
+        # plant.
         job = "    env:\n      DOC: |\n        steps:\n    steps:\n      - run: real\n"
         planted = insert_step(f"on: push\njobs:\n  checks:\n{job}", "checks", "      - run: planted\n")
         self.assertEqual(job.replace("      - run: real\n", "      - run: planted\n      - run: real\n"), workflow_job(planted, "checks"))
@@ -186,8 +186,7 @@ class PlantedBugTests(unittest.TestCase):
         self.assertEqual((f"on: push\njobs:\n  checks:\n    steps:\n{doc}", step), cut_step(text, "Check"))
 
     def test_a_step_line_goes_into_the_step_not_a_deeper_copy_of_its_name(self) -> None:
-        # The deep review of #6030: a deeper copy of the name line made two
-        # matches.
+        # A deeper copy of the name line does not make a second match.
         head = "on: push\njobs:\n  checks:\n    steps:\n      - name: Doc\n        run: |\n          - name: Check\n"
         text = f"{head}      - name: Check\n        run: real\n"
         self.assertEqual(

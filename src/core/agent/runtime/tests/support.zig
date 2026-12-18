@@ -753,6 +753,7 @@ pub const FakeAgentRuntimeDeps = struct {
     finalized_turn_id: u64 = 0,
     finalized_outcome: ?types.TurnPresentationOutcome = null,
     finalized_disposition: ?types.ProviderCompletionDisposition = null,
+    finalized_failure: ?types.ModelFailureDiagnostic = null,
     finalization_error: ?anyerror = null,
     /// When set, the host stops steering-detached commands, and this is
     /// its answer to whether an interrupted turn was cancelled by the user.
@@ -808,6 +809,18 @@ pub const FakeAgentRuntimeDeps = struct {
     missing_model_selected: ?[]const u8 = null,
     missing_model_selected_gen: u64 = 0,
     missing_model_force_stale_gen: bool = false,
+    /// The effort and speed each missing-model pick carries; null keeps the
+    /// request's own.
+    missing_model_settings: ?runtime_deps.PickedSettings = null,
+    /// Picks the next of `missing_model_picks` for the open missing-model
+    /// wait as soon as its error notice shows, as a person who picks at once
+    /// does, and sets the flag: before fx reports the failure to the
+    /// recovery module. Needs `enable_interactive_notices`.
+    pick_at_error_notice: ?*std.atomic.Value(bool) = null,
+    /// Presses Esc (sets the flag) when a wait for the user shows while a
+    /// pick claimed for it has no answer left in `pick_at_error_notice`'s
+    /// flag: nothing could end that wait but Esc.
+    cancel_on_stranded_pick: ?*std.atomic.Value(bool) = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
     /// With `cancel_on_need_user`: only a wait whose status names this many
@@ -1681,7 +1694,7 @@ pub const FakeAgentRuntimeDeps = struct {
         self.missing_model_selected = null;
         self.missing_model_selected_gen = 0;
         if (gen != expected_generation) return null;
-        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
+        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model), .settings = self.missing_model_settings };
     }
 
     fn askOutOfCredits(raw: *anyopaque) !runtime_deps.OutOfCreditsChoice {
@@ -1708,12 +1721,13 @@ pub const FakeAgentRuntimeDeps = struct {
         return .cancel;
     }
 
-    fn finalizeTurn(raw: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
+    fn finalizeTurn(raw: *anyopaque, finished: types.TurnFinished) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.finalization_count += 1;
-        self.finalized_turn_id = turn_id;
-        self.finalized_outcome = outcome;
-        self.finalized_disposition = disposition;
+        self.finalized_turn_id = finished.turn_id;
+        self.finalized_outcome = finished.outcome;
+        self.finalized_disposition = finished.disposition;
+        self.finalized_failure = finished.failure;
         try self.record("event:turn_finished", .{});
         if (self.finalization_error) |err| return err;
     }
@@ -2592,6 +2606,14 @@ pub const FakeAgentRuntimeDeps = struct {
         errdefer types.freeSemanticNotice(self.alloc, owned);
         try self.record("interactive_notice:{s}:{s}", .{ notice.topic, notice.body });
         try self.interactive_notices.append(self.alloc, owned);
+        if (self.pick_at_error_notice) |flag| {
+            if (self.missing_model_wait_active_gen != 0 and self.missing_model_pick_index < self.missing_model_picks.len) {
+                self.missing_model_selected = self.missing_model_picks[self.missing_model_pick_index];
+                self.missing_model_selected_gen = self.missing_model_wait_active_gen;
+                self.missing_model_pick_index += 1;
+                flag.store(true, .seq_cst);
+            }
+        }
     }
 
     fn contextNotice(raw: *anyopaque, text: []const u8) !void {
@@ -2625,6 +2647,9 @@ pub const FakeAgentRuntimeDeps = struct {
                 }
             }.holds;
             if (self.continue_on_need_user) |flag| if (says(status, self.continue_on_need_user_text)) flag.store(true, .seq_cst);
+            if (self.cancel_on_stranded_pick) |cancel| if (self.pick_at_error_notice) |pick| {
+                if (self.missing_model_selected != null and !pick.load(.seq_cst)) cancel.store(true, .seq_cst);
+            };
             if (self.pick_on_need_user) |flag| if (says(status, self.pick_on_need_user_text)) {
                 if (self.missing_model_wait_active_gen != 0 and self.missing_model_pick_index < self.missing_model_picks.len) {
                     self.missing_model_selected = self.missing_model_picks[self.missing_model_pick_index];

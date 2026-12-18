@@ -5381,9 +5381,9 @@ fn expectNarrowResizeRoundTrip(h: *Harness, cols: u16, row_text: []const u8) !vo
     _ = try findRowContaining(h, row_text);
 }
 
-// From #5194's review (FXC-3620): at one column no row holds `日`, and a
-// resize there ended fx with AnsiBandOverflow. From #5268's deep review: nor
-// a keycap, which starts with an ASCII byte, and the rows still held it.
+// At one column no row holds `日`, and a
+// resize there must not end fx with AnsiBandOverflow. Nor does a row hold
+// a keycap, which starts with an ASCII byte.
 const one_column_wide_texts = .{ "日本", "1\u{fe0f}\u{20e3}#\u{fe0f}\u{20e3}" };
 
 test "an answered question with a wide character survives a resize to one column" {
@@ -5458,13 +5458,9 @@ fn streamedReplyGrid(alloc: Allocator, reply: []const u8, cut: usize, cols: u16)
     return grid.toOwnedSlice(alloc);
 }
 
-// From #5268's gate (FXC-3646): an assistant row with one column for text
-// drew `?` for a character wider than it, then the character's marks, which
-// joined the `?`. The marks go with the character, also when they come in a
-// later piece of the stream than it.
 test "an assistant row with one column for text draws a wide character's marks with its ?, in one piece or cut after it" {
     const alloc = std.testing.allocator;
-    // FXC-3789: a tab between the character and its marks moves no column
+    // A tab between the character and its marks moves no column
     // there, so the marks go with the `?` too.
     for ([_][]const u8{ "", "\t" }) |tab| for ([_]usize{ 1, 30 }) |mark_count| {
         var reply: std.ArrayList(u8) = .empty;
@@ -5571,9 +5567,6 @@ fn expectTableRoundTrips(first: []const u8, second: []const u8, drawn: []const u
     }
 }
 
-// From #5291's gate (FXC-3668): a carriage return in a cell took no cell in
-// the layout but sent the cursor to the row's start, so the rest of the row
-// drew over the cell's text, and a narrow resize and back did not bring it.
 test "a table cell with a carriage return keeps its text through a resize to one, two or three columns" {
     try expectTableRoundTrips("MK 日\r", "日\r", "│ MK 日\\x0d │", &.{ 1, 2, 3 });
 }
@@ -5707,7 +5700,7 @@ test "settled cancel projection keeps the retained transcript aligned with the f
 
     const settled_footer_row = try findFirstDividerRowAfter(&h, cancel_row);
     // The close's reset painted its own reanchor, so the next frame keeps the
-    // body it shows (FXC-4207).
+    // body it shows.
     try std.testing.expectEqual(TestBodyDisposition.retain, h.last_frame.body_disposition);
     try std.testing.expectEqual(initial_footer_row, settled_footer_row);
     try expectExactlyOneBlankRowBetween(&h, cancel_row, settled_footer_row);
@@ -7270,9 +7263,9 @@ fn rowsHolding(rows: []const []u8, needle: []const u8) usize {
 
 test "a first frame that pins the welcome above the last rows writes every row once" {
     // The pinned welcome shows rows that do not follow each other in the
-    // flow (the welcome, then the last note). Its commit claimed the screen
-    // held the flow's first rows in order, so the next frame scrolled the
-    // last note into scrollback where the first one belonged (FXC-4206).
+    // flow (the welcome, then the last note). Its commit must not claim the
+    // screen holds the flow's first rows in order, or the next frame scrolls
+    // the last note into scrollback where the first one belongs.
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 7, 4);
     defer h.deinit();
@@ -7329,7 +7322,7 @@ test "a pinned welcome over a long overflow writes every row once" {
 }
 
 test "a row after a frame the terminal took no byte of lands in a free row of the TUI and scrolls nothing" {
-    // FXC-3851: the frame after one that took no byte recovers it, and its
+    // The frame after one that took no byte recovers it, and its
     // new row fits under the others, so no row leaves the top.
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 12, 4);
@@ -8955,8 +8948,8 @@ test "a footer surface closed after transcript growth leaves the composer on the
 
 test "the frame after a footer closes with a reset appends its rows, and a folded row lands once" {
     // The reset frame paints from the viewport it anchors, so that anchor's
-    // invalidation is its own: left pending, the next frame refused its
-    // append while its plan counted the rows as written (FXC-4207).
+    // invalidation is its own: left pending, the next frame would refuse its
+    // append while its plan counts the rows as written.
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 12, 4);
     defer h.deinit();
@@ -13628,7 +13621,7 @@ test "a subagent's report after a live command group leaves the reply from the a
         .stored_output_bytes = 9,
     };
     const report_id = try h.shell.writeCompletedToolStatusReturningEntryId(alloc, &h.metrics, .completed, "reviewer completed · Reviewed.", true);
-    try h.shell.attachSubagentReportDetail(alloc, report_id, report_call, report_result);
+    try h.shell.attachSubagentReportDetail(alloc, report_id, report_call, report_result, false);
     _ = try paintCompactGroup(&h, 1);
     try expectGridContains(&h, "● Running printf one");
     try expectGridNotContains(&h, "✓");
@@ -14501,8 +14494,8 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
                 // recovers from a cut, and the next byte can cut that frame:
                 // a deferred frame cut in its paint. The next time the draft
                 // goes and the area grows back; a footer that closes can
-                // replay the flow, as a resize does (FXC-3312;
-                // `tests/tla/flow_ledger/FlowLedger.tla` AreaShrink,
+                // replay the flow, as a resize does
+                // (`tests/tla/flow_ledger/FlowLedger.tla` AreaShrink,
                 // GrowBack, CutDeferPaint).
                 if (live.long_draft) {
                     input.deinit(alloc);
@@ -14619,8 +14612,8 @@ fn fuzzResumedHistoryFill(_: void, smith: *std.testing.Smith) !void {
                 // the first bytes of: the cut falls inside the live rows'
                 // append, or inside the catch-up of rows still owed behind
                 // the view, and the next frames resume at the first row the
-                // terminal did not take whole (FXC-3246;
-                // `tests/tla/flow_ledger/FlowLedger.tla` BusyFrame).
+                // terminal did not take whole
+                // (`tests/tla/flow_ledger/FlowLedger.tla` BusyFrame).
                 const burst = in.below(60) + 20;
                 for (0..burst) |line| {
                     var line_buf: [48]u8 = undefined;
@@ -16193,8 +16186,7 @@ test "Esc's Cancelling row replaced in the middle of a resumed fill keeps every 
 }
 
 test "the /trace report shows that a rewrite kept the rows owed behind the view" {
-    // From #4724's review: a preserve and a reset each left a breadcrumb in
-    // the report, and the keep left none.
+    // A preserve, a reset, and a keep each leave a breadcrumb in the report.
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
     // A replaceable tail line is the forced rewrite that keeps the owed rows.
@@ -16234,10 +16226,9 @@ fn anchorKeepingRewrites() usize {
 }
 
 test "Esc's Cancelled while the full transcript is open keeps every owed row and the live view" {
-    // From #4724's second review: with Ctrl+O open, the rewrite could not
-    // keep the anchor and deferred an invalidation that took a recovery, so
-    // after Ctrl+O closed, every frame of the fill painted old history over
-    // the live view.
+    // With Ctrl+O open, a deferred invalidation would take a recovery, and
+    // after Ctrl+O closes, every frame of the fill would paint old history
+    // over the live view.
     // The rewrite keeps the anchor itself, as it does with the full
     // transcript closed, and defers no invalidation.
     diagnostics.resetForTest();
@@ -16262,10 +16253,11 @@ test "Esc's Cancelled while the full transcript is open keeps every owed row and
 }
 
 test "a tall replaceable tail replaced by a short one while rows are owed: the next frame shows the live view" {
-    // From #4724's second review: the rewrite keeps the rows owed behind the
+    // The rewrite keeps the rows owed behind the
     // view, and the view moves up by the rows the tail lost. The history
-    // floor held the view at the anchor's offset, as if the rows above it
-    // were in scrollback, so the frame drew blank rows under the new tail.
+    // floor must not hold the view at the anchor's offset, as if the rows
+    // above it were in scrollback, or the frame draws blank rows under the
+    // new tail.
     // Rows owed behind the view are on no screen, so the view moves up as
     // far as the rows scrollback holds.
     const tall = "status 1\nstatus 2\nstatus 3\nstatus 4\nstatus 5\nstatus 6\n";
@@ -16284,7 +16276,7 @@ test "a tall replaceable tail replaced by a short one while rows are owed: the n
 }
 
 test "a replaceable tail rewritten to a longer one that starts with it, while rows are owed: every row lands once" {
-    // From #4724's second review: the new flow starts with the one the
+    // The new flow starts with the one the
     // anchor committed, and the rewrite still keeps the rows owed behind the
     // view; the next frame repaints the view.
     for ([_]usize{ 120, 400 }) |history| {
@@ -16301,9 +16293,9 @@ test "a replaceable tail rewritten to a longer one that starts with it, while ro
 }
 
 test "Esc's Cancelled while a published projection holds the anchor keeps every owed row owed" {
-    // From #4724's second review: a rewrite that a published projection
-    // holds does not keep the anchor itself but defers the invalidation, as
-    // every rewrite then does, and the deferral keeps the rows owed behind
+    // A rewrite that a published projection
+    // holds does not keep the anchor itself but defers the invalidation,
+    // and the deferral keeps the rows owed behind
     // the view owed instead of taking a recovery.
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -16330,13 +16322,13 @@ test "a frame cut inside its history append whose cleanup the terminal refuses t
 }
 
 test "a live reply cut inside its history append lands every row once, in order, whether the cut scrolled no row, one, or many" {
-    // FXC-3246: the frame after a cut once started its append again where
-    // the cut frame's append started, though the rows the cut scrolled were
-    // already in scrollback, and fx ended with InvalidFrameScrollPlan. A cut
-    // after the whole append, in the paint after it, once left the next
-    // append to start where the cut frame's append ended, so the rows the
-    // paint had half written scrolled into scrollback before any frame
-    // repainted them: the rows that land after the cut test that.
+    // The frame after a cut must not start its append again where the cut
+    // frame's append started, since the rows the cut scrolled are already in
+    // scrollback, and fx would end with InvalidFrameScrollPlan. A cut after
+    // the whole append, in the paint after it, must not leave the next
+    // append to start where the cut frame's append ended, or the rows the
+    // paint half wrote scroll into scrollback before any frame repaints
+    // them: the rows that land after the cut test that.
     const alloc = std.testing.allocator;
     var scrolled_seen: [3]bool = .{ false, false, false };
     var paint_cut_seen = false;
@@ -16587,7 +16579,7 @@ test "a live reply of characters terminals draw other than one cell each, cut an
     // have emoji joined by ZWJ, flags, combining marks, or East Asian
     // Ambiguous characters. A cut anywhere in the frame that appends them
     // leaves every row whole in scrollback and on screen, as the shared
-    // terminal engine draws them (FXC-3248, FXC-3228).
+    // terminal engine draws them.
     const alloc = std.testing.allocator;
     const texts = [_][]const u8{
         "日本語テスト日本語テスト日本語テスト",
@@ -16771,7 +16763,7 @@ test "a live append cut at every byte up to its document's first rows lands ever
     // Before the document's first byte the terminal holds none of the
     // append's rows: a cut in its leading move or its clear must not count
     // the rows above the cursor as on screen. From the last column the clear
-    // moves to the next row first (FXC-3246).
+    // moves to the next row first.
     const alloc = std.testing.allocator;
     for ([_]LiveCutStart{ .first_column, .last_column }) |start| {
         const document_end = wire: {
@@ -16840,7 +16832,7 @@ test "a live append cut at every byte up to its document's first rows lands ever
 test "a history slice cut at every byte up to its document's first rows keeps every owed row owed" {
     // A slice clears the band before it writes its rows, so a cut in that
     // clear leaves rows erased that the frame before showed; none of the
-    // slice's rows reached the terminal (FXC-3246).
+    // slice's rows reached the terminal.
     var accept: usize = 0;
     while (accept <= 400) : (accept += 1) {
         errdefer std.debug.print("slice cut after {d} bytes\n", .{accept});
@@ -16889,7 +16881,7 @@ const ClearCutSink = struct {
 test "a resumed fill whose slices are cut inside their band clears, then on a terminal that takes 3000 bytes a write, ends with every row once" {
     // A cut in a slice's band clear leaves the endpoint unconfirmed, and the
     // next frame repaints before it resumes. That must not become a frame
-    // that is cut the same way forever (FXC-3248): once the terminal takes
+    // that is cut the same way forever: once the terminal takes
     // its 3000 bytes a write again, the fill finishes in a bounded number
     // of frames.
     const alloc = std.testing.allocator;
@@ -17011,7 +17003,7 @@ test "the torn-top sink keeps both of a frame's shadows or neither when memory r
 test "a resumed fill whose deferred frames are cut inside the area's top row, then on a terminal that takes 3000 bytes a write, ends with every row once" {
     // A cut that leaves the area's top row half painted leaves no row known
     // there, so the next frame owes the rows behind the live view. That must
-    // not become a frame that is cut the same way forever (FXC-3248): once
+    // not become a frame that is cut the same way forever: once
     // the terminal takes its 3000 bytes a write again, the fill finishes in
     // a bounded number of frames.
     const alloc = std.testing.allocator;
@@ -17084,7 +17076,7 @@ test "a recovery whose deferred frame painted past its progress, after the area 
     // next frame defers its projection and paints items 2 to 7 at the area's
     // top. The draft goes and a ninth row lands: the view is now above the
     // painted one, and scrolling the screen's rows from the progress would
-    // put items 2 and 3 into scrollback where items 0 and 1 belong (FXC-3312).
+    // put items 2 and 3 into scrollback where items 0 and 1 belong.
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 12, 4);
     defer h.deinit();
@@ -17162,7 +17154,7 @@ test "a deferred frame whose shadow failed to feed, after the area grows back an
 test "a history replay cut inside its document leaves no row known at the area's top" {
     // A replay slice clears the band, then writes its rows from the area's
     // top, so a cut after the clear leaves the top row part erased, part
-    // written: it is not the row the frame before showed there (FXC-3246).
+    // written: it is not the row the frame before showed there.
     var asserted: usize = 0;
     var accept: usize = 0;
     while (accept <= 400) : (accept += 1) {
@@ -17892,8 +17884,8 @@ fn expectBandReplayThenSecondFrameSweep(kind: BandReplayKind, shifted: bool, par
     }
 }
 
-// FXC-3545: after two cuts the clear before the alignment scroll erased rows
-// the shadow showed, and the scroll put blank rows in scrollback. Each kind
+// After two cuts the clear before the alignment scroll must not erase rows
+// the shadow shows, or the scroll puts blank rows in scrollback. Each kind
 // of band replay, in each row parity, has its own test, and the resumed
 // fill's slice, the longest replay, runs as four, so that no test runs for
 // minutes under ThreadSanitizer.
@@ -18394,8 +18386,8 @@ fn expectItemsOnceInOrder(h: *Harness, screen: *FillScrollback, count: usize) !v
 }
 
 test "a deferred frame cut anywhere in its paint, after the area grows back and a row lands, lands every row once" {
-    // As above, but the deferred frame is cut, at every byte up to 400
-    // (FXC-3312): before its paint, in its paint before it changed the
+    // As above, but the deferred frame is cut, at every byte up to 400:
+    // before its paint, in its paint before it changed the
     // area's top row, inside that row after the paint changed it (the row is
     // then part old row, part view), and below it.
     var painted = try deferredFramePainted(std.testing.allocator);
@@ -18583,8 +18575,8 @@ test "the cut sweeps catch a screen proof that counts one row too many" {
     // breaks a law only when a scroll pushes that row before a paint
     // repairs it, which a rewrite cut at every byte reaches
     // (`tests/tla/screen_proof/ScreenProof.tla` Trust). Live rows that land
-    // one per frame fit the free rows under the cut and scroll nothing
-    // (FXC-3851), so they land in one frame here, which must scroll.
+    // one per frame fit the free rows under the cut and scroll nothing,
+    // so they land in one frame here, which must scroll.
     screen_proof.test_plant = .one_row_too_many;
     defer screen_proof.test_plant = .none;
     try std.testing.expectError(error.TestScrollbackIsNotTheStore, sweepRewriteShrink(.{ .raw_rows = 0, .live_rows_in_one_frame = true }));
@@ -18706,10 +18698,10 @@ test "a busy terminal that takes at most 1024, 7, or 1 bytes per write finishes 
 }
 
 test "an answered question from a saved result shows its control bytes as text, inline and in the full transcript" {
-    // From FXC-3645 (R4.6): a resume decodes the saved `ask_user_question`
+    // A resume decodes the saved `ask_user_question`
     // result, whose JSON can hold any control byte
-    // (`app_session_runtime.zig` `writeAnsweredQuestionResult`), and the
-    // block drew its question and answer as they came.
+    // (`app_session_runtime.zig` `writeAnsweredQuestionResult`), so the
+    // block draws its question and answer as text (R4.6).
     const alloc = std.testing.allocator;
     const question_answer = @import("../core/agent/question_answer.zig");
     const app_lifecycle = @import("../core/app/app_lifecycle.zig");
@@ -19315,7 +19307,7 @@ const Chain = struct {
 
 /// Runs the chain `seed` names: its start, `steps` random steps, then its
 /// settle and check. Returns how many of its reset replays ended on the
-/// transcript area's last row with a line feed of their own (FXC-3766).
+/// transcript area's last row with a line feed of their own.
 fn expectChainKeepsEveryRowOnce(seed: u64, steps: usize, with_output: bool) !usize {
     const alloc = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(seed);
@@ -19343,10 +19335,10 @@ fn expectChainKeepsEveryRowOnce(seed: u64, steps: usize, with_output: bool) !usi
 
 test "a resize that replays command output shown in full with its last row on the area's last row writes no row twice" {
     // At 30x12 the full transcript's area is rows 1 to 10, the view's last
-    // row lands on row 10, and the flow ends with a line feed. The replay
-    // used to move down from the cursor, which stays on row 10, and so
-    // scrolled one row more than the frame counts above the screen; the
-    // next rows then wrote that row again (FXC-3766).
+    // row lands on row 10, and the flow ends with a line feed. A replay that
+    // moves down from the cursor, which stays on row 10, scrolls one row more
+    // than the frame counts above the screen, and the next rows then write
+    // that row again.
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 40, 12, 4);
     defer h.deinit();
@@ -19371,7 +19363,7 @@ test "a resize that replays command output shown in full with its last row on th
 
 test "random chains over command output shown in full keep every row once across their resize replays" {
     // 65 of these seeds, 10000 and 10012 among them, doubled a row after a
-    // resize replay that ended on the area's last row (FXC-3766): 10000 at a
+    // resize replay that ended on the area's last row: 10000 at a
     // step, 10012 only once its chain settled. The 200 chains reach that
     // replay 215 times; the floor keeps the case from silently going away.
     var replays: usize = 0;
@@ -19410,9 +19402,8 @@ fn expectSmallStartKeepsEveryRowOnce(cols: u16, rows: u16, with_output: bool, gr
 
 test "a first frame on a 60x5 terminal with command output shown in full keeps every row once after the draft grows" {
     // The flow is taller than the transcript area at the first frame, whose
-    // view starts below its top. That frame wrote no row above the view but
-    // counted them all as in scrollback, so five rows were never written
-    // (FXC-4058).
+    // view starts below its top. That frame writes no row above the view, so
+    // it must not count them as in scrollback, or five rows are never written.
     try expectSmallStartKeepsEveryRowOnce(60, 5, true, true);
 }
 
@@ -19474,9 +19465,8 @@ fn expectRowsInOneFrameAfterResizeLandOnce(size: [2]u16, rows: usize) !void {
 test "rows that land in one frame after a resize to 60x5 keep their blank rows and land once" {
     // The view's last row is the area's last and ends with a line feed, so
     // the cursor stays at the end of its text and still owes that line end.
-    // The append started after it, one line feed short: every row it wrote
-    // landed a row high, and on a 3-row area they scrolled into history that way
-    // (FXC-4077).
+    // An append that starts after it is one line feed short: every row it
+    // writes lands a row high, and on a 3-row area they scroll into history.
     try expectRowsInOneFrameAfterResizeLandOnce(.{ 60, 5 }, 3);
 }
 
@@ -19511,19 +19501,19 @@ test "the plain small-screen chain that lost a folded row keeps every row once" 
     // Seed 20207: a footer closed with a reset while the terminal was busy;
     // the next frame refused its append on the reset's own pending reanchor
     // while its plan counted the new rows as written, so a folded row
-    // scrolled into scrollback as blank rows (FXC-4207).
+    // scrolled into scrollback as blank rows.
     try expectSmallScreenChainKeepsEveryRowOnce(20207, false);
 }
 
 test "the small-screen chains that wrote a row twice keep every row once" {
-    // Seeds 20076, 20105, 20125 and 20253 of 300 such chains failed on main
-    // with a row shown twice (FXC-4077).
+    // Seeds 20076, 20105, 20125 and 20253 of 300 such chains once showed a
+    // row twice.
     for ([_]u64{ 20076, 20105, 20125, 20253 }) |seed| try expectSmallScreenChainKeepsEveryRowOnce(seed, true);
 }
 
 /// What a short-screen chain reached: its frames that found their append
-/// base at a line end the cursor still owed (FXC-4077), and its first stable
-/// commits that owed the rows above their view (FXC-4058).
+/// base at a line end the cursor still owed, and its first stable
+/// commits that owed the rows above their view.
 const ShortScreenReach = struct { owed_line_end_append_bases: usize, first_commits_owing_rows: usize };
 
 /// The chain `seed` names, started on the short screen its seed picks from

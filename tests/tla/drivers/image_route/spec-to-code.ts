@@ -21,7 +21,7 @@ export type SpecToCodeResult = {
 };
 
 function label(act: Act): string {
-  if (act.name === "TurnStarted" || act.name === "CapabilitiesResolved") {
+  if (act.name === "TurnStarted" || act.name === "CapabilitiesResolved" || act.name === "ModelChanged") {
     const view = act.view.kind === "listed" ? `listed(vision=${act.view.vision},file_input=${act.view.file_input})` : act.view.kind;
     return `${act.name}(${view})`;
   }

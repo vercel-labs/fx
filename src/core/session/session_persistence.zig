@@ -2017,8 +2017,7 @@ pub const PendingCancelledCommand = struct {
     command_artifact_handle: ?[]u8 = null,
 
     pub fn matches(self: PendingCancelledCommand, id: types.ToolLifecycleId) bool {
-        return self.lifecycle_id.turn_id == id.turn_id and
-            std.mem.eql(u8, self.lifecycle_id.call_id, id.call_id);
+        return self.lifecycle_id.eql(id);
     }
 
     pub fn discard(self: *PendingCancelledCommand, alloc: Allocator) void {
@@ -4455,9 +4454,6 @@ test "the theme hold ends on every path: an abandoned read at once, a failed fin
     try std.testing.expect(!open.holdsTheme());
 }
 
-// From #6064's deep review: closing an agent handed its open off while the
-// worker still finalized, and the theme hold read only the agents' opens, so a
-// theme change rewrote the theme the finalize read.
 test "a closed agent's finalize that still runs holds the theme from the handed-off tasks until it ends" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
     var home: OpenTestHome = undefined;

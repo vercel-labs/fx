@@ -1,6 +1,5 @@
 """Checks scripts/zig_verbose.py, the one rule for reading the commands that
-`zig build --verbose` printed, which the fuzz nightly and the PGSO pipeline use
-(#6047)."""
+`zig build --verbose` printed, which the fuzz nightly and the PGSO pipeline use."""
 
 from __future__ import annotations
 

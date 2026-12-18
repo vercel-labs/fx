@@ -2,7 +2,7 @@
 
 This directory owns the non-publishing Stage 1 build for a smaller macOS arm64 `fx` candidate. It preserves Zig ReleaseSafe semantics and the complete product feature set, then uses native LLVM profiles to keep measured hot code speed-oriented and compile profile-proven cold functions for size.
 
-The candidate is accepted only when it is no larger than its platform's ceiling, **8.750 MiB** for macOS arm64, **9.000 MiB** for Linux arm64, and **11.500 MiB** for Linux x86_64, has the preferred **0.250 MiB** of size headroom under that ceiling, passes the deterministic product corpus, and stays within a **10%** p50 and p95 performance regression limit (15% for the `file-index-100k` heavy workload until FXC-3171 is fixed). The ordinary ReleaseSafe binary remains the control and recovery path.
+The candidate is accepted only when it is no larger than its platform's ceiling, **8.750 MiB** for macOS arm64, **9.000 MiB** for Linux arm64, and **11.500 MiB** for Linux x86_64, has the preferred **0.250 MiB** of size headroom under that ceiling, passes the deterministic product corpus, and stays within a **10%** p50 and p95 performance regression limit (15% for the `file-index-100k` heavy workload until the cause of its slowdown is fixed). The ordinary ReleaseSafe binary remains the control and recovery path.
 
 ## Toolchain and target
 
@@ -79,6 +79,11 @@ another, each with its own fresh binary copies, runner probe, and evidence
 document, as a job that measured only that one would, and it measures every
 assigned comparison before it fails for any. Each comparison measures its
 immutable control and candidate on the same machine.
+
+`PGSO_BUILD_WORKERS` limits concurrent build commands. The default is 1.
+With 2, the seed can build the control and bitcode together. The candidate
+can prepare benchmark pairs together, but it still merges profile supplements
+in plan order. This setting does not change the number of corpus shards.
 
 `SHARD_COUNTS` in `distributed.py` sets the job count of each phase for each
 build target, and `plan --target` reads it. macOS runners are few and each
@@ -263,9 +268,12 @@ Benchmark artifacts receive the other size passes (excluding `cold-memops`) so
 their candidates keep the production code shape. The macOS candidate link passes
 `-deduplicate` for Apple `ld` identical-code folding and `-no_compact_unwind`:
 fx builds without unwind tables, and newer Apple linkers otherwise emit about
-160 KB of compact unwind data. The Linux candidate and
-transformed unit-test links emit `-data-sections` and `--addrsig` on objects and
-link with `--icf=safe`.
+160 KB of compact unwind data. If the link map accounts for all ordered symbols
+but their addresses violate the profile order, fx links the same object once
+more with `-no_deduplicate` and checks the new map against the same order.
+`logs/candidate-layout.json` records the choice and the reason for a retry.
+The Linux candidate and transformed unit-test links emit `-data-sections`
+and `--addrsig` on objects and link with `--icf=safe`.
 
 Before arm64 code generation, `zeroext-i16` lets callers test a 16-bit return
 value without masking off the upper bits. It changes a private or internal
@@ -331,7 +339,7 @@ runs the control.
 
 Startup compares `help`, `--version`, `status --json`, and `sessions --json`. `doctor --all --json` is not timed, because it waits on network checks and exits 1 when a check fails. It first copies each verified immutable artifact into the measurement directory and checks that the copy's SHA-256 matches, so both binaries start from the same page-cache state: on Linux a binary whose pages were read back from disk can start 10 to 15 percent slower than one written moments ago. It then executes each copy once to require successful output and empty stderr. Timing then uses pinned Hyperfine with no intermediate shell, ten warmups per artifact in each of at least 100 alternating rounds, and at least 1,000 measured samples per artifact. No contiguous block exceeds ten measured runs, so short machine-noise bursts are distributed between control and candidate while p95 retains 50 tail observations. Startup measurement sets `FX_DISABLE_KEYCHAIN=1` so the compiler comparison cannot be dominated by host-global macOS Keychain subprocess latency; the deterministic behavior corpus remains responsible for exercising Keychain integration. No per-sample Python process management or evidence-file write is included in the timed boundary, and measurement never replaces `zig-out/bin/fx`. Heavy qualification compares file indexing at 100,000 paths, UI activity, and approval transcript, diff, combined, and large-payload workloads.
 
-Heavy comparisons use at least 50 measured samples for each artifact and alternate pair order AB then BA. Command failures and timeouts fail qualification and are never replaced. A candidate fails when either p50 or p95 is more than 10% slower than its matching control. The one exception is `file-index-100k`, which may be 15% slower: the v0.0.19 release measured it 11% slower on Linux x86_64 while other builds passed 10%, and FXC-3171 tracks the cause. Each plan in `BENCHMARK_PLANS` sets its own `maximum_regression`. UI activity, whose run takes about 50 milliseconds, measures at least 1,000 samples for each artifact in the balanced rounds that startup uses, so its p95 rests on 50 tail observations. With 50 single-run rounds, three slow moments of a macOS runner set its p95, and about one first measurement in five failed while the median stayed within a few percent. When only that speed comparison fails, the startup command or heavy workload is measured once more, into a `retry` subdirectory of its logs, and the second measurement decides. Shared CI runners have brief slow periods that can push one measurement's p95 over the limit while its median is faster; a real regression fails both measurements. The first measurement's failed comparison stays in the evidence as `first_attempt`. A command failure or timeout is never measured again. The existing Linux startup workflow remains the authority for the repository's absolute 2 ms command budget.
+Heavy comparisons use at least 50 measured samples for each artifact and alternate pair order AB then BA. Command failures and timeouts fail qualification and are never replaced. A candidate fails when either p50 or p95 is more than 10% slower than its matching control. The one exception is `file-index-100k`, which may be 15% slower: the v0.0.19 release measured it 11% slower on Linux x86_64 while other builds passed 10%, and the cause is not yet known. Each plan in `BENCHMARK_PLANS` sets its own `maximum_regression`. UI activity, whose run takes about 50 milliseconds, measures at least 1,000 samples for each artifact in the balanced rounds that startup uses, so its p95 rests on 50 tail observations. With 50 single-run rounds, three slow moments of a macOS runner set its p95, and about one first measurement in five failed while the median stayed within a few percent. When only that speed comparison fails, the startup command or heavy workload is measured once more, into a `retry` subdirectory of its logs, and the second measurement decides. Shared CI runners have brief slow periods that can push one measurement's p95 over the limit while its median is faster; a real regression fails both measurements. The first measurement's failed comparison stays in the evidence as `first_attempt`. A command failure or timeout is never measured again. The existing Linux startup workflow remains the authority for the repository's absolute 2 ms command budget.
 
 The heavy benchmarks are trained once by the candidate coordinator, not rebuilt
 by measurement jobs. For each benchmark, the coordinator selects only functions

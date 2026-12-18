@@ -237,7 +237,7 @@ Spec == Init /\ [][Next]_vars
 \* The row never shows a bullet with no word.
 NoBareDot == Row # "dot"
 
-\* A slow start keeps the word Working (Pranit, Dec 9).
+\* A slow start keeps the word Working.
 NoStartingWord == Row # "Starting"
 
 \* Thinking shows only when the model reasons in the send whose update the
@@ -251,7 +251,7 @@ ThinkingOnSignal ==
    /\ Cur.reason /\ ~Cur.text /\ ~Cur.tool) => Row = "Thinking"
 
 \* Within a burst of calls the row never goes from Running to Working: only
-\* a message that joined the turn brings Working back (Pranit, Dec 15).
+\* a message that joined the turn brings Working back.
 NoWorkingInBurst == [][(Row = "Running" /\ Row' = "Working") => joined']_vars
 
 \* The provider's admission ends the start wait.

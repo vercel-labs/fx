@@ -369,8 +369,8 @@ describe("a terminal that answers fx's launch cursor query late", () => {
     TIMEOUT * 2,
   );
 
-  // From rauchg's report (fx 0.0.20, a URL pasted 1.7 s after launch): "Input that arrived right after the paste was
-  // ignored." showed though he typed nothing more. A terminal can write a paste and its answer to fx's color scheme
+  // "Input that arrived right after the paste was ignored." must not show when the person typed nothing more.
+  // A terminal can write a paste and its answer to fx's color scheme
   // query in one write, so the report follows the paste's end marker in the same read. fx still drops it, as every
   // byte after an end marker in that read, but a terminal report is no input the person typed, so only the trace
   // says so, and names it a terminal report.
@@ -483,7 +483,7 @@ describe("a terminal that answers fx's launch cursor query late", () => {
     );
   }
 
-  // vercel-labs/fx/28: a clipboard pasted while fx starts holds a paste end, then bytes shaped like one of the
+  // A clipboard pasted while fx starts holds a paste end, then bytes shaped like one of the
   // terminal's launch answers, then Enter. Only the terminal's reads end a delivery, so the Enter stays part of the
   // paste's write, which the paste guard drops, and nothing is sent.
   for (const [forged, bytes] of [

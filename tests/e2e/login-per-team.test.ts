@@ -3,8 +3,8 @@
 // token and team of every request, tagged with the prompt it carries, and a
 // fake Vercel issuer runs device sign-ins that the test approves as a person
 // does in the browser. Each test seeds its first login as the old one-login
-// record (`~/.fx/auth.json`, version 1), so the same seed works for an fx that
-// keeps one login and for one that moves it into its keyed store at start.
+// record (`~/.fx/auth.json`, version 1), which a new fx reads and renews in
+// place and never moves, as an old fx that still runs reads only it.
 //
 // Tokens are named `tok-<login>-<generation>`: `tok-a1-1` is login a1 as
 // issued, `tok-a1-2` is its first renewal. A new sign-in is a new login.
@@ -37,11 +37,7 @@ const NOTHING_SENT_MS = 3_000;
 // Three of those store checks: a waiting request takes a login another fx
 // saved within this time, with no key press.
 const WAKE_MS = 3_000;
-// fx moves the old record soon after it starts, off the first paint.
-const MOVE_MS = 10_000;
 const CLIENT_ID = "test-client";
-// The id of a credential whose login names no account.
-const MOVED_CREDENTIAL_ID = /^c[0-9a-f]{16}$/;
 const PROMPT_MARK = /Q-c\d+-\d+/g;
 
 type Team = { id: string; slug: string; name: string };
@@ -87,8 +83,10 @@ function idToken(issuer: string, account: string): string {
 /** A Vercel issuer: discovery, device sign-ins the test approves by their
  * user code, refresh tokens that each renew once (a reused one is refused, as
  * a rotating issuer does), and the team list. */
-function startIssuer(teams: Team[]) {
+function startIssuer(teams: Team[], options: { userinfo?: boolean } = {}) {
   const generations = new Map<string, number>();
+  // The account each access token belongs to, for userinfo.
+  const accessAccounts = new Map<string, string>();
   const refreshTokens = new Map<string, { login: string; account?: string; spent: boolean }>();
   const codes: Array<{ deviceCode: string; userCode: string; grant?: Grant; redeemed: boolean }> = [];
   const refreshes: string[] = [];
@@ -103,6 +101,7 @@ function startIssuer(teams: Team[]) {
     const access = `tok-${login}-${generation}`;
     const refresh = `${access}-refresh`;
     refreshTokens.set(refresh, { login, account, spent: false });
+    if (account) accessAccounts.set(access, account);
     return { access, refresh, account };
   };
   const invalidGrant = () => Response.json({ error: "invalid_grant", error_description: "refresh token revoked" }, { status: 400 });
@@ -121,7 +120,13 @@ function startIssuer(teams: Team[]) {
             device_authorization_endpoint: `${base}/oauth/device`,
             token_endpoint: `${base}/oauth/token`,
             revocation_endpoint: `${base}/oauth/revoke`,
+            ...(options.userinfo ? { userinfo_endpoint: `${base}/userinfo` } : {}),
           });
+        case "/userinfo": {
+          const account = accessAccounts.get((request.headers.get("authorization") ?? "").replace(/^Bearer /, ""));
+          if (!options.userinfo || !account) return Response.json({ error: "invalid_token" }, { status: 401 });
+          return Response.json({ sub: account });
+        }
         case "/oauth/device": {
           const n = codes.length + 1;
           codes.push({ deviceCode: `device-${n}`, userCode: `CODE-${n}`, redeemed: false });
@@ -183,8 +188,8 @@ function startIssuer(teams: Team[]) {
     /** Every request, by path, with the bearer token it carried. */
     requests,
     /** A login saved before the test starts, as `fx login` issued it. */
-    seed(login: string) {
-      return issue(login);
+    seed(login: string, account?: string) {
+      return issue(login, account);
     },
     approve(userCode: string, grant: Grant) {
       const code = codes.find((entry) => entry.userCode === userCode);
@@ -206,11 +211,11 @@ function startIssuer(teams: Team[]) {
 
 type World = ReturnType<typeof startWorld>;
 
-function startWorld(teams: Team[]) {
+function startWorld(teams: Team[], issuerOptions: { userinfo?: boolean } = {}) {
   const home = createIsolatedTestHome();
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
   chmodSync(join(home, ".fx"), 0o700);
-  const issuer = startIssuer(teams);
+  const issuer = startIssuer(teams, issuerOptions);
   const sent: Sent[] = [];
   // The gateway serves every generation of an accepted login, except a token
   // the test refused, as AI Gateway refuses an expired or revoked one.
@@ -666,56 +671,39 @@ tmuxTest(
 );
 
 tmuxTest(
-  "an old fx's one-login record moves into the keyed store, and its next record moves again",
+  "an old fx's one-login record stays the old fx's while new fx chats use it, and its next sign-in is never taken",
   async () => {
     const world = startWorld([TEAM_A, TEAM_B]);
     await withReport(world, async () => {
       const fx = join(world.home, ".fx");
       const oldRecord = join(fx, "auth.json");
-      const readJson = (path: string) => JSON.parse(readFileSync(join(fx, path), "utf8"));
+      const recordToken = () => JSON.parse(readFileSync(oldRecord, "utf8")).access_token;
+      const storeFiles = () => ["logins.json", "logins", "credentials"].filter((name) => existsSync(join(fx, name)));
       writeOldRecord(world, world.issuer.seed("a1"), { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
       world.acceptedLogins.add("a1");
-      world.acceptedLogins.add("o1");
 
       const chat1 = await startChat(world, "chat1");
-      expect(await waitUntil(() => !existsSync(oldRecord), MOVE_MS)).toBe(true);
-      // The entry holds no token; it names the credential that holds them.
-      // The old record names no account, so the credential's id is `c` and
-      // 16 hex digits.
-      const entryA = readJson("logins/team_a.json");
-      expect(entryA).toEqual({ version: 2, team_id: TEAM_A.id, team_slug: TEAM_A.slug, credential: expect.stringMatching(MOVED_CREDENTIAL_ID) });
-      expect(readJson(`credentials/${entryA.credential}.json`)).toEqual({
-        version: 2,
-        issuer: world.issuer.url,
-        client_id: CLIENT_ID,
-        access_token: "tok-a1-1",
-        refresh_token: "tok-a1-1-refresh",
-        expires_at_ms: expect.any(Number),
-        scope: "openid offline_access use:ai-gateway",
-        token_type: "Bearer",
-      });
-      expect(statSync(join(fx, "logins", "team_a.json")).mode & 0o777).toBe(0o600);
-      expect(statSync(join(fx, "logins")).mode & 0o777).toBe(0o700);
-      expect(statSync(join(fx, "credentials", `${entryA.credential}.json`)).mode & 0o777).toBe(0o600);
-      expect(statSync(join(fx, "credentials")).mode & 0o777).toBe(0o700);
-      expect(readJson("logins.json")).toEqual({ version: 2, last: TEAM_A.id, keys: [TEAM_A.id] });
-      expect(await sendAndWait(chat1, "Q-c1-1 answer on the moved login.")).toBe(true);
+      expect(await sendAndWait(chat1, "Q-c1-1 answer on the old fx's login.")).toBe(true);
       expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+      // Several store checks later the record is where the old fx reads it,
+      // and no copy of its tokens is in the login store.
+      await Bun.sleep(NOTHING_SENT_MS);
+      expect(recordToken()).toBe("tok-a1-1");
+      expect(storeFiles()).toEqual([]);
 
-      // The old fx signs in again, to team B, and saves its one record.
-      writeOldRecord(world, world.issuer.seed("o1"), { team_id: TEAM_B.id, team_slug: TEAM_B.slug });
+      // The old fx signs in again, as a person does when it shows "sign-in
+      // expired": a new login in its one record. AI Gateway takes only it.
+      writeOldRecord(world, world.issuer.seed("o1"), { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
+      world.acceptedLogins.delete("a1");
+      world.acceptedLogins.add("o1");
       const chat2 = await startChat(world, "chat2");
-      expect(await waitUntil(() => !existsSync(oldRecord), MOVE_MS)).toBe(true);
-      const entryB = readJson("logins/team_b.json");
-      expect(entryB).toEqual({ version: 2, team_id: TEAM_B.id, team_slug: TEAM_B.slug, credential: expect.stringMatching(MOVED_CREDENTIAL_ID) });
-      expect(entryB.credential).not.toBe(entryA.credential);
-      expect(readJson(`credentials/${entryB.credential}.json`)).toMatchObject({ version: 2, access_token: "tok-o1-1", refresh_token: "tok-o1-1-refresh" });
-      expect(readJson("logins/team_a.json")).toEqual(entryA);
-      expect(readJson(`credentials/${entryA.credential}.json`)).toMatchObject({ version: 2, access_token: "tok-a1-1" });
-      const index = readJson("logins.json");
-      expect({ ...index, keys: [...index.keys].sort() }).toEqual({ version: 2, last: TEAM_B.id, keys: [TEAM_A.id, TEAM_B.id] });
       expect(await sendAndWait(chat2, "Q-c2-1 answer on the old fx's new login.")).toBe(true);
-      expect(lastSent(world, "Q-c2-1")).toEqual({ token: "tok-o1-1", team: TEAM_B.id });
+      expect(lastSent(world, "Q-c2-1")).toEqual({ token: "tok-o1-1", team: TEAM_A.id });
+      expect(await sendAndWait(chat1, "Q-c1-2 answer on the old fx's new login too.")).toBe(true);
+      expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-o1-1", team: TEAM_A.id });
+      await Bun.sleep(NOTHING_SENT_MS);
+      expect(recordToken()).toBe("tok-o1-1");
+      expect(storeFiles()).toEqual([]);
     });
   },
   TEST_TIMEOUT,
@@ -1054,6 +1042,74 @@ tmuxTest(
 
 /** A session saved on team A by a real chat (`Q-c1-1`); then team B's login
  * is saved and chosen last. Returns the session id. */
+test(
+  "fx ask on a team picked from the old login stops before it sends when an older fx signed in as another account, and says to confirm it",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      // A new fx picked team B on account X's old login; then an older fx
+      // signed in as account Y, and another fx found the record now Y's.
+      const older = world.issuer.seed("y1");
+      writeOldRecord(world, older, { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
+      const recordPath = join(world.home, ".fx", "auth.json");
+      const record = JSON.parse(readFileSync(recordPath, "utf8"));
+      writeFileSync(recordPath, JSON.stringify({ ...record, fx_account: "user_y" }) + "\n", { mode: 0o600 });
+      for (const dir of ["logins", "credentials"]) mkdirSync(join(world.home, ".fx", dir), { recursive: true, mode: 0o700 });
+      writeFileSync(join(world.home, ".fx", "logins", `${TEAM_B.id}.json`), JSON.stringify({
+        version: 2,
+        team_id: TEAM_B.id,
+        team_slug: TEAM_B.slug,
+        old_record_account: "user_x",
+        credential: "_auth",
+      }) + "\n", { mode: 0o600 });
+      writeFileSync(join(world.home, ".fx", "logins.json"), JSON.stringify({ version: 2, last: TEAM_B.id, keys: [TEAM_B.id] }) + "\n", { mode: 0o600 });
+      world.acceptedLogins.add("y1");
+      const result = await runFx(["ask", "--no-save", "Q-c2-1 answer on team B."], { env: fxEnv(world, "ask"), timeoutMs: TIMEOUT });
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(1);
+      expect(result.stderr).toContain("An older fx changed the login. Confirm your account to continue. Run fx login.");
+      expect(lastSent(world, "Q-c2-1")).toBeUndefined();
+      // The older fx keeps its login.
+      expect(JSON.parse(readFileSync(recordPath, "utf8")).refresh_token).toBe(older.refresh);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "fx ask checks the account of an old login an older fx rewrote, and stops when it is another account than the picked team's",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B], { userinfo: true });
+    await withReport(world, async () => {
+      // Team B was picked on account X's old login; then an older fx signed
+      // in as account Y and rewrote the record, which says no account.
+      const older = world.issuer.seed("y1", "user_y");
+      writeOldRecord(world, older, { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
+      for (const dir of ["logins", "credentials"]) mkdirSync(join(world.home, ".fx", dir), { recursive: true, mode: 0o700 });
+      writeFileSync(join(world.home, ".fx", "logins", `${TEAM_B.id}.json`), JSON.stringify({
+        version: 2,
+        team_id: TEAM_B.id,
+        team_slug: TEAM_B.slug,
+        old_record_account: "user_x",
+        credential: "_auth",
+      }) + "\n", { mode: 0o600 });
+      writeFileSync(join(world.home, ".fx", "logins.json"), JSON.stringify({ version: 2, last: TEAM_B.id, keys: [TEAM_B.id] }) + "\n", { mode: 0o600 });
+      world.acceptedLogins.add("y1");
+      const result = await runFx(["ask", "--no-save", "Q-c2-1 answer on team B."], { env: fxEnv(world, "ask"), timeoutMs: TIMEOUT });
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(1);
+      expect(result.stderr).toContain("An older fx changed the login. Confirm your account to continue. Run fx login.");
+      expect(lastSent(world, "Q-c2-1")).toBeUndefined();
+      expect(world.issuer.requests.filter((request) => request.path === "/userinfo")).toHaveLength(1);
+      // The check spent no refresh token, and the older fx keeps its login,
+      // now with the account fx found.
+      expect(world.issuer.refreshes).toHaveLength(0);
+      const record = JSON.parse(readFileSync(join(world.home, ".fx", "auth.json"), "utf8"));
+      expect(record.refresh_token).toBe(older.refresh);
+      expect(record.fx_account).toBe("user_y");
+    });
+  },
+  TEST_TIMEOUT,
+);
+
 test(
   "fx ask on a profile whose login store cannot open answers with the old record it holds",
   async () => {

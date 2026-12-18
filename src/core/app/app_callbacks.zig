@@ -715,7 +715,8 @@ pub fn Bindings(comptime App: type) type {
             // only this request sends the login, and the selection stays as
             // it is. Such a login has the request's own account and names no
             // team, so the request keeps its own team.
-            if (decision == .worker_only) return .{ .token = worker_token };
+            const account_checked = refreshed.account_checked;
+            if (decision == .worker_only) return .{ .token = worker_token, .account_checked = account_checked };
             // The login matches the app's current choice, which can be a team
             // the user picked after the request started, so the request sends
             // this team from now on.
@@ -731,6 +732,7 @@ pub fn Bindings(comptime App: type) type {
                 .token = worker_token,
                 .gateway_team = worker_team,
                 .gateway_team_label = worker_team_label,
+                .account_checked = account_checked,
             };
         }
 
@@ -1008,10 +1010,6 @@ pub fn Bindings(comptime App: type) type {
             app_worker_runtime.Runtime(App).pushWebFetchProgress(app, agent, call_id, progress) catch {};
         }
 
-        pub fn onInnerToolUsage(ctx: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void {
-            agentReportInnerToolUsage(ctx, tool_name, usage);
-        }
-
         fn agentAppendRuntimeContext(ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1040,13 +1038,9 @@ pub fn Bindings(comptime App: type) type {
             agent.worker.installCooperativePulse(cooperativePulse(agent));
         }
 
-        fn agentFinalizeTurn(ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
+        fn agentFinalizeTurn(ctx: *anyopaque, finished: types.TurnFinished) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try agent.worker.pushTurnFinished(std.heap.c_allocator, .{
-                .turn_id = turn_id,
-                .outcome = outcome,
-                .disposition = disposition,
-            });
+            try agent.worker.pushTurnFinished(std.heap.c_allocator, finished);
         }
 
         /// While the hand-off holds a report or message for this agent, waits on
@@ -1232,7 +1226,7 @@ pub fn Bindings(comptime App: type) type {
             // A test fake may keep no worker copy: it has none to take.
             if (comptime !@hasDecl(@TypeOf(agent.worker), "takeContinueSelection")) return null;
             const selection = agent.worker.takeContinueSelection() orelse return null;
-            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
+            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()), .settings = selection.settings };
         }
 
         fn agentSetMissingModelWait(ctx: *anyopaque, wait: agent_runtime.MissingModelWaitInput) u64 {
@@ -1251,7 +1245,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             if (comptime !@hasDecl(@TypeOf(agent.worker), "takeContinueSelectionForGeneration")) return null;
             const selection = agent.worker.takeContinueSelectionForGeneration(expected_generation) orelse return null;
-            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
+            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()), .settings = selection.settings };
         }
 
         pub fn agentAvailableModelCapabilities(ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -2363,12 +2357,13 @@ const FakeWorker = struct {
         self.propagated_grants += 1;
     }
 
-    pub fn transferActivePromptSnapshots(self: *FakeWorker) void {
-        self.active_snapshot_transfers += 1;
-    }
-
     pub fn activeTurnId(self: *FakeWorker) u64 {
         return self.active_turn_id;
+    }
+
+    pub fn activeToolLifecycleId(self: *FakeWorker, call_id: []const u8) ?types.ToolLifecycleId {
+        if (self.active_turn_id == 0 or call_id.len == 0) return null;
+        return .{ .turn_id = self.active_turn_id, .call_id = call_id };
     }
 };
 
@@ -3120,8 +3115,8 @@ test "a long TUI reply queues about one text event per model chunk, not one per 
 }
 
 test "a finished prompt whose snapshot handoff fails is still freed" {
-    // From #5275's deep review: push_event frees the event when it fails,
-    // but a failed handoff returned before the free was set up.
+    // push_event frees the event when it fails, and a handoff that fails
+    // before that point frees it too.
     if (comptime builtin.target.os.tag != .linux or !builtin.target.abi.isGnu()) return error.SkipZigTest;
     const glibc = struct {
         const Mallinfo2 = extern struct {
@@ -3162,7 +3157,7 @@ test "agent deps forward app callbacks through core types" {
 
     const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
     try deps.push_text(deps.ctx, .{ .assistant_rendered = "hello" });
-    try deps.finalize_turn(deps.ctx, 9, .completed, .length_limited);
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 9, .outcome = .completed, .disposition = .length_limited });
     try deps.propagate_history_turn(deps.ctx, .{ .compacted_summary = .{
         .summary = @constCast("summary"),
         .removed_turn_count = 1,
@@ -3610,14 +3605,16 @@ test "command output callback drops cancelled late chunks without mutating queue
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
 
-    const lifecycle_id = types.ToolLifecycleId{ .turn_id = 11, .call_id = "command-output-callback" };
+    const lifecycle_id = types.ToolLifecycleId{ .turn_id = 11, .step_id = 3, .call_id = "command-output-callback" };
     try Bindings(FakeApp).onCommandOutputChunk((&app).agent(), lifecycle_id, .stdout, "visible-one");
     try Bindings(FakeApp).onCommandOutputChunk((&app).agent(), lifecycle_id, .stderr, "visible-two");
     try std.testing.expectEqual(@as(usize, 2), app.agent().worker.events.items.len);
-    try std.testing.expectEqual(@as(u64, 11), app.agent().worker.events.items[0].command_output.lifecycle_id.?.turn_id);
+    const queued_id = app.agent().worker.events.items[0].command_output.lifecycleId().?;
+    try std.testing.expectEqual(@as(u64, 11), queued_id.turn_id);
+    try std.testing.expectEqual(@as(u64, 3), queued_id.step_id);
     try std.testing.expectEqualStrings(
         "command-output-callback",
-        app.agent().worker.events.items[0].command_output.lifecycle_id.?.call_id,
+        queued_id.call_id,
     );
     try std.testing.expectEqual(command_output_content.Stream.stdout, app.agent().worker.events.items[0].command_output.stream);
     try std.testing.expectEqualStrings("visible-one", app.agent().worker.events.items[0].command_output.text);
@@ -4242,7 +4239,6 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
         }
         fn publishCommittedFileHandoff(_: *@This(), _: anytype, _: types.CommittedFilePresentation) !void {}
         fn propagateHistoryTurn(_: *@This(), _: anytype, _: types.HistoryTurn) !void {}
-        fn recordHistoryOutcome(_: *@This(), _: anytype, _: agent_runtime.HistoryOutcome) void {}
         fn writeUserPromptCard(_: *@This(), _: anytype, _: types.UserTurn) !void {}
         fn writeTranscript(_: *@This(), _: []const u8, _: bool) !void {}
         pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
@@ -4371,9 +4367,6 @@ const CommitSplitTestApp = struct {
             pub fn syncRequest(_: *@This(), _: Allocator, _: anytype) !bool {
                 return false;
             }
-            pub fn syncReview(_: *@This(), _: anytype) bool {
-                return false;
-            }
         } = .{},
         question_prompt: struct {
             pub fn isActive(_: *const @This()) bool {
@@ -4418,10 +4411,6 @@ const CommitSplitTestApp = struct {
 
     pub fn toolAdvertisementSet(_: *const @This(), _: anytype) tool_set_contract.ToolSet {
         return builtin_tools.advertisement_set;
-    }
-
-    pub fn notificationPresentationFinished(self: *CommitSplitTestApp) void {
-        self.notifications_finished += 1;
     }
 
     pub fn finishPromptPresentation(self: *CommitSplitTestApp, presentation: assistant_pacer.DeferredPresentation) assistant_pacer.FinishResult {

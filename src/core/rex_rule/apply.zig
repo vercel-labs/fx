@@ -1322,7 +1322,7 @@ test "rex apply: a held lock skips the run" {
     try testing.expectEqual(@as(usize, 0), rex_state.reload_calls);
 }
 
-test "FXC-2664: a FIFO lock file skips the run at once, and the run never waits for a reader" {
+test "a FIFO lock file skips the run at once, and the run never waits for a reader" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var fx = try Fixture.create();
     defer fx.deinit();
@@ -1347,7 +1347,7 @@ test "FXC-2664: a FIFO lock file skips the run at once, and the run never waits 
     try testing.expectEqual(@as(usize, 0), rex_state.reload_calls);
 }
 
-test "FXC-2664: a regular lock file is created with mode 0600 and released after the run" {
+test "a regular lock file is created with mode 0600 and released after the run" {
     var fx = try Fixture.create();
     defer fx.deinit();
     const a = fx.alloc();
@@ -1368,7 +1368,7 @@ test "FXC-2664: a regular lock file is created with mode 0600 and released after
     lock_file.unlock(io_mod.getIo());
 }
 
-test "FXC-2689: a FIFO state file fails the save at once, and the run ends with its edit kept" {
+test "a FIFO state file fails the save at once, and the run ends with its edit kept" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var fx = try Fixture.create();
     defer fx.deinit();
@@ -1393,7 +1393,7 @@ test "FXC-2689: a FIFO state file fails the save at once, and the run ends with 
     try testing.expectEqual(@as(usize, 1), rex_state.reload_calls);
 }
 
-test "FXC-2689: a new state file is created private and records the added folder" {
+test "a new state file is created private and records the added folder" {
     var fx = try Fixture.create();
     defer fx.deinit();
     const a = fx.alloc();
@@ -1407,7 +1407,7 @@ test "FXC-2689: a new state file is created private and records the added folder
     try testing.expect(try stateLists(a, state, added_key, p.config_dir));
 }
 
-test "FXC-2736: a dangling symlink at state.json fails the save with DurablePathUnsafe and creates no file at its target" {
+test "a dangling symlink at state.json fails the save with DurablePathUnsafe and creates no file at its target" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var fx = try Fixture.create();
     defer fx.deinit();
@@ -1423,7 +1423,7 @@ test "FXC-2736: a dangling symlink at state.json fails the save with DurablePath
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_mod.getIo(), target, .{}));
 }
 
-test "FXC-2736: a dangling symlink at state.json does not stop the run, and creates no file at its target" {
+test "a dangling symlink at state.json does not stop the run, and creates no file at its target" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var fx = try Fixture.create();
     defer fx.deinit();
@@ -1444,7 +1444,7 @@ test "FXC-2736: a dangling symlink at state.json does not stop the run, and crea
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_mod.getIo(), target, .{}));
 }
 
-test "FXC-2762: a dangling symlink at the lock path skips the run and creates no file at its target" {
+test "a dangling symlink at the lock path skips the run and creates no file at its target" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var fx = try Fixture.create();
     defer fx.deinit();

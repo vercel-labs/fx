@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const experiment_build = @import("../config/experiment_build.zig");
 const io_mod = @import("../shared/io.zig");
 const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
@@ -88,7 +89,7 @@ const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mcp_health = @import("../mcp/health.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const mod_verbs = if (build_options.libfx) struct {} else @import("../mods/verbs.zig");
+const mod_verbs = if (build_options.libfx or !experiment_build.included) struct {} else @import("../mods/verbs.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
@@ -379,12 +380,6 @@ pub const Config = struct {
 const LocalSurfaceOptions = struct {
     format: output_contracts.OutputFormat = .text,
 };
-
-fn parseLoginProvider(rest: []const [:0]const u8) !?model_provider.ProviderId {
-    if (rest.len == 0) return null;
-    if (rest.len != 1) return error.InvalidLoginProviderArgs;
-    return provider_catalog.parse(rest[0]) orelse error.InvalidLoginProviderArgs;
-}
 
 const LoginArgs = struct {
     provider: ?model_provider.ProviderId = null,
@@ -1010,7 +1005,9 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
     switch (command[0]) {
         '-', 'h' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .help)) return .help;
-            if (command_specs.matchesTopLevel(command_catalog, command, .hook)) return .{ .hook = args[1..] };
+            if (comptime experiment_build.included) {
+                if (command_specs.matchesTopLevel(command_catalog, command, .hook)) return .{ .hook = args[1..] };
+            }
             if (command_specs.matchesTopLevel(command_catalog, command, .@"resume") or
                 std.mem.startsWith(u8, command, resume_inline_prefix) or
                 std.mem.startsWith(u8, command, resume_id_alias_prefix))
@@ -1043,7 +1040,9 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
         },
         'm' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .mcp)) return .{ .mcp = args[1..] };
-            if (command_specs.matchesTopLevel(command_catalog, command, .mod)) return .{ .mod = args[1..] };
+            if (comptime experiment_build.included) {
+                if (command_specs.matchesTopLevel(command_catalog, command, .mod)) return .{ .mod = args[1..] };
+            }
             if (command_specs.matchesTopLevel(command_catalog, command, .models)) return .{ .models = args[1..] };
         },
         'p' => {
@@ -2817,6 +2816,7 @@ fn runNonInteractiveWithDeps(
                     error.NoSession => "fx teams: run fx login first\n",
                     error.TeamNeedsSignIn => "fx teams: the selected team needs its own sign-in, such as SAML single sign-on; choose it with /login in fx\n",
                     error.SessionChanged => "fx teams: authentication changed; try again\n",
+                    error.OldFxLoginChanged => "fx teams: " ++ credentials.older_fx_changed_login_cli_message ++ "\n",
                     error.TeamRequestFailed => "fx teams: failed to list Vercel teams\n",
                     error.InvalidTeamSelection => "fx teams: no team selected\n",
                     error.AccessDenied => "fx teams: authorization denied\n",
@@ -2934,7 +2934,9 @@ fn runNonInteractiveWithDeps(
             // The hooks line reads the same files `fx hook list` reads. Its strings live until this command returns.
             var hooks_arena = std.heap.ArenaAllocator.init(alloc);
             defer hooks_arena.deinit();
-            snapshot.hooks = deps.status_hooks(hooks_arena.allocator(), startup.experimental_hooks, io_mod.homeDir(), startup.workspace_root);
+            if (comptime experiment_build.included) {
+                snapshot.hooks = deps.status_hooks(hooks_arena.allocator(), startup.experimental_hooks, io_mod.homeDir(), startup.workspace_root);
+            }
             if (opts.format == .json) {
                 try writeStatusJsonLine(alloc, deps, snapshot);
                 return .handled_success;
@@ -3023,10 +3025,11 @@ fn runNonInteractiveWithDeps(
             return runTopLevelMcp(alloc, rest, cfg, deps);
         },
         .hook => |rest| {
+            if (comptime !experiment_build.included) return .handled_failure;
             return runTopLevelHook(alloc, rest, cfg, deps);
         },
         .mod => |rest| {
-            if (comptime build_options.libfx) return .handled_failure;
+            if (comptime build_options.libfx or !experiment_build.included) return .handled_failure;
             return runModVerbs(alloc, rest, deps);
         },
         .models => |rest| {
@@ -3143,7 +3146,11 @@ fn runNonInteractiveWithDeps(
                 const declared = try alloc.alloc([]const u8, definition.model_metadata.len);
                 errdefer alloc.free(declared);
                 for (definition.model_metadata, declared) |metadata, *id| id.* = metadata.id;
-                try connections.append(alloc, .{ .name = definition.id, .mod_name = definition.mod_name, .ids = declared });
+                try connections.append(alloc, .{
+                    .name = definition.id,
+                    .mod_name = if (comptime experiment_build.included) definition.mod_name else null,
+                    .ids = declared,
+                });
             }
 
             const text = try (output_contracts.ModelListSnapshot{
@@ -3172,20 +3179,22 @@ fn runNonInteractiveWithDeps(
             }
         },
         .session => |rest| {
-            // While the experiment is off, `info` and `status` are session ids, as `current` is.
-            if (rest.len > 0 and std.mem.eql(u8, rest[0], "info") and experiments.on(.child_cooperation)) {
-                const json = parseSessionInfoArgs(rest[1..]) catch |err| {
-                    try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
-                    return usage_failure;
-                };
-                return runSessionInfo(alloc, deps, json);
-            }
-            if (rest.len > 0 and std.mem.eql(u8, rest[0], "status") and experiments.on(.child_cooperation)) {
-                const text = parseSessionStatusArgs(rest[1..]) catch |err| {
-                    try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
-                    return usage_failure;
-                };
-                return runSessionStatus(alloc, deps, text);
+            if (comptime experiment_build.included) {
+                // While the experiment is off, `info` and `status` are session ids, as `current` is.
+                if (rest.len > 0 and std.mem.eql(u8, rest[0], "info") and experiments.on(.child_cooperation)) {
+                    const json = parseSessionInfoArgs(rest[1..]) catch |err| {
+                        try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
+                        return usage_failure;
+                    };
+                    return runSessionInfo(alloc, deps, json);
+                }
+                if (rest.len > 0 and std.mem.eql(u8, rest[0], "status") and experiments.on(.child_cooperation)) {
+                    const text = parseSessionStatusArgs(rest[1..]) catch |err| {
+                        try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
+                        return usage_failure;
+                    };
+                    return runSessionStatus(alloc, deps, text);
+                }
             }
             if (rest.len > 0 and std.mem.eql(u8, rest[0], "fork")) {
                 var fork = parseSessionForkArgs(alloc, rest[1..]) catch |err| {
@@ -3906,7 +3915,7 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
 /// `fx mod add` does, so a paste during the sign-in has markers and never
 /// answers the retry question; what the sign-in reads from stdin goes
 /// through the same paste tracker, and the end finishes a paste or line it
-/// read part of (vercel-labs/fx/206, FXC-4585).
+/// read part of.
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
     var decision: decision_line.OneShot = .{};
     decision.beginSpan();
@@ -5233,28 +5242,6 @@ test "runModVerbs's hang-up probe asks the active check, so no write has to fail
     try std.testing.expect(!out.hungUp());
 }
 
-const McpCliAuthorization = struct {
-    opener: host.UrlOpener,
-    deps: RunDeps,
-};
-
-fn openTopLevelMcpUrl(
-    raw: ?*anyopaque,
-    alloc: Allocator,
-    url: []const u8,
-) anyerror!bool {
-    const presentation: *const McpCliAuthorization = @ptrCast(@alignCast(raw.?));
-    var encoded_url = try text_utils.encodeTerminalSafe(alloc, url, std.math.maxInt(usize));
-    defer encoded_url.deinit(alloc);
-    try writeStdout(presentation.deps, "Open this URL to authenticate the MCP server:\n");
-    try writeStdout(presentation.deps, encoded_url.bytes);
-    try writeStdout(presentation.deps, "\n\nWaiting for browser authorization...\n");
-    if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) {
-        _ = try presentation.opener.open(alloc, url);
-    }
-    return true;
-}
-
 fn writeMcpProfileWarningIfPresent(
     alloc: Allocator,
     cfg: Config,
@@ -5326,7 +5313,7 @@ fn parsedOptions(kind: TopLevelKind) ?command_specs.PackedOptionList {
         .usage => builtin_commands.usage_options,
         .upgrade => builtin_commands.upgrade_options,
         .workspace => builtin_commands.workspace_options,
-        .hook => builtin_commands.hook_parse_options,
+        .hook => if (comptime experiment_build.included) builtin_commands.hook_parse_options else null,
         .config => builtin_commands.config_parse_options,
         .session => builtin_commands.session_options,
         .acp => builtin_commands.acp_options,
@@ -5909,6 +5896,7 @@ fn runSessionDetail(
             return writeRootDetail(alloc, deps, &store, page.summaries.items[0].id, format, tail);
         },
         .current => {
+            if (comptime !experiment_build.included) return .handled_failure;
             const identity: child_env.Identity = .{
                 .session_id = io_mod.getenv(child_env.session_id_name),
                 .agent = io_mod.getenv(child_env.agent_name),
@@ -7817,7 +7805,7 @@ fn parseSessionDetailArgs(
     const target = parsed.target orelse return options;
     options.target = if (!parsed.exact_id and std.mem.eql(u8, target, "last"))
         .last
-    else if (!parsed.exact_id and std.mem.eql(u8, target, "current") and experiments.on(.child_cooperation))
+    else if (experiment_build.included and !parsed.exact_id and std.mem.eql(u8, target, "current") and experiments.on(.child_cooperation))
         .current
     else
         .{ .id = try alloc.dupe(u8, target) };
@@ -11235,8 +11223,6 @@ fn clearMcpConfigInspectionForTest(
 }
 
 var mcp_local_inspection_calls_for_test: usize = 0;
-var mcp_profile_add_calls_for_test: usize = 0;
-var mcp_profile_remove_calls_for_test: usize = 0;
 
 test "doctor mcp warns that configured servers were not checked when the MCP host does not load" {
     const alloc = std.testing.allocator;
@@ -11472,19 +11458,6 @@ fn stubLoadStartupState(
     return state;
 }
 
-fn stubLoadStartupStateWithoutCredentials(
-    alloc: Allocator,
-    _: []const u8,
-    default_agent_step_limit: usize,
-) !startup_state.StartupState {
-    var state = startup_state.StartupState{
-        .agent_step_limit = default_agent_step_limit,
-    };
-    errdefer state.deinit(alloc);
-    state.workspace_root = try alloc.dupe(u8, "/tmp/fx");
-    return state;
-}
-
 /// Test stand-ins for the hook reads: the default test deps report nothing read, so no test reads a real profile.
 fn statusHooksNotChecked(_: Allocator, _: bool, _: ?[]const u8, _: []const u8) output_contracts.HooksStatus {
     return .not_checked;
@@ -11523,16 +11496,6 @@ fn stubLoadStartupStatus(
         .permission_mode = config_runtime.default_permission_mode,
         .agent_step_limit = default_agent_step_limit,
     };
-}
-
-fn failingStartupState(
-    _: Allocator,
-    _: oauth_transport.Provider,
-    _: host.SecretStore,
-    _: []const u8,
-    _: usize,
-) !startup_state.StartupState {
-    return error.StartupShouldNotRun;
 }
 
 const ModelFetchProbe = struct {
@@ -11902,7 +11865,7 @@ fn readMaskedKeyHangup(_: ?*anyopaque, _: Allocator, _: WriteFn, _: ?*anyopaque)
     return error.TerminalHungUp;
 }
 
-test "FXC-2126: MaskedKeyRawMode.enableFds returns TerminalHungUp when pty master closes" {
+test "MaskedKeyRawMode.enableFds returns TerminalHungUp when pty master closes" {
     // macOS keeps a closed pty a terminal until the read, so this pre-enable race exists only on Linux.
     if (comptime builtin.target.os.tag != .linux or !builtin.link_libc) return error.SkipZigTest;
     const pty = try openTestPtyPair();
@@ -11912,7 +11875,7 @@ test "FXC-2126: MaskedKeyRawMode.enableFds returns TerminalHungUp when pty maste
     try std.testing.expectError(error.TerminalHungUp, MaskedKeyRawMode.enableFds(pty.slave, pty.slave));
 }
 
-test "FXC-2126: MaskedKeyRawMode.enableFds returns NotATerminal on a pipe" {
+test "MaskedKeyRawMode.enableFds returns NotATerminal on a pipe" {
     if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
@@ -11921,7 +11884,7 @@ test "FXC-2126: MaskedKeyRawMode.enableFds returns NotATerminal on a pipe" {
     try std.testing.expectError(error.NotATerminal, MaskedKeyRawMode.enableFds(pipe[0], pipe[0]));
 }
 
-test "FXC-2126: runGeminiPasteSetup propagates TerminalHungUp from read_masked_key" {
+test "runGeminiPasteSetup propagates TerminalHungUp from read_masked_key" {
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
     defer cap.deinit();
@@ -11941,7 +11904,7 @@ fn writeUnexpected(_: ?*anyopaque, _: []const u8) !void {
     return error.Unexpected;
 }
 
-test "FXC-2271: handleGoogleLoginError propagates terminal gone errors and preserves non-gone messages" {
+test "handleGoogleLoginError propagates terminal gone errors and preserves non-gone messages" {
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
     defer cap.deinit();
@@ -11958,7 +11921,7 @@ test "FXC-2271: handleGoogleLoginError propagates terminal gone errors and prese
     try std.testing.expectEqual(RunResult.handled_failure, try handleGoogleLoginError(alloc, d, error.Unexpected));
 }
 
-test "FXC-2271: promptYesNoConsentRetry propagates OutputReaderGone on write and keeps non-gone failure false" {
+test "promptYesNoConsentRetry propagates OutputReaderGone on write and keeps non-gone failure false" {
     var one_shot: decision_line.OneShot = .{};
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
@@ -11991,7 +11954,7 @@ fn writeBrokenPipe(_: ?*anyopaque, _: []const u8) !void {
     return error.BrokenPipe;
 }
 
-test "FXC-2465: promptYesNoConsentRetry propagates BrokenPipe and OutputReaderGone from the stderr write" {
+test "promptYesNoConsentRetry propagates BrokenPipe and OutputReaderGone from the stderr write" {
     var one_shot: decision_line.OneShot = .{};
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
@@ -12006,7 +11969,7 @@ test "FXC-2465: promptYesNoConsentRetry propagates BrokenPipe and OutputReaderGo
     try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps, &one_shot));
 }
 
-test "FXC-2465: promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed pty on every platform" {
+test "promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed pty on every platform" {
     var one_shot: decision_line.OneShot = .{};
     const test_pty = @import("../shared/test_pty.zig");
     if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;

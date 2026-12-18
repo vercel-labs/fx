@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../config/experiment_build.zig");
 const agent_frame = @import("../../shared/agent_frame.zig");
 const recovery_prompt = @import("../../shared/recovery_prompt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -706,9 +707,10 @@ test "short response style keeps live and restored steering identical and leaves
 
 /// Apply the same preference to this turn and its history so later requests
 /// keep the same cache prefix. Only the request arena owns the added text.
-pub fn projectUserMessages(arena: Allocator, messages: []const ChatMessage, short: bool) Allocator.Error![]const ChatMessage {
+pub fn projectUserMessages(arena: Allocator, messages: []const ChatMessage, short_requested: bool) Allocator.Error![]const ChatMessage {
+    const suffix = if (experiment_build.included) "\n\nsimple" else "";
+    const short = suffix.len != 0 and short_requested;
     var result: ?[]ChatMessage = null;
-    const suffix = "\n\nsimple";
     for (messages, 0..) |message, index| {
         if (message.role != .user) continue;
         const text = message.content orelse continue;
@@ -1289,7 +1291,9 @@ pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes:
     if (memory.tool_images.len == 0 or memory.tool_image_handle != null) return;
     // A host whose terminal draws images shows them whether or not the
     // session saves them.
-    if (config.tool_image_display) |display| memory.tool_image_views = try display.views(arena, memory.tool_images);
+    if (comptime experiment_build.included) {
+        if (config.tool_image_display) |display| memory.tool_image_views = try display.views(arena, memory.tool_images);
+    }
     const capability = config.session_child_capability orelse return;
     const handle = result_store.storeToolImages(arena, capability, call.id, call.name, memory.tool_images) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1766,6 +1770,7 @@ pub fn captureCommittedFilePresentation(
     // The lifecycle id names the full diff, so it exists only with the rows.
     const lifecycle_id: ?types.ToolLifecycleId = if (review_lines != null) .{
         .turn_id = handoff.full_view.?.lifecycle_id.turn_id,
+        .step_id = handoff.full_view.?.lifecycle_id.step_id,
         .call_id = try alloc.dupe(u8, handoff.full_view.?.lifecycle_id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));

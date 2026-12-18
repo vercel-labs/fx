@@ -10,7 +10,7 @@
 (* keep checking the traps they avoid.                                     *)
 (*                                                                         *)
 (* The person's spec: the request goes to main, which answers `approve` or *)
-(* `deny` under its own permissions, as in Part 1 (PR #2198). It still     *)
+(* `deny` under its own permissions, as in Part 1. It still                *)
 (* shows on the subagent's own screen, so the person can answer there;     *)
 (* turns the person typed on that screen also route to main, while a       *)
 (* command's `fx mcp call` stays with the person; main's screen no longer  *)

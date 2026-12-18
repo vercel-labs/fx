@@ -626,7 +626,7 @@ fn clipSummary(
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     // The row leaves out a close that closes nothing and an opener after its
-    // last cell (`link_rows.appendRowText`, #5352's deep review).
+    // last cell (`link_rows.appendRowText`).
     var held: ?[]const u8 = null;
     if (display_width.fitsWidthIgnoringAnsi(text, cols)) {
         try link_rows.appendRowText(alloc, &out, text, &held);
@@ -655,7 +655,6 @@ fn clipSummary(
 }
 
 test "a clipped tool group summary closes only a link it holds, at every width" {
-    // From #5352's deep review: the summary wrote a close with no link open.
     const alloc = std.testing.allocator;
     for (link_rows.test_texts) |case| {
         // A summary is one line.
@@ -670,8 +669,8 @@ test "a clipped tool group summary closes only a link it holds, at every width" 
     }
 }
 
-// FXC-4044: the clip measured the whole summary only to see that it fits, so
-// a long one cost each clip its whole length (R2.1).
+// The clip reads the summary only up to its columns to see that it fits, so
+// a long one costs a clip no more than a short one (R2.1).
 test "a clipped tool group summary reads a long text only up to the columns it has" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;
@@ -1841,6 +1840,9 @@ const StoryTally = struct {
     /// Reports and messages from subagents, which show as subagent calls
     /// that their details mark (src/core/subagent/reports.zig, Row).
     subagent_updates: usize = 0,
+    /// Messages from monitors, which show as subagents' messages do but
+    /// that their details mark as a monitor's.
+    monitor_updates: usize = 0,
     mcp_calls: usize = 0,
     opens: usize = 0,
     /// Calls that core counts as commands but that ran no shell command, such
@@ -1873,6 +1875,11 @@ const StoryTally = struct {
         const record = detail orelse return;
         if (record.fallback_disposition != null) return;
         if (isPendingRequest(record)) {
+            if (try skillReadName(scratch, entry, record) != null) {
+                self.skill_opens += 1;
+                self.skill_opens_running += 1;
+                return;
+            }
             self.pending += 1;
             return;
         }
@@ -1984,7 +1991,7 @@ const StoryTally = struct {
             .subagent => {
                 self.subagent_calls += 1;
                 if (record.subagent_report) {
-                    self.subagent_updates += 1;
+                    if (record.from_monitor) self.monitor_updates += 1 else self.subagent_updates += 1;
                     return;
                 }
                 // Old records keep no arguments, so they say nothing more.
@@ -2007,6 +2014,11 @@ const StoryTally = struct {
         if (self.search_sites) |read| if (read.at.get(record.entry_id)) |index| return read.sites[index];
         const subject = try webSearchSubject(scratch, record) orelse return null;
         return subject.site;
+    }
+
+    /// The reports and messages that subagents and monitors sent main.
+    fn updates(self: StoryTally) usize {
+        return self.subagent_updates + self.monitor_updates;
     }
 
     fn sessionsFollowed(self: StoryTally) usize {
@@ -2081,8 +2093,8 @@ test "a toolbox open of a skill counts as a skill in its group's header" {
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     errdefer std.debug.print("skill:\n{s}\n", .{text});
-    try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, loaded a skill, and more", firstLineForTest(text));
-    try std.testing.expect(std.mem.find(u8, text, "├ Loaded skill ste-english\n") != null);
+    try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, read a skill, and more", firstLineForTest(text));
+    try std.testing.expect(std.mem.find(u8, text, "├ Read skill ste-english\n") != null);
 
     // An MCP server lists tools without running any of them.
     details[3].arguments_json = @constCast("{\"open\":\"linear\",\"kind\":\"mcp_server\"}");
@@ -2090,6 +2102,45 @@ test "a toolbox open of a skill counts as a skill in its group's header" {
     const tool = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(tool);
     try std.testing.expectEqualStrings("● Searched skills and tools, used an MCP tool, listed MCP tools, and more", firstLineForTest(tool));
+}
+
+test "skill reads share one row while streaming, on completion and beside a tool" {
+    const alloc = std.testing.allocator;
+    var entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Loaded skill ship-gate\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Preparing a tool call\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Loaded monitor tool\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .tool_name = @constCast("toolbox"), .activity_kind = .read, .arguments_json = @constCast("{\"open\":\"ship-gate\"}"), .toolbox_entry = .skill, .outcome = .completed },
+        .{ .entry_id = 2, .tool_name = @constCast("toolbox"), .activity_kind = .read, .streaming = true },
+        .{ .entry_id = 3, .tool_name = @constCast("toolbox"), .activity_kind = .read, .arguments_json = @constCast("{\"open\":\"monitor\"}"), .toolbox_entry = .tool, .outcome = .completed },
+    };
+    const waiting = try groupTextForTest(alloc, entries[0..2], details[0..2]);
+    defer alloc.free(waiting);
+    try std.testing.expectEqualStrings("● Read skill ship-gate", firstLineForTest(waiting));
+    try std.testing.expectEqualStrings("", childLinesForTest(waiting));
+    entries[1].raw_bytes.bytes = "● Reading skill ci\n";
+    const reading = try groupTextForTest(alloc, entries[0..2], details[0..2]);
+    defer alloc.free(reading);
+    try std.testing.expectEqualStrings("● Reading skills ship-gate, ci", firstLineForTest(reading));
+    try std.testing.expectEqualStrings("", childLinesForTest(reading));
+    details[1].streaming = false;
+    details[1].arguments_json = @constCast("{\"open\":\"ci\"}");
+    details[1].toolbox_entry = .skill;
+    details[1].outcome = .completed;
+    entries[1].raw_bytes.bytes = "● Loaded skill ci\n";
+    const expanded = try formatExpandedChild(alloc, entries[1], &details[1]);
+    defer alloc.free(expanded);
+    try std.testing.expectEqualStrings("● Read skill ci", expanded);
+    const done = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(done);
+    try std.testing.expectEqualStrings("├ Read skills ship-gate, ci\n└ Loaded monitor tool", childLinesForTest(done));
+    details[1].outcome = .failed;
+    entries[1].raw_bytes.bytes = "● Failed ci\n";
+    const failed = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(failed);
+    try std.testing.expect(std.mem.find(u8, failed, "├ Read skill ship-gate\n├ Couldn't load ci") != null);
 }
 
 test "a toolbox open that still waits says it is loading, and names no kind it can't tell yet" {
@@ -2110,7 +2161,7 @@ test "a toolbox open that still waits says it is loading, and names no kind it c
     details[1].arguments_json = @constCast("{\"open\":\"demo-review\",\"kind\":\"skill\"}");
     const skill = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(skill);
-    try std.testing.expectEqualStrings("● Loading a skill", firstLineForTest(skill));
+    try std.testing.expectEqualStrings("● Reading a skill", firstLineForTest(skill));
 
     // Once it ends, its result names the kind.
     details[1].arguments_json = @constCast("{\"open\":\"demo-review\"}");
@@ -2118,7 +2169,7 @@ test "a toolbox open that still waits says it is loading, and names no kind it c
     details[1].result = @constCast("<skill_content name=\"demo-review\" resource=\"SKILL.md\">\nbody\n</skill_content>");
     const opened = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(opened);
-    try std.testing.expect(std.mem.startsWith(u8, firstLineForTest(opened), "● Loaded a skill"));
+    try std.testing.expect(std.mem.startsWith(u8, firstLineForTest(opened), "● Read a skill"));
 }
 
 test "a failed row in Ctrl+O says what it tried, as its compact row does" {
@@ -2599,8 +2650,8 @@ fn workAmount(tally: StoryTally, kind: WorkKind) usize {
             0
         else if (tally.subagent_rows.starts + tally.subagent_rows.messages > 0)
             tally.subagent_rows.starts + tally.subagent_rows.messages
-        else if (tally.subagent_updates > 0)
-            tally.subagent_updates
+        else if (tally.updates() > 0)
+            tally.updates()
         else if (tally.subagent_names.items.len > 0)
             tally.subagent_names.items.len
         else
@@ -2663,9 +2714,9 @@ fn workPhrase(scratch: std.mem.Allocator, tally: StoryTally, kind: WorkKind) ![]
         .tool_opens => if (tally.tool_opens_running == tally.tool_opens)
             (if (one) "loading a tool" else "loading tools")
         else if (one) "loaded a tool" else "loaded tools",
-        .skill_opens => if (tally.skill_opens_running == tally.skill_opens)
-            (if (one) "loading a skill" else "loading skills")
-        else if (one) "loaded a skill" else "loaded skills",
+        .skill_opens => if (tally.skill_opens_running > 0)
+            (if (one) "reading a skill" else "reading skills")
+        else if (one) "read a skill" else "read skills",
         .unknown_opens => if (one) "loading a skill or tool" else "loading skills or tools",
         .server_lists => if (tally.server_lists_running == tally.server_lists) "listing MCP tools" else "listed MCP tools",
         .toolbox_searches => "searched skills and tools",
@@ -2691,7 +2742,12 @@ fn subagentWorkPhrase(tally: StoryTally, one: bool) []const u8 {
         if (rows.messaging) return if (rows.messages == 1) "messaging a subagent" else "messaging subagents";
         return if (rows.messages == 1) "messaged a subagent" else "messaged subagents";
     }
-    if (tally.subagent_updates > 0) return if (one) "got a subagent update" else "got subagent updates";
+    if (tally.updates() > 0) {
+        // A group with both senders' updates names neither alone.
+        if (tally.monitor_updates == 0) return if (one) "got a subagent update" else "got subagent updates";
+        if (tally.subagent_updates == 0) return if (one) "got a monitor update" else "got monitor updates";
+        return "got updates";
+    }
     if (rows.onlyWaited()) {
         if (rows.waiting) return if (rows.waitedForOne()) "waiting for a subagent" else "waiting for subagents";
         return if (rows.waitedForOne()) "waited for a subagent" else "waited for subagents";
@@ -3281,6 +3337,8 @@ const StoryRowKind = enum {
     /// Every read of a file in the group, wherever it is: one row that names
     /// each file once.
     read,
+    /// Main skill files share a name list. Supporting files keep their paths.
+    skill,
     /// Every read of more of an earlier call's saved output in the group,
     /// wherever it is: one row that names each source once, by its short
     /// name.
@@ -3428,7 +3486,7 @@ const StoryRow = struct {
 /// or the page's URL after its host.
 fn storyRowName(identity: StoryIdentity) ?[]const u8 {
     return switch (identity.kind) {
-        .read, .more_output => identity.key,
+        .read, .skill, .more_output => identity.key,
         .search, .fetch => if (findByte(identity.key, 0)) |at| identity.key[at + 1 ..] else identity.key,
         .output_search => outputSearchQuery(identity.key),
         else => null,
@@ -3472,7 +3530,7 @@ fn storySearchTool(key: []const u8) []const u8 {
 /// so its text lists them.
 fn rowListsNames(row: *const StoryRow) bool {
     return switch (row.identity.kind) {
-        .read, .search, .more_output, .output_search, .fetch => row.names.items.len > 1,
+        .read, .skill, .search, .more_output, .output_search, .fetch => row.names.items.len > 1,
         else => false,
     };
 }
@@ -4639,6 +4697,32 @@ test "a group that searches the web, fetches two pages, and searches the saved r
         errdefer std.debug.print("{s}:\n{s}\n", .{ case.tool, text });
         try std.testing.expectEqualStrings(case.header, firstLineForTest(text));
         try std.testing.expect(std.mem.find(u8, text, "└ Searched web results for “\"url\":\"https://agentclientprotocol.com”") != null);
+    }
+}
+
+test "skill rows escape C1 in a folder name in compact view and Ctrl+O" {
+    const alloc = std.testing.allocator;
+    const folder = "café\u{0085}notes";
+    const shown = "café\\u{0085}notes";
+    inline for (.{
+        .{ "Loading skill ", "Reading skill ", null },
+        .{ "Loaded skill ", "Read skill ", .completed },
+    }) |case| {
+        const entry = TranscriptEntry{ .raw_bytes = .{ .id = 1, .bytes = "● " ++ case[0] ++ folder ++ "\n", .class = .tool_status } };
+        const detail = ToolDetailRecord{
+            .entry_id = 1,
+            .tool_name = @constCast("toolbox"),
+            .activity_kind = .read,
+            .arguments_json = @constCast("{\"open\":\"/skills/" ++ folder ++ "\"}"),
+            .toolbox_entry = .skill,
+            .outcome = case[2],
+        };
+        const compact = try groupTextForTest(alloc, &.{entry}, &.{detail});
+        defer alloc.free(compact);
+        const expanded = try formatExpandedChild(alloc, entry, &detail);
+        defer alloc.free(expanded);
+        try std.testing.expectEqualStrings("● " ++ case[1] ++ shown, firstLineForTest(compact));
+        try std.testing.expectEqualStrings("● " ++ case[1] ++ shown, expanded);
     }
 }
 
@@ -6279,6 +6363,7 @@ fn nameListRowText(scratch: std.mem.Allocator, row: *const StoryRow, cols: u16) 
     // call's own row does.
     const head = switch (kind) {
         .read => if (row.preparing > 0) "Preparing to read " else "Read ",
+        .skill => skillReadLabel(row.detail.?.outcome == null, row.names.items.len),
         .more_output => try std.mem.concat(scratch, u8, &.{ try savedReadVerb(scratch, row, "Read"), " ", more_output_marker }),
         .output_search => try outputSearchHead(scratch, try savedReadVerb(scratch, row, "Searched"), row.identity.key),
         .fetch => try std.mem.concat(scratch, u8, &.{ phraseVerb(try entryStatus(scratch, row.entry) orelse "") orelse "Fetched", " " }),
@@ -7128,7 +7213,9 @@ fn collectStoryRows(
         if (detail) |record| {
             const continued = if (preparing) try preparingRow(scratch, rows.items, entry, record, identity) else null;
             if (continued) |row| {
-                if (rechecksEndedCommand(scratch, row.detail, record)) {
+                // A bare toolbox call can become another name on the skill
+                // row. Leave it alone until the call names its action.
+                if (row.identity.kind == .skill or rechecksEndedCommand(scratch, row.detail, record)) {
                     try unshown.put(scratch, entry_id, {});
                     continue :calls;
                 }
@@ -7201,10 +7288,9 @@ fn collectStoryRows(
         try addCallNotices(scratch, target, detail);
         if (storyRowCallFailed(scratch, detail)) target.failures += 1;
         if (rechecksEndedCommand(scratch, target.detail, detail)) continue :calls;
-        // Completion order need not match model order. A later result adds
-        // its diff without replacing the status of an unfinished change.
-        const keep_edit = identity.kind == .edit and target.detail.?.outcome == null and detail.?.outcome != null;
-        if (!keep_edit) {
+        // A later call can finish first. Keep an unfinished change or skill read visible.
+        const keep_active = (identity.kind == .edit or identity.kind == .skill) and target.detail.?.outcome == null and detail.?.outcome != null;
+        if (!keep_active) {
             target.entry = entry;
             target.detail = detail;
             target.starts = try messageStarts(scratch, details, entry, detail);
@@ -7255,7 +7341,28 @@ fn collectStoryRows(
     return rows;
 }
 
+fn skillReadLabel(reading: bool, count: usize) []const u8 {
+    if (reading) return if (count == 1) "Reading skill " else "Reading skills ";
+    return if (count == 1) "Read skill " else "Read skills ";
+}
+
+/// The display name, not the location or path. Like a file name, it needs
+/// terminal escaping when drawn. It can arrive before the arguments are whole.
+fn skillReadName(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const ToolDetailRecord) !?[]const u8 {
+    if (!toolbox.isCall(record.tool_name) or record.activity_kind != .read) return null;
+    if (record.outcome) |outcome| if (outcome != .completed) return null;
+    const phrase = try entryStatus(scratch, entry) orelse return null;
+    if (withoutPrefix(phrase, "Reading skill ")) |name| {
+        if (std.mem.startsWith(u8, name, "resource ")) return null;
+        return name;
+    }
+    const name = withoutPrefix(phrase, "Loaded skill ") orelse withoutPrefix(phrase, "Loading skill ") orelse return null;
+    const args = toolboxArgs(scratch, record) orelse return null;
+    return if (toolboxEntry(record, args) == .skill) name else null;
+}
+
 fn liveIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*const ToolDetailRecord, details: []const ToolDetailRecord, sources: *const OutputSources) !StoryIdentity {
+    if (detail) |record| if (try skillReadName(scratch, entry, record)) |name| return .{ .kind = .skill, .key = name };
     var base = try storyIdentity(scratch, detail);
     if (detail) |record| if (isPendingRequest(record) and base.kind == .single) {
         if (std.mem.eql(u8, record.tool_name, "read_file")) base = .{ .kind = .read };
@@ -7304,6 +7411,7 @@ fn preparingRow(scratch: std.mem.Allocator, rows: []StoryRow, entry: TranscriptE
     if (storyHasArgs(record) and !std.mem.eql(u8, record.tool_name, "subagent")) return null;
     if (toolbox.isCall(record.tool_name) and std.mem.eql(u8, try entryStatus(scratch, entry) orelse "", tooling_presentation.pending_toolbox_label)) {
         const last = &rows[rows.len - 1];
+        for (rows) |*row| if (row.identity.kind == .skill) return row;
         if (last.identity.kind == .mcp) return last;
     }
     if (file_mutation_contract.isToolName(record.tool_name)) {
@@ -7403,7 +7511,7 @@ fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     switch (row.identity.kind) {
         // Reopened records share a row only when one comes right after the
         // other.
-        .read, .more_output, .search, .fetch, .edit, .subagent_wait, .reopened => return null,
+        .read, .skill, .more_output, .search, .fetch, .edit, .subagent_wait, .reopened => return null,
         // A command, read, search, or change whose arguments do not name
         // what it ran or touched may not be the same call, so it keeps its
         // own row, and so does any call with no usable arguments.
@@ -7560,7 +7668,7 @@ fn sessionRunRow(rows: []StoryRow, follow_up: *const ToolDetailRecord) ?*StoryRo
 fn sharesStoryRow(row: StoryIdentity, identity: StoryIdentity) bool {
     if (row.kind != identity.kind) return false;
     return switch (identity.kind) {
-        .read, .more_output, .reopened => true,
+        .read, .skill, .more_output, .reopened => true,
         .search => std.mem.eql(u8, storySearchTool(row.key), storySearchTool(identity.key)),
         .output_search => std.mem.eql(u8, outputSearchSource(row.key), outputSearchSource(identity.key)),
         .fetch => std.mem.eql(u8, fetchKeyHost(row.key), fetchKeyHost(identity.key)),
@@ -7597,6 +7705,7 @@ const StoryRowText = struct {
 /// calls share the row. A command that passed after failing says so, so the
 /// earlier failures stay in the story.
 fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: SummaryStyle, cols: u16) !StoryRowText {
+    if (row.identity.kind == .skill) return nameListRowText(scratch, row, cols);
     if (row.preparing > 0 and row.detail != null and row.detail.?.outcome == null) {
         return preparingRowText(scratch, row, style, cols);
     }
@@ -7777,7 +7886,7 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
         .fetch => try countNote(scratch, " · ", row.count, " calls"),
         .edit => try countNote(scratch, " · ", row.count, if (row.writes == 0) " edits" else if (row.writes == row.count) " writes" else " changes"),
         // A row of reopened records says how many it holds in its phrase.
-        .single, .subagent, .subagent_wait, .commands, .reopened => "",
+        .single, .skill, .subagent, .subagent_wait, .commands, .reopened => "",
     };
     const failed_note = if (row.failed_changes > 0) try countNote(scratch, " · ", row.failed_changes, " failed") else "";
     const tail = if (search_text) |search| try std.mem.concat(scratch, u8, &.{ search.sites, suffix }) else try std.mem.concat(scratch, u8, &.{ suffix, failed_note });
@@ -8081,8 +8190,8 @@ const tracked_paths_output_for_test =
 ;
 
 test "a list heading keeps whole a sequence before its colon that ends in a tab" {
-    // From #4805's review: the heading's spaces were trimmed byte by byte,
-    // which took the tab off `ESC` and a tab and left the words inside the
+    // The heading's spaces are trimmed outside sequences, so the trim never
+    // takes the tab off `ESC` and a tab and leaves the words inside the
     // sequence.
     const words = verdictLine("Missing\x1b\t:\na.zig\nb.zig", &.{}).?;
     try std.testing.expectEqualStrings("Missing\x1b\t", words);
@@ -10876,7 +10985,10 @@ pub fn formatExpandedChild(
     // Expanded rows carry no ambient text style, so tokens highlight over the
     // terminal default foreground.
     const search = if (detail) |record| try webSearchCall(scratch, record) else null;
-    const display_phrase = if (reopened) |call|
+    const skill = if (detail) |record| try skillReadName(scratch, entry, record) else null;
+    const display_phrase = if (skill) |name|
+        try scratch.print("{s}{f}", .{ skillReadLabel(detail.?.outcome == null, 1), text_utils.terminalSafe(name) })
+    else if (reopened) |call|
         call.phrase
     else if (search) |call|
         (try webSearchRowText(scratch, call, .lone)).phrase
@@ -12908,9 +13020,9 @@ test "clipSummary clips styled text by visible width and closes open SGR" {
 }
 
 test "clipSummary keeps the style ends right before its cut" {
-    // From #5108's deep review: the cut took every sequence off the end of
-    // the text before it, so a 22, a 23, or a 39 that ended a style there
-    // was lost, and the marker drew bold, italic, or in the text's color.
+    // The cut keeps the sequences right before it, so a 22, a 23, or a 39
+    // that ends a style there still ends it, and the marker never draws bold,
+    // italic, or in the text's color.
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, plain: bool };
     for ([_]Case{
@@ -12920,7 +13032,7 @@ test "clipSummary keeps the style ends right before its cut" {
         .{ .text = "\x1b[1mabcde\x1b[4m\u{0301}\x1b[22;24mfghij", .plain = true },
         // A cut inside a styled run still draws the marker in its style.
         .{ .text = "\x1b[1mabcdefghij\x1b[22m", .plain = false },
-        // From #5168's deep review (FXC-3631): each style a cell draws, and a
+        // Each style a cell draws, and a
         // link, ends before the marker too, and an opener for the text the
         // cut leaves out, right before the end, stays out with that text.
         .{ .text = "\x1b[2mabcde\x1b[22mfghij", .plain = true },
@@ -12931,7 +13043,7 @@ test "clipSummary keeps the style ends right before its cut" {
         .{ .text = "\x1b]8;;file:///x\x1b\\abcde\x1b]8;;\x1b\\fghij", .plain = true },
         .{ .text = "\x1b[1mabcde\x1b[38;5;75m\x1b[22mfghij", .plain = true },
         .{ .text = "\x1b[2;4;7;9;48;5;1mabcde\x1b]8;;file:///x\x1b\\\x1b[0mfghij\x1b]8;;\x1b\\", .plain = true },
-        // From #5258's deep review (FXC-3631): a line break or a tab moves
+        // A line break or a tab moves
         // the cursor as a character does, so the end after it is for the
         // text after it, and the marker keeps the style.
         .{ .text = "\x1b[1mabcde\x1b[4m\n\x1b[22mfghij", .plain = false },
@@ -12952,9 +13064,9 @@ test "clipSummary keeps the style ends right before its cut" {
 }
 
 test "clipSummary keeps no style end of its text when its cut draws nothing" {
-    // From #5168's deep review (FXC-3631): with no column drawn, the text
-    // opened no style for the reset to end, so it ended the row's own style,
-    // and the marker drew outside it.
+    // With no column drawn, the text
+    // opens no style for the reset to end, so a reset would end the row's own
+    // style, and the marker would draw outside it.
     const alloc = std.testing.allocator;
     const clipped = try clipSummary(alloc, "\x1b[0m\u{6f22}ab", 2);
     defer alloc.free(clipped);
@@ -14031,15 +14143,6 @@ fn withoutSpacesForTest(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
         if (byte != ' ') try out.append(alloc, byte);
     }
     return out.toOwnedSlice(alloc);
-}
-
-fn lastContentCellForTest(grid: *const vt_emulator.Grid, row: u16) vt_emulator.Cell {
-    var col = grid.cols;
-    while (col > 1) : (col -= 1) {
-        const cell = grid.cellAt(row, col).?;
-        if (cell.width > 0 and cell.codepoint != ' ') return cell;
-    }
-    return grid.cellAt(row, 1).?;
 }
 
 test "Ctrl+O tool lines wrap under the detail indent and keep command styling" {
@@ -17221,6 +17324,71 @@ fn reportDetailForTest(entry_id: u32) ToolDetailRecord {
     return report;
 }
 
+fn monitorEventDetailForTest(entry_id: u32) ToolDetailRecord {
+    var event = reportDetailForTest(entry_id);
+    event.from_monitor = true;
+    return event;
+}
+
+test "a monitor's messages read as monitor updates, never as subagent updates, live and resumed" {
+    const alloc = std.testing.allocator;
+    // Two of a monitor's messages in a row share a group.
+    {
+        const entries = [_]TranscriptEntry{
+            waitChainEntryForTest(1, "from PR 6971 CI · check 1: pending"),
+            waitChainEntryForTest(2, "from PR 6971 CI · check 2: passed"),
+        };
+        const details = [_]ToolDetailRecord{ monitorEventDetailForTest(1), monitorEventDetailForTest(2) };
+        try expectLiveAndResumedRowsForTest(
+            alloc,
+            &entries,
+            &details,
+            "● Got monitor updates\n" ++
+                "├ Message from PR 6971 CI\n" ++
+                "└ Message from PR 6971 CI",
+        );
+    }
+    // One alone keeps its own row, as a subagent's does.
+    {
+        const entries = [_]TranscriptEntry{waitChainEntryForTest(1, "from PR 6971 CI · check 2: passed")};
+        const details = [_]ToolDetailRecord{monitorEventDetailForTest(1)};
+        try expectLiveAndResumedRowsForTest(alloc, &entries, &details, "● Message from PR 6971 CI");
+    }
+    // A subagent's report beside a monitor's message: the header names
+    // neither sender alone.
+    {
+        const entries = [_]TranscriptEntry{
+            waitChainEntryForTest(1, "reviewer completed · Reviewed."),
+            waitChainEntryForTest(2, "from PR 6971 CI · check 2: passed"),
+        };
+        const details = [_]ToolDetailRecord{ reportDetailForTest(1), monitorEventDetailForTest(2) };
+        try expectLiveAndResumedRowsForTest(
+            alloc,
+            &entries,
+            &details,
+            "● Got updates\n" ++
+                "├ reviewer finished\n" ++
+                "└ Message from PR 6971 CI",
+        );
+    }
+    // Subagents' updates alone keep their words.
+    {
+        const entries = [_]TranscriptEntry{
+            waitChainEntryForTest(1, "reviewer completed · Reviewed."),
+            waitChainEntryForTest(2, "from tester · 24 tests passed."),
+        };
+        const details = [_]ToolDetailRecord{ reportDetailForTest(1), reportDetailForTest(2) };
+        try expectLiveAndResumedRowsForTest(
+            alloc,
+            &entries,
+            &details,
+            "● Got subagent updates\n" ++
+                "├ reviewer finished\n" ++
+                "└ Message from tester",
+        );
+    }
+}
+
 test "waits and the messages they took read as one row that counts the messages" {
     const alloc = std.testing.allocator;
     const wait = "{\"action\":\"wait\"}";
@@ -20112,8 +20280,8 @@ test "B1879 U3: checkStoryRows structured batch close agents arm produces bounde
     try checkStoryRows(&unwrapped_plain);
 }
 
-// FXC-4328: the expanded overrides' wrap took no checkpoint, so a pending key
-// waited for a long row or for many empty lines (R2.1).
+// The expanded overrides' wrap takes checkpoints, so a pending key never
+// waits for a long row or for many empty lines (R2.1).
 test "a pending key stops the expanded overrides while they wrap a long row or many empty lines" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -20139,7 +20307,7 @@ test "a pending key stops the expanded overrides while they wrap a long row or m
         var probe = Probe{};
         var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
         // A build that does not stop frees its projection before the check,
-        // so the check reads no freed memory (FXC-4617).
+        // so the check reads no freed memory.
         const stopped: anyerror!void = if (materializeExpandedRelationshipsRangeInterruptible(alloc, &relationships, 0, 80, &checkpoint)) |projection| blk: {
             var owned = projection;
             owned.deinit(alloc);

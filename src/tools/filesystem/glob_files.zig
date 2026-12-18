@@ -495,7 +495,7 @@ test "glob_files decodes invalid argument shapes as failures" {
     try expectDecodeFailure("{\"pattern\":\"*.zig\",\"mode\":true}", "glob_files field \"mode\" must be a string");
 }
 
-test "FXC-4866: glob_files names a field it does not take and a wrong pattern in one refusal" {
+test "glob_files names a field it does not take and a wrong pattern in one refusal" {
     const fields_note = "; its fields are pattern, path, mode";
     try expectDecodeFailure("{\"glob\":\"*.py\"}", "glob_files has no field \"glob\"; requires string field \"pattern\"" ++ fields_note);
     try expectDecodeFailure("{\"pattern\":[\"*.py\"],\"head_limit\":1}", "glob_files has no field \"head_limit\"; field \"pattern\" must be a string" ++ fields_note);

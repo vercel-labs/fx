@@ -1745,7 +1745,7 @@ test "the fx command word quotes a path a shell would split, and keeps a plain p
     try testing.expect(std.mem.find(u8, proj_msg, "`'/Users/example/My Tools/fx' config set " ++ project_setting_key ++ " <name>`") != null);
 }
 
-test "FXC-2596: config_invalid refusal encodes the diagnostic for the model and escapes control bytes for display" {
+test "config_invalid refusal encodes the diagnostic for the model and escapes control bytes for display" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1761,7 +1761,7 @@ test "FXC-2596: config_invalid refusal encodes the diagnostic for the model and 
     );
 }
 
-test "FXC-2596: project_not_found refusal encodes the project and team for the model and escapes them for display" {
+test "project_not_found refusal encodes the project and team for the model and escapes them for display" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1778,7 +1778,7 @@ test "FXC-2596: project_not_found refusal encodes the project and team for the m
     try testing.expect(std.mem.findScalar(u8, display, 0x1b) == null);
 }
 
-test "FXC-2596: no-team refusal encodes the setting and listed slugs for the model and escapes them for display" {
+test "no-team refusal encodes the setting and listed slugs for the model and escapes them for display" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1792,7 +1792,7 @@ test "FXC-2596: no-team refusal encodes the setting and listed slugs for the mod
     try testing.expect(std.mem.find(u8, display, "Available teams: a\\x07\".") != null);
 }
 
-test "FXC-2596: workspace and settings refusals encode the outside values for the model and escape them for display" {
+test "workspace and settings refusals encode the outside values for the model and escape them for display" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1818,7 +1818,7 @@ test "FXC-2596: workspace and settings refusals encode the outside values for th
     );
 }
 
-test "FXC-2596: a refusal whose outside values are plain has no display text" {
+test "a refusal whose outside values are plain has no display text" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1827,7 +1827,7 @@ test "FXC-2596: a refusal whose outside values are plain has no display text" {
     try testing.expect(texts.display == null);
 }
 
-test "FXC-2596: refusal model texts keep invalid UTF-8 and C1 controls as visible escapes, as main wrote them" {
+test "refusal model texts keep invalid UTF-8 and C1 controls as visible escapes, as main wrote them" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

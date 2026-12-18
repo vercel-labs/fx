@@ -129,8 +129,8 @@ pub const Size = struct {
     /// conversation, the part compaction can shrink, fills the set share of
     /// the room the fixed part leaves, which is `compact_at_tokens`' share of
     /// the usable input. Measuring the whole request against it would compact
-    /// at every turn once the instructions and tools fill most of the room
-    /// (FXC-1376). Without a measured fixed part, the whole request counts.
+    /// at every turn once the instructions and tools fill most of the room.
+    /// Without a measured fixed part, the whole request counts.
     pub fn due(self: Size) bool {
         const at = self.compact_at_tokens orelse return false;
         const request = self.request_tokens orelse return false;
@@ -517,7 +517,7 @@ test "automatic compaction starts at the configured share of usable input" {
 }
 
 test "automatic compaction starts when the conversation fills the set share of the room the fixed part leaves" {
-    // 7,600 usable at 80%, 5,850 of it instructions and tools (FXC-1376): the
+    // 7,600 usable at 80%, 5,850 of it instructions and tools: the
     // conversation may grow to 1,400 tokens, 80% of the 1,750 left, before
     // compaction starts, though the request passes 80% of the whole room at
     // a conversation of 230. Compacting sooner cannot free room it needs.

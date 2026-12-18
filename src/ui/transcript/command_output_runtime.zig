@@ -233,15 +233,6 @@ pub fn commandOutputLineRetainedBytes(text_bytes: usize) usize {
         command_output_source_id_descriptor_bytes;
 }
 
-pub fn commandOutputAdmissionBytes(raw: []const u8) usize {
-    var decoder: command_output_content.Decoder = .{};
-    var sink: CommandOutputAdmissionSink = .{};
-    if (raw.len > 0) sink.beginRecord() catch return std.math.maxInt(usize);
-    decoder.append(raw, &sink) catch return std.math.maxInt(usize);
-    return sink.text_bytes +|
-        sink.record_count *| commandOutputLineRetainedBytes(0);
-}
-
 const CommandOutputAdmissionSink = struct {
     text_bytes: usize = 0,
     current_record_bytes: usize = 0,
@@ -2015,7 +2006,7 @@ pub fn sameLifecycleId(
 ) bool {
     if (lhs) |left| {
         const right = rhs orelse return false;
-        return left.turn_id == right.turn_id and std.mem.eql(u8, left.call_id, right.call_id);
+        return left.eql(right);
     }
     return rhs == null;
 }
@@ -2027,6 +2018,7 @@ fn dupeLifecycleId(
     const id = lifecycle_id orelse return null;
     return .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     };
 }
@@ -2595,8 +2587,6 @@ fn foldedHint(alloc: Allocator, hidden_records: usize, cols: u16) ![]u8 {
     );
 }
 
-// FXC-4076: a print that failed after the first left the hints printed
-// before it unfreed.
 test "foldedHint frees the hints it printed when a later print fails" {
     const Fold = struct {
         fn hintAndFree(alloc: Allocator, hidden_records: usize, cols: u16) !void {
@@ -2813,9 +2803,9 @@ test "compact command output stays bounded at one and two columns" {
     }
 }
 
-// From FXC-4034's profile: the projection wrapped each line twice, once to
-// count its rows and once to draw them, and a line that ends no row, such as
-// a long run of tabs, costs a whole wrap each time.
+// The projection wraps each line once for both its row count and its rows:
+// a line that ends no row, such as a long run of tabs, costs a whole wrap
+// each time.
 test "compact command output wraps each line once" {
     const alloc = std.testing.allocator;
     const text_utils = @import("../../core/shared/text_utils.zig");
@@ -2906,9 +2896,6 @@ test "compact zero width prefix matches the first five full rows" {
     );
 }
 
-// From #5422's deep review (FXC-3814): at 1 and 3 columns the compact rows of
-// a wide character with a long run of marks showed `?` and then a line of
-// more output that was not there, and left out the text after the marks.
 test "compact command output draws the full rows of a ? that drops its marks" {
     const alloc = std.testing.allocator;
     const marks = @import("../../core/shared/text_utils.zig").repeat("\u{301}", 1024);
@@ -2935,10 +2922,6 @@ test "compact command output draws the full rows of a ? that drops its marks" {
     };
 }
 
-// From #5723's deep review (FXC-4042): the decoder let an unfinished escape's
-// C1 control in UTF-8 through, and Ctrl+O's full detail wrote it to the
-// terminal, where VTE, Konsole and Alacritty act on it. Both views draw it as
-// the text `\u{00NN}`.
 test "full detail and compact views draw an unfinished escape's C1 control as text" {
     const alloc = std.testing.allocator;
     const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -3422,8 +3405,8 @@ test "a block's change notes its first kept entry when the notebook dropped the 
 }
 
 test "a command output entry's sync that fails an allocation leaves its class, its bytes, and the dirty floor as they were" {
-    // #6413's deep review: the sync set the entry's class and noted it as
-    // changed before the copy that can fail.
+    // The sync sets the entry's class and notes it as changed only after the
+    // copy that can fail.
     const alloc = testing_allocator.no_resize;
     var shell: struct {
         notebook: struct {
@@ -3675,36 +3658,36 @@ fn discardStderrRecord(runtime: *FloorTestRuntime, alloc: Allocator) !void {
 }
 
 test "a finished block's trim with no line past the compact rows leaves the dirty floor as it was" {
-    // #6466's deep review: the trim noted the block before its early return.
+    // The trim notes the block only after its early return.
     try expectWriteNotesOnlyChanges(finishThreeLines, trimFinishedBlock);
 }
 
 test "a finished block's trim that fails an allocation leaves the dirty floor as it was" {
-    // #6466's deep review: the trim noted the block before the allocations
+    // The trim notes the block only after the allocations
     // that can fail.
     try expectWriteNotesOnlyChanges(finishEightLines, trimFinishedBlock);
 }
 
 test "a retained line's trim that fails an allocation leaves the dirty floor as it was" {
-    // #6466's deep review: the trim noted the block before the allocations
+    // The trim notes the block only after the allocations
     // that can fail.
     try expectWriteNotesOnlyChanges(writeThreeLines, trimFirstRetainedLine);
 }
 
 test "a block's seal that fails an allocation leaves the dirty floor as it was" {
-    // #6466's deep review: the seal noted the block before the allocation
+    // The seal notes the block only after the allocation
     // that can fail.
     try expectWriteNotesOnlyChanges(writeThreeLines, sealFirstBlock);
 }
 
 test "a discard of a stream with no open record leaves the dirty floor as it was" {
-    // #6466's deep review: the discard noted the block before its early
+    // The discard notes the block only after its early
     // returns.
     try expectWriteNotesOnlyChanges(writeThreeLines, discardStderrRecord);
 }
 
 test "a discard of an open record with text leaves the dirty floor as it was" {
-    // #6466's deep review: the discard noted the block before its early
+    // The discard notes the block only after its early
     // returns.
     try expectWriteNotesOnlyChanges(writeLineAndPart, discardStdoutRecord);
 }
@@ -3738,32 +3721,30 @@ fn writeDroppedFragment(runtime: *FloorTestRuntime, alloc: Allocator) !void {
 }
 
 test "a seal of a block sealed before leaves the dirty floor as it was" {
-    // #6578's deep review: the seal noted the block when it had nothing
-    // left to move.
+    // The seal notes nothing when the block has nothing left to move.
     try expectWriteNotesOnlyChanges(finishThreeLines, sealFirstBlock);
 }
 
 test "a finish of a block with no open record leaves the dirty floor as it was" {
-    // #6578's deep review: the finish noted the block before its decoders'
-    // finish and again after each stream, whether or not either changed it.
+    // The finish notes the block only when its decoders' finish or a stream
+    // changes it.
     try expectWriteNotesOnlyChanges(writeThreeLines, finishFirstBlock);
 }
 
 test "a decoded write that fails an allocation before it changes the block leaves the dirty floor as it was" {
-    // #6578's deep review: the write with no undo noted the block before the
-    // sink's first allocation.
+    // The write with no undo notes the block only after the sink's first
+    // allocation.
     try expectWriteNotesOnlyChanges(writeLineAndPart, writePartWithNoUndo);
 }
 
 test "a fragment of a dropped line that already shows leaves the dirty floor as it was" {
-    // #6578's deep review: the fragment noted the block when its record
-    // already showed.
+    // The fragment notes nothing when its record already shows.
     try expectWriteNotesOnlyChanges(writeVisibleDroppedFragment, writeDroppedFragment);
 }
 
 test "a finish of a block whose streams finished already leaves the dirty floor as it was" {
-    // #6571's deep review: the finish noted the block before it knew that a
-    // stream had anything to finish.
+    // The finish notes the block only once it knows that a stream has
+    // anything to finish.
     try expectWriteNotesOnlyChanges(finishThreeLines, finishFirstBlock);
 }
 

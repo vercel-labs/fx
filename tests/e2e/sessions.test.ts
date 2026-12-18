@@ -385,7 +385,7 @@ function expectTurnCaptures(fixture: Fixture, id: string, head: string, turns: n
   expect(fixtureGit(fixture, ["ls-tree", "--name-only", end.tree], store).split("\n")).not.toContain(".env");
 }
 
-test("fx ask records the repository at each turn's start and end only with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask records the repository at each turn's start and end only with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-");
   fixtureGit(fixture, ["init", "-q", "-b", "main"]);
   writeFileSync(join(fixture.workspace, "a.txt"), "one\n");
@@ -470,7 +470,7 @@ test("fx ask ignores experimental.workspace_capture in a project's .fx.json", as
   }
 }, TIMEOUT);
 
-test("fx ask captures another repository a tool writes in before the write, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask captures another repository a tool writes in before the write, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-reach-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -524,7 +524,7 @@ test("fx ask captures another repository a tool writes in before the write, with
   }
 }, TIMEOUT);
 
-test("fx ask sends the turn's request while its start capture runs, and saves that capture before the tool writes, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask sends the turn's request while its start capture runs, and saves that capture before the tool writes, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-beside-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -565,7 +565,7 @@ test("fx ask sends the turn's request while its start capture runs, and saves th
   }
 }, TIMEOUT);
 
-test("fx started by runFx or spawnAsk ignores a start capture hold left in the developer's environment, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx started by runFx or spawnAsk ignores a start capture hold left in the developer's environment, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-inherited-hold-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -606,7 +606,7 @@ test("fx started by runFx or spawnAsk ignores a start capture hold left in the d
   }
 }, TIMEOUT);
 
-test("fx ask killed while its start capture is held keeps the prompt, and the resumed turn records its own captures, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask killed while its start capture is held keeps the prompt, and the resumed turn records its own captures, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-kill-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -651,7 +651,7 @@ test("fx ask killed while its start capture is held keeps the prompt, and the re
   }
 }, TIMEOUT);
 
-test("fx ask finishes and leaves a FIFO alone when one sits at its start capture's hold marker, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask finishes and leaves a FIFO alone when one sits at its start capture's hold marker, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-fifo-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -679,7 +679,7 @@ test("fx ask finishes and leaves a FIFO alone when one sits at its start capture
   }
 }, TIMEOUT * 2);
 
-test("fx ask never captures a repository at the home folder that a tool writes in, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask never captures a repository at the home folder that a tool writes in, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-home-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -722,7 +722,7 @@ test("fx ask never captures a repository at the home folder that a tool writes i
   }
 }, TIMEOUT);
 
-test("fx ask never captures a home folder kept as a repository when the session works inside it, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask never captures a home folder kept as a repository when the session works inside it, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-private-");
   enableWorkspaceCapture(fixture);
   // The home folder kept as a dotfiles repository, with a secret beside the
@@ -768,7 +768,7 @@ test("fx ask never captures a home folder kept as a repository when the session 
   }
 }, TIMEOUT);
 
-test("fx ask leaves fx's profile folder out of a captured repository that holds it, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask leaves fx's profile folder out of a captured repository that holds it, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-profile-");
   const head = makeCaptureRepository(fixture);
   // fx's folder, `$FX_HOME`, inside the captured repository, holding the
@@ -813,7 +813,7 @@ test("fx ask leaves fx's profile folder out of a captured repository that holds 
   }
 }, TIMEOUT);
 
-test("fx ask records a budget refusal and writes nothing while the captures folder is over its budget", async () => {
+test("[dev-experiment:workspace_capture] fx ask records a budget refusal and writes nothing while the captures folder is over its budget", async () => {
   const fixture = createFixture("fx-v2-capture-budget-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -4372,7 +4372,7 @@ for (const [label, key] of [["n", "n"], ["Esc", "Escape"]] as const) {
 
 // `/fork`'s question is a decision. A paste that starts over it and stalls
 // stays open until its end marker, and an Esc byte it sends may be its own, so
-// that Esc only closes the question and never forks (vercel-labs/fx/181).
+// that Esc only closes the question and never forks.
 test.skipIf(!tmuxAvailable())("an Esc while a paste over /fork's question is open closes the question and makes no fork", async () => {
   const { fixture, gateway, app, source } = await startChatWithSubagents("fx-v2-app-fork-paste-esc-");
   let open: { session: TmuxSession; stderrPath: string } | undefined = app;
@@ -4735,7 +4735,7 @@ function acpPrompt(text: string) {
   return { prompt: [{ type: "text", text }] };
 }
 
-test.skipIf(!tmuxAvailable())("the app records the repository at each turn's start and end with experimental.workspace_capture", async () => {
+test.skipIf(!tmuxAvailable())("[dev-experiment:workspace_capture] the app records the repository at each turn's start and end with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-app-capture-");
   const head = makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -4765,7 +4765,7 @@ test.skipIf(!tmuxAvailable())("the app records the repository at each turn's sta
   }
 }, TIMEOUT * 2);
 
-test.skipIf(!tmuxAvailable())("the app keeps a turn's start capture when a follow-up is sent while it runs, with experimental.workspace_capture", async () => {
+test.skipIf(!tmuxAvailable())("[dev-experiment:workspace_capture] the app keeps a turn's start capture when a follow-up is sent while it runs, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-app-capture-follow-up-");
   makeCaptureRepository(fixture);
   // Enough untracked files that the first capture takes a while.
@@ -4821,7 +4821,7 @@ test.skipIf(!tmuxAvailable())("the app keeps a turn's start capture when a follo
   }
 }, TIMEOUT * 4);
 
-test.skipIf(!tmuxAvailable())("the app gives each turn only its own workspace_capture items when two prompts end while the first answer is still drawn", async () => {
+test.skipIf(!tmuxAvailable())("[dev-experiment:workspace_capture] the app gives each turn only its own workspace_capture items when two prompts end while the first answer is still drawn", async () => {
   const fixture = createFixture("fx-v2-app-capture-steer-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -4892,7 +4892,7 @@ test.skipIf(!tmuxAvailable())("the app gives each turn only its own workspace_ca
   }
 }, TIMEOUT * 4);
 
-test.skipIf(!tmuxAvailable())("/fork gives the fork the source's workspace_capture refs without waiting for them", async () => {
+test.skipIf(!tmuxAvailable())("[dev-experiment:workspace_capture] /fork gives the fork the source's workspace_capture refs without waiting for them", async () => {
   const fixture = createFixture("fx-v2-app-capture-fork-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -4937,7 +4937,7 @@ test.skipIf(!tmuxAvailable())("/fork gives the fork the source's workspace_captu
   }
 }, TIMEOUT * 2);
 
-test("ACP records the repository at each turn's start and end with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] ACP records the repository at each turn's start and end with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-acp-capture-");
   const head = makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -5692,8 +5692,8 @@ test("holdChildAnswerInOrder holds each answer for main's save, and names a miss
   }
 });
 
-// FXC-4299: a failed wait answered 500, which fx sends again, so a run whose
-// hold failed waited out runFx's whole bound before the test could name the
+// A failed wait answers 500, which fx sends again, so a run whose hold
+// failed would wait out runFx's whole bound before the test could name the
 // failed wait.
 test("a failed holdChildAnswerInOrder wait ends the fx ask run at once, with one request of the child's", async () => {
   const fixture = createFixture("fx-v2-hold-failed-");
@@ -6510,7 +6510,7 @@ function expectChildCaptures(fixture: Fixture, parentId: string, head: string) {
   expectWholeLog(fixture, childId);
 }
 
-test("fx ask records a subagent's repository in its own session with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask records a subagent's repository in its own session with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-subagent-capture-");
   const head = makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -6531,7 +6531,7 @@ test("fx ask records a subagent's repository in its own session with experimenta
   }
 }, TIMEOUT * 2);
 
-test.skipIf(!tmuxAvailable())("the app records a subagent's repository in its own session with experimental.workspace_capture", async () => {
+test.skipIf(!tmuxAvailable())("[dev-experiment:workspace_capture] the app records a subagent's repository in its own session with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-app-subagent-capture-");
   const head = makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -6557,7 +6557,7 @@ test.skipIf(!tmuxAvailable())("the app records a subagent's repository in its ow
   }
 }, TIMEOUT * 3);
 
-test("ACP records a subagent's repository in its own session with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] ACP records a subagent's repository in its own session with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-acp-subagent-capture-");
   const head = makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -7652,7 +7652,7 @@ function shellOutput(bodies: string[], call: string): string | undefined {
   return undefined;
 }
 
-test("fx session current reads the session a command of fx's agent runs in, and outside fx says there is none", async () => {
+test("[dev-experiment:child_cooperation] fx session current reads the session a command of fx's agent runs in, and outside fx says there is none", async () => {
   const fixture = createFixture("fx-v2-current-");
   enableChildCooperation(fixture);
   // Main's command and then its subagent's each read their own session.
@@ -7719,7 +7719,7 @@ test("fx session current reads the session a command of fx's agent runs in, and 
 test("in auto mode fx session current runs with no safety review, and fx session last still gets one", async () => {
   // With experimental.child_cooperation off, `current` is a session id like
   // any other, so the read gets the review that `fx session last` gets.
-  for (const experiment of [true, false]) {
+  for (const experiment of process.env.FX_E2E_BUILD_CHANNEL === "dev" ? [true, false] : [false]) {
     const fixture = createFixture("fx-v2-current-auto-");
     if (experiment) enableChildCooperation(fixture);
     const run = (call: string, command: string) => fakeGatewayToolCall(call, "shell", { request: { action: "run", command } });

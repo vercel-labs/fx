@@ -425,10 +425,9 @@ class PgsoPipelineTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary_directory.cleanup()
 
-    # The deep review of #4965: Path.glob gave no profiles for a profile
-    # folder it could not list. In verify_candidate that let
-    # reject_profile_outputs pass without seeing a profile the candidate
-    # wrote.
+    # Path.glob gives no profiles for a profile folder it cannot list. In
+    # verify_candidate that would let reject_profile_outputs pass without
+    # seeing a profile the candidate wrote.
 
     def profile_run(self, folder: pathlib.Path, name: str, *, write: bool, lock_after: bool = False):
         """A fake run_checked: the `help` run, or any run but `--version`,
@@ -665,8 +664,8 @@ else:
         return mock.patch.object(pipeline, "move_file", move)
 
     def test_emitted_bitcode_leaves_no_staged_file_after_an_interrupt(self) -> None:
-        # The deep review of #5035: kept.staged and bitcode.staged stayed
-        # after an error or Ctrl+C between the write and the move.
+        # kept.staged and bitcode.staged do not stay after an error or Ctrl+C
+        # between the write and the move.
         actions = self.root / "emit-interrupt"
         toolchain = dataclasses.replace(
             self.toolchain,
@@ -690,9 +689,9 @@ else:
                 self.assertEqual([], staged())
 
     def test_emitted_bitcode_reports_a_left_kept_copy_once(self) -> None:
-        # The deep review of #5043, FOLLOW-UP 4: copy_file already ends its
-        # error with "; the partial copy ... could not be removed", and
-        # remove_left_file added a second note for the same file.
+        # copy_file already ends its error with "; the partial copy ... could
+        # not be removed", so remove_left_file adds no second note for the
+        # same file.
         from scripts.pgso import pipeline
         from scripts.pgso.tests.test_unreadable_paths import full_disk
 
@@ -912,8 +911,8 @@ print('{}')""",
         self.assertEqual(2, len(compiles))
 
     def test_the_kept_unoptimized_bitcode_copies_name_their_side(self) -> None:
-        # The deep review of #4931, FOLLOW-UP 2: both copies of the kept
-        # module used shutil.copyfile, which raised raw.
+        # A failed copy of the kept module names its side, not a raw
+        # shutil.copyfile error.
         import re
 
         from scripts.pgso.tests.test_unreadable_paths import full_disk, mode_holds, refused_open
@@ -956,9 +955,9 @@ print('{}')""",
         self.assertEqual(digest, emit_bitcode(toolchain, self.spec, self.paths, expected_sha256=digest))
 
     def test_a_kept_unoptimized_bitcode_that_cannot_be_checked_is_not_skipped(self) -> None:
-        # The deep review of #4954: the bare kept.is_file() raised a raw
-        # PermissionError on Python 3.12 and 3.13, and on 3.14 it was False,
-        # so the module compiled again with no word.
+        # A bare kept.is_file() raises a raw PermissionError on Python 3.12
+        # and 3.13, and on 3.14 it is False, so the module would compile
+        # again with no word.
         import os
 
         from scripts.pgso.tests.test_unreadable_paths import denied, mode_holds, unsearchable_on_3_14
@@ -1531,7 +1530,7 @@ print('{{}}')""",
             self.assertNotIn(flag, benchmark_object)
             self.assertIn(flag, measured_benchmark_object)
 
-    def test_candidate_object_and_signing_contract(self) -> None:
+    def candidate_tools(self):
         actions = self.root / "candidate-actions.txt"
         runtime = self.root / "libcompiler_rt.a"
         runtime.write_bytes(b"compiler runtime")
@@ -1620,7 +1619,10 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
             codesign=codesign,
         )
         self.paths.profile_use_bitcode.write_bytes(b'profile-use bitcode')
+        return toolchain, actions, runtime
 
+    def test_candidate_object_and_signing_contract(self) -> None:
+        toolchain, actions, runtime = self.candidate_tools()
         link_candidate(
             toolchain,
             self.paths,
@@ -1673,6 +1675,46 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
             sha256_file(runtime),
             (self.paths.logs / "candidate-layout.json").read_text(),
         )
+
+    def test_temporal_link_retries_only_misordering_and_checks_the_second_map(self) -> None:
+        toolchain, actions, _ = self.candidate_tools()
+        self.paths.profile_use_object.write_bytes(b"object")
+        self.paths.profile_use_ir.write_text("")
+        obj = self.paths.profile_use_object
+        header = f"# Object files:\n[ 1] {obj}\n# Sections:\n0x1000 0x10 __TEXT __text\n# Symbols:\n"
+        correct = header + "0x1000 0x8 [ 1] _alpha\n0x1008 0x8 [ 1] _beta\n"
+        reversed_order = header + "0x1000 0x8 [ 1] _beta\n0x1008 0x8 [ 1] _alpha\n"
+        link_map = self.paths.logs / "candidate-link.map"
+        first, second = reversed_order, correct
+
+        def run(argv, **kwargs):
+            result = runner.run_checked(argv, **kwargs)
+            if argv[0] == str(toolchain.tools.apple_ld):
+                link_map.write_text(first if "-deduplicate" in argv else second)
+            return result
+
+        with mock.patch.object(macos, "run_checked", side_effect=run), mock.patch.object(
+            macos, "order_outlined_ir_helpers", return_value=(("_alpha", "_beta"), {}),
+        ):
+            macos._link_temporal_candidate(toolchain, self.paths)
+            links = [s for s in actions.read_text().splitlines() if s.startswith("link ")]
+            self.assertEqual(2, len(links))
+            self.assertIn(" -deduplicate ", links[0])
+            self.assertEqual(links[0].replace(" -deduplicate ", " -no_deduplicate "), links[1])
+            layout = json.loads((self.paths.logs / "candidate-layout.json").read_text())
+            self.assertFalse(layout["deduplicate"])
+            self.assertIn("temporal function order", layout["deduplication_fallback"])
+            self.assertEqual(sha256_file(link_map), layout["link_map_sha256"])
+            self.assertEqual(16, layout["ordered_bytes"])
+            self.assertEqual(reversed_order, (self.paths.logs / "candidate-link-deduplicated.map").read_text())
+
+            second = reversed_order
+            with self.assertRaisesRegex(PgsoError, "temporal function order"):
+                macos._link_temporal_candidate(toolchain, self.paths)
+            first, second = "broken map", correct
+            with self.assertRaisesRegex(PgsoError, "incomplete candidate linker map"):
+                macos._link_temporal_candidate(toolchain, self.paths)
+            self.assertEqual(5, sum(line.startswith("link ") for line in actions.read_text().splitlines()))
 
     def zeroext_link(self, paths, target="aarch64-macos", *, production=False, fail="", timeouts=None):
         from scripts.pgso import pipeline
@@ -2194,9 +2236,9 @@ print('{{}}')""",
         self.assertIn(f"-profile-file={self.paths.merged_profile}", opt_line.split())
         self.assertEqual(str(probe), opt_line.split()[-1])
         self.assertFalse(self.paths.profile_use_base_bitcode.exists())
-        # The deep review of #4931, FOLLOW-UP 2: the copy of the profile
-        # before the exemption used shutil.copy2, which raised raw. A copy
-        # that fails names its side and leaves the merged profile as it was.
+        # The copy of the profile before the exemption does not raise a raw
+        # shutil.copy2 error. A copy that fails names its side and leaves the
+        # merged profile as it was.
         from scripts.pgso.tests.test_unreadable_paths import full_disk
 
         original = self.paths.profiles / "merged-before-startup-exemption.profdata"
@@ -2264,10 +2306,10 @@ print('{{}}')""",
         self.assertFalse(any("no-outline" in line for line in mac_lines))
 
     def test_apply_profile_names_a_staged_opt_size_module_it_cannot_remove(self) -> None:
-        # The deep review of #4954: staged_opt_size.exists() was False on
-        # Python 3.14 for a path it could not check, so the module was left
-        # with no word, and an unlink that failed raised raw, in place of
-        # the profile-use error when there was one.
+        # staged_opt_size.exists() is False on Python 3.14 for a path it cannot
+        # check, so the module would be left with no word. An unlink that
+        # fails is named and does not replace the profile-use error when there
+        # is one.
         from scripts.pgso import pipeline
         from scripts.pgso.tests.test_unreadable_paths import denied, unsearchable_on_3_14
 
@@ -2310,9 +2352,8 @@ print('{{}}')""",
             self.assertFalse(staged.exists())
 
     def test_apply_profile_leaves_no_staged_opt_size_module_after_its_own_run_fails(self) -> None:
-        # The deep review of #5043, FOLLOW-UP 1: the opt-size run and its
-        # header check were before the cleanup, so a failed run, a bad header
-        # or Ctrl+C there left the staged module.
+        # A failed opt-size run, a bad header or Ctrl+C there leaves no staged
+        # module.
         import os
 
         from scripts.pgso import pipeline
@@ -2400,8 +2441,7 @@ print('{{}}')""",
             staged.unlink()
 
     def test_apply_profile_refuses_an_opt_size_list_that_is_not_utf_8(self) -> None:
-        # The deep review of #4691: the list was read as UTF-8 with no
-        # handler, so a list that is not ended the run in a traceback.
+        # A list that is not UTF-8 must not end the run in a traceback.
         actions = self.root / "optsize-bad-actions.log"
         toolchain = self.profile_use_toolchain(actions)
         self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
@@ -2418,8 +2458,7 @@ print('{{}}')""",
         self.assertFalse(actions.exists() and actions.read_text().strip())
 
     def test_apply_profile_reports_an_opt_size_list_it_cannot_read(self) -> None:
-        # The deep review of #4714: only UnicodeDecodeError was caught, so a
-        # list without read permission ended the run in a traceback.
+        # A list without read permission must not end the run in a traceback.
         actions = self.root / "optsize-unreadable-actions.log"
         toolchain = self.profile_use_toolchain(actions)
         self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
@@ -2445,9 +2484,9 @@ print('{{}}')""",
         self.assertFalse(actions.exists() and actions.read_text().strip())
 
     def test_apply_profile_reports_an_opt_size_list_in_a_folder_it_cannot_search(self) -> None:
-        # The #4791 gate: before Python 3.14, is_file() raises PermissionError
-        # for a file in a folder without search permission, so the check
-        # before the read ended the run in a traceback.
+        # Before Python 3.14, is_file() raises PermissionError for a file in a
+        # folder without search permission, so the check before the read must
+        # not end the run in a traceback.
         actions = self.root / "optsize-unsearchable-actions.log"
         toolchain = self.profile_use_toolchain(actions)
         self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
@@ -2476,8 +2515,8 @@ print('{{}}')""",
         self.assertFalse(actions.exists() and actions.read_text().strip())
 
     def test_apply_profile_names_a_bad_opt_size_list_on_one_line(self) -> None:
-        # The #4714 gate: a line feed in the list's path printed a second
-        # stderr line, because display_text keeps line feeds.
+        # A line feed in the list's path must not print a second stderr line,
+        # though display_text keeps line feeds.
         actions = self.root / "optsize-path-actions.log"
         toolchain = self.profile_use_toolchain(actions)
         self.paths.bitcode.write_bytes(b"BC\xc0\xdesame bitcode")
@@ -3494,10 +3533,9 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             yield "folder at 000", locked
 
     def test_cold_rodata_inputs_in_a_folder_that_cannot_be_searched_are_named(self) -> None:
-        # The deep review of #5081, FOLLOW-UP 2: bare is_file() said False on
-        # 3.14 for a file in a folder that cannot be searched, so each input
-        # was "missing" (or the probe "wrote no" profile); on 3.12 and 3.13
-        # some raised raw.
+        # A bare is_file() says False on 3.14 for a file in a folder that
+        # cannot be searched, so each input would be "missing" (or the probe
+        # "wrote no" profile); on 3.12 and 3.13 some raise raw.
         from scripts.pgso import pipeline
 
         locked = self.root / "locked\x1b[2J\n::error::x"
@@ -3571,9 +3609,9 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             self.assertEqual(f"no-merge function list is missing: {display(str(gone))}", str(raised.exception))
 
     def test_a_cold_rodata_probe_profile_that_cannot_be_checked_is_named(self) -> None:
-        # The same review: the probe's profiles were listed with glob and
-        # checked with is_file(), so on 3.14 a profile in a folder that cannot
-        # be searched made the probe look as if it wrote nothing.
+        # The probe's profiles are not listed with glob and checked with a bare
+        # is_file(): on 3.14 a profile in a folder that cannot be searched would
+        # make the probe look as if it wrote nothing.
         import os
 
         from scripts.pgso import pipeline
@@ -3629,10 +3667,10 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                     leftover.unlink(missing_ok=True)
 
     def test_a_probe_folder_that_cannot_be_listed_fails_before_the_probe_runs(self) -> None:
-        # The deep review of #5154, FOLLOW-UP 1: the stale-profile cleanup
-        # listed the folder with glob, which gives no names for a folder it
-        # cannot list, so the old profiles stayed and the probe ran (30 to
-        # 60 s) before its profiles could not be read.
+        # The stale-profile cleanup does not list the folder with glob, which
+        # gives no names for a folder it cannot list: the old profiles would
+        # stay and the probe would run (30 to 60 s) before its profiles could
+        # not be read.
         import os
 
         from scripts.pgso import pipeline
@@ -3706,8 +3744,8 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                     self.assertTrue(stale.exists())
 
     def test_rewrite_sparse_constants_reports_a_no_merge_list_it_cannot_read(self) -> None:
-        # The deep review of #4749: the no-merge list read caught no OSError,
-        # so a list without read permission ended the run in a traceback.
+        # A no-merge list without read permission must not end the run in a
+        # traceback.
         from scripts.pgso import pipeline
 
         listed = self.root / "unreadable\n[pgso] no-merge.txt"
@@ -3724,7 +3762,7 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
             return mock.Mock(stdout='{"pass": "ok"}', stderr="")
 
         # Both the read and, before Python 3.14, is_file() in a folder
-        # without search permission raise PermissionError (the #4791 gate).
+        # without search permission raise PermissionError.
         for method in ("read_text", "is_file"):
             with self.subTest(method=method):
                 started.clear()
@@ -3751,9 +3789,8 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                 self.assertFalse(any("merge-similar-cold" in " ".join(argv) or "ir_merge_similar" in " ".join(argv) for argv in started))
 
     def test_rewrite_sparse_constants_escapes_a_missing_no_merge_list(self) -> None:
-        # The deep review of #4791: #4791 escaped the "is missing" message of
-        # this list with display(), as the opt-size messages do, and no test
-        # held it.
+        # The "is missing" message of this list is escaped with display(), as
+        # the opt-size messages are.
         from scripts.pgso import pipeline
 
         missing = self.root / "gone\n[pgso] fake\x1b[2J\u202e.txt"
@@ -4321,6 +4358,44 @@ else:
         reject_profile_outputs(before, before)
         with self.assertRaisesRegex(PgsoError, "candidate created profile output"):
             reject_profile_outputs(before, {generated})
+
+    def test_no_merge_functions_collects_deterministically_with_concurrent_workers(self) -> None:
+        from scripts.pgso.pipeline import collect_no_merge_functions
+
+        bench_a = self.paths.profiles / "bench-a.profdata"
+        bench_b = self.paths.profiles / "bench-b.profdata"
+        bench_a.write_bytes(b"a")
+        bench_b.write_bytes(b"b")
+        self.paths.startup_profiles.mkdir(parents=True, exist_ok=True)
+        startup = self.paths.startup_profiles / "direct-help.profdata"
+        startup.write_bytes(b"s")
+
+        llvm_profdata = self.write_executable(
+            "fake-profdata-conc",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+src = sys.argv[sys.argv.index('--counts') + 1]
+if src.endswith('bench-a.profdata'):
+    name = 'z_func'
+elif src.endswith('bench-b.profdata'):
+    name = 'a_func'
+else:
+    name = 'm_func'
+out.write_text(f'Counters:\\n  fx;{name}:\\n    Hash: 0x1\\n    Counters: 1\\n    Block counts: [1]\\n', encoding='utf-8')""",
+        )
+        toolchain = self.make_toolchain(llvm_profdata=llvm_profdata)
+        with mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "3"}):
+            result = collect_no_merge_functions(
+                toolchain,
+                self.paths,
+                benchmark_profiles=(bench_a, bench_b),
+                startup_scenarios=("direct-help",),
+            )
+        self.assertEqual(self.paths.no_merge_functions, result)
+        self.assertEqual(
+            "a_func\nm_func\nz_func\n",
+            self.paths.no_merge_functions.read_text(encoding="utf-8"),
+        )
 
 
 if __name__ == "__main__":

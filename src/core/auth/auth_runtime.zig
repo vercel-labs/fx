@@ -139,6 +139,10 @@ pub const CredentialFailure = struct {
     damaged_google_session: bool = false,
     /// The Google account this fx held signed out and no account is active.
     no_active_google_account: bool = false,
+    /// An older fx changed the fx login this process shares with it, and fx
+    /// could not check it is still the person's account
+    /// (`error.OldFxLoginChanged`): the chat waits for them to confirm it.
+    older_fx_changed_login: bool = false,
     /// Why the gateway endpoint setting or its key file cannot be used,
     /// which names its own fix.
     cause: ?gateway_endpoint.LoadError = null,
@@ -165,6 +169,7 @@ pub fn classifyCredentialFailure(
         .source = source,
         .damaged_google_session = source == .google_subscription and isGoogleSessionDamagedError(err),
         .no_active_google_account = source == .google_subscription and err == error.GoogleNoActiveAccount,
+        .older_fx_changed_login = source == .fx_login and err == error.OldFxLoginChanged,
         .reason = switch (err) {
             error.InvalidGrant,
             error.AccessDenied,
@@ -175,6 +180,7 @@ pub fn classifyCredentialFailure(
             error.CredentialRefreshUnavailable,
             error.GoogleSignInRequired,
             error.GoogleNoActiveAccount,
+            error.OldFxLoginChanged,
             => .invalid_credential,
             error.InvalidAuthSession,
             error.InvalidOAuthKeychainSession,
@@ -2919,6 +2925,10 @@ pub const StatusSnapshot = struct {
                 .cli => credentials.no_active_google_account_message,
                 .interactive => credentials.no_active_google_account_interactive_message,
             };
+            if (failure.older_fx_changed_login) return switch (surface) {
+                .cli => credentials.older_fx_changed_login_cli_message,
+                .interactive => credentials.older_fx_changed_login_interactive_message,
+            };
             if (failure.source == .google_subscription and failure.reason == .invalid_credential) {
                 return credentials.google_sign_in_required_message;
             }
@@ -3879,15 +3889,6 @@ pub const Runtime = struct {
         }
     }
 
-    pub fn refreshGrokSourceInventory(self: *Self, alloc: Allocator) !void {
-        if (self.auth_mode == .host_managed) return;
-        if (try credentials.sourceExists(alloc, self.secret_store, .grok_subscription)) {
-            self.source_inventory.insert(.grok_subscription);
-        } else if (self.credentialSource() != .grok_subscription) {
-            self.source_inventory.remove(.grok_subscription);
-        }
-    }
-
     fn refreshSourceInventoryWithProbe(
         self: *Self,
         alloc: Allocator,
@@ -4327,10 +4328,6 @@ pub const Runtime = struct {
         self.sign_in_code_visible = !self.sign_in_code_visible;
         if (self.sign_in_code_visible) _ = self.secret_entries_opened.fetchAdd(1, .release);
         return true;
-    }
-
-    pub fn signInReturnsToRoot(self: *const Self) bool {
-        return self.sign_in_returns_to_root;
     }
 
     pub fn signInBrowserUrlAlloc(self: *Self, alloc: Allocator) !?[]u8 {
@@ -5710,9 +5707,8 @@ test "a hidden worker's own refreshed sign-in passes another provider's selectio
 }
 
 test "a hidden worker refuses a teamless fx login or a refresh for a request that named no account, with or without a selection" {
-    // The deep review of #6142: another Vercel account's fx login, saved
-    // before its team was chosen, went out on a hidden fx login request with
-    // that request's old team.
+    // Another Vercel account's fx login, saved before its team was chosen,
+    // never goes out on a hidden fx login request with that request's old team.
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
     defer runtime.deinit(alloc);
@@ -9641,4 +9637,19 @@ test "choosing another Gateway sign-in while the gateway endpoint is set keeps t
         try std.testing.expectEqual(credentials.gateway_endpoint_source, runtime.credentialSource().?);
         try std.testing.expectEqualStrings("vck_endpoint", runtime.apiKey().?);
     }
+}
+
+test "an older fx's change to the shared fx login waits for the person to confirm their account" {
+    const failure = classifyCredentialFailure(.fx_login, error.OldFxLoginChanged);
+    try std.testing.expect(failure.older_fx_changed_login);
+    try std.testing.expect(failure.requiresSignIn());
+    try std.testing.expect(!failure.retryable());
+    try std.testing.expect(!classifyCredentialFailure(.fx_login, error.InvalidGrant).older_fx_changed_login);
+}
+
+test "an issuer outage during an fx login account check is a failure to retry, not a sign-in" {
+    const failure = classifyCredentialFailure(.fx_login, error.UserInfoUnavailable);
+    try std.testing.expectEqual(CredentialFailureReason.temporary_unavailable, failure.reason);
+    try std.testing.expect(failure.retryable());
+    try std.testing.expect(!failure.older_fx_changed_login);
 }

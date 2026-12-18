@@ -497,7 +497,7 @@ test "validate refuses a field outside the schema in the batch, a question, or a
     }
 }
 
-test "FXC-4866: validate names every field outside the schema, in every place, in one refusal" {
+test "validate names every field outside the schema, in every place, in one refusal" {
     const Case = struct { args: []const u8, refusal: []const u8 };
     const ten_questions = "{\"question\":\"Q?\",\"x\":1,\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}" ++
         text_utils.repeat(",{\"question\":\"Q?\",\"x\":1,\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}", 9);
@@ -1403,7 +1403,7 @@ test "ask_user_question full batch frees every allocation when any allocation fa
     try std.testing.expect(fail_index > question_answer.max_questions);
 }
 
-test "FXC-2231: ask_user_question.call allocation sweep returns OutOfMemory instead of invalid-arguments text" {
+test "ask_user_question.call allocation sweep returns OutOfMemory instead of invalid-arguments text" {
     const valid_args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}";
     const decoded = try decode(.{ .allocator = std.testing.allocator }, valid_args);
     const input = switch (decoded) {

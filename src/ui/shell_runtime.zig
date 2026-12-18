@@ -176,7 +176,7 @@ pub const TerminalState = struct {
     joins_typeahead_tail: bool = false,
     /// fx ask's paste tracker, which must see every byte fx ask reads from
     /// its terminal, the probe's included: a paste's end marker that a probe
-    /// read unseen would leave the paste open (vercel-labs/fx/188).
+    /// read unseen would leave the paste open.
     paste_seen: ?*paste_marks.Tracker = null,
 
     const TtyWriter = struct {
@@ -291,7 +291,7 @@ pub const TerminalState = struct {
     /// `disableRawMode` without dropping unread input: fx ask's probe keeps
     /// what waits for its paste tracker and its prompts, since a paste's
     /// start marker that a drop deleted unseen would leave the paste's rest
-    /// unmarked (vercel-labs/fx#6281 review B2).
+    /// unmarked.
     pub fn disableRawModeKeepingInput(self: *TerminalState) void {
         if (!self.raw_enabled) return;
         if (comptime builtin.target.os.tag != .wasi) {
@@ -386,7 +386,7 @@ pub const TerminalState = struct {
     /// end the wait. When no byte waits, the bytes read so far end a
     /// delivery (`LaunchCursor.endDelivery`), as in the input loop. The
     /// answer ends the wait but no delivery, since a paste can hold bytes
-    /// that look like it (vercel-labs/fx/28): fx holds the bytes still ready
+    /// that look like it: fx holds the bytes still ready
     /// after it, and the delivery ends where none are
     /// (`readLaunchBytesWhileReady`).
     pub fn awaitLaunchCursorAnswer(self: *TerminalState, launch: *launch_cursor.LaunchCursor) void {
@@ -428,7 +428,7 @@ pub const TerminalState = struct {
     /// the terminal has ready, so the held delivery ends where the terminal
     /// had none (`LaunchCursor.endDelivery`). Bytes in the same write as a
     /// paste's end then stay that paste's suffix, also after bytes shaped
-    /// like a reply (vercel-labs/fx/28), and a key typed later is a delivery
+    /// like a reply, and a key typed later is a delivery
     /// of its own. It never waits. A hold that fills leaves the rest of the
     /// delivery in the terminal (`LaunchCursor.continuesInTerminal`).
     pub fn readLaunchBytesWhileReady(self: *TerminalState, launch: *launch_cursor.LaunchCursor) void {
@@ -449,7 +449,7 @@ pub const TerminalState = struct {
         // The answer starts at an escape, so only the bytes from the last
         // escape on can be part of it. Keys typed before the answer and
         // replies that came late ahead of it, however many, never cut it
-        // (vercel-labs/fx#5870 review F2). The probe reads one byte at a
+        // The probe reads one byte at a
         // time, so the bytes after the answer stay for their reader.
         var window: [cursor_probe_window_bytes]u8 = undefined;
         var len: usize = 0;
@@ -1147,7 +1147,7 @@ test "lines typed before raw mode read as one paste that sends nothing, and keys
     try std.testing.expect(terminal.original_termios.iflag.ICRNL);
 
     // Typed or pasted while fx starts: the cooked lines wait as
-    // "hello\n/new\n", where no line feed may become an Enter (vercel-labs/fx/153).
+    // "hello\n/new\n", where no line feed may become an Enter.
     try writeTestBytes(pty.master, "hello\r/new\r");
     try waitTestInput(pty.slave);
     try terminal.enableRawMode();
@@ -1234,7 +1234,7 @@ test "replies queued while fx was stopped hand on nothing when it resumes, so no
     // Job control stops fx: its terminal goes back to the cooked mode found.
     terminal.disableRawMode();
 
-    // vercel-labs/fx/168: a private CSI past the key decoder's 32-byte
+    // A private CSI past the key decoder's 32-byte
     // discard bound that ends in digits, an OSC 11 with no color, and the
     // Enter that a person typed.
     try writeTestBytes(pty.master, "\x1b[?1111111111111111111111111111111111111111n\x1b]11;1\x07\r");
@@ -1415,7 +1415,7 @@ test "the startup cursor query finds its answer behind a late background reply a
     defer closeTestPipe(stdin_pipe);
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
     // 25 bytes and 39 bytes: together they filled the probe's old 64-byte
-    // buffer, so the answer behind them was cut (vercel-labs/fx#5870 review F2).
+    // buffer, so the answer behind them was cut.
     const background = "\x1b]11;rgb:0000/0000/0000\x1b\\";
     const attributes = "\x1b[?64;1;2;4;6;9;15;16;17;18;21;22;28;9c";
     comptime std.debug.assert(background.len + attributes.len == 64);
@@ -1493,7 +1493,7 @@ fn testDeliveryEnds(launch: *launch_cursor.LaunchCursor, out: []u8) []const u8 {
 
 test "a launch cursor wait that ends at the answer holds the bytes ready after it, and ends the delivery where the terminal has none" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    // vercel-labs/fx/28: "EVIL\r" stands for the Enter of a clipboard that holds a paste end and a forged answer.
+    // "EVIL\r" stands for the Enter of a clipboard that holds a paste end and a forged answer.
     for ([_][]const u8{ "", "EVIL\r" }) |after| {
         const stdin_pipe = try testNonblockingPipe();
         defer closeTestPipe(stdin_pipe);

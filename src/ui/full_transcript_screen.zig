@@ -761,8 +761,8 @@ test "full transcript shows a notice link as its label and URL" {
 }
 
 test "full transcript writes a notice topic as plain text, as it writes the body" {
-    // From #5558's review (FXC-3996): the topic went into the line as it
-    // was, so a link or another escape in it reached the terminal.
+    // The topic goes into the line as plain text, so no link or other escape
+    // in it reaches the terminal.
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://a.example/t\x1b\\";
     const close = "\x1b]8;;\x1b\\";
@@ -1514,9 +1514,9 @@ test "stored Unicode result remains pageable at the minimum projection width" {
 }
 
 test "a stored result and its retained preview draw a character wider than one column as ?" {
-    // From #5268's deep review: the rows wrote a character wider than the
-    // row as it is, so at one column the painter counted a row the terminal
-    // never drew, and fx ended with AnsiBandOverflow.
+    // At one column the rows must not write a character wider than the row
+    // as it is: the painter would count a row the terminal never draws, and
+    // fx would end with AnsiBandOverflow.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1575,11 +1575,11 @@ test "a stored result and its retained preview draw a character wider than one c
 }
 
 test "a page boundary inside a stored result's character changes none of its rows" {
-    // From #5291's deep review: the rows got a stored result one 64 KiB page
-    // at a time, so a keycap whose base ended one page and whose zero-width
-    // rest started the next was two characters to them. At one column they
-    // kept both, the terminal drew one wide keycap, the painter counted a
-    // row the terminal never drew, and fx ended with AnsiBandOverflow.
+    // The rows get a stored result one 64 KiB page at a time, so a keycap
+    // whose base ends one page and whose zero-width rest starts the next must
+    // still be one character to them. Else at one column they keep both, the
+    // terminal draws one wide keycap, the painter counts a row the terminal
+    // never draws, and fx ends with AnsiBandOverflow.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1639,7 +1639,7 @@ test "a page boundary inside a stored result's character changes none of its row
         "\u{1f469}\u{200d}\u{1f4bb}",
         "e\u{301}",
         "日",
-        // FXC-3696: a run of marks longer than the carry, which at one
+        // A run of marks longer than the carry, which at one
         // column the row drops with the `?` it draws for the character.
         "日" ++ text_utils.repeat("\u{301}", 30),
     };
@@ -1675,8 +1675,8 @@ test "a page boundary inside a stored result's character changes none of its row
 }
 
 test "a character drawn as ? takes its marks off the next piece of its text, not off a new text" {
-    // FXC-3696: the rows dropped the marks after a `?` only within one call,
-    // so marks that a page edge put on the next page drew with the `?`.
+    // The rows drop the marks after a `?` across calls, so marks that a page
+    // edge puts on the next page never draw with the `?`.
     const alloc = std.testing.allocator;
     const marks = text_utils.repeat("\u{301}", 30);
     for ([_]bool{ true, false }) |same_text| {
@@ -1697,13 +1697,13 @@ test "a character drawn as ? takes its marks off the next piece of its text, not
 }
 
 test "a character drawn as ? takes the marks after its tab, in one piece or past a page edge" {
-    // FXC-3789: at one column a tab moves no column, so the terminal joins a
+    // At one column a tab moves no column, so the terminal joins a
     // mark after it to the `?`. A page edge can fall before the tab, after
     // it, or between two marks.
-    // From #5540's deep review (FXC-3989): a tab that ended a piece after the
-    // `?` was written before the next piece showed whether a mark followed
-    // it, so the split wrote the tab that one piece drops with the mark, and
-    // the next character drew on the `?`'s cell. Each split now gives the
+    // A tab that ends a piece after the `?` must not be written before the
+    // next piece shows whether a mark follows it, or the split writes the tab
+    // that one piece drops with the mark, and the next character draws on
+    // the `?`'s cell. Each split gives the
     // text's rows in one piece: the same bytes, the same count, and the same
     // rows in each window, and fx's terminal engine draws them on that count.
     const alloc = std.testing.allocator;
@@ -1757,9 +1757,9 @@ test "a character drawn as ? takes the marks after its tab, in one piece or past
     }
 }
 
-// From #5363's deep review (FXC-3805): the rows skipped the marks after a
-// `?` with no work counted for them, so a key pressed while they dropped a
-// run of marks, in one piece or over whole pages, stopped nothing (R2.1).
+// The rows count work for the marks they skip after a `?`, so a key pressed
+// while they drop a run of marks, in one piece or over whole pages, stops
+// them (R2.1).
 test "a pending key stops the rows while they drop the marks after a ?" {
     const alloc = std.testing.allocator;
     // More marks than the checkpoint's work between two polls.
@@ -1786,9 +1786,6 @@ test "a pending key stops the rows while they drop the marks after a ?" {
     }
 }
 
-// FXC-4278: a tab at the row's last column moves nowhere, so the Ctrl+O rows
-// stepped through a long run of them one tab at a time, as the paged command
-// record did before #6015.
 test "the Ctrl+O rows step over a run of tabs past the row's end at once" {
     const alloc = std.testing.allocator;
     var text: std.ArrayList(u8) = .empty;
@@ -1845,8 +1842,8 @@ test "the Ctrl+O rows step over a run of tabs past the row's end at once" {
     try std.testing.expectEqual(steps[0], steps[1]);
 }
 
-// FXC-4278: the rows counted one unit of work for a whole escape sequence, so
-// a key pressed while they wrote a long link stopped nothing (R2.1).
+// The rows count more than one unit of work for a long escape sequence, so a
+// key pressed while they write a long link stops them (R2.1).
 test "a pending key stops the Ctrl+O rows in a long escape sequence or run of tabs" {
     const alloc = std.testing.allocator;
     // More bytes than the checkpoint's work between two polls.
@@ -1881,7 +1878,7 @@ test "a pending key stops the Ctrl+O rows in a long escape sequence or run of ta
 }
 
 test "a pending key stops a stored result's rows on its pages of marks after a ?" {
-    // FXC-3805: the stored result's pages reach the rows through the same
+    // The stored result's pages reach the rows through the same
     // walk, which no other step of the measure counts.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3232,9 +3229,9 @@ test "bounded command source rejects a truncated absolute record range" {
     );
 }
 
-// From #5705's deep review (FXC-4040): the bounded command source rendered
-// each record with no checkpoint, so a key pressed while the wrap dropped a
-// long run of marks after a `?` stopped nothing (R2.1).
+// The bounded command source renders each record with checkpoints, so a key
+// pressed while the wrap drops a long run of marks after a `?` stops it
+// (R2.1).
 test "a pending key stops a bounded command source while it renders a record's marks after a ?" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3375,10 +3372,6 @@ const PendingAtPollProbe = struct {
     }
 };
 
-// From #5835's deep review (FXC-4151): appendMergedCommandSource opened its
-// stdout and stderr readers in one array literal and took the defer that
-// closes them after it, so when the stderr reader's open failed, the stdout
-// reader kept its file open and its memory held.
 test "the merged command source frees each reader it opened when a later open fails for memory" {
     const alloc = std.testing.allocator;
     var fixture = try MergedCommandResultFixture.init(alloc);
@@ -4119,9 +4112,6 @@ fn testCommandResultReader(alloc: Allocator, content: []const u8) !StoredResultR
     } };
 }
 
-// From #6100's review (FXC-4361): the scan of a command result's envelope
-// read it one byte at a time. It reads a window at a time now, so a tag can
-// start in one window, or page, and end in the next.
 test "a Ctrl+O cursor finds a tag that crosses a window's or a page's end, as a search of the whole text does" {
     const alloc = std.testing.allocator;
     const tag = "\n</stdout>\n";
@@ -4152,8 +4142,6 @@ test "a Ctrl+O cursor finds a tag that crosses a window's or a page's end, as a 
     };
 }
 
-// FXC-4361: a byte at a time, the scan of a command result took a step and
-// a page check for each byte of its bodies.
 test "a Ctrl+O scan of a command result's envelope steps over it a window at a time" {
     const alloc = std.testing.allocator;
     var content: std.ArrayList(u8) = .empty;
@@ -4207,9 +4195,8 @@ const EnvelopeScanFixture = struct {
     }
 };
 
-// From #6196's review (FXC-4594): no test gave the envelope scan a
-// checkpoint, so a scan that counted none of its bytes as work passed every
-// test (R2.1).
+// The envelope scan gets a checkpoint here, so a scan that counts none of its
+// bytes as work fails (R2.1).
 test "a Ctrl+O envelope scan polls for input once for each quota of bytes it reads" {
     const alloc = std.testing.allocator;
     const tag = EnvelopeScanFixture.tag;
@@ -4248,10 +4235,6 @@ test "a pending key stops a Ctrl+O envelope scan within a window of its poll" {
     }
 }
 
-// From #6196's review (FXC-4594): a stored result can end before the size
-// its reader took, as when the file shrank after it was opened. A page too
-// short to hold the tag must fail the scan, since the next step would start
-// where this one did.
 test "a Ctrl+O envelope scan fails when a page ends before a tag fits and before the result's size" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -4995,12 +4978,12 @@ const ProjectionRowWalker = struct {
     /// The last piece of the text ended with a character the row drew as
     /// `?`, and its marks or tabs, so the zero-width marks that start the
     /// next piece, after any tabs, are that character's, and go with it, as
-    /// in one piece (FXC-3696, FXC-3789).
+    /// in one piece.
     drops_marks: bool = false,
     /// The tabs after such a `?` that a mark in the next piece can still
     /// follow. They go with that mark, as in one piece, or draw as tabs once
     /// something else comes. Held at a text's end, they draw nothing: the
-    /// `?` filled its one-column row (FXC-3989).
+    /// `?` filled its one-column row.
     held_tabs: usize = 0,
     window: ?Window = null,
     build_checkpoint: ?*BuildCheckpoint = null,
@@ -5300,7 +5283,7 @@ const ProjectionRowWalker = struct {
                 continue;
             }
             // A character wider than the row draws as `?`, which the
-            // terminal holds where the row count puts it (FXC-3620).
+            // terminal holds where the row count puts it.
             const unit = display_width.displayUnitAt(bytes, index);
             const drawn = transcript_blocks.unitOnRow(bytes, index, unit, self.cols);
             // A `?` takes its marks with it in one step, so their bytes count
@@ -5474,7 +5457,7 @@ const CommandBodyRanges = struct {
 };
 
 /// How many times `commandResultBodyRanges` scanned a stored result in tests,
-/// so a test can pin that one Ctrl+O pass scans it once (FXC-4326).
+/// so a test can pin that one Ctrl+O pass scans it once.
 threadlocal var test_command_body_scans: usize = 0;
 
 fn commandResultBodyRanges(
@@ -5584,7 +5567,7 @@ const CommandFrameReader = union(enum) {
 
     /// Opens `stored`. A command result's bodies come from `known_ranges`
     /// when a reader of the same result found them already (`bodyRanges`),
-    /// since the scan reads the whole result (FXC-4326), and from a scan of
+    /// since the scan reads the whole result, and from a scan of
     /// its own otherwise.
     fn init(
         alloc: Allocator,
@@ -5689,7 +5672,7 @@ const BoundedCommandOutcome = union(enum) {
     drawn: bool,
     /// The canonical content exceeds the bounded scratch budget. Holds the
     /// bodies the bounded source found, so the merged source does not scan
-    /// the whole result again (FXC-4598).
+    /// the whole result again.
     too_large: ?CommandBodyRanges,
 };
 
@@ -5793,9 +5776,9 @@ const PagedLiteralCommandRecord = struct {
 
     /// Where `count` tabs drew their `len` spaces in a row, from `start`. A
     /// tab breaks no word, so the spaces are no break, and the held rows go
-    /// through the shared renderer with the tabs in their place (FXC-4266).
+    /// through the shared renderer with the tabs in their place.
     /// A reflow draws them again from their new column, as the shared wrap
-    /// does (FXC-4143). A tab at the row's last column draws no space, so it
+    /// does. A tab at the row's last column draws no space, so it
     /// has no entry: it stays in the row's bytes as the text had it
     /// (`keepTabRun`), and a row's entries are at most its tabs that draw
     /// spaces, each at least one column.
@@ -5859,7 +5842,7 @@ const PagedLiteralCommandRecord = struct {
                     // no cell, so the zero-width run goes on past it, and a row
                     // of such tabs and zero-width characters still ends at
                     // `literal_command_zero_width_row_byte_limit`, as in the
-                    // shared wrap (FXC-4327).
+                    // shared wrap.
                     const run_end = std.mem.findNonePos(u8, text, offset, "\t") orelse text.len;
                     try build_checkpoint.consume(self.walker.build_checkpoint, run_end - offset);
                     try self.keepTabRun(alloc, &self.row, run_end - offset);
@@ -5886,7 +5869,7 @@ const PagedLiteralCommandRecord = struct {
                 } else {
                     // The bound starts a row that goes on with the line, as
                     // in the shared wrap: a space on it after the line's word
-                    // is still a break (FXC-4327).
+                    // is still a break.
                     const had_word = self.row_has_word;
                     try self.emitCurrentRow(alloc, "");
                     self.row_has_word = had_word;
@@ -6061,7 +6044,7 @@ const PagedLiteralCommandRecord = struct {
             // The break moves the row's rest down only when the rest, its
             // tabs drawn again there, and this unit fit on the next row, as
             // the shared wrap's reflow decides. Otherwise the row ends as it
-            // is (FXC-4143).
+            // is.
             if (self.last_space_byte != null) {
                 const rest_start = self.breakRestStart();
                 const rest_cols = try self.drawRowRest(alloc, rest_start, null);
@@ -6087,7 +6070,7 @@ const PagedLiteralCommandRecord = struct {
         try self.row.append(alloc, ' ');
         // A space after a word on the row starts a break, unless it goes on
         // a run of spaces. A tab's spaces end a run, since the shared wrap's
-        // breaks hold only spaces (FXC-4266).
+        // breaks hold only spaces.
         if (self.row_has_word and !self.followsSpace(space_index)) {
             self.last_space_byte = space_index;
         }
@@ -6150,7 +6133,7 @@ const PagedLiteralCommandRecord = struct {
     /// Draws `row[rest_start..]` from the start of a row, as a reflow moves
     /// it: each byte as it is, but each run of tabs with the spaces that its
     /// tabs take from their new column, as the shared wrap's
-    /// `redrawMovedText` does (FXC-4143). Returns the columns the rest
+    /// `redrawMovedText` does. Returns the columns the rest
     /// takes. With `moved`, it appends the rest there and moves its tab runs
     /// to the front of `row_tabs`, at their new places.
     fn drawRowRest(
@@ -6290,7 +6273,7 @@ const PagedLiteralCommandRecord = struct {
         // wrap, so the row goes on without them. The walker measures the row
         // as the screen gets it, joined, in one text: a character after such
         // a tab can join the one before it, as U+FE0F makes a keycap's base
-        // or an emoji wide (FXC-4373). The row is cleared next, so its tabs
+        // or an emoji wide. The row is cleared next, so its tabs
         // go in place.
         var kept: usize = 0;
         for (self.pending_row.items) |byte| {
@@ -6316,7 +6299,7 @@ const PagedLiteralCommandRecord = struct {
         // The rest of a row after its last break holds no space of the
         // text's own, only a tab's, which breaks no word: the row has no
         // break until its next space, as the shared wrap keeps none after a
-        // reflow (FXC-4266).
+        // reflow.
         self.last_space_byte = null;
     }
 
@@ -6434,15 +6417,15 @@ const test_plain_styles = transcript_blocks.Styles{
 test "a paged command record wraps tabs as the shared wrap does" {
     const alloc = std.testing.allocator;
     const tails = [_][]const u8{
-        // FXC-4266: the held rows went through the shared renderer with each
-        // tab's spaces in its place, and a space breaks words where a tab
-        // does not, so this drew `abc` / `xyz` at 10 columns where the
-        // shared wrap draws `abc  x` / `yz`.
+        // A space breaks words where a tab does not, so held rows that went
+        // through the shared renderer with each tab's spaces in its place
+        // would draw this as `abc` / `xyz` at 10 columns, where the shared
+        // wrap draws `abc  x` / `yz`.
         "abc\t\txyz",
         "\nabc\tdef",
         "\nabc\tdef\n",
         // A tab that drew nothing at the row's end moves with the word, and
-        // draws again from its new column (FXC-4143).
+        // draws again from its new column.
         "\ncd  cd\t\tcda",
         "\naa\tbb\tcc\tdd\tee\tff\tgg\thh\tii\tjj\tkk",
         // A tab's spaces end the break's run of spaces, and move with the
@@ -6482,7 +6465,7 @@ test "a paged command record draws what the shared wrap draws for random lines o
     const pieces = [_][]const u8{ "a", "b", "cd", " ", "  ", "\t", "\t\t", "\n", "efghijklm", "x" };
     // The record holds back a line's last two rows, but at the end of a line
     // that ends with blanks, the shared wrap's orphan rule can move a word
-    // down more than two rows back (FXC-4310). These cases still differ, and
+    // down more than two rows back. These cases still differ, and
     // `OrphanRule.actsBeforeHeldRows` checks that each differs only so. When
     // a case draws what the shared wrap draws, the test fails: take it out.
     const orphan_rule_cases = [_]struct { index: usize, cols: u16 }{
@@ -6688,7 +6671,7 @@ test "a paged command record keeps no entry for the tabs past a row's end, alone
         const actual = try walker.toOwnedSlice();
         defer alloc.free(actual);
         // It draws what the shared wrap draws, which bounds each run of
-        // zero-width characters across the tabs that draw nothing (FXC-4327).
+        // zero-width characters across the tabs that draw nothing.
         const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, test_plain_styles, text.items, cols);
         defer alloc.free(expected);
         try std.testing.expectEqualStrings(expected, actual);
@@ -6736,7 +6719,7 @@ test "a paged command record takes no more memory through its end for 4 MiB of t
 
 test "a paged command record ends a row of zero-width characters where the shared wrap does" {
     // The rows the record holds go through the shared renderer, which ends a
-    // run at the same place, also across tabs that draw nothing (FXC-4327).
+    // run at the same place, also across tabs that draw nothing.
     const alloc = std.testing.allocator;
     const zero_width = text_utils.repeat("\u{200b}", 100);
     const marks = text_utils.repeat("\u{301}", 200);
@@ -6762,11 +6745,6 @@ test "a paged command record ends a row of zero-width characters where the share
     };
 }
 
-// Since #6138 a row that the zero-width bound starts goes on with the line,
-// so a space on it after the line's word is still a break, and a word that
-// does not fit after the run wraps whole (FXC-4327). The record started that
-// row with no word, and so did the shared renderer that it hands its last
-// rows to: the space stayed at the row's end, and the word moved without it.
 test "a paged command record keeps a space a break on a row that the zero-width bound starts" {
     const alloc = std.testing.allocator;
     const units = [_][]const u8{ "\u{200b}", "\t\u{200b}", "\t\u{301}", "\t\t\t\u{fe0f}", "\t\u{200d}\t" };
@@ -6814,10 +6792,10 @@ test "a paged command record measures a character that comes in pieces as one ch
     while (text.items.len <= command_record_exact_bytes) try text.appendSlice(
         alloc,
         "ab 1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3} \u{2764}\u{fe0f}x \u{1f1ef}\u{1f1f5} \u{1f469}\u{200d}\u{1f4bb} e\u{301} 日本 " ++
-            // FXC-3696: a run of marks longer than the carry after a wide
+            // A run of marks longer than the carry after a wide
             // character, and after a character that fits.
             "日" ++ text_utils.repeat("\u{301}", 30) ++ " x" ++ text_utils.repeat("\u{301}", 30) ++ " " ++
-            // FXC-3789: marks after a tab after a wide character, which the
+            // Marks after a tab after a wide character, which the
             // decoder hands on apart from it.
             "日\t" ++ text_utils.repeat("\u{301}", 3) ++ "\t\u{302} ",
     );
@@ -6861,8 +6839,8 @@ test "a paged command record measures a character that comes in pieces as one ch
         const actual = try walker.toOwnedSlice();
         defer alloc.free(actual);
         try std.testing.expectEqualStrings(expected, actual);
-        // FXC-3646: a character drawn as `?` takes its marks with it, and
-        // FXC-3789: the marks after its tabs too.
+        // A character drawn as `?` takes its marks with it, and the marks
+        // after its tabs too.
         if (cols == 1) {
             try std.testing.expect(std.mem.find(u8, actual, "?\u{301}") == null);
             try std.testing.expect(std.mem.find(u8, actual, "\u{302}") == null);
@@ -6871,10 +6849,9 @@ test "a paged command record measures a character that comes in pieces as one ch
 }
 
 test "a paged command record keeps the marks a line starts with after a line that ends in a ? character" {
-    // From #5422's ship gate: each line ends its record, and `reset` kept
-    // `drops_marks`, so after a line past the exact limit that ended in a
-    // character drawn as `?` with its marks, the next long line lost the
-    // marks it starts with.
+    // Each line ends its record, and `reset` clears `drops_marks`, so after a
+    // line past the exact limit that ends in a character drawn as `?` with
+    // its marks, the next long line keeps the marks it starts with.
     const alloc = std.testing.allocator;
     const long = command_record_exact_bytes + 1024;
     var text: std.ArrayList(u8) = .empty;
@@ -6926,10 +6903,9 @@ test "a paged command record keeps the marks a line starts with after a line tha
     }
 }
 
-// From #5705's deep review (FXC-4040): a paged command record dropped the
-// marks after a `?` with no work counted for them, and rendered the text it
-// held whole with no checkpoint, so a key pressed while it did stopped
-// nothing (R2.1), as the rows count them (FXC-3805).
+// A paged command record counts work for the marks it drops after a `?`, as
+// the rows count them, and renders the text it holds with checkpoints, so a
+// key pressed meanwhile stops it (R2.1).
 test "a pending key stops a paged command record while it drops the marks after a ?" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -6995,9 +6971,6 @@ test "a pending key stops a paged command record while it drops the marks after 
     }
 }
 
-// FXC-4139: a record in memory, a retained command block of up to 1 MiB or a
-// result, rendered with no checkpoint, so a pending key waited for its whole
-// wrap.
 test "a pending key stops each Ctrl+O command record in memory while it renders" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -7049,8 +7022,8 @@ test "a pending key stops each Ctrl+O command record in memory while it renders"
     }
 }
 
-// FXC-4328: the Ctrl+O build reflowed a diff and wrapped a notice's gray rows
-// with no checkpoint, so a pending key waited for a large one (R2.1).
+// The Ctrl+O build reflows a diff and wraps a notice's gray rows with
+// checkpoints, so a pending key never waits for a large one (R2.1).
 test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a notice's rows" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -7078,7 +7051,7 @@ test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a no
         var probe = PendingInputProbe{};
         var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
         // A build that does not stop frees its projection before the check,
-        // so the check reads no freed memory (FXC-4617).
+        // so the check reads no freed memory.
         const stopped: anyerror!void = if (buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &.{}, plain, 80, null, null, &checkpoint)) |projection| blk: {
             var owned = projection;
             owned.deinit(alloc);
@@ -7089,11 +7062,11 @@ test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a no
     }
 }
 
-// FXC-4617: a notice's passes that write its links as text and make it
+// A notice's passes that write its links as text and make it
 // terminal-safe, and the pass that takes the styles out of a turn's totals,
-// read their text with no checkpoint. Only the gray rows after them counted,
-// so text that draws no row, such as trailing line breaks or styles alone,
-// kept a pending key waiting (R2.1).
+// count the text they read, not only the gray rows after them, so text that
+// draws no row, such as trailing line breaks or styles alone, never keeps a
+// pending key waiting (R2.1).
 test "a pending key stops the Ctrl+O build while it reads a notice's text or a turn's totals" {
     const alloc = std.testing.allocator;
     // More bytes than the checkpoint's work between two polls, none of
@@ -7124,9 +7097,8 @@ test "a pending key stops the Ctrl+O build while it reads a notice's text or a t
     }
 }
 
-// From #6570's deep review (FXC-4780): Ctrl+O made all of a tool's output
-// terminal-safe before its wrap counted any work, so a pending key waited for
-// that pass over a large output (R2.1).
+// Ctrl+O polls before it makes all of a tool's output terminal-safe, so a
+// pending key never waits for that pass over a large output (R2.1).
 test "Ctrl+O polls for a pending key before it makes all of a large tool output terminal-safe" {
     const test_alloc = std.testing.allocator;
     // Letters, wide and four-byte characters, controls, tabs, and line
@@ -7190,9 +7162,8 @@ const OutputGrowthProbe = struct {
     }
 };
 
-// From #6652's deep review (FXC-4926): Ctrl+O wrote all the wrapped rows of a
-// tool's output, and of a notice line, after the wrap's last poll, so a
-// pending key waited for all of them (R2.1).
+// Ctrl+O polls while it writes the wrapped rows of a tool's output, and of a
+// notice line, so a pending key never waits for all of them (R2.1).
 test "Ctrl+O polls for input while it writes the wrapped rows of a tool output or a notice line" {
     const alloc = std.testing.allocator;
     const quota = build_checkpoint.work_quota;
@@ -7234,9 +7205,8 @@ test "Ctrl+O polls for input while it writes the wrapped rows of a tool output o
     }
 }
 
-// From #6652's deep review (FXC-4926): Ctrl+O made all of a saved result's
-// preview terminal-safe before it counted any work, when the result itself
-// was gone, so a pending key waited for that pass (R2.1).
+// When a saved result itself is gone, Ctrl+O polls before it makes all of its
+// preview terminal-safe, so a pending key never waits for that pass (R2.1).
 test "Ctrl+O polls for a pending key before it makes all of an unavailable result's preview terminal-safe" {
     const test_alloc = std.testing.allocator;
     var preview: std.ArrayList(u8) = .empty;
@@ -7264,9 +7234,6 @@ test "Ctrl+O polls for a pending key before it makes all of an unavailable resul
     try std.testing.expect(pending.live_at_first_poll.? < preview.items.len / 4);
 }
 
-// FXC-4139: a run of zero-width bytes in a row ends at 256 bytes, but each
-// visible unit starts a new one, so the two rows a paged record holds can each
-// be nearly 20 KiB at 80 columns, and their render went on with no checkpoint.
 test "a pending key stops a paged command record while it renders the rows it holds" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -7302,9 +7269,6 @@ test "a pending key stops a paged command record while it renders the rows it ho
     try std.testing.expectEqual(written, walker.window.?.writer.written().len);
 }
 
-// FXC-4139: a tab at the row's last column writes nothing, so a record's run
-// of them counted no work, also after a `?` at one column, whose marks it
-// drops.
 test "a pending key stops a paged command record in a long run of tabs past the row's end" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -7333,12 +7297,6 @@ test "a pending key stops a paged command record in a long run of tabs past the 
     }
 }
 
-// From #6053's deep review (FXC-4373): the record sent a row it held to the
-// walker in pieces cut at its tabs at the row's last column, which draw
-// nothing, but the screen got the pieces joined. A keycap's base or an emoji
-// before such a tab joins the U+FE0F after it into one wide character, which
-// the walker measured as narrow ones: it counted a row too few, or kept the
-// wide one at one column, where it draws as `?`, so Ctrl+O lost its tail.
 test "a paged command record measures each row it emits as the screen draws it, joined across the tabs that draw nothing" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -7403,8 +7361,6 @@ test "a paged command record measures each row it emits as the screen draws it, 
     };
 }
 
-// FXC-4139: a tab at the row's last column starts no row, so a record walked a
-// long run of them one step for each tab, as the shared wrap did before #5818.
 test "a paged command record steps over a run of tabs past the row's end at once" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -7447,9 +7403,6 @@ test "a paged command record steps over a run of tabs past the row's end at once
     };
 }
 
-// FXC-4304: the readers hand a paged record its text in runs, which can cut a
-// wide letter, a run of tabs, or a mark from the letter it goes with, and no
-// test cut them there.
 test "a paged command record draws the same rows from pieces as from the whole record" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -7502,9 +7455,8 @@ test "a paged command record draws the same rows from pieces as from the whole r
     };
 }
 
-// FXC-4304: an empty record wraps to nothing, so its wrap ticks nothing, and a
-// block or a result of thousands of empty lines rendered them all with no poll
-// (R2.1).
+// An empty record wraps to nothing, so its wrap ticks nothing, yet a block or
+// a result of thousands of empty lines polls while it renders them (R2.1).
 test "a pending key stops each Ctrl+O command record in memory in a run of empty lines" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -7556,9 +7508,9 @@ test "a pending key stops each Ctrl+O command record in memory in a run of empty
     }
 }
 
-// FXC-4304: a stored result's fallbacks copied a block's raw entries, after a
-// scan of every transcript entry, and wrote a result that is not a command's
-// output, with no checkpoint, so a pending key waited for all of it (R2.1).
+// A stored result's fallbacks copy a block's raw entries, after a scan of
+// every transcript entry, and write a result that is not a command's output,
+// with checkpoints, so a pending key never waits for all of it (R2.1).
 test "a pending key stops a command fallback while it copies a block's entries or writes a result" {
     const alloc = std.testing.allocator;
     const plain = transcript_blocks.Styles{
@@ -7617,9 +7569,6 @@ test "a pending key stops a command fallback while it copies a block's entries o
     }
 }
 
-// FXC-4304: a result that is not a command's output goes out under the detail
-// indent a piece at a time now, and the pieces can cut a letter, an escape,
-// or a line from the rest of it.
 test "a result written under the detail indent in pieces is the same as written whole" {
     const alloc = std.testing.allocator;
     const piece = terminal_safe_piece_bytes;
@@ -7642,9 +7591,9 @@ test "a result written under the detail indent in pieces is the same as written 
     try std.testing.expectEqualStrings(whole.written(), pieces.written());
 }
 
-// From #6437's deep review (FXC-4682): a piece of the indented result was
-// 4096 bytes by its own number, not one checkpoint quota, so a smaller quota
-// would poll only once for each piece (R1.8, R2.1).
+// A piece of the indented result is one checkpoint quota, not 4096 bytes by
+// its own number, so a smaller quota still polls once for each quota
+// (R1.8, R2.1).
 test "a result written under the detail indent polls for input once for each checkpoint quota" {
     const alloc = std.testing.allocator;
     const quotas = 8;
@@ -8023,7 +7972,7 @@ const StreamProjectionSink = struct {
     alloc: Allocator,
     /// The decoder hands the text on one codepoint at a time, so the sink
     /// joins the codepoints of a piece and hands the record runs, which it
-    /// steps over at once, such as a run of tabs at the row's end (#6015).
+    /// steps over at once, such as a run of tabs at the row's end.
     /// The reader hands them on after each piece, which ends at the line's
     /// end at the latest (`flush`). The sink holds only text of the record's
     /// last generation, which no `replaceLine` follows.
@@ -8158,9 +8107,6 @@ const CommandReaderFixture = struct {
     }
 };
 
-// FXC-4309: each Ctrl+O command reader took a stored record one byte at a
-// time, five readers for each pass, so 1 MiB of tabs took about 2 s a pass in
-// a debug build.
 test "the Ctrl+O command readers read a stored record in runs, not one byte at a time" {
     const alloc = std.testing.allocator;
     var text: std.ArrayList(u8) = .empty;
@@ -8184,7 +8130,7 @@ test "the Ctrl+O command readers read a stored record in runs, not one byte at a
     }
 }
 
-// FXC-4309: a reader decodes at most `command_record_piece_bytes` between two
+// A reader decodes at most `command_record_piece_bytes` between two
 // takes, and each take counts its bytes as work, so a long record still polls
 // for input once for each quota of work, as when the readers took one byte at
 // a time (R2.1).
@@ -8211,9 +8157,7 @@ test "the Ctrl+O command readers poll for input once for each checkpoint quota t
     }
 }
 
-// From #6100's gate (FXC-4326): the poll test read only stdout, so a reader
-// that skipped the other stream's runs without counting them as work passed
-// every test. A reader of one stream reads the other's bytes too, and skips
+// A reader of one stream reads the other's bytes too, and skips
 // them, so a pending key must stop it there (R2.1).
 test "a pending key stops a Ctrl+O command reader while it skips the other stream's runs" {
     const alloc = std.testing.allocator;
@@ -8275,9 +8219,6 @@ test "a pending key stops a Ctrl+O command reader while it skips the other strea
     }
 }
 
-// FXC-4326: each of the five readers of a Ctrl+O pass scanned a command
-// result's envelope for its bodies when it opened, about 6 ms for each MiB in
-// a release build, so one pass read the whole result five times more.
 test "a Ctrl+O pass scans a command result for its bodies once, and draws the rows it drew" {
     const alloc = std.testing.allocator;
     const chunks = [_]CommandReaderFixture.Chunk{
@@ -8309,9 +8250,9 @@ test "a Ctrl+O pass scans a command result for its bodies once, and draws the ro
     }
 }
 
-// From #6184's deep review (FXC-4598): a result too large for the bounded
-// source reaches the merged source only after the bounded source scanned it,
-// and the merged source scanned it again.
+// A result too large for the bounded source reaches the merged source only
+// after the bounded source scanned it, so the merged source must not scan it
+// again.
 test "a Ctrl+O pass scans a command result too large for the bounded source once" {
     const alloc = std.testing.allocator;
     var text: std.ArrayList(u8) = .empty;
@@ -8343,9 +8284,6 @@ test "a Ctrl+O pass scans a command result too large for the bounded source once
     try std.testing.expectEqualStrings(merged_rows, pass_rows);
 }
 
-// FXC-4309: the projection sink holds a piece's text until the piece ends, so
-// the text that the decoder hands on only at the end, a cut escape written
-// out as text, must still reach the rows.
 test "the Ctrl+O command readers draw a cut escape at a record's end" {
     const alloc = std.testing.allocator;
     const fixture = try CommandReaderFixture.initStdout(alloc, "abc\x1b[31");
@@ -8360,12 +8298,6 @@ test "the Ctrl+O command readers draw a cut escape at a record's end" {
     }
 }
 
-// FXC-4309: the readers take runs now, and a record still ends where it ended
-// when they took one byte at a time: at a line end, in the stream it is in,
-// whether a replay page, a stored result's page, or a frame cuts it.
-// From #6100's review (FXC-4361): a piece of control bytes decodes to text
-// four to eight times its size, more than the projection sink holds, which it
-// hands on in parts. Nothing tested that it loses none of it.
 test "a Ctrl+O command reader hands on all of a piece that decodes to more text than its sink holds" {
     const alloc = std.testing.allocator;
     // A NUL draws as `\x00`, a C1 control as `\u{0085}`, and a byte that is
@@ -8463,7 +8395,7 @@ fn appendMergedCommandSource(
     // than scan the whole result again.
     const body_ranges = order.bytes.source.bodyRanges();
     // Each reader holds an open file, and the next one's open can fail, so
-    // each takes its own defer as soon as it opens (FXC-4151).
+    // each takes its own defer as soon as it opens.
     var stdout_generation = try StreamGenerationReader.init(alloc, capability, stored, body_ranges, .stdout, walker.build_checkpoint);
     defer stdout_generation.deinit(alloc);
     var stderr_generation = try StreamGenerationReader.init(alloc, capability, stored, body_ranges, .stderr, walker.build_checkpoint);
@@ -9203,11 +9135,11 @@ fn renderProjectionWindow(
 
 const LifecycleContext = struct {
     pub fn hash(_: LifecycleContext, id: types.ToolLifecycleId) u64 {
-        return std.hash.Wyhash.hash(id.turn_id, id.call_id);
+        return id.hash();
     }
 
     pub fn eql(_: LifecycleContext, lhs: types.ToolLifecycleId, rhs: types.ToolLifecycleId) bool {
-        return lhs.turn_id == rhs.turn_id and std.mem.eql(u8, lhs.call_id, rhs.call_id);
+        return lhs.eql(rhs);
     }
 };
 
@@ -9734,8 +9666,7 @@ const ProjectionComposeContext = struct {
 };
 
 /// `bytes` with its SGR escapes left out.
-/// Counts the bytes each step reads as work for `checkpoint` (R2.1,
-/// FXC-4617).
+/// Counts the bytes each step reads as work for `checkpoint` (R2.1).
 fn writeWithoutSgr(writer: *std.Io.Writer, bytes: []const u8, checkpoint: ?*BuildCheckpoint) !void {
     var index: usize = 0;
     while (index < bytes.len) {

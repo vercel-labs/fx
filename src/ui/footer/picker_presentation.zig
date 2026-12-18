@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
 const login_flow = @import("../../core/auth/login_flow.zig");
@@ -1115,7 +1116,7 @@ pub fn composePickerStatusRowWithProvider(
         .fork => "nothing to fork yet",
         .agents => "no fx instances open",
         .mcp => "no MCP items available",
-        .monitors => "No monitors are running.",
+        .monitors => if (experiment_build.included) "No monitors are running." else "",
         .usage => usage_presentation.no_matching_models_text,
         .auth => "authentication actions unavailable",
     };
@@ -2979,10 +2980,9 @@ test "each subscription's sign-in action links its address only while a terminal
 }
 
 test "a sign-in address or code drawn as text shows its escapes and starts no sequence" {
-    // From #4762's review: when the Vercel address could not be a link, its
-    // row drew the address as the sign-in server sent it, and the code row
-    // drew the code the same way, so their escape sequences reached the
-    // terminal (R4.6).
+    // When the Vercel address cannot be a link, its row and the code row show
+    // their escapes as text, so no sequence from the sign-in server reaches
+    // the terminal (R4.6).
     const alloc = std.testing.allocator;
     const sequences = "\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\\x07\x1b[2J";
     const snapshot: login_flow.SignInSnapshot = .{

@@ -882,9 +882,9 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             self.assert_libfx_publish_step_is_guarded(broken)
 
     def test_moving_the_publish_env_moves_only_its_block(self) -> None:
-        # The gate of #6193: with env: after run: |, the move cut from env:
-        # to the next `        run: |` text, in a later job, and the guard
-        # still failed on that cut, so assertRaises passed on a wrong match.
+        # With env: after run: |, the move must not cut from env: to the next
+        # `        run: |` text in a later job: the guard would still fail on
+        # that cut, so assertRaises would pass on a wrong match.
         workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
         step = workflow_step(workflow, LIBFX_PUBLISH_STEP_NAME)
         env = step[step.index("        env:\n") : step.index("        run: |\n")]
@@ -898,9 +898,9 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         )
 
     def test_moving_the_publish_env_keeps_its_comments_and_trailing_spaces(self) -> None:
-        # The deep review of #6193: a comment at the step key indent inside
-        # env: ended the block, so only the env: line moved, and `env:  `
-        # with trailing spaces was no env: line.
+        # A comment at the step key indent inside env: does not end the
+        # block, so the whole block moves, and `env:  ` with trailing spaces
+        # is an env: line.
         workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
         step = workflow_step(workflow, LIBFX_PUBLISH_STEP_NAME)
         for header in ("        env:\n        # note\n", "        env:  \n", "        env:\t# note\n"):
@@ -914,9 +914,9 @@ class MacosSigningWorkflowTests(unittest.TestCase):
                     self.assertNotIn(line, workflow_step(moved, LIBFX_PUBLISH_STEP_NAME))
 
     def test_moving_the_publish_env_needs_the_steps_own_env_line(self) -> None:
-        # The gate of #6193: the move read the first `        env:` text after
-        # the step's name, a deeper copy too, so it cut a step with no env:
-        # of its own, and the guard failed on that cut instead.
+        # The move reads only the step's own `        env:` line, not a deeper
+        # copy, so a step with no env: of its own fails as such, not on a
+        # wrong cut.
         workflow = PUBLISH_LIBFX_WORKFLOW_PATH.read_text(encoding="utf-8")
         step = workflow_step(workflow, LIBFX_PUBLISH_STEP_NAME)
         broken = workflow.replace(step, step.replace("        env:\n", "        with:\n          env:\n", 1), 1)
@@ -1492,9 +1492,9 @@ def moved_after_with_comment(job: str, mark: str) -> str:
 
 
 class RawReadDecoyTests(unittest.TestCase):
-    """The deep review of #6122: these reads found a step's script or a
-    command by a raw substring, so a comment or a deeper copy could stand in
-    for the real line."""
+    """These reads find a step's script or a command by its own line, not by
+    a raw substring, so a comment or a deeper copy cannot stand in for the
+    real line."""
 
     def test_a_step_that_lost_its_run_block_is_found(self) -> None:
         release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -1520,8 +1520,8 @@ class RawReadDecoyTests(unittest.TestCase):
                     step_script(broken)
 
     def test_a_missing_mark_of_either_kind_is_out_of_order(self) -> None:
-        # The deep review of #6161: a missing step name line raised
-        # ValueError, while a missing command was False.
+        # A missing step name line is False, as a missing command is, not a
+        # ValueError.
         job = "    steps:\n      - run: echo hi\n"
         for order in (SIGN_RELEASE_ORDERS[1], PACKAGE_LINUX_ORDER, ("echo hi", "missing command")):
             with self.subTest(order=order[1]):

@@ -115,7 +115,7 @@ function checkpoints(bytes: Buffer): number {
   return parseCompleteJsonlLines<{ kind?: string }>(bytes.toString()).filter((line) => line.kind === "compacted").length;
 }
 
-test("FXC-2052: checkpoints ignores a half-written last JSONL line", () => {
+test("checkpoints ignores a half-written last JSONL line", () => {
   expect(checkpoints(Buffer.from('{"kind":"compacted"}\n{"kind":"turn","text":"half'))).toBe(1);
   expect(checkpoints(Buffer.from('{"kind":"turn","text":"half'))).toBe(0);
   expect(checkpoints(Buffer.from('{"kind":"compacted"}\n{"kind":"compacted"}\n'))).toBe(2);
@@ -2080,7 +2080,7 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
       line.kind === "item" && line.type === "tool_result" && line.data?.call_id === id && /^result-./.test(line.data?.artifact_ref ?? "")));
     // Each run's tape is searched here, before the root goes, in fx's writes
     // joined as well as in the file: the file has a frame header between two
-    // writes (FXC-4196).
+    // writes.
     const neverWritten = scenario.neverWritten;
     const tapes = neverWritten
       ? stderrPaths.map((path) => neverWritten.filter((raw) => tapeHoldsText(tapePathOf(path), raw)))

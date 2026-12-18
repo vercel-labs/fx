@@ -52,6 +52,7 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const error_words = @import("../shared/error_words.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const mcp_access_policy = @import("../mcp/access_policy.zig");
 const tool_admission = @import("tool_admission.zig");
@@ -1057,7 +1058,7 @@ fn executeRegisteredTool(
     // A command reaches the bridge when the session has MCP tools, and with
     // the child_cooperation experiment always, so `fx session info` can ask
     // about its session; its `fx mcp call` then finds no MCP tool.
-    if (has_mcp_tools or experiments.on(.child_cooperation)) {
+    if (has_mcp_tools or (experiment_build.included and experiments.on(.child_cooperation))) {
         dispatch_ctx.mcp_call_agent = ctx.mcp_call_agent;
         dispatch_ctx.mcp_call_root_user_intent_context = ctx.root_user_intent_context;
         dispatch_ctx.mcp_call_row = if (ctx.output_chunk_lifecycle_id) |id|
@@ -1148,7 +1149,7 @@ const McpCallBridgeState = struct {
             .lookup_fn = lookupBridge,
             // A status is part of the experiment; with it off the bridge still
             // answers a command that sends one, and nothing shows it.
-            .status_fn = if (self.runtime.command_status != null and experiments.on(.child_cooperation)) showBridgeStatus else null,
+            .status_fn = if (experiment_build.included and self.runtime.command_status != null and experiments.on(.child_cooperation)) showBridgeStatus else null,
         };
     }
 };
@@ -1551,7 +1552,7 @@ const BridgeCallRow = struct {
         const words = mcp_tool_words.words(arena, tool, name, "") catch mcp_tool_words.unnamed;
         const row: BridgeCallRow = .{
             .publisher = publisher,
-            .id = .{ .turn_id = parent.turn_id, .call_id = request_id },
+            .id = .{ .turn_id = parent.turn_id, .step_id = parent.step_id, .call_id = request_id },
             .shell_call_id = parent.call_id,
             .tool = tool,
             .name = name,
@@ -2456,7 +2457,7 @@ test "a subagent whose MCP view the servers changed under hears why for toolbox 
     try expectContains(same.model_output, "No tool named mcp_fixture_echo is in the toolbox menu.");
 }
 
-test "FXC-2576: toolbox open of a tool on a changed MCP server gives people the plain name" {
+test "toolbox open of a tool on a changed MCP server gives people the plain name" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8342,10 +8343,6 @@ const McpFixture = struct {
 
     fn hasTrue(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
         return true;
-    }
-
-    fn hasFalse(_: *anyopaque, _: []const u8) bool {
-        return false;
     }
 
     fn validateArguments(raw_ctx: *anyopaque, arena: Allocator, _: []const u8, arguments_json: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.ValidationResult {

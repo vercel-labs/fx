@@ -399,11 +399,12 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         /// ↓ in an idle composer, which history has nothing past, opens the
-        /// agent list when there is another agent to switch to.
+        /// combined agent and monitor list when there is another agent or an
+        /// active monitor on the originating instance.
         fn downOpensAgentList(app: *App) bool {
             if (comptime !@hasDecl(App, "openAgentsMenu")) return false;
             const runtime = app_agents_runtime.Runtime(App);
-            return runtime.composerIdle(app) and runtime.hasAnotherAgent(app);
+            return runtime.composerIdle(app) and runtime.canOpenMenu(app);
         }
 
         /// Pulls the newest queued steering prompt the user wrote that still
@@ -3783,7 +3784,7 @@ test "file picker loading Tab preserves pending request and Enter never queues a
     try std.testing.expectEqual(edit_contract.InsertResult.inserted, (try rt.submitFilePickerOnEnter(&app, (&app).agent(), 4096)).?);
 }
 
-test "FXC-2023 T5: catalogMenuOwnsSurface treats active /mcp menu as owning composer surface" {
+test "catalogMenuOwnsSurface treats active /mcp menu as owning composer surface" {
     const alloc = std.testing.allocator;
     const McpSurfaceTestApp = struct {
         alloc: std.mem.Allocator,
@@ -3819,7 +3820,7 @@ test "FXC-2023 T5: catalogMenuOwnsSurface treats active /mcp menu as owning comp
     try std.testing.expect(!rt.filePickerEligible(&app, app.agent()));
 }
 
-test "FXC-2235: closeComposerMenusForPicker closes app.mcp host menu without mcpHostMenuKey" {
+test "closeComposerMenusForPicker closes app.mcp host menu without mcpHostMenuKey" {
     const alloc = std.testing.allocator;
     const McpOnlyFakeApp = struct {
         alloc: std.mem.Allocator,

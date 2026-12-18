@@ -533,10 +533,6 @@ pub const TurnContext = struct {
         return self.hosted_worker orelse &self.worker;
     }
 
-    pub fn managedExecutionRuntime(self: *TurnContext) *managed_execution.Runtime {
-        return &self.managed_executions;
-    }
-
     pub fn appendLiveText(_: *TurnContext, _: []const u8) void {}
 
     pub fn appendLiveEvent(
@@ -1076,7 +1072,7 @@ test "a subagent's tool calls are decided against its admission, whichever engin
     );
 }
 
-test "FXC-2119: resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
+test "resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
     const alloc = std.testing.allocator;
     const Host = struct {
         var current_rules: []types.PermissionRule = &.{};

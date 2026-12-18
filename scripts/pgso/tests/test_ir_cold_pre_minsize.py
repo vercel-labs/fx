@@ -97,7 +97,7 @@ def _find_llvm_tools() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathli
     It looks only in the folder `FX_PGSO_TEST_LLVM_BIN` names, the Homebrew
     installs, and `PATH`, and runs `opt --version` on what it finds there.
     A shared temp folder such as /tmp is never searched, since another
-    account on the host could put an `opt` there (vercel-labs/fx/156).
+    account on the host could put an `opt` there.
     """
     candidates: list[pathlib.Path] = []
     if env_bin := os.environ.get("FX_PGSO_TEST_LLVM_BIN"):
@@ -130,7 +130,7 @@ def _find_llvm_tools() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathli
 class LlvmToolDiscoveryTests(unittest.TestCase):
     """Discovery runs `opt --version` on what it finds, so it must look only
     where the developer chose or a trusted install put LLVM, never in a
-    folder that another account on the host can write (vercel-labs/fx/156)."""
+    folder that another account on the host can write."""
 
     def _programs_discovery_runs(self, environ: dict[str, str]) -> list[str]:
         ran: list[str] = []

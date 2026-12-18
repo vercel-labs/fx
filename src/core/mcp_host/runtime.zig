@@ -20,7 +20,8 @@ const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
-const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
+const mods_included = @import("../config/experiment_build.zig").native;
+const mods = if (mods_included) @import("../mods/mods.zig") else struct {};
 const debug_trace = @import("../shared/debug_trace.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
@@ -417,11 +418,11 @@ pub const Notify = struct {
     notice: *const fn (context: *anyopaque, notice: Notice) void,
 };
 
-// libfx has no mods. Every `struct {}` is its own type, so the stub is named
+// libfx and stable builds have no mods. Every `struct {}` is its own type, so the stub is named
 // once and every signature that passes a mod pin set or the mods root uses it.
 const LibfxNone = struct {};
-pub const ModPinsArg = if (build_options.libfx) LibfxNone else ?*mods.ModPins;
-pub const ModsRootArg = if (build_options.libfx) LibfxNone else ?[]const u8;
+pub const ModPinsArg = if (!mods_included) LibfxNone else ?*mods.ModPins;
+pub const ModsRootArg = if (!mods_included) LibfxNone else ?[]const u8;
 
 pub const Options = struct {
     client_version: []const u8,
@@ -448,8 +449,8 @@ pub const Options = struct {
     /// Null runs every server here, as before.
     share: ?Share = null,
     /// Enabled mod pins held by the runtime while loaded or serving (`tests/tla/mods/ModServe.tla` ServersPinned).
-    mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
-    mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
+    mod_pins: ModPinsArg = if (!mods_included) .{} else null,
+    mods_root: ModsRootArg = if (!mods_included) .{} else null,
     /// The absolute folder that keeps each server's tool names from the last list fx got
     /// (`saved_tool_names.zig`), so the next launch's toolbox menu names them before the server runs.
     /// Null keeps none.
@@ -587,8 +588,8 @@ const Request = struct {
         reload: struct {
             configs: []const mcp_contract.McpServerConfig,
             inherited: *const std.process.Environ.Map,
-            mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
-            mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
+            mod_pins: ModPinsArg = if (!mods_included) .{} else null,
+            mods_root: ModsRootArg = if (!mods_included) .{} else null,
         },
 
         /// Whether handling it could start a server.
@@ -794,7 +795,7 @@ pub const Runtime = struct {
     /// serving a live/retired slot (`tests/tla/mods/ModServe.tla` ServersPinned).
     pin_tracker: PinTracker = .{},
 
-    const PinTracker = if (build_options.libfx) struct {
+    const PinTracker = if (!mods_included) struct {
         fn deinit(_: *@This(), _: Allocator) void {}
         fn releaseAll(_: *@This(), _: Allocator, _: bool) void {}
         fn onSlotDestroyed(_: *@This(), _: Allocator, _: u64) void {}
@@ -1445,7 +1446,7 @@ pub const Runtime = struct {
     /// `configs` and `inherited` are read only during the call. The host's
     /// lifecycle is modeled in `tests/tla/mcp_host/HostLifecycle.tla`.
     pub fn reload(r: *Runtime, configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map) Error!Reloaded {
-        return r.reloadWithPins(configs, inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+        return r.reloadWithPins(configs, inherited, if (!mods_included) .{} else null, if (!mods_included) .{} else null);
     }
 
     pub fn reloadWithPins(
@@ -1817,7 +1818,7 @@ pub const Runtime = struct {
     }
 
     /// Server `i`'s login ended: removes the names fx kept of its tools, so the next login, maybe of another
-    /// account, shows none of them before its own list comes (Vercel Security Review vercel-labs/fx/234). The list
+    /// account, shows none of them before its own list comes. The list
     /// the engine still holds came for the login that ended, so only another list is kept again.
     fn forgetToolNames(r: *Runtime, i: usize) void {
         r.flags[i].names_settled = r.heldListFingerprint(i);
@@ -5418,7 +5419,7 @@ test "a call cancelled before it is queued never reaches its server, and ends ca
     try testing.expectEqual(@as(usize, 0), f.slowCalls());
 }
 
-// From the review of #5644: `fx mcp show` and `fx mcp add` ask for a list
+// `fx mcp show` and `fx mcp add` ask for a list
 // with the host's closing flag or the terminal's hang-up, past the catalog.
 test "a tools wait cancelled before it is queued starts no server and ends cancelled" {
     var f: Fixture = undefined;
@@ -5560,7 +5561,7 @@ test "the command check reads a shared server's command from the config it regis
     try testing.expect(!try commandMissingOf(statuses, "fake"));
 }
 
-// From the review of #6294: the sign-in job passes its cancel so a login
+// The sign-in job passes its cancel so a login
 // cancelled at exit never opens a listener or a browser.
 test "a login cancelled before it is queued never reaches the owner and ends cancelled" {
     var f: Fixture = undefined;

@@ -128,6 +128,7 @@ pub const Source = struct {
         errdefer alloc.free(call_id);
         try self.full_diff_lifecycles.append(alloc, .{
             .turn_id = lifecycle_id.turn_id,
+            .step_id = lifecycle_id.step_id,
             .call_id = call_id,
         });
     }
@@ -146,8 +147,7 @@ pub const Source = struct {
     ) bool {
         const self: *Source = @ptrCast(@alignCast(raw));
         for (self.full_diff_lifecycles.items) |candidate| {
-            if (candidate.turn_id == lifecycle_id.turn_id and
-                std.mem.eql(u8, candidate.call_id, lifecycle_id.call_id)) return true;
+            if (candidate.eql(lifecycle_id)) return true;
         }
         return false;
     }
@@ -328,6 +328,7 @@ pub fn cloneCommandBlockForPageSnapshot(
     const lifecycle_id: ?types.ToolLifecycleId = if (source.lifecycle_id) |id|
         .{
             .turn_id = id.turn_id,
+            .step_id = id.step_id,
             .call_id = try alloc.dupe(u8, id.call_id),
         }
     else
@@ -759,9 +760,6 @@ test "a page build asked to stop ends at its next checkpoint with no page" {
     try std.testing.expect(task.takePreparedWindow() == null);
 }
 
-// FXC-4303: the page build made its checkpoint only after the projection
-// build, so a close, a resize, or a newer page waited for the whole
-// projection, such as the wrap of a retained command block of up to 1 MiB.
 test "a page build asked to stop ends inside its projection build" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     // More units than the checkpoint's work between two polls, and the rest

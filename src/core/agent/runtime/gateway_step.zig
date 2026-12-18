@@ -163,6 +163,7 @@ fn gatewayCallFacts(completion: types.ModelCompletion, sent_effort: *const ?type
         .effort = if (sent_effort.*) |*effort| effort.label() else "",
         .cache_read_tokens = clampTokenCount(completion.usage.cache_read_tokens),
         .cache_write_tokens = clampTokenCount(completion.usage.cache_write_tokens),
+        .failure_cause = completion.provider_failure_cause,
     };
 }
 
@@ -203,10 +204,10 @@ fn recordProviderResultMetric(
     const input_tokens = clampTokenCount(completion.usage.input_tokens);
     const output_tokens = clampTokenCount(completion.usage.output_tokens);
     const terminal_stop_reason = if (completion.finish_reason) |reason| reason.label() else "";
-    const error_message: ?[]u8 = if (failure) |value| if (value.http_status) |status| if (value.detail) |detail|
-        traceErrorMessage(std.heap.c_allocator, status, detail, credential) catch null
-    else
-        null else null else null;
+    const error_message = providerFailureWords(std.heap.c_allocator, result, credential) catch |err| message: {
+        debug_trace.logf("agent", "trace error message dropped err={s} dropped=provider_failure_words", .{@errorName(err)});
+        break :message null;
+    };
     defer if (error_message) |message| std.heap.c_allocator.free(message);
 
     runtime_telemetry.recordGatewayCallMetricWithDiagnostics(
@@ -390,6 +391,25 @@ test "a reply's generation ID and served-by reach the trace only as valid text" 
     try std.testing.expectEqualStrings("", calls[0].servedBy());
     try std.testing.expectEqualStrings("gen_01JC7P5XQ2M8VZ000000000001", calls[1].generationId());
     try std.testing.expectEqualStrings("bedrock", calls[1].servedBy());
+}
+
+test "a provider error event's words and its cause reach the trace, with this call's key masked" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const key = "fixture-secret-key";
+    const refused: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .finish_reason = .provider_error,
+        .provider_failure_cause = .non_retryable,
+        .provider_failure_detail = "cyber_policy: This content was flagged for possible cybersecurity risk. Key " ++ key ++ " was sent.",
+    } } };
+    recordProviderResultMetric("test/model", "", 0, refused, .{ .turn_id = 1, .step_id = 1, .try_number = 1 }, key, null, null);
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotNetworkCalls(&calls));
+    const words = calls[0].gatewayErrorMessage();
+    try std.testing.expect(std.mem.startsWith(u8, words, "cyber_policy: This content was flagged for possible cybersecurity risk."));
+    try std.testing.expect(std.mem.find(u8, words, key) == null);
+    try std.testing.expectEqual(@as(?types.ProviderFailureCause, .non_retryable), calls[0].failure_cause);
 }
 
 test "a reply that came back with status 200 but did not answer is a failed call in the trace, with its try" {
@@ -598,6 +618,25 @@ test "the trace names the provider of a finished and a failed call" {
     try std.testing.expectEqual(@as(?u32, null), calls[1].output_tokens);
 }
 
+/// What the provider said about a call that failed, masked as
+/// `traceErrorMessage` masks it: an HTTP error's body, or the error event
+/// that ended a stream with status 200. Null when the provider said nothing.
+/// The trace and the saved call record both read it. The caller owns the
+/// result.
+pub fn providerFailureWords(alloc: Allocator, result: agent_stream_provider.Result, credential: ?[]const u8) !?[]u8 {
+    switch (result) {
+        .failed => |failure| {
+            const status = failure.http_status orelse return null;
+            const detail = failure.detail orelse return null;
+            return try traceErrorMessage(alloc, status, detail, credential);
+        },
+        .completed => |completed| {
+            const detail = completed.completion.provider_failure_detail orelse return null;
+            return try maskedErrorDetail(alloc, detail, credential);
+        },
+    }
+}
+
 /// The provider's words for `/trace`, clipped the way fx shows them, with
 /// the credential this call sent masked, when it sent one, and every token
 /// of a known shape. Not every provider masks its error body, a provider can
@@ -605,10 +644,16 @@ test "the trace names the provider of a finished and a failed call" {
 /// it for every provider, in the whole body, with its JSON escapes decoded,
 /// before the clip. The caller owns the result.
 fn traceErrorMessage(alloc: Allocator, status: std.http.Status, detail: []const u8, credential: ?[]const u8) ![]u8 {
-    var key_slot: [1][]const u8 = undefined;
-    const masked = try chat_completions_protocol.redact_error_detail(alloc, detail, chat_completions_protocol.secretList(&key_slot, credential));
+    const masked = try maskedErrorDetail(alloc, detail, credential);
     defer secret.zeroAndFree(alloc, masked);
     return gateway_error_format.formatHttpRecoveryDiagnostic(alloc, status, masked);
+}
+
+/// `detail` with `credential` and every token of a known shape masked. The
+/// caller owns the result.
+fn maskedErrorDetail(alloc: Allocator, detail: []const u8, credential: ?[]const u8) ![]u8 {
+    var key_slot: [1][]const u8 = undefined;
+    return chat_completions_protocol.redact_error_detail(alloc, detail, chat_completions_protocol.secretList(&key_slot, credential));
 }
 
 test "the trace's error message masks the key before clipping and after decoding" {
@@ -1115,7 +1160,7 @@ test "selected MCP schemas replace old definitions without duplicate names" {
     try std.testing.expect(!properties.contains("old_value"));
 }
 
-test "FXC-2296: gatewayHttpErrorDetail allocation sweep returns OutOfMemory and never WriteFailed" {
+test "gatewayHttpErrorDetail allocation sweep returns OutOfMemory and never WriteFailed" {
     const Sweep = struct {
         fn run(alloc: Allocator) !void {
             const detail = gatewayHttpErrorDetail(

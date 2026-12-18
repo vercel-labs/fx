@@ -261,11 +261,17 @@ var bridge_state: mcp_call.State = .{ .capacity = 0, .entry_limit = 0 };
 /// returns, and `commandEnded` must follow the command's end
 /// (`managed_execution` `EndNotice`).
 pub fn register(agent: capability_mod.AgentCapability, row: ?capability_mod.RowTarget, root_user_intent_context: []const u8, facts: Facts) !*Registration {
+    return registerForBuild(true, agent, row, root_user_intent_context, facts);
+}
+
+/// The shell selects the same request set for every command in the build.
+/// Without session commands the bridge serves only MCP calls and lookups.
+pub fn registerForBuild(comptime session_commands: bool, agent: capability_mod.AgentCapability, row: ?capability_mod.RowTarget, root_user_intent_context: []const u8, facts: Facts) !*Registration {
     const io = io_mod.getIo();
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
     while (bridge.phase == .stopping) bridge.changed.waitUncancelable(io, &bridge.mutex);
-    if (bridge.phase == .idle) try startLocked(io);
+    if (bridge.phase == .idle) try startLocked(io, session_commands);
     // The core holds the bridge's own registration and its owners.
     if (bridge.registrations.items.len + 1 >= mcp_call.max_owners) return error.McpCallBridgeFull;
     try bridge.registrations.ensureUnusedCapacity(gpa, 1);
@@ -692,7 +698,7 @@ fn nextOwnerLocked() mcp_call.OwnerId {
     }
 }
 
-fn startLocked(io: std.Io) !void {
+fn startLocked(io: std.Io, comptime session_commands: bool) !void {
     // The bridge is idle, so a closer has made it so and holds nothing more:
     // the await only collects it.
     if (bridge.closer) |*closer| {
@@ -740,7 +746,16 @@ fn startLocked(io: std.Io) !void {
     bridge.follower_waits = 0;
     bridge.steps = 0;
     bridge.stop.store(false, .release);
-    bridge.accept_task = std.Io.concurrent(io, acceptLoop, .{}) catch |err| {
+    const Listener = struct {
+        fn run() void {
+            acceptLoop(handle);
+        }
+
+        fn handle(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
+            serve(stream, wake_read, session_commands);
+        }
+    };
+    bridge.accept_task = std.Io.concurrent(io, Listener.run, .{}) catch |err| {
         bridge.listener = null;
         bridge.wake = null;
         return err;
@@ -869,7 +884,7 @@ fn stepNamed(event: mcp_call.Event, cause: []const u8) void {
     applyLocked(mcp_call.step(&bridge_state, event), cause);
 }
 
-fn acceptLoop() void {
+fn acceptLoop(comptime handle: fn (std.Io.net.Stream, posix.fd_t) void) void {
     const io = io_mod.getIo();
     const listener = &bridge.listener.?;
     const wake_read = bridge.wake.?[0];
@@ -912,7 +927,7 @@ fn acceptLoop() void {
         bridge.mutex.lockUncancelable(io);
         bridge.connections += 1;
         bridge.mutex.unlock(io);
-        bridge.connection_tasks.concurrent(io, serve, .{ stream, wake_read }) catch |err| {
+        bridge.connection_tasks.concurrent(io, handle, .{ stream, wake_read }) catch |err| {
             debug_trace.logf("mcp-call", "bridge connection dropped: no task err={s}", .{@errorName(err)});
             finishConnection(io, stream);
             continue;
@@ -1358,7 +1373,7 @@ fn refuse(stream: std.Io.net.Stream, operation: wire.Operation, refusal: mcp_cal
 }
 
 // `closeBridge` awaits this task before closeListenerLocked closes wake_read.
-fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
+fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t, comptime session_commands: bool) void {
     const io = io_mod.getIo();
     defer finishConnection(io, stream);
     var arena_state = std.heap.ArenaAllocator.init(bridge.request_allocator);
@@ -1371,13 +1386,15 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
         if (err == error.Silent) _ = writeReply(stream, .refused, .malformed, refusalMessage(.malformed));
         return;
     };
-    const request = wire.parseRequest(arena, line) catch |err| {
+    const request = wire.parseRequestForBuild(arena, line, session_commands) catch |err| {
         debug_trace.logf("mcp-call", "bridge request malformed err={s}", .{@errorName(err)});
         _ = writeReply(stream, .refused, .malformed, refusalMessage(.malformed));
         return;
     };
 
-    if (request.operation.context()) |op| return answerContext(io, arena, stream, request, op);
+    if (comptime session_commands) {
+        if (request.operation.context()) |op| return answerContext(io, arena, stream, request, op);
+    }
     const admitted = admit(io, stream, request) orelse return;
     const registration = admitted.registration;
     const work = admitted.work;
@@ -2500,20 +2517,6 @@ const PendingCall = struct {
     }
 };
 
-fn waitForConnectionsZero(io: std.Io) !void {
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    bridge.mutex.lockUncancelable(io);
-    defer bridge.mutex.unlock(io);
-    while (bridge.connections > 0) {
-        const remaining = deadline - io_mod.milliTimestamp();
-        if (remaining <= 0) return error.TestTimedOut;
-        bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake } }) catch |err| switch (err) {
-            error.Timeout => {},
-            error.Canceled => |e| return e,
-        };
-    }
-}
-
 test "a command's call runs after its shell call returns, and only a shell call of its own agent follows it" {
     if (!supported) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -3401,19 +3404,4 @@ test "the bridge holds the lock on its live file while it runs, and removes the 
     endCommandAndUnfollow(registration);
     ended = true;
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, live_path, .{}));
-}
-
-fn stepsNow() u64 {
-    const io = io_mod.getIo();
-    bridge.mutex.lockUncancelable(io);
-    defer bridge.mutex.unlock(io);
-    return bridge.steps;
-}
-
-fn waitForWaitingFollows(want: u32) !void {
-    try waitOnBridge(want, struct {
-        fn done(context: u32) bool {
-            return bridge.waiting_follows >= context;
-        }
-    }.done);
 }

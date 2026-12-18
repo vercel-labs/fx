@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
@@ -1110,8 +1111,10 @@ const AskContext = struct {
         self.workspace_access.deinit(self.alloc);
         self.worker.deinit(std.heap.c_allocator);
         // The subagents and the worker that could place a command have ended.
-        if (self.sandbox_policy) |loaded| loaded.destroy();
-        self.sandbox_policy = null;
+        if (comptime experiment_build.included) {
+            if (self.sandbox_policy) |loaded| loaded.destroy();
+            self.sandbox_policy = null;
+        }
         self.turn_capture.deinit();
         // `fx ask` is the whole process: retention's maintenance ends here.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
@@ -1120,7 +1123,9 @@ const AskContext = struct {
         if (self.refreshed_credential) |*credential| credential.deinit(self.alloc);
         self.capability_resolver.deinit(self.alloc);
         self.lifecycle_runtime.deinit();
-        if (self.user_hooks) |*rt| rt.deinit();
+        if (comptime experiment_build.included) {
+            if (self.user_hooks) |*rt| rt.deinit();
+        }
         self.tool_identities.deinit(self.alloc);
         if (self.v2) |v2| v2.close();
         self.v2 = null;
@@ -1482,7 +1487,7 @@ const AskContext = struct {
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
-            .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
+            .command_status = if (comptime experiment_build.included) .{ .context = @ptrCast(self), .show_fn = onCommandStatus } else null,
             .session_child_capability = self.sessionChildCapability(),
             .ephemeral_command_replay = self.managed_executions.replayStore(),
             .terminal_client = &self.terminal_client,
@@ -2255,10 +2260,14 @@ fn missingCredentialResult(
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
     definitions: []const configured_provider.Definition,
+    /// Why startup could not load the credential, when it knows, such as an
+    /// older fx that changed the shared fx login.
+    load_failure: ?credentials.LoadFailure,
 ) !PromptRunResult {
     const status = auth_runtime.StatusSnapshot{
         .required_source = auth_runtime.requestedSource(provider, preferred),
         .google_saved_without_active = auth_runtime.googleSavedWithoutActive(alloc, provider),
+        .failure = if (load_failure) |failure| auth_runtime.classifyCredentialFailure(failure.source, failure.err) else null,
     };
     const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
     const message = (try status.missingHelpFor(alloc, .cli, definition)).?;
@@ -2470,7 +2479,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             }
             if (auth_runtime.preparationError(auth_runtime.classifyCredentialFailure(failure.source, failure.err))) |err| return err;
         }
-        return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference, startup.configured_providers.definitions);
+        return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference, startup.configured_providers.definitions, startup.credential_load_failure);
     }
 
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
@@ -2507,17 +2516,19 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.mode_id = mode_id;
     ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
     ctx.context_enabled = startup.context_enabled;
-    ctx.workspace_capture = startup.workspace_capture;
-    ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
-        .enabled = startup.experimental_hooks,
-        .home = io_mod.homeDir(),
-        .workspace_root = ctx.workspace_root,
-    }) catch |err| blk: {
-        debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
-        break :blk null;
-    };
-    if (comptime !host_target.is_wasm) {
-        if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
+    if (comptime experiment_build.included) {
+        ctx.workspace_capture = startup.workspace_capture;
+        ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
+            .enabled = startup.experimental_hooks,
+            .home = io_mod.homeDir(),
+            .workspace_root = ctx.workspace_root,
+        }) catch |err| blk: {
+            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+        if (comptime !host_target.is_wasm) {
+            if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
+        }
     }
     ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     if (options.save_session) {
@@ -2614,7 +2625,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     const run_paste_mode = beginRunPasteMode();
     defer if (run_paste_mode) ask_presentation.endPasteMode();
     // Before the mode goes off: the shell gets no rest of a paste fx read
-    // part of (vercel-labs/fx/188).
+    // part of.
     defer if (run_paste_mode) ask_presentation.settleOpenPasteAtExit();
     if (options.output_mode.isTerminal()) {
         presenter = ask_presentation.Runtime.init(alloc, .{
@@ -2669,20 +2680,30 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             // Startup has usually just read this credential; preparing that
             // read spares a second read of the store, a Keychain helper on macOS.
             var startup_read = startup.takeCredentialRead(ctx.provider, preferred_source, .refresh_if_needed);
-            routed_credential = if (startup_read) |*read|
-                try auth_runtime.prepareReadCredential(alloc, ctx.provider, read)
-            else if (takeStartupRead(&scope, ctx.provider, preferred_source)) |read|
-                try auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, read.finish())
-            else
-                try auth_runtime.prepareCredential(
+            // Why the read found no credential, when it knows, for the
+            // message: such as an older fx that changed the shared fx login.
+            var read_failure: ?credentials.LoadFailure = null;
+            routed_credential = if (startup_read) |*read| prepared: {
+                read_failure = read.failure;
+                break :prepared try auth_runtime.prepareReadCredential(alloc, ctx.provider, read);
+            } else if (takeStartupRead(&scope, ctx.provider, preferred_source)) |read| prepared: {
+                const finished = read.finish();
+                if (finished) |resolution| read_failure = resolution.failure else |_| {}
+                break :prepared try auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, finished);
+            } else prepared: {
+                const resolved = credentials.resolveForProvider(
                     alloc,
                     routed_transport.provider(),
                     cfg.secret_store,
+                    .refresh_if_needed,
                     ctx.provider,
                     preferred_source,
                 );
+                if (resolved) |resolution| read_failure = resolution.failure else |_| {}
+                break :prepared try auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, resolved);
+            };
             if (routed_credential == null) {
-                return missingCredentialResult(alloc, options, ctx.provider, preferred_source, startup.configured_providers.definitions);
+                return missingCredentialResult(alloc, options, ctx.provider, preferred_source, startup.configured_providers.definitions, read_failure);
             }
             break :routed &routed_credential.?;
         };
@@ -3624,14 +3645,13 @@ fn resolveModelOverride(raw_ctx: ?*anyopaque, alloc: Allocator, raw_model: []con
     return subagent_model_contract.matchCatalogModel(alloc, ids.items, raw_model);
 }
 
-fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
-    std.debug.assert(turn_id != 0);
-    _ = disposition;
+fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
+    std.debug.assert(finished.turn_id != 0);
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (outcome == .failed or outcome == .paused) {
+    if (finished.outcome == .failed or finished.outcome == .paused) {
         ctx.failed = true;
     }
-    if (outcome == .completed) discard_restarted_json_preview(ctx);
+    if (finished.outcome == .completed) discard_restarted_json_preview(ctx);
 }
 
 /// Takes the subagent mail that joined the running turn at a model or final
@@ -5718,7 +5738,7 @@ fn askTerminalMcpQuestionAnswers(
     // The person answers one prompt at a time, and stdin has one reader: a
     // command's approval prompt lets the presentation go while it waits, so
     // only this lock keeps a question from reading an answer meant for it,
-    // also with no presentation (vercel-labs/fx#5971 review B2). Taken before
+    // also with no presentation. Taken before
     // the presentation's lock, as the approval prompt takes it, and given
     // back before the answers are freed.
     ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
@@ -6662,7 +6682,7 @@ fn promptRealPermissionApproval(
     if (stop) |ends| if (ends.isSet()) return error.Cancelled;
 
     // Only keys typed after the prompt showed approve: what waits now came
-    // before it (vercel-labs/fx/160).
+    // before it.
     const before = dropWaitingDecisionInput("before the approval prompt");
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
     try write_stderr(stderr_ctx, label);
@@ -6736,7 +6756,7 @@ fn dropWaitingDecisionInput(reason: []const u8) decision_line.Drop {
 
 /// `dropWaitingDecisionInput` from fx ask's input `fd`.
 /// Whether the drop left a line open goes to `fx_ask_line_open`, so fx ask's
-/// end reads its rest (vercel-labs/fx/228).
+/// end reads its rest.
 pub fn dropWaitingDecisionInputFrom(fd: std.posix.fd_t, reason: []const u8) decision_line.Drop {
     const marks = ask_presentation.paste_marks;
     const drop = decision_line.dropWaiting(fd, &marks.fx_ask_stdin, &marks.fx_ask_read_cut, reason);
@@ -7691,7 +7711,7 @@ test "fx ask deps validate malformed registered calls" {
     defer ctx.deinit();
 
     const deps = agentRuntimeDeps(&ctx);
-    try deps.finalize_turn(deps.ctx, 8, .completed, null);
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = .completed, .disposition = null });
     try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.pending().len);
     const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
     const texts = try validate(deps.ctx, alloc, .{
@@ -8053,7 +8073,7 @@ test "fx ask finalization fails every failed turn" {
         defer ctx.deinit();
         const deps = agentRuntimeDeps(&ctx);
 
-        try deps.finalize_turn(deps.ctx, 8, case.outcome, case.disposition);
+        try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = case.outcome, .disposition = case.disposition });
 
         try std.testing.expectEqual(case.expected_failed, ctx.failed);
         try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.pending().len);
@@ -8643,7 +8663,7 @@ fn promptFromPipeForTest(alloc: Allocator, bytes: []const u8, resource_byte_limi
     return readPromptFromFile(alloc, read_end, resource_byte_limit);
 }
 
-test "FXC-2444: readPromptFromFile reads a Linux /proc file that reports size 0" {
+test "readPromptFromFile reads a Linux /proc file that reports size 0" {
     if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/proc/self/status", .{});
     defer file.close(io_mod.getIo());
@@ -8652,7 +8672,7 @@ test "FXC-2444: readPromptFromFile reads a Linux /proc file that reports size 0"
     try std.testing.expect(std.mem.startsWith(u8, input, "Name:"));
 }
 
-test "FXC-2444: readPromptFromFile reads a piped prompt and keeps the exact resource limit" {
+test "readPromptFromFile reads a piped prompt and keeps the exact resource limit" {
     const alloc = std.testing.allocator;
     const piped = try promptFromPipeForTest(alloc, "piped prompt\n", 64);
     defer alloc.free(piped);
@@ -13354,7 +13374,7 @@ test "CLI keeps an unreplaced preview on failure and discards it on completion" 
         try deps.push_text(deps.ctx, .{ .assistant_source = "Retained preview." });
         try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
         try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
-        try deps.finalize_turn(deps.ctx, 1, outcome, null);
+        try deps.finalize_turn(deps.ctx, .{ .turn_id = 1, .outcome = outcome, .disposition = null });
         try std.testing.expectEqualStrings(
             if (outcome == .completed) "Completed commentary.\n\n" else "Completed commentary.\n\nRetained preview.",
             ctx.assistant_output.items,
@@ -13822,7 +13842,7 @@ test "an answer write that finds the stdout terminal hung up sets the hang-up fl
     var stdout: TestCapture = .{};
     defer stdout.deinit(std.testing.allocator);
     var ctx: AskContext = undefined;
-    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
     ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
     ctx.deps.write_stdout = HungUpStdout.write;
@@ -14101,7 +14121,7 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
     );
     defer presenter.deinit();
     var ctx: AskContext = undefined;
-    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
     ctx.presenter = &presenter;
     const Expected = @TypeOf(presenter.activity_row);
@@ -14193,10 +14213,9 @@ const ScriptedStdin = struct {
 };
 
 test "an MCP question reads its answers only while it owns the terminal's prompt lock, so an open approval prompt never reads them" {
-    // From #5415's security review: a command's approval prompt lets the
-    // presentation go while it waits, so a question that took only the
-    // presentation could read stdin beside it, and a `y` meant for one could
-    // answer the other.
+    // A command's approval prompt lets the presentation go while it waits,
+    // so a question that took only the presentation could read stdin beside
+    // it, and a `y` meant for one could answer the other.
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
     defer stdout_capture.deinit(alloc);
@@ -14260,8 +14279,8 @@ test "an MCP question that ends before its last answer returns null and frees th
 }
 
 test "an MCP question writes its text, labels, and descriptions terminal-safe, whatever the server's checks left" {
-    // From #5283's deep review: the prompt wrote them raw, safe only because
-    // the elicitation code cleans each field first.
+    // The prompt never counts on the elicitation code to clean each field
+    // first.
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
     defer stdout_capture.deinit(alloc);
@@ -14685,7 +14704,7 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
             try deps.push_text(deps.ctx, .assistant_started);
             try deps.push_text(deps.ctx, .{ .assistant_source = "OBSOLETE_PREVIEW " });
             try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
-            try deps.finalize_turn(deps.ctx, 1, .failed, null);
+            try deps.finalize_turn(deps.ctx, .{ .turn_id = 1, .outcome = .failed, .disposition = null });
         }
     }.f);
     defer alloc.free(kept_preview_json);
@@ -15537,7 +15556,7 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
         .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
     });
     var ctx: AskContext = undefined;
-    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
     ctx.alloc = alloc;
     ctx.cfg = testConfig();

@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const composer_history = @import("composer_history.zig");
+const composer_stash = @import("composer_stash.zig");
 const editor_state = @import("editor_state.zig");
 const pasted_blocks = @import("pasted_blocks.zig");
 
@@ -47,6 +48,24 @@ pub const Holder = union(enum) {
         composer: Composer,
     };
 };
+
+/// `SetAside.menu` of the drafts the agents runtime keeps, past the input
+/// runtime's own menus (`Runtime.ownDraft`): the one the agent list set
+/// aside, and the one a screen keeps while another agent is on screen.
+pub const agent_list_menu: u8 = 0xfe;
+pub const hidden_screen_menu: u8 = 0xff;
+
+/// The person's parts of a draft that a menu or a screen set aside.
+pub fn stashed(draft: *const composer_stash.State) Composer {
+    return .{
+        .edit = &draft.edit,
+        .pasted = draft.entities.pasted_blocks.items,
+        .browsing = if (draft.history_nav.index != null) .{
+            .set_aside = draft.history_nav.draftView(),
+            .recall_edited = draft.history_nav.recallEdited(draft.edit.text_revision),
+        } else null,
+    };
+}
 
 /// Whether the box itself holds the person's text, so a kept draft can come
 /// back into it.

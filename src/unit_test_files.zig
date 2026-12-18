@@ -9,6 +9,7 @@ test {
     _ = @import("acp/history_pages.zig");
     _ = @import("acp/input_watch.zig");
     _ = @import("acp/jsonrpc.zig");
+    _ = @import("acp/jsonrpc_codec.zig");
     _ = @import("acp/libfx_hooks.zig");
     _ = @import("acp/libfx_steering.zig");
     _ = @import("acp/mcp_call_lease.zig");
@@ -124,6 +125,7 @@ test {
     _ = @import("core/app/app_mcp_runtime.zig");
     _ = @import("core/app/app_mcp_sign_in_job.zig");
     _ = @import("core/app/app_mods_runtime.zig");
+    _ = @import("core/app/app_monitor_actions.zig");
     _ = @import("core/app/app_monitor_runtime.zig");
     _ = @import("core/app/app_notification_runtime.zig");
     _ = @import("core/app/app_permission_runtime.zig");
@@ -436,6 +438,7 @@ test {
     _ = @import("core/mods/store.zig");
     _ = @import("core/mods/verbs.zig");
     _ = @import("core/monitor/event.zig");
+    _ = @import("core/monitor/line_match.zig");
     _ = @import("core/monitor/menu.zig");
     _ = @import("core/monitor/monitor.zig");
     _ = @import("core/monitor/output_log.zig");
@@ -763,6 +766,7 @@ test {
     _ = @import("core/workspace/render_metrics.zig");
     _ = @import("core/workspace/repo_root.zig");
     _ = @import("core/workspace/statusline_identity.zig");
+    _ = @import("core/workspace/stop_key_metrics.zig");
     _ = @import("core/workspace/subagent_turn_metrics.zig");
     _ = @import("core/workspace/tool_call_metrics.zig");
     _ = @import("core/workspace/tool_files.zig");
@@ -779,6 +783,7 @@ test {
     _ = @import("gateway/client.zig");
     _ = @import("gateway/configured_responses.zig");
     _ = @import("gateway/configured_transport.zig");
+    _ = @import("gateway/error_codes.zig");
     _ = @import("gateway/function_tools.zig");
     _ = @import("gateway/gateway_charge.zig");
     _ = @import("gateway/gemini_errors.zig");
@@ -849,7 +854,6 @@ test {
     _ = @import("mcp/protocol/wire.zig");
     _ = @import("mcp/server.zig");
     _ = @import("napi_fetch_state.zig");
-    _ = @import("protocol/spec/schemas.zig");
     _ = @import("tools/agent/ask_user_question.zig");
     _ = @import("tools/agent/subagent.zig");
     _ = @import("tools/agent/vision.zig");

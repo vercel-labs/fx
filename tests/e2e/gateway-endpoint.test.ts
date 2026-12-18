@@ -13,7 +13,7 @@ import { createServer, type AddressInfo, type Server } from "node:net";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import { writeFxLogin } from "./fx-login-fakes";
-import { storedKeyedFxLogin } from "./fx-login-store";
+import { fxLoginCredentialPath, storedKeyedFxLogin } from "./fx-login-store";
 import { fakeGatewayFinalText, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 
@@ -501,9 +501,11 @@ describe("gateway endpoint setting", () => {
         expect(teams.stdout).toContain("Selected Vercel team: Team New (team-new).");
         expect(teams.stdout).toContain("A gateway endpoint in ~/.fx/settings.json is in use; this sign-in applies once it is removed.");
         expect(teams.stderr).not.toContain("could not reach AI Gateway");
-        // The pick is the last chosen login in the login store.
+        // The pick is the last chosen login in the login store. Its entry
+        // names the old record, which stays where an old fx reads it.
         expect(storedKeyedFxLogin(fixture.home)?.team_id).toBe("team_new");
-        expect(existsSync(join(fixture.home, ".fx", "auth.json"))).toBe(false);
+        expect(fxLoginCredentialPath(fixture.home)).toBe(join(fixture.home, ".fx", "auth.json"));
+        expect(existsSync(join(fixture.home, ".fx", "auth.json"))).toBe(true);
         const settings = JSON.parse(readFileSync(settingsPath(fixture.home), "utf8"));
         expect(settings.credential_source).toBe("fx_login");
         expect(settings.provider).toBe(provider);
@@ -534,7 +536,7 @@ describe("gateway endpoint setting", () => {
     const before = readFileSync(settingsPath(fixture.home), "utf8");
     // Only the names the test sets reach fx, so a name on
     // DEFAULT_UNSET_ENV_KEYS in this shell, such as FX_AUTH_MODE, cannot
-    // change the sign-in (FXC-4179).
+    // change the sign-in.
     const env = plainEnv(fxChildEnv({ ...fxEnv(fixture), AI_GATEWAY_API_KEY: undefined }));
     const login = Bun.spawnSync(["python3", "-c", PASTE_DRIVER, "vck_saved_for_later", FX_BIN, "login", "vercel", "--api-key"], { env, cwd: fixture.home });
     const out = login.stdout.toString();

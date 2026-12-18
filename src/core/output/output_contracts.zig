@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const experiment_build = @import("../config/experiment_build.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -83,9 +84,6 @@ fn rawJson(v: ?[]const u8) RawJson {
 }
 fn u64Val(v: u64) u64 {
     return v;
-}
-fn optU64Null(v: ?u64) OptU64Null {
-    return .{ .v = v };
 }
 fn optU64Omit(v: ?u64) OptU64Omit {
     return .{ .v = v };
@@ -3190,7 +3188,7 @@ pub const StatusSnapshot = struct {
             .permission_mode = permissions.permissionModeDisplayLabel(self.permission_mode),
             .workspace = safeStr(self.workspace_root),
         });
-        try writeHooksText(w, self.hooks);
+        if (comptime experiment_build.included) try writeHooksText(w, self.hooks);
         try writeKv(w, alloc, "[status] ", "=", .{
             .fx_home = omitSafeStr(self.fx_home),
             .history_turns = self.history_turns,
@@ -3299,25 +3297,27 @@ pub const StatusSnapshot = struct {
             try j.key("mcp");
             try mcp.writeJson(j.w);
         }
-        switch (self.hooks) {
-            .not_checked => {},
-            .unavailable => {
-                try j.key("hooks");
-                try j.w.writeAll("null");
-            },
-            .summary => |summary| {
-                try j.key("hooks");
-                try j.obj(.{
-                    .enabled = summary.enabled,
-                    .count = summary.count,
-                    .trusted = summary.trusted,
-                    .waiting = summary.waiting,
-                    .changed = summary.changed,
-                    .disabled = summary.disabled,
-                    .problems = summary.problems.len,
-                    .trust_refused = summary.trust_refused,
-                });
-            },
+        if (comptime experiment_build.included) {
+            switch (self.hooks) {
+                .not_checked => {},
+                .unavailable => {
+                    try j.key("hooks");
+                    try j.w.writeAll("null");
+                },
+                .summary => |summary| {
+                    try j.key("hooks");
+                    try j.obj(.{
+                        .enabled = summary.enabled,
+                        .count = summary.count,
+                        .trusted = summary.trusted,
+                        .waiting = summary.waiting,
+                        .changed = summary.changed,
+                        .disabled = summary.disabled,
+                        .problems = summary.problems.len,
+                        .trust_refused = summary.trust_refused,
+                    });
+                },
+            }
         }
         try j.endObj();
     }
@@ -7155,9 +7155,6 @@ test "doctor text wraps every header value, and breaks a long word between whole
     while (lines.next()) |line| try std.testing.expect(display_width.visibleWidth(line) <= 50);
 }
 
-// From #5544's deep review (FXC-3890): a mark that a break left alone, such
-// as one between two spaces, took a line of its own, which showed only the
-// indent.
 test "doctor text leaves no blank line for a mark that a break leaves alone" {
     const alloc = std.testing.allocator;
     const a20 = text_utils.repeat("a", 20);

@@ -64,7 +64,7 @@ const UNREACHED_STATES: Record<string, string> = {
 // before it kills fx. fx sees a hang-up within one poll of 100 ms or less,
 // and its commands here exit at most about 120 ms after it, also on a fully
 // loaded machine, so only fx that never ends reaches this. A runner that
-// stalls fx for a few seconds must not, as the old 3 s did (FXC-3792). It
+// stalls fx for a few seconds must not, as a 3 s bound would. It
 // keeps each test, with its other work, inside its test timeout, so a real
 // hang fails here with fx killed and its wait printed.
 const CHILD_EXIT_BOUND_S = 15;
@@ -250,7 +250,7 @@ async function loadGraphKeys(): Promise<Set<string>> {
 
 // What ended a command, for its log line. Only the helper knows when it killed
 // the command, so a signal from elsewhere, such as the command's own SIGKILL,
-// is never named as the driver's kill (FXC-3856).
+// is never named as the driver's kill.
 function endNote(status: number, killed: boolean, endedAtFile: boolean, waitedForFile: boolean): string {
   if (endedAtFile) return ", ended by the driver once its check's file existed";
   if (killed && waitedForFile) return `, killed: its check's file did not appear within ${CHILD_EXIT_BOUND_S} s`;
@@ -525,7 +525,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     }
 
     // 3c. Open -> hung_up stdin_prompt (catch=false) via fx slack install: the
-    // browser wait ends quietly (FXC-2568). Its progress lines reach stderr, a file
+    // browser wait ends quietly. Its progress lines reach stderr, a file
     // here, before the wait, so the driver reads the needle from that file, and this
     // case pins only the exit; slack-install.test.ts pins the lines.
     {
@@ -567,7 +567,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
 
     // 3d. fx slack install with stdin, stdout and stderr on a terminal that hung up
     // before it started, in text and --json modes: its first progress write finds the
-    // terminal gone, so it exits 129 quietly (FXC-2595). The config comes from a local
+    // terminal gone, so it exits 129 quietly. The config comes from a local
     // server, as in 3c.
     for (const argv of [["slack", "install"], ["slack", "install", "--json"]]) {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-slack-closed-")));
@@ -783,7 +783,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     // waits on at most one that hangs: up to the 8 s needle bound, then the
     // 15 s exit bound, then 2 s to reap it after the kill, 25 s in all. TLC's
     // graph and the other commands take about 2 s more, and 60 s is twice that
-    // sum, so the driver prints the wait even on a slow runner (FXC-3856).
+    // sum, so the driver prints the wait even on a slow runner.
   }, 60_000);
 });
 

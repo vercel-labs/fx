@@ -72,20 +72,6 @@ fn selectCatalogModel(
     return if (entries.len > 0) entries[0].id else null;
 }
 
-fn optionalGatewayApiKey(credential: anytype) ?[]const u8 {
-    if (comptime @typeInfo(@TypeOf(credential.api_key)) == .optional) {
-        return credential.api_key;
-    }
-    return credential.api_key;
-}
-
-fn gatewayCredentialSource(credential: anytype) ?credentials.Source {
-    if (comptime @hasField(@TypeOf(credential), "source")) {
-        return credential.source;
-    }
-    return null;
-}
-
 fn hostManagesAuth(app: anytype) bool {
     if (comptime @hasDecl(@TypeOf(app.auth), "isHostManaged")) {
         return app.auth.isHostManaged();
@@ -4024,6 +4010,9 @@ pub fn Runtime(comptime App: type) type {
             }
             if (failure.no_active_google_account) {
                 return alloc.dupe(u8, credentials.no_active_google_account_interactive_message);
+            }
+            if (failure.older_fx_changed_login) {
+                return alloc.dupe(u8, credentials.older_fx_changed_login_interactive_message);
             }
             const source_label = credentials.sourceLabel(failure.source);
             return switch (failure.reason) {

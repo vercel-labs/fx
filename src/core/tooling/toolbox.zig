@@ -56,7 +56,7 @@ pub const replaced = [_][]const u8{ "capability_search", "mcp_select_tool", "ski
 
 /// Built-in tools fx lists in the menu and runs through toolbox instead of
 /// sending them, unless settings say otherwise.
-pub const default_behind = [_][]const u8{ "install_skill", "monitor" };
+pub const default_behind = if (@import("../config/experiment_build.zig").included) [_][]const u8{ "install_skill", "monitor" } else [_][]const u8{"install_skill"};
 
 /// What a search that names no server looks through, as its row says it.
 pub const all_searched = "skills and tools";
@@ -186,7 +186,7 @@ pub fn lookupOf(
 /// The name of the skill `target` opens, a name or a location, or null when
 /// it names no skill. A location fx can't resolve keeps its own text, so a
 /// rule for every skill still holds.
-fn skillNamed(arena: Allocator, locations: ?*const skill_contract.Locations, target: []const u8) Allocator.Error!?[]const u8 {
+pub fn skillNamed(arena: Allocator, locations: ?*const skill_contract.Locations, target: []const u8) Allocator.Error!?[]const u8 {
     const catalog = if (locations) |value| value.* else skill_contract.Locations{};
     const is_location = std.mem.startsWith(u8, target, "skill:") or std.Io.Dir.path.isAbsolute(target);
     if (!is_location) {
@@ -800,7 +800,7 @@ pub const Limits = struct {
 pub const intro =
     "Skills, MCP servers, and tools you can use through the toolbox tool are listed below; they are not in your tool list.\n" ++
     "Use toolbox with open to read a skill's instructions, see a tool's arguments, or list an MCP server's tools; with search to find skills and tools by what you need, each tool with its arguments; with run to run a tool by its name with its arguments. To use an MCP server, search it with its name as server, then run what you find. To open a name listed under two headings, add kind.\n" ++
-    "Read selected skills completely, including required references.\n";
+    "Use named skills and skills that clearly match the task before you start. Read selected skills completely, including required references.\n";
 
 const sections = [_]struct { kind: Kind, title: []const u8, noun: []const u8 }{
     .{ .kind = .skill, .title = "Skills", .noun = "skills" },
@@ -1024,10 +1024,15 @@ test "the menu lists each kind under its own title with one short line" {
 }
 
 test "the menu never tells the model to pass over a listed MCP server" {
-    // The base prompt routes a request that names a connected server to it
-    // (src/builtins/context.zig "gateway_system_prompt: source routing"); the
-    // menu must not say the opposite.
+    // The base prompt routes a request that names a service to its connection,
+    // also when a local file has the same name (src/builtins/context.zig
+    // "gateway_system_prompt: source routing"); the menu must not say the opposite.
     try std.testing.expect(std.mem.find(u8, intro, "not a reason to use MCP") == null);
+}
+
+test "the menu intro tells the model to use matching skills, not only named ones" {
+    try std.testing.expect(std.mem.find(u8, intro, "Use named skills and skills that clearly match the task before you start.") != null);
+    try std.testing.expect(std.mem.find(u8, intro, "Read selected skills completely, including required references.\n") != null);
 }
 
 test "a run names the real tool at any size, and nothing else does" {

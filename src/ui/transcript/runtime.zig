@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const transcript_window_shell = @import("transcript_window_shell.zig");
@@ -186,15 +187,6 @@ const JoinedPageStore = struct {
     fn trimmedRowsCost(entry: TranscriptEntry) usize {
         if (!isEmptyTrimmedCommandOutput(entry)) return 1;
         return @max(entry.raw_bytes.trimmed_rows, 1);
-    }
-
-    fn countsTowardPage(self: JoinedPageStore, index: usize) bool {
-        if (index < self.trimmed) return true;
-        const entry = if (index < self.heldStart())
-            self.archived[index - self.trimmed]
-        else
-            self.held[index - self.heldStart()];
-        return !isEmptyTrimmedCommandOutput(entry);
     }
 
     fn entryAt(self: JoinedPageStore, index: usize) ?TranscriptEntry {
@@ -676,7 +668,7 @@ const TranscriptRecoveryReceipt = struct {
     /// (`materializedTranscriptProjection`), and the next frame's endpoint
     /// without an append (`materializedEndpointWithoutAppend`) read. It never
     /// says which rows the screen shows; the shadow does
-    /// (`resolveRecoveryMaterializedEndpoint`; FXC-3541).
+    /// (`resolveRecoveryMaterializedEndpoint`).
     materialized_visual_offset: u32 = 0,
     materialized_visual_rows: u16 = 0,
     materialized_flow_len: ?usize = null,
@@ -2536,9 +2528,6 @@ test "a full transcript page prepared while the transcript is closed needs no fr
     try std.testing.expect(runtime.fullTranscriptPreparedForOpen());
 }
 
-// FXC-4420: a resize while Ctrl+O waited for its page kept the open on the
-// old width. A page of that width is not the screen's, so it was dropped and
-// built again at the same width, and Ctrl+O never opened.
 test "a Ctrl+O open that waits for its page follows a resize and opens at the new width" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
@@ -4205,15 +4194,24 @@ test "only a subagent report's detail carries the report mark" {
         .stored_output_bytes = 9,
     };
     const report_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "reviewer completed · Reviewed.", true);
-    try runtime.attachSubagentReportDetail(alloc, report_id, call, result);
+    try runtime.attachSubagentReportDetail(alloc, report_id, call, result, false);
+    const monitor_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .completed, "from ci · build ok", true);
+    try runtime.attachSubagentReportDetail(alloc, monitor_id, call, result, true);
     const call_id = try runtime.writeCompletedToolStatusReturningEntryId(alloc, &metrics, .failed, "Failed subagent", true);
     try runtime.attachHistoricalToolDetail(alloc, call_id, call, .subagent, result);
 
     const report = runtime.toolDetailForEntry(report_id).?;
     try std.testing.expect(report.subagent_report);
+    try std.testing.expect(!report.from_monitor);
     try std.testing.expectEqual(types.ToolActivityKind.subagent, report.activity_kind.?);
     try std.testing.expectEqualStrings("Reviewed.", report.result.?);
-    try std.testing.expect(!runtime.toolDetailForEntry(call_id).?.subagent_report);
+    // A monitor's message carries the report mark and names its sender.
+    const event = runtime.toolDetailForEntry(monitor_id).?;
+    try std.testing.expect(event.subagent_report);
+    try std.testing.expect(event.from_monitor);
+    const own_call = runtime.toolDetailForEntry(call_id).?;
+    try std.testing.expect(!own_call.subagent_report);
+    try std.testing.expect(!own_call.from_monitor);
 }
 
 test "an MCP call's detail keeps the server and tool core named, live and after a resume" {
@@ -5271,12 +5269,6 @@ test "split utf8 keeps cross-stream first-byte ownership and pure ansi is pruned
     try std.testing.expect(entryIndex(&runtime, stdout_entry_id).? < entryIndex(&runtime, stderr_entry_id).?);
 }
 
-// From #5611's gate (FXC-3895): the compact prefix's memory follows its rows
-// only for text with no carriage return, escape, or control byte but a tab
-// (`assistant_wrap.wrapLiteralCommandOutputPrefix`). The writer makes such
-// records of raw output with long runs of them. From #5723's deep review
-// (FXC-4042): an unfinished escape's C1 control in UTF-8 got into the record
-// as it was, and on to the terminal.
 test "compact command output memory follows its rows for raw carriage return, escape and control runs" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
@@ -5377,7 +5369,7 @@ test "prepared canonical command mutation stays bounded across twenty four thous
 }
 
 test "a command output batch that keeps no record leaves the replaceable line after it" {
-    // #6343's deep review: a batch whose first record alone is over the
+    // A batch whose first record alone is over the
     // command's retention cap keeps no record and appends no entry, so the
     // tail does not change and its replaceable line stays.
     const alloc = testing_allocator.no_resize;
@@ -6492,14 +6484,14 @@ pub const TranscriptRuntime = struct {
     test_tty: if (@import("builtin").is_test) ?*transcript_io.TestTty else void = if (@import("builtin").is_test) null else {},
     /// The reset replays whose flow's last row lands on the transcript area's
     /// last row, with a line feed of its own after it, where the cursor stays
-    /// on that row (FXC-3766): tests check that their chains reach the case.
+    /// on that row: tests check that their chains reach the case.
     test_replays_ending_on_area_bottom: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     /// The frames that find their append base at a line end the stable
-    /// anchor's cursor still owes (FXC-4077), whether or not they then
+    /// anchor's cursor still owes, whether or not they then
     /// append: tests check that their chains reach the case.
     test_append_bases_at_owed_line_end: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     /// The first stable commits after the flow was unwritten that leave rows
-    /// above the view still owed (FXC-4058): tests check that their chains
+    /// above the view still owed: tests check that their chains
     /// reach the case.
     test_first_commits_owing_rows: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     sync_updates_enabled: bool = true,
@@ -6817,7 +6809,7 @@ pub const TranscriptRuntime = struct {
     pub fn deinit(self: *TranscriptRuntime, alloc: Allocator) void {
         self.disableShadowVt();
         self.terminal_owed.deinit();
-        self.inline_images.deinit(alloc);
+        if (comptime experiment_build.included) self.inline_images.deinit(alloc);
         self.screen_paint_cut.deinit(alloc);
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
@@ -7212,15 +7204,6 @@ pub const TranscriptRuntime = struct {
         }
     }
 
-    pub fn beginPaintSilent(self: *TranscriptRuntime) void {
-        std.debug.assert(!self.painting);
-        self.painting = true;
-    }
-
-    pub fn endPaintSilent(self: *TranscriptRuntime) void {
-        self.painting = false;
-    }
-
     pub fn assertCanMutateTranscript(self: *TranscriptRuntime) !void {
         if (@import("builtin").is_test and self.painting) return error.PaintGuardViolated;
         std.debug.assert(!self.painting);
@@ -7438,11 +7421,11 @@ pub const TranscriptRuntime = struct {
                 progress.id,
                 progress.text,
             ),
-            .command_status => |status| self.applyCommandStatusLifecycle(
+            .command_status => |status| if (comptime experiment_build.included) self.applyCommandStatusLifecycle(
                 alloc,
                 status.id,
                 status.text,
-            ),
+            ) else return null,
             .terminal => |terminal| self.applyTerminalLifecycle(
                 alloc,
                 terminal.id,
@@ -7920,7 +7903,9 @@ pub const TranscriptRuntime = struct {
     ) ![]u8 {
         if (record.phase == .provisional and std.mem.eql(u8, record.tool_name orelse "", name) and !types.isMcpToolName(name)) {
             // The label without the status a command showed after it.
-            if (record.command_status_base) |base| return lifecycleLine(alloc, base);
+            if (comptime experiment_build.included) {
+                if (record.command_status_base) |base| return lifecycleLine(alloc, base);
+            }
             return self.shownToolLine(alloc, record.entry_id);
         }
         return lifecycleStartLine(alloc, name, mcp_tool);
@@ -8023,7 +8008,7 @@ pub const TranscriptRuntime = struct {
                 false,
                 false,
             )) return error.MissingLifecycleTranscriptEntry;
-            record.dropCommandStatusBase(alloc);
+            if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
             activity_runtime.replaceToolName(alloc, record, owned_name);
             record.activity_kind = activity_kind;
             self.commitLifecycleToolDetailStart(
@@ -8079,13 +8064,13 @@ pub const TranscriptRuntime = struct {
 
         const alias_id: ?types.ToolLifecycleId = if (reconciliation_alias) |call_id|
             if (call_id.len > 0)
-                .{ .turn_id = id.turn_id, .call_id = call_id }
+                .{ .turn_id = id.turn_id, .step_id = id.step_id, .call_id = call_id }
             else
                 null
         else
             null;
         const alias_is_distinct = if (alias_id) |alias|
-            alias.turn_id != id.turn_id or !std.mem.eql(u8, alias.call_id, id.call_id)
+            !alias.eql(id)
         else
             false;
 
@@ -8135,12 +8120,12 @@ pub const TranscriptRuntime = struct {
                         place_after_current_transcript,
                         alias_record.phase == .provisional and self.hasVisibleAssistantEntryAfter(alias_record.entry_id),
                     )) return error.MissingLifecycleTranscriptEntry;
-                    self.notebook.lifecycle_state.recordPtr(alias).?.dropCommandStatusBase(alloc);
+                    if (comptime experiment_build.included) self.notebook.lifecycle_state.recordPtr(alias).?.dropCommandStatusBase(alloc);
                 }
                 self.notebook.lifecycle_state.rekeyOwned(
                     alloc,
                     alias,
-                    .{ .turn_id = id.turn_id, .call_id = owned_call_id },
+                    .{ .turn_id = id.turn_id, .step_id = id.step_id, .call_id = owned_call_id },
                     owned_tool_name,
                     if (keeps_row) alias_record.activity_kind else activity_kind,
                 );
@@ -8184,7 +8169,7 @@ pub const TranscriptRuntime = struct {
                 place_after_current_transcript,
                 record.phase == .provisional and self.hasVisibleAssistantEntryAfter(record.entry_id),
             )) return error.MissingLifecycleTranscriptEntry;
-            record.dropCommandStatusBase(alloc);
+            if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
             const first_authoritative = self.notebook.lifecycle_state.promoteOwned(
                 alloc,
                 record,
@@ -8260,7 +8245,7 @@ pub const TranscriptRuntime = struct {
             false,
             false,
         )) return error.MissingLifecycleTranscriptEntry;
-        record.dropCommandStatusBase(alloc);
+        if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
         return null;
     }
 
@@ -8421,7 +8406,7 @@ pub const TranscriptRuntime = struct {
             if (keeps_cancelled_row) null else check_found_command_ended,
             &owned_resolved_path,
         );
-        self.showToolImages(alloc, record.entry_id, kept_memory);
+        if (comptime experiment_build.included) self.showToolImages(alloc, record.entry_id, kept_memory);
         return null;
     }
 
@@ -8485,7 +8470,7 @@ pub const TranscriptRuntime = struct {
     /// images apart, so it is owed them again.
     pub fn screenChanged(self: *TranscriptRuntime) void {
         self.forgetScreenPaintCut(.alternate_screen_owner_change);
-        self.inline_images.screenChanged();
+        if (comptime experiment_build.included) self.inline_images.screenChanged();
     }
 
     /// Gives the terminal the images it is owed, before the frame whose
@@ -8499,6 +8484,7 @@ pub const TranscriptRuntime = struct {
     /// shows no image's cells (`terminal_diff` cutCleanup); the images wait
     /// for the frame the cut is retried with.
     fn writeOwedImages(self: *TranscriptRuntime, metrics: *Metrics) bool {
+        if (comptime !experiment_build.included) return true;
         if (!self.inline_images.hasOwed()) return true;
         if (self.terminal_owed.frame_cut_open) return true;
         var buf: [inline_images.max_transmit_bytes]u8 = undefined;
@@ -8780,7 +8766,7 @@ pub const TranscriptRuntime = struct {
             line,
         );
         self.notebook.lifecycle_state.putOwnedRecord(
-            .{ .turn_id = id.turn_id, .call_id = owned_call_id },
+            .{ .turn_id = id.turn_id, .step_id = id.step_id, .call_id = owned_call_id },
             owned_tool_name,
             activity_kind,
             entry_id,
@@ -8917,20 +8903,23 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Attaches the detail of a row that shows a subagent's report or
-    /// message to main (src/core/subagent/reports.zig, Row), marked so the
-    /// compact projection never takes it for a call main made.
+    /// message to main, or a monitor's message when `from_monitor`
+    /// (src/core/subagent/reports.zig, Row), marked so the compact
+    /// projection never takes it for a call main made.
     pub fn attachSubagentReportDetail(
         self: *TranscriptRuntime,
         alloc: Allocator,
         entry_id: u32,
         call: types.ToolCall,
         result: types.PersistedToolResult,
+        from_monitor: bool,
     ) !void {
         try self.attachHistoricalToolDetail(alloc, entry_id, call, .subagent, result);
         const detail = self.toolDetailPtr(entry_id) orelse return;
         const detail_before = toolDetailContent(detail);
         defer self.noteToolDetailChange(detail, detail_before);
         detail.subagent_report = true;
+        detail.from_monitor = from_monitor;
         self.markTranscriptContentDirtyFrom(entry_id);
     }
 
@@ -9306,6 +9295,7 @@ pub const TranscriptRuntime = struct {
                 const owned_call_id = try alloc.dupe(u8, id.call_id);
                 pending.lifecycle_id = .{
                     .turn_id = id.turn_id,
+                    .step_id = id.step_id,
                     .call_id = owned_call_id,
                 };
                 pending.replace_lifecycle = true;
@@ -9625,6 +9615,7 @@ pub const TranscriptRuntime = struct {
             const call_id = try alloc.dupe(u8, id.call_id);
             block.lifecycle_id = .{
                 .turn_id = id.turn_id,
+                .step_id = id.step_id,
                 .call_id = call_id,
             };
         }
@@ -10479,31 +10470,6 @@ pub const TranscriptRuntime = struct {
         self.markTranscriptDirty();
     }
 
-    pub fn requestTailViewport(
-        self: *TranscriptRuntime,
-        request: viewport_selection.TailViewportPolicy,
-    ) void {
-        const changed = if (self.tail_viewport_request) |current|
-            !std.meta.eql(current, request)
-        else
-            true;
-        self.tail_viewport_request = request;
-        self.tail_viewport_resolution = null;
-        const has_committed_anchor = switch (self.transcript_commit_state) {
-            .invalid => false,
-            .stable, .recovering => true,
-        };
-        if (changed and has_committed_anchor) {
-            self.invalidateTranscriptAnchor("tail viewport changed");
-        }
-    }
-
-    pub fn resolvedTailViewport(
-        self: *const TranscriptRuntime,
-    ) ?viewport_selection.TailOffsetResolution {
-        return self.tail_viewport_resolution;
-    }
-
     pub fn closeFullTranscriptState(self: *TranscriptRuntime) void {
         self.full_transcript = self.full_transcript.closed();
         self.resetFullTranscriptPageNavigation();
@@ -11002,7 +10968,7 @@ pub const TranscriptRuntime = struct {
     /// committed view paints its last rows first and owes the rows above
     /// them (`flow_unwritten`), and a busy terminal can then take a row of
     /// that first paint into scrollback before the rows it owes. For fx
-    /// ask's restarts at the screen's top (FXC-3850).
+    /// ask's restarts at the screen's top.
     pub fn startEmptyCommittedView(self: *TranscriptRuntime, alloc: Allocator, metrics: *Metrics, start_row: u16) !void {
         try self.initViewport(metrics, start_row);
         self.flow_unwritten = false;
@@ -11130,7 +11096,7 @@ pub const TranscriptRuntime = struct {
         try self.requestTerminalReset(metrics);
         // This frame paints the reset from the viewport it just anchored, so
         // the work that anchor asked for is this frame's. Left pending, its
-        // invalidation would refuse the next frame's append (FXC-4207), and
+        // invalidation would refuse the next frame's append, and
         // its reasons would draw one more frame that changes nothing
         // (resize_tests.zig "a frame that paints a footer-close reset leaves
         // no work for the next frame").
@@ -11246,7 +11212,7 @@ pub const TranscriptRuntime = struct {
 
     /// Moves the reset a settled resize queued, which has not committed
     /// yet, to the current layout and `history_row_delta`. It stays the one
-    /// reset that resize requested, so it commits once (FXC-3360). The resize
+    /// reset that resize requested, so it commits once. The resize
     /// signal that led here already dropped any kept paint
     /// (`resize_runtime.admitResizeSignal`).
     pub fn rebaseTerminalResetAfterResize(
@@ -11330,7 +11296,7 @@ pub const TranscriptRuntime = struct {
             .invalid, .recovering => return null,
         };
         // A split view is not the flow's rows in order, so its commit makes
-        // no anchor (`consumeTranscriptTransition`, FXC-4206): readers of a
+        // no anchor (`consumeTranscriptTransition`): readers of a
         // stable anchor's selection rely on it.
         if (@import("builtin").optimize == .debug) std.debug.assert(!anchor.selection.split_active);
         if (!std.mem.startsWith(u8, rendered_flow, anchor.flow)) return null;
@@ -12095,7 +12061,7 @@ pub const TranscriptRuntime = struct {
                 // New rows push rows off the top only past the view the
                 // recovery scrolls from once it pays what it owes, as a
                 // stable frame counts from its view; a row that lands in a
-                // free row scrolls nothing (FXC-3851). That view comes from
+                // free row scrolls nothing. That view comes from
                 // the progress, not from the attempt's offset, which can be a
                 // history floor or a view painted at another area height.
                 const growth_rows: u32 = if (recovery_progress_compatible and
@@ -13987,7 +13953,7 @@ pub const TranscriptRuntime = struct {
 
     /// The flow's final rows from the first one the terminal does not hold
     /// whole (`firstRowTerminalLacks`), for fx ask's restart after a suspend,
-    /// which writes them from the screen's top (FXC-3850).
+    /// which writes them from the screen's top.
     pub const LackedRows = struct {
         /// Transcript bytes of the rows, after the presentation state the
         /// first of them starts in. The caller owns them; empty when the
@@ -14162,7 +14128,7 @@ pub const TranscriptRuntime = struct {
                 // anchor's view; it already stops at rows the shadow does
                 // not follow (`screen_proof.run`, `shadowStaleFrom`), so no
                 // pending invalidation decides it a second time: the plan
-                // has granted the rows this append writes (FXC-4207).
+                // has granted the rows this append writes.
                 // Never append at `anchor.cursor_row, anchor.cursor_col` while
                 // normal-buffer recovery is pending or when the anchor has zero
                 // visible rows on screen: after a tail rewrite or shrink, the
@@ -14799,7 +14765,7 @@ pub const TranscriptRuntime = struct {
         if (plan.reset_terminal and !self.flowStartsUnwritten()) {
             // The replay's last row lands where the frame paints the view's
             // last row; the cursor may stay on that row (the area's last), so
-            // it does not say how far the replay moves down (FXC-3766).
+            // it does not say how far the replay moves down.
             const replay = try transcript_painter.prepareResetReplayDocumentWithSkip(
                 self,
                 alloc,
@@ -15275,7 +15241,7 @@ pub const TranscriptRuntime = struct {
                 // in the flow, so the screen is not the flow's rows from an
                 // offset, in order, and is not a stable screen. None of the
                 // flow is on the terminal in order yet: the next frame paints
-                // its view in place and owes every row above it (FXC-4206).
+                // its view in place and owes every row above it.
                 self.transcript_commit_state.deinit(alloc);
                 self.flow_unwritten = true;
             } else if (self.flow_unwritten) {
@@ -16732,7 +16698,7 @@ pub const TranscriptRuntime = struct {
         // A pending open waits for the page of the screen it will show. A
         // resize or a new anchor meanwhile changes that screen, and a page of
         // the old one never installs (`pollFullTranscriptPageLoad`), so the
-        // open asks for the new one, as a Ctrl+O pressed now would (FXC-4420).
+        // open asks for the new one, as a Ctrl+O pressed now would.
         if (self.full_transcript_open_request) |pending| {
             const desired = self.desiredFullTranscriptPageRequest();
             if (!full_transcript_page.sameSurface(pending, desired)) self.full_transcript_open_request = desired;
@@ -17892,8 +17858,8 @@ fn isBandReplay(transition: *const TranscriptTransition) bool {
 /// Where a recovery's projection ends after a frame the terminal took only
 /// part of: the frame's own end once its append applied, or else the end it
 /// started from. It says where the projection ends, never which rows the
-/// screen shows: the next frame asks the shadow for that (`screen_proof`;
-/// FXC-3541). The publication limit (`committedPublicationLimit`), the scroll
+/// screen shows: the next frame asks the shadow for that (`screen_proof`).
+/// The publication limit (`committedPublicationLimit`), the scroll
 /// cap (`materializedTranscriptProjection`), and the next frame's endpoint
 /// without an append (`materializedEndpointWithoutAppend`) read it.
 fn resolveRecoveryMaterializedEndpoint(
@@ -17915,7 +17881,7 @@ fn resolveRecoveryMaterializedEndpoint(
         // The bytes stopped in the band clear before the replay's rows: no
         // row of the frame reached the terminal, and the clear may have
         // erased rows of the frame before, so the end the frame started from
-        // is not known either (FXC-3246).
+        // is not known either.
         debug_trace.logf("scroll", "history replay endpoint unconfirmed after a cut in its band clear", .{});
         var before = transition.materialized_without_append;
         before.flow_len = null;
@@ -18490,7 +18456,7 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
     // A history replay cut in its band clear wrote none of its rows and may
     // have erased rows of the frame before, so it resumes from before its
     // append with no end known. One cut inside its document resumes from
-    // before its append with the end it started from (FXC-3246).
+    // before its append with the end it started from.
     transition.document_append = .{ .bytes = "first\n", .start_row = 2, .start_col = 3, .clear = .{ .rows = 4 } };
     transition.materialized_without_append = runtime.materializedEndpointWithoutAppend(false, transition.document_append, planned);
     try std.testing.expect(transition.materialized_without_append.flow_len != null);
@@ -20012,7 +19978,7 @@ test "an append from a stable anchor starts where its cursor stands in the flow"
 }
 
 test "a stable base at a line end the cursor owes is the anchor's plain append base" {
-    // The append base starts before the owed line feed (FXC-4077), so a
+    // The append base starts before the owed line feed, so a
     // check against the flow's end read it as another base and compared the
     // kept prefix again.
     var anchor: CommittedTranscriptAnchor = undefined;
@@ -22117,8 +22083,8 @@ fn decodedWriteKeepsNotebookOnFailure(earlier: []const u8, write: []const u8) !v
 }
 
 test "a decoded command output write that fails an allocation keeps the replaceable line before it" {
-    // #6290's deep review: the write's undo gave back the entries but not
-    // the replaceable line that its append ended.
+    // The write's undo gives back the entries and the replaceable line that
+    // its append ended.
     const alloc = testing_allocator.no_resize;
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
@@ -22188,8 +22154,8 @@ fn testPruneEveryCommandOutputLine(runtime: *TranscriptRuntime, alloc: Allocator
 }
 
 test "a write to a command whose lines are all pruned notes the anchor of its pruned range" {
-    // #6369's deep review: the note took the block's own entry and its
-    // lines' entries, and missed its pruned ranges' anchors.
+    // The note takes the block's own entry, its lines' entries, and its
+    // pruned ranges' anchors.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22203,8 +22169,8 @@ test "a write to a command whose lines are all pruned notes the anchor of its pr
 }
 
 test "every lookup of a command's entries counts the anchors of its pruned ranges" {
-    // #6369's deep review: these lookups read the block's own entry and its
-    // lines' entries, and missed its pruned ranges' anchors.
+    // These lookups read the block's own entry, its lines' entries, and its
+    // pruned ranges' anchors.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22227,8 +22193,8 @@ test "every lookup of a command's entries counts the anchors of its pruned range
 }
 
 test "a Ctrl+O page that holds only a pruned range's anchor takes the command's block" {
-    // #6369's deep review: the page took a block by its own entry and its
-    // lines' entries, and missed its pruned ranges' anchors.
+    // The page takes a block by its own entry, its lines' entries, and its
+    // pruned ranges' anchors.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22271,8 +22237,8 @@ fn testStartCommand(runtime: *TranscriptRuntime, alloc: Allocator, id: types.Too
 }
 
 test "a command whose lines were all pruned before it ended keeps its pruned range's anchor as its entry" {
-    // #6466's deep review: the seal took the block's entry only from its
-    // source entries, so the block and its detail kept none.
+    // The seal takes the block's entry from more than its source entries, so
+    // the block and its detail keep one.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22289,7 +22255,6 @@ test "a command whose lines were all pruned before it ended keeps its pruned ran
 }
 
 test "the latest command output entry of a command whose lines are all pruned is its pruned range's anchor" {
-    // #6466's deep review: the lookup read only the block's own entry.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22298,8 +22263,8 @@ test "the latest command output entry of a command whose lines are all pruned is
 }
 
 test "a Ctrl+O page keeps two commands that no lifecycle owns and whose lines are all pruned" {
-    // #6466's deep review: the page took two blocks with no entry and no
-    // lifecycle as one block.
+    // The page never takes two blocks with no entry and no lifecycle as one
+    // block.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22322,7 +22287,7 @@ test "a Ctrl+O page keeps two commands that no lifecycle owns and whose lines ar
 }
 
 test "a command detail that names a pruned range's anchor as its output gives the block its process row" {
-    // #6466's deep review: the match read only the block's own entry.
+    // The match reads more than the block's own entry.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22345,7 +22310,7 @@ test "a command detail that names a pruned range's anchor as its output gives th
 }
 
 test "a Ctrl+O page with a command detail takes the block whose pruned range's anchor the detail names" {
-    // #6466's deep review: the match read only the block's own entry.
+    // The match reads more than the block's own entry.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22365,14 +22330,14 @@ test "a Ctrl+O page with a command detail takes the block whose pruned range's a
     defer source.deinit(std.heap.c_allocator);
     try std.testing.expectEqual(@as(usize, 1), source.details.items.len);
     try std.testing.expectEqual(@as(usize, 1), source.command_blocks.items.len);
-    // #6578's deep review: the page's copy counted, not what the screen shows.
+    // The counts above read the page's copy, not what the screen shows.
     const page = try testRenderPage(alloc, &source);
     defer alloc.free(page);
     try std.testing.expect(std.mem.find(u8, page, "full output available when command finishes") != null);
 }
 
 test "a finished command with a stored copy trims the block whose live entry its detail names" {
-    // #6466's deep review: the match read only the block's own entry.
+    // The match reads more than the block's own entry.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22501,8 +22466,8 @@ fn testStartCommandWithUnownedOutput(runtime: *TranscriptRuntime, alloc: Allocat
 }
 
 test "a Ctrl+O page shows the output of a command whose detail names a live entry past the page" {
-    // #6578's deep review: the page's copy of the block kept only the live
-    // entries inside the page, so the screen found no block for the detail.
+    // The page's copy of the block keeps the live entries past the page too,
+    // so the screen finds the block for the detail.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22522,8 +22487,8 @@ test "a Ctrl+O page shows the output of a command whose detail names a live entr
 }
 
 test "a Ctrl+O page shows the output of a command whose detail names a later source entry past the page" {
-    // #6578's deep review: the page's copy of the block kept only the source
-    // entries inside the page, so the screen found no block for the detail.
+    // The page's copy of the block keeps the source entries past the page
+    // too, so the screen finds the block for the detail.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22546,8 +22511,7 @@ test "a Ctrl+O page shows the output of a command whose detail names a later sou
 }
 
 test "a Ctrl+O page that holds a command's output takes the detail that names it when no lifecycle owns the block" {
-    // #6578's deep review: the page took a block's detail only by the
-    // block's lifecycle.
+    // The page takes a block's detail not only by the block's lifecycle.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22564,8 +22528,7 @@ test "a Ctrl+O page that holds a command's output takes the detail that names it
 }
 
 test "a command's output entry finds the detail that names the block's output when no lifecycle owns the block" {
-    // #6578's deep review: the lookup found a block's detail only by the
-    // block's lifecycle.
+    // The lookup finds a block's detail not only by the block's lifecycle.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);
@@ -22590,7 +22553,6 @@ fn testCopyToolDetailIntoPage(alloc: Allocator, detail: ToolDetailRecord) !void 
 }
 
 test "a Ctrl+O page frees its copy of a command block and a tool detail when it cannot take them" {
-    // #6578's deep review: a failed append leaked the copy.
     const alloc = std.testing.allocator;
     var runtime = testCommandOutputRuntime();
     defer runtime.deinit(alloc);

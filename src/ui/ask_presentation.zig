@@ -42,14 +42,11 @@ const cancel_sequence: u8 = 0x18;
 /// model works or thinks, as the TUI says it (R1.4).
 const ActivityRow = enum { hidden, working, thinking };
 
-/// Where the hidden cursor rests between frames. A resize moves the rows the
-/// terminal holds, and only these two places keep their meaning when it
-/// moves them to a new width, so a resize finds the split from the cursor
-/// (`Runtime.splitAtNewSize`).
+/// Where a resize finds the split relative to the hidden cursor (`Runtime.splitAtNewSize`).
 const CursorRest = enum {
     /// No frame went out in this live area yet.
     nothing_drawn,
-    /// At the start of the first row that can still change.
+    /// On the first row that can still change, after its text for a single open row.
     first_unfinished_row,
     /// Just after the last cell of the last row, which is finished. A
     /// terminal that moves that row to a narrower width can put the cursor
@@ -265,8 +262,8 @@ test "a cursor move names its row and column, up to the largest" {
 }
 
 /// fx ask's terminal goes back to the shell at exit only once no paste
-/// that fx read part of is open: the shell would run the lines of its rest
-/// (vercel-labs/fx/188). At `finish` and a normal teardown, it reads and
+/// that fx read part of is open: the shell would run the lines of its rest.
+/// At `finish` and a normal teardown, it reads and
 /// drops the input through the paste tracker, with no bound and no timer,
 /// until the read that carries the paste's end marker ended and nothing
 /// waits. The terminal says so once, when the wait for the rest begins. A Ctrl+C,
@@ -309,7 +306,7 @@ pub const PromptPasteEnd = enum { ended, input_gone };
 /// A `[y/N]` prompt outside fx ask read part of a paste or, with
 /// `line_open`, of a line: reads and drops the input through `marks` until
 /// the paste's end marker and the line's end came and nothing waits, with no
-/// timer and the exit notice (vercel-labs/fx/206, vercel-labs/fx/228). The
+/// timer and the exit notice. The
 /// prompt's close signals end it: their handler puts back the terminal mode
 /// saved here (`giveBackTerminal`) and ends fx. Never its bytes in the trace.
 pub fn readPromptPasteToEnd(fd: std.posix.fd_t, marks: *paste_marks.Tracker, line_open: bool) PromptPasteEnd {
@@ -333,7 +330,7 @@ pub fn readPromptPasteToEnd(fd: std.posix.fd_t, marks: *paste_marks.Tracker, lin
 
 /// A close signal's step before the give-back: a paste that fx read part of
 /// is not waited for (R2.5), its queued rest is dropped, so the shell runs
-/// none of it (vercel-labs/fx/188). With `may_trace`, on a plain thread, the
+/// none of it. With `may_trace`, on a plain thread, the
 /// trace says how many bytes it dropped. Without it, async-signal-safe:
 /// atomic loads and one tcflush(3).
 pub fn dropOpenPasteAtClose(may_trace: bool) void {
@@ -462,10 +459,10 @@ const paste_mode_off = "\x1b[?2004l";
 /// off; until then a close signal or a suspend does (`giveBackTerminal`).
 pub fn beginPasteMode(fd: std.posix.fd_t) void {
     // Published before the write, so a signal between them still turns the
-    // mode off (vercel-labs/fx#5971 review B2).
+    // mode off.
     giveback.paste_mode_fd.store(fd, .release);
     // A Ctrl+Z turns the mode off and the resume on again, also with no
-    // presentation (vercel-labs/fx#6281 review B4).
+    // presentation.
     giveback.installSuspend();
     _ = std.c.write(fd, paste_mode_on.ptr, paste_mode_on.len);
 }
@@ -498,7 +495,7 @@ const HeldColors = struct {
 
 /// Tests only: how many callers are inside `Runtime.stopRoomWait` at once,
 /// and the most there were, so a test can show that one caller at a time
-/// joins and clears the task (vercel-labs/fx/125).
+/// joins and clears the task.
 var test_room_stops_inside: std.atomic.Value(u32) = .init(0);
 var test_room_stops_most: std.atomic.Value(u32) = .init(0);
 /// Tests only: runs inside `Runtime.stopRoomWait`, before it stops the task.
@@ -512,8 +509,7 @@ var test_at_room_woken: ?*const fn (*Runtime) void = null;
 var test_at_wait_woken: ?*const fn (*Runtime) void = null;
 
 /// Tests only: brackets each taker's await of the room task, so a test can
-/// count the takers inside one at once and run a hook there
-/// (vercel-labs/fx/125).
+/// count the takers inside one at once and run a hook there.
 fn enterRoomStopForTest() void {
     if (!builtin.is_test) return;
     const inside = test_room_stops_inside.fetchAdd(1, .acq_rel) + 1;
@@ -996,7 +992,7 @@ pub const Runtime = struct {
     /// after an outside prompt, whose next frame sets the theme's colors
     /// again (`tests/tla/theme/TerminalColors.tla` Shows). The new area
     /// starts with the rows the terminal never got whole, so each row of the
-    /// reply shows once (FXC-3850).
+    /// reply shows once.
     fn restartAfterResume(self: *Runtime) void {
         if (self.finished or !self.terminal_prepared) return;
         if (giveback.stopForecast()) |reason| job_stop.trace("ask", reason);
@@ -1458,16 +1454,22 @@ pub const Runtime = struct {
     /// last frame (`tests/e2e/ask-presentation.test.ts` "a resize while the
     /// stopped terminal owes a cut frame keeps every row once and in order").
     fn splitAtNewSize(self: *Runtime, layout: types.Layout) !void {
+        var buf: ["\x1b[0m\r\x1b[65535A\x1b[0J".len]u8 = undefined;
         const erase: []const u8 = switch (self.split.rest) {
             .nothing_drawn => "",
-            .first_unfinished_row => "\x1b[0m\r\x1b[0J",
+            .first_unfinished_row => blk: {
+                // A narrower window can wrap the cells before the cursor onto earlier rows.
+                const wrapped = (self.shell.shadow_vt.?.cursor_col - 1) / layout.cols;
+                if (wrapped == 0) break :blk "\x1b[0m\r\x1b[0J";
+                break :blk try std.mem.print(&buf, "\x1b[0m\r\x1b[{d}A\x1b[0J", .{wrapped});
+            },
             .last_finished_row => "\x1b[0m\r\n\x1b[0J",
         };
         try self.writeTerminalBytes(erase);
         // The new area starts on the bottom row, below every row the erase
         // leaves, so it never asks the terminal where the cursor went: a
         // question would make the draw wait for an answer (R2.1) and read
-        // input outside the paste guard (vercel-labs/fx/246). When the
+        // input outside the paste guard. When the
         // answer does not fill the window, blank rows stay above the area.
         const start = shell_runtime.CursorPosition{ .row = layout.rows, .col = 1 };
         debug_trace.logf("ask", "split at a resize rest={s} kept_entry={d} kept_offset={d} layout={d}x{d}->{d}x{d}", .{
@@ -1516,7 +1518,9 @@ pub const Runtime = struct {
             const visual = paint.sourceVisualRows();
             const open_rows: u16 = if (visual.len > 0) @max(visual[visual.len - 1], 1) else 1;
             return .{
-                .at = .{ .row = @max(end.row +| 1 -| open_rows, top), .col = 1 },
+                // A full terminal can refuse the cursor move at Ctrl+Z. Leave the
+                // shell after the text when the end is already on the split row.
+                .at = if (open_rows == 1) end else .{ .row = @max(end.row +| 1 -| open_rows, top), .col = 1 },
                 .split = .{ .rest = .first_unfinished_row, .kept = kept },
                 .end = end,
             };
@@ -1754,7 +1758,7 @@ pub const Runtime = struct {
     /// stands inside goes up too. With `cut_open`, CAN first ends a sequence
     /// that dropped owed bytes would have ended. Returns the cursor, at row 1.
     /// A live area that starts there writes its rows top down, and the rows
-    /// it holds above its screen in order (FXC-3850).
+    /// it holds above its screen in order.
     fn scrollCursorRowToTop(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, cut_open: bool) !shell_runtime.CursorPosition {
         const start = shell_runtime.normalizeStartCursor(layout, cursor);
         const scrolls: usize = start.row - 1 + @intFromBool(start.col > 1);
@@ -1917,8 +1921,8 @@ const PaintContext = struct {
 /// prompt must not change it.
 const TerminalProbe = enum { startup, after_outside_prompt };
 
-/// The answers the probe gave up on, which fx owns until they come
-/// (FXC-4035). One record for the process, as stdin is one, read under the
+/// The answers the probe gave up on, which fx owns until they come.
+/// One record for the process, as stdin is one, read under the
 /// presentation's lock or before it exists.
 const probe_answers = struct {
     var answers: late_answers.LateAnswers = .{};
@@ -1964,7 +1968,7 @@ fn settleLateAnswers(at: []const u8) void {
         probe_answers.answers.readMarked(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting, &paste_marks.fx_ask_stdin);
     late_answers.trace(at, result);
     noteAnswerRead(before);
-    // What the bound left unread may be a paste's rest (vercel-labs/fx/188).
+    // What the bound left unread may be a paste's rest.
     if (result.cut) paste_marks.fx_ask_read_cut.store(true, .release);
     releaseLateAnswers();
 }
@@ -1973,7 +1977,7 @@ fn settleLateAnswers(at: []const u8) void {
 /// state `before`: when the read took any of a paste, the answer it stopped
 /// at may be the paste's own text after an end marker of its own, with the
 /// paste's next lines still waiting. fx ask's end then reads the line it may
-/// have left open to its end, and what waits (vercel-labs/fx/240).
+/// have left open to its end, and what waits.
 fn noteAnswerRead(before: paste_marks.Tracker) void {
     if (!paste_marks.readTouchedPaste(before, &paste_marks.fx_ask_stdin)) return;
     paste_marks.fx_ask_line_open.store(true, .release);
@@ -2613,9 +2617,35 @@ fn expectZeroByteFramesReadAsFree(count: usize, zero_pushes: usize) !void {
     for (want.items, got.items) |w, g| try std.testing.expectEqualStrings(w, g);
 }
 
+test "fx ask resumes below the visible reply when a full terminal refuses the next frame" {
+    const text_utils = @import("../core/shared/text_utils.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]u16{ 32, 80, 120 }) |cols| {
+        var output = try tmp.dir.createFile(std.testing.io, "resume.log", .{ .read = true });
+        defer output.close(io_mod.getIo());
+        var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, askTestLayout(30, cols), .{ .row = 1, .col = 1 }, true);
+        defer runtime.deinit();
+        keepRoomTasksOff(&runtime);
+        try runtime.pushText(text_utils.repeat("earlier\n", 35) ++ "shown 界e\u{301}");
+        try std.testing.expectEqual(@as(usize, 1), try askGridRowsContaining(&runtime, "shown"));
+
+        var tty = transcript_io.TestTty{ .file = output, .budget = 0 };
+        runtime.shell.test_tty = &tty;
+        try runtime.pushText("\nnext row\n");
+        try std.testing.expectEqual(@as(usize, 0), try askGridRowsContaining(&runtime, "next row"));
+        tty.budget = std.math.maxInt(usize);
+        runtime.restartAfterResume();
+        try runtime.finish();
+        try std.testing.expectEqual(@as(usize, 1), try askGridRowsContaining(&runtime, "next row"));
+        try std.testing.expectEqual(@as(usize, 0), try askGridRowsContaining(&runtime, "shown"));
+    }
+}
+
 test "a row after a frame the terminal took no byte of lands in a free row and scrolls nothing" {
     // One frame took no byte, so the next one recovers it; its new row fits
-    // under the others and pushes no row off the top (FXC-3851).
+    // under the others and pushes no row off the top.
     try expectZeroByteFramesReadAsFree(2, 1);
 }
 
@@ -3026,9 +3056,6 @@ fn expectNoStyleOpens(bytes: []const u8) !void {
     }
 }
 
-// From #5970's review (FXC-4269): it looked for an OSC 8's second `;` in all
-// the bytes after it, so an OSC 8 that opens no link failed it, or took a `;`
-// of the text after it for its own.
 test "expectNoStyleOpens reads each OSC 8 by itself" {
     try expectNoStyleOpens("\x1b]8;\x1b\\plain; text");
     try expectNoStyleOpens("\x1b]8;\x07plain");
@@ -3039,9 +3066,6 @@ test "expectNoStyleOpens reads each OSC 8 by itself" {
 /// How many bytes `expectNoStyleOpens` read to find where each OSC 8 ends.
 threadlocal var test_osc8_read_bytes: usize = 0;
 
-// From #6516's deep review (FXC-4757): it read on from the ESC after each
-// OSC 8, so it took an SGR inside one for a style, and each OSC 8 that no BEL
-// or ST ends read on to the end of the bytes, in quadratic time.
 test "expectNoStyleOpens reads an OSC 8 once, as the terminal does" {
     try expectNoStyleOpens("\x1b]8;id=1\x1b[31m\x07plain");
     try expectNoStyleOpens("\x1b]8;id=1\x1b[31m\x1b\\plain");
@@ -3362,11 +3386,6 @@ fn pushFromWorker(runtime: *Runtime, pushed: *std.atomic.Value(bool)) void {
     pushed.store(true, .seq_cst);
 }
 
-// From vercel-labs/fx/125: `takeOverTerminal` lets go of the lock while it
-// stops the task, so two MCP prompts at once on a busy terminal both joined
-// and cleared the one task handle, and a late clear could drop the handle of
-// a task started after the first prompt ended, which `deinit` then never
-// joined before it freed the shell.
 test "two outside prompts at once take turns to stop the room task" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3870,7 +3889,7 @@ test "an open paste at exit is read to its end marker however late its rest come
             // A failed or timed-out poll only acts sooner; the test's checks decide.
             _ = std.posix.poll(&fds, 5_000) catch {};
             // The end marker may be forged, so the line after it is read
-            // to its end too (vercel-labs/fx/250).
+            // to its end too.
             const rest = "echo two\n\x1b[201~\r";
             _ = std.c.write(write_fd, rest, rest.len);
         }
