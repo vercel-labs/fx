@@ -1078,8 +1078,12 @@ pub fn Runtime(comptime App: type) type {
                 visible_capabilities.intrinsic_fast or
                     (model_supports_fast and pickerSpeedPreview(app, model_query.?, visible_capabilities).fast_mode)
             else
-                visible_capabilities.intrinsic_fast or
-                    (session_commands.Commands(App).fastModeOf(app, agent) and active_fast_mode_model_bound);
+                model_capabilities.fastMarkShown(
+                    visible_capabilities,
+                    provider_runtime.providerOf(app, agent),
+                    session_commands.Commands(App).fastModeOf(app, agent),
+                    active_fast_mode_model_bound,
+                );
 
             const upgrade_label = app.upgrader.statusLabel(upgrade_status_buf);
             const yolo_warning_active =
@@ -6346,6 +6350,7 @@ const CoordinatorTestApp = struct {
     model_cache: model_cache_runtime.Runtime = model_cache_runtime.Runtime.init(std.testing.allocator, "/v1/models"),
     model_cache_loading: bool = false,
     fast_mode: bool = false,
+    fast_mode_model_bound: bool = true,
     hidden_fast_mode: bool = false,
     statusline_context: bool = false,
     intrinsic_fast_model: ?[]const u8 = null,
@@ -6445,6 +6450,10 @@ const CoordinatorTestApp = struct {
     /// The screen's agent keeps `fast_mode`; any other agent keeps `hidden_fast_mode`, as the app's slots do.
     pub fn fastModeOf(self: *const CoordinatorTestApp, who: *const @FieldType(CoordinatorTestApp, "main_agent")) bool {
         return if (who == &self.main_agent) self.fast_mode else self.hidden_fast_mode;
+    }
+
+    pub fn fastModeModelBound(self: *const CoordinatorTestApp, _: *const @FieldType(CoordinatorTestApp, "main_agent")) bool {
+        return self.fast_mode_model_bound;
     }
 
     pub fn resolvedModelCapabilities(self: *CoordinatorTestApp, model: []const u8) model_capabilities.Capabilities {
@@ -7122,6 +7131,8 @@ test "core.app_render_runtime footer fast indicator follows the agent in context
         .alloc = alloc,
         .shell = .{},
         .statusline_context = true,
+        .gateway_metadata_model = "anthropic/claude-opus-4.8",
+        .gateway_metadata = .{ .supports_fast_mode = true },
     });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
@@ -7301,30 +7312,59 @@ test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hy
     }
 }
 
-test "core.app_render_runtime keeps a bound fast preference stable after catalog hydration" {
-    var app = try CoordinatorTestApp.init(.{
-        .alloc = std.testing.allocator,
-        .shell = .{},
-        .fast_mode = true,
-        .gateway_metadata_model = "anthropic/claude-fable-5",
-    });
-    defer app.deinit();
-    try app.selected_model.appendSlice(std.testing.allocator, "anthropic/claude-fable-5");
+test "core.app_render_runtime fast indicator follows the catalog once it lists the model, and the model binding only before" {
+    const model = "anthropic/claude-fable-5";
+    const cases = [_]struct {
+        label: []const u8,
+        catalog_loading: bool,
+        listed: bool,
+        supports_fast_mode: bool,
+        model_bound: bool,
+        expected_indicator: bool,
+    }{
+        // A resumed session whose binding no longer matches the settings, on a model the catalog lists with fast mode.
+        .{ .label = "listed fast, unbound", .catalog_loading = false, .listed = true, .supports_fast_mode = true, .model_bound = false, .expected_indicator = true },
+        .{ .label = "listed fast, bound", .catalog_loading = false, .listed = true, .supports_fast_mode = true, .model_bound = true, .expected_indicator = true },
+        // Requests to a listed model without fast mode never run fast, whatever was bound before.
+        .{ .label = "listed without fast, bound", .catalog_loading = false, .listed = true, .supports_fast_mode = false, .model_bound = true, .expected_indicator = false },
+        .{ .label = "listed without fast, unbound", .catalog_loading = false, .listed = true, .supports_fast_mode = false, .model_bound = false, .expected_indicator = false },
+        // While the catalog loads, the binding stands in for the model's support, so the mark does not flicker.
+        .{ .label = "loading, bound", .catalog_loading = true, .listed = false, .supports_fast_mode = false, .model_bound = true, .expected_indicator = true },
+        .{ .label = "loading, unbound", .catalog_loading = true, .listed = false, .supports_fast_mode = false, .model_bound = false, .expected_indicator = false },
+        // A catalog that finished without the model cannot confirm fast mode, so requests do not ask for it.
+        .{ .label = "unlisted after load, bound", .catalog_loading = false, .listed = false, .supports_fast_mode = false, .model_bound = true, .expected_indicator = false },
+    };
 
-    var upgrade_status_buf: [64]u8 = undefined;
+    for (cases) |case| {
+        var app = try CoordinatorTestApp.init(.{
+            .alloc = std.testing.allocator,
+            .shell = .{},
+            .fast_mode = true,
+            .fast_mode_model_bound = case.model_bound,
+            .model_cache_loading = case.catalog_loading,
+            .gateway_metadata_model = if (case.listed) model else null,
+            .gateway_metadata = .{ .supports_fast_mode = case.supports_fast_mode },
+        });
+        defer app.deinit();
+        try app.selected_model.appendSlice(std.testing.allocator, model);
 
-    var waiting_note_buf: [128]u8 = undefined;
-    const steering: SteeringProjection = .{};
-    const ctx = Runtime(CoordinatorTestApp).footerContext(
-        &app,
-        (&app).agent(),
-        &upgrade_status_buf,
-        &waiting_note_buf,
-        0,
-        &steering,
-    );
+        var upgrade_status_buf: [64]u8 = undefined;
+        var waiting_note_buf: [128]u8 = undefined;
+        const steering: SteeringProjection = .{};
+        const ctx = Runtime(CoordinatorTestApp).footerContext(
+            &app,
+            (&app).agent(),
+            &upgrade_status_buf,
+            &waiting_note_buf,
+            0,
+            &steering,
+        );
 
-    try std.testing.expect(ctx.fast_indicator_active);
+        std.testing.expectEqual(case.expected_indicator, ctx.fast_indicator_active) catch |err| {
+            std.debug.print("case: {s}\n", .{case.label});
+            return err;
+        };
+    }
 }
 
 test "core.app_render_runtime projects only the visible inline completion suffix" {

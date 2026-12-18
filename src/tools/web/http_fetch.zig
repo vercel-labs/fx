@@ -42,7 +42,7 @@ const BodyFraming = union(enum) {
 var default_resolver_ctx: u8 = 0;
 var default_connector_ctx: u8 = 0;
 
-pub const Deadline = struct {
+const Deadline = struct {
     deadline_ms: i64,
 };
 

@@ -99,7 +99,7 @@ class ShellScriptTests(unittest.TestCase):
             # Every check that only runs a Python module.
             checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "exec python3 -B -m scripts." in path.read_text(encoding="utf-8"))
             self.assertIn("check-agents-boundary.sh", checks)
-            for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_libfx_boundary.py", "count_baseline.py", "check_architecture_ratchet.py", "check_architecture_lane.py", *checks):
+            for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_declaration_use.py", "check_libfx_boundary.py", "count_baseline.py", "check_architecture_ratchet.py", "check_architecture_lane.py", *checks):
                 shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
             (repo / "src").mkdir()
             (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\npub const io = std.Io;\n')
@@ -136,11 +136,17 @@ class ShellScriptTests(unittest.TestCase):
                     for name in names:
                         (repo / name).parent.mkdir(parents=True, exist_ok=True)
                         (repo / name).write_text("")
-            # A front-door module declares the constant its rule names.
+            # A front-door module declares the constant its rule names, and a
+            # test file outside src/ names it, as the real code does, so the
+            # declaration check finds it used.
+            front_door_uses = []
             for rules in check_boundaries.RULES.values():
                 for rule in rules:
                     if hasattr(rule, "constant"):
                         (repo / rule.module).write_text(f'pub const {rule.constant} = "{rule.value}";\n')
+                        front_door_uses.append(f'    _ = @import("../{rule.module}").{rule.constant};\n')
+            (repo / "tests").mkdir(exist_ok=True)
+            (repo / "tests" / "front_doors.zig").write_text("test {\n" + "".join(front_door_uses) + "}\n")
             # Every folder the architecture ratchet counts in, and its baseline.
             for rule in check_architecture_ratchet.RULES:
                 for folder in rule.sources + rule.targets:

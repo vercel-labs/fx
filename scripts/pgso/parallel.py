@@ -74,7 +74,8 @@ CANDIDATE_TIMEOUT_S = 5400
 SHARD_TIMEOUT_S = 7200
 MEASURE_TIMEOUT_S = 7200
 AGGREGATE_TIMEOUT_S = 1800
-NATIVE_UNIT_TIMEOUT_S = 3600
+NATIVE_COMMAND_TIMEOUT_S = 3600
+UNIT_SHARD_TIMEOUT_S = 120 * 60  # Same job limit as pgso-linux-x86_64.yml.
 
 
 def worker_count_option(value: str) -> int:
@@ -496,7 +497,7 @@ def _make_worker_runner(
     def runner(
         *,
         worker_name: str,
-        commands: Sequence[Sequence[str]],
+        commands: Sequence[Sequence[str] | parallel_native.UnitTestCommand],
         log_path: pathlib.Path,
         install_e2e: bool,
     ) -> int:
@@ -511,16 +512,23 @@ def _make_worker_runner(
             install_e2e=install_e2e,
         ) as (worker_src, worker_env):
             rc = 0
-            for cmd in commands:
+            for command in commands:
+                if isinstance(command, parallel_native.UnitTestCommand):
+                    # The private shard tests exact 0644 and 0755 file modes.
+                    argv = command.argv
+                    umask = 0o022
+                    timeout_s = UNIT_SHARD_TIMEOUT_S
+                else:
+                    argv = command
+                    umask = 0o027 if install_e2e else -1
+                    timeout_s = SHARD_TIMEOUT_S if install_e2e else NATIVE_COMMAND_TIMEOUT_S
                 rc = _run_to_log(
-                    cmd,
+                    argv,
                     cwd=worker_src,
                     env=worker_env,
                     log_path=log_path,
-                    # Private workers test that project files retain group read.
-                    # Set the child mask only, never the shared runner's mask.
-                    umask=0o027 if install_e2e else -1,
-                    timeout_s=SHARD_TIMEOUT_S if install_e2e else NATIVE_UNIT_TIMEOUT_S,
+                    umask=umask,
+                    timeout_s=timeout_s,
                 )
                 if rc != 0:
                     return rc

@@ -19,7 +19,7 @@ const image_data = @import("../images/image_data.zig");
 const types = @import("../shared/types.zig");
 const Allocator = std.mem.Allocator;
 
-pub const ExtractOptions = struct {
+const ExtractOptions = struct {
     server_name: []const u8,
     tool_name: []const u8,
     response: []const u8,

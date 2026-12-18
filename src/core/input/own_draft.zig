@@ -24,7 +24,7 @@ pub const Composer = struct {
     browsing: ?Browsing = null,
 };
 
-pub const Browsing = struct {
+const Browsing = struct {
     /// The draft browsing set aside behind the entry.
     set_aside: ?composer_history.EntryView,
     /// Whether the person changed the entry, which makes it a prompt being

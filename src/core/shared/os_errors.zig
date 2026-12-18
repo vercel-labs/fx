@@ -120,7 +120,7 @@ pub fn reset(io: std.Io) void {
 /// or 0 when it is not known. With `std.options.unexpected_error_tracing`, as
 /// in Debug builds, std first prints the code and a stack trace, which can
 /// change `errno`, so this is 0 there.
-pub fn errnoAfterUnexpected() u16 {
+fn errnoAfterUnexpected() u16 {
     if (comptime !supported or std.options.unexpected_error_tracing) return 0;
     return std.math.cast(u16, std.c._errno().*) orelse 0;
 }

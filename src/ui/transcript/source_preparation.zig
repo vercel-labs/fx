@@ -1729,7 +1729,7 @@ pub var override_blocks_rendered_for_test: usize = 0;
 /// Whether every projection a preparation takes from the notebook's memo is
 /// also built in full and compared: in every test build, where a mismatch
 /// fails the test, and never in a release.
-pub const projection_oracle = builtin.is_test;
+const projection_oracle = builtin.is_test;
 
 fn checkPreparedAgainstFull(
     self: anytype,

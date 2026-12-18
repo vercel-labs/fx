@@ -37,6 +37,13 @@ NATIVE_ONLY_MODES = ("all", "driver", "unit-shard")
 
 
 @dataclasses.dataclass(frozen=True)
+class UnitTestCommand:
+    """Build and run a transformed Linux test shard, not its import generator."""
+
+    argv: tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True)
 class NativeContext:
     repo_root: pathlib.Path
     output_dir: pathlib.Path
@@ -498,23 +505,25 @@ def run_unit_test_shard(
                     "unit_test_shards.imports_text(unit_test_shards.test_files()), encoding='utf-8')"
                 ),
             ),
-            (
-                python_exe,
-                "-m",
-                "scripts.pgso",
-                "unit-tests",
-                "--llvm-bin",
-                str(ctx.llvm_bin),
-                "--output-dir",
-                str(run_output),
-                "--target",
-                ctx.target,
-                "--shard",
-                f"{shard_index}/{shard_count}",
-                "--update-channel",
-                ctx.update_channel,
-                "--zig",
-                ctx.zig,
+            UnitTestCommand(
+                argv=(
+                    python_exe,
+                    "-m",
+                    "scripts.pgso",
+                    "unit-tests",
+                    "--llvm-bin",
+                    str(ctx.llvm_bin),
+                    "--output-dir",
+                    str(run_output),
+                    "--target",
+                    ctx.target,
+                    "--shard",
+                    f"{shard_index}/{shard_count}",
+                    "--update-channel",
+                    ctx.update_channel,
+                    "--zig",
+                    ctx.zig,
+                ),
             ),
         ),
         log_path=log_path,

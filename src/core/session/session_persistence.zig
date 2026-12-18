@@ -2915,6 +2915,9 @@ pub const Persistence = struct {
     pending_input_restore: PendingInputRestore = .{},
     /// The input box's unsent text, kept in the session's draft file.
     draft: draft_saver.DraftSaver = .{},
+    /// The unsent inputs of `v2`'s log whose prompts the box holds, until
+    /// the draft file names them. Allocated with `draft.alloc`.
+    held_inputs: draft_saver.HeldInputs = .{},
     image_snapshot_temp_dir: ?[]u8 = null,
     resume_handoff_intent: ResumeHandoffIntent = .none,
     pending_live_session_policy: ?BackgroundSessionPolicy = null,
@@ -2945,7 +2948,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 59) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 60) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2997,6 +3000,7 @@ pub const Persistence = struct {
         storage.transcript_archive_read = .{};
         storage.pending_input_restore = .{};
         storage.draft = .{};
+        storage.held_inputs = .{};
         storage.image_snapshot_temp_dir = null;
         storage.resume_handoff_intent = .none;
         storage.pending_live_session_policy = null;
@@ -3132,6 +3136,7 @@ pub const Persistence = struct {
         self.pending_input_restore.deinit();
         // Only the main conversation keeps a draft, and its exit already
         // ended the draft's task (`flushDraftForExit`).
+        self.held_inputs.deinit(self.draft.alloc);
         self.draft.deinit();
         self.transcript_archive_boundaries.deinit(alloc);
         // After the picker's listing and open, which read through it, ended

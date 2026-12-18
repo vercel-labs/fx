@@ -18,23 +18,53 @@ const Allocator = std.mem.Allocator;
 pub const file_name = "draft.json";
 const format_version: u32 = 1;
 pub const max_age_ms: i64 = 30 * std.time.ms_per_day;
+/// The most unsent inputs one draft names (R3.7). Each prompt fx gives back
+/// to the box adds one, which leaves once the session log withdraws it.
+pub const max_inputs = 16;
 
 const Wire = struct {
     v: u32,
     saved_at_ms: i64,
     text: []const u8,
+    /// `Draft.inputs`, left out when empty, so such a draft reads as one
+    /// every release wrote.
+    inputs: ?[]const u64 = null,
 };
 
-/// Replaces the draft in `dir` with `text`, or removes it when `text` is
-/// empty. `io_mod.durableReplaceVerified` writes and syncs it under a
-/// temporary name of its own and renames it over the old one, so a crash
-/// leaves the old draft or the new one, never a part. `dir` must be a folder
-/// only its owner can enter.
-pub fn store(alloc: Allocator, io: std.Io, dir: *io_mod.VerifiedDir, text: []const u8, max_bytes: usize, now_ms: i64) !void {
+/// What a draft file keeps.
+pub const Draft = struct {
+    /// The box's text. Empty only while `inputs` names prompts the person
+    /// cleared from the box, so a reopen does not bring them back.
+    text: []const u8,
+    /// The unsent inputs of the session log whose text the box holds, by id:
+    /// a prompt fx gave back to the box, or one a reopen put there. A reopen
+    /// takes each of them from the draft and none again from the log, so a
+    /// crash between this file's write and the log's withdrawal shows each
+    /// prompt once (`tests/tla/session/GiveBack.tla` OnceAfterReopen).
+    inputs: []const u64 = &.{},
+};
+
+/// A draft read back. Owns its slices, from the allocator that read it.
+pub const Kept = struct {
+    text: []u8,
+    inputs: []u64,
+
+    pub fn deinit(self: Kept, alloc: Allocator) void {
+        alloc.free(self.text);
+        alloc.free(self.inputs);
+    }
+};
+
+/// Replaces the draft in `dir` with `draft`, or removes it when it holds no
+/// text and names no input. `io_mod.durableReplaceVerified` writes and
+/// syncs it under a temporary name of its own and renames it over the old
+/// one, so a crash leaves the old draft or the new one, never a part. `dir`
+/// must be a folder only its owner can enter.
+pub fn store(alloc: Allocator, io: std.Io, dir: *io_mod.VerifiedDir, draft: Draft, max_bytes: usize, now_ms: i64) !void {
     try io_mod.verifyPrivateDirectory(dir.dir);
-    if (text.len == 0) return remove(io, dir.dir);
-    if (text.len > max_bytes) return error.DraftTooLarge;
-    const bytes = try encode(alloc, text, now_ms);
+    if (draft.text.len == 0 and draft.inputs.len == 0) return remove(io, dir.dir);
+    if (draft.text.len > max_bytes or draft.inputs.len > max_inputs) return error.DraftTooLarge;
+    const bytes = try encode(alloc, draft, now_ms);
     defer alloc.free(bytes);
     try io_mod.durableReplaceVerified(alloc, dir, file_name, bytes);
 }
@@ -51,8 +81,8 @@ pub fn remove(io: std.Io, dir: std.Io.Dir) void {
 
 pub const Loaded = union(enum) {
     none,
-    /// Caller owns `text`.
-    text: []u8,
+    /// Caller owns it.
+    draft: Kept,
     /// Older than `max_age_ms`: removed.
     expired,
     /// Not a private regular file in a private folder, or not one fx wrote:
@@ -106,7 +136,9 @@ pub fn decode(alloc: Allocator, bytes: []const u8, max_bytes: usize, now_ms: i64
         else => return error.BadDraft,
     };
     if (wire.v != format_version) return error.BadDraft;
-    if (wire.text.len == 0 or wire.text.len > max_bytes) return error.BadDraft;
+    const inputs = wire.inputs orelse &.{};
+    if (inputs.len > max_inputs) return error.BadDraft;
+    if ((wire.text.len == 0 and inputs.len == 0) or wire.text.len > max_bytes) return error.BadDraft;
     if (!std.unicode.utf8ValidateSlice(wire.text)) return error.BadDraft;
     // The box takes no control characters but line breaks and tabs, so a
     // draft with one, C1 controls such as the 8-bit CSI included, is not
@@ -118,13 +150,21 @@ pub fn decode(alloc: Allocator, bytes: []const u8, max_bytes: usize, now_ms: i64
         else => {},
     };
     if (now_ms -| wire.saved_at_ms > max_age_ms) return .expired;
-    return .{ .text = try alloc.dupe(u8, wire.text) };
+    const text = try alloc.dupe(u8, wire.text);
+    errdefer alloc.free(text);
+    return .{ .draft = .{ .text = text, .inputs = try alloc.dupe(u64, inputs) } };
 }
 
-fn encode(alloc: Allocator, text: []const u8, now_ms: i64) Allocator.Error![]u8 {
+fn encode(alloc: Allocator, draft: Draft, now_ms: i64) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    std.json.Stringify.value(Wire{ .v = format_version, .saved_at_ms = now_ms, .text = text }, .{}, &out.writer) catch return error.OutOfMemory;
+    const wire: Wire = .{
+        .v = format_version,
+        .saved_at_ms = now_ms,
+        .text = draft.text,
+        .inputs = if (draft.inputs.len > 0) draft.inputs else null,
+    };
+    std.json.Stringify.value(wire, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
@@ -150,7 +190,7 @@ const PrivateFolder = struct {
     }
 
     fn storeText(self: *PrivateFolder, text: []const u8, max_bytes: usize, now_ms: i64) !void {
-        return store(testing.allocator, testing.io, &self.dir, text, max_bytes, now_ms);
+        return store(testing.allocator, testing.io, &self.dir, .{ .text = text }, max_bytes, now_ms);
     }
 
     fn loadText(self: *PrivateFolder, now_ms: i64) !Loaded {
@@ -166,8 +206,13 @@ test "a stored draft reads back as it was typed, keys included, from a 0600 file
     const stat = try tmp.dir.dir.statFile(testing.io, file_name, .{});
     try testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
     const loaded = try tmp.loadText(2_000);
-    defer if (loaded == .text) testing.allocator.free(loaded.text);
-    try testing.expectEqualStrings(typed, loaded.text);
+    defer if (loaded == .draft) loaded.draft.deinit(testing.allocator);
+    try testing.expectEqualStrings(typed, loaded.draft.text);
+    try testing.expectEqual(@as(usize, 0), loaded.draft.inputs.len);
+    // A draft that names no input is written as every release wrote one.
+    const bytes = try tmp.dir.dir.readFileAlloc(testing.io, file_name, testing.allocator, .limited(4096));
+    defer testing.allocator.free(bytes);
+    try testing.expect(std.mem.find(u8, bytes, "inputs") == null);
     // No temporary file is left behind.
     var names = tmp.dir.dir.iterate();
     var count: usize = 0;
@@ -214,14 +259,14 @@ test "a draft that holds an escape sequence is not fx's and is refused" {
     try testing.expectError(error.BadDraft, decode(testing.allocator, "{\"v\":1,\"saved_at_ms\":0,\"text\":\"a\u{85}b\"}", test_max_bytes, 1));
     // The characters right after them are text.
     const kept = try decode(testing.allocator, "{\"v\":1,\"saved_at_ms\":0,\"text\":\"\u{a0}\u{e9}\"}", test_max_bytes, 1);
-    defer testing.allocator.free(kept.text);
-    try testing.expectEqualStrings("\u{a0}\u{e9}", kept.text);
+    defer kept.draft.deinit(testing.allocator);
+    try testing.expectEqualStrings("\u{a0}\u{e9}", kept.draft.text);
 }
 
 /// Reads back the draft a test stored, as the saver's open does.
 fn loadStoredDraft(alloc: Allocator, dir: *io_mod.VerifiedDir) anyerror!void {
     switch (try load(alloc, testing.io, dir, test_max_bytes, 2_000)) {
-        .text => |text| alloc.free(text),
+        .draft => |kept| kept.deinit(alloc),
         .none, .expired, .refused => return error.TestExpectedDraft,
     }
 }
@@ -231,6 +276,40 @@ test "a draft read that runs out of memory fails, and never reads as a draft fx 
     defer tmp.deinit();
     try tmp.storeText("kept words", test_max_bytes, 1_000);
     try @import("../shared/testing_allocator.zig").expectEachAllocationFailureReturned(loadStoredDraft, .{&tmp.dir});
+}
+
+test "a draft names the unsent inputs its text holds, and with no text keeps only them" {
+    var tmp = try PrivateFolder.init();
+    defer tmp.deinit();
+    try store(testing.allocator, testing.io, &tmp.dir, .{ .text = "  given back\n", .inputs = &.{ 7, 9 } }, test_max_bytes, 1_000);
+    const loaded = try tmp.loadText(1_100);
+    defer if (loaded == .draft) loaded.draft.deinit(testing.allocator);
+    try testing.expectEqualStrings("  given back\n", loaded.draft.text);
+    try testing.expectEqualSlices(u64, &.{ 7, 9 }, loaded.draft.inputs);
+
+    // The person cleared the box: the draft still names the prompts it took,
+    // so a reopen does not bring them back from the log.
+    try store(testing.allocator, testing.io, &tmp.dir, .{ .text = "", .inputs = &.{7} }, test_max_bytes, 1_200);
+    const cleared = try tmp.loadText(1_300);
+    defer if (cleared == .draft) cleared.draft.deinit(testing.allocator);
+    try testing.expectEqualStrings("", cleared.draft.text);
+    try testing.expectEqualSlices(u64, &.{7}, cleared.draft.inputs);
+
+    // A draft an older fx wrote names none.
+    const older = try decode(testing.allocator, "{\"v\":1,\"saved_at_ms\":0,\"text\":\"typed\"}", test_max_bytes, 1);
+    defer older.draft.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), older.draft.inputs.len);
+}
+
+test "a draft that names more inputs than one box can hold is not fx's" {
+    var many: [max_inputs + 1]u64 = undefined;
+    for (&many, 1..) |*id, value| id.* = value;
+    var tmp = try PrivateFolder.init();
+    defer tmp.deinit();
+    try testing.expectError(error.DraftTooLarge, store(testing.allocator, testing.io, &tmp.dir, .{ .text = "x", .inputs = &many }, test_max_bytes, 1_000));
+    try testing.expectError(error.BadDraft, decode(testing.allocator, "{\"v\":1,\"saved_at_ms\":0,\"text\":\"x\",\"inputs\":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]}", test_max_bytes, 1));
+    // An id that is not a whole positive number is not fx's either.
+    try testing.expectError(error.BadDraft, decode(testing.allocator, "{\"v\":1,\"saved_at_ms\":0,\"text\":\"x\",\"inputs\":[-1]}", test_max_bytes, 1));
 }
 
 test "a draft past the input limit is not stored" {
@@ -250,6 +329,8 @@ test "a draft file reads on fuzzed bytes without trusting them" {
             "{\"v\":1,\"saved_at_ms\":-9223372036854775808,\"text\":\"x\"}",
             "{\"v\":1,\"saved_at_ms\":0,\"text\":\"\\u001b[2J\"}",
             "{\"v\":1,\"saved_at_ms\":0,\"text\":[255]}",
+            "{\"v\":1,\"saved_at_ms\":0,\"text\":\"\",\"inputs\":[7]}",
+            "{\"v\":1,\"saved_at_ms\":0,\"text\":\"x\",\"inputs\":[-1]}",
         }) ++ @import("fuzz_corpus").draft_file.*),
     });
 }
@@ -267,9 +348,10 @@ fn fuzzDecode(_: void, smith: *testing.Smith) !void {
     const len: usize = @intCast(smith.slice(&buffer));
     const decoded = decode(testing.allocator, buffer[0..len], 64, 0) catch return;
     switch (decoded) {
-        .text => |text| {
-            defer testing.allocator.free(text);
-            try testing.expect(text.len > 0 and text.len <= 64);
+        .draft => |kept| {
+            defer kept.deinit(testing.allocator);
+            const text = kept.text;
+            try testing.expect((text.len > 0 or kept.inputs.len > 0) and text.len <= 64 and kept.inputs.len <= max_inputs);
             try testing.expect(std.unicode.utf8ValidateSlice(text));
             var codepoints = std.unicode.Utf8View.initUnchecked(text).iterator();
             while (codepoints.nextCodepoint()) |codepoint| try testing.expect(codepoint == '\n' or codepoint == '\t' or (codepoint >= 32 and !(codepoint >= 127 and codepoint <= 159)));

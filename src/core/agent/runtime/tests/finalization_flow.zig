@@ -1841,7 +1841,9 @@ test "Esc on a first request's 404 gives the prompt back when a UserPromptSubmit
 
     try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
     try expectBodyContains(&gateway, 0, "use British spelling");
-    try std.testing.expect(test_support.logIndex(&deps, "restore_cancelled_model_rejection_prompt:my prompt") != null);
+    try std.testing.expect(test_support.logIndex(&deps, "give_back_prompt:my prompt") != null);
+    // The hook's context goes with the prompt: the resend runs the hook again.
+    try std.testing.expectEqual(@as(usize, 0), deps.history_turns.items.len);
 }
 
 test "UserPromptSubmit does not run for a subagent turn" {

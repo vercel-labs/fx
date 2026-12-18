@@ -519,7 +519,7 @@ const max_hint_value_bytes = 32;
 /// One line saying how big a result is and how it is shaped: types, keys,
 /// and counts. The only values it shows are those of short text fields that
 /// repeat across a list's items, such as a status. Allocates in `arena`.
-pub fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
     if (bytes.len == 0) return "wrote 0 bytes";
     // Checked before the parse: a result this deep would cost a parse of every level, and its shape is not shown past the walk's cap anyway.
     if (json_depth.exceedsDepth(bytes, server_json_depth.max_server_json_depth)) {

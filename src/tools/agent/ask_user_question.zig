@@ -31,7 +31,7 @@ const not_sent_tail = " Decide from your task, or end your turn with the questio
 pub const no_answer_route_text = "ask_user_question is not available in this run: no person or parent can answer a question here. Do not call it again. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
 /// What a call reads when the person gave no answer in the time the host
 /// waits for one.
-pub const timed_out_text = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+const timed_out_text = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
 /// What a call reads when the host's form cannot show its questions in full.
 const too_long_text = std.fmt.comptimePrint(
     "Your questions are too long to show the user in full, so fx did not ask them. Ask again with fewer or shorter questions: each question and option label at most {d} bytes, and all questions with their option descriptions at most {d} bytes.",

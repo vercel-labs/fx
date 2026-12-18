@@ -51,6 +51,7 @@ import {
   canonicalSubagentIdForStore,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText as finalText,
+  fakeGatewayRoutedFinalText,
   heldFakeGatewayFinalText,
   hasEmptyComposer,
   fakeGatewayPermissionDecision,
@@ -67,6 +68,8 @@ import {
   tmuxAvailable,
   localCreditsEnv,
   tokenPassCatalog,
+  tokenPassServedRouting,
+  tokenPassUsedUpRouting,
   turnSettled,
 } from "./tmux-helpers";
 import {
@@ -3709,6 +3712,34 @@ describe("acp: model-independent", () => {
   });
 
   test(
+    "an ACP prompt ends at AI Gateway's Token Pass 5-hour limit after one request and says when it resets",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-token-pass-window-");
+      // A rate limit's type, and a retry-after hours away that no resend can beat.
+      const windowMessage =
+        "Your Vercel Token Pass 5-hour limit is used up. It resets in 3h 13m (2026-12-18T23:12:30Z). " +
+        "Upgrade to Token Pass Plus to remove the 5-hour limit: https://vercel.com/acme/~/ai-gateway/token-pass.";
+      const gateway = startDynamicFakeGateway(() =>
+        Response.json(
+          { error: { message: windowMessage, type: "rate_limit_exceeded" } },
+          { status: 429, headers: { "retry-after": "11580" } },
+        )
+      );
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Say hi", TIMEOUT);
+        expect(JSON.stringify(result)).toContain("Token Pass 5-hour limit is used up. It resets in 3h 13m");
+        expect(gateway.requests).toHaveLength(1);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "each ACP tool call has its own toolCallId when the model reuses, repeats, or leaves out ids",
     async () => {
       const root = createIsolatedRoot("fx-acp-call-ids-");
@@ -3982,6 +4013,64 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  // ACP has no /usage, so the notice names the fx usage command.
+  for (const notices of [true, false]) {
+    test(
+      `ACP ${notices ? "with" : "without"} client notices says once per session that AI Gateway credit paid for a Token Pass reply because the pass is used up`,
+      async () => {
+        const notice = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in fx usage.";
+        const root = createIsolatedRoot("fx-acp-token-pass-used-up-");
+        const gateway = startFakeGateway([
+          fakeGatewayRoutedFinalText("ACP_PASS_PAID", tokenPassServedRouting),
+          fakeGatewayRoutedFinalText("ACP_CREDIT_PAID", tokenPassUsedUpRouting),
+          fakeGatewayRoutedFinalText("ACP_CREDIT_PAID_AGAIN", tokenPassUsedUpRouting),
+        ], {
+          models: tokenPassCatalog(true),
+          usage: tokenPassCreditsReply(true),
+          titleResponses: [finalText("ACP Token Pass Used Up Title")],
+        });
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: "deepseek/deepseek-v4.1-flash" },
+          });
+          await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+          const turns = [];
+          for (const text of ["First.", "Second.", "Third."]) {
+            const { promptResult, messages } = await runPrompt(client, text, TIMEOUT);
+            expect(promptResult.result.stopReason).toBe("end_turn");
+            turns.push({ updates: messages.map((message) => message.params?.update).filter(Boolean), ...noticeUpdates(messages) });
+          }
+          const shown = (turn: (typeof turns)[number]) =>
+            [...turn.notices.map((entry) => entry.title), ...turn.messages.map((message) => message.text)]
+              .filter((text) => text.includes("Token Pass is used up"))
+              .map((text) => text.trim());
+          expect(turns[0]!.messages.map((message) => message.text).join("")).toContain("ACP_PASS_PAID");
+          expect(shown(turns[0]!)).toEqual([]);
+          expect(shown(turns[1]!)).toEqual([notice]);
+          expect(shown(turns[2]!)).toEqual([]);
+          if (notices) expect(turns[1]!.notices).toEqual([{ severity: "info", title: notice }]);
+          else expect(turns[1]!.notices).toEqual([]);
+          // The notice is about the reply, so it follows the reply's text.
+          const updates = turns[1]!.updates;
+          const replyAt = updates.findLastIndex((update: any) =>
+            update.sessionUpdate === "agent_message_chunk" && String(update.content?.text).includes("ACP_CREDIT_PAID"));
+          const noticeAt = updates.findIndex((update: any) => JSON.stringify(update).includes("Token Pass is used up"));
+          expect(replyAt).toBeGreaterThanOrEqual(0);
+          expect(noticeAt).toBeGreaterThan(replyAt);
+          expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id")))
+            .toEqual(Array(3).fill("deepseek/deepseek-v4.1-flash"));
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
 
   test(
     "ACP takes Token Pass from the model list's marks when the credits check fails",
@@ -21907,8 +21996,8 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  test(
-    "ACP keeps valid skills when a malformed neighbor is diagnosed",
+  for (const notices of [false, true]) test(
+    `ACP keeps skill discovery warnings out of chat ${notices ? "with" : "without"} client notices`,
     async () => {
       const root = createIsolatedRoot("fx-acp-skill-diagnostics-");
       const tracePath = join(root.root, "trace.log");
@@ -21931,6 +22020,10 @@ describe("acp: model-independent", () => {
         join(malformedDirectory, "SKILL.md"),
         `---\nname: acp-malformed-neighbor\nname: duplicate-acp-name\n---\n\n${malformedBody}\n`,
       );
+      const managedSkills = join(root.home, ".fx", "skills");
+      mkdirSync(managedSkills, { recursive: true });
+      const linkedDirectory = join(managedSkills, "linked-skill");
+      symlinkSync(validDirectory, linkedDirectory, "dir");
       const gateway = startFakeGateway([
         finalText("ACP skill diagnostic probe complete"),
       ]);
@@ -21943,15 +22036,9 @@ describe("acp: model-independent", () => {
             FX_TRACE_SCOPES: "skill,skills,acp,config",
           },
         });
-        await startAutoSession(client);
-        const result = await runPrompt(
-          client,
-          "Run the ACP skill discovery diagnostic probe.",
-          TIMEOUT,
-        );
-
-        expect(result.promptResult.error).toBeUndefined();
-        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+        const turn = await noticeTurn(client, "Run the ACP skill discovery diagnostic probe.");
+        expect(turn.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(1);
         const request = acpGatewayRequest(gateway.requests[0]!.body);
         const available = acpTaggedBlock(
@@ -21962,7 +22049,7 @@ describe("acp: model-independent", () => {
           .map((message) => acpContentText(message.content))
           .join("\n");
         expect(promptText).toContain(
-          '<skill_discovery_warning skipped_candidate_count="1" incomplete_root_count="0" missing_from_incomplete_roots="0" />',
+          '<skill_discovery_warning skipped_candidate_count="2" incomplete_root_count="0" missing_from_incomplete_roots="0" />',
         );
         expect(acpSkillOpenKeys(gateway.requests[0]!.body, "acp-valid-skill")).toEqual(["acp-valid-skill"]);
         expect(available).not.toContain("acp-malformed-neighbor");
@@ -21974,23 +22061,12 @@ describe("acp: model-independent", () => {
         expect(toolboxSchema?.inputSchema.properties.open.type).toBe("string");
         expect(toolboxSchema?.inputSchema.properties.resource.type).toBe("string");
 
-        const diagnosticNotices = result.messages.filter((message: any) =>
-          message.method === "session/update" &&
-          message.params?.update?.sessionUpdate === "agent_message_chunk" &&
-          message.params.update.content?.text?.includes("skill discovery warning:")
-        );
-        expect(diagnosticNotices).toHaveLength(1);
-        expect(diagnosticNotices[0].params.update.content.text).toContain(
-          malformedDirectory,
-        );
-        expect(diagnosticNotices[0].params.update.content.text).toContain(
-          "metadata is invalid (duplicate_recognized_key)",
-        );
-        expect(diagnosticNotices[0].params.update.content.text).not.toContain(
-          malformedBody,
-        );
+        expect(turn.messages.map((message) => message.text).join("")).toBe("ACP skill diagnostic probe complete");
+        expect(turn.notices).toEqual([]);
 
         const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain(linkedDirectory);
+        expect(trace).toContain("cause=link_not_followed");
         expect(trace).toContain(malformedDirectory);
         expect(trace).toContain("cause=duplicate_recognized_key");
         expect(trace).not.toContain(malformedBody);

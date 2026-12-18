@@ -47,7 +47,7 @@ pub const ScreenTheme = struct {
     colors: terminal_diff.ScreenColors,
 };
 
-pub const BuildFrameOptions = struct {
+const BuildFrameOptions = struct {
     plan: paint_plan.PaintPlan,
     committed_layout: ?frame_layout.CommittedLayoutSnapshot = null,
     body: FrameBody = .transcript,

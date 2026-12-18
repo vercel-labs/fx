@@ -237,11 +237,6 @@ pub fn endpointForRoute(alloc: Allocator, route: Route) ![]u8 {
     return selectEndpointForRoute(alloc, route, io_mod.getenv(base_url_env));
 }
 
-/// Caller owns the returned endpoint URL.
-pub fn interactionsEndpoint(alloc: Allocator) ![]u8 {
-    return endpointForRoute(alloc, .api_key);
-}
-
 pub const max_extra_headers = 2;
 
 /// Writes Google Gemini API key headers into `buf` and returns the used prefix.

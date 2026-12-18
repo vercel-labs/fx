@@ -21,7 +21,7 @@ fn inflationCount() u32 {
     return total_inflations.load(.acquire);
 }
 
-pub fn LazyBlob(
+fn LazyBlob(
     comptime name: []const u8,
     comptime compressed: []const u8,
     comptime raw_len: usize,
@@ -37,7 +37,7 @@ pub fn LazyBlob(
     };
 }
 
-pub fn LazyPack(
+fn LazyPack(
     comptime name: []const u8,
     comptime compressed: []const u8,
     comptime raw_len: usize,

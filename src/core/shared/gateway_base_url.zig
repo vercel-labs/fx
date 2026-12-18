@@ -13,7 +13,7 @@ const Allocator = std.mem.Allocator;
 pub const env_name = "FX_GATEWAY_BASE_URL";
 
 /// The most bytes of the value the warning shows before `…`.
-pub const max_shown_bytes = 200;
+const max_shown_bytes = 200;
 
 pub const Refusal = enum {
     invalid_url,

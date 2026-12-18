@@ -290,7 +290,7 @@ const BoundaryState = enum {
     end_candidate,
 };
 
-pub const Settlement = union(enum) {
+const Settlement = union(enum) {
     none,
     finish: Finish,
 };
