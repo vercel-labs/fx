@@ -9096,10 +9096,10 @@ test.skipIf(!tmuxAvailable())(
       expect(gateway.requests[3].body).not.toContain("<session_resumed>");
       expect(gateway.requests[3].body).toContain(RESUME_NOTE);
       await heldAsked.fired;
-      // The ready label shows only while fx is idle, and this turn runs until
-      // Ctrl+G. The install replaces the installed copy with the small wrapper
-      // script, so wait for that instead.
-      await waitForCondition(() => statSync(installedFx).size <= 4096, "the upgrade to install while the turn ran", UPGRADE_TIMEOUT);
+      // The footer offers Ctrl+G once the upgrader is ready, also while this
+      // turn runs. The installed copy is replaced a moment before that, so a
+      // Ctrl+G sent on the new file alone can find no update ready.
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Ctrl+G while request 6 is held: the upgrade waits for the turn to stop.
       await active.sendHexBytes(["07"]);
