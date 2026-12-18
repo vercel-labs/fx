@@ -1960,7 +1960,7 @@ pub fn Runtime(comptime App: type) type {
             // composer, which an edit closes.
             const covers_menu = composer_menus.keyMenu(app, agent) == null and composer_menus.active(app, agent) != null;
             // Ctrl+D is no edit on the sign-in picker: the picker steps back
-            // (`ctrlDSurface`), as Esc does, and closes nothing under it.
+            // one stage (`ctrlDSurface`) and closes nothing under it.
             const sign_in_takes_ctrl_d = byte == ctrl_d_byte and composer_menus.signInOnTop(app, agent);
             if (!prompt_holds_keys and
                 !sign_in_takes_ctrl_d and
@@ -2923,10 +2923,16 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// Ctrl+C and Ctrl+D on the sign-in picker step it back, as Esc does
-        /// there, in every stage, and go no further: a turn under it runs on.
-        /// They act for the agent the sign-in is for, such as the subagent a
-        /// wait card opened it for, not for the turn on screen.
+        /// Ctrl+C and Ctrl+D on the sign-in picker step it back one stage, in
+        /// every stage, and go no further: a turn under it runs on, even a
+        /// request that waits for this sign-in. That request goes on after
+        /// the sign-in, on Enter, or at its timed retry, and one more Ctrl+C
+        /// on the composer or one Esc ends it; Esc on the picker ends it at
+        /// once (`resolveEscape`). The keys act for the agent the sign-in is
+        /// for, such as the subagent a wait card opened it for, not for the
+        /// turn on screen. Pinned by the tests "Ctrl+C never stops a request
+        /// that waits for its own sign-in: ..." in
+        /// `tests/e2e/tui-auth-source-selection.test.ts`.
         fn stepBackSignInPicker(app: *App, agent: *AppAgent) bool {
             if (!popOrCloseAuthPicker(app, signInAgent(app, agent))) return false;
             app.shell.render_requests.request(.footer);

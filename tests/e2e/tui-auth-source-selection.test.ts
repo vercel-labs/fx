@@ -5822,11 +5822,11 @@ for (const key of ["Enter", "Escape"] as const) {
   );
 }
 
-// Ctrl+C on that sign-in steps it back, as Esc does, and goes no further: it
-// arms no exit and stops no turn, and the search help holds in the composer
-// under it stays (R3.8).
+// Ctrl+C on that sign-in steps it back one stage and goes no further: it arms
+// no exit and stops no turn, not even the request that waits for the sign-in,
+// and the search help holds in the composer under it stays (R3.8).
 tmuxTest(
-  "Ctrl+C on a sign-in that opens over help steps it back as Esc does and keeps help's search",
+  "Ctrl+C on a sign-in that opens over help steps it back, stops no turn, and keeps help's search",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-signin-over-help-ctrl-c-"));
     stderrPath = join(home, "stderr.log");
@@ -5872,8 +5872,8 @@ tmuxTest(
     releaseRefresh();
     await session.waitForText("Vercel team · Search:", TIMEOUT);
 
-    // Ctrl+C goes back to the picker's setup step, as Esc does, the next one
-    // closes it, and help is there with its search.
+    // Ctrl+C goes back to the picker's setup step, the next one closes it,
+    // and help is there with its search.
     await session.sendKeys("C-c");
     const setup = await session.waitForPane(
       (text) => !text.includes("Vercel team · Search:") && text.includes("Credential source"),
@@ -5895,6 +5895,121 @@ tmuxTest(
     expect(trace).not.toContain("reason=ctrl_c_pending_submission");
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+const OWN_WAIT_DONE = "OWN_WAIT_MAIN_DONE";
+
+// Main's request is refused for its token, the refresh is refused too, and
+// the sign-in fx opens for that request ends on the team list while the
+// request waits for it. Every later request gets the final reply. Returns the
+// trace path.
+async function openSignInForWaitingRequest(tmpPrefix: string): Promise<string> {
+  home = mkdtempSync(join(tmpdir(), tmpPrefix));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const tracePath = join(home, "trace.log");
+  let refreshArrived!: () => void;
+  const arrived = new Promise<void>((resolve) => {
+    refreshArrived = resolve;
+  });
+  let releaseRefresh!: () => void;
+  const released = new Promise<void>((resolve) => {
+    releaseRefresh = resolve;
+  });
+  let refused = false;
+  gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+    if (!refused) {
+      refused = true;
+      return Response.json({ error: { message: "token expired" } }, { status: 401 });
+    }
+    return fakeGatewayFinalText(OWN_WAIT_DONE);
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+    rejectRefreshGrant: true,
+    beforeRefreshResponse: async () => {
+      refreshArrived();
+      await released;
+    },
+    teams: [
+      { id: "team_alpha", slug: "alpha-team", name: "Alpha Team" },
+      { id: "team_beta", slug: "beta-team", name: "Beta Team" },
+    ],
+  });
+  writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_alpha");
+  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+    AI_GATEWAY_API_KEY: undefined,
+    FX_TRACE_SCOPES: "input,auth,recovery",
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("OWN_WAIT_MAIN_TASK");
+  await arrived;
+  releaseRefresh();
+  await session.waitForPane((pane) => pane.includes("Vercel team · Search:") && pane.includes("Sign-in expired"), TIMEOUT);
+  return tracePath;
+}
+
+/** Ctrl+C on the team list goes back to the picker's setup step and stops
+ * nothing: the request still waits, and no exit is armed. */
+async function stepBackFromTeamList(tracePath: string): Promise<void> {
+  await session!.sendKeys("C-c");
+  const setup = await session!.waitForPane(
+    (pane) => (!pane.includes("Vercel team · Search:") && pane.includes("Credential source")) || pane.includes("Cancelled"),
+    TIMEOUT,
+  );
+  expect(setup).not.toContain("Cancelled");
+  expect(setup).toContain("Sign-in expired");
+  expect(setup).not.toContain("press ctrl+c again to exit");
+  expect(readFileSync(tracePath, "utf8")).not.toContain("cancel active operation");
+}
+
+// Ctrl+C on the sign-in never stops the request that waits for it, though one
+// Esc there ends it. The request goes on once the sign-in finishes.
+tmuxTest(
+  "Ctrl+C never stops a request that waits for its own sign-in: picking the team again sends it",
+  async () => {
+    const tracePath = await openSignInForWaitingRequest("fx-tui-own-wait-ctrl-c-team-");
+    await stepBackFromTeamList(tracePath);
+
+    await session!.waitForText("› Vercel team", TIMEOUT);
+    await session!.sendKeys("Enter");
+    await session!.waitForText("Vercel team · Search:", TIMEOUT);
+    await session!.sendKeys("Enter");
+    await session!.waitForText(OWN_WAIT_DONE, TIMEOUT);
+    expect(gateway!.requestCount()).toBe(2);
+    expect(readFileSync(tracePath, "utf8")).not.toContain("cancel active operation");
+    expect(session!.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// The request waits on after Ctrl+C closes the sign-in, as the status row
+// says, and Enter on the empty composer sends it with the login the sign-in
+// saved.
+tmuxTest(
+  "Ctrl+C never stops a request that waits for its own sign-in: closing the sign-in leaves it waiting, and Enter sends it",
+  async () => {
+    const tracePath = await openSignInForWaitingRequest("fx-tui-own-wait-ctrl-c-enter-");
+    await stepBackFromTeamList(tracePath);
+
+    await session!.sendKeys("C-c");
+    const closed = await session!.waitForPane(
+      (pane) => (!pane.includes("Credential source") && !pane.includes("Vercel team · Search:")) || pane.includes("Cancelled"),
+      TIMEOUT,
+    );
+    expect(closed).not.toContain("Cancelled");
+    expect(closed).toContain("Sign-in expired");
+    expect(closed).not.toContain("press ctrl+c again to exit");
+
+    await session!.sendKeys("Enter");
+    await session!.waitForText(OWN_WAIT_DONE, TIMEOUT);
+    expect(gateway!.requestCount()).toBe(2);
+    expect(readFileSync(tracePath, "utf8")).not.toContain("cancel active operation");
+    expect(session!.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
   },
   60_000,
 );
@@ -7266,9 +7381,9 @@ tmuxTest(
   "a terminal paste event on a key field that opens over the agent list fills the field and keeps the list",
   async () => {
     const tracePath = await openSignInOverAgentList("fx-tui-signin-over-agents-paste-event-", "input,auth,clipboard");
-    // Ctrl+C goes back to the picker's setup step, as Esc does, and stops no
-    // turn. From there, Connections opens the Gemini key field, still over
-    // the list.
+    // Ctrl+C goes back to the picker's setup step and stops no turn, so the
+    // request that waits for the sign-in still waits. From there, Connections
+    // opens the Gemini key field, still over the list.
     await session.sendKeys("C-c");
     const setup = await session.waitForPane((pane) => pane.includes("› Vercel team") && pane.includes("Credential source"), TIMEOUT);
     expect(setup).not.toContain("press ctrl+c again to exit");
