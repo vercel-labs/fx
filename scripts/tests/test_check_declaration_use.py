@@ -156,6 +156,22 @@ class ReflectionTests(unittest.TestCase):
                 self.assertEqual([], dead)
                 self.assertEqual([], needless)
 
+    def test_a_const_literal_or_a_multiline_literal_joined_in_the_call_is_a_name_part(self) -> None:
+        lookups = {
+            "const before": 'const prefix = "onZzq";\nfn has(comptime ev: []const u8) bool {\n    return @hasDecl(hooks, prefix ++ ev);\n}\ntest {\n    _ = has("Save");\n}\n',
+            "const after": 'const tail = "ZzqSave";\nfn has(comptime ev: []const u8) bool {\n    return @hasDecl(hooks, ev ++ tail);\n}\ntest {\n    _ = has("on");\n}\n',
+            "multiline const": 'const prefix =\n    \\\\onZzq\n;\nfn has(comptime ev: []const u8) bool {\n    return @hasDecl(hooks, prefix ++ ev);\n}\ntest {\n    _ = has("Save");\n}\n',
+            "multiline in call": 'fn has(comptime ev: []const u8) bool {\n    return @hasDecl(hooks,\n        \\\\onZzq\n    ++ ev);\n}\ntest {\n    _ = has("Save");\n}\n',
+        }
+        for form, lookup in lookups.items():
+            with self.subTest(form=form):
+                dead, needless = check({
+                    "src/core/hooks.zig": "pub fn onZzqSave() void {}\n",
+                    "src/core/fire.zig": 'const hooks = @import("hooks.zig");\n' + lookup,
+                })
+                self.assertEqual([], dead)
+                self.assertEqual([], needless)
+
     def test_a_sentence_joined_with_plus_plus_gives_no_name_part(self) -> None:
         dead, _ = check({
             "src/core/a.zig": 'fn settingNeverRead() void {}\nfn has(comptime name: []const u8) bool {\n    if (!@hasField(struct { x: u8 }, name)) @compileError("no setting " ++ name ++ " here");\n    return true;\n}\ntest {\n    _ = has("x");\n}\n',

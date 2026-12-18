@@ -31,8 +31,9 @@ Reflection finds declarations by names the source never spells out, so:
 - A name that @hasDecl, @hasField, @field, or hasFn looks up can be built in
   the call's arguments, or in the value of a const or var or the body of a
   function those arguments name. There, outside tests, every string literal
-  joined with `++` and every std.fmt.comptimePrint format such as `"on{s}"`
-  gives name parts: a declaration whose name starts with a leading part
+  joined with `++`, every const or var holding one string literal that the
+  call joins with `++` (`prefix ++ ev`), and every std.fmt.comptimePrint
+  format such as `"on{s}"` gives name parts: a declaration whose name starts with a leading part
   (`"get" ++ name` reaches `getCircle`), ends with a trailing one, or holds a
   middle one (`a ++ "Mid" ++ b`) is used and keeps its `pub`. A part holds a
   letter and only name characters, so sentences and `"_"` give none, and is at
@@ -71,6 +72,7 @@ LISTS_DECLS = re.compile(r"\bdeclarations\s*\(|\.decls\b")
 COMPILES_DECLS = re.compile(r"\brefAllDecls\s*\(")
 FINDS_BY_NAME = re.compile(r"(?:@hasDecl|@hasField|@field|\bhasFn)\s*\(")
 STRING = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+MULTILINE = re.compile(r"(?m)^[ \t]*\\\\[^\n]*(?:\n[ \t]*\\\\[^\n]*)*")
 PLACEHOLDER = re.compile(r"\{[^{}]*\}")
 COMPTIME_FORMAT = re.compile(r"\bcomptimePrint\s*\(\s*$")
 NAME_PIECE = re.compile(r"[A-Za-z0-9_]*[A-Za-z][A-Za-z0-9_]*")
@@ -153,57 +155,98 @@ def closing_paren(code: str, open_paren: int) -> int:
     return len(code)
 
 
-def lookup_regions(fact: zig_facts.Facts) -> list[tuple[int, int]]:
+def lookup_regions(fact: zig_facts.Facts) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
     """Where a file builds the names it looks up: the arguments of each @hasDecl, @hasField,
-    @field, or hasFn call, and the value of each const or var and the body of each function
-    those arguments name."""
+    @field, or hasFn call, and apart from them the value of each const or var and the body
+    of each function those arguments name."""
     code = fact.code or ""
-    regions: list[tuple[int, int]] = []
+    calls: list[tuple[int, int]] = []
     named: set[str] = set()
     for call in FINDS_BY_NAME.finditer(code):
         end = closing_paren(code, call.end() - 1)
-        regions.append((call.end(), end))
+        calls.append((call.end(), end))
         named.update(WORD.findall(code[call.end() : end]))
-    regions.extend((binding.start, binding.end) for binding in fact.bindings or () if binding.name in named)
-    regions.extend((span.start, span.end) for span in fact.fn_spans or () if span.name in named)
-    return regions
+    built = [(binding.start, binding.end) for binding in fact.bindings or () if binding.name in named]
+    built.extend((span.start, span.end) for span in fact.fn_spans or () if span.name in named)
+    return calls, built
+
+
+def literals_in(text: str, start: int, end: int) -> list[tuple[int, int, str]]:
+    """Each string literal in text[start:end] as its first byte, the byte after it, and its
+    text; a multiline literal's lines are joined with newlines."""
+    found = [(literal.start(), literal.end(), literal.group(1)) for literal in STRING.finditer(text, start, end)]
+    for block in MULTILINE.finditer(text, text.rfind("\n", 0, start) + 1, end):
+        first = block.start() + len(block.group()) - len(block.group().lstrip())
+        if first >= start:
+            found.append((first, block.end(), "\n".join(line.strip()[2:] for line in block.group().split("\n"))))
+    return found
+
+
+def sole_literal(text: str, start: int, end: int) -> str | None:
+    """The text of the string literal that is all of text[start:end], or None."""
+    found = literals_in(text, start, end)
+    if len(found) != 1:
+        return None
+    first, after, value = found[0]
+    return value if text[start:end].strip() == text[first:after].strip() else None
 
 
 def name_parts(facts: Mapping[str, zig_facts.Facts], sources: Mapping[str, str]) -> NameParts:
-    """The parts of the names files look up by a built name: string literals outside tests
-    joined with `++`, and the text around `{...}` in a comptimePrint format, inside a
-    lookup region, when they could be part of a name."""
+    """The parts of the names files look up by a built name, outside tests: string literals
+    joined with `++` in a lookup region, consts and vars whose value is a string literal
+    joined with `++` in a lookup call, and the text around `{...}` in a comptimePrint
+    format, when they could be part of a name."""
     starts: set[str] = set()
     ends: set[str] = set()
     middles: set[str] = set()
+
+    def add(value: str, joined_before: bool, joined_after: bool, formatted: bool) -> None:
+        pieces = PLACEHOLDER.split(value) if formatted else [value]
+        if len(pieces) == 1 and not (joined_before or joined_after):
+            return
+        if not all(piece == "" or NAME_PIECE.fullmatch(piece) for piece in pieces):
+            return
+        for index, piece in enumerate(pieces):
+            at_start = index == 0 and not joined_before
+            at_end = index == len(pieces) - 1 and not joined_after
+            if at_start and at_end:
+                continue
+            if (at_start or at_end) and len(piece) >= MIN_EDGE_PART:
+                (starts if at_start else ends).add(piece)
+            elif not (at_start or at_end) and len(piece) >= MIN_MIDDLE_PART:
+                middles.add(piece)
+
     for path, fact in facts.items():
-        regions = lookup_regions(fact)
-        if not regions:
+        calls, built = lookup_regions(fact)
+        if not calls:
             continue
         text = sources[path]
         code = fact.code or ""
         in_test = in_tests(fact, text)
-        literals = {literal.start(): literal for start, end in regions for literal in STRING.finditer(text, start, end)}
-        for offset, literal in literals.items():
-            if in_test(offset):
-                continue
-            before = code[max(0, offset - JOIN_WINDOW) : offset].rstrip()
-            joined_before = before.endswith("++")
-            joined_after = code[literal.end() : literal.end() + JOIN_WINDOW].lstrip().startswith("++")
-            pieces = PLACEHOLDER.split(literal.group(1)) if COMPTIME_FORMAT.search(before) else [literal.group(1)]
-            if len(pieces) == 1 and not (joined_before or joined_after):
-                continue
-            if not all(piece == "" or NAME_PIECE.fullmatch(piece) for piece in pieces):
-                continue
-            for index, piece in enumerate(pieces):
-                at_start = index == 0 and not joined_before
-                at_end = index == len(pieces) - 1 and not joined_after
-                if at_start and at_end:
+
+        def joins(first: int, after: int) -> tuple[bool, bool]:
+            before = code[max(0, first - JOIN_WINDOW) : first].rstrip()
+            return before.endswith("++"), code[after : after + JOIN_WINDOW].lstrip().startswith("++")
+
+        seen: set[int] = set()
+        for start, end in calls + built:
+            for first, after, value in literals_in(text, start, end):
+                if first in seen or in_test(first):
                     continue
-                if (at_start or at_end) and len(piece) >= MIN_EDGE_PART:
-                    (starts if at_start else ends).add(piece)
-                elif not (at_start or at_end) and len(piece) >= MIN_MIDDLE_PART:
-                    middles.add(piece)
+                seen.add(first)
+                formatted = COMPTIME_FORMAT.search(code[max(0, first - JOIN_WINDOW) : first]) is not None
+                add(value, *joins(first, after), formatted)
+        values: dict[str, str] = {}
+        for binding in fact.bindings or ():
+            value = None if in_test(binding.start) else sole_literal(text, binding.start, binding.end)
+            if value is not None:
+                values[binding.name] = value
+        for start, end in calls:
+            if in_test(start):
+                continue
+            for word in WORD.finditer(code, start, end):
+                if word.group() in values and code[word.start() - 1 : word.start()] != ".":
+                    add(values[word.group()], *joins(word.start(), word.end()), False)
     return NameParts(frozenset(starts), frozenset(ends), frozenset(middles))
 
 
