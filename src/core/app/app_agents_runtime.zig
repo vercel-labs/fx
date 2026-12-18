@@ -4441,6 +4441,32 @@ pub fn Runtime(comptime App: type) type {
             return sender_host.turnStartedBy(sender.id);
         }
 
+        /// Lines the user typed in the turn that sent a child's message, read
+        /// while that turn runs so approval notes (which do not pass
+        /// `caller_worker`) still include `user_typed` on the parent message.
+        /// Caller owns the returned slice and its strings.
+        pub fn messageUserTyped(
+            app: *App,
+            alloc: Allocator,
+            host: *subagent_tool_host.Runtime,
+            from_owner: bool,
+            child_id: []const u8,
+        ) ![]const []const u8 {
+            const child = blk: {
+                app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+                defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
+                if (from_owner) {
+                    const owner = ownerOf(app, host) orelse return &.{};
+                    break :blk hostedOf(app, owner) orelse return &.{};
+                }
+                for (app.child_agents.items) |entry| {
+                    if (std.mem.eql(u8, entry.id, child_id) and hostOf(app, entry) == host) break :blk entry;
+                }
+                return &.{};
+            };
+            return child.agent.worker.typedThisTurn(alloc);
+        }
+
         fn deliverReport(app: *App, post: *ReportPost) !void {
             const message = post.kind == .message;
             const target = receiverOf(app, post.host, message and post.from_owner) orelse return error.AgentGone;

@@ -692,7 +692,9 @@ pub const TurnContext = struct {
             // (RULES.md R4.2), so the subagent never waits on a note nobody got.
             if (self.route.approval_note_fn) |note| {
                 const context = self.route.approval_note_context orelse return;
-                if (!note(context, self.route.child_id, self.route.child_name orelse self.route.child_id, request.label)) {
+                var label_buf: [256]u8 = undefined;
+                const label = formatApprovalLabel(&label_buf, request, self.call.name);
+                if (!note(context, self.route.child_id, self.route.child_name orelse self.route.child_id, label)) {
                     // Not `resolve` here: withdrawing and failing clears the
                     // worker's request before it waits, and
                     // `requestRoutedPermission` answers it with the refusal the
@@ -706,6 +708,52 @@ pub const TurnContext = struct {
             }
         }
     };
+
+    /// Formats a short action label for the parent's approval note, including the
+    /// target path, command, or MCP tool when `request.label` omits it (for
+    /// example, `"file_mutation"` becomes `"write_file: test.txt"`). Truncates
+    /// cleanly to `buf.len`; `tool_host.noteChildApproval` also sanitizes and
+    /// masks the result before posting.
+    fn formatApprovalLabel(buf: []u8, request: permission_request.PermissionRequest, tool_name: []const u8) []const u8 {
+        var writer = std.Io.Writer.fixed(buf);
+        if (request.file) |file| {
+            if (file.preview.path.len > 0) {
+                const kind = if (tool_name.len > 0) tool_name else switch (file.kind) {
+                    .write => "write_file",
+                    .edit => "edit_file",
+                };
+                // Fixed-buffer truncation; noteChildApproval also bounds and sanitizes the label.
+                writer.print("{s}: {s}", .{ kind, file.preview.path }) catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+                return writer.buffered();
+            }
+        }
+        if (request.command) |command| {
+            if (command.len > 0 and std.mem.find(u8, request.label, command) == null) {
+                const prefix = if (request.label.len > 0) request.label else "shell";
+                // Fixed-buffer truncation; noteChildApproval also bounds and sanitizes the label.
+                writer.print("{s}: {s}", .{ prefix, command }) catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+                return writer.buffered();
+            }
+        }
+        if (request.mcp_tool) |mcp| {
+            if (mcp.tool.len > 0 and std.mem.find(u8, request.label, mcp.tool) == null) {
+                // Fixed-buffer truncation; noteChildApproval also bounds and sanitizes the label.
+                const write_res = if (mcp.server.len > 0)
+                    writer.print("{s}/{s}", .{ mcp.server, mcp.tool })
+                else
+                    writer.print("{s}", .{mcp.tool});
+                write_res catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+                return writer.buffered();
+            }
+        }
+        return request.label;
+    }
 
     fn registerRoutedApproval(
         route: ApprovalRoute,
@@ -1843,4 +1891,31 @@ test "a child's live permission mode is read without a leak and follows its pare
     try std.testing.expectEqual(types.PermissionMode.yolo, try livePermissionModeFor(&resolver, "child", .yolo, alloc));
     try std.testing.expectEqual(types.PermissionMode.ask, try livePermissionModeFor(&resolver, "child", null, alloc));
     try std.testing.expectError(error.ChildNotAttached, livePermissionModeFor(&resolver, "missing", null, alloc));
+}
+
+test "approval label includes target path, command, or MCP tool when omitted" {
+    var buf: [256]u8 = undefined;
+    const file_req: permission_request.PermissionRequest = .{
+        .label = "file_mutation",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .preview = .{ .path = "test.txt", .lines = &.{}, .additions = 0, .deletions = 0, .truncated = false },
+            .scope = .workspace_files,
+        },
+    };
+    try std.testing.expectEqualStrings("write_file: test.txt", TurnContext.formatApprovalLabel(&buf, file_req, "write_file"));
+    try std.testing.expectEqualStrings("write_file: test.txt", TurnContext.formatApprovalLabel(&buf, file_req, ""));
+
+    const cmd_short: permission_request.PermissionRequest = .{ .label = "shell.run", .command = "echo hi" };
+    try std.testing.expectEqualStrings("shell.run: echo hi", TurnContext.formatApprovalLabel(&buf, cmd_short, "shell"));
+
+    const cmd_full: permission_request.PermissionRequest = .{ .label = "shell.run echo hi", .command = "echo hi" };
+    try std.testing.expectEqualStrings("shell.run echo hi", TurnContext.formatApprovalLabel(&buf, cmd_full, "shell"));
+
+    const mcp_req: permission_request.PermissionRequest = .{ .label = "mcp", .mcp_tool = .{ .server = "linear", .tool = "get_issue" } };
+    try std.testing.expectEqualStrings("linear/get_issue", TurnContext.formatApprovalLabel(&buf, mcp_req, "mcp"));
+
+    var tiny: [10]u8 = undefined;
+    try std.testing.expectEqualStrings("write_file", TurnContext.formatApprovalLabel(&tiny, file_req, "write_file"));
 }
