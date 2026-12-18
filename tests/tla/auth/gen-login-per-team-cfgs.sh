@@ -48,7 +48,8 @@ cfg() {
                  LegacyFallbackAnyKey ResumeMovesProcess RenewMovesOther PickMovesWindow \
                  EndedReachesOther RenewNoReread PickRewritesLegacy SkipAccountCheck TrustMissingAccount \
                  MismatchDropsRecord SendRecordTeam PickSkipsLearn ProcessAccountFirst \
-                 LearnFromRecordToken AdoptOnNoAnswer TrustProcessCheck MarkRecordFromTurn; do
+                 LearnFromRecordToken AdoptOnNoAnswer TrustProcessCheck MarkRecordFromTurn \
+                 KeepUnboundTurnToken KeepWhenProcessDiffers; do
             case " $mutants " in *" $m "*) v=TRUE ;; *) v=FALSE ;; esac
             echo "    $m = $v"
         done
@@ -117,9 +118,10 @@ cfg design-b-legacy-account B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat ke
 # team after an older fx moved the record to another team of the account.
 cfg witness-b-account-pause B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld -- NoAccountPause
 cfg witness-b-kept-team B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld -- NoKeptTeamSend
-# A turn's model pick asks the issuer and keeps the turn's token, as the new
-# token is not named the turn's account.
+# A turn's model pick keeps the turn's token, bound to the process's
+# account; another stops the turn, as it cannot name the turn's account.
 cfg witness-b-kept-turn-token B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld -- NoKeptTurnToken
+cfg witness-b-turn-stop B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld -- NoTurnStop
 
 # Planted bugs: each must break the rule it names.
 cfg mutant-a-replace-store A MCStartMixed MCAcctOne none 3 1 FALSE FALSE chat key ReplaceWholeStore -- NoLostLogin
@@ -153,6 +155,8 @@ cfg mutant-b-learn-from-record-token B MCStartMixed MCAcctOne none 2 1 FALSE TRU
 cfg mutant-b-adopt-on-no-answer B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld AdoptOnNoAnswer -- NoSilentAccountSwitch
 cfg mutant-b-trust-process-check B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld TrustProcessCheck -- NoSilentAccountSwitch
 cfg mutant-b-mark-record-from-turn B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld MarkRecordFromTurn -- NoSilentAccountSwitch
+cfg mutant-b-keep-unbound-turn-token B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld KeepUnboundTurnToken -- NoSilentAccountSwitch
+cfg mutant-b-keep-when-process-differs B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld KeepWhenProcessDiffers -- NoSilentAccountSwitch
 
 # Random runs, longer and with more events than the exhaustive configs.
 cfg simulate-ideal B MCStartMixed MCAcctOne two 4 2 TRUE TRUE chat key WithAccountCheck StartOnOld -- $ALLB NoSilentAccountSwitch

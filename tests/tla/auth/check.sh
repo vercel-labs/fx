@@ -93,6 +93,13 @@
 #   b-trust-process-check  a turn's model pick takes a token the read matched
 #                         with the process's account, which can be another
 #                         than the turn's (the removed account_checked)      NoSilentAccountSwitch
+#   b-keep-unbound-turn-token  a turn's model pick keeps the turn's token when
+#                         it cannot name its account, so a later 401 renewal
+#                         takes the saved login of another account
+#                         (vercel-labs/fx security finding 286)              NoSilentAccountSwitch
+#   b-keep-when-process-differs  a turn's model pick keeps the turn's token
+#                         when the process's account is another, so a later
+#                         401 renewal takes that account's login             NoSilentAccountSwitch
 #   b-mark-record-from-turn  a turn's model pick saves the turn token's
 #                         account as the record's fx_account                 NoSilentAccountSwitch
 #
@@ -218,13 +225,14 @@ $LPT-mutant-b-ended-reaches-other-key $LPT-mutant-b-chat-renew-no-reread
 $LPT-mutant-b-skip-account-check $LPT-mutant-b-trust-missing-account
 $LPT-mutant-b-mismatch-drops-record $LPT-mutant-b-send-record-team $LPT-mutant-b-pick-skips-learn
 $LPT-mutant-b-process-account-first $LPT-mutant-b-learn-from-record-token $LPT-mutant-b-adopt-on-no-answer
-$LPT-mutant-b-trust-process-check $LPT-mutant-b-mark-record-from-turn"
+$LPT-mutant-b-trust-process-check $LPT-mutant-b-mark-record-from-turn
+$LPT-mutant-b-keep-unbound-turn-token $LPT-mutant-b-keep-when-process-differs"
 LPT_COMPARED="$LPT-design-b-window $LPT-design-b-chat-renew-chat"
 # A refused renewal on "L" needs four events, so it has its own config.
 LPT_REFUSAL="$LPT-design-b-legacy-refusal"
 # The account check of chats on the old record, and its witnesses.
 LPT_ACCOUNT="$LPT-design-b-legacy-account $LPT-witness-b-account-pause $LPT-witness-b-kept-team
-$LPT-witness-b-kept-turn-token"
+$LPT-witness-b-kept-turn-token $LPT-witness-b-turn-stop"
 # The planted bugs of the login store itself, which one login key per fx
 # process already has to catch. The others need a key per chat or a resume.
 LPT_STORE_MUTANTS="$LPT-mutant-a-replace-store $LPT-mutant-a-key-lock $LPT-mutant-a-keyed-in-old-item
@@ -234,7 +242,8 @@ $LPT-mutant-b-unreadable-ended $LPT-mutant-b-team-pick-copies-token $LPT-mutant-
 $LPT-mutant-b-skip-account-check $LPT-mutant-b-trust-missing-account
 $LPT-mutant-b-mismatch-drops-record $LPT-mutant-b-send-record-team $LPT-mutant-b-pick-skips-learn
 $LPT-mutant-b-process-account-first $LPT-mutant-b-learn-from-record-token $LPT-mutant-b-adopt-on-no-answer
-$LPT-mutant-b-trust-process-check $LPT-mutant-b-mark-record-from-turn"
+$LPT-mutant-b-trust-process-check $LPT-mutant-b-mark-record-from-turn
+$LPT-mutant-b-keep-unbound-turn-token $LPT-mutant-b-keep-when-process-differs"
 if [ "${1:-}" = "--ci" ]; then
     case "${2:-}" in
     pr) configs="$LPT-design-b-legacy $LPT-design-b-legacy-account $LPT-design-b-limit $LPT-current-stuck $LPT-current-lost
@@ -322,6 +331,7 @@ LoginPerTeamMC LoginPerTeam-design-b-legacy-account -
 LoginPerTeamMC LoginPerTeam-witness-b-account-pause NoAccountPause
 LoginPerTeamMC LoginPerTeam-witness-b-kept-team NoKeptTeamSend
 LoginPerTeamMC LoginPerTeam-witness-b-kept-turn-token NoKeptTurnToken
+LoginPerTeamMC LoginPerTeam-witness-b-turn-stop NoTurnStop
 LoginPerTeamMC LoginPerTeam-mutant-a-replace-store NoLostLogin
 LoginPerTeamMC LoginPerTeam-mutant-a-key-lock NoLostLogin
 LoginPerTeamMC LoginPerTeam-mutant-a-keyed-in-old-item NoLostLogin
@@ -351,6 +361,8 @@ LoginPerTeamMC LoginPerTeam-mutant-b-learn-from-record-token NoSilentAccountSwit
 LoginPerTeamMC LoginPerTeam-mutant-b-adopt-on-no-answer NoSilentAccountSwitch
 LoginPerTeamMC LoginPerTeam-mutant-b-trust-process-check NoSilentAccountSwitch
 LoginPerTeamMC LoginPerTeam-mutant-b-mark-record-from-turn NoSilentAccountSwitch
+LoginPerTeamMC LoginPerTeam-mutant-b-keep-unbound-turn-token NoSilentAccountSwitch
+LoginPerTeamMC LoginPerTeam-mutant-b-keep-when-process-differs NoSilentAccountSwitch
 LoginPerTeamMC LoginPerTeam-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 LoginPerTeamMC LoginPerTeam-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 SubscriptionRefresh refresh -
