@@ -1362,6 +1362,48 @@ class ShardAggregationTests(unittest.TestCase):
             },
         }
 
+    def test_empty_measurements_cannot_qualify(self) -> None:
+        self.assertFalse(distributed.measurements_eligible([]))
+
+    def test_one_imported_measurement_makes_the_entire_aggregate_diagnostic(self) -> None:
+        from scripts.pgso.__main__ import load_read_only_manifest
+
+        for imported in (None, "startup", "heavy"):
+            with self.subTest(imported=imported), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                fx = root / "fx"
+                fx.write_bytes(b"candidate")
+                fx.chmod(0o755)
+                output = root / "out"
+                args = distributed._parser().parse_args([
+                    "aggregate", "--output-dir", str(output), "--candidate-dir", str(root),
+                    "--behavior-dir", str(root / "behavior"), "--startup-dir", str(root / "startup"),
+                    "--heavy-dir", str(root / "heavy"),
+                ])
+                evidence = {
+                    "profile": {"sha256": "a" * 64, "supplements": {p.selector: {} for p in distributed.BENCHMARK_PLANS}},
+                    "training": {}, "artifacts": {}, "runtime": {},
+                }
+                candidate = (unittest.mock.Mock(candidate_binary=fx), evidence, self.identity, hashlib.sha256(b"candidate").hexdigest())
+                for phase in ("behavior", "startup", "heavy"):
+                    (root / phase).mkdir()
+                    row = {"diagnostic_run_id": "example-1"} if phase == imported else {}
+                    (root / phase / "manifest.json").write_text(json.dumps(row))
+                    if phase == imported:
+                        (root / phase / "native").mkdir()
+                        (root / phase / "native/manifest.json").write_text("{}")
+                with (unittest.mock.patch.object(distributed, "_load_candidate", return_value=candidate),
+                      unittest.mock.patch.object(distributed, "aggregate_scenario_shards", return_value={}),
+                      unittest.mock.patch.object(distributed, "aggregate_measurement_shards", return_value=[]) as check):
+                    manifest = json.loads(distributed.run_aggregate(args).read_bytes())
+                self.assertEqual(2, check.call_count)
+                self.assertIs(manifest["eligible"], imported is None)
+                if imported:
+                    with self.assertRaisesRegex(PgsoError, "not eligible"):
+                        load_read_only_manifest(output)
+                else:
+                    self.assertEqual(manifest, load_read_only_manifest(output))
+
     def test_measurement_aggregate_requires_all_passing_gates(self) -> None:
         measurements = aggregate_measurement_shards(
             (self.measurement("startup-help"), self.measurement("startup-sessions")),

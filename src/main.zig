@@ -1450,6 +1450,10 @@ const App = struct {
         return AgentsAppRuntime.runWorkGoing(self);
     }
 
+    pub fn restartReleasing(self: *const App) bool {
+        return UpgradeAppRuntime.restartReleasing(self);
+    }
+
     pub fn reportsRunResult(self: *App, agent: *const agents.Agent) bool {
         return AgentsAppRuntime.reportsRunResult(self, agent);
     }

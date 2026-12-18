@@ -21,7 +21,7 @@ from scripts import zig_facts
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
-CODEC = "src/acp/jsonrpc_codec.zig"
+CODEC = "src/protocol/jsonrpc_codec.zig"
 TRANSPORT = "src/acp/jsonrpc.zig"
 ALLOWED_MODULES = frozenset({"std", "builtin"})
 # The decoder of one frame and the encoder of JSON strings.

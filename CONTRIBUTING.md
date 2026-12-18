@@ -378,6 +378,16 @@ For example:
 
 Maintainers prepare each release in a pull request that bumps `pub const version` in `src/version.zig` and adds the new entry to `CHANGELOG.md`. When that pull request merges, the release workflow finds no tag for the new version, builds the binaries for every platform, creates the tag, and publishes the GitHub Release along with the binaries that the install script and `fx upgrade` download. Later pushes to `main` under the same version don't start a release. If a release fails and needs a fix, merge the fix, then run **Actions > Release** on `main` with `validate_only` off. Never create a version tag by hand. The [Releasing](AGENTS.md#releasing) section of AGENTS.md describes the changelog format and release markers.
 
+To rehearse without signing or publishing, use **Actions > Release dry run**. Leave `external_builds` off to build all four targets on GitHub. The nightly run also uses GitHub runners.
+
+For a coordinated rehearsal on `main`, the maintainer's coordinator dispatches **Release dry run** with `external_builds` enabled. The run uses its own commit, not the latest green commit. GitHub builds Linux arm64 and macOS Intel. The other two jobs wait up to three hours for the Linux x86_64 and macOS arm64 builds. Each must have a signed receipt for this run, attempt, commit, and target. GitHub verifies each external build before a separate read-only job runs that binary on its native platform. The Intel smoke test runs independently. Start a fresh run instead of rerunning jobs. An external rehearsal doesn't change the nightly issue or qualify a binary for signing.
+
+The workflow creates a temporary, unpublished GitHub release named `fx-staging-dry-run-<run-id>-1`. The coordinator uploads each binary, manifest, and native test report, then the receipt and its signature. GitHub checks the draft ID, commit, run, attempt, and file digests. Only the verified candidate and PGSO manifest become Actions artifacts. Keep private information out of both. After all four targets pass, the workflow removes its staging draft. If a run fails, inspect its draft and remove it without publishing it.
+
+Restrict the `dry-run-inbox` environment to `main`. Set `FX_INBOX_SIGNERS` to the allowed dry-run principals and Ed25519 public keys. The staging jobs need `Contents: write` to access the unpublished draft. They never run the uploaded binaries.
+
+Run the coordinator on a trusted maintainer machine. It uses the local GitHub CLI account to dispatch the workflow and upload files. GitHub can't restrict `Contents: write` to a single draft. That permission also allows changes to other releases and tags. Keep the GitHub login and the private receipt key off both builders. For automation, use short-lived credentials scoped to this repository and the permissions needed for dispatch and uploads.
+
 To check release artifacts without publishing anything, run **Actions > Release** on `main` with `validate_only` enabled. The run builds every target, runs the PGSO qualification, and notarizes the macOS binaries. It creates no tag or GitHub Release, uploads nothing to the CDN, and changes no update channel.
 
 Before you open a release pull request, run that validate-only release on current `main`, the code the release pull request will build on:

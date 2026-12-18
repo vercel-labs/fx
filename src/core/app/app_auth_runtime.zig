@@ -1632,7 +1632,7 @@ pub fn Runtime(comptime App: type) type {
                                 return;
                             }
                             try app.auth.refreshSourceInventory(app.alloc);
-                            app.auth.openTeamPicker(app.alloc, selection);
+                            app.auth.openSignedInTeamPicker(app.alloc, selection);
                             try writeAuthNotice(app, .{
                                 .topic = "auth",
                                 .tone = .neutral,
@@ -4159,10 +4159,15 @@ pub fn Runtime(comptime App: type) type {
         /// for the selected source. Signing in continues the request
         /// (`resumePromptAfterAuth`), and Esc ends it. Returns whether a
         /// sign-in opened: a source that takes none, a refusal, or a failed
-        /// start leaves the picker on screen as it was.
+        /// start leaves the picker on screen as it was, and so does a
+        /// sign-in of the source already open (`signInOpenFor`).
         pub fn beginRecoverySignIn(app: *App, agent: *AppAgent) !bool {
             const source = app.auth.credentialSource() orelse return false;
             debug_trace.logf("auth", "request waits for sign-in source={t}", .{source});
+            if (signInOpenFor(app, source)) {
+                debug_trace.logf("auth", "sign-in already open; the request waits for it source={t}", .{source});
+                return false;
+            }
             return switch (source) {
                 .fx_login => try beginSignIn(app, agent, false),
                 .chatgpt_subscription => try beginChatGptSignIn(app, agent),
@@ -4170,6 +4175,26 @@ pub fn Runtime(comptime App: type) type {
                 .google_subscription => try beginGoogleSignIn(app, agent),
                 .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => false,
             };
+        }
+
+        /// Whether a sign-in of `source` is open: on its sign-in screen, or,
+        /// for the fx login, on the team list it opened when it completed,
+        /// which a team change's list is not. It is the
+        /// profile's and continues every request that waits for it
+        /// (`continueSignInWaiters`), so a request that starts waiting, such
+        /// as a hidden instance's, opens no second one: a new start would
+        /// drop the code the person may be entering, or the team list they
+        /// are choosing from (`tests/e2e/tui-auth-source-selection.test.ts`
+        /// "a hidden instance that starts waiting for the sign-in already
+        /// open on screen starts no second one, and that sign-in continues
+        /// both").
+        fn signInOpenFor(app: *App, source: credentials.Source) bool {
+            if (app.auth.signInEntryActive()) {
+                if (comptime !@hasDecl(@TypeOf(app.auth), "pickerView")) return true;
+                return app.auth.pickerView().sign_in_source == source;
+            }
+            if (comptime !@hasDecl(@TypeOf(app.auth), "signedInTeamPickerActive")) return false;
+            return source == .fx_login and app.auth.signedInTeamPickerActive();
         }
 
         /// The request that waits for a sign-in took a login another fx
@@ -6064,6 +6089,8 @@ const TestAuth = struct {
     }
 
     fn openTeamPicker(_: *TestAuth, _: std.mem.Allocator, _: *login_flow.TeamSelection) void {}
+
+    fn openSignedInTeamPicker(_: *TestAuth, _: std.mem.Allocator, _: *login_flow.TeamSelection) void {}
 
     fn refreshSelectedCredentialIfNeeded(
         self: *TestAuth,

@@ -198,6 +198,18 @@ pub const Reporter = struct {
         return self.last[0..self.last_len];
     }
 
+    /// The report to write while fx exits, or while its restart lets the
+    /// held turns go: only a turn's new result. A held turn returns only to
+    /// go on after the relaunch, so anything else leaves the record as the
+    /// terminal holds it, for the next fx to take over.
+    pub fn updateWhileExiting(self: *Reporter, activity: Activity) ?[]const u8 {
+        switch (activity) {
+            .settled => if (self.settled_reported or self.settled == .idle) return null,
+            .working, .blocked => return null,
+        }
+        return self.update(activity);
+    }
+
     fn remember(self: *Reporter, report: []const u8) void {
         @memcpy(self.last[0..report.len], report);
         self.last_len = report.len;
@@ -955,6 +967,27 @@ test "program status holds the record each report leaves, and a wait or a lost r
     try std.testing.expectEqual(@as(?Held, .@"error"), reporter.heldRecord());
     reporter.invalidate();
     try std.testing.expect(reporter.heldRecord() == null);
+}
+
+test "program status while fx exits writes only a turn's new result" {
+    var reporter: Reporter = .{};
+    reporter.noteTurnStarted();
+    try std.testing.expectEqualStrings(prefix ++ "state=working:app=fx" ++ terminator, reporter.update(.working).?);
+
+    // A held turn's return carries no result: the record stays working.
+    try std.testing.expectEqual(@as(?[]const u8, null), reporter.updateWhileExiting(.settled));
+    try std.testing.expectEqual(@as(?Held, .working), reporter.heldRecord());
+    try std.testing.expectEqual(@as(?[]const u8, null), reporter.updateWhileExiting(.{ .blocked = .{ .kind = .question, .message = "Proceed?" } }));
+
+    reporter.noteTurnFinished(.failed);
+    try std.testing.expectEqualStrings(prefix ++ "state=error:app=fx" ++ terminator, reporter.updateWhileExiting(.settled).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), reporter.updateWhileExiting(.settled));
+    try std.testing.expectEqual(@as(?Held, .@"error"), reporter.heldRecord());
+
+    reporter.noteTurnStarted();
+    try std.testing.expectEqual(@as(?[]const u8, null), reporter.updateWhileExiting(.working));
+    reporter.noteTurnFinished(.completed);
+    try std.testing.expectEqualStrings(prefix ++ "state=done:app=fx" ++ terminator, reporter.updateWhileExiting(.settled).?);
 }
 
 test "program status after an update restart writes nothing until the record changes" {
