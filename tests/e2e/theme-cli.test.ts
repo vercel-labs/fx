@@ -332,7 +332,7 @@ describe("fx theme schema", () => {
     expect(schema.$id).toBe("https://fx.sh/schemas/theme.json");
     const colors = schema.properties.colors.properties;
     const syntax = schema.properties.syntax.oneOf[0].properties;
-    for (const slot of ["statusline", "accent", "heading", "agent_6", "foreground", "diff_added_marker"]) expect(colors[slot].description.length).toBeGreaterThan(0);
+    for (const slot of ["statusline", "accent", "heading", "link", "foreground", "diff_added_marker"]) expect(colors[slot].description.length).toBeGreaterThan(0);
     for (const slot of ["keyword", "constant", "punctuation"]) expect(syntax[slot].description.length).toBeGreaterThan(0);
     const color = new RegExp(schema.$defs.color.pattern);
 
