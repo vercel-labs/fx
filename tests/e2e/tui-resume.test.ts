@@ -3160,8 +3160,8 @@ test.skipIf(!tmuxAvailable())(
     const tapePath = join(root, "command-output-status-order.fxtape");
     const inlineScrollbackPath = join(root, "inline-scrollback.txt");
     const inlineAnsiPath = join(root, "inline-scrollback.ansi.txt");
-    const ctrlOScrollbackPath = join(root, "ctrl-o-scrollback.txt");
-    const ctrlOAnsiPath = join(root, "ctrl-o-scrollback.ansi.txt");
+    const ctrlOScreenPath = join(root, "ctrl-o-screen.txt");
+    const ctrlOAnsiPath = join(root, "ctrl-o-screen.ansi.txt");
     const replayJsonPath = join(root, "replay.json");
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspaceDir);
@@ -3240,11 +3240,12 @@ test.skipIf(!tmuxAvailable())(
         const visible = visibleLinearText(pane);
         return visible.includes("Ran pwd") && visible.includes(reviewOutputPrefix);
       }, TIMEOUT);
-      const ctrlOVisible = await captureFullScrollbackArtifacts(
-        active,
-        ctrlOScrollbackPath,
-        ctrlOAnsiPath,
-      );
+      // Ctrl+O holds the alternate screen, which the full scrollback joins to
+      // the main screen's history, so its checks read Ctrl+O's screen alone.
+      const ctrlOScreen = await active.capturePaneEscapes();
+      writeFileSync(ctrlOScreenPath, await active.capturePane());
+      writeFileSync(ctrlOAnsiPath, ctrlOScreen);
+      const ctrlOVisible = visibleLinearText(ctrlOScreen);
       expect(ctrlOVisible).toContain("Ran pwd");
       expect(ctrlOVisible).toContain(reviewOutputPrefix);
       expect(ctrlOVisible).not.toContain("\"command\":\"pwd\"");
@@ -4010,6 +4011,9 @@ test.skipIf(!tmuxAvailable())(
         Array.from({ length: 4 }, () => ["1b", "5b", "36", "7e"]).flat(),
       );
       await active.sendKeys("Escape");
+      // The full scrollback joins Ctrl+O's screen to the main screen's history
+      // while Ctrl+O is open, so the main screen's checks wait for it to close.
+      await active.waitForPane((pane) => !pane.includes("esc close · pgup/pgdn scroll"), TIMEOUT);
 
       const scrollback = await waitForScrollback(active, doneMarker);
       for (let index = 1; index <= 5; index += 1) {
