@@ -161,11 +161,13 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 
 
 def _final_link(text: str) -> list[str]:
-    links = [
-        line.strip()
-        for line in text.splitlines()
-        if line.strip().startswith("ld.lld ") and " -r " not in line
-    ]
+    # Zig prefixes the first --verbose-link line with "error: " even on
+    # success. With cached runtime archives, the final link can come first.
+    links = []
+    for line in text.splitlines():
+        command = line.strip().removeprefix("error: ")
+        if command.startswith("ld.lld ") and " -r " not in command:
+            links.append(command)
     if len(links) != 1:
         raise PgsoError(f"control build must print one final ld.lld link, found {len(links)}")
     return shlex.split(links[0])
