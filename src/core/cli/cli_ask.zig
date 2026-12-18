@@ -1857,6 +1857,14 @@ fn writeAskUsage(deps: RunDeps, usage: []const u8) !void {
     try deps.write_stderr(deps.stderr_ctx, "\n");
 }
 
+/// The `error` `fx ask --json` reports for `err`. An outage of the fx login's
+/// account check keeps the code of any temporary credential failure, which
+/// scripts already retry; only its text names the check.
+fn askErrorCode(err: anyerror) []const u8 {
+    if (err == error.FxLoginAccountCheckUnavailable) return @errorName(error.CredentialTemporarilyUnavailable);
+    return @errorName(err);
+}
+
 fn askErrorNotice(err: anyerror) ?[]const u8 {
     if (auth_runtime.preparationFailureNotice(err)) |notice| return notice;
     if (config_runtime.modelNotSelectedMessage(err)) |message| return message;
@@ -2127,7 +2135,7 @@ fn runWithParsedOptions(
             }
         }
         if (options.json_output or options.stream_events) {
-            try writeErrorResultOutput(alloc, deps, options.stream_events, @errorName(err), 1);
+            try writeErrorResultOutput(alloc, deps, options.stream_events, askErrorCode(err), 1);
         }
         return 1;
     };
@@ -2264,10 +2272,11 @@ fn missingCredentialResult(
     /// older fx that changed the shared fx login.
     load_failure: ?credentials.LoadFailure,
 ) !PromptRunResult {
+    const failure = if (load_failure) |failed| auth_runtime.classifyCredentialFailure(failed.source, failed.err) else null;
     const status = auth_runtime.StatusSnapshot{
         .required_source = auth_runtime.requestedSource(provider, preferred),
         .google_saved_without_active = auth_runtime.googleSavedWithoutActive(alloc, provider),
-        .failure = if (load_failure) |failure| auth_runtime.classifyCredentialFailure(failure.source, failure.err) else null,
+        .failure = failure,
     };
     const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
     const message = (try status.missingHelpFor(alloc, .cli, definition)).?;
@@ -2275,10 +2284,24 @@ fn missingCredentialResult(
     try options.deps.write_stderr(options.deps.stderr_ctx, "fx ask: ");
     try options.deps.write_stderr(options.deps.stderr_ctx, message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "\n");
+    // A script that reads only `--json` can tell an older fx's change of the
+    // shared login from a missing one, and what to do about it.
+    const notices: []JsonNotice = if (failure != null and failure.?.older_fx_changed_login) blk: {
+        const text = try alloc.dupe(u8, message);
+        errdefer alloc.free(text);
+        const list = try alloc.alloc(JsonNotice, 1);
+        list[0] = .{ .topic = "auth", .tone = "error", .text = text };
+        break :blk list;
+    } else &.{};
+    errdefer {
+        freeJsonNoticeTexts(alloc, notices);
+        if (notices.len > 0) alloc.free(notices);
+    }
     return .{
         .exit_code = 1,
         .assistant_output = try alloc.dupe(u8, ""),
         .error_code = "MissingCredentials",
+        .notices = notices,
     };
 }
 
@@ -3094,7 +3117,7 @@ fn runAskTurn(
             if (!options.output_mode.capturesJson() and !ctx.turn_failure_told) return err;
             var failed_result = try takePromptRunResult(ctx, alloc);
             failed_result.exit_code = 1;
-            failed_result.error_code = @errorName(err);
+            failed_result.error_code = askErrorCode(err);
             return failed_result;
         },
     };

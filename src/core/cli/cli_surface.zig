@@ -1854,6 +1854,7 @@ fn activateProviderSelection(
         switch (err) {
             error.CredentialStorageUnavailable,
             error.CredentialTemporarilyUnavailable,
+            error.FxLoginAccountCheckUnavailable,
             error.CredentialRefreshPersistenceUncertain,
             error.CredentialAuthorityChanged,
             error.GoogleSignInRequired,
