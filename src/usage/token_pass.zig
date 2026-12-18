@@ -180,7 +180,7 @@ pub fn formatLeft(buf: *[96]u8, usage: Usage) []const u8 {
 }
 
 /// A plain decimal amount such as `79.92906` or `-1`.
-pub fn isCreditAmount(text: []const u8) bool {
+fn isCreditAmount(text: []const u8) bool {
     if (text.len == 0 or text.len > 32) return false;
     const digits = if (text[0] == '-') text[1..] else text;
     var seen_digit = false;
@@ -197,7 +197,7 @@ pub fn isCreditAmount(text: []const u8) bool {
 }
 
 /// A time such as `2026-12-05T08:00:00.000Z`.
-pub fn isIsoTime(text: []const u8) bool {
+fn isIsoTime(text: []const u8) bool {
     if (text.len == 0 or text.len > 40) return false;
     for (text) |byte| switch (byte) {
         '0'...'9', 'T', 'Z', ':', '.', '-', '+' => {},

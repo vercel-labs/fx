@@ -38,7 +38,7 @@ pub fn usedUpModelNotice(alloc: std.mem.Allocator, reset_day: ?ResetDay) std.mem
 }
 
 /// A day as `YYYY-MM-DD`.
-pub const ResetDay = [10]u8;
+const ResetDay = [10]u8;
 
 /// What fx keeps of a team's Token Pass credit, without borrowed bytes:
 /// whether it is used up, and the day it resets.
@@ -517,7 +517,7 @@ const denied_markers = [_]DeniedMarker{
 };
 
 /// The Token Pass cause a Gateway error message names, if any.
-pub fn deniedCause(message: []const u8) ?DeniedCause {
+fn deniedCause(message: []const u8) ?DeniedCause {
     for (denied_markers) |marker| {
         if (std.ascii.findIgnoreCase(message, marker.text) != null) return marker.cause;
     }

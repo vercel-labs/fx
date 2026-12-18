@@ -290,7 +290,7 @@ pub const Snapshot = struct {
 };
 
 /// What AI Gateway last said about the team's Token Pass.
-pub const TokenPassShown = struct {
+const TokenPassShown = struct {
     /// When the fetch that asked started.
     at_ms: i64,
     /// Null when the team has no Token Pass.
