@@ -934,6 +934,8 @@ pub const FakeAgentRuntimeDeps = struct {
     /// until its end (`session_log_turns`), counting the pieces it takes.
     enable_session_log: bool = false,
     session_log_pieces: usize = 0,
+    /// The calls those pieces saved as running, in order.
+    session_log_running_ids: std.ArrayList([]u8) = .empty,
     /// The next pieces `append_turn_piece` takes fail, as a session log whose
     /// write does not land.
     session_log_piece_failures: usize = 0,
@@ -1153,6 +1155,7 @@ pub const FakeAgentRuntimeDeps = struct {
         self.permission_review_pending_call_counts.deinit(self.alloc);
         freeStringList(self.alloc, &self.executed_names);
         freeStringList(self.alloc, &self.executed_call_ids);
+        freeStringList(self.alloc, &self.session_log_running_ids);
         freeStringList(self.alloc, &self.rejected_names);
         freeStringList(self.alloc, &self.failed_names);
         freeStringList(self.alloc, &self.rejected_shown);
@@ -1566,6 +1569,7 @@ pub const FakeAgentRuntimeDeps = struct {
             return error.SessionCommitFailed;
         }
         self.session_log_pieces += 1;
+        for (progress.running_calls) |call| try self.session_log_running_ids.append(self.alloc, try self.alloc.dupe(u8, call.id));
         self.noteSendOrder('T');
         if (progress.recovery_record == .save) {
             self.session_log_record_saves += 1;

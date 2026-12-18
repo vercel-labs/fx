@@ -9365,6 +9365,35 @@ fn withoutCreatedAt(a: Allocator, bytes: []const u8) ![]u8 {
 
 const RunningPrefix = struct { first: usize, text: []const u8 };
 
+/// The steps `answerRunning` adds, one for each streamed prefix. The stream
+/// saves its text so far with each prefix, so a step's text is only the
+/// bytes past `kept_text`, the prefix of the last batch the turn keeps. A
+/// batch whose calls all stay out of the turn keeps no text: the turn's own
+/// text, or the next batch, still holds it.
+const RunningBatches = struct {
+    steps: std.ArrayList(types.ToolExecutionStep) = .empty,
+    first: usize = 0,
+    prefix: ?[]const u8 = null,
+    kept: bool = false,
+    kept_text: []const u8 = "",
+
+    /// Ends the batch of `calls[first..count]`, the arena `a` holding its step.
+    fn end(self: *RunningBatches, a: Allocator, calls: []types.ToolCall, results: []types.PersistedToolResult, count: usize) !void {
+        if (count > self.first) {
+            const text: ?[]const u8 = if (self.prefix) |prefix|
+                if (std.mem.startsWith(u8, prefix, self.kept_text)) prefix[self.kept_text.len..] else prefix
+            else
+                null;
+            try self.steps.append(a, .{ .assistant = @constCast(text), .tool_calls = calls[self.first..count], .tool_results = results[self.first..count] });
+            self.first = count;
+        }
+        if (self.kept) if (self.prefix) |prefix| {
+            self.kept_text = prefix;
+        };
+        self.kept = false;
+    }
+};
+
 /// The open log needs an answer for every pending call (D28). A turn
 /// explicitly cancelled already accounts for local tools, but not for
 /// searches the provider finished before returning the reply.
@@ -9382,26 +9411,19 @@ fn answerRunning(
     const a = arena.allocator();
     const calls = try a.alloc(types.ToolCall, running.len);
     const results = try a.alloc(types.PersistedToolResult, running.len);
-    var batches: std.ArrayList(types.ToolExecutionStep) = .empty;
+    var batches: RunningBatches = .{};
     var count: usize = 0;
-    var first: usize = 0;
-    var text: ?[]const u8 = null;
-    var previous: []const u8 = "";
     var remaining = prefixes;
     for (running, 0..) |call, i| {
         while (remaining.len > 0 and remaining[0].first == i) {
-            if (count > first) {
-                try batches.append(a, .{ .assistant = @constCast(text), .tool_calls = calls[first..count], .tool_results = results[first..count] });
-                first = count;
-            }
-            // The stream saves its text so far. Only the new bytes belong
-            // between the previous search results and this batch.
-            const prefix = remaining[0].text;
-            text = if (std.mem.startsWith(u8, prefix, previous)) prefix[previous.len..] else prefix;
-            previous = prefix;
+            try batches.end(a, calls, results, count);
+            batches.prefix = remaining[0].text;
             remaining = remaining[1..];
         }
-        if (containsId(represented, call.call_id)) continue;
+        if (containsId(represented, call.call_id)) {
+            batches.kept = true;
+            continue;
+        }
         const recorded: ?session_codec.RecordedResult = if ((turn.stopped_by_exit or mode == .recorded_only) and
             call.provenance == .provider_executed and tool_presentation.isProviderSearchAlias(call.tool_name) and call.provider_result != null)
             .{ .output = call.provider_result.?, .failed = tool_result_errors.isToolOutputError(call.provider_result.?) }
@@ -9411,17 +9433,19 @@ fn answerRunning(
         calls[count] = historyToolCall(call);
         results[count] = session_codec.answeredResult(call.call_id, call.tool_name, recorded);
         count += 1;
+        batches.kept = true;
     }
     if (count == 0) return 0;
-    if (count > first) try batches.append(a, .{ .assistant = @constCast(text), .tool_calls = calls[first..count], .tool_results = results[first..count] });
+    try batches.end(a, calls, results, count);
     const old = turn.execution.tool_steps;
-    const steps = try alloc.alloc(types.ToolExecutionStep, old.len + batches.items.len);
+    const steps = try alloc.alloc(types.ToolExecutionStep, old.len + batches.steps.items.len);
     errdefer alloc.free(steps);
-    const owned = try types.dupeToolExecutionSteps(alloc, batches.items);
+    const owned = try types.dupeToolExecutionSteps(alloc, batches.steps.items);
     errdefer types.freeToolExecutionSteps(alloc, owned);
-    if (mode == .recorded_only and previous.len > 0) if (turn.assistant) |partial| {
-        if (std.mem.startsWith(u8, partial, previous)) {
-            turn.assistant = if (partial.len == previous.len) null else try alloc.dupe(u8, partial[previous.len..]);
+    const kept_text = batches.kept_text;
+    if (mode == .recorded_only and kept_text.len > 0) if (turn.assistant) |partial| {
+        if (std.mem.startsWith(u8, partial, kept_text)) {
+            turn.assistant = if (partial.len == kept_text.len) null else try alloc.dupe(u8, partial[kept_text.len..]);
             alloc.free(partial);
         }
     };
@@ -19487,6 +19511,42 @@ test "text an earlier step finished with never lands on a later running step wit
     try testing.expectEqual(@as(?[]u8, null), repaired.assistant);
     try testing.expectEqualStrings("call-2", repaired.tool_calls[0].id);
     try testing.expectEqualStrings(unfinished_tool_output, repaired.tool_results[0].output);
+}
+
+test "a cancel keeps the text between a finished search and a local call that never ran" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    const user: types.UserTurn = .{ .text = @constCast("search, then read") };
+    const search: types.ToolCall = .{
+        .id = "s1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"q\"}",
+        .provenance = .provider_executed,
+        .provider_result = "{\"results\":[]}",
+    };
+    const local: types.ToolCall = .{ .id = "l1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" };
+    // The stream saves the search with its text so far, and the step's end
+    // saves the local call with the whole message's text.
+    try s.appendProgress(user, .{}, .{ .calls = &.{search}, .assistant = "Part 1. " });
+    try s.appendProgress(user, .{}, .{ .calls = &.{local}, .assistant = "Part 1. Part 2. " });
+    try s.commitTurn(.{ .interrupted = .{ .user = user, .assistant = @constCast("Part 1. Part 2. "), .terminal_reason = .cancelled } }, types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    const interrupted = restored.history[0].interrupted;
+    try testing.expectEqual(@as(usize, 1), interrupted.execution.tool_steps.len);
+    const step = interrupted.execution.tool_steps[0];
+    try testing.expectEqualStrings("Part 1. ", step.assistant.?);
+    try testing.expectEqualStrings("s1", step.tool_calls[0].id);
+    try testing.expectEqualStrings("Part 2. ", interrupted.assistant.?);
 }
 
 test "a crash answers only the running calls its turn does not already hold" {

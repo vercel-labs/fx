@@ -9209,6 +9209,9 @@ const ProviderEventContext = struct {
 /// out of terminal history, and the reply often streams its whole answer
 /// after its searches (FXC-3544). The step's end skips a row ended here.
 fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
+    // While Vision is required, the step rejects every other call, so none
+    // gets a row or a running record here (`onRequiredVisionStreamToolStart`).
+    if (ctx.required_vision) return;
     const stream = ctx.stream;
     const visible = stream.provisional_statuses.visibleId(call) != null;
     const search = runtime_tool_presentation.isProviderSearchAlias(call.name);
@@ -19389,7 +19392,9 @@ fn processQueuedPromptLoop(
                 if (terminal_reply != null) try endReply(deps);
                 continue :agent_steps_loop;
             }
-            try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            // A split reply's step already holds the text before its searches.
+            const unsaved_text = if (terminal_split != null) terminal_history.? else partial_assistant;
+            try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, unsaved_text, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
             finish_trace.finish("interrupted");
             return;
         }
@@ -19537,7 +19542,10 @@ fn processQueuedPromptLoop(
             }
 
             const retained_final = try arena.dupe(u8, raw_final);
-            try within_turn_suffix.append(arena, .{
+            // A split reply with no text after its searches has nothing left
+            // to send: its step holds all of it, and providers reject an
+            // empty assistant message.
+            if (terminal_history.?.len > 0 or terminal_replay != null) try within_turn_suffix.append(arena, .{
                 .role = .assistant,
                 .content = terminal_history.?,
                 .provider_replay = terminal_replay,
