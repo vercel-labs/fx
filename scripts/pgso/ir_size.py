@@ -136,10 +136,11 @@ such functions, so their code stays in place instead of moving into shared
 helpers elsewhere in the binary. It fails when no listed function is defined.
 
 opt-size adds `optsize` (never `minsize`) to the defined functions listed one
-per line in the --functions file. Linux uses it before profile use on the cold
+per line in the --functions file. Linux uses it after profile use on the cold
 startup functions whose profile records were removed, so they compile for size
-at -Os without minsize codegen or cold-memops rewriting. It fails when no
-listed function is defined.
+at -Os without minsize codegen or cold-memops rewriting, while keeping the
+profile-use input identical to instrumentation. It fails when no listed
+function is defined.
 
 cold-arm64-scheduling updates `target-features` on defined `minsize` functions
 to set `-use-postra-scheduler` and `+disable-latency-sched-heuristic`. On Linux

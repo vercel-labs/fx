@@ -208,7 +208,7 @@ pub fn runs(tool: tool_dispatch.Tool) bool {
     return tool.executor_kind != .host;
 }
 
-pub const Carried = struct {
+const Carried = struct {
     name: []const u8,
     arguments_json: []const u8,
     /// The model wrote the arguments as JSON text, which `runArguments` read.
@@ -823,7 +823,7 @@ pub fn render(alloc: Allocator, entries: []const Entry, limits: Limits) Allocato
 /// lists MCP servers. Empty where the `fx mcp call` bridge does not exist
 /// (`mcp_call_capability.supported`), so the model is never told to use it
 /// there.
-pub const mcp_call_hint = if (mcp_call_capability.supported)
+const mcp_call_hint = if (mcp_call_capability.supported)
     "When an MCP tool's result would be large or needs filtering, run it from a shell command instead: fx mcp call TOOL_NAME '<JSON arguments>' > FILE. Only what the command prints returns to you. It works until that command ends, also after the shell call returns.\n"
 else
     "";

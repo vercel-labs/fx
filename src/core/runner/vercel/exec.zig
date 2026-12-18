@@ -75,7 +75,7 @@ pub const Request = struct {
     grace_ms: i64,
 };
 
-pub const Sinks = struct {
+const Sinks = struct {
     stdout: *std.Io.Writer,
     stderr: *std.Io.Writer,
 };

@@ -1292,10 +1292,10 @@ fn joinEventKinds(buf: []u8, kinds: std.EnumSet(WorkerEventKind)) []const u8 {
 
 test "the dropped event kinds join in declaration order and leave out a name that does not fit" {
     var kinds: std.EnumSet(WorkerEventKind) = .empty;
-    kinds.insert(.restore_failed_prompt);
+    kinds.insert(.prompt_given_back);
     kinds.insert(.append_agent_message);
     var buf: [max_dropped_kinds_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("append_agent_message,restore_failed_prompt", joinEventKinds(&buf, kinds));
+    try std.testing.expectEqualStrings("append_agent_message,prompt_given_back", joinEventKinds(&buf, kinds));
     var small: ["append_agent_message,".len + 4]u8 = undefined;
     try std.testing.expectEqualStrings("append_agent_message", joinEventKinds(&small, kinds));
     try std.testing.expectEqualStrings("", joinEventKinds(&buf, .empty));

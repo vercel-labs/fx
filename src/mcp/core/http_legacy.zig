@@ -15,7 +15,7 @@ const trace = @import("../io/trace.zig");
 pub const Id = request.Id;
 
 pub const Phase = enum { start, initializing, ready, failed, closed };
-pub const Listen = enum { off, open, waiting, none };
+const Listen = enum { off, open, waiting, none };
 pub const State = enum { idle, posted, broken, resuming, queued, done };
 pub const Outcome = enum { none, result, lost, failed, cancelled };
 

@@ -101,7 +101,7 @@ pub const Payload = union(enum) {
     @"resume": Resume,
 };
 
-pub const Observe = struct { snapshot: Id, revision: u64 };
+const Observe = struct { snapshot: Id, revision: u64 };
 pub const Text = struct { text: Id, bytes: usize };
 /// `route` names the connection, Talker model, and effort the host chose.
 pub const Admit = struct { route: Id };

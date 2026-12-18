@@ -43,7 +43,7 @@ fn writeInputFullNotice(app: anytype) !void {
 /// clipboard here. Local macOS reads it itself. Over SSH the terminal must
 /// send it. Elsewhere fx asks only after the terminal has shown paste-event
 /// support, so a terminal without it gets the text paste at once.
-pub fn ctrlVAsksTerminalForImage(on_macos: bool, ssh_session: bool, paste_events_proven: bool) bool {
+fn ctrlVAsksTerminalForImage(on_macos: bool, ssh_session: bool, paste_events_proven: bool) bool {
     const reads_locally = on_macos and !ssh_session;
     return !reads_locally and (ssh_session or paste_events_proven);
 }

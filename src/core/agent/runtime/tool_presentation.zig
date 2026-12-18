@@ -1673,7 +1673,7 @@ fn finishDeniedToolStatusInternal(
     });
 }
 
-pub fn finishCancelledToolStatus(
+fn finishCancelledToolStatus(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     turn_id: u64,

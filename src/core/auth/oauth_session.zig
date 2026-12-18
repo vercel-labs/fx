@@ -725,7 +725,7 @@ const OldLoginUse = enum {
 /// (`expected`), and whether the record still names the chat's team. A chat
 /// with no checked account takes the record of its own team as it is: it has
 /// nothing to compare, and the record is the login it started with.
-pub fn checkOldLogin(record_account: ?[]const u8, expected: ?[]const u8, same_team: bool) OldLoginUse {
+fn checkOldLogin(record_account: ?[]const u8, expected: ?[]const u8, same_team: bool) OldLoginUse {
     const known = expected orelse return if (same_team) .use else .changed;
     const account = record_account orelse return .verify;
     return if (std.mem.eql(u8, account, known)) .use else .changed;
@@ -1989,7 +1989,7 @@ fn saveOldRecordLogin(alloc: Allocator, legacy: *NativeMutation, session: Sessio
 /// key. The old record stays old fx's: a sign-out removes it, as before the
 /// store, a renewal saves it in place, and a team pick files entries that
 /// name it (`saveOldRecordLogin`).
-pub const StoreMutation = union(enum) {
+const StoreMutation = union(enum) {
     key: KeyMutation,
     old_record: NativeMutation,
 

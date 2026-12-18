@@ -1902,7 +1902,7 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
 
 /// Writes `bytes` whole after the bytes the terminal still owes, so they never
 /// go out ahead of a cut frame's cleanup (`TranscriptRuntime.writeTerminalBytes`).
-pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
+fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
     try shell.writeTerminalBytes(metrics, bytes);
     feedLifecycleShadow(shell, bytes);
 }

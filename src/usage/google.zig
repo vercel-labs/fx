@@ -196,7 +196,7 @@ fn modelShareDescending(_: void, a: ModelUsage, b: ModelUsage) bool {
 
 /// Parses an RFC 3339 timestamp (`2027-01-01T08:00:00Z`, with optional
 /// fractional seconds and UTC offset) into milliseconds since the Unix epoch.
-fn parseRfc3339Ms(t: []const u8) ?i64 {
+pub fn parseRfc3339Ms(t: []const u8) ?i64 {
     if (t.len < 20 or t.len > max_reset_time_bytes) return null;
     if (t[4] != '-' or t[7] != '-' or (t[10] != 'T' and t[10] != 't') or t[13] != ':' or t[16] != ':') return null;
     const y = digits(t[0..4]) orelse return null;

@@ -10840,7 +10840,7 @@ test(
         // Either the prompt shows in the subagent's composer (the leak), or
         // fx keeps it with main.
         const pane = await session.waitForPane(
-          (current) => composerContains(current, "HIDDEN_FAIL_PROMPT") || traceText().includes("restore_failed_prompt_kept_with_hidden_agent"),
+          (current) => composerContains(current, "HIDDEN_FAIL_PROMPT") || traceText().includes("given_back_prompt_kept_with_hidden_agent"),
           30_000,
         );
         expect(failAttempts).toBe(2);
@@ -10898,7 +10898,7 @@ test(
         await session.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), 10_000);
         await showAgent(session, "viewer");
         mainHeld.release();
-        await until("main's prompt kept with main", () => traceText().includes("restore_failed_prompt_kept_with_hidden_agent"), 30_000);
+        await until("main's prompt kept with main", () => traceText().includes("given_back_prompt_kept_with_hidden_agent"), 30_000);
         expect(failAttempts).toBe(2);
         await showAgent(session, "main");
         await session.waitForPane((pane) => liveComposerLine(pane).includes("SWITCH_USER HIDDEN_UNDO_PROMPT"), 10_000);

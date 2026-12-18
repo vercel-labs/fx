@@ -5,7 +5,7 @@ const Allocator = std.mem.Allocator;
 const legacy_schema_version: u8 = 1;
 pub const schema_version: u8 = 2;
 pub const max_rules: usize = 1024;
-pub const max_identity_bytes: usize = 4096;
+const max_identity_bytes: usize = 4096;
 const max_display_identity_bytes: usize = 4096;
 
 const RuleId = struct {

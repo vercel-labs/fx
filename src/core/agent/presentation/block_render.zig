@@ -164,7 +164,7 @@ pub fn writeDefinitionLine(
     try out.append(alloc, '\n');
 }
 
-pub fn writeTaskListMarker(alloc: Allocator, out: *std.ArrayList(u8), task: bp.ParsedTaskListItem) !void {
+fn writeTaskListMarker(alloc: Allocator, out: *std.ArrayList(u8), task: bp.ParsedTaskListItem) !void {
     if (task.completed) {
         try out.appendSlice(alloc, ansi.task_completed_open);
         try out.appendSlice(alloc, ansi.task_completed_marker);

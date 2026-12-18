@@ -31,7 +31,7 @@ pub const parseDecimal = decimal.parse;
 /// provider and call record limits.
 pub const max_rows = 4 * 3 + 32;
 /// The most requests kept open for their evidence to be replaced.
-pub const max_open = 16;
+const max_open = 16;
 /// A custom connection's longest name.
 pub const max_provider_bytes = 64;
 /// A call record's longest provider text.

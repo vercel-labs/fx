@@ -24,6 +24,7 @@ test {
     _ = @import("core/talker/reply.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/google.zig");
+    _ = @import("usage/token_pass.zig");
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/mcp_host/dropped_logins.zig");
     _ = @import("core/auth/oauth_session.zig");

@@ -24,7 +24,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 pub const StartResult = enum { started, already_running };
-pub const StartError = error{ OutOfMemory, OwnerClosed, ChildUnavailable, ThreadSpawnFailed };
+const StartError = error{ OutOfMemory, OwnerClosed, ChildUnavailable, ThreadSpawnFailed };
 pub const WaitError = error{ OutOfMemory, ChildUnavailable, StateUnavailable };
 const CancelError = error{ChildUnavailable};
 
@@ -250,7 +250,7 @@ pub const start_failed_code = "start_failed";
 /// work in the registry, which the same slot then runs. Before it returns
 /// true it must call `markNext`, so the slot's stop flags are the next
 /// work's from then on.
-pub const EndHook = struct {
+const EndHook = struct {
     context: *anyopaque,
     end_fn: *const fn (*anyopaque, WorkEnd) bool,
 };
