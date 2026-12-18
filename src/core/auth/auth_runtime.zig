@@ -143,6 +143,9 @@ pub const CredentialFailure = struct {
     /// could not check it is still the person's account
     /// (`error.OldFxLoginChanged`): the chat waits for them to confirm it.
     older_fx_changed_login: bool = false,
+    /// The issuer did not answer fx's check of the fx login's account
+    /// (`error.UserInfoUnavailable`): no refresh ran, and a retry checks again.
+    account_check_unavailable: bool = false,
     /// Why the gateway endpoint setting or its key file cannot be used,
     /// which names its own fix.
     cause: ?gateway_endpoint.LoadError = null,
@@ -170,6 +173,7 @@ pub fn classifyCredentialFailure(
         .damaged_google_session = source == .google_subscription and isGoogleSessionDamagedError(err),
         .no_active_google_account = source == .google_subscription and err == error.GoogleNoActiveAccount,
         .older_fx_changed_login = source == .fx_login and err == error.OldFxLoginChanged,
+        .account_check_unavailable = source == .fx_login and err == error.UserInfoUnavailable,
         .reason = switch (err) {
             error.InvalidGrant,
             error.AccessDenied,
@@ -2928,6 +2932,10 @@ pub const StatusSnapshot = struct {
             if (failure.older_fx_changed_login) return switch (surface) {
                 .cli => credentials.older_fx_changed_login_cli_message,
                 .interactive => credentials.older_fx_changed_login_interactive_message,
+            };
+            if (failure.account_check_unavailable) return switch (surface) {
+                .cli => credentials.account_check_unavailable_cli_message,
+                .interactive => credentials.account_check_unavailable_interactive_message,
             };
             if (failure.source == .google_subscription and failure.reason == .invalid_credential) {
                 return credentials.google_sign_in_required_message;
@@ -9666,4 +9674,6 @@ test "an issuer outage during an fx login account check is a failure to retry, n
     try std.testing.expectEqual(CredentialFailureReason.temporary_unavailable, failure.reason);
     try std.testing.expect(failure.retryable());
     try std.testing.expect(!failure.older_fx_changed_login);
+    try std.testing.expect(failure.account_check_unavailable);
+    try std.testing.expect(!classifyCredentialFailure(.fx_login, error.ConnectionRefused).account_check_unavailable);
 }

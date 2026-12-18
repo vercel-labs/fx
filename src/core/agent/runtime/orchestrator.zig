@@ -9290,16 +9290,18 @@ fn refreshGatewayCredentialForJobPinned(
     else
         try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
     if (pin_gateway_team) {
-        if (job.credential_source == .fx_login and job.account_id == null and !refreshed.account_checked and
-            !std.mem.eql(u8, refreshed.token, active_api_key.*))
+        if (fxLoginTokenChanged(job.*, refreshed, active_api_key.*) and
+            !credential_renewal.sameTurnAccount(deps, alloc, active_api_key.*, refreshed.token, trace_ctx))
         {
-            // Without an account_id on fx_login we cannot verify a different
-            // refreshed token belongs to the original account; fail closed.
-            // An old record's login whose account fx had checked and found
-            // again is that account (`credentials.Credential.account_checked`).
+            // An fx login with no account_id of its own, whose token changed
+            // since the turn began, such as one an older fx renewed: only a
+            // token the issuer names the same account as the turn's own may
+            // replace it. A check the process made against an account it
+            // learned elsewhere is not enough: that account can be another
+            // than the turn's (`tests/tla/auth/LoginPerTeam.tla` TurnPick).
             credential_renewal.free(alloc, refreshed);
-            debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=fx_login_account_unverifiable", .{});
-            return error.IdentityChanged;
+            debug_trace.eventf("recovery", "root_model_pick_kept_turn_token", trace_ctx, "reason=fx_login_account_unproved", .{});
+            return false;
         }
         const team_changed = if (refreshed.gateway_team) |team|
             !optionalBytesEqual(job.gateway_team, team)
@@ -9313,6 +9315,13 @@ fn refreshGatewayCredentialForJobPinned(
     }
     try adoptJobCredential(alloc, job, job_arena, mode, refreshed, active_api_key, owned_api_key, trace_ctx);
     return true;
+}
+
+/// Whether `refreshed`, an fx login with no account_id of its own, is a token
+/// other than the turn's `active_token`.
+fn fxLoginTokenChanged(job: QueuedPrompt, refreshed: RefreshedGatewayCredential, active_token: []const u8) bool {
+    return job.credential_source == .fx_login and job.account_id == null and
+        !std.mem.eql(u8, refreshed.token, active_token);
 }
 
 fn loadJobCredential(

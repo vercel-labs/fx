@@ -593,8 +593,9 @@ function startFakeOAuth(
      * request already on the wire. */
     tokenGate?: Promise<void>;
     /** Serves userinfo, as Vercel does: the account a bearer token belongs
-     * to, or null for a 401. Discovery advertises it only when set. */
-    userinfo?: (authorization: string | null) => string | null;
+     * to, null for a 401, or a Response to send instead, such as a 503.
+     * Discovery advertises it only when set. */
+    userinfo?: (authorization: string | null) => string | null | Response;
   } = {},
 ) {
   const providerDetail = `provider rejected ${LOGIN_TOKEN}, ${ENV_TOKEN}, and seeded-refresh-token`;
@@ -633,6 +634,7 @@ function startFakeOAuth(
           });
         case "/userinfo": {
           const account = options.userinfo?.(request.headers.get("authorization")) ?? null;
+          if (account instanceof Response) return account;
           if (account === null) return Response.json({ error: "invalid_token" }, { status: 401 });
           return Response.json({ sub: account });
         }
@@ -14072,6 +14074,72 @@ tmuxTest(
     expect(resumed.body.split("OLDER_FX_NOTE_CONTENT").length).toBe(refused.body.split("OLDER_FX_NOTE_CONTENT").length);
     // The older fx's login is still its own after the person signed in here.
     expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).refresh_token).toBe("older-fx-other-refresh");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "an issuer outage during the account check of a login an older fx renewed says the check failed, not a refresh, and Enter retries",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-older-fx-check-outage-"));
+    stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
+    writeFileSync(stderrPath, "");
+    let issuerDown = false;
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+      teams: [{ id: "team_123", slug: "team-harness", name: "Team Harness" }],
+      userinfo: (authorization) =>
+        issuerDown ? new Response("service unavailable", { status: 503 }) : authorization ? "user_x" : null,
+    });
+    const issuerUrl = oauth.issuerUrl;
+    gateway = startFakeGateway([fakeGatewayFinalText("CHECK_OUTAGE_FIRST"), fakeGatewayFinalText("CHECK_OUTAGE_RETRIED")]);
+    // Past its refresh deadline: the first prompt renews it, which learns its account.
+    writeSeededFxLogin(home, Date.now() - 60_000, issuerUrl, "team_123");
+
+    session = await startFx(home, stderrPath, gateway, issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "auth,prompt",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("FIRST_PROMPT_LEARNS_ACCOUNT");
+    await session.waitForReplyAndTurnEnd("CHECK_OUTAGE_FIRST", TIMEOUT);
+    expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).fx_account).toBe("user_x");
+    const refreshesBefore = oauth.requests.filter((request) => request.path === "/oauth/token").length;
+
+    // An older fx renews the login, and the issuer stops answering userinfo.
+    writeFileSync(join(home, ".fx", "auth.json"), JSON.stringify({
+      version: 1,
+      issuer: issuerUrl,
+      client_id: "test-client",
+      access_token: "older-fx-same-access",
+      refresh_token: "older-fx-same-refresh",
+      expires_at_ms: Date.now() + 60 * 60 * 1000,
+      scope: "openid",
+      token_type: "Bearer",
+      team_id: "team_123",
+    }) + "\n", { mode: 0o600 });
+    issuerDown = true;
+    const prompt = "SECOND_PROMPT_DURING_OUTAGE";
+    await session.sendText(prompt);
+    const failed = await session.waitForPane(
+      (pane) =>
+        pane.includes("fx login could not check the account: the sign-in service did not answer.") &&
+        pane.includes("press enter to retry. Your prompt is saved."),
+      TIMEOUT,
+    );
+    expect(failed).not.toContain("credential refresh failed");
+    expect(failed).not.toContain("An older fx changed the login");
+    expect(gateway.requests).toHaveLength(1);
+    expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(refreshesBefore);
+
+    issuerDown = false;
+    await session.sendKeys("Enter");
+    await session.waitForReplyAndTurnEnd("CHECK_OUTAGE_RETRIED", TIMEOUT);
+    expect(gateway.requests).toHaveLength(2);
+    expect(gateway.requests[1]!.headers.get("authorization")).toBe("Bearer older-fx-same-access");
+    expect(gateway.requests[1]!.body).toContain(prompt);
+    expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(refreshesBefore);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,

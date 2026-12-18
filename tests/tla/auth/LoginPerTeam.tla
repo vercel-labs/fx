@@ -57,7 +57,12 @@
 \* pick on the record checks or learns the account first, and its entries
 \* keep it, so a chat on them checks against it (TeamPick; planted bug
 \* PickSkipsLearn); a chat on an entry whose account differs from its
-\* process's pauses (AccountsDiffer; planted bug ProcessAccountFirst). With
+\* process's pauses (AccountsDiffer; planted bug ProcessAccountFirst). A
+\* turn's model pick that finds the record's token changed takes it only
+\* when the issuer names it the same account as the turn's own token, else
+\* the turn keeps its own token; with no account to compare, the process
+\* takes the turn token's account (TurnPick; planted bugs TrustProcessCheck,
+\* LearnFromRecordToken, AdoptOnNoAnswer, MarkRecordFromTurn). With
 \* StartOnOld, new fx starts on the old record in place: the first chat's
 \* key has no store login, only the record's.
 \* In "B" each chat has its own login key (ckey), also among the chats of one
@@ -190,7 +195,11 @@ CONSTANTS
     MismatchDropsRecord, \* B: a check that finds another account drops the old record
     SendRecordTeam,     \* B: a chat sends under the record's team when the account is the same
     PickSkipsLearn,     \* B: a team pick files entries without learning the account it could
-    ProcessAccountFirst \* B: the process's account outranks a differing entry account
+    ProcessAccountFirst, \* B: the process's account outranks a differing entry account
+    LearnFromRecordToken, \* B: a turn's pick learns the account of the record's token, not the turn's
+    AdoptOnNoAnswer,    \* B: a turn's pick takes the new token when userinfo does not name both accounts
+    TrustProcessCheck,  \* B: a turn's pick trusts a read matched with the process's account
+    MarkRecordFromTurn  \* B: a turn's pick saves the turn token's account as the record's fx_account
 
 None == "none"
 Shell == "shell"
@@ -265,9 +274,12 @@ VARIABLES
     sentAcct,   \* chat -> the account of the old record's login it last sent with (ghost)
     acctSwitch, \* a chat sent with another account's login, no sign-in between (ghost)
     teamSwitch, \* a chat sent under a team it did not choose (ghost)
-    keptSend    \* a chat sent under its own team while the record named another (ghost)
+    keptSend,   \* a chat sent under its own team while the record named another (ghost)
+    turn,       \* B: chat -> the token its turn sends [on, fam, gen], on FALSE before its first send
+    keptTurn    \* a turn's pick asked the issuer and kept the turn's token (ghost)
 
-checkVars == <<oldAcct, oldTeam, entryAcct, pickAcct, paused, sentAcct, acctSwitch, teamSwitch, keptSend>>
+checkVars == <<oldAcct, oldTeam, entryAcct, pickAcct, paused, sentAcct, acctSwitch, teamSwitch, keptSend,
+               turn, keptTurn>>
 
 vars == <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
           chosen, cst, lines, pkey, last, held, endKey, busy, nextFam, spent, wanted, needs, acts, reused,
@@ -342,6 +354,8 @@ TypeOK ==
     /\ paused \subseteq Chats
     /\ sentAcct \in [Chats -> Accounts \cup {None}]
     /\ acctSwitch \in BOOLEAN /\ teamSwitch \in BOOLEAN /\ keptSend \in BOOLEAN
+    /\ turn \in [Chats -> [on : BOOLEAN, fam : Fams, gen : Gens]]
+    /\ keptTurn \in BOOLEAN
     /\ cred \in [CredIds -> [st : {"absent", "live", "ended"}, fam : Fams, gen : Gens]]
     /\ index \subseteq Keys
     /\ lock \in [Locks -> Writers \cup {None}]
@@ -424,6 +438,8 @@ Init ==
     /\ acctSwitch = FALSE
     /\ teamSwitch = FALSE
     /\ keptSend = FALSE
+    /\ turn = [c \in Chats |-> [on |-> FALSE, fam |-> 0, gen |-> 0]]
+    /\ keptTurn = FALSE
 
 \* ---------------------------------------------------------------- writers
 
@@ -875,7 +891,7 @@ CommitChecks(w) ==
                      ELSE oldTeam
        /\ paused' = IF forget THEN paused \ ChatsOf(p) ELSE paused
        /\ sentAcct' = IF forget THEN [c \in Chats |-> IF ProcOf[c] = p THEN None ELSE sentAcct[c]] ELSE sentAcct
-       /\ UNCHANGED <<acctSwitch, teamSwitch, keptSend>>
+       /\ UNCHANGED <<acctSwitch, teamSwitch, keptSend, turn, keptTurn>>
 
 Commit(w) ==
     /\ wop[w].kind # "none"
@@ -1063,7 +1079,8 @@ StepRedeems(n) == {<<None, legacy.fam, legacy.gen + i>> : i \in {j \in 0..2 : j 
 \* sends under its own team; a send of the process that took the record in
 \* place under that team sets oldTeam (noteProcessOldTeam), also a "learn"
 \* one. A checked send ("use", or "verify" with the same account) records
-\* the account the chat sent with (sentAcct).
+\* the account the chat sent with (sentAcct). The token it sends is its
+\* turn's (turn).
 \* Planted bugs: SkipAccountCheck sends whatever the record holds, under the
 \* record's team; MismatchDropsRecord drops the record on another account;
 \* SendRecordTeam sends under the record's team.
@@ -1104,9 +1121,72 @@ Send(c) ==
                                ELSE oldAcct
                /\ oldTeam' = IF sends /\ InPlace(c) /\ legacy.k = ckey[c]
                                THEN [oldTeam EXCEPT ![p] = ckey[c]] ELSE oldTeam
+               /\ turn' = IF sends
+                            THEN [turn EXCEPT ![c] = [on |-> TRUE, fam |-> legacy.fam, gen |-> legacy.gen + step.renews]]
+                            ELSE turn
     /\ UNCHANGED <<store, entry, cred, famAcct, index, lock, wop, snap, snapIndex, ckey, chosen, cst,
                    lines, pkey, last, held, endKey, busy, nextFam, wanted, needs, acts, falseEnded,
-                   envUsed, entryAcct, pickAcct>>
+                   envUsed, entryAcct, pickAcct, keptTurn>>
+
+\* "B", WithAccountCheck: the root model pick after a 404 of chat c's turn
+\* (orchestrator.zig refreshGatewayCredentialForJobPinned), in one step under
+\* auth.lock. It reads the login again without asking the issuer ("use" or
+\* "learn"), and the record now holds another token than the turn's (an
+\* older fx renewed it, or signed in again). fx asks the issuer's userinfo
+\* the account of the turn's own token, then of the new one
+\* (credentials.zig sameFxLoginAccount): the same account, and the new token
+\* replaces the turn's; another account, or one userinfo does not name (an
+\* outage, a refusal, no userinfo, a host without the hook), and the turn
+\* keeps its own token (keptTurn). The turn never stops here. A check of the
+\* record against the process's account proves nothing for the turn: that
+\* account can be one the process learned elsewhere. When the process has
+\* no account to compare ("learn"), the turn token's account becomes its
+\* account, in the process only (StoreMutation.noteTurnAccount: the
+\* record's own tokens can be another account's, so its fx_account stays),
+\* and the chat counts as checked for it (sentAcct). Planted bugs:
+\* TrustProcessCheck takes a token the read matched with the process's
+\* account (the removed account_checked) without asking; LearnFromRecordToken
+\* notes the record token's account in the process; AdoptOnNoAnswer takes the
+\* new token when userinfo does not name both accounts; MarkRecordFromTurn
+\* saves the turn's account as the record's fx_account.
+TurnPick(c) ==
+    /\ Design = "B"
+    /\ WithAccountCheck
+    /\ cst[c] = "run"
+    /\ Admitted(c)
+    /\ c \notin paused
+    /\ OnOld(c)
+    /\ lock["auth"] = None
+    /\ turn[c].on
+    /\ <<legacy.fam, legacy.gen>> # <<turn[c].fam, turn[c].gen>>
+    /\ LET p == ProcOf[c]
+           use0 == OldUse(c)
+           actual == famAcct[legacy.fam]
+           turnAcct == famAcct[turn[c].fam]
+           \* The read matched the process's account (account_checked, removed).
+           matched == use0 = "use" /\ Expected(c) # None
+           onEntry == EntryOnOld(c) /\ pickAcct[ckey[c]] \notin {None, actual}
+       IN /\ use0 \in {"use", "learn"}
+          /\ \E turnNamed \in BOOLEAN, newNamed \in BOOLEAN :
+               LET trusted == TrustProcessCheck /\ matched
+                   asked == ~trusted
+                   both == turnNamed /\ newNamed
+                   learns == asked /\ turnNamed /\ use0 = "learn"
+                   learnt == IF LearnFromRecordToken THEN actual ELSE turnAcct
+                   adopt == trusted \/ (asked /\ both /\ actual = turnAcct) \/ (asked /\ AdoptOnNoAnswer /\ ~both)
+               IN /\ oldAcct' = IF learns THEN [oldAcct EXCEPT ![p] = learnt] ELSE oldAcct
+                  /\ sentAcct' = IF learns THEN [sentAcct EXCEPT ![c] = turnAcct] ELSE sentAcct
+                  /\ legacy' = IF learns /\ MarkRecordFromTurn THEN [legacy EXCEPT !.chk = turnAcct] ELSE legacy
+                  /\ turn' = IF adopt THEN [turn EXCEPT ![c] = [on |-> TRUE, fam |-> legacy.fam, gen |-> legacy.gen]]
+                             ELSE turn
+                  /\ keptTurn' = (keptTurn \/ (asked /\ ~adopt))
+                  \* A turn's pick never takes another account's token than the
+                  \* turn's own.
+                  /\ acctSwitch' = (acctSwitch \/ sentAcct[c] \notin {None, turnAcct}
+                                    \/ (adopt /\ (actual # turnAcct \/ onEntry)))
+    /\ UNCHANGED <<store, entry, cred, famAcct, index, lock, wop, snap, snapIndex, ckey, chosen, cst,
+                   lines, pkey, last, held, endKey, busy, nextFam, wanted, needs, acts, falseEnded,
+                   envUsed, entryAcct, pickAcct, paused, teamSwitch, keptSend, oldTeam, spent, reused>>
 
 \* Person, "B": pick another team of the same account on a working login
 \* (`fx teams`, the picker after a sign-in). The new entry points at the
@@ -1221,7 +1301,7 @@ TeamPick(c, k) ==
     /\ envUsed' = envUsed + 1
     /\ UNCHANGED <<store, famAcct, lock, wop, snap, snapIndex, busy, nextFam,
                    needs, acts, falseEnded, held,
-                   oldTeam, sentAcct, acctSwitch, teamSwitch, keptSend>>
+                   oldTeam, sentAcct, acctSwitch, teamSwitch, keptSend, turn, keptTurn>>
 
 \* Person, "B": resume in chat c a session saved on key k (the picker, or
 \* /resume): only c moves to k. With the planted bug every chat of its
@@ -1312,7 +1392,7 @@ Next ==
     \/ \E k \in Keys : StartOld("oldsignin", k) \/ StartOldTeam(k) \/ Reset(k)
     \/ StartOld("oldrefresh", None)
     \/ \E w \in Writers : Commit(w)
-    \/ \E c \in Chats : Stop(c) \/ LegacyServe(c) \/ StartRenewChat(c) \/ NewChat(c) \/ Send(c)
+    \/ \E c \in Chats : Stop(c) \/ LegacyServe(c) \/ StartRenewChat(c) \/ NewChat(c) \/ Send(c) \/ TurnPick(c)
     \/ \E c \in Chats, k \in Keys : SwitchOne(c, k) \/ Setup(c, k) \/ TeamPick(c, k) \/ Resume(c, k)
     \/ \E k \in Keys : \E from \in Keys : SwitchAll(from, k)
     \/ \E i \in Items : KeychainBusy(i) \/ KeychainBack(i)
@@ -1343,7 +1423,8 @@ NoSilentMove == (\A c \in Chats : ckey[c] = chosen[c]) /\ ~teamSwitch
 \* with another account's, unless the person signed in in its process since
 \* (Send, CommitChecks); a chat on an entry that names the old record never
 \* sends another account's tokens than the one the team pick that filed it
-\* knew or could learn (pickAcct); and the account the record says a new fx checked is
+\* knew or could learn (pickAcct); a turn's pick never takes a token of
+\* another account than the turn's own token (TurnPick); and the account the record says a new fx checked is
 \* its tokens' own, so a chat that trusts it sends its own account's tokens.
 NoSilentAccountSwitch ==
     /\ ~acctSwitch
@@ -1354,6 +1435,9 @@ NoSilentAccountSwitch ==
 \* record to another team of the same account.
 NoAccountPause == paused = {}
 NoKeptTeamSend == ~keptSend
+\* Witness, which must fail: a turn's pick asked the issuer and kept the
+\* turn's token, as the new token was not named the turn's account.
+NoKeptTurnToken == ~keptTurn
 
 \* A chat whose key holds a working login is let send.
 NoHeldChat == \A c \in Chats : LiveFor(ckey[c]) => Admitted(c)

@@ -72,6 +72,24 @@ pub fn loadBeforeRequest(
     return loaded;
 }
 
+/// Whether the host found the fx login tokens `turn_token` and `new_token`
+/// to be one account (`AgentRuntimeDeps.same_fx_login_account`). A host
+/// without the hook, or a lookup that fails, such as an issuer outage, finds
+/// nothing, and the turn keeps sending its own token.
+pub fn sameTurnAccount(
+    deps: *const AgentRuntimeDeps,
+    alloc: Allocator,
+    turn_token: []const u8,
+    new_token: []const u8,
+    trace_ctx: TraceContext,
+) bool {
+    const same = deps.same_fx_login_account orelse return false;
+    return same(deps.ctx, alloc, turn_token, new_token) catch |err| {
+        debug_trace.eventf("gateway", "turn_account_unchecked", trace_ctx, "err={s}", .{@errorName(err)});
+        return false;
+    };
+}
+
 /// Null when its source is not refreshable, the host holds none, or the host
 /// refused it, such as a stored sign-in for another account or team.
 /// `rejected_token` is the token the provider refused, for a forced refresh:

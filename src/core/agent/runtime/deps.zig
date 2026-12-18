@@ -253,9 +253,6 @@ pub const RefreshedGatewayCredential = struct {
     gateway_team: ?[]u8 = null,
     /// That team's slug, which fx shows the user.
     gateway_team_label: ?[]u8 = null,
-    /// An fx login with no account of its own, whose account fx found to be
-    /// the one it had already checked (`credentials.Credential.account_checked`).
-    account_checked: bool = false,
 };
 
 /// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.
@@ -567,6 +564,11 @@ pub const AgentRuntimeDeps = struct {
     /// `rejected_token` is the access token the provider just answered 401
     /// for, with `.force`; see `auth_runtime.refreshCredentialForAccount`.
     refresh_gateway_credential: ?*const fn (ctx: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: CredentialRefreshMode, expected_account_id: ?[]const u8, rejected_token: ?[]const u8) anyerror!?RefreshedGatewayCredential = null,
+    /// Whether the issuer names the fx login tokens `turn_token`, which a
+    /// turn sends, and `new_token`, a login read since, the same account
+    /// (`credentials.sameFxLoginAccount`). Only the TUI, which continues a
+    /// turn after a model pick, sets it.
+    same_fx_login_account: ?*const fn (ctx: *anyopaque, alloc: Allocator, turn_token: []const u8, new_token: []const u8) anyerror!bool = null,
     /// Asks the user what to do when the account is out of credits, and
     /// blocks until they answer. Only the TUI sets it.
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,

@@ -1105,6 +1105,20 @@ test(
       const record = JSON.parse(readFileSync(join(world.home, ".fx", "auth.json"), "utf8"));
       expect(record.refresh_token).toBe(older.refresh);
       expect(record.fx_account).toBe("user_y");
+
+      // `--json` names the same reason, so a script can tell it from a
+      // missing login.
+      const json = await runFx(["ask", "--json", "--no-save", "Q-c2-2 answer on team B."], { env: fxEnv(world, "ask"), timeoutMs: TIMEOUT });
+      const described = `stdout: ${json.stdout}\nstderr: ${json.stderr}`;
+      expect(json.code, described).toBe(1);
+      const parsed = JSON.parse(json.stdout);
+      expect(parsed.error, described).toBe("MissingCredentials");
+      expect(parsed.notices, described).toEqual([{
+        topic: "auth",
+        tone: "error",
+        text: "An older fx changed the login. Confirm your account to continue. Run fx login.",
+      }]);
+      expect(lastSent(world, "Q-c2-2")).toBeUndefined();
     });
   },
   TEST_TIMEOUT,

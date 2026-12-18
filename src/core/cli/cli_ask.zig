@@ -2259,10 +2259,11 @@ fn missingCredentialResult(
     /// older fx that changed the shared fx login.
     load_failure: ?credentials.LoadFailure,
 ) !PromptRunResult {
+    const failure = if (load_failure) |failed| auth_runtime.classifyCredentialFailure(failed.source, failed.err) else null;
     const status = auth_runtime.StatusSnapshot{
         .required_source = auth_runtime.requestedSource(provider, preferred),
         .google_saved_without_active = auth_runtime.googleSavedWithoutActive(alloc, provider),
-        .failure = if (load_failure) |failure| auth_runtime.classifyCredentialFailure(failure.source, failure.err) else null,
+        .failure = failure,
     };
     const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
     const message = (try status.missingHelpFor(alloc, .cli, definition)).?;
@@ -2270,10 +2271,24 @@ fn missingCredentialResult(
     try options.deps.write_stderr(options.deps.stderr_ctx, "fx ask: ");
     try options.deps.write_stderr(options.deps.stderr_ctx, message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "\n");
+    // A script that reads only `--json` can tell an older fx's change of the
+    // shared login from a missing one, and what to do about it.
+    const notices: []JsonNotice = if (failure != null and failure.?.older_fx_changed_login) blk: {
+        const text = try alloc.dupe(u8, message);
+        errdefer alloc.free(text);
+        const list = try alloc.alloc(JsonNotice, 1);
+        list[0] = .{ .topic = "auth", .tone = "error", .text = text };
+        break :blk list;
+    } else &.{};
+    errdefer {
+        freeJsonNoticeTexts(alloc, notices);
+        if (notices.len > 0) alloc.free(notices);
+    }
     return .{
         .exit_code = 1,
         .assistant_output = try alloc.dupe(u8, ""),
         .error_code = "MissingCredentials",
+        .notices = notices,
     };
 }
 

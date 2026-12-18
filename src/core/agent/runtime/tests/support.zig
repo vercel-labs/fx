@@ -885,6 +885,11 @@ pub const FakeAgentRuntimeDeps = struct {
     /// null, the refresh keeps the request's team.
     credential_refresh_teams: []const ?[]const u8 = &.{},
     credential_refresh_index: usize = 0,
+    /// What `same_fx_login_account` answers; null leaves the hook unset.
+    same_fx_login_account_result: ?anyerror!bool = null,
+    /// The turn and new tokens `same_fx_login_account` was asked about, as
+    /// "turn>new".
+    compared_turn_tokens: std.ArrayList([]u8) = .empty,
     credential_refresh_sources: std.ArrayList(types.CredentialSource) = .empty,
     credential_refresh_modes: std.ArrayList(runtime_deps.CredentialRefreshMode) = .empty,
     /// The rejected token each refresh carried, in the order of the modes.
@@ -1196,6 +1201,8 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.capability_queries);
         self.credential_refresh_sources.deinit(self.alloc);
         self.credential_refresh_modes.deinit(self.alloc);
+        for (self.compared_turn_tokens.items) |pair| self.alloc.free(pair);
+        self.compared_turn_tokens.deinit(self.alloc);
         for (self.credential_refresh_rejected.items) |token| if (token) |value| self.alloc.free(value);
         self.credential_refresh_rejected.deinit(self.alloc);
         if (self.last_credential_refresh_expected_account) |value| self.alloc.free(value);
@@ -1261,6 +1268,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .push_command_output_complete = commandOutputComplete,
             .push_http_error = httpError,
             .refresh_gateway_credential = refreshGatewayCredential,
+            .same_fx_login_account = if (self.same_fx_login_account_result != null) sameFxLoginAccount else null,
             .ask_out_of_credits = askOutOfCredits,
             .continue_selection = if (self.continue_model != null) continueSelection else null,
             .set_missing_model_wait = setMissingModelWait,
@@ -1462,6 +1470,12 @@ pub const FakeAgentRuntimeDeps = struct {
             .gateway_team = team_copy,
             .gateway_team_label = if (team) |value| try alloc.dupe(u8, value) else null,
         };
+    }
+
+    fn sameFxLoginAccount(raw: *anyopaque, _: Allocator, turn_token: []const u8, new_token: []const u8) !bool {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        try self.compared_turn_tokens.append(self.alloc, try self.alloc.print("{s}>{s}", .{ turn_token, new_token }));
+        return self.same_fx_login_account_result.?;
     }
 
     fn takeSteeringBoundary(
