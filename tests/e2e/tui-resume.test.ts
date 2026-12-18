@@ -8311,6 +8311,14 @@ test.skipIf(!tmuxAvailable())(
   UPGRADE_TIMEOUT * 4,
 );
 
+/** The OSC 7501 root record reports in `tape`, in order, without titles, messages, or subagent records. */
+function rootStatusReports(tape: string): string[] {
+  return [...Buffer.concat(readTapeFrames(tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload))
+    .toString("latin1").matchAll(/\x1b\]7501;([^\x1b]*)\x1b\\/g)]
+    .map((match) => match[1]!.replace(/:title=[^:]*/, "").replace(/:msg=.*$/, ""))
+    .filter((report) => !report.includes(":id="));
+}
+
 test.skipIf(!tmuxAvailable())(
   "upgrade ctrl-g during a running turn stops it between steps and continues it after the relaunch",
   async () => {
@@ -8467,18 +8475,92 @@ test.skipIf(!tmuxAvailable())(
       // stays working across the restart: the first launch's last root report
       // is working, and the relaunched one reports only the turn's end before
       // the quit clears it.
-      const rootReports = (tape: string) =>
-        [...Buffer.concat(readTapeFrames(tape, { ignoreTruncatedTail: true }).filter((frame) => frame.kind === 1).map((frame) => frame.payload))
-          .toString("latin1").matchAll(/\x1b\]7501;([^\x1b]*)\x1b\\/g)]
-          .map((match) => match[1]!.replace(/:title=[^:]*/, "").replace(/:msg=.*$/, ""))
-          .filter((report) => !report.includes(":id="));
-      expect(rootReports(tapeBefore).at(-1)).toBe("state=working:app=fx");
-      expect(rootReports(tapeAfter)).toEqual(["state=done:app=fx", "state=clear"]);
+      expect(rootStatusReports(tapeBefore).at(-1)).toBe("state=working:app=fx");
+      expect(rootStatusReports(tapeAfter)).toEqual(["state=done:app=fx", "state=clear"]);
       await active.kill();
       active = null;
     } finally {
       releaseFirst();
       releaseContinued();
+      if (active) {
+        try {
+          await active.sendText("/quit");
+        } catch {}
+        await active.kill();
+      }
+      release.stop();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "upgrade ctrl-g during a turn's last request reports the turn's result before the relaunch",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-upgrade-ctrl-g-last-request-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const installDir = join(root, "install");
+    const stderrPath = join(root, "stderr.log");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    const tapeBefore = join(root, "before.fxtape");
+    const tapeAfter = join(root, "after.fxtape");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    mkdirSync(installDir);
+    const workspaceRoot = realpathSync(workspace);
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+
+    // The turn's only request waits until Ctrl+G is pressed, so the answer
+    // that ends the turn arrives while the restart waits, and nothing holds.
+    const asked = signal();
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    const gateway = startDynamicFakeGateway(async () => {
+      asked.fire();
+      await answered;
+      return fakeGatewayFinalText("LAST_REQUEST_ANSWER");
+    });
+    const release = startUpgradeServer(root, argvLogPath, { relaunchEnv: { FX_RECORD: tapeAfter } });
+    const relaunched = () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch");
+    let active: TmuxSession | null = null;
+
+    try {
+      writeFileSync(stderrPath, "");
+      active = await TmuxSession.create({
+        cmd: shellQuote(installedFx),
+        cwd: workspaceRoot,
+        env: { ...manualUpgradeEnv(home, gateway, release), FX_RECORD: tapeBefore },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.sendText("Answer at once.");
+      await asked.fired;
+      await active.sendHexBytes(["07"]);
+      await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
+      answer();
+      await waitForCondition(relaunched, "the relaunch", UPGRADE_TIMEOUT);
+      await active.waitForText("fx has been updated to", UPGRADE_TIMEOUT);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      // The answer ended the turn as fx exited for the relaunch: the first
+      // launch reports the result, and the relaunched one, which takes that
+      // record over, writes nothing until the quit clears it.
+      expect(rootStatusReports(tapeBefore).at(-1)).toBe("state=done:app=fx");
+      expect(rootStatusReports(tapeAfter)).toEqual(["state=clear"]);
+      await active.kill();
+      active = null;
+    } finally {
+      answer();
       if (active) {
         try {
           await active.sendText("/quit");

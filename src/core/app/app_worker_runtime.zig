@@ -1415,11 +1415,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Once fx exits, or its restart let the held turns go so it can exit,
-        /// the terminal keeps the record it holds: a turn that returns for the
-        /// relaunch goes on after it, so its return is not news
-        /// (`tests/e2e/tui-resume.test.ts` "upgrade ctrl-g during a running
-        /// turn stops it between steps and continues it after the relaunch").
-        fn exitKeepsProgramStatus(app: *const App) bool {
+        /// only a turn's new result changes the terminal's record: a turn
+        /// that returns for the relaunch goes on after it, so its return is
+        /// not news (`tests/e2e/tui-resume.test.ts` "upgrade ctrl-g during a
+        /// running turn stops it between steps and continues it after the
+        /// relaunch" and "upgrade ctrl-g during a turn's last request reports
+        /// the turn's result before the relaunch").
+        fn exiting(app: *const App) bool {
             if (comptime @hasField(App, "should_exit")) {
                 if (app.should_exit) return true;
             }
@@ -1437,7 +1439,6 @@ pub fn Runtime(comptime App: type) type {
             now_ms: i64,
         ) void {
             if (offScreen(app, agent)) return;
-            if (exitKeepsProgramStatus(app)) return;
             app.program_status.noteCompaction(compaction);
             var message: program_status.MessageBuilder = .{};
             const activity: program_status.Activity = if (agent.approval_prompt.isActive())
@@ -1448,7 +1449,11 @@ pub fn Runtime(comptime App: type) type {
                 .working
             else
                 .settled;
-            if (app.program_status.update(activity)) |report| {
+            const status_report = if (exiting(app))
+                app.program_status.updateWhileExiting(activity)
+            else
+                app.program_status.update(activity);
+            if (status_report) |report| {
                 debug_trace.logf("program_status", "report activity={s} settled={s}", .{
                     @tagName(activity),
                     @tagName(app.program_status.settled),
@@ -9300,7 +9305,7 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
     try std.testing.expect(!RT.advanceSubagentWaitBlink(&app, &app.main_agent, 11_000));
 }
 
-test "program status keeps the terminal's record once a restart lets the held turns go or fx exits" {
+test "program status writes only a turn's result once a restart lets the held turns go or fx exits" {
     const alloc = std.testing.allocator;
     const ExitFakeApp = struct {
         alloc: std.mem.Allocator,
@@ -9333,13 +9338,17 @@ test "program status keeps the terminal's record once a restart lets the held tu
         app.program_status_reports.deinit(alloc);
     }
     const RT = Runtime(ExitFakeApp);
+    const working = "\x1b]7501;state=working:app=fx\x1b\\";
+    const idle = "\x1b]7501;state=idle:app=fx\x1b\\";
+    const done = "\x1b]7501;state=done:app=fx\x1b\\";
 
+    app.program_status.noteTurnStarted();
     RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_000);
-    try std.testing.expectEqualStrings("\x1b]7501;state=working:app=fx\x1b\\", app.program_status_reports.items);
+    try std.testing.expectEqualStrings(working, app.program_status_reports.items);
     app.program_status_reports.clearRetainingCapacity();
 
-    // The held turn returns only to go on after the relaunch, so the record
-    // stays working and goes to the next fx as working.
+    // A held turn returns only to go on after the relaunch, with no result,
+    // so the record stays working and goes to the next fx as working.
     app.releasing = true;
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_100);
     try std.testing.expectEqualStrings("", app.program_status_reports.items);
@@ -9348,10 +9357,18 @@ test "program status keeps the terminal's record once a restart lets the held tu
     // A failed handoff cancels the restart, and the turn stopped in this fx.
     app.releasing = false;
     RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_200);
-    try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
+    try std.testing.expectEqualStrings(idle, app.program_status_reports.items);
     app.program_status_reports.clearRetainingCapacity();
 
-    app.should_exit = true;
+    // A turn whose answer ends it as fx exits still reports its result.
+    app.program_status.noteTurnStarted();
     RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_300);
+    app.program_status_reports.clearRetainingCapacity();
+    app.should_exit = true;
+    app.program_status.noteTurnFinished(.completed);
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_400);
+    try std.testing.expectEqualStrings(done, app.program_status_reports.items);
+    app.program_status_reports.clearRetainingCapacity();
+    RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_500);
     try std.testing.expectEqualStrings("", app.program_status_reports.items);
 }
