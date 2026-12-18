@@ -27,6 +27,10 @@ JOB_HEADER_LINE = re.compile(r"  [A-Za-z0-9_-]+:(?:[ \t]+(?:#.*)?)?")
 # A whole trigger header line in `on:`: a plain name at two spaces, maybe
 # `{}` (group 2), and maybe a comment after whitespace.
 TRIGGER_HEADER_LINE = re.compile(r"  ([A-Za-z_]+):(?:[ \t]+(\{\}))?(?:[ \t]+(?:#.*)?)?")
+# A job's own `uses:` line that calls a reusable workflow of this repository,
+# with the called file's name (group 1). A comment after whitespace is not
+# part of the name; a `#` glued to it is, as YAML reads it.
+CALLED_WORKFLOW = re.compile(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)(?:[ \t]+(?:#.*)?)?$")
 
 
 def workflow_files(folder: pathlib.Path = WORKFLOWS) -> list[pathlib.Path]:

@@ -13,7 +13,7 @@ import pathlib
 import re
 import unittest
 
-from scripts.tests.workflow_text import header_line, trigger_blocks, workflow_files, workflow_jobs
+from scripts.tests.workflow_text import CALLED_WORKFLOW, header_line, trigger_blocks, workflow_files, workflow_jobs
 
 SETUP_ZIG = "./.github/actions/setup-zig"
 SAVE_ZIG_CACHE = "./.github/actions/save-zig-cache"
@@ -54,9 +54,6 @@ def runs_on_main(workflow: str) -> bool:
     if re.search(r"(?m)^on:", workflow) is None:
         return False
     return not {"push", "schedule", "workflow_run"}.isdisjoint(trigger_blocks(workflow))
-
-
-CALLED_WORKFLOW = re.compile(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)(?:[ \t]+(?:#.*)?)?$")
 
 
 def workflows_main_runs(workflows: dict[str, str]) -> set[str]:

@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 from scripts import fuzz_nightly
-from scripts.tests.imported_helpers import covered, imported_helpers, pull_request_paths, scripts_run_by
+from scripts.tests.imported_helpers import covered, imported_helpers, pull_request_paths, scripts_run_by, workflows_called_by
 from scripts.fuzz_nightly import (
     COVERAGE_HEADER,
     DEFAULT_CHECK_ITERATIONS,
@@ -28,6 +28,7 @@ from scripts.fuzz_nightly import (
     issue_body,
     load_targets,
     main,
+    matrix_groups,
     matrix_names,
     recover_inputs,
     report,
@@ -200,6 +201,37 @@ class RegistryTests(unittest.TestCase):
     def test_unknown_target_is_an_error(self) -> None:
         with self.assertRaises(fuzz_nightly.FuzzNightlyError):
             matrix_names(load_targets(), "no_such_target")
+
+    def test_matrix_groups_are_the_fewest_of_at_most_256_names_in_order(self) -> None:
+        for count, sizes in ((1, [1]), (256, [256]), (257, [129, 128]), (260, [130, 130]), (513, [171, 171, 171])):
+            with self.subTest(count=count):
+                names = [f"t{index}" for index in range(count)]
+                groups = matrix_groups(names)
+                self.assertEqual(sizes, [len(group) for group in groups])
+                self.assertEqual(names, [name for group in groups for name in group])
+        self.assertEqual([], matrix_groups([]))
+
+    def matrix_groups_printed(self, *args: str) -> list[dict]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(0, main(["matrix", *args]))
+        # A GitHub output line: one `name=value` line.
+        self.assertEqual(1, len(out.getvalue().splitlines()))
+        name, _, value = out.getvalue().strip().partition("=")
+        self.assertEqual("matrix", name)
+        return json.loads(value)["include"]
+
+    def test_the_matrix_lists_every_target_in_groups_github_runs(self) -> None:
+        # GitHub refuses a matrix of more than 256 jobs and runs none of
+        # them, as each nightly run did once the registry passed 256 targets.
+        include = self.matrix_groups_printed("--only", "")
+        groups = [json.loads(entry["targets"]) for entry in include]
+        self.assertEqual(list(range(1, len(include) + 1)), [entry["group"] for entry in include])
+        self.assertEqual([], [len(group) for group in groups if len(group) > fuzz_nightly.MAX_MATRIX_JOBS])
+        self.assertEqual(matrix_names(load_targets()), [name for group in groups for name in group])
+
+    def test_the_matrix_for_one_target_is_one_group_of_it(self) -> None:
+        self.assertEqual([{"group": 1, "targets": '["sse_framing"]'}], self.matrix_groups_printed("--only", "sse_framing"))
 
     def test_every_target_names_one_fuzz_test_its_binary_reaches(self) -> None:
         src = fuzz_nightly.REPO_ROOT / "src"
@@ -1104,6 +1136,29 @@ class WorkflowPathTests(unittest.TestCase):
                 runs = scripts_run_by(workflow)
                 self.assertEqual({"scripts/__init__.py", "scripts/fuzz_nightly.py"}, runs)
                 self.assertEqual([], sorted(script for script in runs if not covered(script, pull_request_paths(workflow))))
+
+    def test_each_fuzz_workflow_starts_for_every_workflow_it_calls(self) -> None:
+        # fuzz.yml runs its fuzz jobs in fuzz-targets.yml, one call for each
+        # group of the matrix.
+        for workflow, calls in (("fuzz.yml", {"fuzz-targets.yml"}), ("fuzz-debug-search.yml", set())):
+            with self.subTest(workflow=workflow):
+                self.assertEqual(calls, workflows_called_by(workflow))
+                paths = pull_request_paths(workflow)
+                self.assertEqual([], sorted(name for name in calls if not covered(f".github/workflows/{name}", paths)))
+
+    def test_a_workflow_runs_the_scripts_of_each_workflow_it_calls(self) -> None:
+        files = {
+            "caller.yml": "on:\n  pull_request:\njobs:\n  a:\n    uses: ./.github/workflows/middle.yml # one group\n",
+            "middle.yml": "on:\n  workflow_call:\njobs:\n  b:\n    uses: ./.github/workflows/called.yml\n",
+            "called.yml": "on:\n  workflow_call:\njobs:\n  c:\n    runs-on: x\n    steps:\n      - run: python3 scripts/fuzz_nightly.py\n",
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            for name, text in files.items():
+                pathlib.Path(folder, name).write_text(text, encoding="utf-8")
+            with mock.patch("scripts.tests.imported_helpers.WORKFLOWS", pathlib.Path(folder)):
+                self.assertEqual({"middle.yml", "called.yml"}, workflows_called_by("caller.yml"))
+                self.assertEqual({"scripts/fuzz_nightly.py"}, scripts_run_by("caller.yml"))
+                self.assertEqual(set(), workflows_called_by("called.yml"))
 
     def read_written(self, reader, text: str):
         with tempfile.TemporaryDirectory() as folder:
