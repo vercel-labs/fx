@@ -1337,6 +1337,16 @@ pub fn Runtime(comptime App: type) type {
             return .{ .input_id = input_id, .session_id = session_id };
         }
 
+        /// Withdraws an accepted input from the session log, so the
+        /// session's next open does not restore it.
+        pub fn withdrawAcceptedInput(agent: *AppAgent, input_id: u64) !void {
+            if (comptime !runtime_profile.allows(App, .durable_sessions) or !agents.hasAgentField(App, "session_persistence")) return;
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return;
+            try v2.recordInputWithdrawn(input_id);
+        }
+
         /// Starts the session an instance opens with. In a profile, it starts
         /// with and saves the profile's model and effort, so resuming it
         /// brings them back; `--model`, `--effort`, and `FX_MODEL` shape only

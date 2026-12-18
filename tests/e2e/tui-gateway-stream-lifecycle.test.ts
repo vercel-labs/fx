@@ -15693,6 +15693,50 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
     TIMEOUT * 3,
   );
 
+  for (const ending of ["Esc on a 404", "a provider refusal"] as const) {
+    test.skipIf(!tmuxAvailable())(
+      `${ending} gives a prompt with an image back to the composer as its text`,
+      async () => {
+        let refuse = ending === "a provider refusal";
+        const run = await launchModelRecoveryTui(`image-copy-${refuse ? "refusal" : "esc"}`, {
+          denyAlpha: () => ending === "Esc on a 404",
+          catalogHasAlpha: () => true,
+          vision: true,
+          onRequest: () => {
+            if (!refuse) return undefined;
+            refuse = false;
+            return fakeGatewaySse([
+              { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+              { type: "finish", finishReason: { unified: "error" } },
+            ]);
+          },
+        });
+        try {
+          writeFileSync(join(run.workspace, "pixel.png"), solidPng(4, 4));
+          await run.tmuxSession.sendText("MREC_IMAGE_COPY @pixel.png please");
+          const copy = "MREC_IMAGE_COPY [Image #1] please";
+          if (ending === "Esc on a 404") {
+            await waitForModelRejection(run, ALPHA);
+            await cancelAndExpectPrompt(run, copy);
+          } else {
+            await run.tmuxSession.waitForPane(
+              (pane) =>
+                pane.replace(/\s+/g, " ").includes("The provider refused the request") &&
+                (lastComposerLine(pane)?.includes(copy) ?? false),
+              TIMEOUT,
+            );
+          }
+          // The composer cannot hold the image, so the turn keeps the
+          // prompt with it, and nothing went again on its own.
+          expect(run.sent.map((call) => `${call.status}/${pngsIn(call.body)}`)).toEqual([ending === "Esc on a 404" ? "404/1" : "200/1"]);
+        } finally {
+          await run.cleanup();
+        }
+      },
+      TIMEOUT * 3,
+    );
+  }
+
   test.skipIf(!tmuxAvailable())(
     "a 404 that says the model refuses image input still goes again once without the image",
     async () => {

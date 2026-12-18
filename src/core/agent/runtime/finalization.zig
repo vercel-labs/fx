@@ -99,6 +99,9 @@ pub const TurnFinalizationGuard = struct {
     /// left the turn out of the conversation (`give_back_prompt`), so the
     /// turn ends with nothing saved and no history of it.
     given_back: bool = false,
+    /// A copy of the turn's prompt went to the composer, and the turn kept
+    /// the prompt (`copy_prompt_back`), so no second copy follows.
+    prompt_copied: bool = false,
     /// Shows the Ctrl+O lines of the running step's calls that still wait,
     /// so every line of the turn comes before its end, where a resume shows
     /// them (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved).

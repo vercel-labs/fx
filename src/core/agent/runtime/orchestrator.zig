@@ -953,7 +953,7 @@ const StepCancel = struct {
     ) void {
         if (!request_recovery.endedForSwitch()) return;
         debug_trace.logf("recovery", "provider switch ended the waiting request", .{});
-        _ = self.prompt_return.giveBackUnanswered(self.job.*, self.answeredNothing(stream_ctx));
+        _ = self.prompt_return.giveBack(self.job.*, self.answeredNothing(stream_ctx), .provider_switch);
     }
 
     /// Whether no model answered the turn yet (`nothingAnsweredYet`): no
@@ -1028,8 +1028,8 @@ const StepCancel = struct {
     /// Ends the step as `endWithSteering` does. With `give_back`, a cancel
     /// that no steering joins gives the turn's prompt back to the composer
     /// in place of saving the turn (`PromptReturn`), as Esc does on a
-    /// request no model answered; a prompt that cannot go back keeps the
-    /// turn's save.
+    /// request no model answered; a prompt that cannot go back whole keeps
+    /// the turn's save and goes back as a copy.
     fn endOrGiveBack(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin, steering_allowed: bool, give_back: bool) !CancelledStepEnd {
         runtime_telemetry.traceCancelObserved(self.step_ctx, false);
         // Nothing more comes of the step's calls, so their Ctrl+O lines that
@@ -1041,12 +1041,15 @@ const StepCancel = struct {
         // without the prompt it gave back.
         const given_back = self.prompt_return.finalization.given_back;
         if (steering_allowed and !given_back and try self.joinSteering(partial_assistant)) return .steered;
-        if ((give_back or given_back) and self.prompt_return.giveBackUnanswered(self.job.*, true)) {
+        if ((give_back or given_back) and self.prompt_return.giveBackWhole(self.job.*)) {
             try self.finalization.finish(.interrupted, null, null);
             self.finish_trace.finish("given_back");
             return .interrupted;
         }
         try self.interrupt(partial_assistant, origin);
+        // A prompt that cannot go back whole stays in the saved turn, and a
+        // copy goes to the composer.
+        if (give_back) _ = self.prompt_return.copyBack(self.job.*, .cancel);
         return .interrupted;
     }
 
@@ -9720,7 +9723,8 @@ test "a reason too long for the status line is cut at a whole character, with a 
 /// the host leaves the turn out and keeps the prompt as an unsent input in
 /// one write (`AgentRuntimeDeps.give_back_prompt`), and the next request
 /// holds it only if the person sends it again (`tests/tla/session/GiveBack.tla`
-/// NoDoubleInstruction). A turn whose prompt cannot go back keeps it, as before.
+/// NoDoubleInstruction). A turn whose prompt cannot go back whole, such as
+/// one with images, keeps it and gives back a copy (`copy_prompt_back`).
 const PromptReturn = struct {
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
@@ -9730,11 +9734,37 @@ const PromptReturn = struct {
     persisted: *bool,
     materializing: *bool,
 
-    /// Gives `job`'s prompt back if nothing answered it (`nothingAnsweredYet`).
-    /// Returns whether it went back, now or earlier in the turn.
-    fn giveBackUnanswered(self: PromptReturn, job: QueuedPrompt, answered_nothing: bool) bool {
+    const Outcome = enum { given_back, copied, kept };
+
+    /// The path that ends the turn, which decides whether a prompt that
+    /// cannot go back whole goes back as a copy.
+    const Copy = enum {
+        /// A failure the turn does not recover from. A turn a relaunch
+        /// resumed from its checkpoint keeps its prompt.
+        failure,
+        /// A provider switch ended the request, also of a resumed turn,
+        /// since the person chose to leave its request.
+        provider_switch,
+        /// Esc on a request a model refused. As for `failure`, a turn
+        /// resumed from its checkpoint keeps its prompt.
+        cancel,
+    };
+
+    /// Gives `job`'s prompt back if nothing answered it (`nothingAnsweredYet`):
+    /// whole when it can, or else as a copy, as `copy` allows. Returns what
+    /// went back, now or earlier in the turn.
+    fn giveBack(self: PromptReturn, job: QueuedPrompt, answered_nothing: bool, copy: Copy) Outcome {
+        if (!answered_nothing) return if (self.finalization.given_back) .given_back else .kept;
+        if (self.giveBackWhole(job)) return .given_back;
+        return if (self.copyBack(job, copy)) .copied else .kept;
+    }
+
+    /// Gives `job`'s unanswered prompt back whole, if it can go back
+    /// (`givesPromptBack`). Returns whether it went back, now or earlier in
+    /// the turn.
+    fn giveBackWhole(self: PromptReturn, job: QueuedPrompt) bool {
         if (self.finalization.given_back) return true;
-        if (!answered_nothing or !givesPromptBack(job, self.origin)) return false;
+        if (!givesPromptBack(job, self.origin)) return false;
         const give_back = self.deps.give_back_prompt orelse return false;
         give_back(self.deps.ctx, job.prompt, job.input_id) catch |err| {
             debug_trace.logf("agent", "prompt kept in the turn turn_id={d} prompt_bytes={d} reason=give_back_failed err={s}", .{ self.finalization.turn_id, job.prompt.len, @errorName(err) });
@@ -9744,6 +9774,25 @@ const PromptReturn = struct {
         self.persisted.* = true;
         self.materializing.* = true;
         debug_trace.logf("agent", "prompt given back turn_id={d} prompt_bytes={d}", .{ self.finalization.turn_id, job.prompt.len });
+        return true;
+    }
+
+    /// Puts a copy of the person's prompt in the composer, as fx did before
+    /// prompts went back whole. The text goes without its images.
+    fn copyBack(self: PromptReturn, job: QueuedPrompt, copy: Copy) bool {
+        if (self.finalization.prompt_copied) return true;
+        if (self.origin != .root or job.author != .user) return false;
+        if (copy != .provider_switch and job.resumed.checkpoint != null) return false;
+        const copy_prompt_back = self.deps.copy_prompt_back orelse return false;
+        const text = if (copy == .cancel) job.prompt else std.mem.trim(u8, job.prompt, " \t\r\n");
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return false;
+        const why: worker_runtime.PromptCopy = if (copy == .cancel) .after_cancel else .after_failure;
+        copy_prompt_back(self.deps.ctx, text, why, if (copy == .cancel) null else job.input_id) catch |err| {
+            debug_trace.logf("agent", "prompt copy not given back turn_id={d} prompt_bytes={d} err={s}", .{ self.finalization.turn_id, text.len, @errorName(err) });
+            return false;
+        };
+        self.finalization.prompt_copied = true;
+        debug_trace.logf("agent", "prompt copied back turn_id={d} prompt_bytes={d} images={d}", .{ self.finalization.turn_id, text.len, job.images.len });
         return true;
     }
 };
@@ -13650,7 +13699,7 @@ fn processQueuedPromptLoop(
                     root_model_pick_retry,
                 ) catch |err| switch (err) {
                     error.IdentityChanged, error.FxLoginAccountUnproven => {
-                        const restores_prompt = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
+                        const restores_prompt = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure) != .kept;
                         if (err == error.FxLoginAccountUnproven) try deps.pushTurnFailureNotice(if (restores_prompt)
                             credentials.turn_account_unproven_restored_message
                         else
@@ -14767,7 +14816,7 @@ fn processQueuedPromptLoop(
                         .cause = failure_cause,
                         .diagnostic = failure_diagnostic,
                     });
-                    _ = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
+                    _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
                 }
                 try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
                 try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
@@ -15370,7 +15419,7 @@ fn processQueuedPromptLoop(
                             // before the picker opens, so the picker keeps it
                             // as the draft and the user can send it again on
                             // the new model.
-                            _ = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
+                            _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
                             try deps.push_event(deps.ctx, .open_model_picker);
                             // A subagent has no composer to send from again:
                             // its wait stays open across the picker, and the
@@ -15390,7 +15439,7 @@ fn processQueuedPromptLoop(
                             }
                         },
                         .use_gemini_api_key => {
-                            _ = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
+                            _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
                             try deps.push_event(deps.ctx, .open_google_api_key_picker);
                         },
                         // The request was built for the provider the person
@@ -15398,7 +15447,7 @@ fn processQueuedPromptLoop(
                         // prompt goes back to the composer to send on the new
                         // one (`tests/tla/recovery/Resume.tla` EndFail).
                         .provider_switched => {
-                            _ = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
+                            _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .provider_switch);
                         },
                         .cancelled => {
                             cancelled_model_rejection = model_rejected and step_cancel.answeredNothing(&stream_ctx);
@@ -15811,7 +15860,7 @@ fn processQueuedPromptLoop(
                 });
                 if (attempt_completion.provider_failure_cause == .non_retryable) {
                     try deps.pushTurnFailureNotice(try providerRefusalText(arena, gateway_model, attempt_completion, finish_reason.label()));
-                    _ = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
+                    _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
                     const failed_assistant_source = stream_ctx.interruption_source_or("");
                     if (stop_state.retained_candidate == null and
                         std.mem.trim(u8, failed_assistant_source, " \t\r\n").len > 0)
@@ -15841,7 +15890,7 @@ fn processQueuedPromptLoop(
                             diagnostic,
                         );
                     }
-                    _ = prompt_return.giveBackUnanswered(job, step_cancel.answeredNothing(&stream_ctx));
+                    _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
                 }
 
                 if (finish_reason == .content_filter) {
@@ -20221,10 +20270,10 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
         .persisted = &persisted,
         .materializing = &materializing,
     };
-    try std.testing.expect(!prompt_return.giveBackUnanswered(job, false));
+    try std.testing.expectEqual(PromptReturn.Outcome.kept, prompt_return.giveBack(job, false, .failure));
     try std.testing.expectEqual(@as(usize, 0), capture.given_back_count);
-    try std.testing.expect(prompt_return.giveBackUnanswered(job, true));
-    try std.testing.expect(prompt_return.giveBackUnanswered(job, true));
+    try std.testing.expectEqual(PromptReturn.Outcome.given_back, prompt_return.giveBack(job, true, .failure));
+    try std.testing.expectEqual(PromptReturn.Outcome.given_back, prompt_return.giveBack(job, false, .failure));
     try std.testing.expectEqual(@as(usize, 1), capture.given_back_count);
     try std.testing.expectEqual(@as(?u64, 64), capture.taken_id);
     try std.testing.expect(guard.given_back and persisted and materializing);
@@ -20253,6 +20302,85 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     try std.testing.expectEqual(@as(usize, 1), notice_fake.history_turns.items.len);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.history_turns.items[0].assistant.user.input_id);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.finish_user_input_id);
+}
+
+test "a prompt with images goes back as one copy that the turn keeps, and a model's answer or a subagent's prompt keeps it with no copy" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        given_back_count: usize = 0,
+        copy_count: usize = 0,
+        text: [64]u8 = undefined,
+        text_len: usize = 0,
+        copy: ?worker_runtime.PromptCopy = null,
+        taken_id: ?u64 = null,
+
+        fn giveBack(raw: *anyopaque, _: []const u8, _: ?u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.given_back_count += 1;
+        }
+        fn copyBack(raw: *anyopaque, prompt: []const u8, copy: worker_runtime.PromptCopy, taken: ?u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.copy_count += 1;
+            @memcpy(self.text[0..prompt.len], prompt);
+            self.text_len = prompt.len;
+            self.copy = copy;
+            self.taken_id = taken;
+        }
+    };
+
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    var test_deps = fake.deps();
+    var images = [_]types.ImageAttachment{.{ .path = @constCast("pixel.png"), .media_type = @constCast("image/png") }};
+    const job: QueuedPrompt = .{
+        .author = .user,
+        .turn_id = 12,
+        .input_id = 65,
+        .prompt = @constCast("  look at [Image #1]\n"),
+        .images = &images,
+        .model = @constCast("gateway/model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+
+    const Case = struct { origin: runtime_config.TurnOrigin, answered_nothing: bool, copy: PromptReturn.Copy, outcome: PromptReturn.Outcome, text: []const u8, why: ?worker_runtime.PromptCopy, taken: ?u64 };
+    const cases = [_]Case{
+        .{ .origin = .root, .answered_nothing = true, .copy = .failure, .outcome = .copied, .text = "look at [Image #1]", .why = .after_failure, .taken = 65 },
+        .{ .origin = .root, .answered_nothing = true, .copy = .provider_switch, .outcome = .copied, .text = "look at [Image #1]", .why = .after_failure, .taken = 65 },
+        .{ .origin = .root, .answered_nothing = true, .copy = .cancel, .outcome = .copied, .text = "  look at [Image #1]\n", .why = .after_cancel, .taken = null },
+        .{ .origin = .root, .answered_nothing = false, .copy = .failure, .outcome = .kept, .text = "", .why = null, .taken = null },
+        .{ .origin = .subagent, .answered_nothing = true, .copy = .failure, .outcome = .kept, .text = "", .why = null, .taken = null },
+    };
+    for (cases) |case| {
+        var capture = Capture{};
+        test_deps.ctx = &capture;
+        test_deps.give_back_prompt = Capture.giveBack;
+        test_deps.copy_prompt_back = Capture.copyBack;
+        var guard = TurnFinalizationGuard.init(&test_deps, 12, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+        defer guard.deinit();
+        var persisted = false;
+        var materializing = false;
+        const prompt_return: PromptReturn = .{
+            .deps = &test_deps,
+            .finalization = &guard,
+            .origin = case.origin,
+            .persisted = &persisted,
+            .materializing = &materializing,
+        };
+        try std.testing.expectEqual(case.outcome, prompt_return.giveBack(job, case.answered_nothing, case.copy));
+        // A second failure in the same turn adds no second copy.
+        try std.testing.expectEqual(case.outcome, prompt_return.giveBack(job, case.answered_nothing, case.copy));
+        try std.testing.expectEqual(@as(usize, 0), capture.given_back_count);
+        try std.testing.expectEqual(@as(usize, if (case.why == null) 0 else 1), capture.copy_count);
+        try std.testing.expectEqualStrings(case.text, capture.text[0..capture.text_len]);
+        try std.testing.expectEqual(case.why, capture.copy);
+        try std.testing.expectEqual(case.taken, capture.taken_id);
+        // The turn keeps the prompt: its saves still run.
+        try std.testing.expect(!guard.given_back and !persisted and !materializing);
+    }
 }
 
 test "pushUnsafeNoRetryStatus records request.attempt() on unsafe_assistant_output and unsafe_tool_start" {

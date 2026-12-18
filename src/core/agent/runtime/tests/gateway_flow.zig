@@ -6162,8 +6162,8 @@ test "a provider switch while a resumed request asks before it resends keeps its
     try runFakePrompt(&gateway, &hooks, config, job);
 
     // Nothing goes to the provider the person left, and the turn ends as
-    // failed. The stopped turn it resumed still holds the prompt, so the
-    // prompt stays there and is not copied into the composer as well.
+    // failed. The stopped turn it resumed holds a model's answer to the
+    // prompt, so the prompt stays there and is not copied into the composer.
     try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
     try expectPromptKept(&hooks);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
@@ -14791,9 +14791,25 @@ fn expectPromptRestored(hooks: *FakeAgentRuntimeDeps, job: QueuedPrompt) !void {
     for (hooks.history_turns.items) |turn| try std.testing.expect(turn == .compacted_summary);
 }
 
-/// Fails if any prompt went back to the fake host's composer.
+/// Fails if any prompt, or a copy of one, went back to the fake host's
+/// composer.
 fn expectPromptKept(hooks: *const FakeAgentRuntimeDeps) !void {
-    for (hooks.log.items) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry, "give_back_prompt:"));
+    for (hooks.log.items) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry, "give_back_prompt:"));
+        try std.testing.expect(!std.mem.startsWith(u8, entry, "copy_prompt_back:"));
+    }
+}
+
+/// Fails unless one copy of `job`'s prompt went to the fake host's composer,
+/// for the reason `copy` names, and the prompt never went back whole: the
+/// turn keeps it.
+fn expectPromptCopied(hooks: *const FakeAgentRuntimeDeps, job: QueuedPrompt, copy: worker_runtime.PromptCopy) !void {
+    const text = if (copy == .after_cancel) job.prompt else std.mem.trim(u8, job.prompt, " \t\r\n");
+    var copied_buf: [256]u8 = undefined;
+    const copied = try std.mem.print(&copied_buf, "copy_prompt_back:{s}:{s}", .{ @tagName(copy), text });
+    try std.testing.expect(logIndex(hooks, copied) != null);
+    try std.testing.expectEqual(@as(usize, 1), countLogEntriesWithPrefix(hooks, "copy_prompt_back:"));
+    try std.testing.expectEqual(@as(usize, 0), countLogEntriesWithPrefix(hooks, "give_back_prompt:"));
 }
 
 test "processQueuedPrompt marks definitive 404 model_not_found and restores step-0 prompt on cancel" {
@@ -14846,6 +14862,7 @@ test "Esc on a refused first request keeps the prompt in an interrupted turn whe
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     hooks.give_back_fails = true;
+    hooks.record_restored_prompt = true;
     var fixture = PromptFixture{};
     var continue_flag: std.atomic.Value(bool) = .init(false);
     var config = fixture.config();
@@ -14856,10 +14873,55 @@ test "Esc on a refused first request keeps the prompt in an interrupted turn whe
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
-    // One owner still: the conversation, as before the give-back.
+    // The conversation keeps the prompt, and the composer gets a copy, as
+    // before prompts went back whole.
     try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
     try std.testing.expectEqualStrings(job.prompt, hooks.history_turns.items[0].interrupted.user.text);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+    try expectPromptCopied(&hooks, job, .after_cancel);
+}
+
+test "Esc on a refused first request gives a prompt with images back as a copy and keeps its turn" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const image_path = try writeTestImagePath(alloc, &tmp);
+    defer alloc.free(image_path);
+    const image = try testCapturedImage(alloc, &tmp, image_path, 1);
+    defer types.freeImageAttachment(alloc, image);
+    var images = [_]types.ImageAttachment{image};
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha-provider/model-alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    hooks.default_model_capabilities = .{ .image_input_support = .native, .supports_vision = true, .context_window = 1_000_000 };
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    hooks.continue_on_need_user = config.cancel_flag;
+    var job = fixture.job();
+    job.model = @constCast("alpha-provider/model-alpha");
+    job.prompt = @constCast("look at [Image #1] please");
+    job.images = &images;
+    job.authorized_image_catalog = &images;
+    job.input_id = 42;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // The composer cannot take the image back, so the turn keeps the prompt
+    // with its image, and the composer gets the text.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+    try expectPromptCopied(&hooks, job, .after_cancel);
 }
 
 fn countLogEntriesWithPrefix(hooks: *const FakeAgentRuntimeDeps, prefix: []const u8) usize {
@@ -16016,18 +16078,21 @@ test "processQueuedPrompt ends a turn that gave its prompt back, and a message s
     try expectPromptRestored(&hooks, fixture.job());
 }
 
-test "processQueuedPrompt keeps the prompt in a failed turn when the user switches models and the host cannot take it back" {
+test "processQueuedPrompt keeps the prompt in a failed turn and gives a copy back when the user switches models and the host cannot take it back" {
     var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer hooks.deinit();
     const choices = [_]runtime_deps.OutOfCreditsChoice{.switch_model};
     hooks.out_of_credits_choices = &choices;
     hooks.give_back_fails = true;
+    hooks.record_restored_prompt = true;
 
     try runSavedTurnFailure(&hooks, &.{
         .{ .status = .forbidden, .err_body = out_of_credits_body },
         .{ .content = "MUST_NOT_RUN" },
     }, true);
     try expectOneFailedTurn(&hooks);
+    var fixture = PromptFixture{};
+    try expectPromptCopied(&hooks, fixture.job(), .after_failure);
 }
 
 test "processQueuedPrompt saves the turn as failed when a host that cannot ask ends it on an error" {

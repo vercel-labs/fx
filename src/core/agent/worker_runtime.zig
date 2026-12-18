@@ -961,7 +961,14 @@ pub const GivenBackPrompt = struct {
     /// The session whose log keeps that input. The prompt goes back only to
     /// that session's composer; another session leaves it in the log.
     session_id: ?[]u8 = null,
+    /// Set when the turn kept the prompt too (`AgentRuntimeDeps.copy_prompt_back`):
+    /// the copy goes only to an empty composer, and one after a failure is
+    /// dropped when the person stopped the turn meanwhile.
+    copy: ?PromptCopy = null,
 };
+
+/// Why a turn gave back a copy of its prompt.
+pub const PromptCopy = enum { after_failure, after_cancel };
 
 /// Each event a push adds wakes the app's loop when it sleeps armed
 /// (`loop_wake.zig`), from this one place, so no push can skip the wake.
@@ -8424,6 +8431,7 @@ fn dupeGivenBackPrompt(alloc: std.mem.Allocator, given: GivenBackPrompt) !GivenB
         .text = text,
         .input_id = given.input_id,
         .session_id = if (given.session_id) |id| try alloc.dupe(u8, id) else null,
+        .copy = given.copy,
     };
 }
 

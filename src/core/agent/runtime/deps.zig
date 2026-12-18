@@ -563,6 +563,13 @@ pub const AgentRuntimeDeps = struct {
     /// as it was: the caller then keeps the prompt in the turn. Null: the
     /// host has no composer.
     give_back_prompt: ?*const fn (ctx: *anyopaque, prompt: []const u8, taken: ?u64) anyerror!void = null,
+    /// Puts a copy of the running turn's prompt in the person's composer
+    /// when it is empty, for a prompt that cannot go back whole, such as one
+    /// with images: the turn keeps the prompt too. `taken`, when set, is the
+    /// accepted input the turn took it from; the host withdraws it, so the
+    /// session's next open does not restore it as well. Null: the host has
+    /// no composer.
+    copy_prompt_back: ?*const fn (ctx: *anyopaque, prompt: []const u8, copy: worker_runtime.PromptCopy, taken: ?u64) anyerror!void = null,
     push_command_output_complete: *const fn (ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) anyerror!void,
     push_http_error: *const fn (ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) anyerror!void,
     /// `rejected_token` is the access token the provider just answered 401

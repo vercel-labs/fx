@@ -788,8 +788,9 @@ pub fn Runtime(comptime App: type) type {
                 // A stopped turn's calls still show where they happened.
                 .model_call => .admit,
                 // The session already left the turn out, so the prompt is
-                // the person's alone, also after a cancel.
-                .prompt_given_back => .admit,
+                // the person's alone, also after a cancel. The turn keeps a
+                // copied prompt, so a copy after a failure is dropped.
+                .prompt_given_back => |given| if (given.copy == .after_failure) .drop else .admit,
                 // The check stands for the turns after a stopped one.
                 .launch_effort_settled => .admit,
                 .command_output_complete => |lifecycle_id| if (cancelledCommandCompletionMatches(presenter, lifecycle_id))
@@ -2385,7 +2386,15 @@ pub fn Runtime(comptime App: type) type {
         /// input until the draft file holds it (`holdInput`). A prompt of a
         /// session this agent no longer shows, or one the composer cannot
         /// take, stays in that log, and the session's next open restores it.
+        /// A copy, whose turn keeps the prompt, goes only to an empty
+        /// composer.
         fn putGivenBackPrompt(app: *App, agent: *AppAgent, given: worker_runtime.GivenBackPrompt) !void {
+            if (given.copy != null) {
+                if (!try placeGivenBackPrompt(app, agent, given.text, .when_empty)) {
+                    debug_trace.logf("worker", "event=prompt_copy_skipped reason=not_placed kept_in=turn bytes={d}", .{given.text.len});
+                }
+                return;
+            }
             const Session = app_session_runtime.Runtime(App);
             const has_session = comptime agents.hasAgentField(App, "session_persistence");
             if (comptime has_session) {
@@ -2397,7 +2406,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            if (!try placeGivenBackPrompt(app, agent, given.text)) {
+            if (!try placeGivenBackPrompt(app, agent, given.text, .after_draft)) {
                 if (given.input_id == null) {
                     debug_trace.logf("worker", "event=given_back_prompt_dropped reason=not_placed bytes={d}", .{given.text.len});
                 } else {
@@ -2415,8 +2424,9 @@ pub fn Runtime(comptime App: type) type {
         /// the menus that borrow it close and history browsing gives the
         /// draft back, or in the draft a key entry or another screen set
         /// aside. False, changing nothing, when it does not fit, or a key
-        /// field's line holds the composer and set no draft aside.
-        fn placeGivenBackPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !bool {
+        /// field's line holds the composer and set no draft aside. With
+        /// `.when_empty`, also false when that draft holds input.
+        fn placeGivenBackPrompt(app: *App, agent: *AppAgent, prompt: []const u8, fill: PromptFill) !bool {
             const max_bytes = composerLimit(App);
             // The composer and its menus belong to the agent on screen. A
             // hidden agent's prompt goes to the draft that agent keeps until
@@ -2428,6 +2438,7 @@ pub fn Runtime(comptime App: type) type {
                     return false;
                 };
                 const appended = draft.holdsInput();
+                if (appended and fill == .when_empty) return notPlacedOverDraft(prompt);
                 if (!try draft.appendToDraft(app.alloc, own_draft.separator, prompt, max_bytes)) return false;
                 debug_trace.logf("input", "event=given_back_prompt_kept_with_hidden_agent prompt_bytes={d} appended={}", .{ prompt.len, appended });
                 return true;
@@ -2441,6 +2452,7 @@ pub fn Runtime(comptime App: type) type {
                     // this lands in the plain composer (R4.8). The prompt
                     // waits in that draft, which comes back when it closes.
                     const appended = set_aside.draft.holdsInput();
+                    if (appended and fill == .when_empty) return notPlacedOverDraft(prompt);
                     if (!try set_aside.draft.appendToDraft(app.alloc, own_draft.separator, prompt, max_bytes)) return false;
                     debug_trace.logf("worker", "event=given_back_prompt_kept_with_set_aside_draft prompt_bytes={d} appended={}", .{ prompt.len, appended });
                     return true;
@@ -2461,6 +2473,8 @@ pub fn Runtime(comptime App: type) type {
                 // One fresh edit, so Undo and Down find nothing from before it.
                 try input.textReplacementState().replace(app.alloc, prompt);
                 input.composer_history.resetNavigation(app.alloc);
+            } else if (fill == .when_empty) {
+                return notPlacedOverDraft(prompt);
             } else {
                 const existing_len = input.edit_state.input.items.len;
                 _ = input.edit_state.setCursor(existing_len);
@@ -2473,6 +2487,15 @@ pub fn Runtime(comptime App: type) type {
             syncSkillList(app);
             app.shell.render_requests.request(.footer);
             return true;
+        }
+
+        /// Where `placeGivenBackPrompt` puts a prompt in a draft that holds
+        /// input: after it, or nowhere.
+        const PromptFill = enum { after_draft, when_empty };
+
+        fn notPlacedOverDraft(prompt: []const u8) bool {
+            debug_trace.logf("worker", "event=given_back_prompt_not_placed reason=draft_occupied prompt_bytes={d}", .{prompt.len});
+            return false;
         }
 
         fn composerLimit(comptime T: type) usize {
@@ -7093,6 +7116,42 @@ test "core.app_worker_runtime cancelled drain preserves notification events" {
             &.{},
         ),
     );
+    // A copy whose turn keeps the prompt: the one Esc gives comes in, and
+    // one a failure gave before the person stopped the turn does not.
+    try std.testing.expectEqual(
+        CancelledEventAdmission.admit,
+        Runtime(FakeApp).cancelledEventAdmission(
+            NoopBridge.lifecyclePresenter(&app),
+            .{ .prompt_given_back = .{ .text = @constCast("look at [Image #1]"), .copy = .after_cancel } },
+            &.{},
+        ),
+    );
+    try std.testing.expectEqual(
+        CancelledEventAdmission.drop,
+        Runtime(FakeApp).cancelledEventAdmission(
+            NoopBridge.lifecyclePresenter(&app),
+            .{ .prompt_given_back = .{ .text = @constCast("look at [Image #1]"), .copy = .after_failure } },
+            &.{},
+        ),
+    );
+}
+
+test "core.app_worker_runtime a copy of a prompt goes only to an empty composer and never follows a draft" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "", "my draft" }) |draft| {
+        var app = FakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, draft);
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .prompt_given_back = .{
+            .text = @constCast("look at [Image #1]"),
+            .copy = .after_cancel,
+        } });
+
+        try tickNoop(&app);
+
+        const expected = if (draft.len == 0) "look at [Image #1]" else draft;
+        try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
+    }
 }
 
 test "core.app_worker_runtime a prompt given back by a session the agent no longer shows stays in that session's log" {

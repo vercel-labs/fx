@@ -562,6 +562,7 @@ pub fn Bindings(comptime App: type) type {
                 .push_route_recovery_status = agentPushRouteRecoveryStatus,
                 .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
                 .give_back_prompt = agentGiveBackPrompt,
+                .copy_prompt_back = agentCopyPromptBack,
                 .push_command_output_complete = agentPushCommandOutputComplete,
                 .push_http_error = agentPushHttpError,
                 .refresh_gateway_credential = if (comptime @hasField(App, "auth"))
@@ -1824,6 +1825,19 @@ pub fn Bindings(comptime App: type) type {
                 debug_trace.logf("session", "event=given_back_prompt_left_in_log bytes={d} input={?d} err={s}", .{ prompt.len, kept.input_id, @errorName(err) });
                 if (kept.input_id == null) return err;
             };
+        }
+
+        /// `copy_prompt_back`: the turn keeps its prompt, and a copy goes to
+        /// this agent's composer.
+        fn agentCopyPromptBack(ctx: *anyopaque, prompt: []const u8, copy: worker_runtime.PromptCopy, taken: ?u64) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            // pushEvent copies the payload into the queue's ownership.
+            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .prompt_given_back = .{
+                .text = @constCast(prompt),
+                .copy = copy,
+            } });
+            if (taken) |input_id| try app_session_runtime.Runtime(App).withdrawAcceptedInput(agent, input_id);
         }
 
         fn agentPushCommandOutputComplete(ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) !void {

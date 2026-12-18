@@ -1019,6 +1019,9 @@ pub const FakeAgentRuntimeDeps = struct {
     give_back_fails: bool = false,
     /// The input the last give-back said the turn took its prompt from.
     given_back_input_id: ?u64 = null,
+    /// Each copy of a prompt the runtime puts in the composer while its
+    /// turn keeps the prompt, captured with `capture_restored_prompts`.
+    copied_prompts: std.ArrayList([]u8) = .empty,
     cancel_on_recovery_reservation: ?*std.atomic.Value(bool) = null,
     cancel_on_settled_checkpoint: ?*std.atomic.Value(bool) = null,
     route_recovery_status_error_attempt: ?usize = null,
@@ -1159,6 +1162,7 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.session_notices);
         freeStringList(self.alloc, &self.session_notice_topics);
         freeStringList(self.alloc, &self.restored_prompts);
+        freeStringList(self.alloc, &self.copied_prompts);
         for (self.interactive_notices.items) |notice| types.freeSemanticNotice(self.alloc, notice);
         self.interactive_notices.deinit(self.alloc);
         self.settled_launch_efforts.deinit(self.alloc);
@@ -1272,6 +1276,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 .clear = clearRecoveryCheckpoint,
             } else null,
             .give_back_prompt = if (self.capture_restored_prompts or self.record_restored_prompt or self.give_back_fails) giveBackPrompt else null,
+            .copy_prompt_back = if (self.capture_restored_prompts or self.record_restored_prompt or self.give_back_fails) copyPromptBack else null,
             .confirm_session_writer = confirmSessionWriter,
             .propagate_grant = @This().propagateGrant,
             .push_event = pushEvent,
@@ -1361,6 +1366,15 @@ pub const FakeAgentRuntimeDeps = struct {
         const owned = try self.alloc.dupe(u8, prompt);
         errdefer self.alloc.free(owned);
         try self.restored_prompts.append(self.alloc, owned);
+    }
+
+    fn copyPromptBack(raw: *anyopaque, prompt: []const u8, copy: worker_runtime.PromptCopy, _: ?u64) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.record_restored_prompt) try self.record("copy_prompt_back:{s}:{s}", .{ @tagName(copy), prompt });
+        if (!self.capture_restored_prompts) return;
+        const owned = try self.alloc.dupe(u8, prompt);
+        errdefer self.alloc.free(owned);
+        try self.copied_prompts.append(self.alloc, owned);
     }
 
     fn setRecoveryCheckpoint(
