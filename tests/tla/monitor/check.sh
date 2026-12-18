@@ -74,6 +74,7 @@ MonitorRecovery recovery-mutant-hold-interrupted RunningRestartedOnReopen
 MonitorRecovery recovery-mutant-resume-asks HoldOnlyForDenyOrPlacement
 MonitorRecovery recovery-mutant-unreadable-rewritten UnreadableKeptUntouched
 MonitorRecovery recovery-mutant-restore-unapproved OnlyApprovedRuns
+MonitorRecovery recovery-mutant-unapproved-rewritten UnreadableKeptUntouched
 MonitorRecovery recovery-mutant-legacy-restores LegacyNeverStarts
 MonitorRecovery recovery-mutant-reminder-fires-on-restore RemindersAreQuiet
 MonitorRecovery recovery-mutant-reopen-resumes-off PausedStoppedRemainOff

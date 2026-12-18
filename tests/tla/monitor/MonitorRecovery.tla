@@ -55,6 +55,7 @@ Mutants == {
     "resume_asks",
     "unreadable_rewritten",
     "restore_unapproved",
+    "unapproved_rewritten",
     "legacy_restores",
     "reminder_fires_on_restore",
     "reopen_resumes_off",
@@ -254,9 +255,13 @@ ReconcileReopen ==
             /\ UNCHANGED <<env, inTransit, obs>>
 
          [] ~d.approved /\ d.watch \in {"pending", "active", "held"} /\ Mutant # "restore_unapproved" ->
-            \* No approval: the record stays as it is and nothing starts.
-            /\ live' = reopened("held")
-            /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
+            \* No approval: nothing starts, and the record and its approvals
+            \* stay byte-identical until fx or the person changes something.
+            IF Mutant = "unapproved_rewritten" THEN
+                Hold(reopened("held"))
+            ELSE
+                /\ live' = reopened("held")
+                /\ UNCHANGED <<disk, committed, env, inTransit, obs>>
 
          [] d.watch \in {"paused", "stopped"} ->
             IF Mutant = "reopen_resumes_off" THEN
@@ -638,12 +643,20 @@ OnlyApprovedRuns ==
     [][ ((live.watch # "active" /\ live'.watch = "active") \/ (~live.inFlight /\ live'.inFlight))
         => (disk'.approved \/ live'.sess # "S1") ]_vars
 
-\* A record fx cannot use stays untouched on disk and starts nothing.
+\* A record fx cannot use stays untouched on disk and starts nothing. A
+\* record fx never approved, such as a forged one, starts nothing either, and
+\* a reopen writes neither it nor its approvals.
 UnreadableKeptUntouched ==
-    [][ disk.kind = "unreadable"
-        => /\ disk' = disk
-           /\ live'.watch = "none"
-           /\ obs'.activeRuns = 0 ]_vars
+    [][ /\ (disk.kind = "unreadable"
+            => /\ disk' = disk
+               /\ live'.watch = "none"
+               /\ obs'.activeRuns = 0)
+        /\ ((live.sess = "S1" /\ live.needsReconcile /\ live'.sess = "S1" /\ ~live'.needsReconcile /\
+             disk.kind \in {"stream", "sched", "reminder"} /\ ~disk.approved)
+            => /\ disk' = disk
+               /\ committed' = committed
+               /\ live'.watch # "active"
+               /\ ~live'.inFlight) ]_vars
 
 \* An older record starts nothing, and only a start fx approved replaces it.
 LegacyNeverStarts ==

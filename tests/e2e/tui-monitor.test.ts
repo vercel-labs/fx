@@ -643,28 +643,45 @@ scenario("an older saved record without a version never starts on reopen, stays 
 });
 
 /// A v2 snapshot as a model could write it with a file tool: valid in every
-/// field, but never started by fx.
+/// field, but never started by fx. mon-3 used up its events, so reopen would
+/// drop it from a record fx saved.
 function forgedSnapshot(profile: Profile, id: string, marker: string): string {
   return JSON.stringify({
     schema_version: 2,
     session_id: id,
-    next_id: 3,
+    next_id: 4,
     monitors: [
       { id: "mon-1", kind: "stream", label: "forged", command: `touch '${marker}'; ${QUIET}`, workspace_root: profile.workspace, placement: "local", paused: false, events_emitted: 0 },
       { id: "mon-2", kind: "scheduled_command", label: "forged-sched", command: `touch '${marker}-sched'`, every: "5m", next_run_ms: 1, workspace_root: profile.workspace, placement: "local", paused: false, events_emitted: 0, first_run_done: true },
+      { id: "mon-3", kind: "stream", label: "forged-spent", command: `touch '${marker}-spent'`, workspace_root: profile.workspace, placement: "local", paused: false, events_emitted: 100 },
     ],
   });
 }
 
-for (const mode of ["auto", "full-access"] as const) {
-  scenario(`/284: a monitor snapshot fx never started does not run on reopen in ${mode} mode, and Resume cannot start it`, async (profile) => {
+function approvalsPath(profile: Profile, id: string): string {
+  return join(profile.home, ".fx", "monitors", `${id}.approvals.json`);
+}
+
+/// Approval files that cover nothing: none at all, one with a digest of no
+/// entry, and one cut off mid-write.
+const FORGED_APPROVALS: Record<string, ((id: string) => string) | null> = {
+  "no approvals file": null,
+  "a wrong approval": (id) => JSON.stringify({ schema_version: 1, session_id: id, approved: ["0".repeat(64)] }),
+  "a truncated approvals file": (id) => `{"schema_version":1,"session_id":"${id}","appro`,
+};
+
+for (const mode of ["auto", "full-access"] as const) for (const [variant, approvals] of Object.entries(FORGED_APPROVALS)) {
+  scenario(`/284: a monitor snapshot fx never started, with ${variant}, does not run on reopen in ${mode} mode, Resume cannot start it, and both files stay byte-identical`, async (profile) => {
     const shell = await profile.launch({ env: TRACED });
     await shell.prompt("Forge session.", "FORGE_OK");
     const id = shell.current()!;
     await shell.quit();
     mkdirSync(join(profile.home, ".fx", "monitors"), { recursive: true });
     const marker = join(profile.workspace, "forged-ran");
-    writeFileSync(recordPath(profile, id), forgedSnapshot(profile, id, marker));
+    const recordText = forgedSnapshot(profile, id, marker);
+    writeFileSync(recordPath(profile, id), recordText);
+    const approvalsText = approvals ? approvals(id) : null;
+    if (approvalsText !== null) writeFileSync(approvalsPath(profile, id), approvalsText);
 
     const requests = profile.gateway.requests.length;
     const reviews = profile.gateway.classifierRequests.length;
@@ -690,8 +707,53 @@ for (const mode of ["auto", "full-access"] as const) {
     await second.quit();
     expect(existsSync(marker)).toBe(false);
     expect(existsSync(`${marker}-sched`)).toBe(false);
+    expect(existsSync(`${marker}-spent`)).toBe(false);
+    // A reopen that finds nothing approved writes neither file.
+    expect(readFileSync(recordPath(profile, id), "utf8")).toBe(recordText);
+    if (approvalsText === null) expect(existsSync(approvalsPath(profile, id))).toBe(false);
+    else expect(readFileSync(approvalsPath(profile, id), "utf8")).toBe(approvalsText);
   });
 }
+
+scenario("/284: once the agent starts a monitor in a session with a forged snapshot, fx replaces both files and the next reopen restarts only that monitor", async (profile) => {
+  const shell = await profile.launch({ env: TRACED });
+  await shell.prompt("Forge session.", "FORGE_OK");
+  const id = shell.current()!;
+  await shell.quit();
+  mkdirSync(join(profile.home, ".fx", "monitors"), { recursive: true });
+  const marker = join(profile.workspace, "forged-ran");
+  const recordText = forgedSnapshot(profile, id, marker);
+  writeFileSync(recordPath(profile, id), recordText);
+  const garbage = `{"schema_version":1,"session_id":"${id}","appro`;
+  writeFileSync(approvalsPath(profile, id), garbage);
+
+  const env = { ...TRACED, FX_PERMISSION_MODE: "full-access" };
+  const second = await profile.launch({ args: ["-r", id], env });
+  await second.session.waitForText("paused 2 saved monitors", 30_000);
+  profile.script("Start a real one.", [
+    () => fakeGatewayToolCall("r1", "monitor", { action: "start", command: QUIET, label: "real" }),
+    () => fakeGatewayFinalText("REAL_STARTED"),
+  ]);
+  await second.session.sendText("Start a real one.");
+  await second.session.waitForReplyAndTurnEnd("REAL_STARTED", 30_000);
+  expect(monitorTrace(profile, "event=start id=mon-4")).toHaveLength(1);
+  await second.quit();
+  const saved = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
+  expect(saved.monitors.map((m: { id: string }) => m.id)).toEqual(["mon-1", "mon-2", "mon-4"]);
+  const ledger = JSON.parse(readFileSync(approvalsPath(profile, id), "utf8"));
+  expect(ledger.approved).toHaveLength(1);
+
+  const requests = profile.gateway.requests.length;
+  const third = await profile.launch({ args: ["-r", id], env });
+  await waitFor(() => monitorTrace(profile, "event=restored id=mon-4 kind=stream").length === 1, "the real watch to restart", 30_000);
+  await third.session.waitForText("paused 2 saved monitors", 30_000);
+  expect(monitorTrace(profile, "event=restore_paused id=mon-1 reason=unapproved")).toHaveLength(2);
+  expect(monitorTrace(profile, "event=restore_paused id=mon-2 reason=unapproved")).toHaveLength(2);
+  expect(profile.gateway.requests.length).toBe(requests);
+  await third.quit();
+  expect(existsSync(marker)).toBe(false);
+  expect(existsSync(`${marker}-sched`)).toBe(false);
+});
 
 scenario("a monitor started right before quit (under 1 second) is flushed into the v2 snapshot and restored on fx -r", async (profile) => {
   profile.script("Watch fast start.", [

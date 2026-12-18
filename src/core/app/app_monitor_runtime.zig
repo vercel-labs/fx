@@ -170,7 +170,9 @@ pub fn Runtime(comptime App: type) type {
                 var config: ?monitor.RunConfigInput = null;
                 const hold: ?saved.PauseKind = switch (plan) {
                     .skip_exhausted, .skip_invalid => {
-                        self.changed = true;
+                        // Only fx's own record is fx's to rewrite: a reopen
+                        // leaves an entry fx never approved as it is on disk.
+                        if (approved) self.changed = true;
                         debug_trace.logf("monitor", "event=restore_skipped id={s} reason={s}", .{ monitor.traceId(entry.id), @tagName(plan) });
                         return;
                     },
@@ -188,7 +190,11 @@ pub fn Runtime(comptime App: type) type {
                     const reason = if (why == .already_paused) entry.pause_reason orelse "paused" else saved.defaultPauseReason(why);
                     try registry.restoreEntry(entry, null, reason);
                     if (approved) registry.markApproved(entry.id);
-                    if (!entry.paused) self.changed = true;
+                    // A hold for lack of approval changes nothing on disk, so
+                    // a reopen that finds nothing approved writes neither the
+                    // record nor its approvals; the next change fx or the
+                    // person makes replaces both.
+                    if (!entry.paused and why != .unapproved) self.changed = true;
                     self.notePause(reason);
                     debug_trace.logf("monitor", "event=restore_paused id={s} reason={s}", .{ monitor.traceId(entry.id), @tagName(why) });
                 } else if (entry.kind == .stream) {
