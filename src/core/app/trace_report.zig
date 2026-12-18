@@ -146,11 +146,11 @@
 //!   chat, at most 16; `capacity`; and `overwritten_before`, the stop keys
 //!   since fx started, in any chat, that the ring no longer holds. A stop
 //!   key is a Ctrl+C or Esc in the composer that stops the work the screen
-//!   shows (`InterruptRuntime.cancelActiveOperation`). Esc on an approval
-//!   or question prompt, a wait card's cancel, an Esc that drops a `/compact`
-//!   that waits for the next message, a Ctrl+C that withdraws a prompt
-//!   before its turn shows, and stops that no key makes are not stop keys and
-//!   have no record. Then a `key_stop` per kept
+//!   shows (`InterruptRuntime.cancelActiveOperation`). Only stop keys are
+//!   recorded. Any other stop has no record, whatever made it, such as a key
+//!   on a prompt or a wait card, an Esc that drops a waiting `/compact`, a
+//!   Ctrl+C that withdraws a prompt before its turn shows, or a stop that no
+//!   key makes. Then a `key_stop` per kept
 //!   one, oldest first: `at`, `sequence`, `key` (`ctrl_c`, `esc_esc`, or
 //!   `esc`, the one Esc that ends a failed request that waits for the
 //!   person), `esc_gap_ms` (`esc_esc` only: the time between the two

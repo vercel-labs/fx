@@ -2,8 +2,8 @@
 //! composer while fx worked, for the user-initiated /trace report: which key,
 //! what it stopped, and whose turn. A turn a key stopped ends like any other
 //! cancelled turn in the network and tool records, so these name the key.
-//! Prompts and wait cards stop turns without a record here. They hold no key
-//! bytes and no typed text.
+//! Any other stop, such as a key on a prompt or a wait card, has no record
+//! here. They hold no key bytes and no typed text.
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 
