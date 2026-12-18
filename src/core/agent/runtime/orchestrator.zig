@@ -9787,7 +9787,7 @@ const PromptReturn = struct {
 /// and a turn a relaunch resumed continues one an earlier run started, so
 /// both keep their prompt.
 fn givesPromptBack(job: QueuedPrompt, origin: runtime_config.TurnOrigin) bool {
-    if (origin != .root or job.author != .user or job.delivery != .ordinary) return false;
+    if (origin != .root or job.author != .user or job.continues_work) return false;
     if (job.images.len > 0) return false;
     if (job.resumed.checkpoint != null or job.resumed.request != null or job.resumed.stop != null) return false;
     return std.mem.trim(u8, job.prompt, " \t\r\n").len > 0;
