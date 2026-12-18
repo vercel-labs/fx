@@ -13704,7 +13704,9 @@ test "a repeated short command label never adds a child while its arguments arri
             } });
             _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = second, .text = "● Writing a command" } });
             try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
-            try std.testing.expectEqual(row, try findRowContaining(&h, "Writing a command"));
+            // Until its command comes, the call has no row, and the row it
+            // will wait on keeps what it says.
+            try std.testing.expectEqual(row, try findRowContaining(&h, if (input == null) "├ Ran python3" else "Writing a command"));
             try std.testing.expectEqual(row + 1, try findRowContaining(&h, "└ Read fixed-point fixture"));
         }
         try expectGridContains(&h, "Writing a command: python3");

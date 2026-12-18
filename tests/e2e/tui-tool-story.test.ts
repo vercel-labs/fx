@@ -29,6 +29,8 @@ import {
   TmuxSession,
   tmuxAvailable,
   shellQuote,
+  RUNNING_ROW,
+  toolRowLines,
 } from "./tmux-helpers";
 import { replayGrids } from "./info-panel";
 import { createHeldSseStream, gatewayStreamedCall, sseData } from "./fixtures/tool-stream-parity";
@@ -3874,9 +3876,11 @@ for (const mode of ["streamed-start", "complete-call-only"] as const) {
       await streamReady;
 
       // 1st header: pending write before finish, never claiming execution or writing early.
+      // Before its path arrives the write has no row and nothing counts it.
       if (mode === "streamed-start") {
-        const oneBare = await session.waitForText("● Writing a file", TIMEOUT);
-        expect(oneBare).toContain("Checking files now.");
+        const oneBare = await session.waitForSteadyPane((pane) => pane.includes("Checking files now.") && RUNNING_ROW.test(pane), TIMEOUT);
+        expect(toolRowLines(oneBare)).toEqual([]);
+        expect(oneBare).not.toContain("Writing");
         expect(oneBare).not.toContain("Saving");
         expect(oneBare).not.toContain("Wrote");
         expect(existsSync(outPath)).toBe(false);
@@ -3897,17 +3901,14 @@ for (const mode of ["streamed-start", "complete-call-only"] as const) {
       expect(oneNamed).not.toContain("hello");
       expect(existsSync(outPath)).toBe(false);
 
-      // 2nd header: pending read arrives while finish is still held.
+      // 2nd header: pending read arrives while finish is still held. Until
+      // its path arrives it has no row and the header does not count it.
       if (mode === "streamed-start") {
         sendEvent!({ type: "tool-input-start", id: "r1", toolName: "read_file" });
-        const twoHeld = await session.waitForPane(
-          (pane) =>
-            pane.includes("● Preparing 2 tool calls") &&
-            pane.includes("├ Writing out.txt") &&
-            pane.includes("└ Preparing to read"),
-          TIMEOUT,
-        );
+        const twoHeld = await session.waitForSteadyPane((pane) => pane.includes("● Writing out.txt"), TIMEOUT);
+        expect(toolRowLines(twoHeld)).toEqual(["● Writing out.txt"]);
         expect(twoHeld).toContain("Checking files now.");
+        expect(twoHeld).not.toContain("Preparing");
         expect(twoHeld).not.toContain("Read a file");
         sendEvent!({ type: "tool-input-delta", id: "r1", delta: '{"path":"README.md"}' });
         sendEvent!({ type: "tool-input-end", id: "r1" });
@@ -3923,18 +3924,14 @@ for (const mode of ["streamed-start", "complete-call-only"] as const) {
       expect(twoNamed).toContain("Checking files now.");
       expect(existsSync(outPath)).toBe(false);
 
-      // 3rd header: pending search arrives while finish is still held.
+      // 3rd header: pending search arrives while finish is still held. Until
+      // its pattern arrives it has no row and the header does not count it.
       if (mode === "streamed-start") {
         sendEvent!({ type: "tool-input-start", id: "g1", toolName: "grep_files" });
-        const threeHeld = await session.waitForPane(
-          (pane) =>
-            pane.includes("● Preparing 3 tool calls") &&
-            pane.includes("├ Writing out.txt") &&
-            pane.includes("├ Preparing to read README.md") &&
-            pane.includes("└ Preparing to search"),
-          TIMEOUT,
-        );
+        const threeHeld = await session.waitForSteadyPane((pane) => pane.includes("└ Preparing to read README.md"), TIMEOUT);
+        expect(toolRowLines(threeHeld)).toEqual(["● Preparing 2 tool calls", "├ Writing out.txt", "└ Preparing to read README.md"]);
         expect(threeHeld).toContain("Checking files now.");
+        expect(threeHeld).not.toContain("Preparing to search");
         expect(threeHeld).not.toContain("Searched");
         sendEvent!({ type: "tool-input-delta", id: "g1", delta: '{"pattern":"alpha"}' });
         sendEvent!({ type: "tool-input-end", id: "g1" });
@@ -4012,8 +4009,10 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForText(before, TIMEOUT);
       const composer = findFooterBlocks(await session.capturePaneGrid()).at(-1)!.input;
       stream.sendRaw(sseData({ type: "tool-input-start", id: "second", toolName: "edit_file" }));
-      const bare = await session.waitForText(/Writing an edit|Pending edit/, TIMEOUT);
-      expect(rows(paneLines(bare))).toHaveLength(1);
+      // Before its path arrives the edit adds nothing, and the file's row stays as it was.
+      const bare = await session.waitForSteadyPane((pane) => pane.includes(before), TIMEOUT);
+      expect(rows(paneLines(bare))).toEqual([before]);
+      expect(bare).not.toMatch(/Writing an edit|Pending edit/);
       stream.sendRaw(sseData({ type: "tool-input-delta", id: "second", delta: `{"path":"${path}",` }));
       const held = await session.waitForText(writing, TIMEOUT);
       expect(rows(paneLines(held))).toEqual([writing]);
@@ -4039,6 +4038,7 @@ test.skipIf(!tmuxAvailable())(
       for (const frame of frames.slice(start, end)) {
         expect(rows(frame)).toHaveLength(1);
         expect(rows(frame)[0]).not.toMatch(/Pending|…$|\.\.\.$/);
+        expect(rows(frame)[0]).toContain("main.ts");
         expect(findFooterBlocks(frame).at(-1)?.input).toBe(composer);
       }
     } finally {
@@ -4164,8 +4164,10 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("Read both files and search.");
     await streamReady;
 
-    const twoBare = await session.waitForText("● Preparing to read · 2 calls", TIMEOUT);
-    expect(paneLines(twoBare).filter((line) => /^[●├└] /.test(line))).toEqual(["● Preparing to read · 2 calls"]);
+    // Before their paths arrive the reads have no row, and nothing counts them.
+    const twoBare = await session.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT);
+    expect(toolRowLines(twoBare)).toEqual([]);
+    expect(twoBare).not.toContain("Preparing");
 
     // A repeated start for read_1 updates in place without adding a duplicate row,
     // and a streamed search target carrying a C1 control byte is rendered as escaped text.
@@ -4209,6 +4211,7 @@ test.skipIf(!tmuxAvailable())(
     const encoder = new TextEncoder();
     const afterOutcome = "PENDING_OUTCOMES_DONE";
     let holdTimer: ReturnType<typeof setInterval> | undefined;
+    let sendHeld: ((event: object) => void) | undefined;
     let openedCancel = () => {};
     const cancelReady = new Promise<void>((resolve) => (openedCancel = resolve));
 
@@ -4241,6 +4244,7 @@ test.skipIf(!tmuxAvailable())(
             start(controller) {
               const send = (event: object) =>
                 controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+              sendHeld = send;
               send({ type: "text-delta", id: "p2", delta: "Preparing actions.\n" });
               send({ type: "text-end", id: "p2" });
               send({ type: "tool-input-start", id: "cmd_1", toolName: "shell" });
@@ -4278,15 +4282,32 @@ test.skipIf(!tmuxAvailable())(
     // Turn 2: pending command, toolbox, and question appear before finish, then cancel cleanly on Esc.
     await session.sendText("Prepare command, toolbox, and question.");
     await cancelReady;
+    // The turn's own rows, below its text.
+    const turnRows = (pane: string) => toolRowLines(pane.slice(pane.lastIndexOf("Preparing actions.")));
+    // Before their arguments arrive the command and the toolbox call have no
+    // row and nothing counts them. A question keeps its own pending row.
+    const bare = await session.waitForSteadyPane((pane) => pane.includes("Preparing actions.") && RUNNING_ROW.test(pane), TIMEOUT);
+    expect(turnRows(bare)).toEqual(["● Writing a question"]);
+    expect(bare).not.toContain("Writing a command");
+    expect(bare).not.toContain("Preparing a tool call");
+    expect(bare).not.toContain("Ran ");
+    for (const [id, toolName, input] of [
+      ["cmd_1", "shell", { action: "run", command: "printf PREPARED_ONLY" }],
+      ["tb_1", "toolbox", { search: "release notes" }],
+    ] as const) {
+      sendHeld!({ type: "tool-input-delta", id, delta: JSON.stringify(input) });
+      sendHeld!({ type: "tool-input-end", id });
+      sendHeld!({ type: "tool-call", toolCallId: id, toolName, input });
+    }
     const held = await session.waitForPane(
-      (pane) =>
-        pane.includes("Writing a command") &&
-        pane.includes("Preparing a tool call") &&
-        pane.includes("Writing a question"),
+      (pane) => turnRows(pane).some((row) => row.includes("Writing a command: printf")) &&
+        turnRows(pane).some((row) => row.includes("release notes")),
       TIMEOUT,
     );
     expect(held).toContain("Preparing actions.");
+    expect(held).toContain("Writing a question");
     expect(held).not.toContain("Ran ");
+    expect(held).not.toContain("PREPARED_ONLY");
 
     await session.sendInterruptEscapePair(TIMEOUT);
     await session.waitForStableComposer(TIMEOUT);
@@ -4460,11 +4481,10 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("Check sessions safely.");
     await streamReady;
 
-    // While partial JSON is held before finish, the pending row shows only bare Writing a command.
-    const partialHeld = await session.waitForPane(
-      (pane) => pane.includes("● Writing a command"),
-      TIMEOUT,
-    );
+    // While partial JSON is held before finish, the command has no row at all.
+    const partialHeld = await session.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT);
+    expect(toolRowLines(partialHeld)).toEqual([]);
+    expect(partialHeld).not.toContain("Writing a command");
     expect(partialHeld).not.toContain("Chief");
     expect(partialHeld).not.toContain(secret);
     expect(partialHeld).not.toContain("API_KEY");
@@ -4506,6 +4526,7 @@ test.skipIf(!tmuxAvailable())(
       .map((line) => line.replace(/^\|/, "").replace(/\|$/, "").trimEnd())
       .filter((line) => /^(●|├|└) /.test(line));
     expect(frameRows.some((row) => row.includes("Writing a command: grep"))).toBe(true);
+    expect(frameRows.filter((row) => row === "● Writing a command")).toEqual([]);
     expect(frameRows.filter((row) => row.includes("Chief Of Staff"))).toEqual([]);
     expect(frameRows.filter((row) => row.includes("Chief"))).toEqual([]);
     expect(frameRows.filter((row) => row.includes(secret))).toEqual([]);
@@ -5044,4 +5065,82 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TIMEOUT * 7,
+);
+
+// Skill reads stream in before and after a command, after a plan long enough
+// that fx paints between the events of each call.
+test.skipIf(!tmuxAvailable())(
+  "skill reads streamed around a command keep one blank line above the activity in a long transcript",
+  async () => {
+    const root = createStoryRoot();
+    roots.push(root);
+    for (const name of ["factory", "how-to-work", "map-first", "profile", "ste-english"]) {
+      const directory = join(root.home, ".fx", "skills", name);
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, "SKILL.md"), `---\nname: ${name}\ndescription: Story skill\n---\n${name} body\n`);
+    }
+    const held = createHeldSseStream();
+    const gateway = startStoryGateway([
+      { at: 0, response: () => held.response },
+      { at: 7, text: "Read the plan." },
+    ]);
+    gateways.push(gateway);
+    const tape = join(root.root, "live.fxtape");
+    const session = await TmuxSession.create({
+      cwd: root.workspace,
+      env: { ...storyEnv(root, gateway), FX_RECORD: tape },
+      width: 155,
+      height: 24,
+    });
+    sessions.push(session);
+    await session.waitForComposer();
+    await session.sendText("plan the release");
+    const plan = Array.from({ length: 2499 }, (_, i) => `Plan line ${i + 1} of a long plan that keeps every update of the transcript slow.`);
+    held.sendRaw(sseData({ type: "text-delta", id: "intro", delta: `${plan.join("\n")}\nPlan line 2500.` }));
+    await session.waitForText("Plan line 2500.", TIMEOUT);
+    const calls = [
+      { id: "c_read", name: "read_file", args: { path: "desktop/src/main.ts" } },
+      ...["factory", "how-to-work", "map-first"].map((name) => ({ id: `c_${name}`, name: "toolbox", args: { open: name } })),
+      { id: "c_shell", name: "shell", args: { action: "run", command: "sleep 2; echo slept" } },
+      ...["profile", "ste-english"].map((name) => ({ id: `c_${name}`, name: "toolbox", args: { open: name } })),
+    ];
+    // A model writes each call's arguments a few characters at a time.
+    for (const call of calls) {
+      const json = JSON.stringify(call.args);
+      held.sendRaw(sseData({ type: "tool-input-start", id: call.id, toolName: call.name }));
+      await Bun.sleep(20);
+      for (let at = 0; at < json.length; at += 4) {
+        held.sendRaw(sseData({ type: "tool-input-delta", id: call.id, delta: json.slice(at, at + 4) }));
+        await Bun.sleep(40);
+      }
+      held.sendRaw(sseData({ type: "tool-input-end", id: call.id }));
+      held.sendRaw(sseData({ type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.args }));
+      await Bun.sleep(40);
+    }
+    held.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
+    held.close();
+    await session.waitForReplyAndTurnEnd("Read the plan.", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(10_000)).toBe(true);
+    // A row that shows and then folds into the skill row scrolls the screen
+    // once and leaves a second blank line above the activity line.
+    const frames = [...replayGrids(FX_BIN, tape, join(root.root, "replay")).values()];
+    const gaps: string[] = [];
+    let checked = 0;
+    for (const [index, frame] of frames.entries()) {
+      const activity = frame.findIndex((line) => /^. ?(Working|Running) \(\d+s\)/.test(line));
+      if (activity < 0) continue;
+      checked += 1;
+      const last = frame.slice(0, activity).findLastIndex((line) => line.trim() !== "");
+      if (activity - last - 1 !== 1) gaps.push(`frame ${index}:\n${frame.slice(Math.max(0, last - 6), activity + 1).join("\n")}`);
+      const tree = treeRows(frame.slice(0, activity));
+      const skillRow = tree.findIndex((line) => line.includes("skill"));
+      if (skillRow >= 0 && tree.slice(skillRow).some((line) => line.includes("Preparing a tool call"))) gaps.push(`frame ${index} folds a row:\n${tree.join("\n")}`);
+    }
+    expect(checked).toBeGreaterThan(0);
+    expect(gaps).toEqual([]);
+    expect(frames.some((frame) => frame.some((line) => line.trimEnd() === "├ Read skills factory, how-to-work, map-first, profile, ste-english"))).toBe(true);
+  },
+  TIMEOUT * 2,
 );

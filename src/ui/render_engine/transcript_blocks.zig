@@ -146,6 +146,11 @@ pub const ToolDetailRecord = struct {
     cancelled_summary: ?[]u8 = null,
     stopped_question: bool = false,
     toolbox_entry: ?types.ToolboxEntryKind = null,
+    /// What a streaming call's arguments name so far, as core sent it with
+    /// the call (`ToolLifecycleEvent.provisional.target`). The compact rows
+    /// place a call that is still streaming by it. Null for a call core has
+    /// named nothing for, and for a restored row.
+    live_target: ?[]u8 = null,
     invalid_field_count: u16 = 0,
 
     pub fn isCapturedCommand(self: ToolDetailRecord) bool {
@@ -174,6 +179,7 @@ pub const ToolDetailRecord = struct {
         if (self.failure_reason) |value| alloc.free(value);
         if (self.command_session_id) |value| alloc.free(value);
         if (self.cancelled_summary) |value| alloc.free(value);
+        if (self.live_target) |value| alloc.free(value);
         self.* = undefined;
     }
 };

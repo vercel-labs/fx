@@ -8464,6 +8464,8 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (arguments_json) |value| alloc.free(value);
             const cancelled_summary = if (started.cancelled_summary) |value| try alloc.dupe(u8, value) else null;
             errdefer if (cancelled_summary) |value| alloc.free(value);
+            const target = if (started.target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (target) |value| alloc.free(value);
             break :blk .{ .provisional = .{
                 .id = .{ .turn_id = started.id.turn_id, .step_id = started.id.step_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -8474,6 +8476,8 @@ pub fn dupeToolLifecycleEvent(
                 .provider_executed = started.provider_executed,
                 .step_order = started.step_order,
                 .cancelled_summary = cancelled_summary,
+                .target = target,
+                .toolbox_entry = started.toolbox_entry,
             } };
         },
         .authoritative_started => |started| blk: {
@@ -8585,6 +8589,7 @@ pub fn freeToolLifecycleEvent(
             if (started.tool_name) |name| alloc.free(@constCast(name));
             if (started.arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
             if (started.cancelled_summary) |summary| alloc.free(@constCast(summary));
+            if (started.target) |target| alloc.free(@constCast(target));
             freeMcpToolName(alloc, started.mcp_tool);
         },
         .authoritative_started => |started| {
