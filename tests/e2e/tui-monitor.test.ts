@@ -719,7 +719,7 @@ const FORGED_APPROVALS: Record<string, ((id: string) => string) | null> = {
 };
 
 for (const mode of ["auto", "full-access"] as const) for (const [variant, approvals] of Object.entries(FORGED_APPROVALS)) {
-  scenario(`/284: a monitor snapshot fx never started, with ${variant}, does not run on reopen in ${mode} mode, Resume cannot start it, and both files stay byte-identical`, async (profile) => {
+  scenario(`/284: a monitor snapshot fx never started, with ${variant}, does not run on reopen in ${mode} mode, and both files stay byte-identical`, async (profile) => {
     const shell = await profile.launch({ env: TRACED });
     await shell.prompt("Forge session.", "FORGE_OK");
     const id = shell.current()!;
@@ -738,18 +738,6 @@ for (const mode of ["auto", "full-access"] as const) for (const [variant, approv
     expect(monitorTrace(profile, "event=restore_paused id=mon-1 reason=unapproved")).toHaveLength(1);
     expect(monitorTrace(profile, "event=restored")).toHaveLength(0);
     await second.session.waitForText("paused 2 saved monitors", 30_000);
-
-    // Resume is a person's control, but it cannot start what fx never approved.
-    await second.session.sendText("/monitor");
-    await second.session.waitForText("Monitors 2", 30_000);
-    await second.session.sendKeys("Enter");
-    await second.session.waitForText("Resume monitor", 15_000);
-    await second.session.sendKeys("Enter");
-    await second.session.waitForText("ask the agent to start it again", 15_000);
-    expect(monitorTrace(profile, "event=resume id=")).toHaveLength(0);
-    await second.session.sendKeys("Escape");
-    await second.session.sendKeys("Escape");
-
     expect(profile.gateway.requests.length).toBe(requests);
     expect(profile.gateway.classifierRequests.length).toBe(reviews);
     await second.quit();
@@ -762,6 +750,88 @@ for (const mode of ["auto", "full-access"] as const) for (const [variant, approv
     else expect(readFileSync(approvalsPath(profile, id), "utf8")).toBe(approvalsText);
   });
 }
+
+/// Starts one watch through the agent and quits, then deletes the approvals
+/// fx saved, as a record that an older fx wrote looks: a running monitor fx
+/// holds no approval for.
+async function oldBuildWatch(profile: Profile, label: string): Promise<{ id: string; pid: number }> {
+  profile.script("Watch the quiet job.", [
+    () => fakeGatewayToolCall("o1", "monitor", { action: "start", command: QUIET, label }),
+    () => fakeGatewayFinalText("OLD_STARTED"),
+  ]);
+  const first = await profile.launch({ env: TRACED });
+  await first.session.sendText("Watch the quiet job.");
+  await first.session.waitForReplyAndTurnEnd("OLD_STARTED", 30_000);
+  const id = first.current()!;
+  const pid = await pidOf(profile);
+  await first.quit();
+  expect(processAlive(pid)).toBe(false);
+  rmSync(approvalsPath(profile, id));
+  return { id, pid };
+}
+
+scenario("a person's Resume of a monitor fx holds no approval for runs it, and the next reopen restarts it with no model call", async (profile) => {
+  const { id, pid } = await oldBuildWatch(profile, "quiet");
+  const requests = profile.gateway.requests.length;
+  const env = { ...TRACED, FX_PERMISSION_MODE: "auto" };
+  const second = await profile.launch({ args: ["-r", id], env });
+  await second.session.waitForText("paused 1 saved monitor", 30_000);
+  expect(monitorTrace(profile, "event=restore_paused id=mon-1 reason=unapproved")).toHaveLength(1);
+
+  await second.session.sendText("/monitor");
+  await second.session.waitForText("Monitors 1", 30_000);
+  await second.session.sendKeys("Enter");
+  await second.session.waitForText("Resume monitor", 15_000);
+  await second.session.sendKeys("Enter");
+  await second.session.waitForText("Monitor mon-1 resumed.", 15_000);
+  expect(monitorTrace(profile, "event=approved id=mon-1 reason=person_resume")).toHaveLength(1);
+  const resumedPid = await pidOf(profile, pid);
+  expect(processAlive(resumedPid)).toBe(true);
+  await second.session.sendKeys("Escape");
+  await second.session.sendKeys("Escape");
+  await second.quit();
+  expect(processAlive(resumedPid)).toBe(false);
+  expect(JSON.parse(readFileSync(approvalsPath(profile, id), "utf8")).approved).toHaveLength(1);
+
+  const third = await profile.launch({ args: ["-r", id], env });
+  await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=stream").length === 1, "the approved watch to restart", 30_000);
+  await third.session.waitForText("restored 1 saved monitor", 30_000);
+  expect(monitorTrace(profile, "event=restore_paused")).toHaveLength(1);
+  const restartedPid = await pidOf(profile, resumedPid);
+  expect(processAlive(restartedPid)).toBe(true);
+  expect(profile.gateway.requests.length).toBe(requests);
+  await third.quit();
+  expect(processAlive(restartedPid)).toBe(false);
+});
+
+scenario("the agent starting the same command under a new label replaces the held copy fx holds no approval for, so reopen pauses nothing", async (profile) => {
+  const { id, pid } = await oldBuildWatch(profile, "old-label");
+  const env = { ...TRACED, FX_PERMISSION_MODE: "full-access" };
+  const second = await profile.launch({ args: ["-r", id], env });
+  await second.session.waitForText("paused 1 saved monitor", 30_000);
+  profile.script("Start it again.", [
+    () => fakeGatewayToolCall("n1", "monitor", { action: "start", command: QUIET, label: "new-label" }),
+    () => fakeGatewayFinalText("AGAIN_STARTED"),
+  ]);
+  await second.session.sendText("Start it again.");
+  await second.session.waitForReplyAndTurnEnd("AGAIN_STARTED", 30_000);
+  expect(monitorTrace(profile, "event=start id=mon-2")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=drop id=mon-1 reason=replaced_by_start")).toHaveLength(1);
+  const newPid = await pidOf(profile, pid);
+  await second.quit();
+  expect(processAlive(newPid)).toBe(false);
+  const saved = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
+  expect(saved.monitors.map((m: { id: string; label: string }) => [m.id, m.label])).toEqual([["mon-2", "new-label"]]);
+
+  const requests = profile.gateway.requests.length;
+  const third = await profile.launch({ args: ["-r", id], env });
+  await waitFor(() => monitorTrace(profile, "event=restored id=mon-2 kind=stream").length === 1, "only the new watch to restart", 30_000);
+  await third.session.waitForText("restored 1 saved monitor", 30_000);
+  // Only the first reopen paused anything.
+  expect(monitorTrace(profile, "event=restore_paused")).toHaveLength(1);
+  expect(profile.gateway.requests.length).toBe(requests);
+  await third.quit();
+});
 
 scenario("/284: once the agent starts a monitor in a session with a forged snapshot, fx replaces both files and the next reopen restarts only that monitor", async (profile) => {
   const shell = await profile.launch({ env: TRACED });

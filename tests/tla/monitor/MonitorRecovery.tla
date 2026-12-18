@@ -18,8 +18,9 @@
 (* A saved monitor starts again only with fx's approval of that exact      *)
 (* entry (`approved`): fx saves it beside the record when it admits a      *)
 (* start, and a record alone, such as one a model wrote with a file tool   *)
-(* (`ForgedRecord`), starts nothing and Resume cannot start it (finding    *)
-(* /284). A record fx cannot use (unreadable, newer version, or another   *)
+(* (`ForgedRecord`), starts nothing by itself (finding /284). Only the     *)
+(* person's Resume approves such a monitor (`approver`), and a start with  *)
+(* the same definition replaces the held copy. A record fx cannot use (unreadable, newer version, or another   *)
 (* session's) is "unreadable": it stays untouched on disk and starts       *)
 (* nothing. An older unversioned record ("legacy") holds no approval: it   *)
 (* starts nothing and stays untouched until fx starts a monitor of its     *)
@@ -57,6 +58,8 @@ Mutants == {
     "restore_unapproved",
     "unapproved_rewritten",
     "legacy_restores",
+    "agent_resume_approves",
+    "replace_approved",
     "reminder_fires_on_restore",
     "reopen_resumes_off",
     "accept_stale_delivery",
@@ -82,10 +85,14 @@ Kinds == {"none", "stream", "sched", "reminder", "unreadable", "legacy"}
 LiveKinds == {"none", "stream", "sched", "reminder"}
 WatchStates == {"none", "pending", "active", "paused", "held", "stopping", "stopped"}
 DiskWatchStates == WatchStates \ {"stopping"}
+\* Who approved the saved monitor: fx's own start, the person's Resume, or
+\* (only in a planted defect) an agent's tool call.
+Approvers == {"none", "start", "person", "agent"}
 
 EmptyState ==
     [kind |-> "none", watch |-> "none", inFlight |-> FALSE,
-     nextDue |-> 0, slot |-> 0, place |-> "local", approved |-> FALSE]
+     nextDue |-> 0, slot |-> 0, place |-> "local", approved |-> FALSE,
+     approver |-> "none"]
 
 UnreadableState == [EmptyState EXCEPT !.kind = "unreadable", !.watch = "active"]
 
@@ -113,7 +120,7 @@ vars == <<live, disk, committed, env, inTransit, obs>>
 StateSet ==
     [kind: Kinds, watch: DiskWatchStates, inFlight: BOOLEAN,
      nextDue: 0..(MaxTime + Interval), slot: 0..MaxSlots, place: Places,
-     approved: BOOLEAN]
+     approved: BOOLEAN, approver: Approvers]
 
 TypeOK ==
     /\ live \in [sess: Sessions, needsReconcile: BOOLEAN, kind: LiveKinds,
@@ -291,7 +298,7 @@ RecordPendingStart ==
             nextGen == live.gen + 1
             pending == [kind |-> k, watch |-> "pending", inFlight |-> FALSE,
                         nextDue |-> due, slot |-> 0, place |-> env.place,
-                        approved |-> TRUE]
+                        approved |-> TRUE, approver |-> "start"]
         IN
         IF Mutant = "launch_before_record" /\ k \in {"stream", "sched"} THEN
             \* Launches without a durable "pending" record first.
@@ -411,8 +418,8 @@ ResumeMonitor ==
     /\ ~live.needsReconcile
     /\ live.watch \in {"paused", "held"}
     /\ live.gen < MaxGen
-    \* Resume starts only what fx approved.
-    /\ (disk.approved \/ Mutant = "restore_unapproved")
+    \* The person's Resume also approves a monitor fx never approved, once a
+    \* deny or a changed placement holds nothing.
     /\ IF MustHold(disk) \/ (Mutant = "resume_asks" /\ env.mode # "full") THEN
            Hold([live EXCEPT !.watch = "held"])
        ELSE
@@ -420,7 +427,9 @@ ResumeMonitor ==
                nextInFlight == (live.kind = "stream")
                nextSlot == IF nextInFlight /\ disk.slot < MaxSlots THEN disk.slot + 1 ELSE disk.slot
            IN
-           \/ /\ Write([disk EXCEPT !.watch = "active", !.inFlight = nextInFlight, !.slot = nextSlot])
+           \/ /\ Write([disk EXCEPT !.watch = "active", !.inFlight = nextInFlight, !.slot = nextSlot,
+                                     !.approved = TRUE,
+                                     !.approver = IF disk.approved THEN disk.approver ELSE "person"])
               /\ live' = [live EXCEPT !.watch = "active", !.inFlight = nextInFlight,
                                       !.slot = nextSlot, !.gen = nextGen]
               /\ inTransit' = IF nextInFlight THEN [gen |-> nextGen, slot |-> nextSlot] ELSE inTransit
@@ -429,6 +438,48 @@ ResumeMonitor ==
                         ELSE obs
               /\ UNCHANGED env
            \/ Failed
+
+\* 8a. The agent's monitor tool (start, list, stop) has no Resume: it never
+\* approves or restarts a monitor fx holds.
+AgentToolCall ==
+    /\ live.sess = "S1"
+    /\ env.owner = "p1"
+    /\ ~live.needsReconcile
+    /\ live.watch = "held"
+    /\ ~disk.approved
+    /\ Mutant = "agent_resume_approves"
+    /\ Write([disk EXCEPT !.approved = TRUE, !.approver = "agent"])
+    /\ UNCHANGED <<live, env, inTransit, obs>>
+
+\* 8b. fx starts a monitor while the session holds a saved one. A start with
+\* the same definition (kind and placement; the label may differ) replaces
+\* a copy fx holds and never approved. Any other saved monitor stays, beside
+\* the new one, which this one-monitor model does not track.
+StartBesideSaved ==
+    /\ live.sess = "S1"
+    /\ env.owner = "p1"
+    /\ ~live.needsReconcile
+    /\ live.watch \in {"active", "paused", "held"}
+    /\ disk.kind \in {"stream", "sched", "reminder"}
+    /\ live.gen < MaxGen
+    /\ \E k \in {"stream", "sched", "reminder"} :
+        LET due == IF k = "stream" THEN 0 ELSE env.now + Interval
+            pending == [kind |-> k, watch |-> "pending", inFlight |-> FALSE,
+                        nextDue |-> due, slot |-> 0, place |-> env.place,
+                        approved |-> TRUE, approver |-> "start"]
+            heldCopy == /\ k = disk.kind /\ env.place = disk.place
+                        /\ ~disk.approved /\ live.watch = "held"
+        IN
+        IF heldCopy \/ Mutant = "replace_approved" THEN
+            \/ /\ Write(pending)
+               /\ live' = [live EXCEPT !.kind = k, !.watch = "pending", !.inFlight = FALSE,
+                                       !.nextDue = due, !.slot = 0, !.gen = live.gen + 1,
+                                       !.stopAcked = FALSE]
+               /\ obs' = [obs EXCEPT !.activeRuns = 0]
+               /\ UNCHANGED <<env, inTransit>>
+            \/ Failed
+        ELSE
+            UNCHANGED vars
 
 \* 9. Stop: stop the process first, confirm a durable "stopped" before the ack.
 BeginStop ==
@@ -549,6 +600,8 @@ Next ==
     \/ CompleteCmdRun
     \/ PauseMonitor
     \/ ResumeMonitor
+    \/ AgentToolCall
+    \/ StartBesideSaved
     \/ BeginStop
     \/ CommitStop
     \/ DeliverStale
@@ -657,6 +710,21 @@ UnreadableKeptUntouched ==
                /\ committed' = committed
                /\ live'.watch # "active"
                /\ ~live'.inFlight) ]_vars
+
+\* Only fx's own start or the person's Resume approves a monitor: no reopen,
+\* restore, or agent tool call does.
+ApprovedOnlyByStartOrPerson ==
+    [][ (~disk.approved /\ disk'.approved) => disk'.approver \in {"start", "person"} ]_vars
+
+\* A start replaces a saved monitor only when it is a copy fx holds and never
+\* approved, with the same definition; an approved, person-paused, or other
+\* monitor stays.
+ReplaceOnlyHeldCopy ==
+    [][ (disk.kind \in {"stream", "sched", "reminder"} /\ disk' # disk /\ disk'.watch = "pending")
+        => /\ ~disk.approved
+           /\ live.watch = "held"
+           /\ disk'.kind = disk.kind
+           /\ disk'.place = disk.place ]_vars
 
 \* An older record starts nothing, and only a start fx approved replaces it.
 LegacyNeverStarts ==

@@ -190,19 +190,41 @@ pub fn planPreAdmission(
     if (entry.events_emitted >= max_events) return .skip_exhausted;
     if (!approved) return .{ .keep_paused = .unapproved };
     if (entry.paused) return .{ .keep_paused = .already_paused };
-
-    const saved_ws = entry.workspace_root orelse return .{ .keep_paused = .workspace_changed };
-    if (saved_ws.len == 0 or current_workspace.len == 0 or !std.mem.eql(u8, saved_ws, current_workspace)) {
-        return .{ .keep_paused = .workspace_changed };
-    }
-    if (kind != .reminder and entry.placement == null) return .{ .keep_paused = .placement_missing };
+    if (restartHold(entry, current_workspace)) |why| return .{ .keep_paused = why };
     return .needs_admission;
+}
+
+/// What holds a saved monitor before its permission check: a workspace other
+/// than the one it started in, or a command with no saved placement. Restore
+/// and a person's Resume that approves a monitor both apply it.
+pub fn restartHold(entry: Entry, current_workspace: []const u8) ?PauseKind {
+    const saved_ws = entry.workspace_root orelse return .workspace_changed;
+    if (saved_ws.len == 0 or current_workspace.len == 0 or !std.mem.eql(u8, saved_ws, current_workspace)) {
+        return .workspace_changed;
+    }
+    if ((entry.kind orelse .stream) != .reminder and entry.placement == null) return .placement_missing;
+    return null;
+}
+
+/// Whether two entries define the same monitor: everything an approval
+/// covers except the id and the label.
+pub fn sameDefinition(a: Entry, b: Entry) bool {
+    const optEql = struct {
+        fn f(x: ?[]const u8, y: ?[]const u8) bool {
+            if (x == null or y == null) return x == null and y == null;
+            return std.mem.eql(u8, x.?, y.?);
+        }
+    }.f;
+    return a.kind == b.kind and std.mem.eql(u8, a.command, b.command) and
+        optEql(a.prompt, b.prompt) and optEql(a.every, b.every) and optEql(a.until, b.until) and
+        optEql(a.workspace_root, b.workspace_root) and a.placement == b.placement and
+        std.mem.eql(u8, a.placement_profile orelse "default", b.placement_profile orelse "default");
 }
 
 /// Human-readable default pause reason for each `PauseKind`.
 pub fn defaultPauseReason(kind: PauseKind) []const u8 {
     return switch (kind) {
-        .unapproved => "fx has no record of starting this monitor; ask the agent to start it again",
+        .unapproved => "fx has no record of starting this monitor; Resume it, or ask the agent to start it again",
         .already_paused => "paused",
         .workspace_changed => "workspace changed since monitor started",
         .placement_missing => "sandbox placement changed or is unavailable",
