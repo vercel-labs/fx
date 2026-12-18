@@ -1509,7 +1509,7 @@ pub const StoredImages = struct {
 /// Whether writing `user` names an image instead of holding its bytes, which
 /// only the naming format can: one `stored` holds, or one the session
 /// dropped, which keeps only its name with or without a store.
-pub fn namesImages(user: session.UserTurn, stored: ?*const StoredImages) bool {
+fn namesImages(user: session.UserTurn, stored: ?*const StoredImages) bool {
     for (user.images) |image| {
         if (image.droppedFromSession()) return true;
         if (stored) |names| if (names.holds(image)) return true;

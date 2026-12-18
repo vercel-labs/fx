@@ -132,7 +132,7 @@ test {
 /// Shows tool rows: a host's push of tool lifecycle events, and where it
 /// keeps the row of a call made through `fx mcp call`, so a resume shows it
 /// again. Null keeps none.
-pub const ToolLifecyclePublisher = struct {
+const ToolLifecyclePublisher = struct {
     context: *anyopaque,
     push_fn: *const fn (*anyopaque, types.ToolLifecycleEvent) anyerror!void,
     save_bridge_call_fn: ?*const fn (*anyopaque, types.BridgeCallRecord) anyerror!void = null,

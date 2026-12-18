@@ -313,7 +313,7 @@ pub const ModelMenuItem = struct {
 
 /// The `/model` catalog menu. Its search is the composer text, which every
 /// reader passes in as `query`; the menu keeps no copy of it.
-pub const ModelMenu = struct {
+const ModelMenu = struct {
     active: bool = false,
     load_state: ModelMenuLoadState = .loading,
     catalog_state: ModelMenuCatalogState = .{},

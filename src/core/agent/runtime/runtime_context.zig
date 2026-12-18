@@ -19,7 +19,7 @@ const ChatMessage = types.ChatMessage;
 
 /// Opens an update note. Tool output cannot open one: the request escapes
 /// the tag there (`model_context_encoding.writeCarriedEscaped`).
-pub const update_open_tag = "<" ++ model_context_encoding.context_update_tag ++ ">";
+const update_open_tag = "<" ++ model_context_encoding.context_update_tag ++ ">";
 const update_close_tag = "</" ++ model_context_encoding.context_update_tag ++ ">";
 const update_preface =
     "The runtime context changed during this session. These blocks replace the turn context and runtime notes in the instructions above, and any earlier update:\n";

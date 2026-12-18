@@ -293,6 +293,9 @@ jobs:
       - name: Test the unused import check
         run: python3 -m unittest scripts.tests.test_check_unused_imports
 
+      - name: Check declaration use
+        run: ./scripts/check-declaration-use.sh
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -2119,6 +2122,7 @@ jobs:
             scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
+            scripts/check-declaration-use.sh
             scripts/check-gateway-routing-boundary.sh
             scripts/check-hooks-boundary.sh
             scripts/check-image-fit-boundary.sh

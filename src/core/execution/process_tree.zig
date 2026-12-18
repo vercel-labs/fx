@@ -1863,7 +1863,7 @@ fn testMacOSToken(started_us: u64) !process_identity.ProcessInstanceToken {
 }
 
 /// How a child of this process ended.
-pub const ChildEnd = union(enum) {
+const ChildEnd = union(enum) {
     exited: u8,
     /// Killed by a signal, whether or not it dumped core: the signal's number.
     signaled: u32,

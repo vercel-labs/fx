@@ -57,7 +57,7 @@ const WaitKinds = std.EnumSet(WaitKind);
 /// panic in the terminal tests, so a fix removes its entry and its
 /// `beginKnownWait`. The list only shrinks: a new wait gets its fix, never an
 /// entry.
-pub const KnownWait = enum {
+const KnownWait = enum {
     /// N906: closing agents joins their worker threads (`stopSet`).
     close_agent_workers,
     /// N906: closing an instance joins its worker thread (`closeInContext`).

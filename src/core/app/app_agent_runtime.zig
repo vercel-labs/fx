@@ -157,7 +157,7 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
 }
 
 /// What a finished hook check reaches: the agent it is for, or why it reaches none (`Reach`).
-pub fn GatedTarget(comptime Agent: type) type {
+fn GatedTarget(comptime Agent: type) type {
     return union(enum) {
         agent: Agent,
         dropped: app_hook_gate_runtime.Reach,

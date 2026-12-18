@@ -349,7 +349,7 @@ pub const RunConfigInput = struct {
     }
 };
 
-pub const LaunchOptions = struct {
+const LaunchOptions = struct {
     output: ?CaptureConfig = null,
     timeout_ms: ?usize = null,
     replay_capability: @FieldType(managed_execution.StartCapturedInput, "replay_capability") = null,

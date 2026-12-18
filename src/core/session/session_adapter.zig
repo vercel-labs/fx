@@ -181,7 +181,7 @@ const max_open_cycle_bytes_default: u64 = 20 * 1024 * 1024;
 /// that failed to compact (`Source.openCycleCut`). It is plain text, so
 /// it stands beside a compaction summary before it, never for the turns
 /// before it, and the log keeps the turns it stands for.
-pub const open_cut_model_note = "Older turns of this conversation were not loaded because they are too large. Ask the person if you need them.";
+const open_cut_model_note = "Older turns of this conversation were not loaded because they are too large. Ask the person if you need them.";
 
 /// What the screen shows where the turns of a cut cycle start.
 pub const open_cut_notice = std.fmt.comptimePrint("This session is too large to load whole: fx shows the newest {d} MB of turns. Older turns stay saved.", .{max_open_cycle_bytes_default / (1024 * 1024)});
@@ -10773,7 +10773,7 @@ fn compactedData(page: *const sm.Page) ?[]const u8 {
 /// them, a `user` or a `steering` item. A session's time in `fx -r`, `/resume`, `fx sessions` and ACP
 /// `session/list` is its newest one, so tool calls, recovery notes and the
 /// turn a resume sends again move nothing (D110).
-pub const message_item_types = [_][]const u8{ "user", "assistant", "steering" };
+const message_item_types = [_][]const u8{ "user", "assistant", "steering" };
 
 /// The item `type` of each v1 piece kind.
 fn itemType(kind: PieceKind) ?[]const u8 {

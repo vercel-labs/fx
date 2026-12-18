@@ -215,7 +215,7 @@ fn chatgptAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{chatgpt_auth_file_name});
 }
 
-pub fn googleAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
+fn googleAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{google_auth_file_name});
 }
 

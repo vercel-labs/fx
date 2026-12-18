@@ -138,7 +138,7 @@ test "the agent's requests send the order, and other requests send only a strict
     try std.testing.expectEqualDeep(strict, GatewayRouting.on(.gateway, &order, true));
 }
 
-pub const EffortUpdates = struct {
+const EffortUpdates = struct {
     /// The efforts the model lists. A saved update to any other is left out,
     /// as the provider rejects it.
     listed: ReasoningEffortOptions,

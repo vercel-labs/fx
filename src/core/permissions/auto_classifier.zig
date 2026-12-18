@@ -199,7 +199,7 @@ const AnswerDelivery = enum { inline_whole, stored_read_required };
 
 /// Pure delivery decision: an answer batch stays inline only when both its raw
 /// JSON and its terminal-safe rendered lists fit within `remaining_inline_budget`.
-pub fn planAnswerDelivery(
+fn planAnswerDelivery(
     raw_bytes: usize,
     rendered_bytes: usize,
     remaining_inline_budget: usize,
@@ -1398,7 +1398,7 @@ fn readsStillOffered(reads: *const StoredReads, remaining_ms: i64) bool {
 /// its input, and fx's own copy of each. The answers count as the user's
 /// words only once the reviewer was sent every byte (`answers`); a clear
 /// before that holds (`holdUnlessRead`).
-pub const StoredReads = struct {
+const StoredReads = struct {
     entries: []Entry = &.{},
     reader: ?StoredResults = null,
     offered: bool = false,

@@ -1113,12 +1113,6 @@ fn validateUserPatchFor(patch: UserSettingsPatch, comptime include_experiments: 
     }
 }
 
-/// A plain setting `remove` may clear: a listed key that isn't a map, or one
-/// fixed child such as `status_line.context`, under either name.
-fn removablePath(any_path: []const u8) bool {
-    return removablePathFor(any_path, experiment_build.included);
-}
-
 fn removablePathFor(any_path: []const u8, comptime include_experiments: bool) bool {
     const key_list = comptime settings_keys.keysFor(include_experiments);
     const path = settings_keys.currentPath(any_path);
