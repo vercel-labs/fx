@@ -766,6 +766,7 @@ test {
     _ = @import("core/workspace/render_metrics.zig");
     _ = @import("core/workspace/repo_root.zig");
     _ = @import("core/workspace/statusline_identity.zig");
+    _ = @import("core/workspace/stop_key_metrics.zig");
     _ = @import("core/workspace/subagent_turn_metrics.zig");
     _ = @import("core/workspace/tool_call_metrics.zig");
     _ = @import("core/workspace/tool_files.zig");
