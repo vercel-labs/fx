@@ -79,7 +79,7 @@ jobs:
           bun-version: "1.3.14"
 
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
 
       - name: Install E2E dependencies
         working-directory: tests/e2e

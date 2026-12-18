@@ -27,6 +27,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  FX_E2E_BUILD_CHANNEL: dev
+
 jobs:
   detect:
     name: Detect macOS need
@@ -160,7 +163,7 @@ jobs:
       # The E2E shards run this binary on other runners, so build for the
       # baseline CPU rather than the build runner's.
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
 
       - name: Smoke test fresh binary
         run: scripts/smoke-binary.sh zig-out/bin/fx

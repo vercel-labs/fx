@@ -14,6 +14,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const experiment_build = @import("experiment_build.zig");
 const config_runtime = @import("config_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -51,6 +52,11 @@ var test_answers: [experiment_count]bool = @splat(true);
 
 /// Whether `experiment` is on for this process.
 pub fn on(experiment: Experiment) bool {
+    return onWith(experiment, experiment_build.included);
+}
+
+fn onWith(experiment: Experiment, comptime include_experiments: bool) bool {
+    if (comptime !include_experiments) return false;
     if (builtin.is_test) return test_answers[@backingInt(experiment)];
     // libfx has no profile, so nothing turns an experiment on there.
     if (comptime build_options.libfx) return false;
@@ -141,4 +147,10 @@ test "a missing profile settings file leaves every experiment off" {
     const path = try std.Io.Dir.path.join(alloc, &.{ dir, "settings.json" });
     defer alloc.free(path);
     try std.testing.expect(!enabledInFile(alloc, path, .mods));
+}
+
+test "stable builds compile every experiment to off" {
+    inline for (std.meta.tags(Experiment)) |experiment| {
+        try std.testing.expect(!onWith(experiment, false));
+    }
 }

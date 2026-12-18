@@ -7521,7 +7521,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a sign-in that opens while a hook holds a card's model pick lets the allowed switch reach the subagent",
+  "[dev-experiment:hooks] a sign-in that opens while a hook holds a card's model pick lets the allowed switch reach the subagent",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-hook-gate-auth-"));
     const workspace = join(home, "ws");
@@ -7686,12 +7686,14 @@ async function startRefusedCards(
   const workspace = join(home, "ws");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(join(workspace, ".fx"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
-  writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify({ hooks: typeof hooks === "function" ? hooks(workspace) : hooks }));
-  // The person trusts the folder, which turns on every hook in it, so each hook the test names runs.
-  const trusted = await runFx(["hook", "trust", "--json"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
-  expect(trusted.code).toBe(0);
-  expect(JSON.parse(trusted.stdout).trusted).toEqual(expect.arrayContaining(ids));
+  if (ids.length > 0) {
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify({ hooks: typeof hooks === "function" ? hooks(workspace) : hooks }));
+    // The person trusts the folder, which turns on every hook in it, so each hook the test names runs.
+    const trusted = await runFx(["hook", "trust", "--json"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
+    expect(trusted.code).toBe(0);
+    expect(JSON.parse(trusted.stdout).trusted).toEqual(expect.arrayContaining(ids));
+  }
   stderrPath = join(home, "stderr.log");
   writeFileSync(stderrPath, "");
   const tracePath = join(home, "trace.log");
@@ -7802,7 +7804,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a hook that checks a card's model pick keeps the card away until it decides, so Esc twice stops the check and not the subagent",
+  "[dev-experiment:hooks] a hook that checks a card's model pick keeps the card away until it decides, so Esc twice stops the check and not the subagent",
   async () => {
     const { card, tracePath } = await startRefusedCards(
       { PreModelSwitch: [{ hooks: [{ type: "command", id: "model-holder", command: "sleep 30" }] }] },
@@ -7833,7 +7835,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a hook that checks one subagent's card pick lends no other subagent's card beside it, so Esc twice stops the check",
+  "[dev-experiment:hooks] a hook that checks one subagent's card pick lends no other subagent's card beside it, so Esc twice stops the check",
   async () => {
     const { card, workspace, tracePath } = await startRefusedCards(
       (ws) => ({
@@ -7870,7 +7872,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "closing a subagent from the agent list while a hook checks its card pick ends the check and lends the next card",
+  "[dev-experiment:hooks] closing a subagent from the agent list while a hook checks its card pick ends the check and lends the next card",
   async () => {
     const { card, workspace } = await startRefusedCards(
       (ws) => ({
@@ -7933,7 +7935,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a PostModelSwitch hook's notice shows on main's screen when a card's pick switches the subagent",
+  "[dev-experiment:hooks] a PostModelSwitch hook's notice shows on main's screen when a card's pick switches the subagent",
   async () => {
     const { card, tracePath } = await startRefusedCards(
       {
@@ -7956,7 +7958,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a PostModelSwitch result of a first instance closed while its hook runs is dropped, not shown on the instance left",
+  "[dev-experiment:hooks] a PostModelSwitch result of a first instance closed while its hook runs is dropped, not shown on the instance left",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-closed-first-switch-"));
     const workspace = join(home, "ws");

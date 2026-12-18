@@ -156,7 +156,6 @@ fn pruneSessionLogs(alloc: Allocator, folder: []const u8, session: []const u8, k
         var name_buf: [32]u8 = undefined;
         if (std.mem.print(&name_buf, "mon-{d}.log", .{evict_num})) |log_name| {
             dir.deleteFile(io, log_name) catch |err| if (err != error.FileNotFound) continue;
-            if (registry) |r| r.noteLogEvicted(session, evict_num);
         } else |_| {}
         if (std.mem.print(&name_buf, "mon-{d}.log.1", .{evict_num})) |rolled_name| {
             dir.deleteFile(io, rolled_name) catch {}; // rolled file may not exist
