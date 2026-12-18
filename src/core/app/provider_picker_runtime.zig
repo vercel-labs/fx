@@ -215,6 +215,14 @@ pub fn Runtime(comptime App: type) type {
             }
             return null;
         }
+
+        /// The switch that still prepares for the person, whose rows say
+        /// pending, or null with none.
+        fn runningPreparation(app: *App) ?auth_runtime.ProviderPreparationIntent {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationIntent")) return null;
+            return app.auth.providerPreparationIntent();
+        }
+
         /// Fills one column with its options and their `current` annotations,
         /// then narrows both to what the typed query matches.
         pub fn columnOptions(
@@ -233,6 +241,7 @@ pub fn Runtime(comptime App: type) type {
                 return column.count;
             }
             const active_provider = provider_runtime.provider(app);
+            const preparation = runningPreparation(app);
             var count: usize = 0;
             switch (query.stage) {
                 .provider => {
@@ -244,7 +253,11 @@ pub fn Runtime(comptime App: type) type {
                         column.provider_rows[i] = .{ .builtin = id };
                         const is_current = id.eql(active_provider) and
                             model_provider.authorizesCredential(id, app.auth.credentialSource());
-                        column.annotations[i] = providerAnnotation(id, is_current, app.auth.credentialSource());
+                        column.annotations[i] = pendingOr(
+                            preparation,
+                            .{ .provider = id },
+                            providerAnnotation(id, is_current, app.auth.credentialSource()),
+                        );
                     }
                     if (comptime @hasField(App, "provider_selection")) {
                         for (app.provider_selection.definitions.definitions, 0..) |definition, def_index| {
@@ -253,11 +266,15 @@ pub fn Runtime(comptime App: type) type {
                             column.provider_rows[count] = .{ .configured = def_index };
                             const is_current = active_provider == .configured and
                                 std.mem.eql(u8, active_provider.label(), definition.id);
-                            column.annotations[count] = configuredProviderAnnotation(
+                            const annotation = configuredProviderAnnotation(
                                 &column.configured_annotations[def_index],
                                 definition.mod_name,
                                 is_current,
                             );
+                            column.annotations[count] = if (model_provider.parse(definition.id)) |id|
+                                pendingOr(preparation, .{ .provider = id }, annotation)
+                            else
+                                annotation;
                             count += 1;
                         }
                     }
@@ -325,7 +342,11 @@ pub fn Runtime(comptime App: type) type {
                         // A team fx cannot use as it is shows why; that
                         // mark wins over `current`.
                         const mark = team_readiness.rowMark(team.state);
-                        column.annotations[count] = if (mark.len > 0) mark else if (is_current) "current" else "";
+                        column.annotations[count] = pendingOr(
+                            preparation,
+                            .{ .team = count },
+                            if (mark.len > 0) mark else if (is_current) "current" else "",
+                        );
                         count += 1;
                     }
                 },
@@ -1116,6 +1137,17 @@ pub fn Runtime(comptime App: type) type {
     };
 }
 
+/// Row `choice`'s annotation: pending while `preparation` switches to it
+/// (`auth_runtime.preparationTargets`), else `annotation`.
+fn pendingOr(
+    preparation: ?auth_runtime.ProviderPreparationIntent,
+    choice: auth_runtime.Choice,
+    annotation: []const u8,
+) []const u8 {
+    const intent = preparation orelse return annotation;
+    return if (auth_runtime.preparationTargets(intent, choice)) auth_runtime.pending_choice_label else annotation;
+}
+
 fn providerAnnotation(
     id: model_provider.ProviderId,
     is_current: bool,
@@ -1264,9 +1296,15 @@ const ColumnTestApp = struct {
         inventory_refreshes: usize = 0,
         /// The choices handed to the auth runtime: switches, sign-ins, picks.
         handoffs: usize = 0,
+        /// A provider or team switch that still prepares.
+        preparation: ?auth_runtime.ProviderPreparationIntent = null,
 
         fn sourceInventoryRefreshActive(self: *const TestAuth) bool {
             return self.inventory_refresh_active;
+        }
+
+        pub fn providerPreparationIntent(self: *const TestAuth) ?auth_runtime.ProviderPreparationIntent {
+            return self.preparation;
         }
 
         pub fn teamListLoading(self: *const TestAuth) bool {
@@ -1508,6 +1546,60 @@ test "provider column lists every provider and marks the active one" {
     for (column.annotations[1..column.count]) |annotation| {
         try std.testing.expectEqualStrings("", annotation);
     }
+}
+
+fn appendColumnTestTeam(selection: *login_flow.TeamSelection, alloc: std.mem.Allocator, slug_value: []const u8) !void {
+    const id = try alloc.dupe(u8, slug_value);
+    errdefer alloc.free(id);
+    const slug = try alloc.dupe(u8, slug_value);
+    errdefer alloc.free(slug);
+    const name = try alloc.dupe(u8, slug_value);
+    errdefer alloc.free(name);
+    try selection.teams.append(alloc, .{ .id = id, .slug = slug, .name = name });
+}
+
+fn providerAnnotationForTest(column: *const ColumnBuffer, id: model_provider.ProviderId) ![]const u8 {
+    for (column.provider_rows[0..column.count], column.annotations[0..column.count]) |row, annotation| {
+        if (row == .builtin and row.builtin.eql(id)) return annotation;
+    }
+    return error.TestProviderRowMissing;
+}
+
+test "the provider or team a switch prepares for says pending, and the one in use stays current" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    app.auth.source = .ai_gateway_api_key;
+
+    // The person picked codex, and its switch still prepares.
+    app.auth.preparation = .{ .provider = .{ .target = .codex, .allow_login = true, .origin = .manual } };
+    const providers = columnFor(&app, .provider, "");
+    try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, try providerAnnotationForTest(&providers, .codex));
+    try std.testing.expectEqualStrings("current", try providerAnnotationForTest(&providers, .gateway));
+    try std.testing.expectEqualStrings("", try providerAnnotationForTest(&providers, .grok));
+
+    // A team pick that turns AI Gateway on marks the team and AI Gateway.
+    app.auth.source = .chatgpt_subscription;
+    app.auth.teams = .{};
+    try appendColumnTestTeam(&app.auth.teams.?, alloc, "vercel");
+    try appendColumnTestTeam(&app.auth.teams.?, alloc, "acme");
+    app.auth.preparation = .{ .team = .{ .index = 1, .activate_gateway = true } };
+    try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, try providerAnnotationForTest(&columnFor(&app, .provider, ""), .gateway));
+    const teams = columnFor(&app, .team, "");
+    try std.testing.expectEqual(@as(usize, 2), teams.count);
+    try std.testing.expectEqualStrings("vercel", teams.labels[0]);
+    try std.testing.expectEqualStrings("", teams.annotations[0]);
+    try std.testing.expectEqualStrings("acme", teams.labels[1]);
+    try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, teams.annotations[1]);
+    // The mark goes with its row when a query hides the rows before it.
+    const filtered = columnFor(&app, .team, "acm");
+    try std.testing.expectEqual(@as(usize, 1), filtered.count);
+    try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, filtered.annotations[0]);
+
+    // Once the switch ends, nothing waits.
+    app.auth.preparation = null;
+    try std.testing.expectEqualStrings("", columnFor(&app, .team, "").annotations[1]);
+    try std.testing.expectEqualStrings("", try providerAnnotationForTest(&columnFor(&app, .provider, ""), .gateway));
 }
 
 test "provider column requires matching authentication for a current annotation" {
