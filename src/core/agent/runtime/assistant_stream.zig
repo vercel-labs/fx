@@ -1129,30 +1129,27 @@ pub fn finishLengthLimitedToolCallCompletion(
     return rendered;
 }
 
+/// Returns the reply as plain text: Markdown emphasis and code span marks are
+/// removed, but only where they pair up. Text inside a code span and stars or
+/// backticks that pair with nothing stay, so `17 2 * * 1-5` or `a * b` keeps
+/// its stars. The caller owns the result.
 pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) Allocator.Error![]u8 {
-    const base = sanitizeAssistantText(raw_text);
+    var base = sanitizeAssistantText(raw_text);
+    while (base.len > 0 and isTrimmedAssistantPrefixByte(base[0])) base = base[1..];
+
+    const drop = try alloc.alloc(bool, base.len);
+    defer alloc.free(drop);
+    @memset(drop, false);
+    var line_start: usize = 0;
+    var lines = std.mem.splitScalar(u8, base, '\n');
+    while (lines.next()) |line| : (line_start += line.len + 1) {
+        markMarkdownPairs(line, drop[line_start..][0..line.len]);
+    }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-
-    var saw_visible_text = false;
-    var pending_stars: u8 = 0;
-
-    for (base) |byte| {
-        if (!saw_visible_text and isTrimmedAssistantPrefixByte(byte)) {
-            continue;
-        }
-        saw_visible_text = true;
-
-        if (byte == '*') {
-            if (pending_stars < std.math.maxInt(u8)) {
-                pending_stars += 1;
-            }
-            continue;
-        }
-        pending_stars = 0;
-
-        if (byte == '`') continue;
+    for (base, drop) |byte, dropped| {
+        if (dropped) continue;
         out.writer.writeByte(byte) catch |err| switch (err) {
             error.WriteFailed => return error.OutOfMemory,
         };
@@ -1163,6 +1160,94 @@ pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) 
     // allocation can fail after the writer gave its buffer away.
     out.shrinkRetainingCapacity(std.mem.trimEnd(u8, out.written(), " \t\r\n").len);
     return out.toOwnedSlice();
+}
+
+/// Marks in `drop` the backtick runs that open and close a code span on this
+/// line, and the star runs that open and close emphasis outside code spans.
+fn markMarkdownPairs(line: []const u8, drop: []bool) void {
+    var openers: EmphasisOpeners = .{};
+    var segment_start: usize = 0;
+    var i: usize = 0;
+    while (i < line.len) {
+        if (line[i] != '`') {
+            i += 1;
+            continue;
+        }
+        const run = runLength(line, i, '`');
+        const close = findBacktickRun(line, i + run, run) orelse {
+            i += run;
+            continue;
+        };
+        markEmphasisPairs(line, segment_start, i, drop, &openers);
+        @memset(drop[i..][0..run], true);
+        @memset(drop[close..][0..run], true);
+        i = close + run;
+        segment_start = i;
+    }
+    markEmphasisPairs(line, segment_start, line.len, drop, &openers);
+}
+
+fn runLength(line: []const u8, at: usize, byte: u8) usize {
+    var end = at;
+    while (end < line.len and line[end] == byte) end += 1;
+    return end - at;
+}
+
+/// The start of the next run of exactly `len` backticks at or after `from`.
+fn findBacktickRun(line: []const u8, from: usize, len: usize) ?usize {
+    var i = from;
+    while (i < line.len) {
+        if (line[i] != '`') {
+            i += 1;
+            continue;
+        }
+        const run = runLength(line, i, '`');
+        if (run == len) return i;
+        i += run;
+    }
+    return null;
+}
+
+/// Pairs star runs in `line[from..to]` by CommonMark's flanking rules: a run
+/// opens when text follows it and closes when text comes before it. A run with
+/// spaces on both sides, or one with no partner, is literal text. `openers`
+/// carries open runs across code spans, so `**`x`**` pairs.
+fn markEmphasisPairs(line: []const u8, from: usize, to: usize, drop: []bool, openers: *EmphasisOpeners) void {
+    var i = from;
+    while (i < to) {
+        if (line[i] != '*') {
+            i += 1;
+            continue;
+        }
+        const len = @min(runLength(line, i, '*'), to - i);
+        const before: u8 = if (i == 0) ' ' else line[i - 1];
+        const after: u8 = if (i + len >= line.len) ' ' else line[i + len];
+        const opens = !isMarkdownSpace(after) and (!isMarkdownPunct(after) or isMarkdownSpace(before) or isMarkdownPunct(before));
+        const closes = !isMarkdownSpace(before) and (!isMarkdownPunct(before) or isMarkdownSpace(after) or isMarkdownPunct(after));
+        if (closes and openers.count > 0) {
+            openers.count -= 1;
+            const opener = openers.items[openers.count];
+            @memset(drop[opener.at..][0..opener.len], true);
+            @memset(drop[i..][0..len], true);
+        } else if (opens and openers.count < openers.items.len) {
+            openers.items[openers.count] = .{ .at = i, .len = len };
+            openers.count += 1;
+        }
+        i += len;
+    }
+}
+
+const EmphasisOpeners = struct {
+    items: [16]struct { at: usize, len: usize } = undefined,
+    count: usize = 0,
+};
+
+fn isMarkdownSpace(byte: u8) bool {
+    return byte == ' ' or byte == '\t' or byte == '\r';
+}
+
+fn isMarkdownPunct(byte: u8) bool {
+    return byte > ' ' and byte < 0x7f and !std.ascii.isAlphanumeric(byte);
 }
 
 pub fn textForCompletedPresentation(raw_text: []const u8, normalized_text: []const u8) []const u8 {
@@ -2795,6 +2880,24 @@ test "normalizeAssistantTextForDisplay removes leading blanks markdown emphasis 
     try std.testing.expectEqualStrings("Hello world", normalized);
 }
 
+test "normalizeAssistantTextForDisplay keeps stars and backticks that are not Markdown pairs" {
+    const alloc = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "The nightly import runs at 17 2 * * 1-5.", "The nightly import runs at 17 2 * * 1-5." },
+        .{ "Use `17 2 * * 1-5` for weekdays.", "Use 17 2 * * 1-5 for weekdays." },
+        .{ "a * b * c", "a * b * c" },
+        .{ "Match *.ts and *.js files.", "Match *.ts and *.js files." },
+        .{ "Run `ls *.md` then **stop**.", "Run ls *.md then stop." },
+        .{ "One ` stays", "One ` stays" },
+        .{ "**Note:** keep `a*b*c` as is", "Note: keep a*b*c as is" },
+        .{ "Hello *", "Hello *" },
+    }) |case| {
+        const normalized = try normalizeAssistantTextForDisplay(alloc, case[0]);
+        defer alloc.free(normalized);
+        try std.testing.expectEqualStrings(case[1], normalized);
+    }
+}
+
 test "FXC-2434: normalizeAssistantTextForDisplay returns OutOfMemory on allocation failure" {
     const Sweep = struct {
         fn run(alloc: std.mem.Allocator) !void {
@@ -2813,9 +2916,9 @@ test "FXC-2470: normalizeAssistantTextForDisplay keeps its text when the writer'
     // no_resize makes toOwnedSlice move the buffer, so text read from the old
     // buffer after the move would be freed memory.
     for ([_][2][]const u8{
-        .{ "Hello *", "Hello" },
-        .{ "123456789012345 *", "123456789012345" },
-        .{ "a `b` ** \t", "a b" },
+        .{ "Hello *x*  ", "Hello x" },
+        .{ "123456789012345 **y** \t", "123456789012345 y" },
+        .{ "a `b` **c** \t", "a b c" },
     }) |case| {
         const normalized = try normalizeAssistantTextForDisplay(testing_allocator.no_resize, case[0]);
         defer testing_allocator.no_resize.free(normalized);
@@ -2826,12 +2929,12 @@ test "FXC-2470: normalizeAssistantTextForDisplay keeps its text when the writer'
 test "FXC-2470: normalizeAssistantTextForDisplay frees everything when an allocation fails after trailing space is left" {
     const Sweep = struct {
         fn run(alloc: std.mem.Allocator) !void {
-            const normalized = normalizeAssistantTextForDisplay(alloc, "Hello *") catch |err| {
+            const normalized = normalizeAssistantTextForDisplay(alloc, "Hello *x*  ") catch |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
                 return err;
             };
             defer alloc.free(normalized);
-            try std.testing.expectEqualStrings("Hello", normalized);
+            try std.testing.expectEqualStrings("Hello x", normalized);
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
