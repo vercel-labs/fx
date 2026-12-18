@@ -2275,7 +2275,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\ntests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop view-waits-design-a view-waits-chart question-route\ntests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved\ntests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b\ntests/tla/submit_gate/check.sh design design-held-starts record-design"
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\ntests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop view-waits-design-a view-waits-chart question-route\ntests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved\ntests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b\ntests/tla/submit_gate/check.sh design design-held-starts record-design record-design-fresh"
     },
     {
       "job": "tla-subagent-drivers",

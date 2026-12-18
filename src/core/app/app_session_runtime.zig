@@ -3493,9 +3493,9 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             const holder = ownDraftHolder(app) orelse return;
-            const revision = own_draft.revision(holder);
+            const revision = draftRevision(own_draft.revision(holder), v2.unsavedPromptsRevision());
             if (saver.needsNote(revision)) {
-                const text = own_draft.text(app.alloc, holder) catch |err| {
+                const text = draftText(app, v2, holder) catch |err| {
                     debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
                     return;
                 };
@@ -3503,12 +3503,55 @@ pub fn Runtime(comptime App: type) type {
                 saver.note(revision, text, now_ms);
             }
             if (!saver.saveDue(now_ms)) return;
-            const text = own_draft.text(app.alloc, holder) catch |err| {
+            const text = draftText(app, v2, holder) catch |err| {
                 debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
                 return;
             };
             defer app.alloc.free(text);
             saver.startSave(text, max_bytes, now_ms);
+        }
+
+        /// A number that changes whenever `draftText` can.
+        fn draftRevision(box_revision: u64, unsaved_revision: u64) u64 {
+            return std.hash.Wyhash.hash(unsaved_revision, std.mem.asBytes(&box_revision));
+        }
+
+        /// What the draft keeps: the prompts a new session holds only in
+        /// memory until its first turn saves it (D2), in the order sent, then
+        /// the person's own text. A kill before that turn loses none of them,
+        /// and the next launch in the workspace gives them back in the box,
+        /// unsent (`tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash).
+        /// When all of it does not fit in the box, the person's text alone, as
+        /// `restoreDraft` keeps it. Caller owns the result.
+        fn draftText(app: *App, v2: anytype, holder: own_draft.Holder) ![]u8 {
+            const own = try own_draft.text(app.alloc, holder);
+            const prompts = v2.unsavedPrompts(app.alloc) catch |err| {
+                debug_trace.logf("draft", "event=unsaved_prompts_unread err={s}", .{@errorName(err)});
+                return own;
+            };
+            defer {
+                for (prompts) |prompt| app.alloc.free(prompt);
+                app.alloc.free(prompts);
+            }
+            if (prompts.len == 0) return own;
+            defer app.alloc.free(own);
+            var bytes: usize = 0;
+            for (prompts) |prompt| bytes += prompt.len + own_draft.separator.len;
+            if (bytes + own.len > App.input_limits.composer_bytes) {
+                debug_trace.logf("draft", "event=unsaved_prompts_left_out count={d} bytes={d} reason=input_limit", .{ prompts.len, bytes });
+                return app.alloc.dupe(u8, own);
+            }
+            var text: std.ArrayList(u8) = .empty;
+            errdefer text.deinit(app.alloc);
+            for (prompts) |prompt| try appendDraftPart(app.alloc, &text, prompt);
+            try appendDraftPart(app.alloc, &text, own);
+            return text.toOwnedSlice(app.alloc);
+        }
+
+        fn appendDraftPart(alloc: std.mem.Allocator, text: *std.ArrayList(u8), part: []const u8) !void {
+            if (part.len == 0) return;
+            if (text.items.len > 0) try text.appendSlice(alloc, own_draft.separator);
+            try text.appendSlice(alloc, part);
         }
 
         fn keepsDrafts() bool {
@@ -3569,9 +3612,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
             defer saver.deinit();
-            if (agent.session_persistence.v2 == null) return;
+            const v2 = agent.session_persistence.v2 orelse return;
             const holder = ownDraftHolder(app) orelse return;
-            const own = own_draft.text(app.alloc, holder) catch |err| {
+            const own = draftText(app, v2, holder) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };

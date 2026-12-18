@@ -2545,6 +2545,15 @@ pub const Session = struct {
     providers: ?*session_usage.Saved = null,
     /// Next accepted-input id candidate on this session handle.
     next_input_id: u64 = 1,
+    /// Before the session reaches the disk (D2), the prompts its log accepted
+    /// and no line withdrew, in order: the log holds them only in memory, so a
+    /// crash would lose them (`unsavedPrompts`). Owned, under `unsaved_mutex`.
+    unsaved_inputs: std.ArrayList(UnsavedInput) = .empty,
+    /// Guards `unsaved_inputs` alone, so the main loop reads them without
+    /// waiting for a write that holds `mutex`.
+    unsaved_mutex: std.Io.Mutex = .init,
+    /// Changes with each change of `unsaved_inputs` (`unsavedPromptsRevision`).
+    unsaved_revision: atomic_value.Value(u64) = .init(0),
     /// Highest log seq known on this session, guarded by `host.write_lock`.
     last_seq: u64 = 0,
     /// Highest log seq present when this resumed session opened, so background
@@ -2856,7 +2865,11 @@ pub const Session = struct {
         const batch = try listPending(a, with_records, pending);
         write_test_controls.recordWriteBatch(batch.events);
         const seq = if (self.import_ts) |ts| try self.handle.appendAt(batch.events, ts) else try self.handle.append(batch.events);
-        if (self.saved()) self.last_seq = @max(self.last_seq, seq);
+        if (self.saved()) {
+            self.last_seq = @max(self.last_seq, seq);
+            // The publish wrote every line the log held in memory (D2).
+            self.forgetUnsavedInputs();
+        }
         if (batch.listed) self.host.listed(pending);
         if (due) |records| self.host.recordsWritten(records);
         if (self.root) for (events) |event| switch (event) {
@@ -3018,6 +3031,8 @@ pub const Session = struct {
         self.captures.deinit(alloc);
         self.clearContinuation();
         self.turn_numbers.deinit(alloc);
+        for (self.unsaved_inputs.items) |input| alloc.free(input.text);
+        self.unsaved_inputs.deinit(alloc);
         if (self.language) |value| alloc.free(value);
         if (self.instructions) |value| alloc.free(value);
         if (self.first_title) |value| alloc.free(value);
@@ -4266,7 +4281,96 @@ pub const Session = struct {
             .images = image_refs,
         } }});
         self.next_input_id = input_id +| 1;
+        self.keepUnsavedInput(input_id, text);
         return input_id;
+    }
+
+    /// A prompt that the session accepted and does not withdraw or send yet.
+    const UnsavedInput = struct {
+        id: u64,
+        /// Owned.
+        text: []u8,
+    };
+
+    /// Keeps `text` while the session is held in memory (D2). Once the log is
+    /// on disk, its line is there and nothing is kept. Without memory the
+    /// prompt is only in the log, which still sends it, as it would without
+    /// this copy; the trace says so (R3.8).
+    fn keepUnsavedInput(self: *Session, input_id: u64, text: []const u8) void {
+        if (self.handle.onDisk()) return;
+        self.unsaved_mutex.lockUncancelable(io_mod.getIo());
+        defer self.unsaved_mutex.unlock(io_mod.getIo());
+        const copy = self.alloc.dupe(u8, text) catch {
+            debug_trace.logf("session", "event=unsaved_prompt_not_kept id={d} bytes={d} reason=out_of_memory", .{ input_id, text.len });
+            return;
+        };
+        self.unsaved_inputs.append(self.alloc, .{ .id = input_id, .text = copy }) catch {
+            self.alloc.free(copy);
+            debug_trace.logf("session", "event=unsaved_prompt_not_kept id={d} bytes={d} reason=out_of_memory", .{ input_id, text.len });
+            return;
+        };
+        _ = self.unsaved_revision.fetchAdd(1, .release);
+    }
+
+    /// Forgets the prompts whose records a write withdrew or delivered.
+    fn dropUnsavedInputs(self: *Session, ids: []const u64) void {
+        if (ids.len == 0) return;
+        self.unsaved_mutex.lockUncancelable(io_mod.getIo());
+        defer self.unsaved_mutex.unlock(io_mod.getIo());
+        var index: usize = 0;
+        var dropped = false;
+        while (index < self.unsaved_inputs.items.len) {
+            const input = self.unsaved_inputs.items[index];
+            if (std.mem.findScalar(u64, ids, input.id) == null) {
+                index += 1;
+                continue;
+            }
+            self.alloc.free(input.text);
+            _ = self.unsaved_inputs.orderedRemove(index);
+            dropped = true;
+        }
+        if (dropped) _ = self.unsaved_revision.fetchAdd(1, .release);
+    }
+
+    /// Forgets every kept prompt once the log is on disk and keeps them.
+    fn forgetUnsavedInputs(self: *Session) void {
+        self.unsaved_mutex.lockUncancelable(io_mod.getIo());
+        defer self.unsaved_mutex.unlock(io_mod.getIo());
+        if (self.unsaved_inputs.items.len == 0) return;
+        for (self.unsaved_inputs.items) |input| self.alloc.free(input.text);
+        self.unsaved_inputs.clearAndFree(self.alloc);
+        _ = self.unsaved_revision.fetchAdd(1, .release);
+    }
+
+    /// A number that changes whenever `unsavedPrompts` can, so a caller on
+    /// the input path copies them only after a change.
+    pub fn unsavedPromptsRevision(self: *const Session) u64 {
+        return self.unsaved_revision.load(.acquire);
+    }
+
+    /// The prompts a crash would lose: before the first turn saves the
+    /// session (D2), each one its log accepted and nothing withdrew or sent
+    /// yet, in the order accepted. Empty once the session is on disk, whose
+    /// log keeps them. Never waits for a write. Caller owns each text and the
+    /// slice, from `alloc`.
+    pub fn unsavedPrompts(self: *Session, alloc: Allocator) ![][]u8 {
+        if (self.handle.onDisk()) {
+            self.forgetUnsavedInputs();
+            return &.{};
+        }
+        self.unsaved_mutex.lockUncancelable(io_mod.getIo());
+        defer self.unsaved_mutex.unlock(io_mod.getIo());
+        const texts = try alloc.alloc([]u8, self.unsaved_inputs.items.len);
+        var copied: usize = 0;
+        errdefer {
+            for (texts[0..copied]) |text| alloc.free(text);
+            alloc.free(texts);
+        }
+        for (self.unsaved_inputs.items) |input| {
+            texts[copied] = try alloc.dupe(u8, input.text);
+            copied += 1;
+        }
+        return texts;
     }
 
     fn buildAcceptedImageRefs(
@@ -4302,6 +4406,7 @@ pub const Session = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         _ = try self.write(&.{.{ .input_withdrawn = .{ .id = input_id } }});
+        self.dropUnsavedInputs(&.{input_id});
     }
 
     /// Records `input_withdrawn` for all `ids` in one batch write. Allocates
@@ -4316,6 +4421,7 @@ pub const Session = struct {
         const events = try arena.allocator().alloc(sm.Event, ids.len);
         for (ids, events) |input_id, *event| event.* = .{ .input_withdrawn = .{ .id = input_id } };
         _ = try self.write(events);
+        self.dropUnsavedInputs(ids);
     }
 
     /// A reader of this session's log for background pending-input restore.
@@ -4703,6 +4809,8 @@ pub const Session = struct {
         const displays = try a.alloc(?[]u8, events.len);
         for (events, displays) |event, *display| display.* = try encodeToolDisplayOutput(a, event);
         var batch: std.ArrayList(sm.Event) = .empty;
+        // The prompts this write marks delivered (`unsavedPrompts`).
+        var delivered: std.ArrayList(u64) = .empty;
         const opens = !self.turn_open;
         var marked = false;
         if (opens) {
@@ -4734,10 +4842,14 @@ pub const Session = struct {
             }
             try batch.append(a, .{ .item = try self.item(a, std.meta.activeTag(event), bytes) });
             if (comptime durable_sessions_enabled) {
-                switch (event) {
-                    .user => |u| if (u.input_id) |input_id| try batch.append(a, .{ .input_delivered = .{ .id = input_id } }),
-                    .steering => |s| if (s.input_id) |input_id| try batch.append(a, .{ .input_delivered = .{ .id = input_id } }),
-                    else => {},
+                const delivered_id: ?u64 = switch (event) {
+                    .user => |u| u.input_id,
+                    .steering => |s| s.input_id,
+                    else => null,
+                };
+                if (delivered_id) |input_id| {
+                    try batch.append(a, .{ .input_delivered = .{ .id = input_id } });
+                    try delivered.append(a, input_id);
                 }
             }
             if (review) |data| try batch.append(a, .{ .item = try self.itemAs(a, file_review_type, data) });
@@ -4762,6 +4874,10 @@ pub const Session = struct {
         }
         try batch.appendSlice(a, tail);
         if (batch.items.len == 0) return;
+        // A turn carries these prompts now, so a crash no longer loses them
+        // unsent, and a later launch must not give them back, though this
+        // write fail, as a first publish to a read-only folder does.
+        defer self.dropUnsavedInputs(delivered.items);
         _ = try self.writeHeld(admitted, batch.items);
         if (!self.turn_open) {
             self.startedTurn(opener, marked);
@@ -28661,6 +28777,87 @@ test "input records held before turn 1 publish with turn 1" {
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), restored.history.len);
     try testing.expectEqualStrings("turn one", restored.history[0].assistant.user.text);
+}
+
+fn expectUnsavedPrompts(s: *Session, expected: []const []const u8) !void {
+    const texts = try s.unsavedPrompts(testing.allocator);
+    defer {
+        for (texts) |text| testing.allocator.free(text);
+        testing.allocator.free(texts);
+    }
+    try testing.expectEqual(expected.len, texts.len);
+    for (expected, texts) |want, got| try testing.expectEqualStrings(want, got);
+}
+
+test "FXC-2841: a new session's accepted prompts are the unsaved ones until turn 1 puts its log on disk" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+
+    const empty_revision = s.unsavedPromptsRevision();
+    try expectUnsavedPrompts(s, &.{});
+    const first = try s.recordInputAccepted("first held prompt");
+    const withdrawn = try s.recordInputAccepted("withdrawn prompt");
+    const third = try s.recordInputAccepted("third held prompt");
+    try testing.expect(s.unsavedPromptsRevision() != empty_revision);
+    try expectUnsavedPrompts(s, &.{ "first held prompt", "withdrawn prompt", "third held prompt" });
+
+    // A withdrawn record is no prompt a crash loses, and the revision says so.
+    const before_withdraw = s.unsavedPromptsRevision();
+    try s.recordInputWithdrawn(withdrawn);
+    try testing.expect(s.unsavedPromptsRevision() != before_withdraw);
+    try expectUnsavedPrompts(s, &.{ "first held prompt", "third held prompt" });
+
+    // Turn 1 publishes the log with every held record (D2): nothing is unsaved after it.
+    try s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("first held prompt"), .input_id = first },
+        .assistant = @constCast("ok"),
+    } }, types.ConversationLanguage.default());
+    try testing.expect(s.saved());
+    try expectUnsavedPrompts(s, &.{});
+    const saved_revision = s.unsavedPromptsRevision();
+    _ = try s.recordInputAccepted("accepted once on disk");
+    try testing.expectEqual(saved_revision, s.unsavedPromptsRevision());
+    try expectUnsavedPrompts(s, &.{});
+
+    // The log on disk keeps what the copy kept, for a resume to give back.
+    var pending = try s.pendingAcceptedInputs(testing.allocator);
+    defer pending.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), pending.ids.len);
+    try testing.expectEqual(third, pending.ids[0]);
+    try testing.expectEqualStrings("third held prompt", pending.texts[0]);
+    try testing.expectEqualStrings("accepted once on disk", pending.texts[1]);
+}
+
+test "FXC-2841: a prompt a turn sent leaves the unsaved ones though its first save fails" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    const sent = try s.recordInputAccepted("sent prompt");
+    _ = try s.recordInputAccepted("waiting prompt");
+
+    // A read-only store refuses the publish of turn 1 (D2).
+    const io = io_mod.getIo();
+    try std.Io.Dir.cwd().createDirPath(io, t.store.manager.root_path);
+    var root = try std.Io.Dir.openDirAbsolute(io, t.store.manager.root_path, .{ .iterate = true });
+    defer root.close(io);
+    try root.setPermissions(io, .fromMode(0o500));
+    defer root.setPermissions(io, .fromMode(0o700)) catch {};
+    if (writesWhateverTheMode(root)) return error.SkipZigTest;
+    const committed = s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("sent prompt"), .input_id = sent },
+        .assistant = @constCast("ok"),
+    } }, types.ConversationLanguage.default());
+    try testing.expect(std.meta.isError(committed));
+    try testing.expect(!s.saved());
+    // The model had the sent prompt, so no launch gives it back; the other still waits.
+    try expectUnsavedPrompts(s, &.{"waiting prompt"});
 }
 
 var test_read_to_count: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};

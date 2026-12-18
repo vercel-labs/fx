@@ -10,6 +10,7 @@ import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx, runTear
 import { processAlive, processGroupAlive } from "./process-alive";
 import {
   answeredToolRun,
+  composerContains,
   type FakeGatewayResponse,
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -1317,6 +1318,166 @@ test.skipIf(!tmuxAvailable())(
         "second killed prompt": { accepted: 1, delivered: 0, withdrawn: 1 },
       });
       expect(readFileSync(join(fixture.root, "stderr.log"), "utf8")).toBe("");
+    } finally {
+      const hookPid = pidWritten(pidFile) ? Number(readFileSync(pidFile, "utf8").trim()) : undefined;
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+// The texts of the new-session drafts fx keeps in the profile (`src/core/session/draft_file.zig`).
+function workspaceDrafts(fixture: Fixture): string[] {
+  const drafts = join(fixture.home, ".fx", "drafts");
+  if (!existsSync(drafts)) return [];
+  return readdirSync(drafts)
+    .map((name) => join(drafts, name, "draft.json"))
+    .filter((path) => existsSync(path))
+    .map((path) => (JSON.parse(readFileSync(path, "utf8")) as { text: string }).text);
+}
+
+// Whether a new-session draft holds each of `texts`, in order.
+function workspaceDraftHolds(fixture: Fixture, texts: string[]): boolean {
+  return workspaceDrafts(fixture).some((draft) => {
+    let from = 0;
+    for (const text of texts) {
+      const at = draft.indexOf(text, from);
+      if (at < 0) return false;
+      from = at + text.length;
+    }
+    return true;
+  });
+}
+
+// FXC-2841: a new session has no folder until its first turn starts (D2), so its log lives in memory. Prompts a
+// /fast hook check holds there live on in the workspace draft: after a kill, the next launch in the folder gives them
+// back in the composer, in order, and sends nothing (`tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash with
+// Fresh, NoAutoSend). Once a turn gives the session its folder, the workspace draft keeps no sent prompt
+// (DraftOnlyBeforeFolder).
+test.skipIf(!tmuxAvailable())(
+  "prompts a /fast hook check holds in a new session come back in the composer after fx is killed during the wait",
+  async () => {
+    const fixture = makeFixture();
+    const pidFile = join(fixture.root, "fresh-kill-hook.pid");
+    const trace = join(fixture.root, "fx-trace.log");
+    writeProjectHooks(
+      fixture,
+      configChangeHooks("fast-waiter", `echo $$ > '${pidFile}'; while [ -d '${fixture.workspace}' ]; do sleep 0.05; done`),
+    );
+    await trust(fixture, "fast-waiter");
+    try {
+      const first = await launchFastCapable(fixture, [fakeGatewayFinalText("never asked")], { FX_TRACE_LOG: trace });
+      await first.session.waitForText("full access ·", TIMEOUT);
+      await first.session.sendText("/fast");
+      await first.session.waitForText("Checking hooks for the setting change", 5_000);
+      await untilChange(fixture.root, () => pidWritten(pidFile));
+      await first.session.sendText("first new-session prompt");
+      await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
+      await first.session.sendText("second new-session prompt");
+      await first.session.waitForText("┋ second new-session prompt", 3_000);
+      // The draft is written a moment after the last change (`draft_saver.zig` quiet_ms).
+      await untilChange(fixture.root, () => workspaceDraftHolds(fixture, ["first new-session prompt", "second new-session prompt"]));
+      expect(existsSync(join(fixture.home, ".fx", "sessions", "v2"))).toBe(false);
+
+      process.kill(first.session.processPid(), "SIGKILL");
+      expect(await first.session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await first.session.kill();
+      first.gateway.stop();
+      shell = null;
+      expect(first.gateway.requestCount()).toBe(0);
+
+      const gateway = startFakeGateway([fakeGatewayFinalText("relaunch answer")], { models: () => fastCatalog });
+      const session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: join(fixture.root, "stderr-relaunch.log"),
+        isolated: true,
+        width: 120,
+        height: 40,
+        env: fxEnv(fixture, gateway, {}),
+      });
+      shell = { session, gateway, fixture };
+      const restored = await session.waitForPane(
+        (pane) => composerContains(pane, "first new-session prompt") && composerContains(pane, "second new-session prompt"),
+        TIMEOUT,
+      );
+      const rows = restored.split("\n");
+      const firstRow = rows.findIndex((row) => /^┃ first new-session prompt\s*$/.test(row));
+      const secondRow = rows.findIndex((row) => /^┃ second new-session prompt\s*$/.test(row));
+      expect(firstRow).toBeGreaterThanOrEqual(0);
+      expect(secondRow).toBeGreaterThan(firstRow);
+      expect(gateway.requestCount()).toBe(0);
+
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("relaunch answer", TIMEOUT);
+      expect(gateway.requestCount()).toBe(1);
+      const body = gateway.requests[0]!.body;
+      expect(body.indexOf("first new-session prompt")).toBeGreaterThanOrEqual(0);
+      expect(body.indexOf("first new-session prompt")).toBeLessThan(body.indexOf("second new-session prompt"));
+      // The session has its folder now, and the sent text left the workspace draft.
+      await untilChange(fixture.root, () => workspaceDrafts(fixture).length === 0);
+      expect(readFileSync(join(fixture.root, "stderr.log"), "utf8")).toBe("");
+      expect(readFileSync(join(fixture.root, "stderr-relaunch.log"), "utf8")).toBe("");
+    } finally {
+      const hookPid = pidWritten(pidFile) ? Number(readFileSync(pidFile, "utf8").trim()) : undefined;
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+// FXC-2841: a new session's first turn runs its UserPromptSubmit hooks before the log has a turn, so the session
+// stays in memory while one waits. The turn's prompt lives on in the workspace draft: after a kill, the next launch
+// gives it back in the composer and sends nothing (`tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash).
+test.skipIf(!tmuxAvailable())(
+  "the first prompt of a new session comes back in the composer after fx is killed while its UserPromptSubmit hook waits",
+  async () => {
+    const fixture = makeFixture();
+    const pidFile = join(fixture.root, "submit-hook.pid");
+    const gate = join(fixture.root, "submit-gate-open");
+    writeProjectHooks(fixture, {
+      hooks: {
+        UserPromptSubmit: [
+          { hooks: [{ type: "command", id: "submit-waiter", command: `echo $$ > '${pidFile}'; while [ ! -f '${gate}' ]; do sleep 0.05; done`, timeout: 60 }] },
+        ],
+      },
+    });
+    await trust(fixture, "submit-waiter");
+    try {
+      const first = await launch(fixture, [fakeGatewayFinalText("never asked")]);
+      await first.session.waitForText("full access ·", TIMEOUT);
+      await first.session.sendText("prompt behind a slow submit hook");
+      await untilChange(fixture.root, () => pidWritten(pidFile));
+      await untilChange(fixture.root, () => workspaceDraftHolds(fixture, ["prompt behind a slow submit hook"]));
+      expect(existsSync(join(fixture.home, ".fx", "sessions", "v2"))).toBe(false);
+
+      process.kill(first.session.processPid(), "SIGKILL");
+      expect(await first.session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await first.session.kill();
+      first.gateway.stop();
+      shell = null;
+      expect(first.gateway.requestCount()).toBe(0);
+      writeFileSync(gate, "");
+
+      const gateway = startFakeGateway([fakeGatewayFinalText("relaunch answer")], { models: () => catalog });
+      const session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: join(fixture.root, "stderr-relaunch.log"),
+        isolated: true,
+        width: 120,
+        height: 40,
+        env: fxEnv(fixture, gateway, {}),
+      });
+      shell = { session, gateway, fixture };
+      await session.waitForPane((pane) => composerContains(pane, "prompt behind a slow submit hook"), TIMEOUT);
+      expect(gateway.requestCount()).toBe(0);
+
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("relaunch answer", TIMEOUT);
+      expect(gateway.requestCount()).toBe(1);
+      expect(gateway.requests[0]!.body).toContain("prompt behind a slow submit hook");
+      await untilChange(fixture.root, () => workspaceDrafts(fixture).length === 0);
+      expect(readFileSync(join(fixture.root, "stderr.log"), "utf8")).toBe("");
+      expect(readFileSync(join(fixture.root, "stderr-relaunch.log"), "utf8")).toBe("");
     } finally {
       const hookPid = pidWritten(pidFile) ? Number(readFileSync(pidFile, "utf8").trim()) : undefined;
       if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
