@@ -540,7 +540,7 @@ test "a JSON member nested past the depth limit is refused on decode and on enco
         @memset(nested[levels..], ']');
         const deep = try std.json.parseFromSliceLeaky(std.json.Value, arena, nested, .{});
         // `_meta` is lenient, so a member past the limit is dropped.
-        const text = try std.fmt.allocPrint(arena, "{{\"stopReason\":\"end_turn\",\"_meta\":{s}}}", .{nested});
+        const text = try arena.print("{{\"stopReason\":\"end_turn\",\"_meta\":{s}}}", .{nested});
         var response: types.PromptResponse = undefined;
         try decodeText(arena, types.PromptResponse.table, &response, text);
         try std.testing.expectEqual(levels == limit, response.meta != null);
@@ -551,7 +551,7 @@ test "a JSON member nested past the depth limit is refused on decode and on enco
         const written = encode(types.PromptResponse.table, &built, &out.writer);
         if (levels == limit) try written else try std.testing.expectError(error.TooDeep, written);
         // An unknown variant keeps its members in one more object.
-        const other_text = try std.fmt.allocPrint(arena, "{{\"action\":\"later\",\"x\":{s}}}", .{nested[1 .. nested.len - 1]});
+        const other_text = try arena.print("{{\"action\":\"later\",\"x\":{s}}}", .{nested[1 .. nested.len - 1]});
         var answer: types.CreateElicitationResponse = undefined;
         const decoded = decodeText(arena, types.CreateElicitationResponse.table, &answer, other_text);
         if (levels == limit) try decoded else try std.testing.expectError(error.TooDeep, decoded);
