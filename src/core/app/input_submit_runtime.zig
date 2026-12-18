@@ -13,6 +13,7 @@ const entity_spans = @import("../shared/entity_spans.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
+const turn_clock = @import("../output/turn_clock.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const app_upgrade_runtime = @import("app_upgrade_runtime.zig");
@@ -29,10 +30,6 @@ pub const PendingSubmission = submission_state.PendingSubmission;
 pub const PromptView = submission_state.PromptView;
 pub const PendingSkillRefresh = submission_state.PendingSkillRefresh;
 pub const PendingMcpReload = submission_state.PendingMcpReload;
-
-/// What a prompt that stopped waiting for an MCP reload says, so the person
-/// knows its turn does not have the change yet.
-const mcp_reload_skipped_notice = "The MCP config is still loading, so this prompt uses the servers fx had.";
 pub const State = submission_state.State;
 
 fn buildPendingPromptDraft(
@@ -184,6 +181,8 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (pending.phase != .awaiting_auth) return false;
             pending.phase = .adopted;
             pending.wait = null;
+            // The sign-in is done, so the prompt's clock goes on from where it stopped.
+            pending.syncClock(wallNowMs(app));
             agent.submission.retry_after_auth = false;
             app.shell.render_requests.request(.footer);
             debug_trace.eventf(
@@ -401,6 +400,8 @@ pub fn SubmitRuntime(comptime App: type) type {
             // A compaction checks the credential before it starts, which runs only on screen.
             if (view == .on_screen) collect_context_compaction(app, agent);
             var pending = if (agent.submission.pending) |*value| value else return;
+            // Every phase change below syncs too; this catches one made elsewhere, such as a cancelled sign-in.
+            pending.syncClock(wallNowMs(app));
             if (view == .on_screen and pending.phase == .awaiting_frame and sizeRefused(app)) {
                 // fx refuses a pane too small or too large to draw and commits no frame, so no frame can show
                 // the prompt's preview. Adoption writes the prompt's own card, and the first frame after the
@@ -464,6 +465,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                         .rejected => {
                             pending = &agent.submission.pending.?;
                             pending.phase = .awaiting_auth;
+                            pending.syncClock(wallNowMs(app));
                             requestPromptRetryAfterAuth(agent);
                             debug_trace.eventf(
                                 "input",
@@ -484,6 +486,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     pending = &agent.submission.pending.?;
                     if (!admitted) {
                         pending.phase = .awaiting_auth;
+                        pending.syncClock(wallNowMs(app));
                         requestPromptRetryAfterAuth(agent);
                         debug_trace.eventf(
                             "input",
@@ -874,6 +877,8 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (held.items.len == 0) return false;
             const draft = held.orderedRemove(0);
             agent.submission.pending = PendingSubmission.init(draft);
+            // The held prompt's own clock starts now: it waited behind another prompt, not on its own setup.
+            agent.submission.pending.?.startClock(wallNowMs(app));
             noteWait(&agent.submission.pending.?, .starting_turn);
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
@@ -900,10 +905,18 @@ pub fn SubmitRuntime(comptime App: type) type {
             agent.worker.withdrawAcceptedInput(input_id);
         }
 
-        /// Notes what the waiting prompt waits for now, on the clock the
-        /// activity row reads. The same wait keeps its start (`wait.begin`).
+        /// Notes the setup step the waiting prompt waits for now. The same
+        /// wait keeps its start (`wait.begin`). The activity row names no
+        /// step: it says Working on the prompt's clock from Enter.
         fn noteWait(pending: *PendingSubmission, name: wait.Name) void {
             pending.wait = wait.begin(pending.wait, name, io_mod.milliTimestamp());
+        }
+
+        /// The wall clock the activity row reads. A test app that declares
+        /// `wallNowMs` steps it to an exact time.
+        fn wallNowMs(app: *App) i64 {
+            if (comptime @hasDecl(App, "wallNowMs")) return app.wallNowMs();
+            return io_mod.milliTimestamp();
         }
 
         /// Whether a prompt whose skill refresh has not finished keeps
@@ -928,7 +941,7 @@ pub fn SubmitRuntime(comptime App: type) type {
 
         /// Whether a prompt keeps waiting for the MCP reload that still runs.
         /// Past the limit, the prompt goes with the servers fx has: the reload
-        /// changes them after its turn, and a notice says so. A reload that is
+        /// changes them after its turn. A reload that is
         /// changing the host right then holds the prompt until it is done, so
         /// no turn starts on servers that change under it.
         fn mcpReloadStillHolds(app: *App, pending: *PendingSubmission) bool {
@@ -941,6 +954,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             const started_ms = pending.mcp_reload_wait_started_ms.?;
             if (submission_state.waitsForMcpReload(started_ms, now_ms)) return true;
             if (!App.holdMcpReloadPastTurn(app)) return true;
+            // A routine fallback: the trace keeps the record, and the transcript says nothing.
             debug_trace.eventf(
                 "input",
                 "pending_prompt_mcp_reload_skipped",
@@ -948,9 +962,6 @@ pub fn SubmitRuntime(comptime App: type) type {
                 "waited_ms={d} limit_ms={d} reason=reload_not_finished sent_with=current_servers",
                 .{ now_ms - started_ms, submission_state.mcp_reload_wait_ms },
             );
-            app.writeDomainNotice(.{ .topic = "mcp", .tone = .neutral, .body = mcp_reload_skipped_notice }, true) catch |err| {
-                debug_trace.logf("input", "pending_prompt_mcp_reload_notice_failed err={s}", .{@errorName(err)});
-            };
             return false;
         }
 
@@ -1769,6 +1780,8 @@ pub fn SubmitRuntime(comptime App: type) type {
             );
             recordDraftAccepted(agent, &draft);
             agent.submission.pending = PendingSubmission.init(draft);
+            // The activity row counts from this Enter.
+            agent.submission.pending.?.startClock(wallNowMs(app));
             // Taken here, before the composer empties, which forgets the draft refresh.
             if (comptime @hasDecl(App, "takeDraftSkillRefresh")) {
                 agent.submission.pending.?.skill_refresh_generation = App.takeDraftSkillRefresh(app);
@@ -3055,6 +3068,8 @@ const PendingLifecycleFake = struct {
     /// The awake clock `SubmitRuntime` reads for the skill refresh limit;
     /// null reads the real one.
     awake_now_ms: ?i64 = null,
+    /// The wall clock the activity row's clock reads; null reads the real one.
+    wall_now_ms: ?i64 = null,
     held_admissions: [8]HeldAdmission = undefined,
     held_admission_count: usize = 0,
     /// The held prompt, by its place in the flush, whose admission fails.
@@ -3181,6 +3196,10 @@ const PendingLifecycleFake = struct {
 
     pub fn awakeNowMs(self: *PendingLifecycleFake) i64 {
         return self.awake_now_ms orelse io_mod.awakeMilliTimestamp();
+    }
+
+    pub fn wallNowMs(self: *PendingLifecycleFake) i64 {
+        return self.wall_now_ms orelse io_mod.milliTimestamp();
     }
 
     pub fn writeDomainNotice(
@@ -3458,7 +3477,7 @@ test "a waiting prompt waits for the MCP reload that runs, names the wait, and i
     try std.testing.expectEqual(@as(usize, 0), app.notice_count);
 }
 
-test "a prompt that waits for an MCP reload goes with the servers fx has at the limit, says so, and waits while the reload changes them" {
+test "a prompt that waits for an MCP reload goes with the servers fx has at the limit, with no notice, and waits while the reload changes them" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3496,15 +3515,15 @@ test "a prompt that waits for an MCP reload goes with the servers fx has at the 
     try std.testing.expectEqual(@as(usize, 0), app.notice_count);
     try std.testing.expectEqual(wait.Name.loading_mcp_config, app.agent().submission.wait().?.name);
 
-    // Then it still reads a busy pin: the prompt closes the gate for its turn, goes, and says so once.
+    // Then it still reads a busy pin: the prompt closes the gate for its turn and goes. The routine fallback
+    // writes no notice; the trace line below keeps the record.
     app.mcp_reload_changing = false;
     Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
     try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expect(!app.agent().worker.held);
     try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
     try std.testing.expectEqual(@as(usize, 1), app.mcp_reload_held_past_turn);
-    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
-    try std.testing.expectEqualStrings(mcp_reload_skipped_notice, app.lastNotice());
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
 
     debug_trace.shutdown();
     var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
@@ -3539,7 +3558,7 @@ test "a prompt that waited its limit for its skill refresh does not wait for the
     try std.testing.expectEqual(@as(?i64, started_ms), app.agent().submission.pending.?.mcp_reload_wait_started_ms);
     try std.testing.expectEqual(@as(usize, 1), app.finalization_count);
     try std.testing.expectEqual(@as(usize, 1), app.mcp_reload_held_past_turn);
-    try std.testing.expectEqualStrings(mcp_reload_skipped_notice, app.lastNotice());
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
 }
 
 test "Ctrl+C while a prompt waits for an MCP reload withdraws the prompt and leaves the reload to land" {
@@ -3847,7 +3866,92 @@ test "a prompt sent with no skill refresh from its writing asks for one of its o
     try std.testing.expectEqual(@as(usize, 1), app.skill_refresh_requests);
 }
 
-test "a waiting prompt says what it waits for at each step, and each wait starts when it begins" {
+test "a waiting prompt's row counts from its Enter through fx's own setup and a hook check, and holds still only while the person signs in" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator, .wall_now_ms = 10_000 };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "count from here", &.{}));
+    const turn_id = app.agent().submission.pending.?.draft.turn_id;
+    try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 10_000 } }, app.agent().submission.row());
+    app.wall_now_ms = 10_200;
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+
+    // fx's own setup, each step on a later tick: none of them moves the clock's start.
+    const steps = [_]struct { credential: PendingLifecycleFake.CredentialReadiness, token_pass: @TypeOf(app.token_pass), skill_refresh: @TypeOf(app.skill_refresh) }{
+        .{ .credential = .{ .pending = .reading_keychain }, .token_pass = .current, .skill_refresh = .current },
+        .{ .credential = .{ .pending = .refreshing_sign_in }, .token_pass = .current, .skill_refresh = .current },
+        .{ .credential = .current, .token_pass = .pending, .skill_refresh = .current },
+        .{ .credential = .current, .token_pass = .current, .skill_refresh = .pending },
+    };
+    for (steps, 1..) |step, tick| {
+        app.wall_now_ms = 10_000 + @as(i64, @intCast(tick)) * 1_000;
+        app.credential = step.credential;
+        app.token_pass = step.token_pass;
+        app.skill_refresh = step.skill_refresh;
+        Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+        try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+        try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 10_000 } }, app.agent().submission.row());
+    }
+
+    // A hook check shows its own line, and its time counts: it is fx's work, not the person's.
+    app.skill_refresh = .current;
+    app.hook_gate.pending = true;
+    app.wall_now_ms = 15_000;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.awaiting_hook_check, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PromptRow.own_state, app.agent().submission.row());
+    app.hook_gate.pending = false;
+    app.wall_now_ms = 18_000;
+    // The credential no longer holds, so the check runs again and renews the sign-in.
+    app.credential_holds = false;
+    app.credential = .{ .pending = .refreshing_sign_in };
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.adopted, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 10_000 } }, app.agent().submission.row());
+
+    // The person signs in for 10 s: the row shows the sign-in, and that time is left out.
+    app.credential = .rejected;
+    app.wall_now_ms = 19_000;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.awaiting_auth, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PromptRow.own_state, app.agent().submission.row());
+    app.wall_now_ms = 25_000;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    app.wall_now_ms = 29_000;
+    app.credential = .current;
+    try std.testing.expect(Runtime.resumePendingPromptAfterAuth(&app, (&app).agent(), "auth_completion"));
+    try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 20_000 } }, app.agent().submission.row());
+
+    // Queued for the worker, the same clock goes on, and the turn of this prompt takes it.
+    app.wall_now_ms = 30_000;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 20_000 } }, app.agent().submission.row());
+    const clock = app.agent().submission.pending.?.clock;
+    try std.testing.expectEqual(@as(i64, 20_000), turn_clock.turnStartMs(clock, turn_id, 31_000));
+    // Another turn never takes it.
+    try std.testing.expectEqual(@as(i64, 31_000), turn_clock.turnStartMs(clock, turn_id + 1, 31_000));
+}
+
+test "a held prompt that takes the waiting place starts a clock of its own" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator, .wall_now_ms = 1_000 };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    try std.testing.expectEqual(Runtime.PendingInstall.installed, try Runtime.installPendingSubmission(&app, (&app).agent(), "first", &.{}));
+    app.wall_now_ms = 2_000;
+    try std.testing.expectEqual(Runtime.PendingInstall.held, try Runtime.installPendingSubmission(&app, (&app).agent(), "second", &.{}));
+    try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 1_000 } }, app.agent().submission.row());
+
+    // The first prompt leaves before the worker took it, and the held one takes its place later.
+    app.wall_now_ms = 7_000;
+    Runtime.clearPendingSubmission(&app, (&app).agent(), "test_withdrawn");
+    try std.testing.expectEqualStrings("second", app.agent().submission.pending.?.draft.prompt);
+    try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 7_000 } }, app.agent().submission.row());
+}
+
+test "a waiting prompt notes the setup step it waits for, and each step's wait starts when it begins" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
     defer app.deinit();

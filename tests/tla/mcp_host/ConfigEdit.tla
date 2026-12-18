@@ -355,8 +355,8 @@ FileNext ==
 \* waits at its gate while any turn runs, so a turn keeps the servers it started with; a person's check opens the
 \* gate. Each pass of the loop opens a waiting gate while no turn runs and closes it again while one does. A prompt
 \* waits for the reload that runs, and the one more after it, so its turn has the change; it never starts one of its
-\* own. Past its limit it closes the gate for its turn and says it goes with the servers fx had, unless the reload is
-\* changing the host right then, which it waits for. The pass takes the outcome. One reload runs at a time: a change
+\* own. Past its limit it closes the gate for its turn and goes with the servers fx had, which the trace records,
+\* unless the reload is changing the host right then, which it waits for. The pass takes the outcome. One reload runs at a time: a change
 \* a check sees while one runs makes one more run after it. Exit cancels the reload, which then changes no host, and
 \* none starts.
 \* The configs above leave it off (`Reload == FALSE`), so its variables keep fixed values; ConfigEdit.reload.cfg
@@ -658,6 +658,6 @@ TurnKeepsServers == ~changedInTurn
 \* No reload goes on to change the host once exit began.
 ExitChangesNothing == ~changedAtExit
 
-\* A prompt goes without the change a reload loads only past its limit, which is when it says so.
+\* A prompt goes without the change a reload loads only past its limit, which is when the trace records it.
 PromptWaitsForReload == ~early
 ====

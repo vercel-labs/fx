@@ -2,7 +2,6 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
-const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_commands = @import("app_commands.zig");
@@ -42,6 +41,7 @@ const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
+const turn_clock = @import("../output/turn_clock.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const footer_viewport = @import("../../ui/footer/viewport.zig");
 const render_request = @import("../../ui/render_request.zig");
@@ -906,6 +906,14 @@ pub fn Runtime(comptime App: type) type {
         var effort_picker_labels_buf: [types.ReasoningEffort.max_options + 1][]const u8 = undefined;
         var speed_picker_column: input_completion_runtime.CompletionRuntime(App).SpeedColumn = .{};
         var provider_picker_column: provider_picker_runtime.ColumnBuffer = .{};
+        /// The clock of `agent`'s waiting row while no turn of its own shows:
+        /// its waiting prompt's from Enter, or, with no prompt, the clock of a
+        /// provider or team switch the person started (`PromptRow.clockOr`).
+        /// The footer and the event loop's beat both read it.
+        pub fn waitingRowClock(app: *App, agent: *AppAgent) ?turn_clock.Marks {
+            return agents.waitingRowOf(agent).clockOr(app_auth_runtime.Runtime(App).switchPreparationStartedMs(app));
+        }
+
         noinline fn footerContext(
             app: *App,
             agent: *AppAgent,
@@ -1115,7 +1123,6 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            const waits = agents.waitsOf(agent);
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
             if (comptime agents.hasAgentField(App, "routed_model")) {
                 if (pending_model == null) {
@@ -1152,8 +1159,7 @@ pub fn Runtime(comptime App: type) type {
                 .stream = visible_stream,
                 .compaction = if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) agent.worker.compactionActivitySnapshot() else .{},
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
-                .shown_wait = wait.shown(&waits, now_ms),
-                .wait_pending = wait.shown(&waits, now_ms) == null and wait.oldest(&waits) != null,
+                .waiting_clock = waitingRowClock(app, agent),
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
                 // A launch credential still loading must not flash "run /login".
@@ -2417,7 +2423,7 @@ pub fn Runtime(comptime App: type) type {
             }
             return .{
                 .shadow_state = result.state(),
-                // A wait row changes only on its beat, which the event loop wakes for (`requestWaitRowDue`).
+                // A waiting row changes only on its beat, which the event loop wakes for (`requestWaitRowDue`).
                 .animation_visible = (frame_ctx.activity_result.painted and !render_input.waitHoldsRow(footer_ctx)) or
                     footer_frame.composed.loading_marker_visible,
                 .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
@@ -4666,12 +4672,16 @@ fn expectPendingCardFramesAfter(
     for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
 
     switch (kind) {
-        .submitted_prompt => app.agent().submission.pending = .{ .draft = .{
-            .turn_id = 1,
-            .prompt = try alloc.dupe(u8, message),
-            .images = &.{},
-            .skill_display_spans = &.{},
-        } },
+        // Its clock starts at its Enter, as `installPendingSubmission` starts it.
+        .submitted_prompt => app.agent().submission.pending = .{
+            .draft = .{
+                .turn_id = 1,
+                .prompt = try alloc.dupe(u8, message),
+                .images = &.{},
+                .skill_display_spans = &.{},
+            },
+            .clock = .start(1, io_mod.milliTimestamp()),
+        },
         .steering => {
             app.agent().stream.active = true;
             app.agent().stream.phase = .thinking;
@@ -4705,12 +4715,11 @@ fn expectPendingCardFramesAfter(
 }
 
 /// The activity row under a pending card: a submitted prompt that waits to
-/// start says Working from its first frame, also before its wait has lasted
-/// the grace (`wait.wait_grace_ms`), and steering shows the word of the turn
-/// it joins, here one whose model thinks.
+/// start says Working with its seconds from its first frame, and steering
+/// shows the word of the turn it joins, here one whose model thinks.
 inline fn pendingCardActivityRow(comptime kind: PendingCardKind) []const u8 {
     return switch (kind) {
-        .submitted_prompt => "• Working",
+        .submitted_prompt => "• Working (0s)",
         .steering => "• Thinking",
     };
 }
@@ -5234,12 +5243,16 @@ fn expectTallPendingPromptReachesScrollback(rows: u16, preview_tail: usize) !voi
     const first_line = "FIRST_PROMPT_LINE";
     const last_line = "LAST_PROMPT_LINE";
     const prompt = first_line ++ "\n" ++ text_utils.repeat("PASTE_BODY\n", 60) ++ last_line;
-    app.agent().submission.pending = .{ .draft = .{
-        .turn_id = 1,
-        .prompt = try alloc.dupe(u8, prompt),
-        .images = &.{},
-        .skill_display_spans = &.{},
-    } };
+    // Its clock starts at its Enter, as `installPendingSubmission` starts it, so its Working row takes a row.
+    app.agent().submission.pending = .{
+        .draft = .{
+            .turn_id = 1,
+            .prompt = try alloc.dupe(u8, prompt),
+            .images = &.{},
+            .skill_display_spans = &.{},
+        },
+        .clock = .start(1, io_mod.milliTimestamp()),
+    };
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
     try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
     try std.testing.expect(app.shell.transcript_commit_state == .stable);
@@ -8743,7 +8756,6 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
 
 test "core.app_render_runtime compaction row shows its count and its own clock in the VT, then the turn row goes on" {
     const activity_status = @import("../output/activity_status.zig");
-    const turn_clock = @import("../output/turn_clock.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10787,4 +10799,42 @@ test "an inline approval counts as shown only when its frame held the whole foot
     const cut = inlineApprovalReceipt(prompt.projection(), narrow, true, band, 12).?;
     try std.testing.expectEqual([3]bool{ true, false, true }, cut.choice_labels_whole);
     try std.testing.expect(!cut.all_decision_controls_visible);
+}
+
+test "the waiting row runs on a switch's clock only while no prompt waits, so the switch's time never joins a prompt's" {
+    const SwitchApp = struct {
+        main_agent: agents.Agent = .{},
+        auth: struct {
+            started_ms: ?i64 = null,
+
+            pub fn providerPreparationStartedMs(self: *const @This()) ?i64 {
+                return self.started_ms;
+            }
+        } = .{},
+    };
+    const R = Runtime(SwitchApp);
+    var app: SwitchApp = .{};
+    defer app.main_agent.submission.pending = null;
+    try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
+
+    // The person picked a provider or a team, and its switch prepares with no prompt waiting.
+    app.auth.started_ms = 5_000;
+    try std.testing.expectEqual(@as(?turn_clock.Marks, .{ .started_ms = 5_000 }), R.waitingRowClock(&app, &app.main_agent));
+
+    // A prompt typed while the switch prepares counts from its own Enter.
+    app.main_agent.submission.pending = .init(.{ .turn_id = 3, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} });
+    app.main_agent.submission.pending.?.startClock(9_000);
+    try std.testing.expectEqual(@as(?turn_clock.Marks, .{ .started_ms = 9_000 }), R.waitingRowClock(&app, &app.main_agent));
+    // While it shows a sign-in, that shows in the row's place, with no switch clock under it.
+    app.main_agent.submission.pending.?.phase = .awaiting_auth;
+    try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
+
+    // A turn shows its own row.
+    app.main_agent.submission.pending = null;
+    app.main_agent.stream.active = true;
+    try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
+    // Once the switch ends, nothing is left of its clock.
+    app.main_agent.stream.active = false;
+    app.auth.started_ms = null;
+    try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
 }

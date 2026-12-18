@@ -2275,6 +2275,12 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  // The row of a prompt that waits to start, such as one that waits for its
+  // skill refresh: Working with its seconds from Enter, whatever fx waits for
+  // (`src/core/output/turn_clock.zig` PromptClock). Its bullet blinks, so the
+  // row can start with a space.
+  const WAITING_ROW = /Working \(\d+s\)/;
+
   // The same hold as the test above: a prompt sent now waits about 5 s for its
   // skill refresh, in the adopted phase. Returns once the composer shows.
   async function launchWithHeldSkillRefresh(f: Fixture, tracePath: string, options: { remainOnExit?: boolean; env?: Record<string, string | undefined> } = {}): Promise<{ session: TmuxSession; locks: { release: () => void } }> {
@@ -2382,9 +2388,10 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
-  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh says Loading skills with its seconds, then Working with its seconds until its turn sends a request, and still Working, never Thinking, while a model that does not reason runs", async () => {
-    // The activity row names the wait after its grace (`src/core/wait/wait.zig`
-    // wait_grace_ms); no model runs yet, so it never says Thinking.
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh says Working with its seconds from Enter, goes on with no reset when its turn starts, and still says Working, never Thinking, while a model that does not reason runs", async () => {
+    // The activity row says Working on one clock from Enter for every setup
+    // wait (`src/core/output/turn_clock.zig` PromptClock), and the prompt's turn
+    // goes on from it; no model runs yet, so it never says Thinking.
     let release: () => void = () => {};
     const held_reply = new Promise<void>(resolve => { release = resolve; });
     const f = fixture(async body => {
@@ -2397,19 +2404,21 @@ describe("mods change a running fx", () => {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const first = f.requests.length;
       await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
-      const waiting = await waitForPane(held.session, p => /Loading skills \(\d+s\)/.test(p));
-      expect(waiting).toMatch(/Loading skills \(\d+s\)/);
-      expect(waiting).not.toContain("Thinking");
+      const waiting = await waitForPane(held.session, p => WAITING_ROW.test(p));
+      expect(waiting).toMatch(WAITING_ROW);
+      expect(waiting).not.toMatch(/Loading skills|Thinking/);
       // Its seconds go on while it waits.
-      const later = await waitForPane(held.session, p => /Loading skills \([2-9]s\)/.test(p));
-      expect(later).toMatch(/Loading skills \([2-9]s\)/);
-      expect(later).not.toContain("Thinking");
+      const later = await waitForPane(held.session, p => /Working \([2-9]s\)/.test(p));
+      expect(later).toMatch(/Working \([2-9]s\)/);
+      expect(later).not.toMatch(/Loading skills|Thinking/);
       expect(f.requests.length).toBe(first);
 
-      // Past the refresh limit the prompt goes and its turn starts. The turn lists the profiles, which the same
-      // locks hold, so no request goes out yet: the row says Working with its seconds, never Thinking.
-      const starting = await waitForPane(held.session, p => /Working \(\d+s\)/.test(p));
-      expect(starting).toMatch(/Working \(\d+s\)/);
+      // Past the refresh limit (5 s) the prompt goes and its turn starts. The turn lists the profiles, which the
+      // same locks hold, so no request goes out yet: the row says Working, its seconds going on from Enter, never
+      // back to zero, and never Thinking.
+      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=pending_prompt_queued"), TIMEOUT_MS)).toBe(true);
+      const starting = await waitForPane(held.session, p => WAITING_ROW.test(p));
+      expect(Number(/Working \((\d+)s\)/.exec(starting)?.[1])).toBeGreaterThanOrEqual(4);
       expect(starting).not.toMatch(/Loading skills|Starting|Thinking/);
       expect(chatMessagesSince(f, first).length).toBe(0);
       // Every check that needs the locks is done; the held reply keeps the model running for the checks below.
@@ -2706,7 +2715,7 @@ describe("mods change a running fx", () => {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const session = held.session;
       await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
-      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+      expect(await waitForPane(session, p => WAITING_ROW.test(p))).toMatch(WAITING_ROW);
       await session.sendText("/provider vercel api-key env");
       const refused = "Credential switching is unavailable until active and queued work finishes.";
       expect(await waitForPane(session, p => p.includes(refused) || p.includes("Switched credential to"))).toContain(refused);
@@ -2780,7 +2789,7 @@ describe("mods change a running fx", () => {
       });
       const session = held.session;
       await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
-      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+      expect(await waitForPane(session, p => WAITING_ROW.test(p))).toMatch(WAITING_ROW);
 
       // No plan is saved, so the method signs in, and the sign-in waits.
       const signInWaits = "Google sign-in is unavailable until active and queued work finishes.";
@@ -2847,7 +2856,7 @@ describe("mods change a running fx", () => {
       });
       const session = held.session;
       await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
-      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+      expect(await waitForPane(session, p => WAITING_ROW.test(p))).toMatch(WAITING_ROW);
 
       const signInWaits = "Vercel sign-in is unavailable until active and queued work finishes.";
       await session.sendText("/provider vercel oauth");
@@ -2858,7 +2867,7 @@ describe("mods change a running fx", () => {
 
       // Ctrl+C withdraws the waiting prompt, so nothing holds the credential now: the sign-in opens.
       await session.sendKeys("C-c");
-      expect(await waitForPane(session, p => !p.includes("Loading skills"))).not.toContain("Loading skills");
+      expect(await waitForPane(session, p => !WAITING_ROW.test(p))).not.toMatch(WAITING_ROW);
       await session.sendText("/provider vercel oauth");
       expect(signInOpened(await waitForPane(session, p => signInOpened(p) || p.split(signInWaits).length > 2))).toBe(true);
       expect(await waitForCondition(() => deviceRequests.length > 0, TIMEOUT_MS)).toBe(true);
@@ -2901,7 +2910,7 @@ describe("mods change a running fx", () => {
       held = await launchWithHeldSkillRefresh(f, tracePath, { env: useVercelLogin(f, issuer.issuerUrl, gateway) });
       const session = held.session;
       await sendAndWaitForAdoption(session, tracePath, "vercel prompt waits");
-      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+      expect(await waitForPane(session, p => WAITING_ROW.test(p))).toMatch(WAITING_ROW);
 
       await session.sendText("/logout");
       expect(await waitForPane(session, p => p.includes(signOutWaits) || p.includes("Signed out of fx"))).toContain(signOutWaits);
@@ -2939,7 +2948,7 @@ describe("mods change a running fx", () => {
       held = await launchWithHeldSkillRefresh(f, tracePath, { env: useVercelLogin(f, issuer.issuerUrl, gateway) });
       const session = held.session;
       await sendAndWaitForAdoption(session, tracePath, "vercel prompt waits");
-      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+      expect(await waitForPane(session, p => WAITING_ROW.test(p))).toMatch(WAITING_ROW);
 
       await session.sendText("/logout codex");
       expect(await waitForPane(session, p => p.includes("No Codex login session found.") || p.includes(signOutWaits))).toContain("No Codex login session found.");
@@ -2978,7 +2987,7 @@ describe("mods change a running fx", () => {
       });
       const session = held.session;
       await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
-      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+      expect(await waitForPane(session, p => WAITING_ROW.test(p))).toMatch(WAITING_ROW);
 
       const signInWaits = "Vercel sign-in is unavailable until active and queued work finishes.";
       await session.sendText("/provider vercel oauth");
@@ -3109,6 +3118,8 @@ describe("mods change a running fx", () => {
   const mcpServersJson = (...names: string[]) =>
     JSON.stringify({ mcpServers: Object.fromEntries(names.map(name => [name, { command: process.execPath, args: [MCP_STDIO_FIXTURE] }])) });
   const MCP_RELOADING = "loading the changed config…";
+  // The notice a prompt that stopped waiting for the reload once wrote. fx writes none now: the fallback is
+  // routine, and the trace keeps its record (`src/core/app/input_submit_runtime.zig` mcpReloadStillHolds).
   const MCP_RELOAD_SKIPPED = "The MCP config is still loading, so this prompt uses the servers fx had.";
   const reloadsApplied = (tracePath: string) => (readFileSync(tracePath, "utf8").match(/MCP config reload applied outcome=\w+/g) ?? []);
 
@@ -3123,7 +3134,7 @@ describe("mods change a running fx", () => {
     return Date.now() - pressed;
   }
 
-  test.skipIf(!tmuxAvailable())("a prompt sent while a changed MCP config waits on mod pin locks keeps typing live, waits at most the limit, says it uses the servers fx had, and the change lands after its turn", async () => {
+  test.skipIf(!tmuxAvailable())("a prompt sent while a changed MCP config waits on mod pin locks keeps typing live, waits at most the limit, goes with the servers fx had with no notice, and the change lands after its turn", async () => {
     const prompt = "prompt under locked pins";
     let releaseFirst: (() => void) | null = null;
     let replies = 0;
@@ -3150,9 +3161,12 @@ describe("mods change a running fx", () => {
       await session.sendKeys("BSpace");
       await session.sendKeys("BSpace");
 
-      // The prompt waits, typing live; at the limit it goes with the servers fx had, and says so.
-      expect(await waitForPane(session, p => p.includes(MCP_RELOAD_SKIPPED), TIMEOUT_MS)).toContain(MCP_RELOAD_SKIPPED);
+      // The prompt waits, typing live, its row saying Working; at the limit it goes with the servers fx had. The
+      // trace keeps the record, and the transcript says nothing of this routine fallback.
+      expect(await waitForPane(session, p => WAITING_ROW.test(p))).toMatch(WAITING_ROW);
+      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=pending_prompt_mcp_reload_skipped"), TIMEOUT_MS)).toBe(true);
       expect(await waitForCondition(() => releaseFirst !== null, TIMEOUT_MS)).toBe(true);
+      expect(await session.capturePane()).not.toContain(MCP_RELOAD_SKIPPED);
       const skipped = /event=pending_prompt_mcp_reload_skipped turn_id=\d+ waited_ms=(\d+) limit_ms=5000 reason=reload_not_finished sent_with=current_servers/.exec(readFileSync(tracePath, "utf8"));
       expect(skipped).not.toBeNull();
       expect(Number(skipped![1])).toBeGreaterThanOrEqual(5000);
@@ -3175,6 +3189,7 @@ describe("mods change a running fx", () => {
       await session.waitForReplyAndTurnEnd("mcp reload reply 2", TIMEOUT_MS);
       expect(sentSince(f, second)).toContain("second-srv");
       expect(readFileSync(tracePath, "utf8").match(/event=pending_prompt_mcp_reload_skipped/g)).toHaveLength(1);
+      expect(await session.capturePane()).not.toContain(MCP_RELOAD_SKIPPED);
       await session.sendText("/mcp");
       const menu = await waitForPane(session, p => p.includes("second-srv"));
       expect(menu).toContain("first-srv");
@@ -4428,7 +4443,7 @@ describe("mod connections in fx models and fx provider", () => {
       await session.sendLiteral("/provider glm");
       await waitForPane(session, (text) => text.includes("/provider glm"), 10_000);
       await session.sendKeys("Enter");
-      await session.waitForText("Configured provider authentication is unavailable. Check the connection's auth in mod glm. The current provider is unchanged.", TIMEOUT_MS);
+      await session.waitForText("Configured provider authentication is unavailable. Check the connection's auth in mod glm. Still using local.", TIMEOUT_MS);
 
       expect(readFileSync(f.settingsPath, "utf8")).toBe(before);
       expect(f.requests).toHaveLength(0);
@@ -4465,7 +4480,7 @@ describe("mod connections in fx models and fx provider", () => {
       expect(pane).toContain("after fx started");
       expect(pane).not.toContain("session was saved");
       expect(pane).not.toContain("temporarily unavailable");
-      expect(pane).toContain("The current provider is unchanged.");
+      expect(pane).toContain("Still using Vercel AI Gateway.");
       expect(pane).toContain("changed in ~/.fx/settings.json or its mod");
       expect(JSON.parse(readFileSync(f.settingsPath, "utf8")).provider).toBe("gateway");
     } finally {

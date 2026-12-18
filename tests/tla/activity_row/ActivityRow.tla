@@ -61,7 +61,7 @@ Signals == {"text", "encrypted"}  \* kinds whose provider says that reasoning st
 VARIABLES
   kind,          \* what the model does
   started,       \* Enter was pressed
-  grace,         \* the start wait has not lasted wait_grace_ms yet
+  grace,         \* the start wait's first 300 ms, which only design "current" shows
   startWait,     \* the turn waits to start (wait.starting_turn)
   retrying,      \* a retry status holds the row until the send's first output
   send,          \* the current send, 1..MaxSends
