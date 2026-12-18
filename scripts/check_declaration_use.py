@@ -22,14 +22,21 @@ library. std finds `main`, `panic`, `std_options`, `format`, and
 file, so dropping `pub` there would change behavior with no compile error.
 
 Reflection finds declarations by names the source never spells out, so:
-- A file that lists declarations (std.meta.declarations or `.decls`) keeps all
-  of its declarations, and the files it imports and the files that import it
-  keep their `pub` ones, which are the ones a listing sees.
+- A file that lists declarations (a `declarations(` call, as in
+  std.meta.declarations under any alias, or `.decls`) keeps all of its
+  declarations, and the files it imports and the files that import it keep
+  their `pub` ones, which are the ones a listing sees.
 - Files around a std.testing.refAllDecls call, which compiles every `pub`
   declaration of a type, keep their `pub` too.
-- A declaration whose name starts or ends with a string literal joined with
-  `++` inside @hasDecl, @hasField, @field, or hasFn is used and keeps its
-  `pub`: `"get" ++ name` reaches `getCircle`.
+- A name that @hasDecl, @hasField, @field, or hasFn looks up can be built in
+  the call's arguments, or in the value of a const or var or the body of a
+  function those arguments name. There, outside tests, every string literal
+  joined with `++` and every std.fmt.comptimePrint format such as `"on{s}"`
+  gives name parts: a declaration whose name starts with a leading part
+  (`"get" ++ name` reaches `getCircle`), ends with a trailing one, or holds a
+  middle one (`a ++ "Mid" ++ b`) is used and keeps its `pub`. A part holds a
+  letter and only name characters, so sentences and `"_"` give none, and is at
+  least 2 characters long, or 3 in the middle.
 
 A wrong finding blocks good code, while a missed one only leaves dead weight,
 so every doubt counts as a use: a name declared twice is used as soon as it
@@ -42,12 +49,13 @@ Run from the repository root: python3 -m scripts.check_declaration_use
 from __future__ import annotations
 
 import argparse
+import bisect
 import posixpath
 import re
 import shutil
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -59,10 +67,19 @@ SOURCE_DIR = "src/"
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 LINKED = re.compile(r"\s*(pub\s+)?(export|extern)\b")
 PUB = re.compile(r"\s*pub\b")
-LISTS_DECLS = re.compile(r"\bmeta\.declarations\s*\(|\.decls\b")
+LISTS_DECLS = re.compile(r"\bdeclarations\s*\(|\.decls\b")
 COMPILES_DECLS = re.compile(r"\brefAllDecls\s*\(")
 FINDS_BY_NAME = re.compile(r"(?:@hasDecl|@hasField|@field|\bhasFn)\s*\(")
 STRING = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+PLACEHOLDER = re.compile(r"\{[^{}]*\}")
+COMPTIME_FORMAT = re.compile(r"\bcomptimePrint\s*\(\s*$")
+NAME_PIECE = re.compile(r"[A-Za-z0-9_]*[A-Za-z][A-Za-z0-9_]*")
+JOIN_WINDOW = 64
+# A one-letter part, such as the "s" of `name ++ "s"`, would make every name that
+# starts or ends with that letter count as used; a short middle part would match
+# almost any name.
+MIN_EDGE_PART = 2
+MIN_MIDDLE_PART = 3
 NOT_A_FILE = {"std", "builtin", "root", "build_options"}
 
 
@@ -92,36 +109,102 @@ def std_names() -> set[str]:
     return names
 
 
-def call_arguments(text: str, open_paren: int) -> str:
-    """The text between the parenthesis at `open_paren` and the one that closes it."""
+@dataclass(frozen=True)
+class NameParts:
+    """Parts of declaration names that reflection builds: how a built name starts, ends, or
+    what it holds in the middle."""
+
+    starts: frozenset[str] = frozenset()
+    ends: frozenset[str] = frozenset()
+    middles: frozenset[str] = frozenset()
+
+    def match(self, name: str) -> bool:
+        return (
+            any(name.startswith(part) for part in self.starts)
+            or any(name.endswith(part) for part in self.ends)
+            or any(part in name for part in self.middles)
+        )
+
+
+def in_tests(fact: zig_facts.Facts, text: str) -> Callable[[int], bool]:
+    """Whether the byte at an offset of `text` lies in a test or in a function a test holds."""
+    line_starts = [0] + [index + 1 for index, char in enumerate(text) if char == "\n"]
+    tests = [(first, last) for first, last, _name in fact.tests]
+    spans = [(span.start, span.end) for span in fact.fn_spans or () if span.in_test]
+
+    def holds(offset: int) -> bool:
+        line = bisect.bisect_right(line_starts, offset)
+        return any(first <= line <= last for first, last in tests) or any(start <= offset < end for start, end in spans)
+
+    return holds
+
+
+def closing_paren(code: str, open_paren: int) -> int:
+    """The offset of the parenthesis that closes the one at `open_paren` in `code`, whose
+    comments, strings, and character literals are blanked."""
     depth = 0
-    index = open_paren
-    while index < len(text):
-        char = text[index]
-        if char == '"':
-            match = STRING.match(text, index)
-            index = match.end() if match else index + 1
-            continue
-        if char == "(":
+    for index in range(open_paren, len(code)):
+        if code[index] == "(":
             depth += 1
-        elif char == ")":
+        elif code[index] == ")":
             depth -= 1
             if depth == 0:
-                return text[open_paren + 1 : index]
-        index += 1
-    return text[open_paren + 1 :]
+                return index
+    return len(code)
 
 
-def name_parts(sources: Mapping[str, str]) -> set[str]:
-    """The string literals joined with `++` inside @hasDecl, @hasField, @field, or hasFn:
-    parts of declaration names that reflection builds."""
-    parts: set[str] = set()
-    for text in sources.values():
-        for call in FINDS_BY_NAME.finditer(text):
-            arguments = call_arguments(text, call.end() - 1)
-            if "++" in arguments:
-                parts.update(part for part in STRING.findall(arguments) if part)
-    return parts
+def lookup_regions(fact: zig_facts.Facts) -> list[tuple[int, int]]:
+    """Where a file builds the names it looks up: the arguments of each @hasDecl, @hasField,
+    @field, or hasFn call, and the value of each const or var and the body of each function
+    those arguments name."""
+    code = fact.code or ""
+    regions: list[tuple[int, int]] = []
+    named: set[str] = set()
+    for call in FINDS_BY_NAME.finditer(code):
+        end = closing_paren(code, call.end() - 1)
+        regions.append((call.end(), end))
+        named.update(WORD.findall(code[call.end() : end]))
+    regions.extend((binding.start, binding.end) for binding in fact.bindings or () if binding.name in named)
+    regions.extend((span.start, span.end) for span in fact.fn_spans or () if span.name in named)
+    return regions
+
+
+def name_parts(facts: Mapping[str, zig_facts.Facts], sources: Mapping[str, str]) -> NameParts:
+    """The parts of the names files look up by a built name: string literals outside tests
+    joined with `++`, and the text around `{...}` in a comptimePrint format, inside a
+    lookup region, when they could be part of a name."""
+    starts: set[str] = set()
+    ends: set[str] = set()
+    middles: set[str] = set()
+    for path, fact in facts.items():
+        regions = lookup_regions(fact)
+        if not regions:
+            continue
+        text = sources[path]
+        code = fact.code or ""
+        in_test = in_tests(fact, text)
+        literals = {literal.start(): literal for start, end in regions for literal in STRING.finditer(text, start, end)}
+        for offset, literal in literals.items():
+            if in_test(offset):
+                continue
+            before = code[max(0, offset - JOIN_WINDOW) : offset].rstrip()
+            joined_before = before.endswith("++")
+            joined_after = code[literal.end() : literal.end() + JOIN_WINDOW].lstrip().startswith("++")
+            pieces = PLACEHOLDER.split(literal.group(1)) if COMPTIME_FORMAT.search(before) else [literal.group(1)]
+            if len(pieces) == 1 and not (joined_before or joined_after):
+                continue
+            if not all(piece == "" or NAME_PIECE.fullmatch(piece) for piece in pieces):
+                continue
+            for index, piece in enumerate(pieces):
+                at_start = index == 0 and not joined_before
+                at_end = index == len(pieces) - 1 and not joined_after
+                if at_start and at_end:
+                    continue
+                if (at_start or at_end) and len(piece) >= MIN_EDGE_PART:
+                    (starts if at_start else ends).add(piece)
+                elif not (at_start or at_end) and len(piece) >= MIN_MIDDLE_PART:
+                    middles.add(piece)
+    return NameParts(frozenset(starts), frozenset(ends), frozenset(middles))
 
 
 def imported_files(path: str, fact: zig_facts.Facts, by_stem: Mapping[str, set[str]]) -> set[str]:
@@ -168,10 +251,10 @@ def find(facts: Mapping[str, zig_facts.Facts], sources: Mapping[str, str], std: 
             if not span.in_test:
                 sites[span.name].add((path, span.line))
     strings_naming = {word for fact in facts.values() for word in WORD.findall(fact.strings or "")}
-    parts = name_parts(sources)
+    parts = name_parts(facts, sources)
 
     def built_by_reflection(name: str) -> bool:
-        return any(name.startswith(part) or name.endswith(part) for part in parts)
+        return parts.match(name)
 
     def unused(name: str) -> bool:
         return occurrences[name] <= len(sites[name]) and name not in strings_naming and name not in std and not built_by_reflection(name)

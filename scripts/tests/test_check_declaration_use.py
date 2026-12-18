@@ -127,6 +127,41 @@ class ReflectionTests(unittest.TestCase):
         self.assertEqual([], dead)
         self.assertEqual([], needless)
 
+    def test_a_listing_through_an_alias_or_across_lines_is_seen(self) -> None:
+        listers = {
+            "alias": 'const m = @import("std").meta;\ntest {\n    inline for (comptime m.declarations(cmds)) |d| @field(cmds, d.name)();\n}\n',
+            "next line": 'const std = @import("std");\ntest {\n    inline for (comptime std.meta\n        .declarations(cmds)) |d| @field(cmds, d.name)();\n}\n',
+        }
+        for form, lister in listers.items():
+            with self.subTest(form=form):
+                dead, needless = check({
+                    "src/core/cmds.zig": "pub fn cmdAlpha() void {}\n",
+                    "src/core/run.zig": 'const cmds = @import("cmds.zig");\n' + lister,
+                })
+                self.assertEqual([], dead)
+                self.assertEqual([], needless)
+
+    def test_name_parts_from_the_middle_a_const_or_a_format_string_are_used(self) -> None:
+        lookups = {
+            "middle": 'fn has(comptime a: []const u8, comptime b: []const u8) bool {\n    return @hasDecl(hooks, a ++ "Mid" ++ b);\n}\ntest {\n    _ = has("want", "Up");\n}\n',
+            "const": 'fn has(comptime ev: []const u8) bool {\n    const name = "want" ++ ev;\n    return @hasDecl(hooks, name);\n}\ntest {\n    _ = has("MidUp");\n}\n',
+            "format": 'const std = @import("std");\nfn has(comptime ev: []const u8) bool {\n    return @hasDecl(hooks, std.fmt.comptimePrint("{s}Up", .{ev}));\n}\ntest {\n    _ = has("wantMid");\n}\n',
+        }
+        for form, lookup in lookups.items():
+            with self.subTest(form=form):
+                dead, needless = check({
+                    "src/core/hooks.zig": "pub fn wantMidUp() void {}\n",
+                    "src/core/fire.zig": 'const hooks = @import("hooks.zig");\n' + lookup,
+                })
+                self.assertEqual([], dead)
+                self.assertEqual([], needless)
+
+    def test_a_sentence_joined_with_plus_plus_gives_no_name_part(self) -> None:
+        dead, _ = check({
+            "src/core/a.zig": 'fn settingNeverRead() void {}\nfn has(comptime name: []const u8) bool {\n    if (!@hasField(struct { x: u8 }, name)) @compileError("no setting " ++ name ++ " here");\n    return true;\n}\ntest {\n    _ = has("x");\n}\n',
+        })
+        self.assertEqual(["src/core/a.zig:1:settingNeverRead"], dead)
+
     def test_a_name_built_with_plus_plus_is_used_and_keeps_its_pub(self) -> None:
         dead, needless = check({
             "src/core/hooks.zig": "pub fn onOpen() void {}\npub fn getCircle() u32 {\n    return 1;\n}\nfn unrelated() void {}\n",
