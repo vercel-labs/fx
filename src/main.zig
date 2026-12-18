@@ -1046,6 +1046,15 @@ const App = struct {
         );
         app.init_address = @intFromPtr(&app);
         app.terminal_progress.enabled = ui_terminal_progress.supported();
+        // Take over the status record that the fx before an update restart
+        // left in the terminal before anything paints: a first frame that
+        // resets the terminal in full (RIS) removes it, so its report goes
+        // out again (`tests/e2e/tui-program-resume.test.ts` "an idle update
+        // restart on Apple Terminal sends the status record again after each
+        // full reset").
+        if (launch.upgrade_relaunch != null) {
+            if (ui_program_status.relaunchRecord()) |held| app.program_status.continueHeldRecord(held);
+        }
         if (experiment_build.included and experiments.on(.inline_tool_images) and ui_inline_images.supported()) {
             // Turns on other threads write through it. It writes nothing
             // until the terminal answers the image query that bootstrap
@@ -1453,17 +1462,6 @@ const App = struct {
         return monitor_mod.supported and AgentsAppRuntime.runMonitorsActive(self);
     }
 
-    /// Evaluates active monitor streams for idle automatic upgrade readiness
-    /// via exact noninteractive readmission without blocking the UI loop (R2.1).
-    pub fn monitorUpgradeCandidates(
-        self: *App,
-        agent: *agents.Agent,
-        alloc: Allocator,
-    ) Allocator.Error!monitor_mod.UpgradeCandidateSnapshot {
-        if (comptime !monitor_mod.supported) return .{};
-        return MonitorAppRuntime.upgradeCandidates(self, agent, alloc);
-    }
-
     /// Logs the queued work fx drops as it exits for an upgrade's restart.
     pub fn logHeldWorkForRestart(self: *App) void {
         AgentsAppRuntime.logHeldWork(self);
@@ -1605,8 +1603,9 @@ const App = struct {
         }
         // Hand the terminal back first; nothing below renders. Keep close
         // handlers installed until the exit's own save and stop
-        // (`TuiClose.tla` CloseSavesRequest).
-        self.releaseTerminalTraced(&shutdown_trace);
+        // (`TuiClose.tla` CloseSavesRequest). An update restart leaves the
+        // root status record for the next fx.
+        self.releaseTerminalTraced(&shutdown_trace, if (upgrade != null) .keep_root else .clear_all);
         app_lifecycle.noteTerminalGivenBack();
         defer app_lifecycle.uninstallAbnormalExitHandlers();
 
@@ -1979,30 +1978,45 @@ const App = struct {
 
     /// Process exit's first step: hands the terminal back, and names the step in the trace before it can wait.
     /// A terminal an error path already gave back leaves nothing to wait for, so no second begin is written.
-    fn releaseTerminalTraced(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace) void {
+    fn releaseTerminalTraced(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace, records: app_lifecycle.ExitRecords) void {
         if (self.holdsTerminal()) shutdown_trace.begin("terminal_release");
-        self.releaseTerminalForProcessExit();
+        self.releaseTerminalLeaving(records);
     }
 
     pub fn releaseTerminalForProcessExit(self: *App) void {
+        self.releaseTerminalLeaving(.clear_all);
+    }
+
+    fn releaseTerminalLeaving(self: *App, records: app_lifecycle.ExitRecords) void {
         if (!self.holdsTerminal()) return;
         app_lifecycle.shutdownInteractiveShellForProcessExit(
             &self.terminal,
             &self.shell,
             &self.metrics,
             self.terminalTitle(),
+            records,
         );
+    }
+
+    /// The status record the terminal holds from this fx, for the next fx
+    /// that an update restart starts.
+    pub fn programStatusForRelaunch(self: *const App) ?ui_program_status.Held {
+        return self.program_status.heldRecord();
     }
 
     pub fn flushBeforeBlockingExternalWork(self: *App) !void {
         try self.flushRequestedFrame();
     }
 
-    /// fx painted the whole screen again, as after Ctrl+L or a resize. A
-    /// terminal that attached again, as by dtach, holds none of fx's status
+    /// A frame reset the terminal in full (RIS), which removed fx's status
     /// records, so the next reports go out again. A result the user already
-    /// saw goes out as idle, so a resize never notifies again.
-    pub fn noteScreenRepainted(self: *App) void {
+    /// saw goes out as idle. Any other paint, such as after Ctrl+L, a resize,
+    /// or an update restart, keeps the records and sends no report: a
+    /// terminal stamps each report it gets, and Rex sorts sessions by that
+    /// time (`tests/e2e/tui-decision-prompts.test.ts` "an open question box
+    /// and its footer come back after Ctrl+L and a same-size SIGWINCH, and
+    /// the status record stays as the terminal holds it").
+    pub fn noteStatusRecordsReset(self: *App) void {
         self.program_status.invalidate();
         AgentsAppRuntime.resendSubagentStatus(self);
     }
@@ -4685,7 +4699,7 @@ const App = struct {
             SessionAppRuntime.collectInterruptedTurnHint(self);
             SessionAppRuntime.renameRexSessionAfterFirstFrame(self);
             try SessionAppRuntime.pollPendingInputRestore(self, self.screenAgent());
-            SessionAppRuntime.collectDraft(self, self.screenAgent());
+            SessionAppRuntime.collectDraft(self);
         }
         // Before the submit facts: a held prompt starts with the settings the gate decided in this same tick (R2.1).
         try app_commands.Handlers(App).collectHookGateFacts(self);
@@ -5569,8 +5583,10 @@ pub fn main(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char)
 }
 
 fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !void {
-    // Before any mode reads the environment or starts a program, so none inherits the terminal's token.
+    // Before any mode reads the environment or starts a program, so none inherits the terminal's token or the status
+    // record an update restart handed over.
     ui_program_resume.takeToken(c_envp);
+    ui_program_status.takeRelaunchRecord(c_envp);
     if (c_argc > 0) ui_program_resume.rememberProgramName(c_argv[0]);
     const raw_args = rawArgs(c_argc, c_argv);
     const raw_env: RawEnviron = @ptrCast(c_envp);
@@ -7732,7 +7748,7 @@ test "process exit's terminal release writes no second begin once the terminal w
     const trace = try shutdownTraceOf(alloc, struct {
         fn run(app: *App) void {
             var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
-            app.releaseTerminalTraced(&shutdown_trace);
+            app.releaseTerminalTraced(&shutdown_trace, .clear_all);
         }
     }.run);
     defer alloc.free(trace);
@@ -15366,6 +15382,322 @@ test "a kept draft comes back after what was typed meanwhile, and one that does 
     try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
     try std.testing.expectEqualStrings(nearly_full, app.input_runtime.edit_state.input.items);
     try std.testing.expect(std.mem.find(u8, app.status_note.text(io_mod.milliTimestamp()), "did not fit") != null);
+}
+
+/// A profile with a saved session for main, for the tests of main's draft:
+/// they check the draft file on disk, not only the composer.
+const DraftTestLab = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    store: @import("core/session/session_adapter.zig").Store,
+    sink: std.Io.File,
+
+    const draft_file = @import("core/session/draft_file.zig");
+
+    /// In place: the sessions the lab starts keep a pointer to its store.
+    fn init(self: *DraftTestLab, alloc: Allocator) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
+        errdefer alloc.free(self.home);
+        self.store = try @import("core/session/session_adapter.zig").Store.open(alloc, self.home);
+        errdefer self.store.deinit(alloc);
+        self.sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    }
+
+    fn deinit(self: *DraftTestLab, alloc: Allocator) void {
+        self.sink.close(io_mod.getIo());
+        self.store.deinit(alloc);
+        alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+
+    /// Gives `app`'s main a saved session whose draft file holds `kept`, as
+    /// an earlier run left it, or no draft when null.
+    fn start(self: *DraftTestLab, app: *App, kept: ?[]const u8) !void {
+        app.workspace_root = self.home;
+        app.main_agent.session_persistence.draft.alloc = app.alloc;
+        app.main_agent.session_persistence.v2 = try testExitSession(app.alloc, &self.store, self.home, true);
+        const text = kept orelse return;
+        var dir = try self.openDraftFolder(app);
+        defer dir.close();
+        try draft_file.store(app.alloc, io_mod.getIo(), &dir, text, App.input_limits.composer_bytes, io_mod.milliTimestamp());
+    }
+
+    /// Ends main's draft saver, waiting for its task, and closes the session.
+    fn stop(_: *DraftTestLab, app: *App) void {
+        app.main_agent.session_persistence.draft.deinit();
+        if (app.main_agent.session_persistence.v2) |session| session.close();
+        app.main_agent.session_persistence.v2 = null;
+    }
+
+    fn openDraftFolder(_: *DraftTestLab, app: *App) !io_mod.VerifiedDir {
+        const folder = try app.main_agent.session_persistence.v2.?.folderPath(app.alloc);
+        defer app.alloc.free(folder);
+        return .{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), folder, .{ .iterate = true }) };
+    }
+
+    /// The raw draft file, or null. Caller frees it.
+    fn draftBytes(self: *DraftTestLab, app: *App) !?[]u8 {
+        var dir = try self.openDraftFolder(app);
+        defer dir.close();
+        return dir.dir.readFileAlloc(io_mod.getIo(), draft_file.file_name, app.alloc, .unlimited) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => err,
+        };
+    }
+
+    fn expectDraft(self: *DraftTestLab, app: *App, expected: ?[]const u8) !void {
+        var dir = try self.openDraftFolder(app);
+        defer dir.close();
+        const loaded = try draft_file.load(app.alloc, io_mod.getIo(), &dir, App.input_limits.composer_bytes, io_mod.milliTimestamp());
+        defer if (loaded == .text) app.alloc.free(loaded.text);
+        const want = expected orelse return std.testing.expect(loaded == .none);
+        try std.testing.expect(loaded == .text);
+        try std.testing.expectEqualStrings(want, loaded.text);
+    }
+};
+
+/// The main loop's draft step (`loopCollectFacts`).
+fn draftTick(app: *App) void {
+    App.SessionAppRuntime.collectDraft(app);
+}
+
+/// Runs the loop's draft step until no draft task runs. Each task is one
+/// short read or write of a file; the test yields to it instead of sleeping.
+fn draftTicksUntilIdle(app: *App) void {
+    draftTick(app);
+    while (app.main_agent.session_persistence.draft.busy()) {
+        // A yield that fails only makes this look at the task again sooner.
+        std.Thread.yield() catch {};
+        draftTick(app);
+    }
+}
+
+test "the agent list, its search, and its preview of another agent leave main's saved draft on disk, and an exit there keeps it" {
+    const alloc = std.testing.allocator;
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    defer app.main_screen.draft.deinit(alloc);
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    try std.testing.expectEqualStrings("main draft", app.input_runtime.edit_state.input.items);
+    _ = try addTestChildAgent(&app, "reviewer");
+
+    const runtime = App.AgentsAppRuntime;
+    try runtime.openMenu(&app);
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "main draft");
+    // The box is the list's search now; what is typed there is no draft.
+    try app.input_runtime.edit_state.setText(alloc, "SEARCH");
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "main draft");
+    try app.input_runtime.edit_state.setText(alloc, "");
+    try std.testing.expect(try runtime.moveMenu(&app, 1, 10));
+    try std.testing.expect(app.agent_on_screen != null);
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "main draft");
+
+    App.SessionAppRuntime.flushDraftForExit(&app, &app.main_agent);
+    try lab.expectDraft(&app, "main draft");
+}
+
+test "an exit with the agent list open on main keeps the text typed just before the list opened" {
+    const alloc = std.testing.allocator;
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+
+    try app.input_runtime.edit_state.setText(alloc, "main draft v2");
+    try App.AgentsAppRuntime.openMenu(&app);
+    App.SessionAppRuntime.flushDraftForExit(&app, &app.main_agent);
+    try lab.expectDraft(&app, "main draft v2");
+}
+
+test "while another agent is on screen, main's draft stays its own on disk and at the exit, never that agent's text" {
+    const alloc = std.testing.allocator;
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer app.main_screen.draft.deinit(alloc);
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+
+    const child = try addTestChildAgent(&app, "reviewer");
+    try App.AgentsAppRuntime.show(&app, child);
+    try app.input_runtime.edit_state.setText(alloc, "child text");
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "main draft");
+    App.SessionAppRuntime.flushDraftForExit(&app, &app.main_agent);
+    try lab.expectDraft(&app, "main draft");
+}
+
+test "main's text typed just before another agent shows is saved while that agent is on screen, and the loop then sleeps" {
+    const alloc = std.testing.allocator;
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer app.main_screen.draft.deinit(alloc);
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    try app.input_runtime.edit_state.setText(alloc, "main draft v2");
+    draftTick(&app);
+    try App.AgentsAppRuntime.show(&app, try addTestChildAgent(&app, "reviewer"));
+    // The text has been still for the quiet time, with the other agent shown.
+    saver.changed_ms -= @import("core/session/draft_saver.zig").quiet_ms;
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "main draft v2");
+    try std.testing.expectEqual(@as(?i32, null), saver.wakeMs(io_mod.milliTimestamp()));
+}
+
+/// Quits while the read of the kept draft "kept words" still runs, with
+/// `typed` in the box, and checks what the draft file holds after.
+fn exitWhileKeptDraftLoads(typed: []const u8, expected: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    try lab.start(&app, "kept words");
+    defer lab.stop(&app);
+    const before = (try lab.draftBytes(&app)).?;
+    defer alloc.free(before);
+
+    // The first tick starts the read; no tick takes its result before the quit.
+    draftTick(&app);
+    try std.testing.expect(app.main_agent.session_persistence.draft.busy());
+    try app.input_runtime.edit_state.setText(alloc, typed);
+    App.SessionAppRuntime.flushDraftForExit(&app, &app.main_agent);
+    try lab.expectDraft(&app, expected);
+    if (std.mem.eql(u8, expected, "kept words")) {
+        // Unchanged, so it was not written again.
+        const after = (try lab.draftBytes(&app)).?;
+        defer alloc.free(after);
+        try std.testing.expectEqualStrings(before, after);
+    }
+}
+
+test "a quit while the kept draft is still being read keeps it as it was, or after the text typed meanwhile" {
+    try exitWhileKeptDraftLoads("", "kept words");
+    try exitWhileKeptDraftLoads("typed", "typed\n\nkept words");
+}
+
+test "a kept draft the box could not take stays on disk, and the next tick puts it in the box" {
+    const testing_allocator = @import("core/shared/testing_allocator.zig");
+    var once: testing_allocator.OneShotFailure = .{ .child = std.testing.allocator, .fail_index = std.math.maxInt(usize) };
+    const alloc = once.allocator();
+    var lab: DraftTestLab = undefined;
+    try lab.init(std.testing.allocator);
+    defer lab.deinit(std.testing.allocator);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    try lab.start(&app, "kept words");
+    defer lab.stop(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    draftTick(&app);
+    // The read ends without a tick taking it. A yield that fails only looks again sooner.
+    while (!saver.task.?.done.load(.acquire)) std.Thread.yield() catch {};
+    // The tick takes the read draft, and its copy into the box is refused.
+    once.fail_index = once.index;
+    draftTick(&app);
+    try std.testing.expect(once.induced);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    draftTicksUntilIdle(&app);
+    try std.testing.expectEqualStrings("kept words", app.input_runtime.edit_state.input.items);
+    try lab.expectDraft(&app, "kept words");
+}
+
+test "a secret key field over main's draft never reaches the draft file, at a tick or at the exit" {
+    const alloc = std.testing.allocator;
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer app.main_agent.pending_images.deinit(alloc);
+    defer app.clearPendingImages(&app.main_agent);
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+
+    try handlers.open_google_api_key_picker(handlers.ctx);
+    try sendTerminalBytes(&app, "AIzaDRAFTSECRET");
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "main draft");
+    App.SessionAppRuntime.flushDraftForExit(&app, &app.main_agent);
+    try lab.expectDraft(&app, "main draft");
+    const bytes = (try lab.draftBytes(&app)).?;
+    defer alloc.free(bytes);
+    try std.testing.expect(std.mem.find(u8, bytes, "DRAFTSECRET") == null);
+
+    try sendTerminalBytes(&app, "\x1b[27u");
+    try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+    try std.testing.expect(!app.auth.picker_active);
+}
+
+test "a menu that sets main's draft aside in the input runtime leaves the saved draft on disk" {
+    const alloc = std.testing.allocator;
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const input = &app.input_runtime;
+
+    input.openHelpMenu();
+    try input.edit_state.setText(alloc, "help query");
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "main draft");
+    try std.testing.expect(input.closeHelpMenu(alloc, "test"));
+
+    input.setDraftAsideForModelPicker(.ctrl_p);
+    try input.edit_state.setText(alloc, "model query");
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "main draft");
+    try std.testing.expect(input.giveBackModelPickerDraft(alloc));
+
+    input.setDraftAsideForQueryMenu();
+    try input.edit_state.setText(alloc, "settings query");
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "main draft");
+    try std.testing.expect(input.giveBackQueryMenuDraft(alloc));
+
+    input.stashUsageDraft();
+    try input.edit_state.setText(alloc, "usage query");
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "main draft");
+    try std.testing.expect(input.restoreUsageDraft(alloc));
+
+    try std.testing.expectEqualStrings("main draft", input.edit_state.input.items);
+    App.SessionAppRuntime.flushDraftForExit(&app, &app.main_agent);
+    try lab.expectDraft(&app, "main draft");
 }
 
 test "a terminal paste event's text that is dropped leaves an open menu's selection where it was" {
@@ -26849,7 +27181,7 @@ test "monitor activity: per-run routing for child view, multi-instance isolation
     try std.testing.expectEqual(app_agents_runtime.Busiest.idle, App.AgentsAppRuntime.busiest(&app));
 }
 
-test "monitor readmission native App compiles and enforces mode, session state, rules, and unrefreshed hooks" {
+test "monitor readmission native App restarts in every mode without a rule and holds for deny rules and hooks" {
     const session_permission_state = @import("core/permissions/session_permission_state.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -26898,8 +27230,8 @@ test "monitor readmission native App compiles and enforces mode, session state, 
     try std.testing.expect(missing_hooks.execution_authority == null);
     app.user_hooks = try hooks_host.Runtime.init(alloc, .{ .enabled = false, .home = home, .workspace_root = home });
 
-    // 2. Transient instance grants do not authorize readmission; auto mode fails closed without a covering rule.
-    const grant_tool = try tool_admission.sessionGrantToolNameForCall(app.toolRegistry(&app.main_agent), arena, sched_5m);
+    // 2. With no rule, ask and auto mode restart the saved monitor: the
+    // approval its start got covers it (R4.2). No prompt, no review.
     const key_input: tool_admission.Input = .{
         .workspace_root = app.workspace_root,
         .tool_registry = app.toolRegistry(&app.main_agent),
@@ -26909,23 +27241,17 @@ test "monitor readmission native App compiles and enforces mode, session state, 
         .advertised_dynamic_tool_names = &.{},
         .mcp_runtime = .{},
     };
-    const grant_target = try tool_admission.permissionTargetForCall(key_input, arena, sched_5m);
-    try permissions.allowToolForSession(alloc, &app.main_agent.session_grants, grant_tool, grant_target, 0);
-
-    app.main_agent.permission_mode = .ask;
-    const ask_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, sched_5m, null);
-    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, ask_out.decision);
-    try std.testing.expect(ask_out.execution_authority == null);
-
-    app.main_agent.permission_mode = .auto;
-    for ([_]types.ToolCall{ sched_5m, benign_stream }) |call| {
-        const auto_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, call, null);
-        try std.testing.expectEqual(types.ToolPermissionDecision.deny, auto_out.decision);
-        try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, auto_out.denial_reason.?);
-        try std.testing.expect(auto_out.execution_authority == null);
+    for ([_]PermissionMode{ .ask, .auto }) |mode| {
+        app.main_agent.permission_mode = mode;
+        for ([_]types.ToolCall{ sched_5m, sched_10m, benign_stream }) |call| {
+            const out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, call, .{ .placement = .local });
+            try std.testing.expectEqual(types.ToolPermissionDecision.once, out.decision);
+            try std.testing.expectEqual(command_admission.ShellAuthorizationSource.monitor_start, out.execution_authority.?.run_command.shell_allowed.source);
+            try std.testing.expect(out.auto_review_failure == null);
+        }
     }
 
-    // 3. Exact remembered session allow authorizes exact schedule; changed cadence holds; configured deny beats it.
+    // 3. A remembered session allow still names its source; a configured deny holds.
     app.main_agent.permission_mode = .ask;
     const exact_key = try tool_admission.permissionStateKeyForCall(key_input, arena, sched_5m);
     var empty_state: session_permission_state.State = .{};
@@ -26946,9 +27272,10 @@ test "monitor readmission native App compiles and enforces mode, session state, 
     try std.testing.expectEqualStrings(home, exact_out.execution_authority.?.run_command.shell_allowed.fingerprint.resolved_cwd);
     try std.testing.expectEqualStrings("5m", exact_out.execution_authority.?.run_command.shell_allowed.fingerprint.monitor_every.?);
 
-    const changed_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, sched_10m, .{ .placement = .local });
-    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, changed_out.decision);
-    try std.testing.expect(changed_out.execution_authority == null);
+    // A changed placement holds.
+    const moved_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, sched_5m, .{ .placement = .isolated });
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, moved_out.decision);
+    try std.testing.expect(moved_out.execution_authority == null);
 
     const deny_rules = try alloc.alloc(types.PermissionRule, 1);
     deny_rules[0] = .{

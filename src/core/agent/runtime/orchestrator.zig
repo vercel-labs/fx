@@ -8088,19 +8088,12 @@ test "discarded completion prose preserves ownership and fails atomically" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
 }
 
-fn isRetryableModelFailure(kind: agent_stream_provider.FailureKind) bool {
-    return switch (kind) {
-        .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => true,
-        else => false,
-    };
-}
-
 test "every HTTP status retries exactly when it is 429 or a 5xx other than 501 and 505, and its failure names that status" {
     var code: u16 = 100;
     while (code <= 999) : (code += 1) {
         const status: std.http.Status = @fromBackingInt(@intCast(code));
         const kind = agent_stream_provider.FailureKind.fromHttpStatus(status);
-        try std.testing.expectEqual(code == 429 or (code >= 500 and code <= 599 and code != 501 and code != 505), isRetryableModelFailure(kind));
+        try std.testing.expectEqual(code == 429 or (code >= 500 and code <= 599 and code != 501 and code != 505), kind.resendable());
         try std.testing.expectEqual(status, failureStatus(.{ .kind = kind, .http_status = status }));
     }
 }
@@ -9641,6 +9634,34 @@ fn restorePromptAfterTerminalFailure(
 fn restorePromptAfterSwitch(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
     debug_trace.logf("recovery", "provider switch ended the waiting request; its prompt goes back to the composer", .{});
     handPromptBack(deps, job, origin);
+}
+
+/// Whether the turn is still at its first request with nothing from the
+/// model: no finished step, no streamed text, no started tool, and only
+/// notes fx wrote itself in the turn so far, such as the runtime context
+/// update after a model or effort change (D94) or hook context. Only then
+/// is the prompt still the person's to send again.
+fn nothingAnsweredYet(step: usize, within_turn_suffix: []const ChatMessage, streamed_text: bool, tool_started: bool) bool {
+    if (step != 0 or streamed_text or tool_started) return false;
+    for (within_turn_suffix) |message| {
+        if (!message.context_note and !message.recovery_prompt) return false;
+    }
+    return true;
+}
+
+test "only fx's own notes leave a first request unanswered" {
+    const runtime_update: ChatMessage = .{ .role = .system, .content = "model changed", .context_note = true };
+    const hook_context: ChatMessage = .{ .role = .user, .content = "fx hook context", .recovery_prompt = true };
+    const steering: ChatMessage = .{ .role = .user, .content = "also check the tests" };
+    const tool_call: ChatMessage = .{ .role = .assistant, .content = "reading" };
+
+    try std.testing.expect(nothingAnsweredYet(0, &.{}, false, false));
+    try std.testing.expect(nothingAnsweredYet(0, &.{ runtime_update, hook_context }, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{ runtime_update, steering }, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{tool_call}, false, false));
+    try std.testing.expect(!nothingAnsweredYet(1, &.{}, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{runtime_update}, true, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{runtime_update}, false, true));
 }
 
 /// Puts a rejected main-chat prompt back in the composer after the person
@@ -13495,7 +13516,7 @@ fn processQueuedPromptLoop(
                     root_model_pick_retry,
                 ) catch |err| switch (err) {
                     error.IdentityChanged => {
-                        if (step == 0 and within_turn_suffix.items.len == 0 and stream_ctx.raw_text.items.len == 0 and !stream_ctx.saw_tool_start) {
+                        if (nothingAnsweredYet(step, within_turn_suffix.items, stream_ctx.raw_text.items.len > 0, stream_ctx.saw_tool_start)) {
                             restorePromptAfterTerminalFailure(deps, job, config);
                         }
                         return error.ModelError;
@@ -14968,7 +14989,7 @@ fn processQueuedPromptLoop(
                 continue;
             }
 
-            if (response_failure) |failure| if (isRetryableModelFailure(failure.kind) and !failure.daily_limit) {
+            if (response_failure) |failure| if (failure.kind.resendable() and !failure.daily_limit) {
                 // 429 and 5xx wait and resend through the recovery module,
                 // which honors the server's Retry-After. Esc during the wait
                 // falls through to the cancel path below.
@@ -15243,11 +15264,8 @@ fn processQueuedPromptLoop(
                         .provider_switched => restorePromptAfterSwitch(deps, job, config.origin),
                         .cancelled => {
                             cancelled_model_rejection = model_rejected and
-                                step == 0 and
-                                within_turn_suffix.items.len == 0 and
-                                stream_ctx.raw_text.items.len == 0 and
-                                !stream_ctx.saw_tool_start and
-                                job.resumed.checkpoint == null;
+                                job.resumed.checkpoint == null and
+                                nothingAnsweredYet(step, within_turn_suffix.items, stream_ctx.raw_text.items.len > 0, stream_ctx.saw_tool_start);
                         },
                     }
                 }
@@ -15648,6 +15666,7 @@ fn processQueuedPromptLoop(
                 const finish_reason = attempt_completion.finish_reason.?;
                 const diagnostic = attempt_failure_diagnostic orelse
                     try providerCompletionDiagnostic(arena, attempt_completion, finish_reason.label());
+                finalization.noteFailure(diagnostic);
                 const replay_safe = providerFailureReplaySafe(attempt_completion, &stream_ctx);
                 debug_trace.eventf("agent", "provider_completion_failed", step_ctx, "finish_reason={s} content_bytes={d} tool_call_count={d}", .{
                     finish_reason.label(),
@@ -15817,6 +15836,10 @@ fn processQueuedPromptLoop(
                 else
                     try httpFailureDetail(arena, failure, job, request_capabilities, request_recovery.canAskUser());
                 try deps.push_http_error(deps.ctx, failureStatus(failure), http_detail, job.credential_source);
+            }
+            const sent_key: ?[]const u8 = if (job.credential_source == .host_managed or active_api_key.len == 0) null else active_api_key;
+            if (try runtime_gateway_step.providerFailureWords(arena, stream_result, sent_key)) |words| {
+                finalization.noteFailure(try prepareExternalFailureDiagnostic(arena, words, "provider_http_error"));
             }
             // The user's StopFailure hooks see the failed request before the turn ends. A detail that
             // cannot be built is traced and the hooks are skipped, so no exit below changes.

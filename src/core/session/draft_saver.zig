@@ -141,7 +141,7 @@ const Task = struct {
         if (job.place.kind == .new_session and self.lock == null) {
             self.lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
         }
-        self.loaded = load(self.alloc, &dir, self.max_bytes, self.now_ms);
+        self.loaded = try load(self.alloc, &dir, self.max_bytes, self.now_ms);
     }
 
     fn destroy(self: *Task) void {
@@ -185,11 +185,13 @@ fn save(alloc: Allocator, place: Place, locked: bool, taken: *?io_mod.TimedAdvis
     try draft_file.store(alloc, io_mod.getIo(), &dir, text, max_bytes, now_ms);
 }
 
-/// The draft in `dir`, read on an open task. Caller owns the text.
-fn load(alloc: Allocator, dir: *io_mod.VerifiedDir, max_bytes: usize, now_ms: i64) ?[]u8 {
+/// The draft in `dir`, read on an open task. Caller owns the text. A read
+/// that fails is an error, so the open fails and this process neither shows
+/// nor writes the folder's draft, which can be a good one.
+fn load(alloc: Allocator, dir: *io_mod.VerifiedDir, max_bytes: usize, now_ms: i64) !?[]u8 {
     const loaded = draft_file.load(alloc, io_mod.getIo(), dir, max_bytes, now_ms) catch |err| {
         debug_trace.logf("draft", "event=load_failed err={s}", .{@errorName(err)});
-        return null;
+        return err;
     };
     switch (loaded) {
         .text => |text| {
@@ -352,9 +354,20 @@ pub const DraftSaver = struct {
         debug_trace.logf("draft", "event=save_started bytes={d}", .{text.len});
     }
 
+    /// For the exit: takes a task that runs, waiting for it, and returns
+    /// the kept draft the box has not taken yet, which an open that ends
+    /// only now can have read. The exit keeps it after the person's own
+    /// text, as the box shows both (`flushForExit`). Borrowed from the saver
+    /// until `flushForExit` or `deinit`.
+    pub fn settleForExit(self: *DraftSaver) ?[]const u8 {
+        if (self.task) |task| self.finish(task);
+        return self.offered;
+    }
+
     /// The exit's own write: waits for a task that runs, then keeps `text`
     /// on this thread, so the last words typed survive the exit. Null
-    /// `text` leaves the file as it is.
+    /// `text` leaves the file as it is. A kept draft the box has not taken
+    /// belongs in `text` (`settleForExit`): what this keeps replaces it.
     pub fn flushForExit(self: *DraftSaver, text: ?[]const u8, max_bytes: usize, now_ms: i64) void {
         if (self.task) |task| self.finish(task);
         const last = text orelse return;
@@ -680,6 +693,50 @@ test "a kept draft is neither removed nor overwritten before the box takes it" {
     saver.note(2, offered, 10_100);
     try testing.expect(!saver.saveDue(20_000));
     saver.flushForExit(offered, test_max_bytes, 20_000);
+    try expectDraft("kept words", place);
+}
+
+test "the exit waits for an open that still reads, and gets the kept draft it read" {
+    var root = try TestRoot.init();
+    defer root.deinit();
+    const folder = try root.sessionFolder("session");
+    defer testing.allocator.free(folder);
+    const place: Place = .{ .folder = folder, .kind = .saved_session };
+    try saveForTest(place, "kept words");
+
+    var saver: DraftSaver = .{ .alloc = testing.allocator };
+    defer saver.deinit();
+    try saver.rebind(1, place, test_max_bytes, 100);
+    try testing.expect(saver.busy());
+    try testing.expectEqualStrings("kept words", saver.settleForExit().?);
+    try testing.expect(!saver.busy());
+    saver.flushForExit("kept words", test_max_bytes, 200);
+    try expectDraft("kept words", place);
+}
+
+test "a kept draft that cannot be read is neither shown nor written over" {
+    var root = try TestRoot.init();
+    defer root.deinit();
+    const folder = try root.sessionFolder("session");
+    defer testing.allocator.free(folder);
+    const place: Place = .{ .folder = folder, .kind = .saved_session };
+    try saveForTest(place, "kept words");
+
+    var once: testing_allocator.OneShotFailure = .{ .child = testing.allocator, .fail_index = std.math.maxInt(usize) };
+    var saver: DraftSaver = .{ .alloc = once.allocator() };
+    defer saver.deinit();
+    // The move copies the folder twice and makes its task on this thread;
+    // the next allocation is the open's read of the draft.
+    const move_allocations = 3;
+    once.fail_index = once.index + move_allocations;
+    try saver.rebind(1, place, test_max_bytes, 100);
+    settle(&saver);
+    try testing.expect(once.induced);
+    try testing.expect(!saver.ready and saver.offered == null);
+
+    saver.note(1, "typed", 200);
+    try testing.expect(!saver.saveDue(10_000));
+    saver.flushForExit("typed", test_max_bytes, 10_000);
     try expectDraft("kept words", place);
 }
 
