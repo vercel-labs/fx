@@ -102,6 +102,11 @@ Both must pass before training. When `--native-tests-dir` supplies independent
 native results, the runner validates them instead of starting another driver.
 The runner uses two build workers unless `PGSO_BUILD_WORKERS` sets another limit.
 
+On Linux, each transformed unit-test shard has 120 minutes to compile and
+run, as in CI. Only that child process uses a file creation mask of 022 in
+its private workspace. This preserves the file modes the tests request.
+The driver and import generator keep the parent mask and their one-hour limit.
+
 The runner splits long verification files that already use `e2e-part.ts`.
 It takes the part counts from `tests/e2e/ci-shard-weights.json`. Each part
 gets a separate checkout, home and temporary directory. A part cannot stand
