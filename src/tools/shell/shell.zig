@@ -7160,21 +7160,32 @@ test "a turn-end lease release runs again while the terminal client is full" {
     try t.init();
     defer t.deinit();
 
+    const trace_path = try t.startTrace();
+    defer t.alloc.free(trace_path);
+    defer debug_trace.resetForTest();
+
     const steered = try t.startSteeredTty("sleep 30", 5);
     defer t.alloc.free(steered);
     var fillers: [64]terminal_contracts.CorrelationId = undefined;
     const filled = try t.fill(steered, &fillers);
 
-    // The slots free up 300 ms into the release, after its first run was
-    // refused, and it runs again.
+    // The slots free up after the release's first run was refused, so the
+    // refusal is the signal to free them and the next run finds them free.
+    // A late start of the release only delays the refusal, never its retry.
     const io = io_mod.getIo();
-    var releaser: std.Io.Group = .init;
-    releaser.concurrent(io, TtySteeringCancelTest.release, .{ &t, fillers[0..filled], 300 }) catch {
+    var task: std.Io.Group = .init;
+    var result: anyerror!void = {};
+    task.concurrent(io, releaseLeaseForTest, .{ t.context(), steered, &result }) catch {
         t.release(fillers[0..filled], 0);
         return error.SkipZigTest;
     };
-    const result = releaseAgentWriteLease(t.context(), steered);
-    releaser.await(io) catch {};
+    // The task borrows `t` and its fillers: a test that fails before the
+    // await leaves nothing running against them.
+    errdefer _ = task.await(io) catch {};
+    const trace = try waitForTraceLineForTest(t.alloc, trace_path, "terminal lease release refused session_id=", " reason=terminal_busy");
+    defer t.alloc.free(trace);
+    t.release(fillers[0..filled], 0);
+    task.await(io) catch {};
     try result;
 
     // With the client still full at the end, the release gives up.
@@ -7270,6 +7281,13 @@ fn expectExitEndedBusyWait(sleeps_before: usize) !void {
 /// frees.
 fn readTraceForTest(alloc: Allocator, trace_path: []const u8) ![]u8 {
     debug_trace.shutdown();
+    return readTraceWhileTracingForTest(alloc, trace_path);
+}
+
+/// Returns the file at `trace_path` while it is still being written, which
+/// the caller frees. Each line reaches the file at once, so a reader sees
+/// every line that a test waits for.
+fn readTraceWhileTracingForTest(alloc: Allocator, trace_path: []const u8) ![]u8 {
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
     return io_mod.readFileToEnd(alloc, &trace_file, 1 << 20);
@@ -7277,13 +7295,55 @@ fn readTraceForTest(alloc: Allocator, trace_path: []const u8) ![]u8 {
 
 /// The first line of `trace` that holds `start` and, after it, `rest`.
 fn traceLineWith(trace: []const u8, start: []const u8, rest: []const u8) ![]const u8 {
+    return traceLineOrNull(trace, start, rest) orelse {
+        std.debug.print("no trace line with {s}...{s} in:\n{s}\n", .{ start, rest, trace });
+        return error.TestUnexpectedResult;
+    };
+}
+
+fn traceLineOrNull(trace: []const u8, start: []const u8, rest: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, trace, '\n');
     while (lines.next()) |line| {
         const at = std.mem.find(u8, line, start) orelse continue;
         if (std.mem.find(u8, line[at..], rest) != null) return line;
     }
-    std.debug.print("no trace line with {s}...{s} in:\n{s}\n", .{ start, rest, trace });
-    return error.TestUnexpectedResult;
+    return null;
+}
+
+/// How long a test waits for a trace line, and how often it reads the file
+/// while it waits.
+const wait_for_trace_line_ms = 10_000;
+const trace_poll_interval_ms = 5;
+
+/// Waits for the first line of the trace at `trace_path` that holds `start`
+/// and, after it, `rest`, and returns the trace, which the caller frees.
+/// Fails at `wait_for_trace_line_ms`, so a line that never comes fails the
+/// test instead of hanging it.
+fn waitForTraceLineForTest(
+    alloc: Allocator,
+    trace_path: []const u8,
+    start: []const u8,
+    rest: []const u8,
+) ![]u8 {
+    const deadline_ms = io_mod.milliTimestamp() + wait_for_trace_line_ms;
+    while (true) {
+        if (readTraceWhileTracingForTest(alloc, trace_path)) |trace| {
+            if (traceLineOrNull(trace, start, rest) != null) return trace;
+            alloc.free(trace);
+        } else |err| switch (err) {
+            // The line that turns the trace on writes the file, so a read
+            // before the first line waits like one after it.
+            error.FileNotFound => {},
+            else => return err,
+        }
+        if (io_mod.milliTimestamp() >= deadline_ms) {
+            std.debug.print("no trace line with {s}...{s} within {d} ms in {s}\n", .{
+                start, rest, wait_for_trace_line_ms, trace_path,
+            });
+            return error.TestUnexpectedResult;
+        }
+        io_mod.sleep(trace_poll_interval_ms * std.time.ns_per_ms);
+    }
 }
 
 test "a request the busy client refuses runs at most six times with doubling waits" {
