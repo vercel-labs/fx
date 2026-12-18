@@ -26503,8 +26503,13 @@ describe("acp: model-independent", () => {
           acp.send(via === "session/cancel"
             ? { jsonrpc: "2.0", id: 7502, method: "session/cancel", params: {} }
             : { jsonrpc: "2.0", id: 7502, method: "session/load", params: { sessionId, mcpServers: [] } });
-          noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
+          // Main's note turn stays held until fx has answered both, so the
+          // cancel or the load ends a turn that still runs. A note turn that
+          // ended first would leave the writer's approval to the client, and
+          // the cancel would then deny it (FXC-4294). fx drops the held
+          // request when it stops the turn; the gate only lets it end.
           const stopped = await readUntilResponses(acp, [7501, 7502], TIMEOUT);
+          noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
           expect(stopped.responses.get(7501).result.stopReason).toBe("cancelled");
           expect(stopped.responses.get(7502).error).toBeUndefined();
           expect(stopped.messages.some((message: any) => message.method === "session/request_permission")).toBe(false);
