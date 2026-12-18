@@ -19,7 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, HAS_API_KEY, runFx } from "../evals/eval-helpers";
-import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -288,14 +288,11 @@ async function waitForFileText(
   needle: string,
   occurrences = 1,
 ): Promise<string> {
-  const started = Date.now();
-  let last = "";
-  while (Date.now() - started < TIMEOUT) {
-    last = existsSync(path) ? readFileSync(path, "utf8") : "";
-    if (last.split(needle).length - 1 >= occurrences) return last;
-    await Bun.sleep(25);
-  }
-  throw new Error(`Timed out waiting for ${JSON.stringify(needle)} in ${path}\n${last}`);
+  const text = await waitForFileState(path, (state) => (state ?? "").split(needle).length - 1 >= occurrences, {
+    timeoutMs: TIMEOUT,
+    describe: occurrences === 1 ? JSON.stringify(needle) : `${JSON.stringify(needle)} ${occurrences} times`,
+  });
+  return text ?? "";
 }
 
 async function waitForFileSlice(
@@ -303,16 +300,11 @@ async function waitForFileSlice(
   offset: number,
   needles: string[],
 ): Promise<string> {
-  const started = Date.now();
-  let last = "";
-  while (Date.now() - started < TIMEOUT) {
-    last = existsSync(path) ? readFileSync(path, "utf8").slice(offset) : "";
-    if (needles.some((needle) => last.includes(needle))) return last;
-    await Bun.sleep(25);
-  }
-  throw new Error(
-    `Timed out waiting for ${needles.map((needle) => JSON.stringify(needle)).join(" or ")} in ${path}\n${last}`,
-  );
+  const text = await waitForFileState(path, (state) => needles.some((needle) => (state ?? "").slice(offset).includes(needle)), {
+    timeoutMs: TIMEOUT,
+    describe: `${needles.map((needle) => JSON.stringify(needle)).join(" or ")} after character ${offset}`,
+  });
+  return (text ?? "").slice(offset);
 }
 
 async function waitForReadyAndAdoptedFileIndex(

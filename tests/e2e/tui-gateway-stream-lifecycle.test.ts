@@ -13781,7 +13781,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
 
     await session.waitForComposer(TIMEOUT);
     await session.sendText("TURN_1_START");
-    await waitForCondition(() => existsSync(started), "the command started");
+    await waitForPath(started, TIMEOUT);
     const first = steer.firstSkill ? "SKILL_2" : "PLAIN_2";
     if (steer.firstSkill) await sendSkillPrompt(first);
     else await session.sendText(first);
@@ -13935,7 +13935,7 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
 
   await session.waitForComposer(TIMEOUT);
   await session.sendText("TURN_1_START");
-  await waitForCondition(() => existsSync(started1), "shell_1 started");
+  await waitForPath(started1, TIMEOUT);
 
   const sendSkillPrompt = async (label: string) => {
     await session!.sendLiteralText("$my-skill");
@@ -13957,7 +13957,7 @@ test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visib
   noEarlyYield();
   writeFileSync(gate1, "");
 
-  await waitForCondition(() => existsSync(started2), "shell_2 started");
+  await waitForPath(started2, TIMEOUT);
   noEarlyYield();
 
   // While shell_2 runs with SKILL_3 still waiting (.continuation -> older_waits),

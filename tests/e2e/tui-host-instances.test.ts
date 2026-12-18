@@ -1872,7 +1872,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
             await session.waitForComposer(15_000);
 
             await session.sendText(command);
-            expect(await waitForCondition(() => existsSync(alphaTerm), 30_000)).toBe(true);
+            await waitForPath(alphaTerm, 30_000);
             writeFileSync(betaRelease, "go");
             const notice = command === "/close" ? "1 queued prompt was not sent." : "1 queued subagent prompt was not sent.";
             await session.waitForPane((pane) => !pane.includes("fx 2/2") && pane.includes(notice), 30_000);
@@ -2048,7 +2048,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
 
             // `/resume` and `/fork` wait until main's turn ends, so only the commands that cancel it reach the switch now.
             await session.sendText(command);
-            expect(await waitForCondition(() => existsSync(mainTerm), 30_000)).toBe(true);
+            await waitForPath(mainTerm, 30_000);
             writeFileSync(betaRelease, "go");
             const notice = "1 queued subagent prompt was not sent.";
             await session.waitForPane((pane) => pane.includes(notice), 30_000);
@@ -2247,7 +2247,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
             async ({ session }) => {
               const fxPid = session.processPid();
               await session.sendText("/quit");
-              expect(await waitForCondition(() => existsSync(heldPath), 15_000)).toBe(true);
+              await waitForPath(heldPath, 15_000);
               if (cut !== "deadline") signalProcess(fxPid, cut);
               expect(await waitForCondition(() => session.paneStatus().dead, 15_000)).toBe(true);
               expect(session.paneStatus().status).toBe(cut === "SIGTERM" ? 143 : cut === "SIGINT" ? 130 : 0);
