@@ -8343,17 +8343,26 @@ fn waitForAnswer(request_recovery: *runtime_request_recovery.RequestRecovery) !U
 /// Reads the provider, model and capabilities a subagent's continued request
 /// runs with: the pick its worker holds for this one wait, taken so no later
 /// request can use it (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
+/// True when the request now runs with the pick.
 fn applyContinuedSelection(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     job: *QueuedPrompt,
     capabilities: *model_capabilities.Capabilities,
-) !void {
-    const current = deps.continue_selection orelse return;
-    const selection = (try current(deps.ctx, arena)) orelse return;
+) !bool {
+    const current = deps.continue_selection orelse return false;
+    const selection = (try current(deps.ctx, arena)) orelse return false;
     job.provider = selection.provider;
     job.model = selection.model;
     capabilities.* = deps.available_model_capabilities(deps.ctx, job.model);
+    return true;
+}
+
+/// Tells the image route that the turn goes on with a picked model, so the
+/// next request routes images by that model's support, not the refused
+/// model's (`tests/tla/image_route/spec/ImageRoute.tla` ModelChanged).
+fn modelChangedForImages(state: *image_route.State, capabilities: model_capabilities.Capabilities) void {
+    state.* = image_route.step(state.*, .{ .model_changed = capabilities.image_input_support }).state;
 }
 
 /// Applies a generation-matched replacement model for a root/instance
@@ -8385,7 +8394,9 @@ fn continueOnPickedModel(request_recovery: *runtime_request_recovery.RequestReco
     return try request_recovery.waitForSend() != null;
 }
 
-/// Reports a failure that needs the user and waits for their answer.
+/// Reports a failure that needs the user and waits for their answer. With
+/// `pick_wait_open`, the host already opened this failure's wait for a model
+/// pick, so a pick made as soon as the error showed answers it.
 fn waitForUser(
     request_recovery: *runtime_request_recovery.RequestRecovery,
     deps: *const AgentRuntimeDeps,
@@ -8393,12 +8404,17 @@ fn waitForUser(
     failure: agent_stream_provider.Failure,
     job: QueuedPrompt,
     cause_text: ?[]const u8,
+    pick_wait_open: bool,
 ) !UserAnswer {
-    var send = try request_recovery.failed(.{
+    const report: runtime_request_recovery.Failure = .{
         .kind = kind,
         .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
         .cause_text = cause_text,
-    });
+    };
+    var send = if (pick_wait_open)
+        try request_recovery.failedWithPickWait(report)
+    else
+        try request_recovery.failed(report);
     // fx compacts a request that is too long before it reports one, so the
     // module's compacted send would repeat the same request. That send fails
     // the same way without going out, and the module asks the user.
@@ -12846,7 +12862,8 @@ fn processQueuedPromptLoop(
     var job = initial_job;
     var request_capabilities = initial_request_capabilities;
     // The image route core's turn state. This loop is its shell: it runs each
-    // effect `image_route.step` returns and feeds the result back.
+    // effect `image_route.step` returns and feeds the result back, and tells
+    // it when a pick moves the turn to another model (`modelChangedForImages`).
     var image_route_state = image_route.step(.{}, .{ .turn_started = request_capabilities.image_input_support }).state;
     const history_messages = history_messages_ptr.*;
     var within_turn_suffix = within_turn_suffix_ptr.*;
@@ -13480,12 +13497,13 @@ fn processQueuedPromptLoop(
             var root_model_pick_retry = false;
             if (picked_model) {
                 if (config.origin != .root) {
-                    try applyContinuedSelection(deps, arena, &job, &request_capabilities);
+                    if (try applyContinuedSelection(deps, arena, &job, &request_capabilities)) modelChangedForImages(&image_route_state, request_capabilities);
                 } else {
                     if (!try applyRootContinuedSelection(deps, arena, &job, &request_capabilities, root_wait_gen)) {
                         debug_trace.eventf("recovery", "root_model_pick_aborted", step_ctx, "reason=selection_unavailable_or_stale gen={d}", .{root_wait_gen});
                         return error.ModelError;
                     }
+                    modelChangedForImages(&image_route_state, request_capabilities);
                     root_model_pick_retry = true;
                 }
             }
@@ -15210,7 +15228,7 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null)) {
+                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null, wait_gen != 0)) {
                         .resend => {
                             pending_root_model_wait_gen = wait_gen;
                             stream_result.deinit(arena);
