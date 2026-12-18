@@ -331,9 +331,14 @@ fn tokenize(
             }
             const run = backtickRunLength(text, i);
             if (mode.isOpenEnd()) {
-                // An unpartnered run opens a code span that runs to the end of the text.
+                // An unpartnered run opens a code span that runs to the end
+                // of the text. A shorter run that ends the text may still
+                // grow into its closer, so it shows nothing yet.
+                var content_end = limit;
+                while (content_end > i + run and text[content_end - 1] == '`') content_end -= 1;
+                if (limit - content_end >= run) content_end = limit;
                 try flushLiteral(alloc, text, tokens, literal_start, i);
-                try tokens.append(alloc, .{ .code = text[i + run .. limit] });
+                try tokens.append(alloc, .{ .code = text[i + run .. content_end] });
                 literal_start = limit;
                 i = limit;
                 rule_fired = true;
@@ -353,11 +358,27 @@ fn tokenize(
                 literal_start = i;
                 continue;
             }
+            // The last bytes may still become one character, so they show nothing yet.
+            if (mode.isOpenEnd() and entityStillOpen(text[0..limit], i)) {
+                try flushLiteral(alloc, text, tokens, literal_start, i);
+                literal_start = limit;
+                i = limit;
+                rule_fired = true;
+                continue;
+            }
         }
 
         if (c == '\\' and i + 1 == text.len and first_unfinished == null) first_unfinished = i;
         if (c == '\\' and i + 1 == limit and mode.isOpenEnd()) {
             // A lone backslash at the end would escape the next byte, so it shows nothing yet.
+            try flushLiteral(alloc, text, tokens, literal_start, i);
+            literal_start = limit;
+            i = limit;
+            rule_fired = true;
+            continue;
+        }
+        if (c == '!' and i + 1 == text.len and mode.isOpenEnd()) {
+            // A `[` after a final `!` would open an image, so it shows nothing yet.
             try flushLiteral(alloc, text, tokens, literal_start, i);
             literal_start = limit;
             i = limit;
@@ -747,7 +768,9 @@ fn openEndLinkOpener(text: []const u8, i: usize, close: ?usize) ?OpenEndOpener {
     const end = bracket + 1;
     if (close == null or close.? < bracket) return .{ .end = end };
     const close_at = close.?;
-    if (close_at + 1 >= text.len or text[close_at + 1] != '(') return null;
+    // A `(` may still follow the `]` that ends the text.
+    if (close_at + 1 == text.len) return .{ .end = end, .limit = close_at };
+    if (text[close_at + 1] != '(') return null;
     if (!destinationStillOpen(text, close_at + 1)) return null;
     return .{ .end = end, .limit = close_at };
 }
@@ -1633,6 +1656,45 @@ const DecodedEntity = struct {
 /// shorter, so the terminator search never needs to look further.
 const max_entity_name_len = 8;
 
+/// The named HTML entities models commonly emit.
+const named_entities = [_]struct { name: []const u8, codepoint: u21 }{
+    .{ .name = "amp", .codepoint = '&' },
+    .{ .name = "lt", .codepoint = '<' },
+    .{ .name = "gt", .codepoint = '>' },
+    .{ .name = "quot", .codepoint = '"' },
+    .{ .name = "apos", .codepoint = '\'' },
+    .{ .name = "nbsp", .codepoint = 0xA0 },
+    .{ .name = "copy", .codepoint = 0xA9 },
+    .{ .name = "reg", .codepoint = 0xAE },
+    .{ .name = "hellip", .codepoint = 0x2026 },
+    .{ .name = "mdash", .codepoint = 0x2014 },
+    .{ .name = "ndash", .codepoint = 0x2013 },
+    .{ .name = "larr", .codepoint = 0x2190 },
+    .{ .name = "rarr", .codepoint = 0x2192 },
+};
+
+/// True when the `&` at `start` and every byte after it to the end of `text`
+/// can still become a reference `decodeEntity` decodes: no `;` yet, and the
+/// name so far starts a named entity or is a numeric reference's start.
+fn entityStillOpen(text: []const u8, start: usize) bool {
+    const name = text[start + 1 ..];
+    if (name.len > max_entity_name_len) return false;
+    if (name.len == 0) return true;
+    if (name[0] == '#') {
+        var digits = name[1..];
+        const hex = digits.len > 0 and (digits[0] == 'x' or digits[0] == 'X');
+        if (hex) digits = digits[1..];
+        for (digits) |byte| {
+            if (!(if (hex) std.ascii.isHex(byte) else std.ascii.isDigit(byte))) return false;
+        }
+        return true;
+    }
+    for (named_entities) |entry| {
+        if (std.mem.startsWith(u8, entry.name, name)) return true;
+    }
+    return false;
+}
+
 /// Decodes the HTML entities models commonly emit plus numeric references.
 fn decodeEntity(text: []const u8, start: usize) ?DecodedEntity {
     if (start >= text.len or text[start] != '&') return null;
@@ -1653,22 +1715,7 @@ fn decodeEntity(text: []const u8, start: usize) ?DecodedEntity {
         if (value != 0 and (value < 0x20 or (value >= 0x7F and value <= 0x9F))) return null;
         codepoint = if (value == 0 or (value >= 0xD800 and value <= 0xDFFF)) 0xFFFD else value;
     } else {
-        const named = [_]struct { name: []const u8, codepoint: u21 }{
-            .{ .name = "amp", .codepoint = '&' },
-            .{ .name = "lt", .codepoint = '<' },
-            .{ .name = "gt", .codepoint = '>' },
-            .{ .name = "quot", .codepoint = '"' },
-            .{ .name = "apos", .codepoint = '\'' },
-            .{ .name = "nbsp", .codepoint = 0xA0 },
-            .{ .name = "copy", .codepoint = 0xA9 },
-            .{ .name = "reg", .codepoint = 0xAE },
-            .{ .name = "hellip", .codepoint = 0x2026 },
-            .{ .name = "mdash", .codepoint = 0x2014 },
-            .{ .name = "ndash", .codepoint = 0x2013 },
-            .{ .name = "larr", .codepoint = 0x2190 },
-            .{ .name = "rarr", .codepoint = 0x2192 },
-        };
-        codepoint = for (named) |entry| {
+        codepoint = for (named_entities) |entry| {
             if (std.mem.eql(u8, entry.name, name)) break entry.codepoint;
         } else return null;
     }
@@ -1928,6 +1975,7 @@ test "open end hides a final run that cannot be classified yet" {
         .{ "hello~", "hello" },
         .{ "trailing mark *", "trailing mark " },
         .{ "Text with **", "Text with " },
+        .{ "Wow!", "Wow" },
     };
     for (cases) |case| {
         const out = try renderMode(alloc, case[0], true);
@@ -1956,6 +2004,70 @@ test "open end shows an unclosed link or image as its text only" {
         defer alloc.free(out);
         try std.testing.expectEqualStrings(case[1], out);
     }
+}
+
+test "open end shows a link whose `]` ends the text as its text only" {
+    const alloc = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "Check [docs]", "Check docs" },
+        .{ "![alt]", "alt" },
+        .{ "[docs] then", "[docs] then" },
+    };
+    for ([_]bool{ false, true }) |table_cell| for (cases) |case| {
+        const out = if (table_cell) try renderCellMode(alloc, case[0], true) else try renderMode(alloc, case[0], true);
+        defer alloc.free(out);
+        std.testing.expectEqualStrings(case[1], out) catch |err| {
+            std.debug.print("input: {s} table_cell={}\n", .{ case[0], table_cell });
+            return err;
+        };
+    };
+}
+
+test "open end shows nothing of an entity that has not ended yet" {
+    const alloc = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "AT&", "AT" },
+        .{ "AT&a", "AT" },
+        .{ "AT&amp", "AT" },
+        .{ "a &mda", "a " },
+        .{ "x &#", "x " },
+        .{ "x &#x219", "x " },
+        .{ "x &#8594", "x " },
+        .{ "AT&amp;T", "AT&T" },
+        .{ "R&D", "R&D" },
+        .{ "a & b", "a & b" },
+        .{ "&ampx", "&ampx" },
+        .{ "&#xZ", "&#xZ" },
+        .{ "&#123456789", "&#123456789" },
+    };
+    for ([_]bool{ false, true }) |table_cell| for (cases) |case| {
+        const out = if (table_cell) try renderCellMode(alloc, case[0], true) else try renderMode(alloc, case[0], true);
+        defer alloc.free(out);
+        std.testing.expectEqualStrings(case[1], out) catch |err| {
+            std.debug.print("input: {s} table_cell={}\n", .{ case[0], table_cell });
+            return err;
+        };
+    };
+}
+
+test "open end shows nothing of a closing backtick run that has not ended yet" {
+    const alloc = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "a ``b`", "a b" },
+        .{ "a ``b``", "a b" },
+        .{ "a ``b```", "a b```" },
+        .{ "a `b", "a b" },
+    };
+    for ([_]bool{ false, true }) |table_cell| for (cases) |case| {
+        const out = if (table_cell) try renderCellMode(alloc, case[0], true) else try renderMode(alloc, case[0], true);
+        defer alloc.free(out);
+        const shown = try shownTextForTest(alloc, out);
+        defer alloc.free(shown);
+        std.testing.expectEqualStrings(case[1], shown) catch |err| {
+            std.debug.print("input: {s} table_cell={}\n", .{ case[0], table_cell });
+            return err;
+        };
+    };
 }
 
 test "committed mode keeps unclosed marks, brackets, and backticks as text" {
@@ -2279,6 +2391,10 @@ test "inline open end matches committed text when no open-end rule applies" {
             "a<br>b",
             "**a<BR />b",
             "a<br",
+            "see [docs](",
+            "AT&amp;",
+            "a``a``",
+            "![",
         }) ++ @import("fuzz_corpus").inline_open_end.*),
     });
 }
@@ -2297,8 +2413,10 @@ fn fuzzInlineOpenEnd(_: void, smith: *std.testing.Smith) !void {
 /// (i) Rendering in both modes must not panic. (ii) When the committed matcher
 /// leaves no opener open and no open-end rule fires, both modes render the
 /// same bytes. (iii) After open-end matching, no opener keeps marks that would
-/// show as text.
+/// show as text. (iv) One more character never narrows an open table cell
+/// (`expectOpenCellNeverNarrows`).
 fn expectOpenEndProperties(alloc: Allocator, text: []const u8) !void {
+    try expectOpenCellNeverNarrows(alloc, text);
     for ([_]bool{ false, true }) |table_cell| {
         var committed_tokens: std.ArrayList(Token) = .empty;
         defer committed_tokens.deinit(alloc);
@@ -2318,6 +2436,38 @@ fn expectOpenEndProperties(alloc: Allocator, text: []const u8) !void {
         if (committed_left_open or open_scan.rule_fired or finalRunLeftLiteral(open_tokens.items, open_scan.end)) continue;
         try std.testing.expectEqualStrings(committed_out, open_out);
     }
+}
+
+/// A table picks its layout from the widths of its cells, so an open cell
+/// that gets narrower can bring back a layout the table had left, and the
+/// frame drops and comes back while the row streams. The cell is the
+/// terminal-safe text that `handleModelLine` passes on, trimmed as
+/// `block_render.splitCells` trims it; a pipe that is not escaped would end it.
+fn expectOpenCellNeverNarrows(alloc: Allocator, text: []const u8) !void {
+    var safe: std.ArrayList(u8) = .empty;
+    defer safe.deinit(alloc);
+    try text_utils.appendTerminalSafeText(alloc, &safe, text);
+    for (safe.items, 0..) |byte, index| {
+        if (byte == '|' and !tu.isEscapedPunctuationAt(safe.items, index)) return;
+    }
+    if (safe.items.len == 0) return;
+    var last_start = safe.items.len - 1;
+    while (last_start > 0 and safe.items[last_start] & 0xc0 == 0x80) last_start -= 1;
+    const before = try widestOpenCellLine(alloc, safe.items[0..last_start]);
+    const after = try widestOpenCellLine(alloc, safe.items);
+    if (after < before) {
+        std.debug.print("open cell narrowed from {d} to {d} cells: \"{s}\"\n", .{ before, after, safe.items });
+        return error.OpenCellNarrowed;
+    }
+}
+
+fn widestOpenCellLine(alloc: Allocator, cell: []const u8) !usize {
+    const out = try renderCellMode(alloc, std.mem.trim(u8, cell, " \t"), true);
+    defer alloc.free(out);
+    var widest: usize = 0;
+    var lines = std.mem.splitScalar(u8, out, payload.table_cell_line_break);
+    while (lines.next()) |line| widest = @max(widest, display_width.visibleWidthIgnoringAnsi(line));
+    return widest;
 }
 
 test "the decided part of an open line shows as the line does when it ends there" {
