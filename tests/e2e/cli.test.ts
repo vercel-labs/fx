@@ -16554,6 +16554,50 @@ describe("fx login Token Pass status", () => {
     }
   }, TIMEOUT);
 
+  test("fx login says the Token Pass credit is used up until it resets instead of active with $0.00", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-tp-used-up-")));
+    const issuer = startCliLoginIssuer({ id: "team_tp", slug: "tp-team", name: "Token Pass Team" });
+    const gateway = startFakeGateway([], {
+      models: () => [
+        { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+        { id: "deepseek/deepseek-v4.1-flash", type: "language", tags: ["tool-use"], token_pass: true },
+      ],
+      usage: (url) => {
+        if (url.pathname !== "/coding-agent/v1/credits") return null;
+        return Response.json({
+          balance: "0",
+          token_pass: { granted: "18.87", remaining: "0", resets_at: "2027-01-14T08:00:00.000Z", window: null },
+        });
+      },
+    });
+    try {
+      const r = await runFx(["login"], {
+        env: {
+          ...NO_GATEWAY_AUTH,
+          HOME: home,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        },
+      });
+      expect(r.code).toBe(0);
+      // Requests need AI Gateway credit until the pass resets, so the billing
+      // line stays.
+      expect(r.stdout).toContain(
+        "Signed in to Vercel.\nAI Gateway access may still require billing or API setup for the selected account.\n" +
+          "Vercel Token Pass credit is used up until 2027-01-14.\n",
+      );
+      expect(r.stdout).not.toContain("Vercel Token Pass is active");
+      expect(r.stdout).not.toContain("Get $150 of tokens");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test("fx login shows the plain Token Pass offer when credits reports no active pass", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-tp-offer-")));
     const issuer = startCliLoginIssuer({ id: "team_plain", slug: "plain-team", name: "Plain Team" });

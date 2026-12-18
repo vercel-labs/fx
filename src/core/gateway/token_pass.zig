@@ -28,6 +28,61 @@ pub const default_model_notice = "Token Pass is active, so fx uses " ++ default_
 /// team has no Token Pass; `{s}` is the model it moves to.
 pub const not_active_notice_format = "Token Pass is not active, so fx uses {s}. Change it with /model.";
 
+/// What fx says when it starts a session on `default_model` for a team whose
+/// Token Pass credit is used up. The team keeps its pass, and AI Gateway
+/// credit pays for the model until `reset_day`. Caller owns the result.
+pub fn usedUpModelNotice(alloc: std.mem.Allocator, reset_day: ?ResetDay) std.mem.Allocator.Error![]u8 {
+    const tail = ", so AI Gateway credit pays for " ++ default_model ++ ". Change it with /model.";
+    if (reset_day) |day| return fmt_rt.allocPrint(alloc, "Token Pass credit is used up until {s}" ++ tail, .{&day});
+    return alloc.dupe(u8, "Token Pass credit is used up" ++ tail);
+}
+
+/// A day as `YYYY-MM-DD`.
+pub const ResetDay = [10]u8;
+
+/// What fx keeps of a team's Token Pass credit, without borrowed bytes:
+/// whether it is used up, and the day it resets.
+pub const CreditStatus = struct {
+    used_up: bool = false,
+    reset_day: ?ResetDay = null,
+};
+
+/// What a credits reply says about a team's Token Pass credit.
+pub const Credit = struct {
+    /// The credit left, as AI Gateway writes it.
+    remaining: ?[]const u8 = null,
+    /// When the credit resets, as AI Gateway writes it: an ISO 8601 time.
+    resets_at: ?[]const u8 = null,
+
+    /// Whether the credit is used up: AI Gateway reports none left. Credit
+    /// fx cannot read is not used up.
+    pub fn usedUp(self: Credit) bool {
+        const raw = self.remaining orelse return false;
+        const digits = if (std.mem.startsWith(u8, raw, "-")) raw[1..] else raw;
+        if (digits.len == 0 or digits.len > 32) return false;
+        for (digits) |byte| if (!std.ascii.isDigit(byte) and byte != '.') return false;
+        const amount = std.fmt.parseFloat(f64, raw) catch return false;
+        return amount <= 0;
+    }
+
+    /// The day the credit resets, in UTC, or null when `resets_at` does not
+    /// start with a `YYYY-MM-DD` date.
+    pub fn resetDay(self: Credit) ?ResetDay {
+        const raw = self.resets_at orelse return null;
+        if (raw.len < 10) return null;
+        for (raw[0..10], 0..) |byte, index| {
+            const ok = if (index == 4 or index == 7) byte == '-' else std.ascii.isDigit(byte);
+            if (!ok) return null;
+        }
+        return raw[0..10].*;
+    }
+
+    pub fn status(self: Credit) CreditStatus {
+        const used_up = self.usedUp();
+        return .{ .used_up = used_up, .reset_day = if (used_up) self.resetDay() else null };
+    }
+};
+
 /// The most Token Pass models fx keeps for a team, and the bytes their IDs
 /// share. A team's pass pays for a handful of models; one ID may be as long as
 /// any saved model ID (`durable_model.max_bytes`), and a mark past either
@@ -247,6 +302,9 @@ const TeamNotice = union(enum) {
     /// The team has an active Token Pass, with its raw remaining credit when
     /// AI Gateway returned one.
     active: ?[]const u8,
+    /// The team has a Token Pass whose credit is used up, with the day it
+    /// resets when AI Gateway returned one.
+    used_up: ?ResetDay,
     /// AI Gateway explicitly said the team has no active Token Pass.
     offer,
     /// Neither `/credits` nor the model catalog proved Token Pass status.
@@ -258,11 +316,11 @@ const TeamNotice = union(enum) {
 /// marks proves nothing when `/credits` did not answer.
 pub fn resolveTeamNotice(
     credits_answer: ?Answer,
-    remaining: ?[]const u8,
+    credit: Credit,
     catalog_has_marks: bool,
 ) TeamNotice {
     if (credits_answer) |answer| return switch (answer) {
-        .has_pass => .{ .active = remaining },
+        .has_pass => if (credit.usedUp()) .{ .used_up = credit.resetDay() } else .{ .active = credit.remaining },
         .no_pass => .offer,
     };
     if (catalog_has_marks) return .{ .active = null };
@@ -307,6 +365,10 @@ pub fn formatTeamNotice(
             }
             break :blk try alloc.dupe(u8, active_line);
         },
+        .used_up => |reset_day| if (reset_day) |day|
+            try fmt_rt.allocPrint(alloc, "Vercel Token Pass credit is used up until {s}.", .{&day})
+        else
+            try alloc.dupe(u8, "Vercel Token Pass credit is used up."),
         .offer => try alloc.dupe(u8, switch (link_style) {
             .osc8 => offer_line,
             .plain => plain_offer_line,
@@ -685,17 +747,71 @@ test "denied action rows never read as a denial" {
 }
 
 test "token pass: team notice resolves credits, catalog marks, and unknown safely" {
-    const active_with_credit = resolveTeamNotice(.has_pass, "79.92906", false);
+    const active_with_credit = resolveTeamNotice(.has_pass, .{ .remaining = "79.92906" }, false);
     try std.testing.expectEqualStrings("79.92906", active_with_credit.active.?);
 
-    const active_from_marks = resolveTeamNotice(null, null, true);
+    const active_from_marks = resolveTeamNotice(null, .{}, true);
     try std.testing.expect(active_from_marks == .active);
     try std.testing.expect(active_from_marks.active == null);
 
     // Explicit no_pass from credits outranks stale catalog marks.
-    try std.testing.expectEqual(TeamNotice.offer, resolveTeamNotice(.no_pass, null, true));
+    try std.testing.expectEqual(TeamNotice.offer, resolveTeamNotice(.no_pass, .{}, true));
     // Failed credits with no marks must not falsely offer to buy Token Pass.
-    try std.testing.expectEqual(TeamNotice.none, resolveTeamNotice(null, null, false));
+    try std.testing.expectEqual(TeamNotice.none, resolveTeamNotice(null, .{}, false));
+}
+
+test "token pass: a pass with no credit left is used up until its reset day" {
+    const used_up = resolveTeamNotice(.has_pass, .{ .remaining = "0", .resets_at = "2027-01-14T08:00:00.000Z" }, true);
+    try std.testing.expectEqualStrings("2027-01-14", &used_up.used_up.?);
+    const without_day = resolveTeamNotice(.has_pass, .{ .remaining = "0.00", .resets_at = "soon" }, false);
+    try std.testing.expect(without_day == .used_up and without_day.used_up == null);
+
+    // Only credit at or below zero is used up; credit fx cannot read is not.
+    const cases = [_]struct { remaining: ?[]const u8, used_up: bool }{
+        .{ .remaining = "0", .used_up = true },
+        .{ .remaining = "0.000", .used_up = true },
+        .{ .remaining = "-0.24", .used_up = true },
+        .{ .remaining = "0.01", .used_up = false },
+        .{ .remaining = "79.92906", .used_up = false },
+        .{ .remaining = null, .used_up = false },
+        .{ .remaining = "", .used_up = false },
+        .{ .remaining = "-", .used_up = false },
+        .{ .remaining = "nan", .used_up = false },
+        .{ .remaining = "-inf", .used_up = false },
+        .{ .remaining = "0x0", .used_up = false },
+        .{ .remaining = "0.0.0", .used_up = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("remaining {?s}\n", .{case.remaining});
+        try std.testing.expectEqual(case.used_up, (Credit{ .remaining = case.remaining }).usedUp());
+    }
+
+    for ([_][]const u8{ "", "2027-01-1", "2027/01/14T08:00:00Z", "\x1b[2K2027-01-14" }) |bad| {
+        try std.testing.expect((Credit{ .resets_at = bad }).resetDay() == null);
+    }
+}
+
+test "token pass: a used-up pass says when it resets and that AI Gateway credit pays meanwhile" {
+    const alloc = std.testing.allocator;
+    const with_day = (try formatTeamNotice(alloc, .{ .used_up = "2027-01-14".* }, .osc8)).?;
+    defer alloc.free(with_day);
+    try std.testing.expectEqualStrings("Vercel Token Pass credit is used up until 2027-01-14.", with_day);
+    const no_day = (try formatTeamNotice(alloc, .{ .used_up = null }, .plain)).?;
+    defer alloc.free(no_day);
+    try std.testing.expectEqualStrings("Vercel Token Pass credit is used up.", no_day);
+
+    const start_with_day = try usedUpModelNotice(alloc, "2027-01-14".*);
+    defer alloc.free(start_with_day);
+    try std.testing.expectEqualStrings(
+        "Token Pass credit is used up until 2027-01-14, so AI Gateway credit pays for deepseek/deepseek-v4.1-flash. Change it with /model.",
+        start_with_day,
+    );
+    const start_no_day = try usedUpModelNotice(alloc, null);
+    defer alloc.free(start_no_day);
+    try std.testing.expectEqualStrings(
+        "Token Pass credit is used up, so AI Gateway credit pays for deepseek/deepseek-v4.1-flash. Change it with /model.",
+        start_no_day,
+    );
 }
 
 test "token pass: team notice formats active credit, active fallback, and offers" {

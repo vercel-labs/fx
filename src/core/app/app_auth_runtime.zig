@@ -3310,11 +3310,9 @@ pub fn Runtime(comptime App: type) type {
             const catalog_has_marks = validation.accepted.has_token_pass_marks;
             const credits_snapshot = if (prepared) |task| task.credits else null;
             const credits_answer = if (credits_snapshot) |snapshot| token_pass_check.answerOf(snapshot) else null;
-            const remaining = if (credits_snapshot) |snapshot|
-                if (snapshot.token_pass) |credit| credit.remaining else null
-            else
-                null;
-            const team_notice = token_pass.resolveTeamNotice(credits_answer, remaining, catalog_has_marks);
+            const credit = token_pass_check.creditOf(credits_snapshot);
+            const credit_status = credit.status();
+            const team_notice = token_pass.resolveTeamNotice(credits_answer, credit, catalog_has_marks);
             const detail = try token_pass.formatTeamNotice(app.alloc, team_notice, .osc8);
             defer if (detail) |line| app.alloc.free(line);
 
@@ -3327,7 +3325,7 @@ pub fn Runtime(comptime App: type) type {
                         app.auth.closePicker(app.alloc);
                         try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = body, .detail = detail orelse "" }, true);
                         if (unanswered_warning) |text| try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = text }, true);
-                        try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
+                        try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, credit_status, catalog_has_marks);
                         return true;
                     }
                 }
@@ -3394,7 +3392,7 @@ pub fn Runtime(comptime App: type) type {
             }, true);
             if (unanswered_warning) |text| try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = text }, true);
             try noteTokenPassChange(app, agent, pass_change, team_model orelse "");
-            try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
+            try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, credit_status, catalog_has_marks);
             if (!from_preparation) try resumePromptAfterAuth(app, agent);
             return true;
         }

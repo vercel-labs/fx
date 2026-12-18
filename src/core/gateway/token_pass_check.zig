@@ -104,6 +104,15 @@ pub fn answerOf(snapshot: output_contracts.CreditsSnapshot) ?token_pass.Answer {
     return null;
 }
 
+/// The Token Pass credit a credits reply names, borrowed from `snapshot`;
+/// empty when there is no reply or it names none.
+pub fn creditOf(snapshot: ?output_contracts.CreditsSnapshot) token_pass.Credit {
+    const reply = snapshot orelse return .{};
+    if (reply.err_message != null) return .{};
+    const credit = reply.token_pass orelse return .{};
+    return .{ .remaining = credit.remaining, .resets_at = credit.resets_at };
+}
+
 /// Whether a check may save the answer it gets, or only read the saved one.
 const SavedAnswerUse = enum { read_and_save, read_only };
 
@@ -351,6 +360,9 @@ pub const State = struct {
     fx_moved_to_default: bool = false,
     /// Whether this run's transcript says Token Pass is active.
     default_noted: bool = false,
+    /// What AI Gateway said in this run of the team's Token Pass credit; the
+    /// start notice says when it is used up.
+    credit: token_pass.CreditStatus = .{},
     /// Where `main_agent`'s own start model came from (`startup.model_source`).
     start_model_source: config_runtime.ModelSource = .compiled_default,
 

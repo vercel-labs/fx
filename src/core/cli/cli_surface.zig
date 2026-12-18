@@ -2367,14 +2367,10 @@ fn activateProviderSelectionFallible(
             if (hangup_watch.hungUp()) return error.TerminalHungUp;
             const catalog_has_marks = catalogHasTokenPassMarks(loaded.catalog.items);
             const credits_answer = if (credits_snapshot) |snapshot| token_pass_check.answerOf(snapshot) else null;
-            const remaining = if (credits_snapshot) |snapshot|
-                if (snapshot.token_pass) |credit| credit.remaining else null
-            else
-                null;
             if (credits_answer orelse (if (catalog_has_marks) token_pass.Answer.has_pass else null)) |answer| {
                 saveCliTokenPassAnswer(alloc, credential.?.*, answer);
             }
-            const notice = token_pass.resolveTeamNotice(credits_answer, remaining, catalog_has_marks);
+            const notice = token_pass.resolveTeamNotice(credits_answer, token_pass_check.creditOf(credits_snapshot), catalog_has_marks);
             dest.* = .{
                 .active = notice == .active,
                 .line = try token_pass.formatTeamNotice(alloc, notice, .plain),
