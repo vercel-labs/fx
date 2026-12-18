@@ -1264,6 +1264,34 @@ tmuxTest(
 );
 
 tmuxTest(
+  "Cmd+X keeps the text when the full transcript opens and closes before its copy lands",
+  async () => {
+    const active = await startFx(false);
+    await active.sendLiteralText("cut after transcript closes");
+    await active.waitForText("cut after transcript closes", TIMEOUT);
+
+    await active.sendHexBytes(CMD_A);
+    holdFakeCopies();
+    await active.sendHexBytes(CMD_X);
+    expect(await waitUntil(() => fakeCopyStarts() === 1)).toBe(true);
+    // Open and close the full transcript while the copy is still held, so the
+    // composer is visible again before the copy lands.
+    await active.sendKeys("C-o");
+    await active.waitForPane((current) => !current.includes("cut after transcript closes"), TIMEOUT);
+    await active.sendKeys("C-o");
+    await active.waitForText("cut after transcript closes", TIMEOUT);
+    releaseFakeCopies();
+    expect(await waitUntil(() => fakeCopies() === "cut after transcript closes\n")).toBe(true);
+
+    const pane = await active.waitForText("The composer changed during the copy, so the selection was not cut.", TIMEOUT);
+    expect(pane).toContain("cut after transcript closes");
+    expect(await waitUntil(() => newSessionDraft() === "cut after transcript closes")).toBe(true);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "Ctrl+V shows its own notice when the clipboard read fails",
   async () => {
     const active = await startFx(true);

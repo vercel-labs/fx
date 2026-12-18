@@ -1181,6 +1181,8 @@ pub fn Runtime(comptime App: type) type {
             max_prompt_history: usize,
         ) !?u8 {
             if (!ingress.has_routing_work()) return null;
+            observeComposerClipboardCovers(app);
+            defer observeComposerClipboardCovers(app);
             if (try dropLatePasteEvent(app, ingress)) return ingress.replay_byte_after_routing;
             if (ingress.event) |event| {
                 const user_key = switch (event) {
@@ -1524,6 +1526,10 @@ pub fn Runtime(comptime App: type) type {
             return .{
                 .surfaces = composer_menus.openSurfaces(app, agent),
                 .composer_hidden = composerCover(app) != null,
+                .alternate_screens_opened = if (comptime @hasField(App, "terminal") and @hasField(@FieldType(App, "terminal"), "alternate_screens_opened"))
+                    app.terminal.alternate_screens_opened
+                else
+                    0,
                 .prompt_shows = modalPromptShows(app, agent),
                 .picker_row_asks = pickerRowAsks(agent),
                 .paste_arriving = app.input_runtime.paste.owner != .none,
@@ -1531,6 +1537,15 @@ pub fn Runtime(comptime App: type) type {
                 .key_entry_holds = key_rules.keyEntryHoldsComposer(app),
                 .key_entries_opened = key_rules.keyEntriesOpened(app),
             };
+        }
+
+        /// Latches any cover currently open while a composer copy runs, so a
+        /// cover that opens and closes before the copy lands still keeps the
+        /// selection (`composer_clipboard.State.observeCovers`).
+        pub fn observeComposerClipboardCovers(app: *App) void {
+            if (comptime !@hasField(App, "composer_clipboard")) return;
+            if (!app.composer_clipboard.running()) return;
+            app.composer_clipboard.observeCovers(composerCovers(app, agents.screenAgentOf(app)));
         }
 
         /// Takes the finished copy of the composer's selection. A failed
@@ -1543,21 +1558,22 @@ pub fn Runtime(comptime App: type) type {
         /// The press that waited for this copy starts, so it lands next.
         pub fn collectComposerClipboardFacts(app: *App) !void {
             if (comptime !@hasField(App, "composer_clipboard")) return;
-            var copy = app.composer_clipboard.job.take() orelse return;
-            defer copy.deinit();
+            const agent = agents.screenAgentOf(app);
+            var landed = app.composer_clipboard.take(composerCovers(app, agent)) orelse return;
+            defer landed.deinit();
             const not_started = app.composer_clipboard.startWaiting(app.alloc);
-            try applyLandedComposerCopy(app, &copy);
+            try applyLandedComposerCopy(app, agent, &landed);
             if (not_started) |failed| try showComposerCopyNotStarted(app, failed.kind, failed.err);
         }
 
-        fn applyLandedComposerCopy(app: *App, copy: *const composer_clipboard.Copy) !void {
-            const agent = agents.screenAgentOf(app);
+        fn applyLandedComposerCopy(app: *App, agent: *AppAgent, landed: *const composer_clipboard.State.Landed) !void {
+            const copy = &landed.copy;
             const edit = &app.input_runtime.edit_state;
             const now: composer_clipboard.Now = .{
                 .screen_agent = agent,
                 .text_revision = edit.text_revision,
                 .selection = if (edit.selectionRange()) |selection| .{ .start = selection.start, .end = selection.end } else null,
-                .covers = composerCovers(app, agent),
+                .covers = landed.covers,
             };
             const landing: composer_clipboard.CutLanding = switch (copy.press.kind) {
                 .copy => if (copy.copied) return else .copy_failed,
@@ -14366,6 +14382,83 @@ test "Cmd+X keeps the text when a screen, a prompt, a picker row, or a paste too
             },
             // A bracketed paste that has not ended yet.
             .paste => try feedRoutingBytes(&app, "\x1b[200~pasted"),
+        }
+        hold.set(io);
+        try landComposerCopy(&app);
+
+        try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+        try std.testing.expectEqualStrings(composer_clipboard.changed_note, app.notice_body.items);
+    }
+}
+
+test "Cmd+X keeps the text when a cover opens and closes before its copy lands" {
+    const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Cover = enum { full_transcript, compact_menu, sign_in, approval, question, wait_card, folder_question, paste_empty };
+    for (std.enums.values(Cover)) |cover| {
+        errdefer std.debug.print("cover: {t}\n", .{cover});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const persistence = &app.agent().session_persistence;
+        const open = &persistence.session_picker_open;
+        defer open.cancel("test_done");
+        if (cover == .folder_question) {
+            persistence.session_picker.active = true;
+            persistence.session_picker.load_state = .ready;
+        }
+        try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+        var hold: std.Io.Event = .unset;
+        defer hold.set(io);
+        app.composer_copy.hold = &hold;
+
+        try pressComposerShortcut(&app, .cut_selection);
+        app.composer_copy.entered.waitUncancelable(io);
+        switch (cover) {
+            .full_transcript => {
+                activateFullTranscriptForRoutingTest(&app);
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                app.terminal.alternate_screen_owner = .none;
+                app.shell.full_transcript = .{};
+            },
+            .compact_menu => {
+                app.input_runtime.statusline_menu.active = true;
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                app.input_runtime.statusline_menu.active = false;
+            },
+            .sign_in => {
+                app.auth.source_inventory = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
+                app.auth.openPicker(alloc);
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                app.auth.closePicker(alloc);
+            },
+            .approval => {
+                try activateRoutingDecision(&app, .approval);
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                app.agent().approval_prompt.clear(alloc);
+            },
+            .question => {
+                try activateRoutingDecision(&app, .question);
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                try app.agent().question_prompt.syncFrom(alloc, &.{});
+            },
+            .wait_card => {
+                app.agent().wait_card_prompt.active = true;
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                app.agent().wait_card_prompt.active = false;
+            },
+            .folder_question => {
+                open.question = .{
+                    .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+                    .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+                };
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                open.cancel("closed_before_land");
+            },
+            // An empty bracketed paste opens and closes in one input burst
+            // without changing text_revision and without an intermediate tick.
+            .paste_empty => try feedRoutingBytes(&app, "\x1b[200~\x1b[201~"),
         }
         hold.set(io);
         try landComposerCopy(&app);
