@@ -460,6 +460,9 @@ jobs:
       - name: Model-check confirmed Gateway charges and their planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/gateway_charge/check.sh
 
+      - name: Model-check Gemini usage and the free-tier mark, and their planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/gemini_usage/check.sh
+
       - name: Model-check the task snapshot and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/task_snapshot/check.sh
 
@@ -514,6 +517,9 @@ jobs:
 
       - name: Walk the Gateway charge decoder along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/gateway_charge/walk.ts --self-check
+
+      - name: Walk Gemini usage and the free-tier mark along their model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/gemini_usage/walk.ts --self-check
       - name: Walk the task snapshot board along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/task_snapshot/driver.ts --self-check
 
@@ -2171,6 +2177,7 @@ jobs:
             tests/tla/configured_provider/check.sh
             tests/tla/gateway_charge/check.sh
             tests/tla/gateway_open/check.sh
+            tests/tla/gemini_usage/check.sh
             tests/tla/hooks/check.sh
             tests/tla/live_steering/check.sh
             tests/tla/managed_execution/check.sh

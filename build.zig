@@ -1146,6 +1146,8 @@ const staged_labs = [_]StagedLab{
     .{ .step = "talker-lab", .root_option = "talker-lab-root", .exe = "talker_lab", .description = "the Fast Talker attempts lab" },
     // The lab of `tests/tla/drivers/gateway_charge/walk.ts`.
     .{ .step = "gateway-charge-lab", .root_option = "gateway-charge-lab-root", .exe = "gateway_charge_lab", .description = "the Gateway charge walk lab" },
+    // The lab of `tests/tla/drivers/gemini_usage/walk.ts`.
+    .{ .step = "gemini-usage-lab", .root_option = "gemini-usage-lab-root", .exe = "gemini_usage_lab", .description = "the Gemini usage walk lab" },
 };
 
 fn addStagedLabs(

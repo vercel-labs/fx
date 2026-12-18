@@ -146,6 +146,9 @@ pub const Unavailable = enum {
     refresh_needed,
     /// A Google Gemini API key: key mode has no Google AI Ultra plan allowance.
     google_api_key,
+    /// A Gemini API key that Google's newest 429 in this process put on its
+    /// free tier (`src/core/auth/gemini_key_tier.zig`).
+    google_api_key_free_tier,
     /// The Google AI Ultra sign-in has expired; it renews on the next message.
     google_refresh_needed,
 };
@@ -509,7 +512,7 @@ pub const Dashboard = struct {
         const scope: ?Scope = if (self.session) |s|
             s.scope
         else if (self.unavailable) |u| switch (u) {
-            .google_api_key, .google_refresh_needed => .google,
+            .google_api_key, .google_api_key_free_tier, .google_refresh_needed => .google,
             else => null,
         } else null;
         return .{

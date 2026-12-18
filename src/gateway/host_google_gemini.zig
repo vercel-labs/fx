@@ -131,6 +131,7 @@ fn mapHttpError(
         request.credential.secret(),
     );
     defer if (plan.interactive_message) |msg| secret.zeroAndFree(alloc, msg);
+    google_gemini.recordKeyTier(plan, request.credential.secret());
     const detail = try chat_completions_protocol.redactOwnedErrorBody(
         alloc,
         plan.message,

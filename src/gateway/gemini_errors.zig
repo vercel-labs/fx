@@ -46,6 +46,8 @@ const allowance_quota_markers = [_][]const u8{ "Month", "Per30Days", "Week", "Pe
 const scope_insufficient_reason = "ACCESS_TOKEN_SCOPE_INSUFFICIENT";
 const service_disabled_reason = "SERVICE_DISABLED";
 const api_key_invalid_reason = "API_KEY_INVALID";
+// Google's free-tier quotas, such as `GenerateRequestsPerDayPerProjectPerModel-FreeTier`.
+const free_tier_quota_suffix = "FreeTier";
 
 const allowance_message_starts = [_][]const u8{ "reached your monthly ", "reached today's " };
 const allowance_message_ends = [_][]const u8{ "allowance", "limit" };
@@ -125,6 +127,31 @@ pub fn classify(status: u16, body: []const u8, retry_after_header: ?[]const u8) 
     return .{ .other = .{ .status = status } };
 }
 
+/// What a 429 says about an API key's tier at Google.
+pub const TierEvidence = enum {
+    /// A quota id ends in `FreeTier`: the key's project is on the free tier.
+    free_tier,
+    /// The 429 names quotas and none is a free-tier quota.
+    not_free_tier,
+};
+
+/// The tier a reply's quota ids name, or null when it is not a 429 or names
+/// no quota. Never fails and never allocates.
+pub fn tierEvidence(status: u16, body: []const u8) ?TierEvidence {
+    if (status != status_too_many_requests) return null;
+    var parse_buffer: [parse_buffer_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &parse_buffer);
+    const root = parseErrorBody(body, &parse_buffer) orelse return null;
+    const err = root.@"error" orelse return null;
+    var named = false;
+    for (quotaViolations(err.details)) |violation| {
+        const quota_id = violation.quotaId orelse continue;
+        if (std.mem.endsWith(u8, quota_id, free_tier_quota_suffix)) return .free_tier;
+        named = true;
+    }
+    return if (named) .not_free_tier else null;
+}
+
 fn classifyTooManyRequests(
     body: []const u8,
     details: []const ErrorDetail,
@@ -189,6 +216,11 @@ fn parseErrorBody(body: []const u8, buffer: []u8) ?ErrorBody {
         .ignore_unknown_fields = true,
         .duplicate_field_behavior = .use_last,
     };
+    // The Interactions API sends its error as a list that holds it.
+    if (std.mem.startsWith(u8, std.mem.trimStart(u8, body, &std.ascii.whitespace), "[")) {
+        const listed = json_decode.parseFromSliceLeaky([]const ErrorBody, fixed.allocator(), body, options) catch return null;
+        return if (listed.len > 0) listed[0] else null;
+    }
     return json_decode.parseFromSliceLeaky(ErrorBody, fixed.allocator(), body, options) catch null;
 }
 
@@ -914,6 +946,44 @@ test "gemini errors: an empty body is classified from the status alone" {
     }
 }
 
+fn quotaIdsBody(comptime ids: []const []const u8) []const u8 {
+    comptime var violations: []const u8 = "";
+    inline for (ids, 0..) |id, index| {
+        violations = violations ++ (if (index == 0) "" else ",") ++ "{\"quotaId\":\"" ++ id ++ "\",\"quotaValue\":\"20\"}";
+    }
+    return "{\"error\":{\"code\":429,\"message\":\"Quota exceeded.\",\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.QuotaFailure\",\"violations\":[" ++ violations ++ "]}]}}";
+}
+
+test "a 429 names the free tier only when one of its quota ids ends in FreeTier" {
+    const cases = [_]struct { status: u16, body: []const u8, expected: ?TierEvidence }{
+        .{ .status = status_too_many_requests, .body = comptime quotaIdsBody(&.{"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}), .expected = .free_tier },
+        .{ .status = status_too_many_requests, .body = comptime quotaIdsBody(&.{ "GenerateContentInputTokensPerModelPerMinute", "GenerateRequestsPerMinutePerProjectPerModel-FreeTier" }), .expected = .free_tier },
+        .{ .status = status_too_many_requests, .body = comptime quotaIdsBody(&.{"GenerateRequestsPerDayPerProjectPerModel"}), .expected = .not_free_tier },
+        // A quota id that only holds the words elsewhere is not the free tier.
+        .{ .status = status_too_many_requests, .body = comptime quotaIdsBody(&.{"FreeTierGenerateRequestsPerDay"}), .expected = .not_free_tier },
+        // No quota named: no evidence either way.
+        .{ .status = status_too_many_requests, .body = per_minute_body, .expected = null },
+        .{ .status = status_too_many_requests, .body = "", .expected = null },
+        .{ .status = status_too_many_requests, .body = "{not json", .expected = null },
+        // Only a 429 says anything about the tier.
+        .{ .status = status_forbidden, .body = comptime quotaIdsBody(&.{"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}), .expected = null },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.expected, tierEvidence(case.status, case.body));
+}
+
+test "Google's error list, as its Interactions API sends it, reads as its one error" {
+    const listed = "[" ++ comptime quotaIdsBody(&.{"GenerateRequestsPerDayPerProjectPerModel-FreeTier"}) ++ "]\n";
+    try std.testing.expectEqual(@as(?TierEvidence, .free_tier), tierEvidence(status_too_many_requests, listed));
+    try std.testing.expectEqual(@as(?TierEvidence, .free_tier), tierEvidence(status_too_many_requests, " \n" ++ listed));
+    try std.testing.expectEqual(@as(?TierEvidence, null), tierEvidence(status_too_many_requests, "[]"));
+    const invalid_key = "[{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"API key not valid. Please pass a valid API key.\",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [{\"@type\": \"type.googleapis.com/google.rpc.ErrorInfo\", \"reason\": \"API_KEY_INVALID\"}]\n  }\n}\n]\n";
+    try std.testing.expect(classify(status_bad_request, invalid_key, null) == .api_key_invalid);
+    switch (classify(status_too_many_requests, "[" ++ zero_quota_body ++ "]", null)) {
+        .model_unavailable => |unavailable| try expectModel("gemini-4-hydrogen", unavailable.model),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
 fn fuzzClassify(_: void, smith: *std.testing.Smith) !void {
     var body_buf: [body_max_bytes + 64]u8 = undefined;
     var header_buf: [32]u8 = undefined;
@@ -924,6 +994,7 @@ fn fuzzClassify(_: void, smith: *std.testing.Smith) !void {
         .allowance_limit => |limit| if (limit.reset_after_s) |seconds| try std.testing.expect(seconds >= min_allowance_reset_s),
         else => {},
     }
+    if (tierEvidence(status, body) != null) try std.testing.expectEqual(status_too_many_requests, status);
 }
 
 test "gemini errors classify returns for fuzzed status, body, and header bytes" {

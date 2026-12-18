@@ -1236,6 +1236,8 @@ pub const CommandFailureSnapshot = struct {
     }
 };
 
+const key_free_tier_text = "Google's last quota error put this Gemini API key on its free tier. A Gemini API key has no Google AI Ultra plan allowance. Sign in with Google: fx login google.";
+
 pub const UsageSnapshot = struct {
     snapshot: *const usage.Snapshot,
     /// The period the totals and model rows cover.
@@ -1274,6 +1276,7 @@ pub const UsageSnapshot = struct {
                 .unsupported_provider => "Usage isn't shown for this provider yet; it reads AI Gateway.",
                 .refresh_needed, .google_refresh_needed => "The sign-in needs a refresh: send a message in fx, then run fx usage again.",
                 .google_api_key => "A Gemini API key has no Google AI Ultra plan allowance. Sign in with Google: fx login google.",
+                .google_api_key_free_tier => key_free_tier_text,
             }}),
         }
         if (v.budget) |b| {
@@ -1436,6 +1439,7 @@ pub const UsageSnapshot = struct {
             .failed => |f| try writeUsageFailure(&out.writer, f, "Google"),
             .unavailable => |u| try out.writer.print("{s}\n", .{switch (u) {
                 .google_api_key => "A Gemini API key has no Google AI Ultra plan allowance. Sign in with Google: fx login google.",
+                .google_api_key_free_tier => key_free_tier_text,
                 .google_refresh_needed, .refresh_needed => "The sign-in needs a refresh: send a message in fx, then run fx usage again.",
                 else => "Google plan usage is unavailable.",
             }}),
@@ -1470,7 +1474,10 @@ pub const UsageSnapshot = struct {
 
     fn isGoogleUsage(s: *const usage.Snapshot) bool {
         if (s.scope == .google) return true;
-        return s.status == .unavailable and (s.status.unavailable == .google_api_key or s.status.unavailable == .google_refresh_needed);
+        return s.status == .unavailable and switch (s.status.unavailable) {
+            .google_api_key, .google_api_key_free_tier, .google_refresh_needed => true,
+            else => false,
+        };
     }
 
     pub fn renderJson(self: UsageSnapshot, alloc: Allocator) ![]u8 {
@@ -7776,6 +7783,13 @@ test "usage text and JSON render a Google AI Ultra plan's allowance and unavaila
     try std.testing.expectEqualStrings("unavailable", key_parsed.value.object.get("status").?.string);
     try std.testing.expectEqualStrings("google_api_key", key_parsed.value.object.get("reason").?.string);
     try std.testing.expect(key_parsed.value.object.get("google").? == .null);
+
+    // A key Google's 429 put on its free tier says so, still as Google usage.
+    key_snap.status = .{ .unavailable = .google_api_key_free_tier };
+    const free_text = try (UsageSnapshot{ .snapshot = &key_snap }).render(alloc, .text);
+    defer alloc.free(free_text);
+    try std.testing.expect(std.mem.find(u8, free_text, "Google's last quota error put this Gemini API key on its free tier.") != null);
+    try std.testing.expect(std.mem.find(u8, free_text, "AI Gateway") == null);
 
     // Failed fetch with no cache keeps source "google" and emits no estimate.
     var failed = snapshot;

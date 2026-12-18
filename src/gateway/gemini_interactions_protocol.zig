@@ -1590,6 +1590,30 @@ test "gemini interactions consume_stream streams text deltas and maps usage" {
     }
 }
 
+test "a Gemini reply keeps its token counts and never a price, even beside a field that looks like one" {
+    const alloc = std.testing.allocator;
+    const wire = sse_wire(&.{
+        test_created,
+        test_text_start,
+        \\{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"Hi"}}
+        ,
+        test_stop_0,
+        \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","cost":{"amount":"0.32","currency":"USD"},"usage":{"total_input_tokens":11,"total_cached_tokens":4,"total_output_tokens":7,"total_thought_tokens":20,"total_tokens":38,"total_cost":0.32}}}
+        ,
+        test_done,
+    });
+    var fixed = std.Io.Reader.fixed(wire);
+    var recorder: Recorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    const cancelled = std.atomic.Value(bool).init(false);
+    var result = try consume_stream(alloc, &fixed, test_request(), .{}, recorder.sink(), &cancelled, null);
+    defer result.deinit(alloc);
+    const completion = result.completed.completion;
+    try std.testing.expect(completion.price == .unavailable);
+    try std.testing.expectEqual(@as(?u64, 11), completion.usage.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 27), completion.usage.output_tokens);
+}
+
 test "gemini interactions usage counts thought tokens once in the output, across step.stop and the final count" {
     const alloc = std.testing.allocator;
     const Case = struct { name: []const u8, stop: []const u8, completed: []const u8, output: ?u64, reasoning: ?u64 };

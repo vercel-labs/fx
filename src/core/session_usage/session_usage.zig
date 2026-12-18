@@ -328,16 +328,17 @@ pub const Ledger = struct {
         if (request_id) |id| if (self.findOpen(source.provider, id)) |open| {
             const before = open.usage;
             open.usage = before.updatedBy(usage);
-            open.price = source.price;
+            open.price = priceUnder(self.row_buffer[open.row].billing, source.price);
             return .{ .outcome = .replaced, .before = before, .after = open.usage };
         };
         const row = self.rowFor(source.provider, source.billing) orelse return .{ .outcome = .unattributed, .after = usage };
+        const price = priceUnder(source.billing, source.price);
         const id = request_id orelse {
-            self.row_buffer[row].settled.add(.ofRequest(usage, source.price));
+            self.row_buffer[row].settled.add(.ofRequest(usage, price));
             return .{ .outcome = .added, .after = usage };
         };
         if (self.open_count == max_open) self.settleOldest();
-        self.open_buffer[self.open_count] = .{ .row = row, .id = .of(id), .usage = usage, .price = source.price };
+        self.open_buffer[self.open_count] = .{ .row = row, .id = .of(id), .usage = usage, .price = price };
         self.open_count += 1;
         return .{ .outcome = .added, .after = usage };
     }
@@ -390,6 +391,13 @@ pub const Ledger = struct {
         self.open_count -= 1;
     }
 };
+
+/// The price a request keeps under its billing mode: a plan's allowance
+/// covers its requests, so none keeps a price, whatever a reply carried
+/// (`tests/tla/gemini_usage/GeminiUsage.tla` PlanNeverPriced).
+fn priceUnder(billing: ?Billing, price: Price) Price {
+    return if (billing == .subscription) .unavailable else price;
+}
 
 fn validProvider(name: []const u8) bool {
     return validText(name, max_provider_bytes);
@@ -666,6 +674,29 @@ test "distinct requests count separately, with or without an id" {
     try std.testing.expectEqual(@as(u32, 4), ledger.total(0).requests);
     try std.testing.expectEqual(@as(?u64, 30), ledger.total(0).usage.input_tokens);
     try std.testing.expectEqual(@as(u32, 1), ledger.total(1).requests);
+}
+
+test "a plan's request keeps its tokens and never a price, even when one is handed in" {
+    var ledger: Ledger = .{};
+    const plan: Source = .{ .provider = "google", .billing = .subscription };
+    _ = ledger.record(.{ .input_tokens = 12 }, withId(plan, "int_1", .{ .reported = usd("0.32") }));
+    _ = ledger.record(.{ .input_tokens = 3 }, withId(plan, "int_2", .{ .estimated = usd("0.01") }));
+    _ = ledger.record(.{ .output_tokens = 5 }, .{ .provider = "google", .billing = .subscription, .price = .{ .partial = usd("0.2") } });
+    _ = ledger.record(.{}, withId(plan, "int_3", .pending));
+    // A later confirmation of an open plan request keeps the same rule.
+    try std.testing.expectEqual(Ledger.Outcome.replaced, ledger.record(.{}, withId(plan, "int_1", .{ .reported = usd("0.5") })));
+    for (ledger.openRequests()) |open| try std.testing.expectEqual(Price.unavailable, open.price);
+    const sum = ledger.total(0);
+    try std.testing.expectEqual(@as(u32, 4), sum.requests);
+    try std.testing.expectEqual(@as(u32, 4), sum.unavailable);
+    try std.testing.expect(sum.usd == null and sum.credits == null);
+    try std.testing.expectEqual(@as(?u64, 15), sum.usage.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 5), sum.usage.output_tokens);
+    try std.testing.expectEqual(CostStatus.unavailable, sum.costStatus());
+
+    // A metered request keeps the price its provider reported.
+    _ = ledger.record(.{}, withId(.{ .provider = "google", .billing = .metered }, "int_4", .{ .reported = usd("0.04") }));
+    try expectAmount("0.04", ledger.total(1).usd);
 }
 
 test "two charges of $0.004 sum to $0.008 before rounding" {
