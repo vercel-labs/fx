@@ -326,6 +326,19 @@ pub fn Runtime(comptime App: type) type {
             });
         }
 
+        /// Counts the line after a reply that AI Gateway credit paid for
+        /// (`token_pass.used_up_notice`) as shown in `agent`'s session, once
+        /// its transcript said the Token Pass credit is used up: that line
+        /// already told the person AI Gateway credit pays. A 5-hour window
+        /// that runs out leaves the start line saying Token Pass is active,
+        /// so the reply line still shows then. `fx ask` and ACP write no
+        /// start line and keep the reply line.
+        pub fn markCreditPaidReplyTold(app: *App, agent: *AppAgent) !void {
+            if (comptime @hasField(AppAgent, "session") and @hasDecl(@FieldType(AppAgent, "session"), "claimContextNotice")) {
+                _ = try agent.session.claimContextNotice(app.alloc, token_pass.used_up_notice);
+            }
+        }
+
         /// Says in the transcript that the session runs the Token Pass
         /// default because the team has Token Pass, once that is known to be
         /// true (`State.shouldNoteDefault`).
@@ -346,6 +359,7 @@ pub fn Runtime(comptime App: type) type {
                 const body = try token_pass.usedUpModelNotice(app.alloc, state.credit.reset_day);
                 defer app.alloc.free(body);
                 try pushFirstInstanceNotice(app, body);
+                try markCreditPaidReplyTold(app, &app.main_agent);
             } else {
                 try pushFirstInstanceNotice(app, token_pass.default_model_notice);
             }
@@ -413,6 +427,65 @@ test "token pass check: a used-up Token Pass credit gets its own start notice wi
         app.bodies.items[0],
     );
     try std.testing.expect(app.token_pass_check.default_noted);
+}
+
+test "token pass check: the used-up start notice counts the reply-on-credit line as shown, and the active one does not" {
+    const FakeSession = struct {
+        claimed: std.ArrayList([]u8) = .empty,
+
+        pub fn claimContextNotice(self: *@This(), alloc: std.mem.Allocator, notice: []const u8) !bool {
+            for (self.claimed.items) |seen| if (std.mem.eql(u8, seen, notice)) return false;
+            try self.claimed.append(alloc, try alloc.dupe(u8, notice));
+            return true;
+        }
+    };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        token_pass_check: State = .{ .heard = true, .fx_moved_to_default = true },
+        main_agent: struct { session: FakeSession = .{} } = .{},
+        selected_model: std.ArrayList(u8) = .empty,
+        model_cache: struct {
+            pub fn tokenPassStatus(_: *const @This()) token_pass.Status {
+                return .active;
+            }
+        } = .{},
+        bodies: std.ArrayList([]u8) = .empty,
+
+        pub fn pushWorkerEvent(self: *@This(), event: anytype) !void {
+            defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+            try self.bodies.append(self.alloc, try self.alloc.dupe(u8, event.semantic_notice.body));
+        }
+
+        fn deinit(self: *@This()) void {
+            self.token_pass_check.deinit();
+            self.selected_model.deinit(self.alloc);
+            for (self.bodies.items) |body| self.alloc.free(body);
+            self.bodies.deinit(self.alloc);
+            for (self.main_agent.session.claimed.items) |text| self.alloc.free(text);
+            self.main_agent.session.claimed.deinit(self.alloc);
+        }
+    };
+    const Case = struct { name: []const u8, credit: token_pass.CreditStatus, claims_reply_line: bool };
+    const cases = [_]Case{
+        .{ .name = "credit used up for the month", .credit = .{ .used_up = true, .reset_day = "2027-01-14".* }, .claims_reply_line = true },
+        // A 5-hour window that ran out leaves the monthly credit, so the
+        // start says Token Pass is active and the reply line still shows.
+        .{ .name = "credit left", .credit = .{}, .claims_reply_line = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        var app: FakeApp = .{};
+        defer app.deinit();
+        app.token_pass_check.credit = case.credit;
+        try app.selected_model.appendSlice(app.alloc, token_pass.default_model);
+
+        try Runtime(FakeApp).noteStartModel(&app);
+
+        try std.testing.expectEqual(@as(usize, 1), app.bodies.items.len);
+        try std.testing.expectEqual(case.claims_reply_line, std.mem.startsWith(u8, app.bodies.items[0], "Token Pass credit is used up"));
+        // The session then drops the reply line as already shown.
+        try std.testing.expectEqual(!case.claims_reply_line, try app.main_agent.session.claimContextNotice(app.alloc, token_pass.used_up_notice));
+    }
 }
 
 test "token pass check: a Token Pass notice that could not be written counts as not shown" {

@@ -32,6 +32,7 @@ import {
   FAKE_GATEWAY_MODEL,
   type FakeGatewayResponse,
   fakeGatewayFinalText,
+  fakeGatewayRoutedFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
   heldFakeGatewayFinalText,
@@ -41,6 +42,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   tokenPassCatalog,
+  tokenPassUsedUpRouting,
   turnSettled,
 } from "./tmux-helpers";
 import { spawnFx } from "./fx-spawn";
@@ -16590,6 +16592,64 @@ tmuxTest(
     await pickTokenPassTestTeam(session, "plain-team");
     await waitForNewScrollbackText(session, inactive, 0);
     expect(await send("Back on the plain team.", "SWITCH_REPLY_3")).toEqual([GATEWAY_DEFAULT]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  90_000,
+);
+
+tmuxTest(
+  "changing the Vercel team into a used-up Token Pass says so once, and not again after replies AI Gateway credit paid for",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-team-token-pass-used-up-replies-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const onPassTeam = (request: Request) => new URL(request.url).searchParams.get("teamId") === "team_tp";
+    let replies = 0;
+    const fake = startDynamicFakeGateway(() => {
+      replies += 1;
+      // AI Gateway credit pays for every reply on the Token Pass team.
+      return replies === 1
+        ? fakeGatewayFinalText("PLAIN_TEAM_REPLY")
+        : fakeGatewayRoutedFinalText(`USED_UP_TEAM_REPLY_${replies}`, tokenPassUsedUpRouting);
+    }, {
+      models: (request) => [{ id: GATEWAY_DEFAULT, type: "language", tags: ["tool-use"] }, ...tokenPassCatalog(onPassTeam(request))],
+      usage: (url, request) => {
+        if (url.pathname !== "/coding-agent/v1/credits") return null;
+        return Response.json(onPassTeam(request)
+          ? { balance: "4.00", token_pass: { granted: "18.87", remaining: "0", resets_at: "2027-01-14T08:00:00.000Z", window: null } }
+          : { balance: "12.50", token_pass: null });
+      },
+    });
+    gateway = fake;
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teams: tokenPassTeams });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_plain");
+    session = await startFx(home, stderrPath, fake, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: undefined,
+      FX_MODEL: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    const send = (text: string, reply: string) => modelsOfRequests(fake, async () => {
+      await session!.sendText(text);
+      await session!.waitForReplyAndTurnEnd(reply, TIMEOUT);
+    });
+    expect(await send("On the plain team.", "PLAIN_TEAM_REPLY")).toEqual([GATEWAY_DEFAULT]);
+
+    const usedUp = `Token Pass credit is used up until 2027-01-14, so AI Gateway credit pays for ${TOKEN_PASS_DEFAULT}. Change it with /model.`;
+    await pickTokenPassTestTeam(session, "tp-team");
+    // The line wraps inside the model's name at this width, so the test reads
+    // the screen with all whitespace taken out.
+    const unspaced = (text: string) => text.replace(/\s+/g, "");
+    await session.waitForPane((pane) => unspaced(pane).includes(unspaced(usedUp)), TIMEOUT);
+    expect(await send("On the Token Pass team.", "USED_UP_TEAM_REPLY_2")).toEqual([TOKEN_PASS_DEFAULT]);
+    expect(await send("Still on it.", "USED_UP_TEAM_REPLY_3")).toEqual([TOKEN_PASS_DEFAULT]);
+
+    // The team change already said AI Gateway credit pays, so the line after
+    // a reply on credit stays out of this session.
+    const scrollback = unspaced(await session.captureFullScrollback());
+    expect(scrollback.split(unspaced(usedUp)).length - 1).toBe(1);
+    expect(scrollback).not.toContain(unspaced("Token Pass is used up for now"));
+    expect(scrollback).not.toContain(unspaced("Token Pass is active"));
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   90_000,

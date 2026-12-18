@@ -2846,7 +2846,7 @@ pub fn Runtime(comptime App: type) type {
             );
             defer app.alloc.free(body);
             try persistAndAnnounceSwitch(app, agent, target, body);
-            try noteTokenPassChange(app, agent, pass_change, owned_model);
+            try noteTokenPassChange(app, agent, pass_change, owned_model, token_pass_check.creditOf(task.credits).status());
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -2892,10 +2892,17 @@ pub fn Runtime(comptime App: type) type {
         /// `model`, and records for the first instance that fx, not the
         /// user, chose it, so a later change out of Token Pass moves it back
         /// and the start-model notice does not say it again.
-        fn noteTokenPassChange(app: *App, agent: *const AppAgent, change: token_pass.TeamChangeModel, model: []const u8) !void {
+        fn noteTokenPassChange(app: *App, agent: *AppAgent, change: token_pass.TeamChangeModel, model: []const u8, credit: token_pass.CreditStatus) !void {
             switch (change) {
                 .keep => return,
-                .pass_default => try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = token_pass.default_model_notice }, true),
+                .pass_default => if (credit.used_up) {
+                    const body = try token_pass.usedUpModelNotice(app.alloc, credit.reset_day);
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = body }, true);
+                    try token_pass_runtime.Runtime(App).markCreditPaidReplyTold(app, agent);
+                } else {
+                    try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = token_pass.default_model_notice }, true);
+                },
                 .builtin_default => {
                     const body = try app.alloc.print(token_pass.not_active_notice_format, .{model});
                     defer app.alloc.free(body);
@@ -3391,7 +3398,7 @@ pub fn Runtime(comptime App: type) type {
                 .detail = detail orelse "",
             }, true);
             if (unanswered_warning) |text| try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = text }, true);
-            try noteTokenPassChange(app, agent, pass_change, team_model orelse "");
+            try noteTokenPassChange(app, agent, pass_change, team_model orelse "", credit_status);
             try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, credit_status, catalog_has_marks);
             if (!from_preparation) try resumePromptAfterAuth(app, agent);
             return true;

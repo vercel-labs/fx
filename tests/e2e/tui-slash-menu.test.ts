@@ -6108,6 +6108,60 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
     TEST_TIMEOUT,
   );
 
+  test(
+    "a session whose start line said the Token Pass credit is used up does not say it again after replies AI Gateway credit paid for",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-used-up-start-then-reply-key";
+      const tracePath = join(fixture.home, "trace.log");
+      writeFileSync(
+        join(fixture.home, ".fx", "token-pass.json"),
+        JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: "has_pass" } }),
+      );
+      gateway = startFakeGateway([
+        fakeGatewayRoutedFinalText("USED_UP_CREDIT_REPLY", tokenPassUsedUpRouting),
+        fakeGatewayRoutedFinalText("USED_UP_CREDIT_AGAIN", tokenPassUsedUpRouting),
+      ], {
+        models: tokenPassPickerModels,
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({
+            balance: "4.00",
+            token_pass: { granted: "18.87", remaining: "0", resets_at: "2027-01-14T08:00:00.000Z", window: null },
+          })
+          : null,
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+
+      const startLine = "Token Pass credit is used up until 2027-01-14, so AI Gateway credit pays for deepseek/deepseek-v4.1-flash. Change it with /model.";
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await session.waitForText(startLine, 10_000);
+      await session.sendText("First.");
+      await session.waitForReplyAndTurnEnd("USED_UP_CREDIT_REPLY", 10_000);
+      await session.sendText("Second.");
+      await session.waitForReplyAndTurnEnd("USED_UP_CREDIT_AGAIN", 10_000);
+
+      // The start line already said AI Gateway credit pays, so the line
+      // after a reply on credit stays out of this session.
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback.split(startLine).length - 1).toBe(1);
+      expect(scrollback).not.toContain("Token Pass is used up for now");
+      expect(gateway.requests.map(chatModelOf)).toEqual(Array(2).fill("deepseek/deepseek-v4.1-flash"));
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
   // The check picks the start model on its own, which is no choice of the
   // person's, so a key save that lands after it still makes the key active.
   test(
