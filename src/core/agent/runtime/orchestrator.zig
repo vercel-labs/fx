@@ -8088,19 +8088,12 @@ test "discarded completion prose preserves ownership and fails atomically" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
 }
 
-fn isRetryableModelFailure(kind: agent_stream_provider.FailureKind) bool {
-    return switch (kind) {
-        .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => true,
-        else => false,
-    };
-}
-
 test "every HTTP status retries exactly when it is 429 or a 5xx other than 501 and 505, and its failure names that status" {
     var code: u16 = 100;
     while (code <= 999) : (code += 1) {
         const status: std.http.Status = @fromBackingInt(@intCast(code));
         const kind = agent_stream_provider.FailureKind.fromHttpStatus(status);
-        try std.testing.expectEqual(code == 429 or (code >= 500 and code <= 599 and code != 501 and code != 505), isRetryableModelFailure(kind));
+        try std.testing.expectEqual(code == 429 or (code >= 500 and code <= 599 and code != 501 and code != 505), kind.resendable());
         try std.testing.expectEqual(status, failureStatus(.{ .kind = kind, .http_status = status }));
     }
 }
@@ -14963,7 +14956,7 @@ fn processQueuedPromptLoop(
                 continue;
             }
 
-            if (response_failure) |failure| if (isRetryableModelFailure(failure.kind) and !failure.daily_limit) {
+            if (response_failure) |failure| if (failure.kind.resendable() and !failure.daily_limit) {
                 // 429 and 5xx wait and resend through the recovery module,
                 // which honors the server's Retry-After. Esc during the wait
                 // falls through to the cancel path below.

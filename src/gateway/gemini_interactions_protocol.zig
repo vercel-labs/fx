@@ -7,6 +7,7 @@ const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
+const error_codes = @import("error_codes.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
@@ -993,29 +994,15 @@ fn error_code(root: std.json.ObjectMap) ?[]const u8 {
 }
 
 fn failure_kind(code: []const u8) stream_provider.FailureKind {
-    const kinds = std.StaticStringMap(stream_provider.FailureKind).initComptime(.{
-        .{ "invalid_request", .invalid_request },
-        .{ "invalid_argument", .invalid_request },
-        .{ "unauthenticated", .unauthorized },
-        .{ "unauthorized", .unauthorized },
-        .{ "permission_denied", .forbidden },
-        .{ "forbidden", .forbidden },
-        .{ "request_too_large", .request_too_large },
-        .{ "payload_too_large", .request_too_large },
-        .{ "rate_limit_exceeded", .rate_limited },
-        .{ "resource_exhausted", .rate_limited },
-        .{ "too_many_requests", .rate_limited },
-        .{ "internal_error", .server_error },
-        .{ "internal", .server_error },
-        .{ "server_error", .server_error },
-        .{ "bad_gateway", .bad_gateway },
-        .{ "service_unavailable", .unavailable },
-        .{ "unavailable", .unavailable },
-        .{ "overloaded", .unavailable },
-        .{ "gateway_timeout", .gateway_timeout },
-        .{ "deadline_exceeded", .gateway_timeout },
-    });
-    return kinds.get(code) orelse .provider_error;
+    return error_codes.kindOf(code) orelse .provider_error;
+}
+
+test "a Gemini error code reads as the same failure as other providers' codes" {
+    try std.testing.expectEqual(stream_provider.FailureKind.unavailable, failure_kind("unavailable"));
+    try std.testing.expectEqual(stream_provider.FailureKind.unavailable, failure_kind("overloaded_error"));
+    try std.testing.expectEqual(stream_provider.FailureKind.gateway_timeout, failure_kind("timeout_error"));
+    try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, failure_kind("authentication_error"));
+    try std.testing.expectEqual(stream_provider.FailureKind.provider_error, failure_kind("something_new"));
 }
 
 fn object(value: std.json.Value) Error!std.json.ObjectMap {
