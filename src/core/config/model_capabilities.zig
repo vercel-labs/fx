@@ -905,6 +905,52 @@ pub fn fastAvailability(capabilities: Capabilities, provider: model_provider.Pro
     return if (capabilities.catalog_loading) .loading else .unconfirmed;
 }
 
+/// Whether the fast mark shows for the active model: when its requests run fast, as
+/// `resolveProviderOptionsForCapabilities` decides. A model that is fast by itself always shows it. While the catalog
+/// still loads, `fast_mode_model_bound` (fast mode was chosen with this model) stands in for the model's support, so
+/// the mark does not flicker at startup; once the catalog answers, only the catalog counts.
+pub fn fastMarkShown(
+    capabilities: Capabilities,
+    provider: model_provider.ProviderId,
+    fast_mode: bool,
+    fast_mode_model_bound: bool,
+) bool {
+    if (capabilities.intrinsic_fast) return true;
+    if (!fast_mode) return false;
+    return switch (fastAvailability(capabilities, provider)) {
+        .available => true,
+        .loading => fast_mode_model_bound,
+        .missing, .unconfirmed => false,
+    };
+}
+
+test "fast mark follows the catalog's answer, and the model binding only while the catalog loads" {
+    const listed_fast = Capabilities{ .supports_fast_mode = true, .catalog_listed = true };
+    const listed_slow = Capabilities{ .catalog_listed = true };
+    const loading = Capabilities{ .catalog_loading = true };
+    const unlisted = Capabilities{};
+    const intrinsic = Capabilities{ .intrinsic_fast = true, .catalog_listed = true };
+    const cases = [_]struct {
+        capabilities: Capabilities,
+        provider: model_provider.ProviderId = .gateway,
+        fast_mode: bool,
+        bound: bool,
+        expected: bool,
+    }{
+        .{ .capabilities = listed_fast, .fast_mode = true, .bound = false, .expected = true },
+        .{ .capabilities = listed_fast, .fast_mode = false, .bound = true, .expected = false },
+        .{ .capabilities = listed_slow, .fast_mode = true, .bound = true, .expected = false },
+        .{ .capabilities = loading, .fast_mode = true, .bound = true, .expected = true },
+        .{ .capabilities = loading, .fast_mode = true, .bound = false, .expected = false },
+        .{ .capabilities = unlisted, .fast_mode = true, .bound = true, .expected = false },
+        .{ .capabilities = loading, .provider = .google, .fast_mode = true, .bound = true, .expected = false },
+        .{ .capabilities = intrinsic, .fast_mode = false, .bound = false, .expected = true },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, fastMarkShown(case.capabilities, case.provider, case.fast_mode, case.bound));
+    }
+}
+
 fn catalogDecidesFast(provider: model_provider.ProviderId) bool {
     return provider == .gateway or provider == .codex or provider == .grok;
 }
