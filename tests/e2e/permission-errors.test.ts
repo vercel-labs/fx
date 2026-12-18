@@ -531,9 +531,9 @@ describe("generic permission typed errors", () => {
         steps: [
           {
             id: "c1_run",
-            args: { action: "run", command: "printf fxc2262-ask-ok" },
+            args: { action: "run", command: "printf tst2262-ask-ok" },
             assertResult: (t) => {
-              expect(t).toContain("fxc2262-ask-ok");
+              expect(t).toContain("tst2262-ask-ok");
               expect(t).not.toContain("Not executed");
             },
           },
@@ -547,9 +547,9 @@ describe("generic permission typed errors", () => {
         steps: [
           {
             id: "c2_run",
-            args: { action: "run", command: "printf fxc2262-auto-ok" },
+            args: { action: "run", command: "printf tst2262-auto-ok" },
             assertResult: (t) => {
-              expect(t).toContain("fxc2262-auto-ok");
+              expect(t).toContain("tst2262-auto-ok");
               expect(t).not.toContain("Not executed");
             },
           },
@@ -594,9 +594,9 @@ describe("generic permission typed errors", () => {
         steps: [
           {
             id: "c4_run",
-            args: { action: "run", command: "printf fxc2262-reviewed" },
+            args: { action: "run", command: "printf tst2262-reviewed" },
             assertResult: (t) => {
-              expect(t).toContain("fxc2262-reviewed");
+              expect(t).toContain("tst2262-reviewed");
               expect(t).not.toContain("Not executed");
             },
           },

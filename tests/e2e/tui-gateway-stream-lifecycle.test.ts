@@ -11279,8 +11279,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
       root = realpathSync(mkdtempSync(join("/tmp", "fx-tui-mcp-approval-")));
       const dynamicToolName = "mcp_fixture_echo";
-      const argumentSentinel = "FXC194_ARGUMENT_SENTINEL";
-      const secondArgumentSentinel = "FXC194_SECOND_ARGUMENT_SENTINEL";
+      const argumentSentinel = "TST194_ARGUMENT_SENTINEL";
+      const secondArgumentSentinel = "TST194_SECOND_ARGUMENT_SENTINEL";
       for (const decision of ["deny", "allow", "session"] as const) {
         const runRoot = join(root, decision);
         const home = join(runRoot, "home");
@@ -11293,7 +11293,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           JSON.stringify({}),
         );
         const fixture = writeDelayedMcpFixture(runRoot, home, 0);
-        const finalText = `FXC194_${decision.toUpperCase()}_COMPLETE`;
+        const finalText = `TST194_${decision.toUpperCase()}_COMPLETE`;
         const mcpGateway = startFakeGateway([
           fakeGatewaySse([
             {
@@ -11414,9 +11414,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
       const dynamicToolName = "mcp_fixture_echo";
-      const argumentTail = "FXC194_OVERLONG_TAIL";
-      const overlongText = `FXC194_OVERLONG_HEAD_${"x".repeat(5_000)}\u001b[31m${argumentTail}`;
-      const finalText = "FXC194_NARROW_DENY_COMPLETE";
+      const argumentTail = "TST194_OVERLONG_TAIL";
+      const overlongText = `TST194_OVERLONG_HEAD_${"x".repeat(5_000)}\u001b[31m${argumentTail}`;
+      const finalText = "TST194_NARROW_DENY_COMPLETE";
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
       writeFileSync(
@@ -11477,12 +11477,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const approval = await session.waitForAllText([
         "Allow this MCP tool call?",
         "Fixture to echo · ",
-        "FXC194_OVER",
+        "TST194_OVER",
         "…",
       ], TIMEOUT);
       expect(approval).toContain("Fixture to echo · ");
       expect(approval).not.toContain(dynamicToolName);
-      expect(approval).toContain("FXC194_OVER");
+      expect(approval).toContain("TST194_OVER");
       expect(approval).toContain("…");
       expect(approval).not.toContain(argumentTail);
       expect(approval.split("\n").every((line) => [...line].length <= 44)).toBe(true);

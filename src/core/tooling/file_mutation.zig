@@ -3135,7 +3135,7 @@ test "preimage read of a target swapped for a FIFO after the stat fails as chang
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const call: types.ToolCall = .{
-        .id = "fxc2288-u1",
+        .id = "tst2288-u1",
         .name = "write_file",
         .arguments_json = try writeArgumentsJson(arena, "target.txt", "same\n"),
     };

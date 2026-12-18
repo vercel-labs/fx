@@ -11976,8 +11976,8 @@ test "live-authority revalidated reveal-once passes exact target read grant only
     defer alloc.free(noop_args);
     const mutate_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"changed\\n\"}}", .{secret_path});
     defer alloc.free(mutate_args);
-    const call1 = [_]ToolCall{toolCall("fxc2158-o1-noop", "write_file", noop_args)};
-    const call2 = [_]ToolCall{toolCall("fxc2158-o1-mutate", "write_file", mutate_args)};
+    const call1 = [_]ToolCall{toolCall("tst2158-o1-noop", "write_file", noop_args)};
+    const call2 = [_]ToolCall{toolCall("tst2158-o1-mutate", "write_file", mutate_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &call1 },
         .{ .tool_calls = &call2 },
@@ -12076,7 +12076,7 @@ test "orchestrator second recheck after unchanged recheck and disk change reache
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
 
-    const calls = [_]ToolCall{toolCall("fxc2158-o2-dbl", "write_file", "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}")};
+    const calls = [_]ToolCall{toolCall("tst2158-o2-dbl", "write_file", "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}")};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &calls },
         .{ .content = "done" },
@@ -12211,7 +12211,7 @@ test "reveal-once on ext_a retargeted to ext_b in auto never passes edit ext_a/*
 
     const first_args = try alloc.print("{{\"path\":\"{s}/link/note.txt\",\"content\":\"same\\n\"}}", .{workspace});
     defer alloc.free(first_args);
-    const first_call = [_]ToolCall{toolCall("fxc2158-o3-retarget", "write_file", first_args)};
+    const first_call = [_]ToolCall{toolCall("tst2158-o3-retarget", "write_file", first_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &first_call },
         .{ .content = "done" },
@@ -12355,7 +12355,7 @@ test "a PermissionRequest hook allow passes the exact target grant, not the fold
 
     const mutate_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"changed\\n\"}}", .{secret_path});
     defer alloc.free(mutate_args);
-    const call1 = [_]ToolCall{toolCall("fxc2336-o1-hook-allow", "write_file", mutate_args)};
+    const call1 = [_]ToolCall{toolCall("tst2336-o1-hook-allow", "write_file", mutate_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &call1 },
         .{ .content = "done" },
@@ -12426,7 +12426,7 @@ test "an automatic reversible write passes only the exact target grant, not the 
 
     const write_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"hello\\n\"}}", .{note_path});
     defer alloc.free(write_args);
-    const call1 = [_]ToolCall{toolCall("fxc2441-o1-auto-reversible", "write_file", write_args)};
+    const call1 = [_]ToolCall{toolCall("tst2441-o1-auto-reversible", "write_file", write_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &call1 },
         .{ .content = "done" },
@@ -12503,7 +12503,7 @@ test "a person's Allow once on a changing write passes only the exact target gra
 
     const mutate_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"changed\\n\"}}", .{secret_path});
     defer alloc.free(mutate_args);
-    const call1 = [_]ToolCall{toolCall("fxc2336-o2-person-once", "write_file", mutate_args)};
+    const call1 = [_]ToolCall{toolCall("tst2336-o2-person-once", "write_file", mutate_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &call1 },
         .{ .content = "done" },
@@ -12708,13 +12708,13 @@ fn containsShown(shown: []const []u8, text: []const u8) bool {
     return false;
 }
 
-const fxc2576_fetch_model = "web_fetch field \"bad&quot;field\" is not allowed";
-const fxc2576_fetch_plain = "web_fetch field \"bad\"field\" is not allowed";
+const tst2576_fetch_model = "web_fetch field \"bad&quot;field\" is not allowed";
+const tst2576_fetch_plain = "web_fetch field \"bad\"field\" is not allowed";
 
 /// Validates as the built-in tools do, with the plain display text a failure
 /// gives people; the validation of call `call_cancel` sets
 /// `cancel_on_permission` when the test points it at a flag.
-fn fxc2576Validate(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
+fn tst2576Validate(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
     const hooks: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
     if (std.mem.eql(u8, call.id, "call_cancel")) {
         if (hooks.cancel_on_permission) |flag| flag.store(true, .seq_cst);
@@ -12752,7 +12752,7 @@ test "a parallel batch's prepared validation failure shows plain text live, in A
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2576Validate;
+    hooks.validate_tool_call_texts_override = tst2576Validate;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
     var fixture = PromptFixture{};
     var job = fixture.job();
@@ -12765,11 +12765,11 @@ test "a parallel batch's prepared validation failure shows plain text live, in A
     // The model keeps the scalar-encoded text.
     try expectBodyContains(&gateway, 1, "web_fetch field \\\"bad&quot;field\\\" is not allowed");
     // Ctrl+O, the live ACP update, and the saved session show it plain.
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
-    try std.testing.expect(containsShown(hooks.rejected_shown.items, fxc2576_fetch_plain));
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
+    try std.testing.expect(containsShown(hooks.rejected_shown.items, tst2576_fetch_plain));
     const saved = savedResultFor(&hooks, "call_fetch").?;
-    try std.testing.expectEqualStrings(fxc2576_fetch_model, saved.output);
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, saved.display_output.?);
+    try std.testing.expectEqualStrings(tst2576_fetch_model, saved.output);
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, saved.display_output.?);
 }
 
 test "a batch cancelled after preparation shows a prepared failure plain in Ctrl+O" {
@@ -12788,7 +12788,7 @@ test "a batch cancelled after preparation shows a prepared failure plain in Ctrl
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2576Validate;
+    hooks.validate_tool_call_texts_override = tst2576Validate;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "must not execute" } }};
     var fixture = PromptFixture{};
     hooks.cancel_on_permission = &fixture.cancel_flag;
@@ -12799,7 +12799,7 @@ test "a batch cancelled after preparation shows a prepared failure plain in Ctrl
 
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
 }
 
 test "a live-authority target failure shows plain text live, in ACP, and in the saved session" {
@@ -12878,7 +12878,7 @@ test "a prepared sequential validation failure sends plain text to the live ACP 
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2576Validate;
+    hooks.validate_tool_call_texts_override = tst2576Validate;
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.permission_mode = .auto;
@@ -12887,8 +12887,8 @@ test "a prepared sequential validation failure sends plain text to the live ACP 
 
     try expectBodyContains(&gateway, 1, "web_fetch field \\\"bad&quot;field\\\" is not allowed");
     try std.testing.expectEqual(@as(usize, 1), hooks.rejected_shown.items.len);
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, hooks.rejected_shown.items[0]);
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, hooks.rejected_shown.items[0]);
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
 }
 
 test "a failure cut to max_tool_result_bytes stays bounded in Ctrl+O" {
@@ -12960,7 +12960,7 @@ test "a failure cut to max_tool_result_bytes stays bounded in Ctrl+O" {
     try std.testing.expect(savedResultFor(&hooks, "call_long").?.display_output == null);
 }
 
-fn fxc2598LongValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
+fn tst2598LongValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
     if (!std.mem.eql(u8, call.name, "web_fetch")) return .{ .result = .{ .valid = .{} } };
     const tail = try arena.alloc(u8, 600);
     @memset(tail, 'd');
@@ -12972,7 +12972,7 @@ fn fxc2598LongValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) 
 }
 
 /// The plain text holds a NUL byte, which the sanitizer replaces with a notice.
-fn fxc2598NulValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
+fn tst2598NulValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
     if (!std.mem.eql(u8, call.name, "web_fetch")) return .{ .result = .{ .valid = .{} } };
     return .{
         .result = .{ .failure = try arena.dupe(u8, "web_fetch field &quot;bad&quot;field is not allowed") },
@@ -12998,7 +12998,7 @@ test "a parallel batch's live failure update is cut to max_tool_result_bytes" {
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2598LongValidate;
+    hooks.validate_tool_call_texts_override = tst2598LongValidate;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
     var fixture = PromptFixture{};
     var job = fixture.job();
@@ -13038,7 +13038,7 @@ test "a parallel batch's live failure update replaces a NUL byte with the saniti
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2598NulValidate;
+    hooks.validate_tool_call_texts_override = tst2598NulValidate;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
     var fixture = PromptFixture{};
     var job = fixture.job();

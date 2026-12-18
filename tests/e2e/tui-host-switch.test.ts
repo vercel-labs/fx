@@ -10374,16 +10374,16 @@ describe("a subagent's wait shows in the view the person is on", () => {
               await childWaits.promise;
               return refused();
             }
-            return text("child_2429_retried", "FXC2429_CHILD_RETRIED");
+            return text("child_2429_retried", "TST2429_CHILD_RETRIED");
           }
           if (!body.includes('"main_2429"')) {
-            return toolCall("main_2429", "subagent", { request: { action: "message", agent: "choicekeeper", message: "FXC2429_CHILD" } });
+            return toolCall("main_2429", "subagent", { request: { action: "message", agent: "choicekeeper", message: "TST2429_CHILD" } });
           }
-          return text("main_2429_done", "FXC2429_MAIN_DONE");
+          return text("main_2429_done", "TST2429_MAIN_DONE");
         },
         async (session, context) => {
-          await session.sendText("SWITCH_USER FXC2429_TASK");
-          await session.waitForText("FXC2429_MAIN_DONE", 30_000);
+          await session.sendText("SWITCH_USER TST2429_TASK");
+          await session.waitForText("TST2429_MAIN_DONE", 30_000);
           await session.sendText("/statusline");
           const before = await session.waitForPane(
             (pane) => pane.includes("Context") && pane.includes("Workspace") && pane.includes("←→ change"),

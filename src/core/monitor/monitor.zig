@@ -4092,7 +4092,7 @@ test "ingest: until wins tie on 100th event and 100th event without until ends m
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
 
-    // Case 1: 99 ordinary events, then `until` matches on event #100 -> `until` wins.
+    // Case 1: 99 ordinary events, then `until` matches on the 100th event -> `until` wins.
     const id1 = try registry.add(alloc, "shell-1", "tie", "cmd", "merged");
     defer alloc.free(id1);
     var line_buf: [32]u8 = undefined;

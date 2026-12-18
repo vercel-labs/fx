@@ -30210,14 +30210,14 @@ test("ACP ends a kept failed turn, a failed request after a tool step, with end_
 test(
   "ACP live tool_call_update and session/load replay show plain failure text while model and tool_result stay unchanged",
   async () => {
-    const root = createIsolatedRoot("fx-acp-fxc2245-");
+    const root = createIsolatedRoot("fx-acp-tst2245-");
     let step = 0;
     const gateway = startDynamicFakeGateway(() => {
       step += 1;
       if (step === 1) {
         return fakeGatewayToolCall("call_glob_quote", "glob_files", { pattern: "*", path: 'nowhere"dir' });
       }
-      return finalText("FXC2245_ACP_DONE");
+      return finalText("TST2245_ACP_DONE");
     });
 
     let client: AcpClient | undefined;
@@ -30303,7 +30303,7 @@ test(
 test(
   "ACP live tool_call_update and session/load replay show web_fetch invalid field text plain, alone and in a parallel batch",
   async () => {
-    const root = createIsolatedRoot("fx-acp-fxc2576-");
+    const root = createIsolatedRoot("fx-acp-tst2576-");
     writeFileSync(join(root.workspace, "a.txt"), "hello\n");
     const badFetch = { url: "https://example.com", 'bad"field': 1 };
     let step = 0;
@@ -30317,7 +30317,7 @@ test(
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]);
       }
-      return finalText(`FXC2576_ACP_DONE_${step}`);
+      return finalText(`TST2576_ACP_DONE_${step}`);
     });
     const plain = 'web_fetch field \\"bad\\"field\\" is not allowed';
     const updatesFor = (messages: any[], id: string) =>
@@ -30390,7 +30390,7 @@ test(
 test(
   "ACP live tool_call and session/load replay show each web_fetch URL as the one URL reader shows it, with no secret in any update",
   async () => {
-    const root = createIsolatedRoot("fx-acp-fxc2938-");
+    const root = createIsolatedRoot("fx-acp-tst2938-");
     // A denied domain never reaches the network, and the tool call still shows its URL.
     writeFileSync(
       join(root.home, ".fx", "settings.json"),
@@ -30471,7 +30471,7 @@ test(
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]);
       }
-      return finalText("FXC2938_ACP_DONE");
+      return finalText("TST2938_ACP_DONE");
     });
     const toolCalls = (messages: any[]) =>
       messages.filter((n: any) => n.params?.update?.sessionUpdate === "tool_call").map((n: any) => n.params.update);
@@ -30538,7 +30538,7 @@ test(
 test(
   "ACP live tool_call and session/load replay hide the credentials of a toolbox run of web_fetch, carried or refused",
   async () => {
-    const root = createIsolatedRoot("fx-acp-fxc4706-");
+    const root = createIsolatedRoot("fx-acp-tst4706-");
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { web_fetch: { "domain:example.com": "deny" } } }));
     const httpUrl = "http://alice:hunter2@example.com/a";
     // A field toolbox does not take, a URL outside `arguments`, spaces around the run's name, which toolbox keeps,
@@ -30559,7 +30559,7 @@ test(
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]);
       }
-      return finalText("FXC4706_ACP_DONE");
+      return finalText("TST4706_ACP_DONE");
     });
     const expectHidden = (messages: any[]) => {
       const updates = messages
@@ -30618,7 +30618,7 @@ test(
 test(
   "ACP live tool_call_update of a parallel batch's truncated invalid field shows the prepared text, not the plain cut",
   async () => {
-    const root = createIsolatedRoot("fx-acp-fxc2598-");
+    const root = createIsolatedRoot("fx-acp-tst2598-");
     writeFileSync(join(root.workspace, "a.txt"), "hello\n");
     // The smallest profile cap, so the failure text is cut as the prepared path cuts it.
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 1024 }));
@@ -30633,7 +30633,7 @@ test(
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]);
       }
-      return finalText(`FXC2598_ACP_DONE_${step}`);
+      return finalText(`TST2598_ACP_DONE_${step}`);
     });
     const updatesFor = (messages: any[], id: string) =>
       messages

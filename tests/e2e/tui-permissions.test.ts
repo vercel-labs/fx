@@ -1611,8 +1611,8 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       );
 
       const gateway = startFakeGateway([
-        toolCall("fxc2288_e1_noop", "write_file", { path: target, content }),
-        finalText("fxc2288 e1 complete"),
+        toolCall("tst2288_e1_noop", "write_file", { path: target, content }),
+        finalText("tst2288 e1 complete"),
       ]);
       const launched = await launch(root, gateway, { width: 180, height: 40 });
 
@@ -1623,7 +1623,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       });
       await decide(launched.session, 1);
       const settled = await launched.session.waitForReplyAndTurnEnd(
-        "fxc2288 e1 complete",
+        "tst2288 e1 complete",
         TIMEOUT,
       );
 
@@ -1663,8 +1663,8 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       );
 
       const gateway = startFakeGateway([
-        toolCall("fxc2288_e2_fifo", "write_file", { path: target, content }),
-        finalText("fxc2288 e2 complete"),
+        toolCall("tst2288_e2_fifo", "write_file", { path: target, content }),
+        finalText("tst2288 e2 complete"),
       ]);
       const launched = await launch(root, gateway, { width: 180, height: 40 });
 
@@ -1677,7 +1677,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       execFileSync("mkfifo", [target]);
       await decide(launched.session, 1);
       const settled = await launched.session.waitForReplyAndTurnEnd(
-        "fxc2288 e2 complete",
+        "tst2288 e2 complete",
         5_000,
       );
 

@@ -70,10 +70,31 @@ if [[ -n "$personal_project_slugs" ]]; then
 fi
 
 # Which ticket, pull request, or review led to a line is history: it goes in
-# the commit and the pull request, not in a comment or a test name (R4.9,
-# R6.4). Only the code folders are scanned, because ci/arch-v2/ names its
-# check files by ticket.
-history_notes="$(clean_git . grep -n -E "(^|[^A-Za-z0-9_])FXC-[0-9]+|[Dd]eep[ -]review|[Ss]hip gate|#[0-9]{3,}'s|vercel-labs/fx/[0-9]+" -- src tests scripts benchmarks sdk build.zig build_test_env.zig build_cold_blobs.zig ':(exclude)scripts/check-public-surface.sh' ':(exclude)sdk/AGENTS.md' || true)"
+# the commit and the pull request, not in code, a comment, or a test name
+# (R4.9, R6.4). The patterns: a ticket ID in any case, with or without its
+# dash; a review stage; a pull request named as the source of a line; a
+# security finding ID; and a #number in a comment, which reads as a pull
+# request, so a comment writes "the 100th event", not "event #100". Only the
+# code folders are scanned, because ci/arch-v2/ names its check files by
+# ticket. Each slow pattern sits behind a cheap one with --and, which git grep
+# checks first, so the scan stays near a second. git grep exits 1 when nothing
+# matches; any other failure stops the check, so a broken scan never passes.
+history_status=0
+history_notes="$(clean_git . grep -n -I -E \
+  \( -e '[Ff][Xx][Cc]' --and -e '(^|[^A-Za-z0-9])[Ff][Xx][Cc][-_]?[0-9]+' \) --or \
+  \( -e '[Rr]eview|[Gg]ate' --and \
+    \( -e '(^|[^A-Za-z])[Dd]eep[ -][Rr]eview([^A-Za-z]|$)' -e '(^|[^A-Za-z])[Ss]hip [Gg]ate([^A-Za-z]|$)' \
+    -e '[Gg]ate of #[0-9]+|[Rr]eview of #[0-9]+' \) \) --or \
+  \( -e '#[0-9]' --and \
+    \( -e "#[0-9]{3,}'s" -e '(^|[^A-Za-z0-9])fx#[0-9]+' \
+    -e '(^|[[:space:]])(//|#[[:space:]]|\\\*|\(\*|%%).*[^A-Za-z0-9_/]#[0-9]{3,5}([^0-9A-Za-z]|$)' \) \) --or \
+  -e 'vercel-labs/fx/[0-9]+' \
+  -- src tests scripts benchmarks sdk build.zig build_test_env.zig build_cold_blobs.zig \
+  ':(exclude)scripts/check-public-surface.sh' ':(exclude)sdk/AGENTS.md')" || history_status=$?
+if ((history_status > 1)); then
+  printf 'The scan for ticket IDs and review notes failed (git grep exit %s)\n' "$history_status" | report
+  exit "$history_status"
+fi
 if [[ -n "$history_notes" ]]; then
   printf 'Tracked ticket IDs or review notes found; keep that history in the commit and the pull request:\n%s\n' "$history_notes" | report
   exit 1

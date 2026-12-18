@@ -3523,18 +3523,18 @@ test.skipIf(!tmuxAvailable())(
     roots.push(root);
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
     writeFileSync(join(root.workspace, "sample.txt"), "hello\n");
-    const finalText = "FXC2245_TUI_DONE";
+    const finalText = "TST2245_TUI_DONE";
     const gateway = startFakeGateway([
       fakeGatewaySse([
         { type: "tool-call", toolCallId: "call_read_quote", toolName: "read_file", input: { path: 'nowhere"dir' } },
         TOOL_CALLS_FINISH,
       ]),
-      fakeGatewayFinalText("FXC2245_READ_DONE"),
+      fakeGatewayFinalText("TST2245_READ_DONE"),
       fakeGatewaySse([
         { type: "tool-call", toolCallId: "call_fetch_quote", toolName: "web_fetch", input: { url: "https://example.com", 'bad"field': 1 } },
         TOOL_CALLS_FINISH,
       ]),
-      fakeGatewayFinalText("FXC2245_FETCH_DONE"),
+      fakeGatewayFinalText("TST2245_FETCH_DONE"),
       fakeGatewaySse([
         {
           type: "tool-call",
@@ -3562,11 +3562,11 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer();
     await session.sendText("Check missing read.");
-    await session.waitForText("FXC2245_READ_DONE", TIMEOUT);
+    await session.waitForText("TST2245_READ_DONE", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
 
     await session.sendText("Check bad fetch field.");
-    await session.waitForText("FXC2245_FETCH_DONE", TIMEOUT);
+    await session.waitForText("TST2245_FETCH_DONE", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
 
     await session.sendText("Check literal entity edit.");
@@ -3593,7 +3593,7 @@ test.skipIf(!tmuxAvailable())(
 
     // Resumed TUI Ctrl+O shows plain quote for read_file & web_fetch as well.
     const { resumed } = await resumeStory(root, gateway, finalText, undefined, {
-      ready: /FXC2245_TUI_DONE/,
+      ready: /TST2245_TUI_DONE/,
       width: 120,
       height: 60,
     });
@@ -3607,7 +3607,7 @@ test.skipIf(!tmuxAvailable())(
     // fx ask output stays unchanged (same JSON summary; model still sees scalar-encoded nowhere&quot;dir).
     const askGateway = startFakeGateway([
       fakeGatewayToolCall("call_ask_read", "read_file", { path: 'nowhere"dir' }),
-      fakeGatewayFinalText("FXC2245_ASK_DONE"),
+      fakeGatewayFinalText("TST2245_ASK_DONE"),
     ]);
     gateways.push(askGateway);
     const askRoot = createStoryRoot();
@@ -3618,8 +3618,8 @@ test.skipIf(!tmuxAvailable())(
     });
     expect(askRun.code).toBe(0);
     expect(JSON.parse(askRun.stdout)).toMatchObject({
-      output: "FXC2245_ASK_DONE",
-      final_output: "FXC2245_ASK_DONE",
+      output: "TST2245_ASK_DONE",
+      final_output: "TST2245_ASK_DONE",
       exit_code: 0,
       tool_calls: [{ name: "read_file", status: "error" }],
     });
@@ -3651,7 +3651,7 @@ test.skipIf(!tmuxAvailable())(
     const pathCommaUrl = "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x";
     // Read with `a.com;b=https` as its host, its path would be `//user:...@b.com` and name the row.
     const topSemicolonUrl = "https://a.com;b=https://user:tok_test_ADV7@b.com";
-    const finalText = "FXC3024_DONE";
+    const finalText = "TST3024_DONE";
     const gateway = startFakeGateway([
       fakeGatewaySse([
         { type: "tool-call", toolCallId: "fetch_denied", toolName: "web_fetch", input: { url: deniedUrl } },
@@ -3723,7 +3723,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
 
-    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3024_DONE/, width: 120 });
+    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /TST3024_DONE/, width: 120 });
     expectNoToken(lines.join("\n"), rows);
     await resumed.sendKeys("C-o");
     expectFull(await resumed.waitForText("esc close", TIMEOUT));
@@ -3739,7 +3739,7 @@ test.skipIf(!tmuxAvailable())(
     const url = "https://example.com/ok";
     // The model's own JSON text, so `\u0075` and `\u0074` reach fx as escapes of `u` and `t`.
     const escapedExtra = String.raw`{"url":["https://\u0075ser:pw@host:\u0074ok_test_E3/x"]}`;
-    const finalText = "FXC3556_DONE";
+    const finalText = "TST3556_DONE";
     const gateway = startFakeGateway([
       fakeGatewaySse([
         { type: "tool-call", toolCallId: "fetch_nested_array", toolName: "web_fetch", input: { url, extra: { url: ["https://user:pw@host:tok_test_E1/x"] } } },
@@ -3780,7 +3780,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
 
-    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3556_DONE/, width: 120 });
+    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /TST3556_DONE/, width: 120 });
     expectHidden(lines.join("\n"));
     await resumed.sendKeys("C-o");
     expectFull(await resumed.waitForText("esc close", TIMEOUT));

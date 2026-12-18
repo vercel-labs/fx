@@ -5710,7 +5710,7 @@ test "ACP history replay uses display_output when present and falls back to outp
     const arena = arena_state.allocator();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
-    var capture = try tmp.dir.createFile(io_mod.getIo(), "fxc2245-replay.jsonl", .{ .read = true });
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "tst2245-replay.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
     var state = try initAcpSessionTestState(arena, workspace, capture);
     defer state.deinit();
@@ -5742,7 +5742,7 @@ test "ACP history replay uses display_output when present and falls back to outp
         .tool_calls = calls[0..],
         .tool_results = results[0..],
     }};
-    try sendTestHistoryTurn(&state, arena, "session-fxc2245", .{ .assistant = .{
+    try sendTestHistoryTurn(&state, arena, "session-tst2245", .{ .assistant = .{
         .user = .{ .text = @constCast("replay failures") },
         .assistant = @constCast("Done."),
         .execution = .{ .tool_steps = steps[0..] },

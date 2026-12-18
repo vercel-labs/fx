@@ -4249,7 +4249,7 @@ describe("fx ask web_fetch URLs", () => {
         ...calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "web_fetch", input: { url: call.url } })),
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
       ]),
-      fakeGatewayFinalText("FXC3024_ASK_DONE\n"),
+      fakeGatewayFinalText("TST3024_ASK_DONE\n"),
     ]);
   }
 
@@ -4376,7 +4376,7 @@ describe("fx ask web_fetch URLs", () => {
           ...toolboxRuns.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "toolbox", input: call.input })),
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
-        fakeGatewayFinalText("FXC4706_ASK_DONE\n"),
+        fakeGatewayFinalText("TST4706_ASK_DONE\n"),
       ]);
       gateways.push(gateway);
       const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the page."], {
@@ -4423,7 +4423,7 @@ describe("fx ask web_fetch URLs", () => {
           ...[...unreadRuns, upperRun].map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "toolbox", input: call.input })),
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
-        fakeGatewayFinalText("FXC4944_ASK_DONE\n"),
+        fakeGatewayFinalText("TST4944_ASK_DONE\n"),
       ]);
       gateways.push(gateway);
       const result = await runFx(["ask", mode, "--no-save", "--no-color", "Fetch the page."], {

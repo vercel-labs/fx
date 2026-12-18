@@ -15877,7 +15877,7 @@ test "wait card over hidden /statusline lets Ctrl+O open the full transcript" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var sink = try tmp.dir.createFile(std.testing.io, "fxc-2429-ctrl-o.out", .{ .read = true });
+    var sink = try tmp.dir.createFile(std.testing.io, "tst-2429-ctrl-o.out", .{ .read = true });
     defer sink.close(io_mod.getIo());
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -15894,7 +15894,7 @@ test "wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+T, Super+R
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const trace_path = try startInputTraceForTest(alloc, tmp, "fxc-2429-drops.log");
+    const trace_path = try startInputTraceForTest(alloc, tmp, "tst-2429-drops.log");
     defer alloc.free(trace_path);
     defer debug_trace.resetForTest();
 
@@ -15961,7 +15961,7 @@ test "wait card over hidden /settings and /fork traces Super+R as held by the ca
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const trace_path = try startInputTraceForTest(alloc, tmp, "fxc-2484-super-r.log");
+    const trace_path = try startInputTraceForTest(alloc, tmp, "tst-2484-super-r.log");
     defer alloc.free(trace_path);
     defer debug_trace.resetForTest();
 

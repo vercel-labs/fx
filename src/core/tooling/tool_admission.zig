@@ -12085,7 +12085,7 @@ test "a PreToolUse hook allow on a file write records only the exact target once
     const outcome = try requestPermissionOutcome(
         input,
         arena,
-        .{ .id = "fxc2441-pre-tool-hook-allow", .name = "write_file", .arguments_json = arguments_json },
+        .{ .id = "tst2441-pre-tool-hook-allow", .name = "write_file", .arguments_json = arguments_json },
         .auto,
         &.{},
     );
@@ -12134,7 +12134,7 @@ test "an automatic reversible workspace write records only the exact target once
     const outcome = try requestPermissionOutcome(
         input,
         arena,
-        .{ .id = "fxc2441-auto-reversible", .name = "write_file", .arguments_json = arguments_json },
+        .{ .id = "tst2441-auto-reversible", .name = "write_file", .arguments_json = arguments_json },
         .auto,
         &.{},
     );
@@ -12185,7 +12185,7 @@ test "an automatic review clear of a file write records only the exact target on
     const outcome = try requestPermissionOutcome(
         input,
         arena,
-        .{ .id = "fxc2441-review-clear", .name = "write_file", .arguments_json = arguments_json },
+        .{ .id = "tst2441-review-clear", .name = "write_file", .arguments_json = arguments_json },
         .auto,
         &.{},
     );
@@ -12233,7 +12233,7 @@ test "a new-file write through the automatic reversible bypass returns once with
     const outcome = try requestPermissionOutcome(
         input,
         arena,
-        .{ .id = "fxc2441-new-file-reversible", .name = "write_file", .arguments_json = arguments_json },
+        .{ .id = "tst2441-new-file-reversible", .name = "write_file", .arguments_json = arguments_json },
         .auto,
         &.{},
     );
@@ -12563,7 +12563,7 @@ test "an automatic reversible workspace edit records only the exact target once 
     const outcome = try requestPermissionOutcome(
         input,
         arena,
-        .{ .id = "fxc2592-auto-reversible-edit", .name = "edit_file", .arguments_json = arguments_json },
+        .{ .id = "tst2592-auto-reversible-edit", .name = "edit_file", .arguments_json = arguments_json },
         .auto,
         &.{},
     );
@@ -12591,7 +12591,7 @@ test "a PermissionRequest hook allow on a no-op write under read ask records onl
     var input = fx.input(&worker, &seq);
     var hook = FakePermissionRequestHook{ .verdict = .allow };
     input.permission_review_turn.?.permission_request_hook = hook.asHook();
-    const call = try writeNoopCall(arena, "fxc2441-hook-noop-read-ask", fx.secret_path);
+    const call = try writeNoopCall(arena, "tst2441-hook-noop-read-ask", fx.secret_path);
 
     const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), hook.calls);
@@ -14827,7 +14827,7 @@ test "second non-reprompting reveal-once recheck after disk change keeps disclos
     }};
     input.permission_rules = .{ .rules = &rules };
     const call: ToolCall = .{
-        .id = "fxc2158-u1",
+        .id = "tst2158-u1",
         .name = "write_file",
         .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}",
     };
@@ -14931,7 +14931,7 @@ test "remote runner cwd refusal traces plain workspace_root while keeping scalar
 
     const trace_dir = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
     defer std.testing.allocator.free(trace_dir);
-    const trace_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ trace_dir, "fxc2245-refusal.log" });
+    const trace_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ trace_dir, "tst2245-refusal.log" });
     defer std.testing.allocator.free(trace_path);
     debug_trace.resetForTest();
     defer debug_trace.resetForTest();
@@ -14946,7 +14946,7 @@ test "remote runner cwd refusal traces plain workspace_root while keeping scalar
     input.workspace_root = bad_repo;
 
     const call: ToolCall = .{
-        .id = "fxc2245-cwd",
+        .id = "tst2245-cwd",
         .name = "shell",
         .arguments_json = try arena.print("{{\"action\":\"run\",\"command\":\"ls\",\"runner\":\"remote\",\"cwd\":\"{s}\"}}", .{outside}),
     };
