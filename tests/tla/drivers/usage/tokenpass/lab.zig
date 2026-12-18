@@ -169,6 +169,9 @@ const Session = struct {
     }
 
     fn pause(self: *Session) void {
+        // The sleep fails only when the lab's task is canceled. The caller
+        // then looks at the fetch again without the pause, and its loop still
+        // ends when the fetch ends.
         self.lab.io.sleep(.fromMilliseconds(1), .awake) catch {};
     }
 
