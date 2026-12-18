@@ -6061,9 +6061,10 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         env,
       });
       await tui.waitForComposer(15_000);
-      await tui.waitForText("What can fx do differently?", 10_000);
-      // The row, and the notice under it, read as they did live.
-      expect(toolRows(await tui.captureFullScrollback())).toEqual(live);
+      // The row, and the notice under it, read as they did live. The notice
+      // can show before the row, so the wait names every live row.
+      const resumed = await tui.waitForAllText(live, 10_000);
+      expect(toolRows(resumed)).toEqual(live);
       // Ctrl+O gains the call's line, as it has live.
       await expectFullTranscriptShows(tui);
       expect(activeGateway.requests).toHaveLength(2);
