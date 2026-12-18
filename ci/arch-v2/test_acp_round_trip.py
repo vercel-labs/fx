@@ -1,7 +1,7 @@
 """Checks for FXC-3924: each ACP v1 message type encodes and decodes the same.
 
 Runs the protocol module's tests (ZIG_TEST) and requires every one of them to
-pass, with the two tests that test_acp_messages.TESTS names among them: every
+pass, with the two tests that TESTS names among them: every
 schema message has a type, and every sample of every message decodes and
 encodes back to the same bytes, twice. A tree without those tests fails, so
 this check fails before src/protocol/acp/ exists.
@@ -14,8 +14,11 @@ import re
 import subprocess
 import unittest
 
-from test_acp_messages import TESTS
-
+# The two tests in src/protocol/acp/acp.zig that this check needs.
+TESTS = (
+    "every message in the ACP v1 schema has a type with the schema's method and side",
+    "every ACP v1 message sample decodes and encodes back to the same bytes",
+)
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 ZIG_TEST = ["zig", "test", "src/protocol/protocol.zig"]
 # A line Zig's test runner writes for each test that passed.

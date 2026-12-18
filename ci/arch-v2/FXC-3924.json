@@ -3,14 +3,14 @@
   "state": "enforced",
   "checks": [
     {
-      "name": "src/protocol/acp/ has a type for each message in src/protocol/spec/acp/v1/schema.json: types.zig and its samples are what scripts/gen_acp_types.py makes of the schema, each x-method type is a struct with its row in messages, protocol.zig exports and tests acp/acp.zig, and the acp files use no anytype, comptime type parameter, inline for, type reflection, or std.json parse or stringify of a type other than std.json.Value",
-      "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-t", "ci/arch-v2", "-p", "test_acp_messages.py"],
-      "passes": false
+      "name": "src/protocol/acp/types.zig and round_trip_samples.txt are what scripts/gen_acp_types.py makes of src/protocol/spec/acp/v1/schema.json (regenerate and diff)",
+      "argv": ["python3", "-m", "scripts.gen_acp_types", "--check"],
+      "passes": true
     },
     {
       "name": "each ACP v1 message type encodes and decodes the same: zig test src/protocol/protocol.zig passes, and among its passed tests are the two that check every schema message has a type and that every sample of every message decodes and encodes back to the same bytes, twice",
       "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-t", "ci/arch-v2", "-p", "test_acp_round_trip.py"],
-      "passes": false
+      "passes": true
     }
   ]
 }

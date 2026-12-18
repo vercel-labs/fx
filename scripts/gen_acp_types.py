@@ -3,27 +3,17 @@
 `python3 -m scripts.gen_acp_types` reads src/protocol/spec/acp/v1/schema.json
 and writes two files:
 
-* src/protocol/acp/types.zig: one Zig type for each schema type that a
-  message (a `$defs` entry with `x-method`) reaches, the `shape.Type` table
-  that `codec.zig` walks for each, and `messages`, one row per message.
+* src/protocol/acp/types.zig: the Zig types of the messages (the `$defs`
+  entries with `x-method`) and of the schema types they reach, the
+  `shape.Type` table that `codec.zig` walks for each, and `messages`, one
+  row per message.
 * src/protocol/acp/round_trip_samples.txt: lines `<message> <json>`, JSON
   that this generator builds from its own reading of the schema, in the
   member order `codec.encode` writes. The round-trip test in acp.zig decodes
-  each and must encode the same bytes, so a hand edit to types.zig that names
-  a member, a tag or a variant unlike the samples fails. The samples share
-  the generator's reading, so they cannot catch a mistake in it;
-  ci/arch-v2/test_acp_messages.py compares each object's member names with
-  the schema itself. They are
-  not all valid against the schema: an `other` variant's sample holds only an
-  unknown tag and one more member, and a member decoded as any JSON value
-  (`_meta`, `rawInput`, `ElicitationContentValue`) gets an object.
+  each and must encode the same bytes.
 
 `--check` writes nothing and exits 1 when either file differs from what the
-schema gives. Every property of a type becomes a field. A keyword outside
-the ones this file names (KNOWN_DEF_KEYS, KNOWN_PROPERTY_KEYS,
-KNOWN_VARIANT_KEYS) stops it, and so does a property or variant shape it
-cannot map to a Zig type. The validation keywords in IGNORED_KEYS, such as
-`minLength`, are read past: the codec does not enforce them.
+schema gives.
 """
 
 from __future__ import annotations
@@ -54,11 +44,11 @@ ZIG_KEYWORDS = frozenset(
 # Members every generated object struct has, which no field may reuse.
 RESERVED_MEMBERS = frozenset({"zero", "table", "variant"})
 INTEGER_FORMATS = {"uint16": "uint16", "uint32": "uint32", "uint64": "uint64", "int64": "int64"}
-# Annotations that change neither the Zig type nor the JSON.
+# Keywords read past: annotations, and validation the codec does not do.
 IGNORED_KEYS = frozenset({"description", "title", "format", "minimum", "maximum", "minLength", "x-docs-ignore"})
 DECODE_RULE_KEYS = frozenset({"x-deserialize-default-on-error", "x-deserialize-skip-invalid-items", "x-deserialize-default-on-null"})
-# Every keyword this file reads, for a $defs entry, a property, and a variant
-# of a choice other than `other` (whose members are kept as JSON).
+# The keywords `check_keys` accepts in a $defs entry, a property, and a
+# variant of a choice other than `other`.
 KNOWN_DEF_KEYS = IGNORED_KEYS | {"type", "properties", "required", "anyOf", "oneOf", "discriminator", "x-side", "x-method"}
 KNOWN_PROPERTY_KEYS = IGNORED_KEYS | DECODE_RULE_KEYS | {"type", "items", "additionalProperties", "$ref", "allOf", "anyOf", "const", "default"}
 KNOWN_VARIANT_KEYS = IGNORED_KEYS | {"type", "properties", "required", "allOf", "items", "const"}
