@@ -24,6 +24,10 @@ pub const default_model = "deepseek/deepseek-v4.1-flash";
 /// What fx says when it starts a session on `default_model`.
 pub const default_model_notice = "Token Pass is active, so fx uses " ++ default_model ++ ". Change it with /model.";
 
+/// What fx says when it moves a session off `default_model` because the
+/// team has no Token Pass; `{s}` is the model it moves to.
+pub const not_active_notice_format = "Token Pass is not active, so fx uses {s}. Change it with /model.";
+
 /// The most Token Pass models fx keeps for a team, and the bytes their IDs
 /// share. A team's pass pays for a handful of models; one ID may be as long as
 /// any saved model ID (`durable_model.max_bytes`), and a mark past either
@@ -96,6 +100,42 @@ pub fn startModel(builtin_default: []const u8, has_pass: bool) []const u8 {
 pub fn startModelFor(current: []const u8, builtin_default: []const u8, has_pass: bool) ?[]const u8 {
     if (!std.mem.eql(u8, current, builtin_default) and !std.mem.eql(u8, current, default_model)) return null;
     return startModel(builtin_default, has_pass);
+}
+
+/// What the AI Gateway catalog of the team a session changes to says about
+/// the model the change would use. AI Gateway marks a model only for a team
+/// with an active pass, so the marks alone tell whether the team has one.
+pub const TeamChange = struct {
+    /// The catalog marks at least one model as paid by Token Pass.
+    has_pass: bool,
+    /// The catalog marks the model the change would use.
+    pays_for_model: bool,
+    /// The catalog marks `default_model`.
+    pays_for_default: bool,
+    /// The catalog lists fx's built-in AI Gateway default.
+    lists_builtin_default: bool,
+    /// The change would use `default_model`.
+    model_is_default: bool,
+    /// fx, not the user, put the session on `default_model`.
+    fx_chose_default: bool,
+    /// FX_MODEL names the model, which every change keeps.
+    env_chose_model: bool,
+};
+
+pub const TeamChangeModel = enum { keep, pass_default, builtin_default };
+
+/// The model a change of provider or team into or out of a team's Token
+/// Pass runs the session on. On a team with a pass, a model the pass does
+/// not pay for gives way to `default_model`, so the session spends Token
+/// Pass credit, not AI Gateway credit. On a team without one, the
+/// `default_model` fx chose gives way to the built-in default. A model the
+/// user chose, with /model or FX_MODEL, keeps its place.
+pub fn teamChangeModel(change: TeamChange) TeamChangeModel {
+    if (change.env_chose_model) return .keep;
+    if (change.has_pass) {
+        return if (!change.pays_for_model and change.pays_for_default) .pass_default else .keep;
+    }
+    return if (change.fx_chose_default and change.model_is_default and change.lists_builtin_default) .builtin_default else .keep;
 }
 
 pub const Speeds = struct { fast_mode: bool, ultrafast_mode: bool };
@@ -737,4 +777,53 @@ test "runSpeeds: a flag that turns one speed on turns the other off, also over t
     try std.testing.expectEqual(test_standard, runSpeeds(.{ .settings = test_ultrafast, .fast_flag = false }, true));
     try std.testing.expectEqual(test_fast, runSpeeds(.{ .settings = test_fast, .ultrafast_flag = false }, false));
     try std.testing.expectEqual(test_standard, runSpeeds(.{ .settings = test_fast, .ultrafast_flag = false }, true));
+}
+
+test "token pass: a change into a team's pass moves only a model the pass does not pay for, and out of it only the default fx chose" {
+    const base: TeamChange = .{
+        .has_pass = false,
+        .pays_for_model = false,
+        .pays_for_default = false,
+        .lists_builtin_default = true,
+        .model_is_default = false,
+        .fx_chose_default = false,
+        .env_chose_model = false,
+    };
+    const Case = struct { name: []const u8, change: TeamChange, want: TeamChangeModel };
+    var into = base;
+    into.has_pass = true;
+    into.pays_for_default = true;
+    var paid = into;
+    paid.pays_for_model = true;
+    var no_default = into;
+    no_default.pays_for_default = false;
+    var into_env = into;
+    into_env.env_chose_model = true;
+    var out_of = base;
+    out_of.model_is_default = true;
+    out_of.fx_chose_default = true;
+    var out_of_user = out_of;
+    out_of_user.fx_chose_default = false;
+    var out_of_other = out_of;
+    out_of_other.model_is_default = false;
+    var out_of_unlisted = out_of;
+    out_of_unlisted.lists_builtin_default = false;
+    var out_of_env = out_of;
+    out_of_env.env_chose_model = true;
+    const cases = [_]Case{
+        .{ .name = "a pass and a model it does not pay for", .change = into, .want = .pass_default },
+        .{ .name = "a pass and a model it pays for", .change = paid, .want = .keep },
+        .{ .name = "a pass whose catalog does not mark the default", .change = no_default, .want = .keep },
+        .{ .name = "a pass and FX_MODEL", .change = into_env, .want = .keep },
+        .{ .name = "no pass, on the default fx chose", .change = out_of, .want = .builtin_default },
+        .{ .name = "no pass, on the default the user chose", .change = out_of_user, .want = .keep },
+        .{ .name = "no pass, on another model", .change = out_of_other, .want = .keep },
+        .{ .name = "no pass, a catalog without the built-in default", .change = out_of_unlisted, .want = .keep },
+        .{ .name = "no pass and FX_MODEL", .change = out_of_env, .want = .keep },
+        .{ .name = "no pass, nothing else", .change = base, .want = .keep },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        try std.testing.expectEqual(case.want, teamChangeModel(case.change));
+    }
 }

@@ -72,6 +72,36 @@ fn selectCatalogModel(
     return if (entries.len > 0) entries[0].id else null;
 }
 
+/// What `entries`, the AI Gateway catalog of the team a change of provider
+/// or team goes to, says about `model`, the model the change would use, for
+/// `token_pass.teamChangeModel`.
+fn tokenPassTeamChange(
+    entries: []const model_catalog.ModelCatalogEntry,
+    model: []const u8,
+    builtin_default: []const u8,
+    fx_chose_default: bool,
+    env_chose_model: bool,
+) token_pass.TeamChange {
+    var has_pass = false;
+    for (entries) |entry| {
+        if (entry.token_pass) has_pass = true;
+    }
+    return .{
+        .has_pass = has_pass,
+        .pays_for_model = marksTokenPass(entries, model),
+        .pays_for_default = marksTokenPass(entries, token_pass.default_model),
+        .lists_builtin_default = builtin_default.len != 0 and model_catalog.findEntry(entries, builtin_default) != null,
+        .model_is_default = std.mem.eql(u8, model, token_pass.default_model),
+        .fx_chose_default = fx_chose_default,
+        .env_chose_model = env_chose_model,
+    };
+}
+
+fn marksTokenPass(entries: []const model_catalog.ModelCatalogEntry, model: []const u8) bool {
+    const entry = model_catalog.findEntry(entries, model) orelse return false;
+    return entry.token_pass;
+}
+
 fn hostManagesAuth(app: anytype) bool {
     if (comptime @hasDecl(@TypeOf(app.auth), "isHostManaged")) {
         return app.auth.isHostManaged();
@@ -87,6 +117,9 @@ const TeamCatalogValidation = union(enum) {
     accepted: struct {
         model: ?[]u8 = null,
         has_token_pass_marks: bool = false,
+        /// What the team's catalog says about the model the change keeps or
+        /// takes, for `token_pass.teamChangeModel`. Null without a catalog.
+        token_pass_facts: ?token_pass.TeamChange = null,
         /// AI Gateway did not answer: fx switches and warns. The HTTP
         /// status, or 0 when there was no connection
         /// (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
@@ -2773,7 +2806,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             };
             defer model_catalog.freeModelCatalog(app.alloc, &catalog);
-            const selected_model = selectCatalogModel(catalog.items, task.input.primary_model, task.input.preferred_model) orelse {
+            const catalog_model = selectCatalogModel(catalog.items, task.input.primary_model, task.input.preferred_model) orelse {
                 try app.writeDomainNotice(.{
                     .topic = "provider",
                     .tone = .@"error",
@@ -2781,6 +2814,8 @@ pub fn Runtime(comptime App: type) type {
                 }, true);
                 return false;
             };
+            const pass_change: token_pass.TeamChangeModel = if (target == .gateway) tokenPassChangeFor(app, agent, catalog.items, catalog_model) else .keep;
+            const selected_model = tokenPassChangeTarget(pass_change, catalog_model);
             var credential = task.credential;
             task.credential = null;
             defer if (credential) |*value| value.deinit(app.alloc);
@@ -2811,8 +2846,67 @@ pub fn Runtime(comptime App: type) type {
             );
             defer app.alloc.free(body);
             try persistAndAnnounceSwitch(app, agent, target, body);
+            try noteTokenPassChange(app, agent, pass_change, owned_model);
             app.shell.render_requests.request(.footer);
             return true;
+        }
+
+        /// The model a change of provider or team into `entries`' AI Gateway
+        /// team runs `agent` on, for `model`, the one the change would use
+        /// otherwise (`token_pass.teamChangeModel`). Only the first instance
+        /// can run a default fx chose (`token_pass_check.State.fx_moved_to_default`).
+        fn tokenPassChangeFor(app: *App, agent: *const AppAgent, entries: []const model_catalog.ModelCatalogEntry, model: []const u8) token_pass.TeamChangeModel {
+            return decideTokenPassChange(app, agent, tokenPassFacts(entries, model), model);
+        }
+
+        /// The catalog's facts for `model`; whether fx chose the default is
+        /// filled in by `decideTokenPassChange`, which knows the agent.
+        fn tokenPassFacts(entries: []const model_catalog.ModelCatalogEntry, model: []const u8) token_pass.TeamChange {
+            return tokenPassTeamChange(entries, model, gatewayBuiltinDefault(), false, config_runtime.modelEnvOverride() != null);
+        }
+
+        fn decideTokenPassChange(app: *App, agent: *const AppAgent, facts: token_pass.TeamChange, model: []const u8) token_pass.TeamChangeModel {
+            var with_agent = facts;
+            with_agent.fx_chose_default = if (comptime @hasField(App, "token_pass_check") and @hasField(App, "main_agent"))
+                agent == &app.main_agent and app.token_pass_check.fx_moved_to_default
+            else
+                false;
+            const change = token_pass.teamChangeModel(with_agent);
+            if (change != .keep) debug_trace.logf("token_pass", "team change moves model={t} from={s}", .{ change, model });
+            return change;
+        }
+
+        fn gatewayBuiltinDefault() []const u8 {
+            return if (comptime @hasDecl(App, "default_gateway_model")) App.default_gateway_model else "";
+        }
+
+        fn tokenPassChangeTarget(change: token_pass.TeamChangeModel, model: []const u8) []const u8 {
+            return switch (change) {
+                .keep => model,
+                .pass_default => token_pass.default_model,
+                .builtin_default => gatewayBuiltinDefault(),
+            };
+        }
+
+        /// Says that a change into or out of Token Pass moved `agent` to
+        /// `model`, and records for the first instance that fx, not the
+        /// user, chose it, so a later change out of Token Pass moves it back
+        /// and the start-model notice does not say it again.
+        fn noteTokenPassChange(app: *App, agent: *const AppAgent, change: token_pass.TeamChangeModel, model: []const u8) !void {
+            switch (change) {
+                .keep => return,
+                .pass_default => try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = token_pass.default_model_notice }, true),
+                .builtin_default => {
+                    const body = try app.alloc.print(token_pass.not_active_notice_format, .{model});
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = body }, true);
+                },
+            }
+            if (comptime @hasField(App, "token_pass_check") and @hasField(App, "main_agent")) {
+                if (agent != &app.main_agent) return;
+                app.token_pass_check.fx_moved_to_default = change == .pass_default;
+                app.token_pass_check.default_noted = change == .pass_default;
+            }
         }
 
         /// What the inline `/provider` picker should do after the user chooses to
@@ -3240,8 +3334,14 @@ pub fn Runtime(comptime App: type) type {
             }
 
             var model_persistence_failed = false;
+            const pass_change: token_pass.TeamChangeModel = pass: {
+                if (comptime !provider_runtime.supported(App)) break :pass .keep;
+                const facts = validation.accepted.token_pass_facts orelse break :pass .keep;
+                break :pass decideTokenPassChange(app, agent, facts, validation.accepted.model orelse provider_runtime.model(app));
+            };
+            const team_model: ?[]const u8 = if (pass_change != .keep) tokenPassChangeTarget(pass_change, "") else validation.accepted.model;
             if (comptime provider_runtime.supported(App)) {
-                if (validation.accepted.model) |selected_model| {
+                if (team_model) |selected_model| {
                     try provider_runtime.replaceModel(app, selected_model);
                     if (comptime @hasDecl(App, "persistRuntimePreferences")) {
                         var persistence = app.persistRuntimePreferences(agent, .{
@@ -3293,6 +3393,7 @@ pub fn Runtime(comptime App: type) type {
                 .detail = detail orelse "",
             }, true);
             if (unanswered_warning) |text| try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = text }, true);
+            try noteTokenPassChange(app, agent, pass_change, team_model orelse "");
             try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
             if (!from_preparation) try resumePromptAfterAuth(app, agent);
             return true;
@@ -3377,13 +3478,17 @@ pub fn Runtime(comptime App: type) type {
                         const current_model = provider_runtime.model(app);
                         for (catalog.items) |entry| {
                             if (std.mem.eql(u8, entry.id, current_model)) {
-                                break :result .{ .accepted = .{ .has_token_pass_marks = has_token_pass_marks } };
+                                break :result .{ .accepted = .{
+                                    .has_token_pass_marks = has_token_pass_marks,
+                                    .token_pass_facts = tokenPassFacts(catalog.items, current_model),
+                                } };
                             }
                         }
                         break :result .{
                             .accepted = .{
                                 .model = try app.alloc.dupe(u8, catalog.items[0].id),
                                 .has_token_pass_marks = has_token_pass_marks,
+                                .token_pass_facts = tokenPassFacts(catalog.items, catalog.items[0].id),
                             },
                         };
                     }
@@ -4299,6 +4404,31 @@ test "post OAuth catalog selection keeps valid current then saved then first" {
     try std.testing.expectEqualStrings("saved", selectCatalogModel(&entries, "missing", "saved").?);
     try std.testing.expectEqualStrings("first", selectCatalogModel(&entries, "missing", "also-missing").?);
     try std.testing.expect(selectCatalogModel(&.{}, "current", "saved") == null);
+}
+
+test "a team's Token Pass facts come from the catalog's marks" {
+    const marked = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("example/builtin"), .model_type = @constCast("language") },
+        .{ .id = @constCast(token_pass.default_model), .model_type = @constCast("language"), .token_pass = true },
+        .{ .id = @constCast("example/paid"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    const paid = tokenPassTeamChange(&marked, "example/paid", "example/builtin", false, false);
+    try std.testing.expect(paid.has_pass and paid.pays_for_model and paid.pays_for_default and paid.lists_builtin_default);
+    try std.testing.expectEqual(token_pass.TeamChangeModel.keep, token_pass.teamChangeModel(paid));
+    const unpaid = tokenPassTeamChange(&marked, "example/builtin", "example/builtin", false, false);
+    try std.testing.expect(!unpaid.pays_for_model);
+    try std.testing.expectEqual(token_pass.TeamChangeModel.pass_default, token_pass.teamChangeModel(unpaid));
+
+    // The same models without marks: a team without a pass.
+    const plain = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("example/builtin"), .model_type = @constCast("language") },
+        .{ .id = @constCast(token_pass.default_model), .model_type = @constCast("language") },
+    };
+    const leaving = tokenPassTeamChange(&plain, token_pass.default_model, "example/builtin", true, false);
+    try std.testing.expect(!leaving.has_pass and leaving.model_is_default);
+    try std.testing.expectEqual(token_pass.TeamChangeModel.builtin_default, token_pass.teamChangeModel(leaving));
+    // A host without a built-in default never moves back.
+    try std.testing.expect(!tokenPassTeamChange(&plain, token_pass.default_model, "", true, false).lists_builtin_default);
 }
 
 /// Just what a finished provider switch needs: the app's own selection, the

@@ -283,7 +283,7 @@ pub fn Runtime(comptime App: type) type {
             state.fx_moved_to_default = has_pass;
             if (!has_pass and state.default_noted) {
                 // The transcript said Token Pass is active; say what changed.
-                const body = try app.alloc.print("Token Pass is not active, so fx uses {s}. Change it with /model.", .{target});
+                const body = try app.alloc.print(token_pass.not_active_notice_format, .{target});
                 defer app.alloc.free(body);
                 try pushFirstInstanceNotice(app, body);
                 state.default_noted = false;

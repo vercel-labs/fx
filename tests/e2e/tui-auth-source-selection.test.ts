@@ -16422,6 +16422,214 @@ tmuxTest(
   60_000,
 );
 
+const TOKEN_PASS_DEFAULT = "deepseek/deepseek-v4.1-flash";
+const TOKEN_PASS_ACTIVE_NOTICE = `Token Pass is active, so fx uses ${TOKEN_PASS_DEFAULT}. Change it with /model.`;
+const GATEWAY_DEFAULT = "google/gemini-4-neon";
+
+/// A fake AI Gateway for a change into or out of Token Pass: the catalog
+/// lists fx's built-in default and the Token Pass models, marked for a team
+/// with a pass (`hasPass`), the credits reply says the same, and every model
+/// request gets a numbered reply.
+function tokenPassSwitchGateway(hasPass: (request: Request) => boolean) {
+  let replies = 0;
+  return startDynamicFakeGateway(() => fakeGatewayFinalText(`SWITCH_REPLY_${++replies}`), {
+    models: (request) => [{ id: GATEWAY_DEFAULT, type: "language", tags: ["tool-use"] }, ...tokenPassCatalog(hasPass(request))],
+    usage: (url, request) => {
+      if (url.pathname !== "/coding-agent/v1/credits") return null;
+      return Response.json(hasPass(request)
+        ? { balance: "0", token_pass: { remaining: "4.84", resets_at: "2027-01-16T08:00:00.000Z" } }
+        : { balance: "12.50", token_pass: null });
+    },
+  });
+}
+
+/// The model of each model request `send` makes.
+async function modelsOfRequests(fake: ReturnType<typeof startDynamicFakeGateway>, send: () => Promise<void>): Promise<string[]> {
+  const before = fake.requests.length;
+  await send();
+  return fake.requests.slice(before).map((request) => request.headers.get("ai-language-model-id") ?? "");
+}
+
+/// `/provider`, then Vercel AI Gateway with the API key in AI_GATEWAY_API_KEY.
+async function switchToGatewayWithEnvKey(target: TmuxSession, switched: string): Promise<void> {
+  await openProviderPicker(target);
+  await target.sendLiteral("vercel");
+  await target.sendKeys("Enter");
+  await target.waitForText("api-key", TIMEOUT);
+  await target.sendLiteral("api-key");
+  await target.sendKeys("Enter");
+  await target.waitForText("env", TIMEOUT);
+  await target.sendLiteral("env");
+  await target.sendKeys("Enter");
+  await target.waitForPane((pane) => collapsedText(pane).includes(switched), TIMEOUT);
+}
+
+tmuxTest(
+  "a switch to AI Gateway on a Token Pass team moves to the Token Pass default unless Token Pass pays for the model or FX_MODEL names one",
+  async () => {
+    const cases = [
+      { name: "no saved AI Gateway model", saved: undefined, env: undefined, want: TOKEN_PASS_DEFAULT, notice: true },
+      { name: "a saved model Token Pass does not pay for", saved: FAKE_GATEWAY_MODEL, env: undefined, want: TOKEN_PASS_DEFAULT, notice: true },
+      { name: "a saved model Token Pass pays for", saved: "zai/glm-5.3", env: undefined, want: "zai/glm-5.3", notice: false },
+      { name: "FX_MODEL", saved: undefined, env: FAKE_GATEWAY_MODEL, want: FAKE_GATEWAY_MODEL, notice: false },
+    ];
+    for (const item of cases) {
+      home = mkdtempSync(join(tmpdir(), "fx-switch-token-pass-"));
+      stderrPath = join(home, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const fake = tokenPassSwitchGateway(() => true);
+      gateway = fake;
+      chatgptOauth = startFakeChatGptOAuth();
+      writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+      const settingsPath = join(home, ".fx", "settings.json");
+      writeFileSync(settingsPath, JSON.stringify({ provider: "codex", models: { codex: "gpt-5.6-sol", ...(item.saved ? { gateway: item.saved } : {}) } }));
+      session = await startFx(home, stderrPath, fake, undefined, undefined, { ...chatgptOauth.env, FX_MODEL: item.env });
+      await session.waitForComposer(TIMEOUT);
+
+      await switchToGatewayWithEnvKey(session, `Switched to Vercel AI Gateway with ${item.want}.`);
+      const used = await modelsOfRequests(fake, async () => {
+        await session!.sendText("First message on AI Gateway.");
+        await session!.waitForReplyAndTurnEnd("SWITCH_REPLY_1", TIMEOUT);
+      });
+      expect(used, item.name).toEqual([item.want]);
+      const scrollback = collapsedText(await session.captureFullScrollback());
+      expect(scrollback.includes(TOKEN_PASS_ACTIVE_NOTICE), item.name).toBe(item.notice);
+      expect(JSON.parse(readFileSync(settingsPath, "utf8")).models.gateway, item.name).toBe(item.want);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session.kill();
+      session = null;
+      fake.stop();
+      gateway = null;
+      chatgptOauth.stop();
+      chatgptOauth = null;
+      rmSync(home, { recursive: true, force: true });
+      home = null;
+    }
+  },
+  4 * TIMEOUT,
+);
+
+tmuxTest(
+  "a switch to AI Gateway on a team without Token Pass keeps the model it chose before and says nothing about Token Pass",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-switch-no-token-pass-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const fake = tokenPassSwitchGateway(() => false);
+    gateway = fake;
+    chatgptOauth = startFakeChatGptOAuth();
+    writeSeededChatGptLogin(home, chatgptOauth.accessToken);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ provider: "codex", models: { codex: "gpt-5.6-sol", gateway: FAKE_GATEWAY_MODEL } }));
+    session = await startFx(home, stderrPath, fake, undefined, undefined, { ...chatgptOauth.env, FX_MODEL: undefined });
+    await session.waitForComposer(TIMEOUT);
+
+    await switchToGatewayWithEnvKey(session, `Switched to Vercel AI Gateway with ${FAKE_GATEWAY_MODEL}.`);
+    const used = await modelsOfRequests(fake, async () => {
+      await session!.sendText("First message on AI Gateway.");
+      await session!.waitForReplyAndTurnEnd("SWITCH_REPLY_1", TIMEOUT);
+    });
+    expect(used).toEqual([FAKE_GATEWAY_MODEL]);
+    expect(await session.captureFullScrollback()).not.toContain("Token Pass is");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+/// `/login`, Vercel, oauth, then the team whose slug is `slug`, from the two
+/// teams `tokenPassTeams` lists. Waits until fx says it changed the team.
+async function pickTokenPassTestTeam(target: TmuxSession, slug: "plain-team" | "tp-team"): Promise<void> {
+  const changed = "Changed Vercel team to";
+  const seen = await scrollbackCount(target, changed);
+  await target.sendText("/login");
+  await target.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex"), TIMEOUT);
+  await target.sendKeys("Enter");
+  await target.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+  await target.sendKeys("Enter");
+  // The list has loaded once a row names the current team, and the
+  // highlight starts on that row: the other team is one row down or up.
+  const current = await target.waitForPane((pane) => /^\s*(plain-team|tp-team) · current\s*$/m.test(pane), TIMEOUT);
+  if (!new RegExp(`^\\s*${slug} · current\\s*$`, "m").test(current)) await target.sendKeys(slug === "tp-team" ? "Down" : "Up");
+  await target.sendKeys("Enter");
+  await waitForNewScrollbackText(target, changed, seen);
+}
+
+const tokenPassTeams = [
+  { id: "team_plain", slug: "plain-team", name: "Plain Team" },
+  { id: "team_tp", slug: "tp-team", name: "Token Pass Team" },
+];
+
+tmuxTest(
+  "changing the Vercel team into Token Pass moves the session to the Token Pass default, and out of it moves back",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-team-token-pass-model-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const fake = tokenPassSwitchGateway((request) => new URL(request.url).searchParams.get("teamId") === "team_tp");
+    gateway = fake;
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teams: tokenPassTeams });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_plain");
+    session = await startFx(home, stderrPath, fake, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: undefined,
+      FX_MODEL: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    const send = (text: string, reply: string) => modelsOfRequests(fake, async () => {
+      await session!.sendText(text);
+      await session!.waitForReplyAndTurnEnd(reply, TIMEOUT);
+    });
+    expect(await send("On the plain team.", "SWITCH_REPLY_1")).toEqual([GATEWAY_DEFAULT]);
+
+    const active = await scrollbackCount(session, TOKEN_PASS_ACTIVE_NOTICE);
+    await pickTokenPassTestTeam(session, "tp-team");
+    await waitForNewScrollbackText(session, TOKEN_PASS_ACTIVE_NOTICE, active);
+    expect(await send("On the Token Pass team.", "SWITCH_REPLY_2")).toEqual([TOKEN_PASS_DEFAULT]);
+
+    const inactive = `Token Pass is not active, so fx uses ${GATEWAY_DEFAULT}. Change it with /model.`;
+    await pickTokenPassTestTeam(session, "plain-team");
+    await waitForNewScrollbackText(session, inactive, 0);
+    expect(await send("Back on the plain team.", "SWITCH_REPLY_3")).toEqual([GATEWAY_DEFAULT]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  90_000,
+);
+
+tmuxTest(
+  "a model the user picks on a Token Pass team stays when the team changes",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-team-token-pass-picked-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const fake = tokenPassSwitchGateway((request) => new URL(request.url).searchParams.get("teamId") === "team_tp");
+    gateway = fake;
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, { teams: tokenPassTeams });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_plain");
+    session = await startFx(home, stderrPath, fake, oauth.issuerUrl, undefined, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TEST_GATEWAY_MODELS_URL: undefined,
+      FX_MODEL: undefined,
+    });
+    await session.waitForComposer(TIMEOUT);
+    const active = await scrollbackCount(session, TOKEN_PASS_ACTIVE_NOTICE);
+    await pickTokenPassTestTeam(session, "tp-team");
+    await waitForNewScrollbackText(session, TOKEN_PASS_ACTIVE_NOTICE, active);
+
+    await session.sendText("/model moonshotai/kimi-k3");
+    await session.waitForText("moonshotai/kimi-k3", TIMEOUT);
+    await session.waitForPane((pane) => collapsedText(pane).includes("Switched to moonshotai/kimi-k3"), TIMEOUT);
+    await pickTokenPassTestTeam(session, "plain-team");
+    const used = await modelsOfRequests(fake, async () => {
+      await session!.sendText("Still on my model.");
+      await session!.waitForReplyAndTurnEnd("SWITCH_REPLY_1", TIMEOUT);
+    });
+    expect(used).toEqual(["moonshotai/kimi-k3"]);
+    expect(await session.captureFullScrollback()).not.toContain("Token Pass is not active");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  90_000,
+);
+
 tmuxTest(
   "picking a Vercel team while a gateway endpoint is set sends the login to no Gateway address",
   async () => {
