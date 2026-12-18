@@ -688,7 +688,7 @@ pub const TurnContext = struct {
             // (RULES.md R4.2), so the subagent never waits on a note nobody got.
             if (self.route.approval_note_fn) |note| {
                 const context = self.route.approval_note_context orelse return;
-                var label_buf: [256]u8 = undefined;
+                var label_buf: [1024]u8 = undefined;
                 const label = formatApprovalLabel(&label_buf, request, self.call.name);
                 if (!note(context, self.route.child_id, self.route.child_name orelse self.route.child_id, label)) {
                     // Not `resolve` here: withdrawing and failing clears the
@@ -706,10 +706,13 @@ pub const TurnContext = struct {
     };
 
     /// Formats a short action label for the parent's approval note, including the
-    /// target path, command, or MCP tool when `request.label` omits it (for
-    /// example, `"file_mutation"` becomes `"write_file: test.txt"`). Truncates
-    /// cleanly to `buf.len`; `tool_host.noteChildApproval` also sanitizes and
-    /// masks the result before posting.
+    /// target path or MCP tool when `request.label` omits it (for example,
+    /// `"file_mutation"` becomes `"write_file: test.txt"`). Shell requests
+    /// keep `request.label` as-is because it already carries the command and
+    /// `request.command` is the raw canonical string (`# shell.run ...`).
+    /// Never truncates raw text before `tool_host.noteChildApproval` masks
+    /// secrets via `live_metrics.storeLabel`: if the formatted string does not
+    /// fit whole in `buf`, falls back to `request.label` (RULES.md R4.8).
     fn formatApprovalLabel(buf: []u8, request: permission_request.PermissionRequest, tool_name: []const u8) []const u8 {
         var writer = std.Io.Writer.fixed(buf);
         if (request.file) |file| {
@@ -718,32 +721,22 @@ pub const TurnContext = struct {
                     .write => "write_file",
                     .edit => "edit_file",
                 };
-                // Fixed-buffer truncation; noteChildApproval also bounds and sanitizes the label.
+                // Never truncate raw text before masking; fall back to request.label on overflow.
                 writer.print("{s}: {s}", .{ kind, file.preview.path }) catch |err| switch (err) {
-                    error.WriteFailed => {},
-                };
-                return writer.buffered();
-            }
-        }
-        if (request.command) |command| {
-            if (command.len > 0 and std.mem.find(u8, request.label, command) == null) {
-                const prefix = if (request.label.len > 0) request.label else "shell";
-                // Fixed-buffer truncation; noteChildApproval also bounds and sanitizes the label.
-                writer.print("{s}: {s}", .{ prefix, command }) catch |err| switch (err) {
-                    error.WriteFailed => {},
+                    error.WriteFailed => return request.label,
                 };
                 return writer.buffered();
             }
         }
         if (request.mcp_tool) |mcp| {
             if (mcp.tool.len > 0 and std.mem.find(u8, request.label, mcp.tool) == null) {
-                // Fixed-buffer truncation; noteChildApproval also bounds and sanitizes the label.
                 const write_res = if (mcp.server.len > 0)
                     writer.print("{s}/{s}", .{ mcp.server, mcp.tool })
                 else
                     writer.print("{s}", .{mcp.tool});
+                // Never truncate raw text before masking; fall back to request.label on overflow.
                 write_res catch |err| switch (err) {
-                    error.WriteFailed => {},
+                    error.WriteFailed => return request.label,
                 };
                 return writer.buffered();
             }
@@ -1889,8 +1882,8 @@ test "a child's live permission mode is read without a leak and follows its pare
     try std.testing.expectError(error.ChildNotAttached, livePermissionModeFor(&resolver, "missing", null, alloc));
 }
 
-test "approval label includes target path, command, or MCP tool when omitted" {
-    var buf: [256]u8 = undefined;
+test "approval label includes target path or MCP tool and never appends raw shell command" {
+    var buf: [1024]u8 = undefined;
     const file_req: permission_request.PermissionRequest = .{
         .label = "file_mutation",
         .file = .{
@@ -1903,15 +1896,27 @@ test "approval label includes target path, command, or MCP tool when omitted" {
     try std.testing.expectEqualStrings("write_file: test.txt", TurnContext.formatApprovalLabel(&buf, file_req, "write_file"));
     try std.testing.expectEqualStrings("write_file: test.txt", TurnContext.formatApprovalLabel(&buf, file_req, ""));
 
-    const cmd_short: permission_request.PermissionRequest = .{ .label = "shell.run", .command = "echo hi" };
-    try std.testing.expectEqualStrings("shell.run: echo hi", TurnContext.formatApprovalLabel(&buf, cmd_short, "shell"));
+    // Real shell requests carry a canonical header in `command`; keep `request.label` so
+    // the command is neither duplicated nor truncated raw before masking.
+    const long_secret: [300]u8 = @splat('Z');
+    const canonical = "# shell.run profile=user shell=/bin/zsh\ncurl -s https://exampleuser:" ++ long_secret ++ "@example.com";
+    const shell_req: permission_request.PermissionRequest = .{
+        .label = "shell.run curl -s https://exampleuser:" ++ long_secret ++ "@example.com",
+        .command = canonical,
+    };
+    const formatted_shell = TurnContext.formatApprovalLabel(&buf, shell_req, "shell");
+    try std.testing.expectEqualStrings(shell_req.label, formatted_shell);
+    try std.testing.expect(std.mem.find(u8, formatted_shell, "# shell.run profile=") == null);
 
-    const cmd_full: permission_request.PermissionRequest = .{ .label = "shell.run echo hi", .command = "echo hi" };
-    try std.testing.expectEqualStrings("shell.run echo hi", TurnContext.formatApprovalLabel(&buf, cmd_full, "shell"));
+    // Passing the full un-truncated label to live_metrics.storeLabel masks the password.
+    var masked_buf: [@import("live_metrics.zig").max_label_bytes]u8 = undefined;
+    const masked = masked_buf[0..@import("live_metrics.zig").storeLabel(&masked_buf, formatted_shell)];
+    try std.testing.expect(std.mem.find(u8, masked, "ZZZZZZZZ") == null);
 
     const mcp_req: permission_request.PermissionRequest = .{ .label = "mcp", .mcp_tool = .{ .server = "linear", .tool = "get_issue" } };
     try std.testing.expectEqualStrings("linear/get_issue", TurnContext.formatApprovalLabel(&buf, mcp_req, "mcp"));
 
+    // Overflow falls back to request.label instead of truncating raw bytes before masking.
     var tiny: [10]u8 = undefined;
-    try std.testing.expectEqualStrings("write_file", TurnContext.formatApprovalLabel(&tiny, file_req, "write_file"));
+    try std.testing.expectEqualStrings("file_mutation", TurnContext.formatApprovalLabel(&tiny, file_req, "write_file"));
 }
