@@ -17479,6 +17479,41 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 30_000);
 
+  test("a provider's refusal is saved on the failed call's record in the provider's words", async () => {
+    const root = createFixtureRoot("provider-refusal-saved");
+    const tracePath = join(root.root, "trace.log");
+    const gateway = startGateway(() =>
+      sse(
+        `data: ${JSON.stringify({ type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } })}\n\n` +
+          'data: {"type":"finish","finishReason":{"unified":"error"}}\n\n' +
+          "data: [DONE]\n\n",
+      )
+    );
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "Review this code."], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      });
+      expect(result.code).toBe(1);
+      expect(gateway.requestCount()).toBe(1);
+      const lines = parseCompleteJsonlLines<{ type?: string; data?: Record<string, unknown> }>(
+        readFileSync(join(sessionDir(root.home, onlySessionId(root.home)), "log.jsonl"), "utf8"),
+      );
+      const calls = lines.filter((line) => line.type === "model_call").map((line) => line.data!);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.outcome).toBe("failed");
+      expect(calls[0]!.failure).toBe("provider_error");
+      const detail = calls[0]!.failure_detail as string;
+      expect(detail.startsWith(`cyber_policy: ${CYBER_POLICY_REFUSAL.slice(0, 40)}`)).toBe(true);
+      expect(Buffer.byteLength(detail)).toBeLessThanOrEqual(256);
+      expect(detail).not.toContain("fake-gateway-lifecycle-key");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   test("a non-retryable error code without a finish ends fx ask after one request", async () => {
     const root = createFixtureRoot("invalid-request-no-finish");
     const tracePath = join(root.root, "trace.log");
@@ -20232,7 +20267,7 @@ describe("confirmed Gateway charges", () => {
     return { root, gateway, env, setReplies: (next: typeof replies) => { replies = next; }, left: () => replies.length };
   }
 
-  test("each request saves the Gateway's confirmed debit once, never a base or malformed cost, and keeps a pending one's generation id", async () => {
+  test("[dev-experiment:provider_usage] each request saves the Gateway's confirmed debit once, never a base or malformed cost, and keeps a pending one's generation id", async () => {
     const { root, gateway, env, setReplies, left } = chargeFixture("charges", true);
     try {
       setReplies([
@@ -20269,7 +20304,7 @@ describe("confirmed Gateway charges", () => {
     }
   }, 40_000);
 
-  test("a request that a kill ends after its receipt keeps its confirmed price, and with the experiment off fx saves the totals as before", async () => {
+  test("with provider_usage off, fx saves the session totals as before", async () => {
     const off = chargeFixture("charges-off", false);
     try {
       off.setReplies([fakeGatewaySse([{ type: "text-delta", id: "a", delta: "Done." }, finish("stop", generation(9), receipt)])]);
@@ -20282,7 +20317,9 @@ describe("confirmed Gateway charges", () => {
       off.gateway.stop();
       rmSync(off.root.root, { recursive: true, force: true });
     }
+  }, 40_000);
 
+  test("[dev-experiment:provider_usage] a request that a kill ends after its receipt keeps its confirmed price", async () => {
     const { root, gateway, env, setReplies } = chargeFixture("charges-kill", true);
     let releaseHeld = (_reply: Response) => {};
     try {
@@ -20316,7 +20353,7 @@ describe("confirmed Gateway charges", () => {
     }
   }, 40_000);
 
-  test("a stop while fx drains a finished reply's open body keeps the confirmed price", async () => {
+  test("[dev-experiment:provider_usage] a stop while fx drains a finished reply's open body keeps the confirmed price", async () => {
     const { root, gateway, env, setReplies } = chargeFixture("charges-late-stop", true);
     const tracePath = join(root.root, "trace.log");
     // The finish arrives and the body stays open, so fx is still draining it
@@ -20355,7 +20392,7 @@ describe("confirmed Gateway charges", () => {
     }
   }, 40_000);
 
-  test("a reply whose frames name an earlier request's generation leaves that request's price alone and counts as a request of its own", async () => {
+  test("[dev-experiment:provider_usage] a reply whose frames name an earlier request's generation leaves that request's price alone and counts as a request of its own", async () => {
     const { root, gateway, env, setReplies, left } = chargeFixture("charges-conflict", true);
     try {
       setReplies([

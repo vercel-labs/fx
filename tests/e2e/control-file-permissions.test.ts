@@ -20,7 +20,7 @@ import {
 } from "./tmux-helpers";
 
 const TIMEOUT = 90_000;
-const SETTINGS = { sandbox: "none", permission_mode: "auto", yolo_acknowledged: true, experimental: { hooks: true } };
+const SETTINGS = { sandbox: "none", permission_mode: "auto", yolo_acknowledged: true, ...(process.env.FX_E2E_BUILD_CHANNEL === "dev" ? { experimental: { hooks: true } } : {}) };
 const CONTROL_FILE_REFUSAL = "is one of fx's control files";
 
 // Whether this process can list a folder it may not search: root, or a process with CAP_DAC_OVERRIDE, can.
@@ -312,7 +312,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(gateway.classifierRequests).toHaveLength(0);
   }, TIMEOUT * 2);
   // env_allow puts secrets back in the agent's commands while experimental.remove_env_secrets is on, so it is trust.
-  test("auto and full access refuse an env_allow change at the top level and under a workspace", async () => {
+  test("[dev-experiment:remove_env_secrets] auto and full access refuse an env_allow change at the top level and under a workspace", async () => {
     for (const mode of [["--auto"], ["--full-access"]]) {
       const before = { ...SETTINGS, experimental: { hooks: true, remove_env_secrets: true }, env_allow: ["NPM_TOKEN"], theme: "dark" };
       const root = createRoot(before);
@@ -786,7 +786,7 @@ describe("the person's own changes and other fx windows work as before", () => {
     };
   }
 
-  test("an older fx window that does not answer other windows is open: fx ask still runs the hook and the step", async () => {
+  test("[dev-experiment:hooks] an older fx window that does not answer other windows is open: fx ask still runs the hook and the step", async () => {
     const root = createRoot();
     const trust = await runFx(["hook", "trust"], { cwd: root.workspace, env: personEnv(root), timeoutMs: TIMEOUT });
     expect(trust.code, trust.stderr).toBe(0);
@@ -805,7 +805,7 @@ describe("the person's own changes and other fx windows work as before", () => {
     expect(run.tools).toEqual(["shell:success"]);
   }, TIMEOUT * 2);
 
-  test("fx config set in another terminal while a window's agent works sticks", async () => {
+  test("[dev-experiment:hooks] fx config set in another terminal while a window's agent works sticks", async () => {
     const root = createRoot({ ...SETTINGS, experimental: { hooks: false } });
     const window = await windowAtWork(root, root.workspace);
     const set = await runFx(["config", "set", "experimental.hooks", "true"], { cwd: root.workspace, env: personEnv(root), timeoutMs: TIMEOUT });
@@ -815,7 +815,7 @@ describe("the person's own changes and other fx windows work as before", () => {
     expect(otherNotices(out)).toEqual([]);
   }, TIMEOUT * 2);
 
-  test("fx hook trust in another terminal while a window's agent works reaches the next run", async () => {
+  test("[dev-experiment:hooks] fx hook trust in another terminal while a window's agent works reaches the next run", async () => {
     const root = createRoot();
     const otherFolder = join(root.top, "other");
     mkdirSync(otherFolder);

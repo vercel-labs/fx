@@ -1,4 +1,6 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
+const monitor_supported = @import("../monitor/monitor.zig").supported;
 const agents = @import("../agents/agents.zig");
 const profiles = @import("../profiles/profiles.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
@@ -94,7 +96,7 @@ const ToolPermissionDecision = types.ToolPermissionDecision;
 /// applies the change now. A refusal arrives when the check finishes (`finishGatedSetting`). An App without a hook gate
 /// never asks. The gate copies the change, so its strings may go away once this returns.
 pub fn holdConfigChange(app: anytype, agent: anytype, change: setting_change.SettingChange) !bool {
-    if (comptime !@hasField(@TypeOf(app.*), "hook_gate")) return false;
+    if (comptime !experiment_build.included or !@hasField(@TypeOf(app.*), "hook_gate")) return false;
     const lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent);
     const session_id = app_session_runtime.Runtime(@TypeOf(app.*)).activeSessionId(agent);
     const started = app.hook_gate.begin(lifecycle, .{ .setting = change }, @intFromPtr(agent), session_id) catch |err| {
@@ -113,7 +115,7 @@ pub fn holdConfigChange(app: anytype, agent: anytype, change: setting_change.Set
 /// `holdConfigChange` for the screen agent, which the settings, statusline, sound, and history commands act on. The guard
 /// comes first, so an App without a hook gate never reaches `screenAgentOf`.
 pub fn holdScreenConfigChange(app: anytype, change: setting_change.SettingChange) !bool {
-    if (comptime !@hasField(@TypeOf(app.*), "hook_gate")) return false;
+    if (comptime !experiment_build.included or !@hasField(@TypeOf(app.*), "hook_gate")) return false;
     return holdConfigChange(app, agents.screenAgentOf(app), change);
 }
 
@@ -591,7 +593,7 @@ pub fn Runtime(comptime App: type) type {
                     agent.managed_executions.replayStore()
                 else
                     null,
-                .monitors = if (comptime agents.hasAgentField(App, "monitors") and @hasDecl(App, "runsMonitors"))
+                .monitors = if (comptime monitor_supported and agents.hasAgentField(App, "monitors") and @hasDecl(App, "runsMonitors"))
                     (if (app.runsMonitors(agent)) &agent.monitors else null)
                 else
                     null,
@@ -611,7 +613,7 @@ pub fn Runtime(comptime App: type) type {
                 .permission_reviewer_provider = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider(agent) else null,
                 .tracker = &agent.change_tracker,
                 .mcp_progress = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onMcpProgress },
-                .command_status = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onCommandStatus },
+                .command_status = if (comptime experiment_build.included) .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onCommandStatus } else null,
                 .tool_progress = .{ .context = @ptrCast(agent), .show_fn = app_callbacks.Bindings(App).onToolProgress },
                 .nested_tool_lifecycle = .{
                     .context = @ptrCast(agent),
@@ -1960,7 +1962,7 @@ pub fn Runtime(comptime App: type) type {
             const root_mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
             var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested, root_mode);
             // The manual compaction runs outside a turn, so it reads the hook files itself (no turn's refresh ran yet).
-            if (comptime !host_target.is_wasm) {
+            if (comptime experiment_build.included and !host_target.is_wasm) {
                 if (user_hooks.runtime) |rt| rt.refresh();
             }
             const pre_compact = user_hooks.preCompact(arena, "manual");
@@ -2052,7 +2054,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The app's hooks runtime, or null when this build or host has none.
         fn userHooks(app: *App) ?*runtime_lifecycle.UserHooksRuntime {
-            if (comptime host_target.is_wasm) {
+            if (comptime !experiment_build.included or host_target.is_wasm) {
                 return null;
             } else if (comptime @hasField(App, "user_hooks")) {
                 return if (app.user_hooks) |*rt| rt else null;

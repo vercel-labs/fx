@@ -1,0 +1,11 @@
+{
+  "ticket": "FXC-4087",
+  "state": "enforced",
+  "checks": [
+    {
+      "name": "src/acp/jsonrpc.zig is split in place: the JSON-RPC codec is its own file, which imports only std and builtin, embeds no file, and declares the decoder (parseFrame) and the encoder (writeJsonStr), and the transport in src/acp/jsonrpc.zig declares neither again",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-t", "ci/arch-v2", "-p", "test_jsonrpc_codec.py"],
+      "passes": true
+    }
+  ]
+}

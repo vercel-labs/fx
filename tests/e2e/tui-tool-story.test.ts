@@ -2,7 +2,7 @@
 // ended: a header that names the group's main event, one row for calls that
 // repeat one task, a reason line under a failed call, and a recap on the turn
 // summary.
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { userInfo } from "node:os";
@@ -2179,29 +2179,48 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a refused run with a null placeholder command and a monitor stop with a stray session_id name only what their tools read",
+  "a refused run with a null placeholder command names only what the shell tool reads",
   async () => {
-    // The shell drops a "null" command before it runs, and the monitor tool
-    // stops the monitor its id names, never the shell session a stray
-    // session_id names.
+    // The shell drops a "null" command before it runs.
     const finalText = "The calls are done.";
     const { pane } = await runStory(
       [
         { at: 0, calls: [{ name: "shell", input: { action: "run", command: "sleep 30", yield_time_ms: 500 } }] },
         { at: 1, calls: [{ name: "shell", input: { action: "run", command: "null" } }] },
-        { at: 2, calls: [{ name: "monitor", input: { action: "stop", id: "m1", session_id: "shell-1" } }] },
-        { at: 3, text: finalText },
+        { at: 2, text: finalText },
       ],
-      { prompt: "run, refuse, and stop", finalText, width: 100 },
+      { prompt: "run and refuse", finalText, width: 100 },
     );
     const rows = paneLines(pane).filter((line) => /^[●├└] /.test(line));
     expect(rows.some((line) => /\bnull\b/.test(line))).toBe(false);
-    // The stop keeps a row of its own, named by its id, and joins no sleep row.
-    expect(rows.some((line) => /\bm1\b/.test(line) && !line.includes("sleep"))).toBe(true);
     expect(rows.filter((line) => line.includes("sleep 30"))).toHaveLength(1);
   },
   TIMEOUT * 2,
 );
+
+describe("[dev-experiment:monitor]", () => {
+  test.skipIf(!tmuxAvailable())(
+    "a monitor stop with a stray session_id names only what its tool reads",
+    async () => {
+      // The monitor tool stops the monitor its id names, never the shell session
+      // a stray session_id names.
+      const finalText = "The calls are done.";
+      const { pane } = await runStory(
+        [
+          { at: 0, calls: [{ name: "shell", input: { action: "run", command: "sleep 30", yield_time_ms: 500 } }] },
+          { at: 1, calls: [{ name: "monitor", input: { action: "stop", id: "m1", session_id: "shell-1" } }] },
+          { at: 2, text: finalText },
+        ],
+        { prompt: "run and stop", finalText, width: 100 },
+      );
+      const rows = paneLines(pane).filter((line) => /^[●├└] /.test(line));
+      // The stop keeps a row of its own, named by its id, and joins no sleep row.
+      expect(rows.some((line) => /\bm1\b/.test(line) && !line.includes("sleep"))).toBe(true);
+      expect(rows.filter((line) => line.includes("sleep 30"))).toHaveLength(1);
+    },
+    TIMEOUT * 2,
+  );
+});
 
 test.skipIf(!tmuxAvailable())(
   "a session's interact and stop that send a null or empty command name the session's program, live and after resume",

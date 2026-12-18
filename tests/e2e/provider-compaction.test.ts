@@ -1213,7 +1213,7 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
-  test("a PreCompact hook that blocks the new summary a resumed session needs ends each turn before Claude gets the signed turns, and the summary runs once no hook blocks it", async () => {
+  test("[dev-experiment:hooks] a PreCompact hook that blocks the new summary a resumed session needs ends each turn before Claude gets the signed turns, and the summary runs once no hook blocks it", async () => {
     // The session of the test above: kept turns Claude signed after fx's
     // summary, so the next turn must summarize them again before it sends.
     const sonnet = "anthropic/claude-sonnet-4.5", haiku = "anthropic/claude-haiku-4.5", gemini = "google/gemini-3-flash";
@@ -1308,7 +1308,7 @@ describe("provider compaction", () => {
   // What fx shows for it: each ESC as the four characters `\x1b` (R4.6).
   const injectedShown = "anthropic/claude-sonnet-4.6\\x1b[31mINJECTED\\x1b[0m";
 
-  test("a saved model with terminal escapes shows escaped in the notice of a turn a PreCompact hook stops", async () => {
+  test("[dev-experiment:hooks] a saved model with terminal escapes shows escaped in the notice of a turn a PreCompact hook stops", async () => {
     const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-5.5", "google/gemini-3-flash"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
       const { root, cwd, env, sessionId } = session;
@@ -1326,7 +1326,7 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
-  test("an ACP client that takes notices gets the reason a PreCompact hook stopped the turn as an agent message", async () => {
+  test("[dev-experiment:hooks] an ACP client that takes notices gets the reason a PreCompact hook stopped the turn as an agent message", async () => {
     const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-5.5", "google/gemini-3-flash"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
       const { cwd, env, sessionId } = session;
@@ -1382,7 +1382,7 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
-  test.skipIf(!tmuxAvailable())("a saved model with terminal escapes shows escaped on the screen when a PreCompact hook stops the turn", async () => {
+  test.skipIf(!tmuxAvailable())("[dev-experiment:hooks] a saved model with terminal escapes shows escaped on the screen when a PreCompact hook stops the turn", async () => {
     const models = ["anthropic/claude-sonnet-4.5", "anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.6", "anthropic/claude-haiku-5.5", "google/gemini-3-flash"].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
       const { root, home, cwd, env, sessionId } = session;

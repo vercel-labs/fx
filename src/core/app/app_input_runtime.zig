@@ -3699,7 +3699,7 @@ pub fn Runtime(comptime App: type) type {
         /// Whether `/monitor` is on `.detail`, where unhandled typing is
         /// consumed rather than written to the composer.
         fn monitorMenuBlocksTyping(app: *App, agent: *AppAgent) bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !monitor_mod.supported or !@hasField(App, "monitor_menu")) return false;
             if (composer_menus.keyMenu(app, agent) != .monitors) return false;
             return app.monitor_menu.screen == .detail;
         }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -547,7 +548,7 @@ pub fn Runtime(comptime App: type) type {
                 app.terminal_input_runtime.terminal_theme_monitor.report_follows_background = shared_io.getenv("TMUX") != null;
                 // A terminal that only names itself kitty or Ghostty may have
                 // inherited the name: only its answer turns tool images on.
-                if (comptime @hasField(App, "tool_image_display")) {
+                if (comptime experiment_build.included and @hasField(App, "tool_image_display")) {
                     if (app.tool_image_display != null) {
                         app.terminal_input_runtime.terminal_theme_monitor.expectImageReply();
                         app.terminal.requestImageSupport() catch |err| {
@@ -657,21 +658,21 @@ pub fn Runtime(comptime App: type) type {
                 app.tool_placement = startup.tool_placement;
                 app.toolbox_behind = config_runtime.tool_placement.behindToolbox(startup.tool_placement, &.{});
             }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
+            if (comptime experiment_build.included and agents.hasAgentField(App, "session_persistence")) {
                 agent.session_persistence.workspace_capture = startup.workspace_capture;
             }
             // Worker-owned memory uses the C allocator, matching worker deinit.
             agent.worker.adoptTurnSettings(std.heap.c_allocator, try worker_runtime.AgentTurnSettings.fromStartup(&startup).clone(std.heap.c_allocator));
             app.context_enabled = startup.context_enabled;
-            if (comptime !host_target.is_wasm and @hasField(App, "sandbox_policy")) {
+            if (comptime experiment_build.included and !host_target.is_wasm and @hasField(App, "sandbox_policy")) {
                 if (startup.sandbox_execution) app.sandbox_policy = sandbox_policy.loadForProcess(app.alloc);
             }
-            if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled = startup.monitor;
+            if (comptime experiment_build.included and @hasField(App, "monitor_enabled")) app.monitor_enabled = startup.monitor;
             // A process reads experimental.intercom once, here, so a change takes
             // effect at its next launch (`tests/tla/intercom/IntercomSwitch.tla`
             // RunningKeepsLaunchValue); the model's driver reads this line.
-            debug_trace.logf("config", "experimental.intercom={} at launch", .{startup.intercom});
-            if (comptime @hasField(App, "intercom")) app.intercom.enabled = startup.intercom;
+            if (comptime experiment_build.included) debug_trace.logf("config", "experimental.intercom={} at launch", .{startup.intercom});
+            if (comptime experiment_build.included and @hasField(App, "intercom")) app.intercom.enabled = startup.intercom;
             app.fast_mode = startup.fast_mode;
             app.input_runtime.slash_menu_categories = startup.slash_menu_categories;
             app.shell.collapse_tool_calls = startup.collapse_tool_calls;
@@ -713,7 +714,7 @@ pub fn Runtime(comptime App: type) type {
                     startup.notification_max,
                 );
             }
-            if (comptime @hasField(App, "user_hooks") and !host_target.is_wasm) {
+            if (comptime experiment_build.included and @hasField(App, "user_hooks") and !host_target.is_wasm) {
                 app.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
                     .enabled = startup.experimental_hooks,
                     .home = shared_io.homeDir(),
