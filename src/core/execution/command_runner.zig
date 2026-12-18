@@ -7926,11 +7926,17 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
     defer alloc.free(ready_path);
     // `wait` lets the trap run as soon as TERM arrives. A shell defers it
     // while a foreground `sleep` runs, and a `sleep` that starts after
-    // fx's last look at the process tree outlasts the grace period.
+    // fx's last look at the process tree outlasts the grace period. The trap
+    // runs on past the deadline, 25 ms after the cancel, and then ends by
+    // itself: "DONE" shows that the deadline did not turn the stop into a
+    // kill. The run's grace is far above the trap's time, since a write to the
+    // test's folder can wait on the disk for longer than the built-in 700 ms
+    // (FXC-4380), and the stop must still end inside it.
     const command = try alloc.print(
-        "trap 'printf TERM > {s}; sleep 3; exit 130' TERM; printf READY > {s}; while :; do sleep 1 & wait $!; done",
-        .{ term_name, ready_name },
+        "trap 'printf TERM > {s}; sleep 0.5; printf DONE >> {s}; exit 130' TERM; printf READY > {s}; while :; do sleep 1 & wait $!; done",
+        .{ term_name, term_name, ready_name },
     );
+    const grace_ms: i64 = 5_000;
     defer alloc.free(command);
 
     const CancelNearDeadline = struct {
@@ -7949,6 +7955,7 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
         command: []const u8,
         term_path: []const u8,
         ready_path: []const u8,
+        grace_ms: i64,
 
         fn attempt(self: *@This(), timeout_ms: usize) !bool {
             try deleteAbsoluteFileForTest(self.term_path);
@@ -7966,6 +7973,7 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
                 .cancel_flag = &cancel,
                 .timeout_ms = timeout_ms,
                 .timeout_started_ms = started_ms,
+                .termination_grace_ms = self.grace_ms,
             }, std.testing.allocator, self.command, self.workspace);
             defer if (outcome) |value| std.testing.allocator.free(value.output) else |_| {};
             // A slow start ends before the trap: the cancel comes before the
@@ -7983,15 +7991,18 @@ test "runtime cancellation observed at the timeout deadline stays graceful" {
             } else |err| {
                 try std.testing.expectEqual(error.Cancelled, err);
             }
-            try std.testing.expect(io_mod.milliTimestamp() - started_ms >= @as(i64, @intCast(timeout_ms)));
+            const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+            try std.testing.expect(elapsed_ms >= @as(i64, @intCast(timeout_ms)));
+            // A stop that waited out its grace was not graceful.
+            try std.testing.expect(elapsed_ms < @as(i64, @intCast(timeout_ms)) + self.grace_ms);
             try std.testing.expect(absoluteFileExists(self.term_path));
             const term_text = try readAbsoluteFile(std.testing.allocator, self.term_path, 64);
             defer std.testing.allocator.free(term_text);
-            try std.testing.expectEqualStrings("TERM", term_text);
+            try std.testing.expectEqualStrings("TERMDONE", term_text);
             return true;
         }
     };
-    var run: Run = .{ .workspace = workspace, .command = command, .term_path = term_path, .ready_path = ready_path };
+    var run: Run = .{ .workspace = workspace, .command = command, .term_path = term_path, .ready_path = ready_path, .grace_ms = grace_ms };
     for (0..10) |_| {
         _ = try testing_timeout.doubleUntilStarted(2000, 8000, &run, Run.attempt);
     }
