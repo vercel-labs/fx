@@ -2194,22 +2194,12 @@ pub fn Runtime(comptime App: type) type {
                             app.shell.worker_status_state().set_route_recovery(status.*);
                         }
                         // A request that starts waiting for a sign-in opens it,
-                        // once; signing in continues the request. The agent on
-                        // screen opens it, and so does a hidden subagent, whose
-                        // sign-in shows in the view as its card would
-                        // (`tests/tla/subagent/ViewWaits.tla` OwnPrompt). A
-                        // hidden instance opens none over the instance on
-                        // screen: the sign-in opened there continues its
-                        // request too (`continueSignInWaiters`), and a second
-                        // one would replace it. A visit puts the hidden agent
-                        // in context, so `screenAgent` cannot tell them apart
-                        // (`tests/e2e/tui-auth-source-selection.test.ts` "a
-                        // hidden instance whose request waits for a sign-in
-                        // opens none over the instance on screen, and the
-                        // sign-in opened there continues both").
+                        // once; signing in continues the request. Only the
+                        // agent on screen opens it: the sign-in shows on the
+                        // screen and continues the request of the agent there.
                         if (!was_waiting_for_sign_in and app.shell.worker_status_state().waitsForSignIn()) {
                             if (comptime @hasDecl(App, "beginRecoverySignIn")) {
-                                if (!offScreen(app, agent) or isSubagent(app, agent)) try app.beginRecoverySignIn(agent);
+                                if (agent == app.screenAgent()) try app.beginRecoverySignIn(agent);
                             }
                         }
                         app.shell.render_requests.request(.footer);

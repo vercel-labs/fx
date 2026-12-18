@@ -3266,6 +3266,9 @@ pub const Runtime = struct {
     provider_picker_active: model_provider.ProviderId = .gateway,
     fx_login_session_available: bool = false,
     team_selection: ?login_flow.TeamSelection = null,
+    /// The team list on screen is the one a sign-in that just completed
+    /// opened (`openSignedInTeamPicker`), not a team change.
+    team_list_from_sign_in: bool = false,
     team_query: std.ArrayList(u8) = .empty,
     sign_in_flow: login_flow.SignInRuntime = .{},
     sign_in_source: credentials.Source = .fx_login,
@@ -3359,7 +3362,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 50) {
+            if (@typeInfo(Self).@"struct".field_names.len != 51) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3386,6 +3389,7 @@ pub const Runtime = struct {
         storage.provider_picker_active = .gateway;
         storage.fx_login_session_available = false;
         storage.team_selection = null;
+        storage.team_list_from_sign_in = false;
         storage.team_query = .empty;
         storage.sign_in_flow = .{};
         storage.sign_in_source = .fx_login;
@@ -4074,6 +4078,20 @@ pub const Runtime = struct {
         self.picker_include_skip = false;
         self.picker_stage = .change_team;
         self.picker_selection = self.defaultTeamChoice() orelse self.pickerView().choiceAt(0);
+        self.team_list_from_sign_in = false;
+    }
+
+    /// Opens the team list of a Vercel sign-in that just completed. Its
+    /// choice finishes that sign-in.
+    pub fn openSignedInTeamPicker(self: *Self, alloc: Allocator, selection: *login_flow.TeamSelection) void {
+        self.openTeamPicker(alloc, selection);
+        self.team_list_from_sign_in = true;
+    }
+
+    /// Whether the team list of a Vercel sign-in that just completed is on
+    /// screen (`openSignedInTeamPicker`).
+    pub fn signedInTeamPickerActive(self: *const Self) bool {
+        return self.teamPickerActive() and self.team_list_from_sign_in;
     }
 
     fn openConnectionPicker(self: *Self, alloc: Allocator) void {
@@ -7918,6 +7936,31 @@ test "change team stage owns fetched rows and releases them when popped" {
     try std.testing.expect(runtime.popPickerStage(alloc));
     try std.testing.expectEqual(PickerStage.root, runtime.pickerView().stage);
     try std.testing.expectEqual(@as(usize, 0), runtime.pickerView().teams.len);
+}
+
+test "only the team list a completed sign-in opens counts as that sign-in's, until it closes" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.openPicker(alloc);
+
+    var signed_in: login_flow.TeamSelection = .{};
+    defer signed_in.deinit(alloc);
+    try appendTestTeam(&signed_in, alloc, "team_123", "vercel-labs", "Vercel Labs");
+    runtime.openSignedInTeamPicker(alloc, &signed_in);
+    try std.testing.expect(runtime.signedInTeamPickerActive());
+
+    // A team change's list over it is not the sign-in's.
+    var changed: login_flow.TeamSelection = .{};
+    defer changed.deinit(alloc);
+    try appendTestTeam(&changed, alloc, "team_456", "other-team", "Other Team");
+    runtime.openTeamPicker(alloc, &changed);
+    try std.testing.expect(runtime.teamPickerActive());
+    try std.testing.expect(!runtime.signedInTeamPickerActive());
+
+    runtime.openSignedInTeamPicker(alloc, &signed_in);
+    try std.testing.expect(runtime.popPickerStage(alloc));
+    try std.testing.expect(!runtime.signedInTeamPickerActive());
 }
 
 test "team selection reached from onboarding returns to the setup hub" {
