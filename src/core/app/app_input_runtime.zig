@@ -1959,14 +1959,18 @@ pub fn Runtime(comptime App: type) type {
             // The sign-in picker or the fork menu over a menu that holds the
             // composer, which an edit closes.
             const covers_menu = composer_menus.keyMenu(app, agent) == null and composer_menus.active(app, agent) != null;
+            // Ctrl+D is no edit on the sign-in picker: the picker steps back
+            // one stage (`ctrlDSurface`) and closes nothing under it.
+            const sign_in_takes_ctrl_d = byte == ctrl_d_byte and composer_menus.signInOnTop(app, agent);
             if (!prompt_holds_keys and
+                !sign_in_takes_ctrl_d and
                 isComposerEditingByte(byte, raw.composer_shortcut) and
                 !activeCatalogMenuOwnsByte(app, agent, byte) and
                 dismissActiveMenusForComposerEdit(app, agent))
             {
                 app.shell.render_requests.request(.footer);
-                // Ctrl+D closed the surface on top, and goes no further: the
-                // menu under it would close too, or fx exit and drop the
+                // Ctrl+D closed the fork menu on top, and goes no further:
+                // the menu under it would close too, or fx exit and drop the
                 // draft the menu set aside (R3.8).
                 if (byte == ctrl_d_byte and covers_menu) return;
             }
@@ -2874,16 +2878,61 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// What Ctrl+C did in a menu that holds the composer.
+        /// What Ctrl+C did on the surface on top of the footer's menu block.
         const MenuCtrlC = enum {
-            /// The menu closed, so the press is not the first of an exit pair
-            /// and it ends one armed before the menu opened.
+            /// The surface closed or stepped back, so the press is not the
+            /// first of an exit pair and it ends one armed before it opened.
             closed,
             /// `/usage` used up the press itself (`exitUsageMenuIfActive`).
             used,
             /// The press goes on to the exit rules.
             passed,
         };
+
+        /// Ctrl+C on `surface`, the one on top of the footer's menu block,
+        /// which takes the keys. Every surface answers here, so one added to
+        /// `composer_menu.Surface` without an answer fails to compile: a
+        /// surface lets the press reach a running turn behind it only when
+        /// its answer says so.
+        fn ctrlCSurface(app: *App, agent: *AppAgent, surface: composer_menu.Surface) MenuCtrlC {
+            return switch (surface) {
+                .sign_in => if (stepBackSignInPicker(app, agent)) .closed else .passed,
+                // By design Ctrl+C passes on to the exit rules here
+                // (`routeForkQuestionByte`); a separate decision may change it.
+                .fork_question, .fork => .passed,
+                inline .agents, .settings, .mcp, .monitors, .help, .sessions, .model, .effort, .usage, .skills => |menu_surface| ctrlCComposerMenu(app, agent, comptime menu_surface.composerMenu().?),
+            };
+        }
+
+        /// Ctrl+D on `surface`, as `ctrlCSurface` answers Ctrl+C. True when
+        /// the surface took the key, so it neither edits the draft nor exits.
+        fn ctrlDSurface(app: *App, agent: *AppAgent, surface: composer_menu.Surface) bool {
+            return switch (surface) {
+                .sign_in => stepBackSignInPicker(app, agent),
+                // By design Ctrl+D passes on here: the question drops it
+                // first (`routeForkQuestionByte`), and as an edit it closes the
+                // list first (`dismissActiveMenusForComposerEdit`). A separate
+                // decision may change that.
+                .fork_question, .fork => false,
+                inline .agents, .settings, .mcp, .monitors, .help, .sessions, .model, .effort, .usage, .skills => |menu_surface| ctrlDComposerMenu(app, agent, comptime menu_surface.composerMenu().?),
+            };
+        }
+
+        /// Ctrl+C and Ctrl+D on the sign-in picker step it back one stage, in
+        /// every stage, and go no further: a turn under it runs on, even a
+        /// request that waits for this sign-in. That request goes on after
+        /// the sign-in, on Enter, or at its timed retry, and one more Ctrl+C
+        /// on the composer or one Esc ends it; Esc on the picker ends it at
+        /// once (`resolveEscape`). The keys act for the agent the sign-in is
+        /// for, such as the subagent a wait card opened it for, not for the
+        /// turn on screen. Pinned by the tests "Ctrl+C never stops a request
+        /// that waits for its own sign-in: ..." in
+        /// `tests/e2e/tui-auth-source-selection.test.ts`.
+        fn stepBackSignInPicker(app: *App, agent: *AppAgent) bool {
+            if (!popOrCloseAuthPicker(app, signInAgent(app, agent))) return false;
+            app.shell.render_requests.request(.footer);
+            return true;
+        }
 
         /// Ctrl+C in `menu` closes it and drops its search, as Esc does,
         /// instead of arming or starting the exit. `/usage` clears a typed
@@ -2955,7 +3004,7 @@ pub fn Runtime(comptime App: type) type {
                 disarmCtrlCExit(app, "menu_closed");
                 return;
             }
-            if (composer_menus.keyMenu(app, agent)) |menu| switch (ctrlCComposerMenu(app, agent, menu)) {
+            if (composer_menus.top(app, agent)) |surface| switch (ctrlCSurface(app, agent, surface)) {
                 .closed => {
                     disarmCtrlCExit(app, "menu_closed");
                     return;
@@ -3055,8 +3104,8 @@ pub fn Runtime(comptime App: type) type {
 
         fn handleSemanticCtrlD(app: *App, agent: *AppAgent, max_input_len: usize) !void {
             if (exitModelPickerShortcutIfActive(app, agent, "ctrl_d")) return;
-            if (composer_menus.keyMenu(app, agent)) |menu| {
-                if (ctrlDComposerMenu(app, agent, menu)) return;
+            if (composer_menus.top(app, agent)) |surface| {
+                if (ctrlDSurface(app, agent, surface)) return;
             }
             if (app.input_runtime.edit_state.input.items.len > 0) {
                 try routeComposerShortcutAction(app, agent, .delete_forward, max_input_len);
@@ -6067,6 +6116,9 @@ const RoutingFakeApp = struct {
     selected_auth_action: ?auth_runtime.AcquisitionAction = null,
     selected_auth_team: ?usize = null,
     prompt_retry_after_auth: bool = false,
+    /// Stands for a sign-in a view opened for a subagent's wait, which
+    /// shows over any turn (`App.signInShowsForSubagent`).
+    sign_in_shows_for_subagent: bool = false,
     upgrade_apply_count: usize = 0,
     upgrade_denied_count: usize = 0,
     suspend_count: usize = 0,
@@ -6207,6 +6259,10 @@ const RoutingFakeApp = struct {
 
     pub fn cancelPromptRetryAfterAuth(self: *RoutingFakeApp, _: anytype) void {
         self.prompt_retry_after_auth = false;
+    }
+
+    pub fn signInShowsForSubagent(self: *const RoutingFakeApp) bool {
+        return self.sign_in_shows_for_subagent;
     }
 
     fn suspendToJobControl(self: *RoutingFakeApp) !void {
@@ -6998,6 +7054,112 @@ test "every composer menu answers every key and closes" {
     }
 }
 
+/// Opens `stage` of the sign-in picker as the app reaches it. A stage
+/// added to `auth_runtime.PickerStage` without a way here fails to compile.
+fn openRoutingPickerStage(app: *RoutingFakeApp, stage: auth_runtime.PickerStage) !void {
+    const alloc = app.alloc;
+    app.auth.source_inventory = auth_runtime.SourceSet.initMany(&.{ .ai_gateway_api_key, .fx_login });
+    switch (stage) {
+        .root => app.auth.openPicker(alloc),
+        .connections => {
+            app.auth.openPicker(alloc);
+            try std.testing.expect(app.auth.takePickerChoice(alloc) == null);
+        },
+        .provider => app.auth.openProviderPicker(alloc, .codex),
+        .sign_in => try enterPendingTestSignIn(app, alloc, false),
+        .api_key => app.auth.openApiKeyPicker(alloc),
+        .change_team => {
+            app.auth.openPicker(alloc);
+            var teams: @import("../auth/login_flow.zig").TeamSelection = .{};
+            defer teams.deinit(alloc);
+            app.auth.openTeamPicker(alloc, &teams);
+        },
+        .switch_credential => {
+            app.auth.openPicker(alloc);
+            app.auth.openSwitchCredentialPicker(alloc);
+        },
+    }
+    try std.testing.expectEqual(stage, app.auth.pickerView().stage);
+}
+
+/// Where Esc takes the sign-in picker from `stage`, as
+/// `openRoutingPickerStage` opens it: null when it closes.
+fn routingPickerStageBack(stage: auth_runtime.PickerStage) ?auth_runtime.PickerStage {
+    return switch (stage) {
+        .root, .sign_in, .api_key => null,
+        .connections, .provider, .change_team, .switch_credential => .root,
+    };
+}
+
+test "Ctrl+C and Ctrl+D on whatever the footer's menu block shows over a running turn close it or step it back, and the turn runs on" {
+    const alloc = std.testing.allocator;
+    for ([_]u8{ 3, ctrl_d_byte }) |key| {
+        for (std.enums.values(composer_menu.Surface)) |surface| {
+            // The agent list takes every key ahead of the rest
+            // (`routeAgentsMenuInput`), and RoutingFakeApp has no agent list
+            // runtime. The test "Ctrl+C and Ctrl+D on a subagent's team list
+            // over main's running turn step it back, and the agent list goes
+            // back, and main's turn runs on" in `src/main.zig` walks it.
+            if (surface == .agents) continue;
+            // By design Ctrl+C passes `/fork`'s question and list on to the
+            // exit rules (`routeForkQuestionByte`, and the test "app_input_runtime
+            // Ctrl+C under /fork's question over a key field arms the exit or
+            // stops the turn, ..."). A separate decision may change that.
+            if (surface == .fork_question or surface == .fork) continue;
+            const stages: []const auth_runtime.PickerStage = if (surface == .sign_in)
+                std.enums.values(auth_runtime.PickerStage)
+            else
+                &.{.root};
+            for (stages) |stage| {
+                var app = try RoutingFakeApp.init(alloc);
+                defer app.deinit();
+                errdefer std.debug.print("key=0x{x} surface={t} stage={t} turn_cancel_requested={} exit_armed={} picker_open={} picker_stage={t}\n", .{
+                    key,
+                    surface,
+                    stage,
+                    app.agent().worker.cancel_requested,
+                    app.input_runtime.gestures.ctrlCExitArmed(),
+                    app.auth.pickerView().active,
+                    app.auth.pickerView().stage,
+                });
+                app.agent().stream.active = true;
+                switch (surface) {
+                    .sign_in => {
+                        // A sign-in a view opened for a subagent's wait
+                        // shows over the running turn.
+                        app.sign_in_shows_for_subagent = true;
+                        app.prompt_retry_after_auth = true;
+                        try openRoutingPickerStage(&app, stage);
+                        try std.testing.expect(composer_menu.Menus(RoutingFakeApp).signInPlace(&app, app.agent()) != .hidden);
+                    },
+                    .agents, .fork_question, .fork => unreachable,
+                    else => try openRoutingComposerMenu(&app, surface.composerMenu().?),
+                }
+                if (surface != .sign_in) try std.testing.expectEqual(@as(?composer_menu.Surface, surface), composer_menu.Menus(RoutingFakeApp).top(&app, app.agent()));
+
+                try feedRoutingBytes(&app, &.{key});
+
+                // The key never reaches the turn, and is no exit press.
+                try std.testing.expect(!app.agent().worker.cancel_requested);
+                try std.testing.expect(app.agent().stream.active);
+                try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+                try std.testing.expect(!app.should_exit);
+                switch (surface) {
+                    // The picker steps back, as Esc does there, for the
+                    // agent the sign-in is for.
+                    .sign_in => {
+                        const back = routingPickerStageBack(stage);
+                        try std.testing.expectEqual(back != null, app.auth.pickerView().active);
+                        if (back) |back_stage| try std.testing.expectEqual(back_stage, app.auth.pickerView().stage);
+                        try std.testing.expect(!app.prompt_retry_after_auth);
+                    },
+                    else => try std.testing.expect(!routingSurfaceOpen(&app, surface)),
+                }
+            }
+        }
+    }
+}
+
 test "short monitor: detail consumes unhandled typing while list accepts search input and Ctrl+C restores original draft" {
     const alloc = std.testing.allocator;
     const Menus = composer_menu.Menus(RoutingFakeApp);
@@ -7150,22 +7312,14 @@ test "the sign-in picker the footer draws over a surface takes every key, and th
                     try std.testing.expectEqual(@as(usize, 1), app.auth.pickerView().selectedIndex());
                     try std.testing.expect(app.permission_engine.mode != .auto);
                 },
-                // The picker's choices take no Ctrl+C: it arms the exit, as
-                // over the picker alone.
-                .ctrl_c => {
-                    try feedRoutingBytes(&app, "\x03");
-                    try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
-                    try std.testing.expect(app.auth.pickerView().active);
-                },
-                // Ctrl+D is an edit, which closes the picker as over the
-                // composer, and on the empty composer it exits fx, unless a
-                // menu under the picker holds the composer and the draft it
-                // may have set aside: then closing the picker is all it does.
-                .ctrl_d => {
-                    try feedRoutingBytes(&app, "\x04");
+                // Ctrl+C and Ctrl+D step the picker back, as Esc does, and
+                // go no further: the exit is not armed, fx does not exit, and
+                // the surface under the picker stays.
+                .ctrl_c, .ctrl_d => {
+                    try feedRoutingBytes(&app, if (key == .ctrl_c) "\x03" else "\x04");
                     try std.testing.expect(!app.auth.pickerView().active);
-                    try std.testing.expectEqual(!menu_holds_composer, app.should_exit);
-                    if (surface == .fork) continue;
+                    try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+                    try std.testing.expect(!app.should_exit);
                 },
                 // An edit closes the picker, as over the composer, and the
                 // text is the search of the menu under it.
@@ -7198,7 +7352,7 @@ test "the sign-in picker the footer draws over a surface takes every key, and th
     }
 }
 
-test "Ctrl+C on the sign-in picker over a menu arms the exit and keeps the menu's search, the draft it set aside, and the draft's image" {
+test "Ctrl+C on the sign-in picker over a menu closes the picker only, and keeps the menu's search, the draft it set aside, the draft's image, and the turn" {
     const alloc = std.testing.allocator;
     for ([_]ComposerMenu{ .help, .effort, .usage }) |menu| {
         // Idle, and in a turn that waits for this sign-in.
@@ -7231,8 +7385,12 @@ test "Ctrl+C on the sign-in picker over a menu arms the exit and keeps the menu'
 
             try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
 
-            try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
+            try std.testing.expect(!app.auth.pickerView().active);
+            try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
             try std.testing.expect(!app.should_exit);
+            // A turn that waits for this sign-in goes on waiting.
+            try std.testing.expect(!app.agent().worker.cancel_requested);
+            try std.testing.expectEqual(turn_waits, app.agent().stream.active);
             try std.testing.expect(routingComposerMenuActive(&app, menu));
             try std.testing.expectEqualStrings(search, app.input_runtime.edit_state.input.items);
             try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
