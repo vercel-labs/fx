@@ -2213,6 +2213,11 @@ pub const ModelCallRecord = struct {
     /// (`full_transcript_metadata.stepModelCalls`). False in records an
     /// older fx saved.
     showed_text: bool = false,
+    /// Whether this call ran or started a provider-executed tool, whose
+    /// `input_tokens` can sum across internal provider steps rather than
+    /// measure the single request fx sent. Null in records an older fx saved;
+    /// a resume then inspects the tool step at `after_tool_step_count`.
+    provider_executed_tools: ?bool = null,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     after_tool_step_count: usize = 0,
@@ -3542,6 +3547,13 @@ pub const ProviderCompletionDisposition = enum {
     /// can tell the turn from one fx left out of the history.
     kept_failure,
 };
+
+pub fn hasProviderExecutedCall(tool_calls: []const ToolCall) bool {
+    for (tool_calls) |call| {
+        if (call.provenance == .provider_executed) return true;
+    }
+    return false;
+}
 
 pub fn allToolCallsProviderExecuted(tool_calls: []const ToolCall) bool {
     if (tool_calls.len == 0) return false;
