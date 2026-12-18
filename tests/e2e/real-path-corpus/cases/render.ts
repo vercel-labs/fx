@@ -7,7 +7,7 @@ import type { Case, Ctx } from "../lib/case";
 import { Reply, cutText, gate, perCodePoint, type Part } from "../lib/gateway";
 import { Run } from "../lib/run";
 import { waitForTurnsEnded } from "../lib/state";
-import { texts, type Line } from "../lib/screen";
+import { frameGrids, texts, type Line } from "../lib/screen";
 import { Tui } from "../lib/tui";
 import { exitAndCheckTerminal, expectSameCharacters, replyRows, rowTexts, savedReplies, startTui, turn } from "./common";
 
@@ -435,4 +435,55 @@ const c10: Case = {
   },
 };
 
-export const renderCases: Case[] = [c01, c02, c03, c04, c04b, c05, c06, c07, c08, c09, c10];
+/// A five-column table whose frame needs 58 columns with its last cell's
+/// finished text, `docs` or `R&D`, and 59 or more with that text unfinished,
+/// `[docs]` or `R&amp`. At 60 columns, less the reply's 2-column gutter, the
+/// frame holds the finished text only.
+function frameTable(last: string): string {
+  return [
+    "| Area | File | Function | Notes | Link |",
+    "|---|---|---|---|---|",
+    `| render | transcript_blocks.zig | renderTableForTranscript | draws the boxed grid when every word fits | ${last} |`,
+    "",
+    "Done.",
+  ].join("\n");
+}
+
+const c29: Case = {
+  id: "C29",
+  title: "a streaming table keeps its frame while its last cell's link or entity is unfinished",
+  bugs: ["the frame of a streaming table dropped and came back while a row streamed"],
+  covers: [...WRAP_FILES, "src/core/agent/presentation/inline_render.zig", "src/ui/render_engine/table_layout.zig"],
+  splits: ["link-label", "entity"],
+  async run(ctx) {
+    const unfinished = ctx.split === "link-label" ? "[docs]" : "R&amp";
+    const text = frameTable(ctx.split === "link-label" ? "[docs](https://example.com/docs)" : "R&amp;D");
+    const holdAt = text.indexOf(unfinished) + unfinished.length;
+    const held = gate();
+    const parts: Part[] = [{ text: text.slice(0, holdAt) }, { hold: held.promise }, { text: text.slice(holdAt) }];
+    const { gateway, tui } = await startTui(ctx, 60, 30, [() => new Reply(parts).response()]);
+    try {
+      await tui.submit("q1");
+      await tui.waitForText("renderTableFor");
+      await tui.settle();
+      // The reply waits right after the unfinished text.
+      const waiting = texts(tui.screen());
+      expect(waiting.some((row) => row.startsWith("  ┌"))).toBe(true);
+      held.open();
+      await firstTurnEnded(ctx, tui);
+      const reply = rowTexts(replyRows(tui.screen(), "q1"));
+      expect(reply.some((row) => row.startsWith("  ┌"))).toBe(true);
+      // No frame drew the table's row without its frame.
+      const unframed = frameGrids(ctx.run.tape).filter((grid) => grid.some((row) => row.includes("renderTableFor")) && !grid.some((row) => row.startsWith("  ┌")));
+      expect(unframed).toEqual([]);
+      expect(await savedReplies(ctx)).toEqual([text]);
+      await exitAndCheckTerminal(ctx, tui);
+      return { rows: reply };
+    } finally {
+      await tui.kill();
+      gateway.stop();
+    }
+  },
+};
+
+export const renderCases: Case[] = [c01, c02, c03, c04, c04b, c05, c06, c07, c08, c09, c10, c29];

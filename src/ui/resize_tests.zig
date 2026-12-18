@@ -2751,6 +2751,26 @@ test "a cancelled tail freezes into the same bold row it showed" {
     try std.testing.expect(bold_cell.codepoint == 'b' and bold_cell.style.flags.bold);
 }
 
+test "a cancelled reply keeps a final mark, an unfinished entity, and link brackets it showed" {
+    for ([_][]const u8{ "Done, it works!", "Use AT&amp", "see [label]" }) |text| {
+        var h = try Harness.init(std.testing.allocator, 40, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(h.alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(h.alloc);
+        try processor.push(h.alloc, text, &committed);
+        try applyProvisionalTail(&h, &processor);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        try h.shell.freezeAssistantTail(h.alloc, "cancel");
+        try h.renderTranscriptFrame();
+        try h.flush();
+        _ = try findRowContaining(&h, text);
+    }
+}
+
 test "an open line with control bytes draws the row its committed line draws" {
     const line = "Streaming \x1b[31mred\x1b[0m \x1b]0;title\x07 done";
     var open = try Harness.init(std.testing.allocator, 80, 24, 4);

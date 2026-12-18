@@ -20,7 +20,7 @@ from collections.abc import Sequence
 
 from scripts import unit_test_shards
 from scripts.pgso import linux
-from scripts.pgso.model import PgsoError, copy_notes
+from scripts.pgso.model import PgsoError, checked_is_file, copy_notes, write_text_replacing
 from scripts.pgso.pipeline import (
     PROFILE_PREPARATION_PASSES,
     ArtifactSpec,
@@ -398,12 +398,23 @@ def shard_filters(repo_root: pathlib.Path, shard: tuple[int, int]) -> tuple[str,
     src = repo_root / "src"
     names = unit_test_shards.test_names(src)
     files = {namespace: len(found) for namespace, found in names.items()}
+    weights_path = repo_root / "scripts" / unit_test_shards.WEIGHTS.name
+    run_seconds: dict[str, float] = {}
+    try:
+        if checked_is_file(weights_path):
+            run_seconds = unit_test_shards.read_weights(weights_path)
+    except (OSError, ValueError) as error:
+        raise PgsoError(f"could not read unit test weights {weights_path}: {error}") from error
     # The same answer `unit_test_shards check` gives CI on every pull request.
-    issues = unit_test_shards.problems(files, count, names) + unit_test_shards.imports_problems(src, files)
+    issues = (
+        unit_test_shards.problems(files, count, names, run_seconds)
+        + unit_test_shards.imports_problems(src, files)
+        + (unit_test_shards.weights_problems(files, run_seconds) if run_seconds else [])
+    )
     if issues:
         detail = "; ".join(issues[:5])
         raise PgsoError(f"unit test sharding check failed: {detail}")
-    return tuple(unit_test_shards.filters(files, index - 1, count))
+    return tuple(unit_test_shards.filters(files, index - 1, count, run_seconds))
 
 
 def transformed_unit_tests(
@@ -432,4 +443,6 @@ def transformed_unit_tests(
     summary: dict[str, object] = {"binary": str(paths.candidate_binary), "passes": passes, "tests": tests}
     if shard is not None:
         summary["shard"] = f"{shard[0]}/{shard[1]}"
+    # The console also carries progress messages. Give consumers a separate JSON result.
+    write_text_replacing(output_dir / "unit-summary.json", json.dumps(summary) + "\n", "unit test summary")
     return summary
