@@ -144,7 +144,13 @@
 //!   `in_flight_args` or `in_flight_args_bytes`.
 //! - `key_stops`: `retained`, the stop keys the bounded ring holds for this
 //!   chat, at most 16; `capacity`; and `overwritten_before`, the stop keys
-//!   this session that the ring no longer holds. Then a `key_stop` per kept
+//!   since fx started, in any chat, that the ring no longer holds. A stop
+//!   key is a Ctrl+C or Esc in the composer that stops the work the screen
+//!   shows (`InterruptRuntime.cancelActiveOperation`). Esc on an approval
+//!   or question prompt, a wait card's cancel, an Esc that drops a `/compact`
+//!   that waits for the next message, a Ctrl+C that withdraws a prompt
+//!   before its turn shows, and stops that no key makes are not stop keys and
+//!   have no record. Then a `key_stop` per kept
 //!   one, oldest first: `at`, `sequence`, `key` (`ctrl_c`, `esc_esc`, or
 //!   `esc`, the one Esc that ends a failed request that waits for the
 //!   person), `esc_gap_ms` (`esc_esc` only: the time between the two
@@ -153,8 +159,7 @@
 //!   ended), `source` with `subagent_id` (the screen that took the key), and
 //!   `turn_id`, the turn it stopped, which its cancelled `network_call` and
 //!   tool calls name too. Recorded even when `FX_TRACE` is off, with no key
-//!   bytes or typed text. When a turn ended `Cancelled` and no `key_stop`
-//!   names it, no Ctrl+C or Esc on its screen stopped it.
+//!   bytes or typed text.
 //! - `session_title`: `setting`, `title` (masked; left out when there is
 //!   none), and `generation` {`status`, `session`, `model`, `reason`,
 //!   `detail`, `elapsed_ms`}.
@@ -2244,8 +2249,8 @@ fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
 }
 
 /// The `key_stops` record, then a `key_stop` record for each stop key of
-/// `chat` that the ring keeps, oldest first, so a trace tells a turn that a
-/// person's Ctrl+C or Esc stopped from one that ended another way.
+/// `chat` that the ring keeps, oldest first, so a trace can name the
+/// composer's Ctrl+C or Esc that stopped a turn.
 noinline fn writeKeyStops(r: *Records, chat: u64) !void {
     var buf: [diagnostics.key_stop_capacity]diagnostics.KeyStop = undefined;
     const kept = buf[0..diagnostics.snapshotKeyStops(&buf)];
@@ -8494,7 +8499,8 @@ test "a trace names each stop key of its chat, what it stopped, and whose screen
     defer trace.deinit();
     const summary = try trace.one("key_stops");
     try std.testing.expectEqual(@as(i64, 2), try testInt(summary, "retained"));
-    try std.testing.expectEqual(@as(i64, diagnostics.key_stop_capacity), try testInt(summary, "capacity"));
+    // The format notes above promise at most 16.
+    try std.testing.expectEqual(@as(i64, 16), try testInt(summary, "capacity"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "overwritten_before"));
     try std.testing.expectEqual(@as(usize, 2), trace.count("key_stop"));
     const esc = try trace.nth("key_stop", 0);

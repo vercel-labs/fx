@@ -1,8 +1,9 @@
-//! Bounded, always-on breadcrumbs of the stop keys the person pressed while fx
-//! worked, for the user-initiated /trace report: which key, what it stopped,
-//! and whose turn. A turn a key stopped ends like any other cancelled turn in
-//! the network and tool records, so only these tell a report whether a key
-//! reached fx. They hold no key bytes and no typed text.
+//! Bounded, always-on breadcrumbs of the stop keys the person pressed in the
+//! composer while fx worked, for the user-initiated /trace report: which key,
+//! what it stopped, and whose turn. A turn a key stopped ends like any other
+//! cancelled turn in the network and tool records, so these name the key.
+//! Prompts and wait cards stop turns without a record here. They hold no key
+//! bytes and no typed text.
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 

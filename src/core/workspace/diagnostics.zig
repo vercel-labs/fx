@@ -108,8 +108,8 @@ pub fn snapshotOutputLimitStops(out: []OutputLimitStop) usize {
     return output_limit_metrics.snapshot(out);
 }
 
-/// Records a stop key the person pressed and what it stopped, so `/trace`
-/// can tell a turn a key stopped from one that ended another way.
+/// Records a stop key the person pressed in the composer and what it
+/// stopped, so `/trace` can name the key that stopped a turn.
 pub fn recordKeyStop(stop: KeyStop) void {
     stop_key_metrics.record(stop);
 }
