@@ -25,6 +25,7 @@ const trace_report = @import("trace_report.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const vt_emulator = @import("../terminal/engine.zig");
+const ui_render = @import("../../ui/render.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
@@ -494,7 +495,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
                 .argv = args.build(restart, handoff.session_id),
                 .environ_map = restart.environ,
             }, restart.keepFd());
-            writeUpgradeRelaunchFailure(deps, replace_err, handoff.session_id);
+            writeUpgradeRelaunchFailure(deps, replace_err, handoff.session_id, handoff.title);
         } else {
             writeStderr(
                 deps,
@@ -518,9 +519,9 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         defer handoff.deinit(alloc);
         var message_buffer: [512]u8 = undefined;
         const message = (if (comptime @hasDecl(App, "formatResumeHandoff"))
-            App.formatResumeHandoff(&message_buffer, handoff.session_id)
+            App.formatResumeHandoff(&message_buffer, handoff.session_id, handoff.title)
         else
-            formatResumeHandoff(&message_buffer, handoff.session_id)) catch return .returned;
+            ui_render.formatPlainResumeHandoff(&message_buffer, handoff.session_id, handoff.title)) catch return .returned;
         debug_trace.logf("shutdown", "stage_begin name=resume_line_write", .{});
         if (writes_last_words) deps.write_stdout(deps.stdout_ctx, message) catch {};
     }
@@ -803,16 +804,15 @@ fn writeUpgradeRelaunchFailure(
     deps: RunDeps,
     err: std.process.ReplaceError,
     session_id: []const u8,
+    title: ?[]const u8,
 ) void {
     debug_trace.logf("core", "upgrade relaunch failed err={s}", .{@errorName(err)});
     var buffer: [768]u8 = undefined;
     var words: [128]u8 = undefined;
-    const message = std.mem.print(
-        &buffer,
-        "fx: update installed, but relaunch failed: {s}\nResume this session with:\nfx --resume {s}\n",
-        .{ types.plainErrorText(@errorName(err), &words), session_id },
-    ) catch "fx: update installed, but relaunch failed; run `" ++ doctor_areas.Area.command(.install) ++ "`.\n";
-    writeStderr(deps, message);
+    const prefix = std.mem.print(&buffer, "fx: update installed, but relaunch failed: {s}\n", .{types.plainErrorText(@errorName(err), &words)}) catch unreachable;
+    const handoff = ui_render.formatPlainResumeHandoff(buffer[prefix.len..], session_id, title) catch
+        return writeStderr(deps, "fx: update installed, but relaunch failed; run `" ++ doctor_areas.Area.command(.install) ++ "`.\n");
+    writeStderr(deps, buffer[0 .. prefix.len + handoff.len]);
 }
 
 /// The environment the relaunch starts with: the current one plus the program
@@ -895,10 +895,6 @@ fn writeRealStderr(_: ?*anyopaque, text: []const u8) !void {
 
 fn writeRealStdout(_: ?*anyopaque, text: []const u8) !void {
     try std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text);
-}
-
-fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
-    return std.mem.print(buffer, "Resume this session with:\nfx --resume {s}\n", .{session_id});
 }
 
 /// An error that ended the interactive session, in plain words
@@ -1226,6 +1222,7 @@ const TestCapture = struct {
     crash_report_error: ?anyerror = null,
     crash_report_synced: bool = true,
     resume_handoff_id: ?[]const u8 = null,
+    resume_handoff_title: ?[]const u8 = null,
     /// The prompts `TestApp`'s shutdown says it dropped.
     dropped_prompts: app_lifecycle.ExitPrompts = .{},
     shutdown_failure: ?anyerror = null,
@@ -1400,7 +1397,15 @@ const TestApp = struct {
                 self.deinit();
                 return .{ .failure = error.OutOfMemory };
             };
-            break :blk .{ .session_id = session_id };
+            const title = if (active_capture.?.resume_handoff_title) |title|
+                std.testing.allocator.dupe(u8, title) catch {
+                    std.testing.allocator.free(session_id);
+                    self.deinit();
+                    return .{ .failure = error.OutOfMemory };
+                }
+            else
+                null;
+            break :blk .{ .session_id = session_id, .title = title };
         } else null;
         if (active_capture.?.raise_sigint_during_deinit) {
             _ = std.c.raise(std.posix.SIG.INT);
@@ -1778,6 +1783,7 @@ test "an update relaunch that goes ahead of a folder restart says first what bec
         var capture = TestCapture.init(.{ .interactive = .{} });
         defer capture.deinit();
         capture.resume_handoff_id = "session-123";
+        capture.resume_handoff_title = "Fix resize flicker";
         capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
         capture.folder_relaunch = try testFolderRelaunch("LAUNCH_PROMPT", kind);
 
@@ -1788,7 +1794,7 @@ test "an update relaunch that goes ahead of a folder restart says first what bec
         // Said before the exec, so an exec that starts the new fx keeps it in the scrollback too.
         try std.testing.expectEqualStrings(
             comptime folderRestartSkippedText(kind, "update restarts instead") ++
-                "fx: update installed, but relaunch failed: invalid exe\nResume this session with:\nfx --resume session-123\n",
+                "fx: update installed, but relaunch failed: invalid exe\nResume \"Fix resize flicker\" with:\nfx --resume session-123\n",
             capture.stderr.written(),
         );
     }
@@ -1939,7 +1945,7 @@ test "app entry falls back to doctor hint when relaunch failure message overflow
     defer capture.deinit();
     const long_id: [768]u8 = @splat('s');
 
-    writeUpgradeRelaunchFailure(capture.deps(), error.InvalidExe, &long_id);
+    writeUpgradeRelaunchFailure(capture.deps(), error.InvalidExe, &long_id, null);
 
     try std.testing.expectEqualStrings(
         "fx: update installed, but relaunch failed; run `fx doctor install`.\n",
@@ -2140,8 +2146,8 @@ test "app entry never relaunches without a validated handoff" {
 
 test "app entry says which prompts the exit dropped, before the resume line" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { prompts: app_lifecycle.ExitPrompts, handoff: ?[]const u8, stdout: []const u8 }{
-        .{ .prompts = .{ .unsent = 1 }, .handoff = "session-123", .stdout = "1 prompt had not started, so it was not sent.\nResume this session with:\nfx --resume session-123\n" },
+    const cases = [_]struct { prompts: app_lifecycle.ExitPrompts, handoff: ?[]const u8, title: ?[]const u8 = null, stdout: []const u8 }{
+        .{ .prompts = .{ .unsent = 1 }, .handoff = "session-123", .title = "Fix resize flicker", .stdout = "1 prompt had not started, so it was not sent.\nResume \"Fix resize flicker\" with:\nfx --resume session-123\n" },
         .{ .prompts = .{ .unsent = 3 }, .handoff = "session-123", .stdout = "3 prompts had not started, so they were not sent.\nResume this session with:\nfx --resume session-123\n" },
         // A session with no saved turn has no resume line, and the prompt still is not dropped in silence.
         .{ .prompts = .{ .unsent = 1 }, .handoff = null, .stdout = "1 prompt had not started, so it was not sent.\n" },
@@ -2157,6 +2163,7 @@ test "app entry says which prompts the exit dropped, before the resume line" {
         var capture = TestCapture.init(.{ .interactive = .{} });
         defer capture.deinit();
         capture.resume_handoff_id = case.handoff;
+        capture.resume_handoff_title = case.title;
         capture.dropped_prompts = case.prompts;
 
         const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());

@@ -23,7 +23,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
-import { catalogMenuItemCount } from "./tui-render-assertions";
+import { catalogMenuItemCount, resumeHandoffIds } from "./tui-render-assertions";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { startFakeHerdr } from "./fake-herdr";
@@ -1384,8 +1384,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           writeFileSync(releasePath, "go");
           expect(Number(readFileSync(statusPath, "utf8").trim())).toBe(cut.status);
           const scrollback = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
-          expect(scrollback.split(`Resume this session with:\nfx --resume ${mainId}`).length - 1).toBe(1);
-          expect(scrollback.split("Resume this session with:").length - 1).toBe(1);
+          expect(scrollback.split(`Resume "SWITCH_USER" with:\nfx --resume ${mainId}`).length - 1).toBe(1);
+          expect(resumeHandoffIds(scrollback)).toHaveLength(1);
           // The wrapper's shell says when SIGTERM ended its child.
           expect(withoutShellTermNotice(readFileSync(stderrPath, "utf8"))).toBe("");
         } finally {
@@ -2124,7 +2124,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         child.release();
         const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
         expect(printed.split("1 queued subagent prompt was not sent.").length - 1).toBe(1);
-        expect(printed).toMatch(/1 queued subagent prompt was not sent\.\nResume this session with:\nfx --resume \S+/);
+        expect(printed).toMatch(/1 queued subagent prompt was not sent\.\nResume "SWITCH_USER" with:\nfx --resume \S+/);
         expect(printed).not.toContain("had not started");
         expect(printed).not.toContain("It was not saved");
         // The model never got it.

@@ -1,3 +1,4 @@
+import { resumeHandoffIds } from "./tui-render-assertions";
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1773,7 +1774,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           const shown = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
           const printed = await quitWith(session, "/quit");
           expect(session.paneStatus().status).toBe(0);
-          expect(printed).toContain("Resume this session with:");
+          expect(resumeHandoffIds(printed)).toHaveLength(1);
           expect(printed.split(marker).length).toBe(shown.split(marker).length);
         });
       },
@@ -2202,7 +2203,7 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         const printed = await exitWords(session);
         expect(printed.split(UNSAVED_QUEUED_EXIT_LINE).length - 1).toBe(1);
         expect(printed).not.toContain("had not started");
-        expect(printed).not.toContain("Resume this session with");
+        expect(resumeHandoffIds(printed)).toEqual([]);
       });
     },
     TIMEOUT,
@@ -3280,7 +3281,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         const printed = await quitWith(session, "/exit");
         const second = sessionHolding(home, "HOST_ANSWER_B");
         expect(second).not.toBeNull();
-        expect(printed).toContain(`Resume this session with:\nfx --resume ${second}\n`);
+        expect(resumeHandoffIds(printed)).toEqual([second]);
         expect(printed).not.toContain(`fx --resume ${sessionHolding(home, "HOST_ANSWER_A")}`);
       });
     },
@@ -3308,7 +3309,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         });
         const saved = sessionHolding(home, "HOST_ANSWER_A");
         expect(saved).not.toBeNull();
-        expect(printed).toContain(`Resume this session with:\nfx --resume ${saved}\n`);
+        expect(resumeHandoffIds(printed)).toEqual([saved]);
         // Resuming it brings back fx 1 alone, with no notice about the others.
         await withHost(answerByLetter, { args: `--resume ${saved}`, reuse: { home, workspace } }, async ({ session }) => {
           const pane = await session.waitForPane((value) => value.includes("HOST_ANSWER_A"), 30_000);
@@ -3335,7 +3336,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         const printed = await quitWith(session, "/close");
         const last = sessionHolding(home, "HOST_ANSWER_B");
         expect(last).not.toBeNull();
-        expect(printed).toContain(`Resume this session with:\nfx --resume ${last}\n`);
+        expect(resumeHandoffIds(printed)).toEqual([last]);
       });
     },
     TIMEOUT,

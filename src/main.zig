@@ -1581,7 +1581,8 @@ const App = struct {
             AgentsAppRuntime.discardChildSubmissions(self);
         InputAppRuntime.endLatePasteForExit(self);
         var resume_line_buffer: [512]u8 = undefined;
-        const resume_id = self.exitResumeId();
+        const resume_target = self.exitResume();
+        const resume_id = if (resume_target) |target| target.id else null;
         var restart_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer restart_arena.deinit();
         const restart = app_entry_runtime.deadlineRestart(restart_arena.allocator(), upgrade, resume_id, main_agent.session_persistence.shutdown_failure);
@@ -1596,7 +1597,7 @@ const App = struct {
         app_lifecycle.beginExit(.{
             .owed_notices = owed_notices,
             .dropped_prompts = dropped_prompts,
-            .resume_line = if (resume_id) |id| ui_render.formatOwnResumeHandoff(&resume_line_buffer, id) catch null else null,
+            .resume_line = if (resume_target) |target| ui_render.formatOwnResumeHandoff(&resume_line_buffer, target.id, target.title) catch null else null,
             .restart = restart,
         });
         const handover_ms = closer.exitHandoverMs() orelse io_mod.awakeMilliTimestamp();
@@ -1746,8 +1747,8 @@ const App = struct {
         return .{ .handoff = resume_handoff, .failure = shutdown_failure, .dropped_prompts = dropped_prompts };
     }
 
-    pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
-        return ui_render.formatResumeHandoff(buffer, session_id);
+    pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8, title: ?[]const u8) ![]const u8 {
+        return ui_render.formatResumeHandoff(buffer, session_id, title);
     }
 
     /// Full teardown for hosts that keep running after the shell ends, such as
@@ -1963,9 +1964,12 @@ const App = struct {
         );
     }
 
-    fn exitResumeId(self: *App) ?[]const u8 {
+    fn exitResume(self: *App) ?struct { id: []const u8, title: ?[]const u8 } {
         const holder = AgentsAppRuntime.resumeIntentHolder(self) orelse return null;
-        return SessionAppRuntime.exitResumeSessionId(holder);
+        return .{
+            .id = SessionAppRuntime.exitResumeSessionId(holder) orelse return null,
+            .title = SessionAppRuntime.exitResumeSessionTitle(holder),
+        };
     }
 
     /// A wait of the exit ran out at its handover: the closer cuts the exit
