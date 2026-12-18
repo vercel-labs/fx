@@ -122,8 +122,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       });
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/usage");
-      const month = await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
-      expect(month).toContain("API key (AI_GATEWAY_API_KEY) · updated");
+      // The header says "updated" only once the report and the Token Pass
+      // credits have both answered; the report's rows can show first.
+      const month = await session.waitForPane(
+        (pane) => pane.includes("Usage 2  today  7d  [month]") && pane.includes("API key (AI_GATEWAY_API_KEY) · updated"),
+        TIMEOUT,
+      );
       expect(month).toContain("  model");
       expect(month).toMatch(/today\s+\$0\.5000\s+2\s/);
       expect(month).toMatch(/month\s+\$2\.50\s+6\s/);
