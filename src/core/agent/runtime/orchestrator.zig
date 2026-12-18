@@ -11432,7 +11432,7 @@ fn permissionDeniedModelOutput(
             if (outcome.auto_review_result) |result| result.rationale else null,
             outcome.auto_review_failure,
         ),
-        .user_denied, .auto_denied, .policy_denied, .permission_required => tool_result_errors.toolPermissionDeniedJson(
+        .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => tool_result_errors.toolPermissionDeniedJson(
             alloc,
             tool_name,
             reason,
@@ -11456,7 +11456,7 @@ fn activeCredentialLease(
 fn reviewFeedbackMemory(reason: types.ToolPermissionDenialReason) ?types.ToolResultMemory {
     return switch (reason) {
         .review_caution, .review_evidence_incomplete, .review_unavailable => .{ .review_feedback = true },
-        .user_denied, .auto_denied, .policy_denied, .permission_required => null,
+        .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => null,
     };
 }
 
