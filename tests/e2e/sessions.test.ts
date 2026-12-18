@@ -5968,6 +5968,53 @@ test("fx ask: main's deny refuses a subagent's approval request with its reason"
   }
 }, TIMEOUT * 2);
 
+test("fx ask: subagent wait returns right away when the only working child waits on main's approval", async () => {
+  const fixture = createFixture("fx-v2-subagent-approval-wait-");
+  const profileDir = join(fixture.home, ".fx", "agents", "asker");
+  mkdirSync(profileDir, { recursive: true });
+  writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"], permission_mode: "ask" }));
+  const hold = holdChildAnswerInOrder(fixture.home);
+  let waitResult = "";
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isChildRequest(body) && !body.includes("call_child_shell")) {
+      const refused = await hold.answer();
+      if (refused) return refused;
+      return fakeGatewayToolCall("call_child_shell", "shell", { request: { action: "run", command: "touch waited.txt" } });
+    }
+    if (isChildRequest(body)) return fakeGatewayFinalText("CHILD_RAN");
+    if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE");
+    if (body.includes("I wait for your approval to run")) {
+      if (!body.includes("call_main_wait")) {
+        return fakeGatewayToolCall("call_main_wait", "subagent", { request: { action: "wait" } });
+      }
+      if (!body.includes("call_main_approve")) {
+        waitResult = body.slice(body.lastIndexOf("call_main_wait"));
+        return fakeGatewayToolCall("call_main_approve", "subagent", { action: "approve", agent: "asker" });
+      }
+      return fakeGatewayFinalText("MAIN_APPROVED");
+    }
+    if (body.includes("delegate-asker")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
+    return fakeGatewayToolCall("delegate-asker", "subagent", { request: { action: "message", agent: "asker", profile: "asker", message: "Touch waited.txt." } });
+  }, { classifierDecision: "clear" });
+  try {
+    const result = await ask(fixture, gateway, ["Delegate the command."]);
+    hold.check(1);
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("panic");
+    expect(waitResult).toContain("Every working subagent is waiting for your approval");
+    expect(existsSync(join(fixture.workspace, "waited.txt"))).toBe(true);
+    const output = JSON.parse(result.stdout);
+    expect(output.output).toContain("PARENT_DONE");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test("fx ask: main's stop refuses a subagent's approval request, and nothing runs", async () => {
   const fixture = createFixture("fx-v2-subagent-approval-stop-");
   const profileDir = join(fixture.home, ".fx", "agents", "asker");
