@@ -80,8 +80,9 @@ function step(request: { body: Body }) {
  * A session of six turns on `model` through the fake gateway, then `body`
  * with it. The gateway's evidence is kept when `body` fails.
  */
-async function withSession(model: string, options: Partial<ProviderGatewayOptions>, body: (session: Session, gateway: Gateway) => Promise<void>, turnArgs: (turn: number) => string[] = () => []) {
+async function withSession(model: string, options: Partial<ProviderGatewayOptions>, body: (session: Session, gateway: Gateway) => Promise<void>, turnArgs: (turn: number) => string[] = () => [], setup: (cwd: string) => void = () => {}) {
   const { root, home, cwd } = fixture(model);
+  setup(cwd);
   const started = startProviderGateway({
     models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
     defaultModel: model,
@@ -443,6 +444,28 @@ describe("provider compaction", () => {
       expect(noted).toContain("The toolbox now holds something other than the toolbox menu above lists.");
       expect(noted).toContain("menu-added");
     });
+  }, 240_000);
+
+  test("a resume after a provider compaction sends the project rules the instructions held, and a later edit rides on its turn (D93)", async () => {
+    const rules = (marker: string) => `# Rules\nPolicy: ${marker}\n`;
+    await withSession(FAMILIES.openai.model, {}, async (session, { observed, counts, edits }) => {
+      const { root, cwd, env, sessionId, before } = session;
+      writeFileSync(join(cwd, "AGENTS.md"), rules("PROVIDER_RULE_V2_NOTED"));
+      const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.");
+      expect(seventh.code).toBe(0);
+      expect({ provider: counts.provider, blocks: counts.blocks, fx: counts.fx }).toEqual({ provider: 1, blocks: 1, fx: 0 });
+      // The block replaced turn 1, which saved the rules; it keeps them.
+      writeFileSync(join(cwd, "AGENTS.md"), rules("PROVIDER_RULE_V3_LATER"));
+      const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Thanks.");
+      expect(eighth.code).toBe(0);
+      expect(edits).toEqual([]);
+      const instructions = (body: Body) => body.prompt.slice(0, leadingSystem(body.prompt)).map(withoutCacheMarkers);
+      const seventhRequest = agentRequestFor(observed, before, 7)!;
+      const eighthRequest = agentRequestFor(observed, before, 8)!;
+      expect(JSON.stringify(instructions(seventhRequest))).toContain("PROVIDER_RULE_V1_FIRST");
+      expect(instructions(eighthRequest)).toEqual(instructions(seventhRequest));
+      expect(JSON.stringify(eighthRequest.prompt.at(-1))).toContain("PROVIDER_RULE_V3_LATER");
+    }, () => [], (cwd) => writeFileSync(join(cwd, "AGENTS.md"), rules("PROVIDER_RULE_V1_FIRST")));
   }, 240_000);
 
   // Every way the provider can fail to give a block, each family in turn: fx

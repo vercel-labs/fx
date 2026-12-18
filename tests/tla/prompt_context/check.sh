@@ -65,6 +65,12 @@
 # catches the late next-turn refresh breaking post-summary cache (MidSessionKeepsHistory),
 # and p6-mutant-summary-keeps-scoped.cfg leaves scoped delivery/reminder state set
 # after summary removes the rules (caught by ScopedRulesConsistent).
+# p6-resummary-edit.cfg and p6-openai-resummary-edit.cfg add a second summary in
+# the same turn and a later edit of the rule file: the instructions keep the
+# rules the first summary gathered and the later edit rides on its turn's
+# message. p6-mutant-resummary-drops-rules.cfg drops the kept rules at the second
+# summary, as fx did, so the next turn gathers them again into the instructions,
+# which MidSessionKeepsHistory catches.
 #
 # p6-closed-edit.cfg and p6-openai-closed-edit.cfg add the first turn after fx
 # restarted when such a file changed while fx was closed: the session saved the
@@ -158,4 +164,7 @@ MCPromptCache p6-openai-edit-summary - -deadlock
 MCPromptCache p6-mutant-summary-stale-edit CurrentProjectRuleAfterSummary -deadlock
 MCPromptCache p6-mutant-summary-stale-edit-next-turn MidSessionKeepsHistory -deadlock
 MCPromptCache p6-mutant-summary-keeps-scoped ScopedRulesConsistent -deadlock
+MCPromptCache p6-resummary-edit - -deadlock
+MCPromptCache p6-openai-resummary-edit - -deadlock
+MCPromptCache p6-mutant-resummary-drops-rules MidSessionKeepsHistory -deadlock
 EOT

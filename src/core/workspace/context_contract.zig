@@ -420,6 +420,8 @@ pub const HeldRule = struct {
     text: ?[]const u8,
     content_sha256: ?ContentSha256 = null,
     root_ref: RootReference = .none,
+    /// Whether a change may go as its changed lines, or must go whole.
+    may_diff: bool = true,
 };
 
 /// The rule files a turn checks against the copies the conversation holds.

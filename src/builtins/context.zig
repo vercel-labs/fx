@@ -989,7 +989,7 @@ fn selectRuleUpdatesWithHome(
                     continue;
                 },
             };
-            const view: rule_updates.Held = .{ .stamp = held.stamp, .text = held.text };
+            const view: rule_updates.Held = .{ .stamp = held.stamp, .text = held.text, .may_diff = held.may_diff };
             switch (held.root_ref) {
                 .none => switch (rule_updates.check(view, current)) {
                     .keep => continue,
@@ -2708,6 +2708,33 @@ test "rule updates send the changed lines of an edited project file and keep its
     try std.testing.expectEqual(@as(usize, 1), updates.note_sources.len);
     try std.testing.expectEqual(RuleUpdateFixture.stamp(project), updates.note_sources[0].stamp);
     try std.testing.expectEqualStrings(edited, updates.copies[0].text.?);
+}
+
+test "rule updates send an edited folder file whole when its copy may not diff" {
+    const alloc = std.testing.allocator;
+    var fixture = try RuleUpdateFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "home/work/sub");
+    const nested = try fixture.path(arena_state.allocator(), "sub/AGENTS.md");
+    const rules = "# Sub\nUse spaces.\nPrefer small modules.\nDocument every export.\nPolicy: old\n";
+    try writeTestFile(fixture.tmp.dir, "home/work/sub/AGENTS.md", rules);
+    const held = context_contract.HeldRule{ .path = nested, .stamp = RuleUpdateFixture.stamp(nested), .text = rules, .may_diff = false };
+
+    var unchanged = try fixture.select(alloc, &.{held});
+    defer unchanged.deinit(alloc);
+    try std.testing.expectEqual(@as(?[]u8, null), unchanged.content);
+
+    try writeTestFile(fixture.tmp.dir, "home/work/sub/AGENTS.md", "# Sub\nUse spaces.\nPrefer small modules.\nDocument every export.\nPolicy: the new value\n");
+    var updates = try fixture.select(alloc, &.{held});
+    defer updates.deinit(alloc);
+    const content = updates.content.?;
+    try std.testing.expect(std.mem.find(u8, content, "<scoped-rules from=\"sub/AGENTS.md\" scope=\"sub\">") != null);
+    try std.testing.expect(std.mem.find(u8, content, replaced_rules_preface) != null);
+    try std.testing.expect(std.mem.find(u8, content, "Prefer small modules.") != null);
+    try std.testing.expect(std.mem.find(u8, content, "@@ line") == null);
+    try std.testing.expectEqual(@as(usize, 1), updates.note_sources.len);
 }
 
 test "rule updates send nothing for an unchanged file and record a file known only by its stamp" {

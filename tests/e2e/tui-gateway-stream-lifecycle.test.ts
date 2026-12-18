@@ -9874,9 +9874,14 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const updated = lastUser(prompts[2]!);
       expect(updated).toContain(`<project-rules-update from=\\"AGENTS.md\\">`);
       expect(updated).toContain(`+${rootEdit}`);
-      expect(updated).toContain(`<project-rules-update from=\\"sub/AGENTS.md\\">`);
-      expect(updated).toContain(`+${subEdit}`);
       expect(updated).not.toContain("Use tabs.");
+      // The instructions do not carry the folder file, so its change goes
+      // whole: a summary can remove the note that held its first copy.
+      expect(updated).toContain(`<scoped-rules from=\\"sub/AGENTS.md\\" scope=\\"sub\\">`);
+      expect(updated).toContain("The rules below replace the earlier copy from the same file.");
+      expect(updated).toContain("Prefer small modules.");
+      expect(updated).toContain(subEdit);
+      expect(updated).not.toContain(`project-rules-update from=\\"sub/AGENTS.md\\"`);
       expect(lastUser(prompts[3]!)).not.toContain("project-rules");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 

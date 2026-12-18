@@ -13,6 +13,9 @@ pub const Held = struct {
     stamp: u64,
     /// The text fx sent, or null when fx knows the stamp but not the text.
     text: ?[]const u8,
+    /// Whether a change may go as its changed lines. False sends a changed
+    /// file whole.
+    may_diff: bool = true,
 };
 
 /// What to do once the file's current stamp is known.
@@ -46,6 +49,7 @@ pub const Note = union(enum) {
 pub fn planAfterRead(arena: Allocator, held: Held, current_stamp: u64, text: []const u8) Allocator.Error!Note {
     const old = held.text orelse return if (current_stamp == held.stamp) .none else .whole;
     if (std.mem.eql(u8, old, text)) return .none;
+    if (!held.may_diff) return .whole;
     const diff = try lineDiff(arena, old, text);
     // A diff as long as the file reads worse than the file.
     return if (diff.len * 2 < text.len) .{ .diff = diff } else .whole;
@@ -136,6 +140,17 @@ test "planAfterRead sends the whole file when the diff is not smaller than half 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try std.testing.expectEqual(Note.whole, try planAfterRead(arena, .{ .stamp = 1, .text = "a\nb\n" }, 2, "x\ny\n"));
+}
+
+test "planAfterRead sends a copy that may not diff whole when it changed, and nothing when it did not" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const old = "# Rules\nLine one.\nLine two.\nLine three.\nLine four.\nPolicy: old\n";
+    const held: Held = .{ .stamp = 1, .text = old, .may_diff = false };
+    try std.testing.expectEqual(Note.whole, try planAfterRead(arena, held, 2, "# Rules\nLine one.\nLine two.\nLine three.\nLine four.\nPolicy: new\n"));
+    try std.testing.expectEqual(Note.none, try planAfterRead(arena, held, 2, old));
+    try std.testing.expectEqual(Check.keep, check(held, 1));
 }
 
 test "planAfterRead without held text records an unchanged file and sends a changed one whole" {

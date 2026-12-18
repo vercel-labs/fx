@@ -776,6 +776,9 @@ pub const FakeAgentRuntimeDeps = struct {
     background_event_log_path: ?[]u8 = null,
     history_turns: std.ArrayList(HistoryTurn) = .empty,
     compaction_prefixes: std.ArrayList(?HistoryTurn) = .empty,
+    /// The conversation a compaction commit drops the turns of, as every
+    /// real host's commit does (`SessionRuntime.commitCompactedHistory`).
+    compaction_agent: ?*runtime_agent.Agent = null,
     interrupted_history_count: usize = 0,
     interrupted_event_count: usize = 0,
     interrupted_tool_name: ?[]u8 = null,
@@ -2438,6 +2441,7 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.compaction_prefixes.ensureUnusedCapacity(self.alloc, 1);
         try propagateHistory(raw, .{ .compacted_summary = summary });
         self.compaction_prefixes.appendAssumeCapacity(owned);
+        if (self.compaction_agent) |agent| agent.dropHistory(self.alloc);
     }
 
     fn propagateHistory(raw: *anyopaque, turn: HistoryTurn) !void {

@@ -202,6 +202,9 @@ pub const Request = struct {
     /// The effort the conversation's requests named, for a model that takes
     /// effort changes as messages. A provider block keeps it (D106).
     reasoning_anchor: ?[]const u8 = null,
+    /// The project rules of the instructions the conversation sends. A
+    /// provider block keeps them, so a resume after it sends them too (D93).
+    sent_rules: ?types.SavedSentRules = null,
     /// Compacts every turn into fx's own summary, whatever the size, and asks
     /// for no provider block: the repair of a session saved with raw turns
     /// after fx's summary whose reasoning a provider binds
@@ -497,6 +500,7 @@ fn compactWithProvider(
         .kept_turns = chosen.retained_history.len,
         .runtime_context = request.runtime_context,
         .reasoning_anchor = request.reasoning_anchor,
+        .sent_rules = request.sent_rules,
     };
     payload.toolbox_menu = request.toolbox_menu;
     trace.info(trace_ctx, .provider_completed, "model={s} path=provider_block text_bytes={d} parts_bytes={d} turns={d} tools={d}", .{ caller.model, block.text.len, block.parts_json.len, exact.compacted.turn_count, exact.compacted.tool_count });

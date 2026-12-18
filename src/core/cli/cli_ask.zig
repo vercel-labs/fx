@@ -393,7 +393,7 @@ fn runAskChild(
         .custom_tool_guidance = child_projection.custom_guidance,
         .context_registry = ctx.deps.context_registry,
         .context_enabled = ctx.context_enabled,
-        .project_context = ctx.modelVisibleProjectContext(),
+        .context_snapshot = if (ctx.context_enabled) ctx.context_snapshot else .{},
         .lifecycle_view = ctx.lifecycle_view,
         .workspace_capture = if (ctx.workspaceCaptureContext()) |context| .{ .home = context.home, .path = context.path } else null,
         .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
