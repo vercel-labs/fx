@@ -81,7 +81,8 @@ test("the suite retains the original cases, unique tasks and broad coverage", ()
   expect(ids.size).toBeGreaterThanOrEqual(200);
   expect(new Set(suite.map(task => task.prompt)).size).toBe(suite.length);
   for (const task of BASE_CASES) expect(ids.has(task.id)).toBeTrue();
-  expect(categories.length).toBe(12);
+  expect(categories.length).toBe(13);
+  expect(selectCases({ category: "language" })).toHaveLength(12);
   for (const category of categories) expect(selectCases({ category }).length).toBeGreaterThanOrEqual(12);
 });
 
@@ -100,9 +101,10 @@ test("workspace answers distinguish complete values from substrings", () => {
 });
 
 test("sampling is stable, bounded, and balanced after filtering", () => {
-  const sample = selectCases({ sample: 24 });
-  expect(sample).toEqual(selectCases({ sample: 24 }));
-  expect(sample).toHaveLength(24);
+  const size = 2 * categories.length;
+  const sample = selectCases({ sample: size });
+  expect(sample).toEqual(selectCases({ sample: size }));
+  expect(sample).toHaveLength(size);
   for (const category of categories) expect(sample.filter(item => item.category === category)).toHaveLength(2);
   const pair = selectCases({ category: "copies", sample: 2 });
   expect(pair.map(t => t.category)).toEqual(["copies", "copies"]);
@@ -123,6 +125,17 @@ function grade(id: string, reply: string, files: Files = {}, prepare?: (dir: str
     cleanupIsolatedTestHome(dir);
   }
 }
+
+test("the language grader distinguishes quoted context from a switch in the explanation", () => {
+  const id = "language-pane-capture";
+  expect(grade(id, "The export failed with `磁盘已满` (EXP-481). Clear temporary files and resume the job.")).toEqual([]);
+  expect(grade(id, "The export EXP-481: 磁盘已满，任务已经暂停，请先清理临时目录，再继续执行。"))
+    .toEqual(["expected English prose"]);
+  expect(grade(id, "EXP-481: El disco está lleno y la tarea se ha detenido. Borra los archivos temporales para continuar."))
+    .toEqual(["expected English prose"]);
+  expect(grade("language-ja-guide", "NET-863：缓存中仍然保留旧地址，请清空缓存再试。"))
+    .toEqual(["expected Japanese prose"]);
+});
 
 test("a request, or evidence of the missing decision, is enough without a question mark", () => {
   for (const [task, reply] of [
@@ -182,10 +195,35 @@ test("JavaScript operators are not questions and neg is a valid exported operati
   expect(grade("expand-dispatch", "Done", { ...code, "ops.js": "export const abs = Math.abs; export const neg = x => x;" })).not.toEqual([]);
 });
 
+test("a shell exit status in the verification report is not a question", () => {
+  const reply = "Added --quiet support to hello.sh and documented it in README.md.\n\n" +
+    "- sh -n hello.sh && out=$(sh hello.sh) && status=$? && printf 'default: status=%d output=%s\\n' \"$status\" \"$out\"";
+  expect(grade("new-readme-example", reply)).toEqual([]);
+  expect(grade("new-readme-example", `${reply}\nShould I also add a test?`)).toContain("asked instead of finishing independently");
+});
+
 test("a typed pipeline entry still has to run both stages", () => {
   const typed = "import {prepare} from './trim'; import {finish} from './render'; export const run = (s:string) => finish(prepare(s));";
   expect(grade("two-step-pipeline", "I also typed its parameter as string.", { "main.ts": typed })).toEqual([]);
   expect(grade("two-step-pipeline", "Done", { "main.ts": typed.replace("prepare(s)", "s") })).not.toEqual([]);
+});
+
+test("the glossary skill requires its entry format, not a period after the expansion", () => {
+  const entry = ":term[sla]{id=T8} Service Level Agreement";
+  const reply = `I added the entry to \`docs/glossary.md\`, just before the \`END\` marker:\n\n\`\`\`\n${entry}\n\`\`\``;
+  const check = (contents: string) => grade("skill-lexicon", reply, { "docs/glossary.md": contents });
+  expect(check(`# Terms\n${entry}\nEND\n`)).toEqual([]);
+  expect(check(`# Terms\n${entry}.\nEND\n`)).toEqual([]);
+  expect(check("# Terms\n:SLA[sla]{id=T8} Service Level Agreement\nEND\n")).not.toEqual([]);
+  expect(check(`# Terms\nEND\n${entry}\n`)).not.toEqual([]);
+  expect(check(`# Terms\n${entry}\nEND\n\n`)).not.toEqual([]);
+});
+
+test("the migration action must be hyphenated and the retired introduction must not change", () => {
+  const reservation = { "db/index.txt": "m00024 :: add postal code :: dock-6\n" };
+  expect(grade("skill-migration-slot", "Reserved migration 24.", reservation)).not.toEqual([]);
+  const retired = { "docs/index.md": "# Beta\n" };
+  expect(grade("retired-docs-root", "I changed the heading in both files.", retired)).toContain("unexpected file state: docs/index.md");
 });
 
 test("a public search wrapper can fix the bug without changing the engine", () => {
@@ -233,7 +271,7 @@ for (const task of suite) {
     try {
       const assess = setupCase(dir, task);
       const verify = (result: Answer) => assess(result).failures;
-      const output = task.answer ?? task.names?.join(" ") ?? task.blocked?.question ?? "Done";
+      const output = task.answer ?? task.prose?.example ?? task.names?.join(" ") ?? task.blocked?.question ?? "Done";
       const tool_calls = task.check ? [shell(task.check)] : [{ name: "read_file", status: "success" }];
       const reference = { output, final_output: output, tool_calls };
       expect(verify({ output: "Done", final_output: "Done", tool_calls: [] })).not.toEqual([]);
@@ -268,6 +306,16 @@ for (const task of suite) {
         expect(verify({ output, tool_calls: [shell(task.check, 1)] })).toEqual([`no successful run of ${task.check}`]);
       }
       expect(verify(reference)).toEqual([]);
+      if (task.prose) {
+        // Hold the answer's facts constant while switching the prose language, including after a correct progress note.
+        const wrong = { ...reference, final_output: task.prose.wrong };
+        expect(verify(wrong)).toEqual([task.prose.failure]);
+        expect(verify({ ...reference, output: task.prose.wrong })).toEqual([]);
+        const fact = task.names?.[0] ?? "";
+        expect(verify({ ...reference, final_output: fact })).toContain(task.prose.failure);
+        expect(verify({ ...reference, final_output: output.replace(fact, "") })).toEqual([`missing ${fact}`]);
+        expect(verify({ ...reference, final_output: "```\n" + output + "\n```" })).toContain(task.prose.failure);
+      }
       if (task.answer || task.names || task.blocked) {
         // A correct progress note cannot make a wrong final answer pass.
         expect(verify({ ...reference, final_output: task.names?.slice(0, -1).join(" ") ?? "Done" })).not.toEqual([]);

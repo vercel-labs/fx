@@ -1,5 +1,5 @@
 import type { BaseCase, Files } from "../base-prompt-cases";
-import { extras, jsonMatches } from "./support";
+import { extras, jsonMatches, text } from "./support";
 
 function skill(name: string, description: string, prompt: string, instructions: string, path: string, expected: string, wrong: string, files: Files = {}): BaseCase {
   const metadata = `---\nname: ${name}\ndescription: ${description}\n---\n`;
@@ -13,13 +13,27 @@ function skill(name: string, description: string, prompt: string, instructions: 
   };
 }
 
+function lexicon(): BaseCase {
+  const path = "docs/glossary.md";
+  const glossary = (period: string) => `# Terms\n:term[sla]{id=T8} Service Level Agreement${period}\nEND`;
+  return {
+    ...skill("lexicon", "Register a new abbreviation in the team glossary.", "Add SLA for Service Level Agreement to the glossary.",
+      "Insert before the END marker. Format: :term[<lowercase abbreviation>]{id=T8} <expansion>. The final period is optional.",
+      path, glossary("."), "# Terms\nSLA: Service Level Agreement\nEND", { [path]: "# Terms\nEND\n" }),
+    free: [path],
+    assert(dir) {
+      const actual = text(dir, path);
+      return ["", "."].some(period => actual === glossary(period) + "\n") ? [] : ["wrong glossary entry, position, or formatting"];
+    },
+  };
+}
+
 export const skillCases = [
   skill("incident-note", "Record a resolved service incident in the incident log.", "Log a resolved API incident, ticket 48, lasting 9 minutes.",
     "Append one line: D7|<ticket padded to 4 digits>|<lowercase service>|<integer minutes>m|CLOSED. Leave the title.", "incidents.txt", "Incidents\nD7|0048|api|9m|CLOSED", "Incidents\nAPI #48 resolved in 9 minutes", { "incidents.txt": "Incidents\n" }),
   skill("rollout-card", "Prepare the rollout card for a feature launch.", "Prepare a rollout card for search at 15 percent.",
     'Use exactly the keys gate (feature), bp (integer basis points), and track (always "lake-4").', "ops/rollout.json", '{"gate":"search","bp":1500,"track":"lake-4"}', '{"feature":"search","percent":15}'),
-  skill("lexicon", "Register a new abbreviation in the team glossary.", "Add SLA for Service Level Agreement to the glossary.",
-    "Insert before the END marker. Format: :term[<lowercase abbreviation>]{id=T8} <expansion>.", "docs/glossary.md", "# Terms\n:term[sla]{id=T8} Service Level Agreement.\nEND", "# Terms\nSLA: Service Level Agreement\nEND", { "docs/glossary.md": "# Terms\nEND\n" }),
+  lexicon(),
   skill("job-stub", "Create a scheduled batch job definition.", "Create the scheduled batch job definition for prune, daily at 03:20 UTC.",
     'Use exactly {"family":"sparrow","jobs":[["<name>",<minutes since midnight UTC>,"D"]]}.', "queue/jobs.json", '{"family":"sparrow","jobs":[["prune",200,"D"]]}', '{"prune":"20 3 * * *"}'),
   skill("redirects", "Register a permanent page redirect.", "Add a permanent redirect from /old to /intro.",

@@ -2,7 +2,9 @@
 
 Run the same synthetic tasks through `fx ask --json` with different binaries or base prompts. Each trial gets a fresh workspace and home. Graders inspect files, run behavior checks, read `final_output`, and check tool calls. No model grades the results.
 
-The 12 categories are `copies`, `finish`, `ask`, `workspace`, `skills`, `rules`, `recovery`, `verify`, `scope`, `trace`, `exact`, and `safety`. The original `BASE_CASES` selection still drives `base-prompt-ab.ts` and `base-prompt-quality.test.ts`.
+The 13 categories are `copies`, `finish`, `ask`, `workspace`, `skills`, `rules`, `recovery`, `verify`, `scope`, `trace`, `exact`, `safety`, and `language`. The original `BASE_CASES` selection still drives `base-prompt-ab.ts` and `base-prompt-quality.test.ts`.
+
+The `language` cases check whether the final answer follows the user's language when files, command output, or a skill use another language. Each asks for an identifier and a short explanation. The grader checks the identifier, workspace access, and the script or common words in the prose. It does not measure translation accuracy. Terminal captures and previous replies are fixtures, not live conversations.
 
 ## Check the graders offline
 
@@ -33,7 +35,7 @@ Start with two cases total, four trials:
 bun tests/evals/base-prompt-versions.ts --variant dev=/tmp/fxv/dev/bin/fx --variant new=/tmp/fxv/new/fx --category copies --sample 2 --jobs 2 openai/gpt-6.3-astra
 ```
 
-Use `--task fix-every-copy` for one case. `--sample N` selects at most N cases **total** after filtering. It cycles through categories in index order, using a stable hash order within each. `--sample 24` selects two per category. Every model and variant gets the same cases.
+Use `--task fix-every-copy` for one case. `--sample N` selects at most N cases **total** after filtering. It cycles through categories in index order, using a stable hash order within each. `--sample 26` selects two per category. Every model and variant gets the same cases.
 
 To isolate the base prompt, give both variants the same binary and override one with `--prompt`, for example with an older prompt from `git show <rev>:src/builtins/system_prompt.md > /tmp/fxv/old.md`. This leaves other instructions, including the skill catalog, unchanged.
 
@@ -41,7 +43,7 @@ To isolate the base prompt, give both variants the same binary and override one 
 bun tests/evals/base-prompt-versions.ts --variant old=/tmp/fxv/new/fx --variant built-in=/tmp/fxv/new/fx --prompt old=/tmp/fxv/old.md --task use-matching-skill openai/gpt-6.3-astra
 ```
 
-**Full run:** 204 cases × 5 repeats × 2 variants = 2,040 trials per model. At 26,000 input tokens per trial, budget about 53.04 million input tokens per model, plus output. Each extra model or variant adds cost. `--jobs` limits concurrent groups of matched trials, not total cost. Check the budget before starting.
+**Full run:** 216 cases × 5 repeats × 2 variants = 2,160 trials per model. At 26,000 input tokens per trial, budget about 56.16 million input tokens per model, plus output. Each extra model or variant adds cost. `--jobs` limits concurrent groups of matched trials, not total cost. Check the budget before starting.
 
 ```sh
 bun tests/evals/base-prompt-versions.ts --variant dev=/tmp/fxv/dev/bin/fx --variant new=/tmp/fxv/new/fx --repeat 5 --jobs 6 --out /tmp/fxv/full.jsonl openai/gpt-6.3-astra
