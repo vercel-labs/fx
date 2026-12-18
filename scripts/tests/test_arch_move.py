@@ -800,8 +800,8 @@ MODULE_DOOR = '//! The front door.\n\npub const schema = @embedFile("spec/schema
 
 class NamedModuleMoveTest(unittest.TestCase):
     """A file moved into a folder that build.zig makes a module of its own
-    (scripts/named_modules.py) is reached from outside by the module's name
-    (FXC-5181): its importers write `@import("protocol").<name>`, the front
+    (scripts/named_modules.py) is reached from outside by the module's name:
+    its importers write `@import("protocol").<name>`, the front
     door exports it and runs its tests, and src/unit_test_files.zig drops it.
     The arch-v2 move rule takes exactly those lines."""
 

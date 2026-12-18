@@ -1800,7 +1800,7 @@ class TsanWorkflowTests(unittest.TestCase):
 
 class NamedModuleTestsTest(unittest.TestCase):
     """The files in a named module's folder (scripts/named_modules.py) run in
-    the module's own test build, never in fx's (FXC-5181): Zig takes a file
+    the module's own test build, never in fx's: Zig takes a file
     into one module only, so src/unit_test_files.zig must leave them out,
     and the outside proof must find each one reached from the door."""
 
@@ -1835,7 +1835,7 @@ class NamedModuleTestsTest(unittest.TestCase):
                 self.assertEqual(found, shards.outside_problems(shards.module_tests(src), src=src))
 
     def test_a_module_file_the_doors_test_block_does_not_import_fails_check(self) -> None:
-        # From test-review-1 of #6991: an export alone reaches the file, but
+        # An export alone reaches the file, but
         # the module's test build then runs none of its tests.
         missing = "src/protocol/codec.zig has named tests, but the `test {` block of src/protocol/protocol.zig does not import it"
         for door, found in (
