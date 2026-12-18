@@ -1140,11 +1140,16 @@ pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) 
     const drop = try alloc.alloc(bool, base.len);
     defer alloc.free(drop);
     @memset(drop, false);
+    // Marks pair within a paragraph, so bold can span a single line break.
+    var paragraph_start: usize = 0;
     var line_start: usize = 0;
     var lines = std.mem.splitScalar(u8, base, '\n');
     while (lines.next()) |line| : (line_start += line.len + 1) {
-        markMarkdownPairs(line, drop[line_start..][0..line.len]);
+        if (std.mem.trim(u8, line, " \t\r").len != 0) continue;
+        markMarkdownPairs(base[paragraph_start..line_start], drop[paragraph_start..line_start]);
+        paragraph_start = @min(base.len, line_start + line.len + 1);
     }
+    markMarkdownPairs(base[paragraph_start..], drop[paragraph_start..]);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -1162,88 +1167,119 @@ pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) 
     return out.toOwnedSlice();
 }
 
-/// Marks in `drop` the backtick runs that open and close a code span on this
-/// line, and the star runs that open and close emphasis outside code spans.
-fn markMarkdownPairs(line: []const u8, drop: []bool) void {
+/// The longest backtick run that can open a code span; longer runs stay text.
+const max_code_span_backticks = 255;
+/// How many unclosed emphasis runs one paragraph tracks; past this the oldest
+/// is given up and stays text.
+const max_open_emphasis_runs = 16;
+
+/// Marks in `drop` the backtick runs that open and close a code span in this
+/// paragraph, and the star runs that open and close emphasis outside them.
+fn markMarkdownPairs(text: []const u8, drop: []bool) void {
     var openers: EmphasisOpeners = .{};
+    // For each run length, the position from which no closing run is left,
+    // so an unclosed run never scans the rest of the text twice.
+    var no_closer_from: [max_code_span_backticks + 1]usize = @splat(std.math.maxInt(usize));
     var segment_start: usize = 0;
     var i: usize = 0;
-    while (i < line.len) {
-        if (line[i] != '`') {
+    while (i < text.len) {
+        if (text[i] != '`') {
             i += 1;
             continue;
         }
-        const run = runLength(line, i, '`');
-        const close = findBacktickRun(line, i + run, run) orelse {
+        const run = runLength(text, i, '`');
+        if (run > max_code_span_backticks or i >= no_closer_from[run]) {
+            i += run;
+            continue;
+        }
+        const close = findBacktickRun(text, i + run, run) orelse {
+            no_closer_from[run] = i;
             i += run;
             continue;
         };
-        markEmphasisPairs(line, segment_start, i, drop, &openers);
+        markEmphasisPairs(text, segment_start, i, drop, &openers);
         @memset(drop[i..][0..run], true);
         @memset(drop[close..][0..run], true);
         i = close + run;
         segment_start = i;
     }
-    markEmphasisPairs(line, segment_start, line.len, drop, &openers);
+    markEmphasisPairs(text, segment_start, text.len, drop, &openers);
 }
 
-fn runLength(line: []const u8, at: usize, byte: u8) usize {
+fn runLength(text: []const u8, at: usize, byte: u8) usize {
     var end = at;
-    while (end < line.len and line[end] == byte) end += 1;
+    while (end < text.len and text[end] == byte) end += 1;
     return end - at;
 }
 
 /// The start of the next run of exactly `len` backticks at or after `from`.
-fn findBacktickRun(line: []const u8, from: usize, len: usize) ?usize {
+fn findBacktickRun(text: []const u8, from: usize, len: usize) ?usize {
     var i = from;
-    while (i < line.len) {
-        if (line[i] != '`') {
+    while (i < text.len) {
+        if (text[i] != '`') {
             i += 1;
             continue;
         }
-        const run = runLength(line, i, '`');
+        const run = runLength(text, i, '`');
         if (run == len) return i;
         i += run;
     }
     return null;
 }
 
-/// Pairs star runs in `line[from..to]` by CommonMark's flanking rules: a run
-/// opens when text follows it and closes when text comes before it. A run with
-/// spaces on both sides, or one with no partner, is literal text. `openers`
-/// carries open runs across code spans, so `**`x`**` pairs.
-fn markEmphasisPairs(line: []const u8, from: usize, to: usize, drop: []bool, openers: *EmphasisOpeners) void {
+const EmphasisRun = struct { at: usize, len: usize };
+
+const EmphasisOpeners = struct {
+    items: [max_open_emphasis_runs]EmphasisRun = undefined,
+    count: usize = 0,
+
+    fn push(self: *EmphasisOpeners, run: EmphasisRun) void {
+        if (self.count == self.items.len) {
+            std.mem.copyForwards(EmphasisRun, self.items[0 .. self.items.len - 1], self.items[1..]);
+            self.count -= 1;
+        }
+        self.items[self.count] = run;
+        self.count += 1;
+    }
+};
+
+/// Pairs star runs in `text[from..to]` by CommonMark's flanking rules: a run
+/// opens when text follows it and closes when text comes before it. A closer
+/// uses as many stars as the nearest opener has, so `**a***b*` pairs fully. A
+/// run with spaces on both sides, or one with no partner, is literal text.
+/// `openers` carries open runs across code spans, so `**`x`**` pairs.
+fn markEmphasisPairs(text: []const u8, from: usize, to: usize, drop: []bool, openers: *EmphasisOpeners) void {
     var i = from;
     while (i < to) {
-        if (line[i] != '*') {
+        if (text[i] != '*') {
             i += 1;
             continue;
         }
-        const len = @min(runLength(line, i, '*'), to - i);
-        const before: u8 = if (i == 0) ' ' else line[i - 1];
-        const after: u8 = if (i + len >= line.len) ' ' else line[i + len];
+        const len = @min(runLength(text, i, '*'), to - i);
+        const before: u8 = if (i == 0) ' ' else text[i - 1];
+        const after: u8 = if (i + len >= text.len) ' ' else text[i + len];
         const opens = !isMarkdownSpace(after) and (!isMarkdownPunct(after) or isMarkdownSpace(before) or isMarkdownPunct(before));
         const closes = !isMarkdownSpace(before) and (!isMarkdownPunct(before) or isMarkdownSpace(after) or isMarkdownPunct(after));
-        if (closes and openers.count > 0) {
-            openers.count -= 1;
-            const opener = openers.items[openers.count];
-            @memset(drop[opener.at..][0..opener.len], true);
-            @memset(drop[i..][0..len], true);
-        } else if (opens and openers.count < openers.items.len) {
-            openers.items[openers.count] = .{ .at = i, .len = len };
-            openers.count += 1;
+        var rest: EmphasisRun = .{ .at = i, .len = len };
+        if (closes) {
+            while (rest.len > 0 and openers.count > 0) {
+                const top = &openers.items[openers.count - 1];
+                const used = @min(top.len, rest.len);
+                @memset(drop[top.at + top.len - used ..][0..used], true);
+                @memset(drop[rest.at..][0..used], true);
+                top.len -= used;
+                if (top.len == 0) openers.count -= 1;
+                rest.at += used;
+                rest.len -= used;
+            }
         }
+        if (rest.len > 0 and opens) openers.push(rest);
         i += len;
     }
 }
 
-const EmphasisOpeners = struct {
-    items: [16]struct { at: usize, len: usize } = undefined,
-    count: usize = 0,
-};
-
 fn isMarkdownSpace(byte: u8) bool {
-    return byte == ' ' or byte == '\t' or byte == '\r';
+    return byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n';
 }
 
 fn isMarkdownPunct(byte: u8) bool {
@@ -2891,11 +2927,37 @@ test "normalizeAssistantTextForDisplay keeps stars and backticks that are not Ma
         .{ "One ` stays", "One ` stays" },
         .{ "**Note:** keep `a*b*c` as is", "Note: keep a*b*c as is" },
         .{ "Hello *", "Hello *" },
+        .{ "**Step 1:\nDo it**", "Step 1:\nDo it" },
+        .{ "**a***b*", "ab" },
+        .{ "*one*\n\n*two*", "one\n\ntwo" },
+        .{ "**open\n\nclose**", "**open\n\nclose**" },
     }) |case| {
         const normalized = try normalizeAssistantTextForDisplay(alloc, case[0]);
         defer alloc.free(normalized);
         try std.testing.expectEqualStrings(case[1], normalized);
     }
+}
+
+test "normalizeAssistantTextForDisplay pairs every run in a long paragraph and keeps unclosed backticks" {
+    const alloc = std.testing.allocator;
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(alloc);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    for (0..1000) |_| {
+        try input.appendSlice(alloc, "*x* ");
+        try expected.appendSlice(alloc, "x ");
+    }
+    // Unclosed runs of many lengths: each stays text.
+    for (1..40) |len| {
+        for (0..len) |_| try input.append(alloc, '`');
+        try input.append(alloc, 'y');
+        for (0..len) |_| try expected.append(alloc, '`');
+        try expected.append(alloc, 'y');
+    }
+    const normalized = try normalizeAssistantTextForDisplay(alloc, input.items);
+    defer alloc.free(normalized);
+    try std.testing.expectEqualStrings(expected.items, normalized);
 }
 
 test "normalizeAssistantTextForDisplay returns OutOfMemory on allocation failure" {
