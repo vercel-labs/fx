@@ -244,7 +244,7 @@ pub const SignIns = struct {
 /// API key, never both. A sign-in past its refresh deadline is unavailable
 /// until a message renews it. Reads files and the secret store, so call it
 /// off the input path. Caller owns the result.
-pub fn readSignIns(
+fn readSignIns(
     alloc: Allocator,
     secret_store: host_api.SecretStore,
     active: ?credentials.Credential,

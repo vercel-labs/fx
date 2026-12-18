@@ -10,7 +10,7 @@ const secret = @import("../../auth/secret.zig");
 const gateway_client = @import("../../../gateway/client.zig");
 const credentials = @import("credentials.zig");
 
-pub const default_origin = "https://api.vercel.com";
+const default_origin = "https://api.vercel.com";
 /// The variable the caller reads for the override (spec 3.10, registered in R5.1).
 pub const override_env = "FX_TEST_VERCEL_API_URL";
 /// The token every request carries while the test override is honored (spec 3.10).

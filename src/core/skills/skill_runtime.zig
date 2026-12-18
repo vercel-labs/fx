@@ -20,9 +20,9 @@ const mods = if (mods_included) @import("../mods/mods.zig") else struct {};
 /// The pins one loader holds (`mods/mod_pins.zig`). Empty in libfx and stable builds, which have no mods.
 pub const ModPinsSet = if (!mods_included) struct {} else mods.ModPins;
 /// One mod's skill folder: a pinned version's `skills/`, named after the mod.
-pub const ModSkillRoot = if (!mods_included) struct { mod_name: []const u8, path: []const u8 } else mods.ModRoot;
+const ModSkillRoot = if (!mods_included) struct { mod_name: []const u8, path: []const u8 } else mods.ModRoot;
 /// The mod roots of one pin set, owned by the caller.
-pub const ModSkillRoots = if (!mods_included) struct {
+const ModSkillRoots = if (!mods_included) struct {
     items: []const ModSkillRoot = &.{},
 
     pub fn deinit(self: *ModSkillRoots, alloc: Allocator) void {
@@ -40,7 +40,7 @@ const catalog_notice_name_count: usize = 8;
 const diagnostic_notice_item_count: usize = 4;
 const diagnostic_path_max_bytes: usize = 4 * 1024;
 
-pub const skill_menu_max_visible_rows: u16 = 4;
+const skill_menu_max_visible_rows: u16 = 4;
 
 pub const Skill = skill_contract.Skill;
 
@@ -131,7 +131,7 @@ fn unsafeResourceError(dir: std.Io.Dir, name: []const u8) error{ IsDir, SymLinkL
     };
 }
 
-pub const SkillCandidateOpenResult = union(enum) {
+const SkillCandidateOpenResult = union(enum) {
     current: OpenedSkillCandidate,
     missing,
     name_mismatch,
@@ -260,7 +260,7 @@ pub const SkillResolution = union(enum) {
     name_location_mismatch,
 };
 
-pub const SkillSummaryStyles = struct {
+const SkillSummaryStyles = struct {
     source_label_style: []const u8 = "",
     reset_style: []const u8 = "",
 };
@@ -273,7 +273,7 @@ pub const SkillMenuSourceFilter = enum {
     agents,
 };
 
-pub const skill_menu_source_filters = [_]SkillMenuSourceFilter{
+const skill_menu_source_filters = [_]SkillMenuSourceFilter{
     .all,
     .fx,
     .agents,
@@ -387,7 +387,7 @@ const CanonicalSkillPaths = struct {
 /// when the path has no parent. A mods folder that cannot be read is logged
 /// and skipped, so the other skills still load. The caller frees the set with
 /// `deinitModPins`.
-pub fn loadModPinsBeside(alloc: Allocator, skills_dir: []const u8) Allocator.Error!?ModPinsSet {
+fn loadModPinsBeside(alloc: Allocator, skills_dir: []const u8) Allocator.Error!?ModPinsSet {
     if (comptime !mods_included) return null;
     if (!experiments.on(.mods)) return null;
     const mods_dir = (try profile_paths.modsDirBesideSkills(alloc, skills_dir)) orelse return null;
@@ -540,7 +540,7 @@ pub fn loadVisibleSkills(
 /// Like `loadVisibleSkills`, plus one root per mod in `mod_roots`. Mod roots
 /// follow the managed root and come before the compatibility roots. The
 /// borrowed `mod_roots` are read only during the call.
-pub fn loadVisibleSkillsWithMods(
+fn loadVisibleSkillsWithMods(
     alloc: Allocator,
     workspace_root: ?[]const u8,
     home: ?[]const u8,
@@ -1330,7 +1330,7 @@ fn appendSkillDiagnostic(
     };
 }
 
-pub fn findSkillByName(skills: []const Skill, name: []const u8) ?Skill {
+fn findSkillByName(skills: []const Skill, name: []const u8) ?Skill {
     for (skills) |skill| {
         if (std.mem.eql(u8, skill.name, name)) return skill;
     }
@@ -1360,7 +1360,7 @@ pub fn isManagedInstallSkill(skill: Skill) bool {
     return skill.source == .global_fx;
 }
 
-pub fn skillGroupLabel(source: SkillSource) []const u8 {
+fn skillGroupLabel(source: SkillSource) []const u8 {
     return switch (source) {
         .global_fx => "Managed installs",
         .mod => "Mod skills",
@@ -1369,7 +1369,7 @@ pub fn skillGroupLabel(source: SkillSource) []const u8 {
     };
 }
 
-pub fn skillGroupRank(source: SkillSource) usize {
+fn skillGroupRank(source: SkillSource) usize {
     return switch (source) {
         .global_fx => 0,
         .workspace_fx => 1,
@@ -1429,7 +1429,7 @@ pub fn skillMenuFilterLabel(filter: SkillMenuSourceFilter) []const u8 {
     };
 }
 
-pub fn skillMenuFilterForSource(source: SkillSource) SkillMenuSourceFilter {
+fn skillMenuFilterForSource(source: SkillSource) SkillMenuSourceFilter {
     return switch (source) {
         .global_fx => .fx,
         .workspace_fx => .fx,
@@ -1438,7 +1438,7 @@ pub fn skillMenuFilterForSource(source: SkillSource) SkillMenuSourceFilter {
     };
 }
 
-pub fn skillSourceMatchesFilter(source: SkillSource, filter: SkillMenuSourceFilter) bool {
+fn skillSourceMatchesFilter(source: SkillSource, filter: SkillMenuSourceFilter) bool {
     return filter == .all or skillMenuFilterForSource(source) == filter;
 }
 
@@ -1469,11 +1469,11 @@ pub fn skillMenuActualIndexAtQuery(skills: []const Skill, filter: SkillMenuSourc
     return null;
 }
 
-pub fn skillMenuDisplayIndexForActual(skills: []const Skill, filter: SkillMenuSourceFilter, wanted_actual_index: usize) ?usize {
+fn skillMenuDisplayIndexForActual(skills: []const Skill, filter: SkillMenuSourceFilter, wanted_actual_index: usize) ?usize {
     return skillMenuDisplayIndexForActualQuery(skills, filter, "", wanted_actual_index);
 }
 
-pub fn skillMenuDisplayIndexForActualQuery(skills: []const Skill, filter: SkillMenuSourceFilter, query: []const u8, wanted_actual_index: usize) ?usize {
+fn skillMenuDisplayIndexForActualQuery(skills: []const Skill, filter: SkillMenuSourceFilter, query: []const u8, wanted_actual_index: usize) ?usize {
     var it = SkillMenuView.init(skills, filter, query);
     while (it.next()) |entry| {
         if (entry.actual_index == wanted_actual_index) return entry.display_index;
@@ -1481,7 +1481,7 @@ pub fn skillMenuDisplayIndexForActualQuery(skills: []const Skill, filter: SkillM
     return null;
 }
 
-pub fn skillMenuSkillAt(skills: []const Skill, filter: SkillMenuSourceFilter, display_index: usize) ?Skill {
+fn skillMenuSkillAt(skills: []const Skill, filter: SkillMenuSourceFilter, display_index: usize) ?Skill {
     return skillMenuSkillAtQuery(skills, filter, "", display_index);
 }
 
@@ -1648,7 +1648,7 @@ const SkillMenuView = struct {
     }
 };
 
-pub const SkillNameCompletion = struct {
+const SkillNameCompletion = struct {
     skill: Skill,
     suffix: []const u8,
 };
@@ -1694,11 +1694,6 @@ pub const SkillMenu = struct {
         self.target = target;
         self.selected_index = 0;
         self.window_start = 0;
-    }
-
-    pub fn openFocused(self: *SkillMenu, items: []const Skill, text: []const u8, filter: SkillMenuSourceFilter, index: usize) void {
-        self.beginOpenFocused(filter, index);
-        self.clamp(items, text);
     }
 
     fn beginOpenFocused(self: *SkillMenu, filter: SkillMenuSourceFilter, index: usize) void {
@@ -1832,7 +1827,7 @@ fn freeRootFingerprints(alloc: Allocator, roots: []RootFingerprint) void {
     if (roots.len > 0) alloc.free(roots);
 }
 
-pub const LoadedCatalog = struct {
+const LoadedCatalog = struct {
     dir: []u8 = &.{},
     skills: []Skill = &.{},
     skill_backing: ?[]u8 = null,
@@ -2169,7 +2164,7 @@ pub const RefreshCompletion = enum {
     failed,
 };
 
-pub const RefreshAction = union(enum) {
+const RefreshAction = union(enum) {
     list,
     show: []u8,
     notice: []u8,
@@ -2186,7 +2181,7 @@ pub const RefreshAction = union(enum) {
     }
 };
 
-pub const ReadyRefreshAction = struct {
+const ReadyRefreshAction = struct {
     action: RefreshAction,
     succeeded: bool,
 
@@ -3397,12 +3392,12 @@ fn attachCatalogDiagnostics(
     return result;
 }
 
-pub const ExplicitSelection = union(enum) {
+const ExplicitSelection = union(enum) {
     skill: usize,
     ambiguous: []const u8,
 };
 
-pub fn matchExplicitSkillIndices(alloc: Allocator, prompt: []const u8, skills: []const Skill) ![]usize {
+fn matchExplicitSkillIndices(alloc: Allocator, prompt: []const u8, skills: []const Skill) ![]usize {
     const selections = try collectExplicitSkillSelections(alloc, prompt, skills);
     defer alloc.free(selections);
     var indices: std.ArrayList(usize) = .empty;
@@ -3683,11 +3678,11 @@ fn normalizeReferenceText(alloc: Allocator, text: []const u8) ![]u8 {
     return try out.toOwnedSlice(alloc);
 }
 
-pub fn listSkillsSummary(alloc: Allocator, skills: []const Skill) ![]u8 {
+fn listSkillsSummary(alloc: Allocator, skills: []const Skill) ![]u8 {
     return listSkillsSummaryStyled(alloc, skills, .{});
 }
 
-pub fn listSkillsSummaryStyled(alloc: Allocator, skills: []const Skill, styles: SkillSummaryStyles) ![]u8 {
+fn listSkillsSummaryStyled(alloc: Allocator, skills: []const Skill, styles: SkillSummaryStyles) ![]u8 {
     if (skills.len == 0) {
         return alloc.dupe(u8, "No skills available.\n");
     }
@@ -3893,7 +3888,7 @@ fn renderSkillPrompt(
     if (skills.len == 0) return .{ .text = try alloc.dupe(u8, "") };
     const budget = SkillPromptBudget.resolve(limits.skill_catalog_bytes, context_window);
     const header =
-        "Skills provide task instructions.\n" ++
+        "Skills provide task instructions. Use named skills and skills that clearly match the task before you start.\n" ++
         "Read selected skills completely, including required references. Descriptions may be shortened; metadata is not loaded instructions.\n" ++
         "<available_skills>\n";
     const footer = "</available_skills>\n";
@@ -4115,7 +4110,7 @@ pub fn writeDescriptionsShortened(w: *std.Io.Writer, count: usize, limits: conte
     });
 }
 
-pub const LimitedDescription = struct {
+const LimitedDescription = struct {
     /// Owned by the caller.
     text: []u8,
     /// True when the limit cut the description.
@@ -5703,7 +5698,7 @@ fn waitForAdoptedRefreshForTest(
     }
 }
 
-test "FXC-2612: a FIFO skill resource fails at once, and regular resources still open" {
+test "a FIFO skill resource fails at once, and regular resources still open" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6263,6 +6258,18 @@ test "buildSkillsSystemPromptSection includes all visible skills without active 
     try std.testing.expect(std.mem.find(u8, result.text, "- review: review help") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "Explicitly referenced skills") == null);
     try std.testing.expect(std.mem.find(u8, result.text, "Run deploy steps") == null);
+}
+
+test "skill catalog header tells the model to use matching skills, not only named ones" {
+    const alloc = std.testing.allocator;
+    const skills = [_]Skill{
+        .{ .name = "changelog", .description = "changelog entry format", .path = "/tmp/changelog", .source = .workspace_fx },
+    };
+    var result = try buildSkillsSystemPromptSectionWithLimits(alloc, &skills, .{});
+    defer result.deinit(alloc);
+    try std.testing.expect(std.mem.startsWith(u8, result.text, "Skills provide task instructions."));
+    try std.testing.expect(std.mem.find(u8, result.text, "Use named skills and skills that clearly match the task before you start.\n") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "Read selected skills completely, including required references.") != null);
 }
 
 test "skill catalog uses model capacity and preserves explicit byte overrides" {

@@ -279,7 +279,7 @@ pub const Defaults = struct {
     conversation_language: session.ConversationLanguage,
 };
 
-pub const ChildRunner = struct {
+const ChildRunner = struct {
     context: ?*anyopaque = null,
     /// Where the host runs each child turn on a child agent of its own:
     /// binds the run's turn to that agent's worker before it starts.
@@ -449,7 +449,7 @@ pub const ApprovalCheck = struct {
 /// Checks an unanswered subagent approval request against the host's
 /// permission path (`agent` is the child's name or id for the card).
 /// Null means allowed; otherwise the denial reason, owned by `arena`.
-pub const UnansweredApprovalCheck = struct {
+const UnansweredApprovalCheck = struct {
     context: *anyopaque,
     check_fn: *const fn (*anyopaque, Allocator, []const u8, types.ToolCall) anyerror!?[]const u8,
 };
@@ -498,7 +498,7 @@ pub const ExecuteOptions = struct {
     model_override_resolver: ?ModelOverrideResolver = null,
 };
 
-pub const ManagedExecutionResult = struct {
+const ManagedExecutionResult = struct {
     pending: bool = false,
     success: bool,
     body: []u8,
@@ -3489,11 +3489,12 @@ pub const Runtime = struct {
                 try a.print("Refused {s}'s request: {s}. fx cannot check it against your permissions here.", .{ agent, label });
             return self.encodeManaged(alloc, .{ .ok = true, .result = text });
         }
-        const resolution = self.approvals.resolve(
+        const resolution = self.approvals.resolveWithReason(
             pending.request_id,
             pending.child_id,
             decision,
             feedback,
+            if (decision == .deny) .parent_denied else null,
             io_mod.milliTimestamp(),
         ) catch |err| switch (err) {
             // The request ended before this answer: the child already stopped
@@ -6605,7 +6606,7 @@ fn fullQueueCode(arena: Allocator, steerable: bool) ![]const u8 {
     return code;
 }
 
-test "FXC-4566: the subagent tool's description names the code each full queue of a working subagent returns" {
+test "the subagent tool's description names the code each full queue of a working subagent returns" {
     const description = @import("../../builtins/tools.zig").subagent.description;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -6669,14 +6670,14 @@ fn checkUnreadLimitKeepsRule(start: ?[]const u8, refused: []const u8, kept: repo
     try std.testing.expectEqual(kept, try reviewerRule(runtime, arena));
 }
 
-test "FXC-4561: a message past a working subagent's unread limit leaves its report rule as it was" {
+test "a message past a working subagent's unread limit leaves its report rule as it was" {
     // A refused never does not silence the work the subagent already took.
     try checkUnreadLimitKeepsRule(null, "never", .final, 1);
     // A refused final does not make a silent subagent report.
     try checkUnreadLimitKeepsRule("never", "final", .never, 0);
 }
 
-test "FXC-4561: a message the full waiting queue refuses leaves the report rule as it was" {
+test "a message the full waiting queue refuses leaves the report rule as it was" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -6735,7 +6736,7 @@ fn checkJoinedRuleSurvivesRestart(start: ?[]const u8, joined: []const u8, rule: 
     try std.testing.expectEqual(rule, try reviewerRuleAfterRestart(&parent, arena));
 }
 
-test "FXC-4564: a report rule that a working subagent's message changed is still its rule after a restart" {
+test "a report rule that a working subagent's message changed is still its rule after a restart" {
     try checkJoinedRuleSurvivesRestart(null, "never", .never, 0);
     try checkJoinedRuleSurvivesRestart("never", "final", .final, 1);
 }
@@ -6752,7 +6753,7 @@ fn expectNoReportPromised(answer: []const u8) !void {
     try expectBodyHas(answer, "only a failure reports back");
 }
 
-test "FXC-4563: under report never, main's answers promise no report that a success will not send" {
+test "under report never, main's answers promise no report that a success will not send" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -6783,7 +6784,7 @@ test "FXC-4563: under report never, main's answers promise no report that a succ
     try waitUntilQuiet(runtime);
 }
 
-test "FXC-4563: under report never, a message that waits for the next turn promises no report" {
+test "under report never, a message that waits for the next turn promises no report" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -6806,7 +6807,7 @@ test "FXC-4563: under report never, a message that waits for the next turn promi
     try waitUntilQuiet(runtime);
 }
 
-test "FXC-4961: a waiting message's call sent again leaves the rule a newer waiting message set" {
+test "a waiting message's call sent again leaves the rule a newer waiting message set" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -6870,7 +6871,7 @@ fn checkRuleWaitingBetweenWorks(drop: bool) !void {
     try std.testing.expectEqual(rule, try reviewerRuleAfterRestart(&gap.parent, gap.arena()));
 }
 
-test "FXC-4961: a report rule that a message waiting between two works names is the rule a restart reads" {
+test "a report rule that a message waiting between two works names is the rule a restart reads" {
     try checkRuleWaitingBetweenWorks(true);
     try checkRuleWaitingBetweenWorks(false);
 }
@@ -12647,7 +12648,7 @@ test "a message's answer tells main not to wait and leaves a subagent free to" {
     try std.testing.expectEqualStrings(sentResult(&buf, "tester", false, .final), sentResult(&buf, "tester", false, .every_turn));
 }
 
-test "FXC-4563: a message's answer under report never says only a failure reports back, for the longest name too" {
+test "a message's answer under report never says only a failure reports back, for the longest name too" {
     var buf: [sent_result_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(
         "Sent to tester, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. Its report rule is never, so only a failure reports back; call status when you need to know where it stands.",
@@ -13315,7 +13316,7 @@ fn cloneStrings(
     return result;
 }
 
-pub const ModePolicy = union(enum) {
+const ModePolicy = union(enum) {
     full,
     active: struct {
         registry: mode_registry.Registry,
@@ -13338,7 +13339,7 @@ pub const ModePolicy = union(enum) {
     }
 };
 
-pub const CapabilityPolicy = struct {
+const CapabilityPolicy = struct {
     tool_set: tool_set_contract.ToolSet,
     mode: ModePolicy,
 };
@@ -16362,7 +16363,7 @@ const needs_user_tail = "Only the user can continue it from their view, so tell 
 
 /// The note that tells a parent its subagent waits for the person, for the
 /// fixed `reason` of the kind. It carries no question, field value or URL.
-pub fn waitingNoteText(alloc: Allocator, reason: []const u8, resend: bool) ![]u8 {
+fn waitingNoteText(alloc: Allocator, reason: []const u8, resend: bool) ![]u8 {
     if (resend) {
         return alloc.print("fx: my last request failed and waits for a follow-up ({s}). A message from you sends it again.", .{reason});
     }
@@ -16371,7 +16372,7 @@ pub fn waitingNoteText(alloc: Allocator, reason: []const u8, resend: bool) ![]u8
 
 /// The note for an item that needs the person without a failed request, such
 /// as an MCP server's question. `reason` names the kind only.
-pub fn needsUserNoteText(alloc: Allocator, reason: []const u8) ![]u8 {
+fn needsUserNoteText(alloc: Allocator, reason: []const u8) ![]u8 {
     return alloc.print("fx: I wait for you ({s}). {s}", .{ reason, needs_user_tail });
 }
 
@@ -16963,7 +16964,7 @@ test "batch close propagates roster error when closed_count is zero" {
     try std.testing.expect(std.mem.find(u8, status, "Closed") == null);
 }
 
-test "FXC-1882: recordBatchCloseError propagates OutOfMemory on writer failure instead of dropping line" {
+test "recordBatchCloseError propagates OutOfMemory on writer failure instead of dropping line" {
     const alloc = testing_allocator.no_resize;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -16999,7 +17000,7 @@ test "FXC-1882: recordBatchCloseError propagates OutOfMemory on writer failure i
     try std.testing.expectEqual(@as(usize, 0), direct_state.lines_written);
 }
 
-test "FXC-1882: closeManyAgent and closeManyWith propagate close_fn OutOfMemory" {
+test "closeManyAgent and closeManyWith propagate close_fn OutOfMemory" {
     const alloc = testing_allocator.no_resize;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -17038,7 +17039,7 @@ test "FXC-1882: closeManyAgent and closeManyWith propagate close_fn OutOfMemory"
     );
 }
 
-test "FXC-1882: modelOverrideFailureMessage returns OutOfMemory instead of WriteFailed on writer OOM" {
+test "modelOverrideFailureMessage returns OutOfMemory instead of WriteFailed on writer OOM" {
     const alloc = testing_allocator.no_resize;
     var saw_ambiguous_oom = false;
     var saw_unknown_oom = false;
@@ -17125,7 +17126,7 @@ const SingleShotFailAllocator = struct {
     }
 };
 
-test "FXC-2139 T1: queueLeftoversLocked drops leftovers with OOM and trace instead of falling back to child_id" {
+test "queueLeftoversLocked drops leftovers with OOM and trace instead of falling back to child_id" {
     const alloc = testing_allocator.no_resize;
     var shot = SingleShotFailAllocator{ .backing = alloc };
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -17199,7 +17200,7 @@ test "FXC-2139 T1: queueLeftoversLocked drops leftovers with OOM and trace inste
     try std.testing.expect(std.mem.find(u8, trace, "err=OutOfMemory") != null);
 }
 
-test "FXC-2139 T2: postReportWith falls back to child_id on childName OOM and logs debug_trace" {
+test "postReportWith falls back to child_id on childName OOM and logs debug_trace" {
     const alloc = testing_allocator.no_resize;
     var shot = SingleShotFailAllocator{ .backing = alloc };
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -17249,7 +17250,7 @@ test "FXC-2139 T2: postReportWith falls back to child_id on childName OOM and lo
     try std.testing.expect(std.mem.find(u8, trace, "err=OutOfMemory") != null);
 }
 
-test "FXC-2139 T3: messageParent falls back to caller_id on childName OOM and logs debug_trace" {
+test "messageParent falls back to caller_id on childName OOM and logs debug_trace" {
     const alloc = testing_allocator.no_resize;
     var shot = SingleShotFailAllocator{ .backing = alloc };
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -17343,7 +17344,7 @@ test "FXC-2139 T3: messageParent falls back to caller_id on childName OOM and lo
     try std.testing.expect(std.mem.find(u8, trace, "err=OutOfMemory") != null);
 }
 
-test "FXC-2139 T4: Store.load OOM callers keep safe fallbacks and emit trace diagnostics" {
+test "Store.load OOM callers keep safe fallbacks and emit trace diagnostics" {
     const alloc = testing_allocator.no_resize;
     var shot = SingleShotFailAllocator{ .backing = alloc };
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -17471,7 +17472,7 @@ test "FXC-2139 T4: Store.load OOM callers keep safe fallbacks and emit trace dia
     }
 }
 
-test "FXC-2246: reportDroppedLeftovers reports non-OOM childName error instead of OutOfMemory" {
+test "reportDroppedLeftovers reports non-OOM childName error instead of OutOfMemory" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -17526,7 +17527,7 @@ test "FXC-2246: reportDroppedLeftovers reports non-OOM childName error instead o
     try std.testing.expect(std.mem.find(u8, report, "fx ran out of memory") == null);
 }
 
-test "FXC-2246: a drop past the mask does not name the error of the reported drops" {
+test "a drop past the mask does not name the error of the reported drops" {
     var past_first: Runtime.LeftoverDrops = .{};
     past_first.note(Runtime.LeftoverDrops.mask_bits, error.InvalidState);
     past_first.note(0, error.OutOfMemory);
@@ -17546,7 +17547,7 @@ fn readTraceFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     return io_mod.readFileToEnd(alloc, &file, 64 * 1024);
 }
 
-test "FXC-2422: leftovers dropped trace counts only the leftovers dropped, and is silent when all are queued" {
+test "leftovers dropped trace counts only the leftovers dropped, and is silent when all are queued" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();

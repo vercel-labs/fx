@@ -7,7 +7,7 @@ const io_mod = @import("../core/shared/io.zig");
 
 /// The longest a lookup hangs, so a test of code that waits lookups out
 /// fails on its time bound instead of hanging.
-pub const max_stall_ms = 3_000;
+const max_stall_ms = 3_000;
 
 /// Makes every lookup through `io_mod.getIo()` hang from `install` until
 /// `deinit`. One at a time.

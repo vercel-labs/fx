@@ -1,6 +1,6 @@
 ---------------------------- MODULE IntercomSwitch ----------------------------
 (***************************************************************************)
-(* experimental.intercom, the personal switch for Intercom (FXC-4543).     *)
+(* experimental.intercom, the personal switch for Intercom.                *)
 (*                                                                         *)
 (* Actors: the person's `fx config set` and `unset`, hand edits of the     *)
 (* profile's settings.json, a repository's .fx.json, a `workspaces` entry  *)

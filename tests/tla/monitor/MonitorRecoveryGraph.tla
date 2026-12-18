@@ -1,12 +1,15 @@
 ----------------------- MODULE MonitorRecoveryGraph -----------------------
 (***************************************************************************)
-(* Focused graph wrapper around MonitorRecovery (Design A) for Spec -> Code*)
-(* walks using tests/tla/drivers/graph.mjs (`loadGraph` / `walkGraph`).    *)
+(* Focused graph wrapper around MonitorRecovery (Design = "design") for    *)
+(* Spec -> Code walks using tests/tla/drivers/graph.mjs (`loadGraph` /     *)
+(* `walkGraph`).                                                           *)
 (*                                                                         *)
-(* Exercises the driver-observable Design A slice:                         *)
+(* Exercises the driver-observable slice in full-access mode with the      *)
+(* local placement, as the driver runs fx:                                 *)
 (*   open / start(reminder|sched) / close / reopen / stop / close / reopen *)
-(* and the legacy-record path:                                             *)
-(*   open(legacy) -> auto deliver_legacy -> close -> reopen.               *)
+(* and the legacy-record path, where an older record, which holds no      *)
+(* approval, stays untouched and starts nothing:                           *)
+(*   open(legacy) -> auto reconcile -> close -> reopen.                    *)
 (*                                                                         *)
 (* Does not modify MonitorRecovery.tla or any verdict in check.sh.         *)
 (***************************************************************************)
@@ -23,7 +26,9 @@ graphVars == <<vars, act>>
 GraphInit ==
     /\ Init
     /\ env.policy = "allow"
-    /\ disk.snap = (IF InitLegacy THEN LegacyState ELSE EmptyState)
+    /\ env.mode = "full"
+    /\ env.place = "local"
+    /\ disk = (IF InitLegacy THEN LegacyState ELSE EmptyState)
     /\ act = [name |-> "Init"]
 
 \* Driver-driven steps.
@@ -34,12 +39,11 @@ GraphOpen ==
 GraphStart(k) ==
     /\ RecordPendingStart
     /\ live'.kind = k
-    /\ live'.safe = TRUE
     /\ act' = [name |-> "start", kind |-> k]
 
 GraphClose ==
-    /\ live.sess = "S1" /\ ~live.needsReconcile /\ ~live.legacyQueued
-    /\ live.watch \in {"none", "active", "stopped"} /\ ~live.inFlight
+    /\ live.sess = "S1" /\ ~live.needsReconcile
+    /\ live.watch \in {"none", "active", "stopped"}
     /\ CleanClose
     /\ act' = [name |-> "close"]
 
@@ -52,10 +56,6 @@ GraphStop ==
 GraphReconcile ==
     /\ ReconcileReopen
     /\ act' = [name |-> "reconcile"]
-
-GraphDeliverLegacy ==
-    /\ DeliverLegacyData
-    /\ act' = [name |-> "deliver_legacy"]
 
 GraphLaunch ==
     /\ LaunchPending
@@ -77,7 +77,6 @@ GraphNext ==
     \/ GraphClose
     \/ GraphStop
     \/ GraphReconcile
-    \/ GraphDeliverLegacy
     \/ GraphLaunch
     \/ GraphComplete
     \/ GraphCommitStop

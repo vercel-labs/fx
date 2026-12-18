@@ -35,7 +35,7 @@ const file_hooks_included = experiment_build.included and !host_target.is_wasm;
 const max_denied_retries: u8 = 3;
 
 /// What the user's PreCompact hooks decided about one compaction.
-pub const PreCompactApplied = struct {
+const PreCompactApplied = struct {
     /// Set when a hook blocked the compaction; the caller skips it and shows this notice.
     blocked_notice: ?[]const u8 = null,
     /// Set with `blocked_notice` when the hook that stopped it changed since it was trusted. That hook did
@@ -46,7 +46,7 @@ pub const PreCompactApplied = struct {
 };
 
 /// What the user's UserPromptSubmit hooks decided about one prompt.
-pub const PromptSubmitApplied = struct {
+const PromptSubmitApplied = struct {
     /// Set when a hook blocked or stopped the prompt. Its text is the notice the person sees.
     blocked_notice: ?[]const u8 = null,
     /// A hook's replacement prompt, which the model sees in place of the person's text.
@@ -56,7 +56,7 @@ pub const PromptSubmitApplied = struct {
 };
 
 /// What the post-tool hooks changed about one tool result.
-pub const PostToolApplied = struct {
+const PostToolApplied = struct {
     /// The output the model sees: the tool's own, or a hook's replacement.
     output: []const u8,
     replaced: bool = false,
@@ -1027,7 +1027,7 @@ pub fn stopNoticeText(arena: std.mem.Allocator, reason: []const u8) std.mem.Allo
 pub const PermissionHint = permission_auto_classifier.HookPermission;
 
 /// What PreToolUse changed beyond the call itself.
-pub const PreToolUseApplied = struct { permission: PermissionHint = .none, stop_reason: ?[]const u8 = null };
+const PreToolUseApplied = struct { permission: PermissionHint = .none, stop_reason: ?[]const u8 = null };
 
 /// Puts the hook's input on the call. A toolbox run's subject executes the input,
 /// while the outer call keeps its `run` and takes the input as its arguments.
@@ -4351,7 +4351,7 @@ test "a PostModelSwitch hook's context is queued for the session's next turn onl
     try std.testing.expect(turn.takeSessionNotes(arena) == null);
 }
 
-test "FXC-2296: toolCallsJson allocation sweep returns OutOfMemory and never WriteFailed" {
+test "toolCallsJson allocation sweep returns OutOfMemory and never WriteFailed" {
     const calls = [_]types.ToolCall{
         .{ .id = "c1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" },
         .{ .id = "c2", .name = "edit_file", .arguments_json = "{not json" },
@@ -4370,7 +4370,7 @@ test "FXC-2296: toolCallsJson allocation sweep returns OutOfMemory and never Wri
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{&calls});
 }
 
-test "FXC-2296: toolResponseValue returns OutOfMemory on parse OOM and string fallback on invalid JSON" {
+test "toolResponseValue returns OutOfMemory on parse OOM and string fallback on invalid JSON" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     const result = toolResponseValue(failing.allocator(), "{\"ok\":true}");
     try std.testing.expectError(error.OutOfMemory, result);

@@ -82,7 +82,7 @@ pub const Command = struct {
     output_cut: bool = false,
 };
 
-pub fn recordCommand(board: *Board, at: u64, command: Command) task_snapshot.Outcome {
+fn recordCommand(board: *Board, at: u64, command: Command) task_snapshot.Outcome {
     const verdict = commandResult(command.state);
     var text_buffer: [task_snapshot.max_text_bytes * masked_growth]u8 = undefined;
     var output_buffer: [task_snapshot.max_output_bytes * masked_growth]u8 = undefined;
@@ -116,7 +116,7 @@ pub const Subagent = struct {
 /// persistent subagent runs many works under one name, and a work's final
 /// result is its last word. A subagent with no work to report, such as one
 /// that has not run yet, reports nothing and returns null.
-pub fn recordSubagent(board: *Board, at: u64, subagent: Subagent) ?task_snapshot.Outcome {
+fn recordSubagent(board: *Board, at: u64, subagent: Subagent) ?task_snapshot.Outcome {
     const work = workOf(subagent.child) orelse return null;
     var text_buffer: [task_snapshot.max_text_bytes * masked_growth]u8 = undefined;
     var output_buffer: [task_snapshot.max_output_bytes * masked_growth]u8 = undefined;
@@ -139,7 +139,7 @@ pub fn recordSubagent(board: *Board, at: u64, subagent: Subagent) ?task_snapshot
 
 /// The person's request (`user`), or the parent agent's for a subagent's
 /// conversation (`parent`), as the host received it.
-pub fn recordRequest(board: *Board, at: u64, source: task_snapshot.Source, text: []const u8) task_snapshot.Outcome {
+fn recordRequest(board: *Board, at: u64, source: task_snapshot.Source, text: []const u8) task_snapshot.Outcome {
     var buffer: [task_snapshot.max_request_bytes * masked_growth]u8 = undefined;
     const masked = maskedHead(buffer.len, &buffer, text, task_snapshot.max_request_bytes);
     return noted("request", board.request(.{

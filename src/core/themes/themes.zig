@@ -210,7 +210,7 @@ pub fn configured(setting: ?[]const u8) Configured {
 }
 
 /// How fx knows whether the terminal is light or dark.
-pub const ModeFrom = enum {
+const ModeFrom = enum {
     /// The theme value is `light` or `dark`, which fixes the mode.
     pin,
     /// `COLORFGBG` names the terminal's background.

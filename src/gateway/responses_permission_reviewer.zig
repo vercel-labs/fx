@@ -10,7 +10,7 @@ const model_provider = @import("../core/config/model_provider.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const BuildFn = *const fn (Allocator, stream_provider.RequestData) anyerror![]u8;
+const BuildFn = *const fn (Allocator, stream_provider.RequestData) anyerror![]u8;
 pub const SendFn = *const fn (
     Allocator,
     stream_provider.ModelRequest,

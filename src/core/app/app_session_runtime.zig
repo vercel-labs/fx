@@ -424,13 +424,13 @@ fn writeUpgradeNoticeBody(writer: *std.Io.Writer, upgrade: UpgradeNotice) !void 
     }
 }
 
-pub const ResumeHandoffState = struct {
+const ResumeHandoffState = struct {
     intent: ResumeHandoffIntent,
     has_writable_session: bool,
     is_pristine: bool,
 };
 
-pub fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
+fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
     return state.intent != .none and
         state.has_writable_session and
         (!state.is_pristine or state.intent == .upgrade_requested);
@@ -995,7 +995,7 @@ pub fn Runtime(comptime App: type) type {
             persistence.launch_effort_choice = choices.effort;
         }
 
-        /// A turn's check accepted the launch `--effort` (#4479): the session
+        /// A turn's check accepted the launch `--effort`: the session
         /// keeps it as the person's choice, and so does every session this
         /// launch starts or resumes later. Only the effort changes.
         pub fn saveLaunchEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) void {
@@ -1400,7 +1400,7 @@ pub fn Runtime(comptime App: type) type {
             // which its run takes from its session. The launch profile is a
             // settings source: it reaches the first agent's run through the
             // launch's process overrides while it is active, and its session
-            // keeps only what it keeps without one (ruling A of FXC-3190).
+            // keeps only what it keeps without one.
             const later_instance = if (comptime @hasField(App, "main_agent")) agent != &app.main_agent else true;
             if (comptime agents.hasAgentField(App, "profile")) {
                 if (start == .instance_start and later_instance) {
@@ -1480,7 +1480,7 @@ pub fn Runtime(comptime App: type) type {
         /// Resuming or replacing a session is a choice of conversation: a key
         /// save started before it only stores its key, so it never moves the
         /// new conversation to another provider, even one on the same
-        /// provider and credential (`vercel-labs/fx/100`).
+        /// provider and credential.
         fn noteConversationChoice(app: *App) void {
             if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
         }
@@ -3468,11 +3468,11 @@ pub fn Runtime(comptime App: type) type {
         /// file, off the input path (`draft_saver.zig`), and puts a kept
         /// draft back in the box once its session opens. Only the window
         /// that writes the session has `v2`, so only it writes or removes the
-        /// draft. The person's text is the box's, or the draft a menu or
-        /// history browsing set aside behind it (`own_draft.zig`).
-        pub fn collectDraft(app: *App, agent: *AppAgent) void {
+        /// draft. It runs whichever agent is on screen, since main's text
+        /// can wait in a slot meanwhile (`ownDraftHolder`).
+        pub fn collectDraft(app: *App) void {
             if (comptime !keepsDrafts()) return;
-            if (agent != &app.main_agent) return;
+            const agent = &app.main_agent;
             const v2 = agent.session_persistence.v2 orelse return;
             const saver = &agent.session_persistence.draft;
             saver.collect();
@@ -3482,14 +3482,16 @@ pub fn Runtime(comptime App: type) type {
             const max_bytes = App.input_limits.composer_bytes;
             const key = v2.draftKey();
             if (saver.bindsAnother(key)) return moveDraft(app, saver, v2, key, max_bytes, now_ms);
-            if (saver.offered != null) {
+            if (saver.offered) |kept| {
                 const holder = ownDraftHolder(app) orelse return;
                 if (own_draft.boxIsOwn(holder)) {
-                    const text = saver.takeOffered().?;
-                    defer saver.alloc.free(text);
-                    restoreDraft(app, text) catch |err| {
-                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ text.len, @errorName(err) });
+                    // The saver keeps the draft until the box holds it: a
+                    // failed copy is tried again, and no save replaces it.
+                    restoreDraft(app, kept) catch |err| {
+                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ kept.len, @errorName(err) });
+                        return;
                     };
+                    saver.alloc.free(saver.takeOffered().?);
                 }
             }
             const holder = ownDraftHolder(app) orelse return;
@@ -3515,11 +3517,19 @@ pub fn Runtime(comptime App: type) type {
             return @hasField(App, "input_runtime") and @hasField(App, "workspace_root") and @hasDecl(App, "input_limits");
         }
 
-        /// Where the person's own text is now, or null while a secret entry,
-        /// such as an API key, holds the box: then the draft file is left as
-        /// it is.
+        /// Where the main conversation's own text is now: the box, a draft an
+        /// input menu or history browsing set aside behind it, or a slot of
+        /// the agents runtime. Null when that is not known, so the draft file
+        /// is left as it is: while a secret entry, such as an API key, holds
+        /// the box, and once the first instance closed.
         fn ownDraftHolder(app: *App) ?own_draft.Holder {
             if (provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) return null;
+            switch (@import("app_agents_runtime.zig").Runtime(App).mainDraft(app)) {
+                .composer => {},
+                .agent_list => |draft| return .{ .set_aside = .{ .menu = own_draft.agent_list_menu, .composer = own_draft.stashed(draft) } },
+                .hidden_screen => |draft| return .{ .set_aside = .{ .menu = own_draft.hidden_screen_menu, .composer = own_draft.stashed(draft) } },
+                .closed => return null,
+            }
             const menu_holds_box = input_paste_runtime.PasteEditRuntime(App).composerBorrowedAsQuery(app);
             return app.input_runtime.ownDraft(menu_holds_box);
         }
@@ -3564,19 +3574,22 @@ pub fn Runtime(comptime App: type) type {
 
         /// The exit keeps the person's last text itself, after any write
         /// that runs, so the words typed just before a quit survive it. A
-        /// kept draft that the box has not taken yet stays with it.
+        /// kept draft that the box has not taken yet stays with it, after
+        /// that text, as `restoreDraft` would have put it.
         pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
             if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
             defer saver.deinit();
             if (agent.session_persistence.v2 == null) return;
             const holder = ownDraftHolder(app) orelse return;
+            // Before the join: the open's read of a kept draft can end only now.
+            const untaken = saver.settleForExit() orelse "";
             const own = own_draft.text(app.alloc, holder) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
             defer app.alloc.free(own);
-            const last = own_draft.join(app.alloc, own, saver.offered orelse "") catch |err| {
+            const last = own_draft.join(app.alloc, own, untaken) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
@@ -12811,6 +12824,8 @@ test "execution replay preserves permission denial reasons" {
 
     const reasons = [_]types.ToolPermissionDenialReason{
         .user_denied,
+        .parent_denied,
+        .parent_unanswered,
         .auto_denied,
         .policy_denied,
         .permission_required,
@@ -12820,6 +12835,8 @@ test "execution replay preserves permission denial reasons" {
     };
     const call_ids = [_][]const u8{
         "call_user_denied",
+        "call_parent_denied",
+        "call_parent_unanswered",
         "call_auto_denied",
         "call_policy_denied",
         "call_permission_required",
@@ -12841,7 +12858,7 @@ test "execution replay preserves permission denial reasons" {
                 null,
                 null,
             ),
-            .user_denied, .auto_denied, .policy_denied, .permission_required => try tool_result_errors.toolPermissionDeniedJson(
+            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => try tool_result_errors.toolPermissionDeniedJson(
                 alloc,
                 "run_command",
                 reason,
@@ -12871,17 +12888,19 @@ test "execution replay preserves permission denial reasons" {
 
     try std.testing.expectEqualSlices(
         types.ToolOutcomeKind,
-        &.{ .denied, .denied, .denied, .denied, .denied, .denied, .denied },
+        &.{ .denied, .denied, .denied, .denied, .denied, .denied, .denied, .denied, .denied },
         app.completed_tool_outcomes.items,
     );
-    try std.testing.expectEqual(@as(usize, 7), app.completed_tool_statuses.items.len);
+    try std.testing.expectEqual(@as(usize, 9), app.completed_tool_statuses.items.len);
     try std.testing.expectEqualStrings("● Denied run_command\n", app.completed_tool_statuses.items[0]);
-    try std.testing.expectEqualStrings("● Denied by auto agent run_command\n", app.completed_tool_statuses.items[1]);
-    try std.testing.expectEqualStrings("● Denied run_command\n", app.completed_tool_statuses.items[2]);
-    try std.testing.expectEqualStrings("● Permission required run_command\n", app.completed_tool_statuses.items[3]);
-    try std.testing.expectEqualStrings("● Safety caution run_command\n", app.completed_tool_statuses.items[4]);
-    try std.testing.expectEqualStrings("● Review evidence incomplete run_command\n", app.completed_tool_statuses.items[5]);
-    try std.testing.expectEqualStrings("● Review unavailable run_command\n", app.completed_tool_statuses.items[6]);
+    try std.testing.expectEqualStrings("● Denied by parent run_command\n", app.completed_tool_statuses.items[1]);
+    try std.testing.expectEqualStrings("● Parent did not answer run_command\n", app.completed_tool_statuses.items[2]);
+    try std.testing.expectEqualStrings("● Denied by auto agent run_command\n", app.completed_tool_statuses.items[3]);
+    try std.testing.expectEqualStrings("● Denied run_command\n", app.completed_tool_statuses.items[4]);
+    try std.testing.expectEqualStrings("● Permission required run_command\n", app.completed_tool_statuses.items[5]);
+    try std.testing.expectEqualStrings("● Safety caution run_command\n", app.completed_tool_statuses.items[6]);
+    try std.testing.expectEqualStrings("● Review evidence incomplete run_command\n", app.completed_tool_statuses.items[7]);
+    try std.testing.expectEqualStrings("● Review unavailable run_command\n", app.completed_tool_statuses.items[8]);
     try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
 }
 
@@ -13358,7 +13377,7 @@ test "upgrade notice body identifies stable notes and dev changes" {
 }
 
 test "an upgrade notice underlines its notes link and nothing after it, on every row the notice wraps to" {
-    // From #5865's deep review (FXC-4189): the notes label is the notice
+    // The notes label is the notice
     // body that fx builds with styles inside a link, its own underline on
     // and off (`update_notes.Destination.writeHyperlinkLabel`).
     const alloc = std.testing.allocator;
@@ -20530,7 +20549,7 @@ test "a /new after Esc leaves the closed session's Cancelling for it, and the ne
     try initSwitchSaveNoticeTestApp(&app);
 
     // Esc said "Cancelling…" for turn 41, and its mark is not synced yet.
-    // Turns 39 and 40's notices wait below it (#6032's deep review).
+    // Turns 39 and 40's notices wait below it.
     app.agent().cancel_notice = .{ .turn = agents.NoticeTurn.of(41).?, .shown_on = .line };
     for ([_]u64{ 39, 40 }) |turn| try std.testing.expect(app.agent().closing_cancel_notices.park(.{ .turn = agents.NoticeTurn.of(turn).?, .shown_on = .line }));
     try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
@@ -20659,7 +20678,7 @@ test "a fresh switch that fails after it dropped a prompt which had not started 
     try std.testing.expectEqual(@as(usize, 0), app.agent().session_persistence.switch_dropped_unstarted_prompts);
 }
 
-test "FXC-2245: TUI resume uses display_output when present and falls back to output" {
+test "TUI resume uses display_output when present and falls back to output" {
     const new_output = "Path not found: nowhere&quot;dir";
     const old_output = "Path not found: old&quot;dir";
     const alloc = std.testing.allocator;

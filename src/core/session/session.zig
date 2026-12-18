@@ -31,13 +31,13 @@ const compact_continuation_preamble = "This session is being continued from earl
 const compact_recent_messages_note = "Recent conversation turns are preserved verbatim.";
 const compact_direct_resume_instruction = "Continue the conversation from where it left off without asking the user to repeat context. Resume directly.";
 
-pub const interrupted_turn_notice: core_types.SemanticNotice = .{
+const interrupted_turn_notice: core_types.SemanticNotice = .{
     .topic = "",
     .tone = .cancelled,
     .body = "Cancelled",
 };
 
-pub const failed_turn_notice: core_types.SemanticNotice = .{
+const failed_turn_notice: core_types.SemanticNotice = .{
     .topic = "",
     .tone = .@"error",
     .body = "Failed",
@@ -45,7 +45,7 @@ pub const failed_turn_notice: core_types.SemanticNotice = .{
 
 /// A turn fx itself stopped, by crashing or closing, which the next launch
 /// sends again.
-pub const stopped_turn_notice: core_types.SemanticNotice = .{
+const stopped_turn_notice: core_types.SemanticNotice = .{
     .topic = "",
     .tone = .warning,
     .body = "fx stopped before this turn finished",
@@ -59,7 +59,7 @@ pub fn interruptedTurnNotice(entry: InterruptedHistoryTurn) core_types.SemanticN
     };
 }
 
-pub const interrupted_turn_context =
+const interrupted_turn_context =
     "<turn_aborted>\n" ++
     "The previous turn ended before completion. Any tools or commands may have partially executed. " ++
     "Do not continue this request unless the user explicitly asks to continue.\n" ++
@@ -79,7 +79,7 @@ pub const resumed_request_prompt =
 /// What the model reads in place of `resumed_request_prompt` when the turn fx
 /// stopped ran no tool: that turn is projected as the user's own message, so
 /// there is nothing to check and nothing to say no to.
-pub const resumed_request_note_no_tool =
+const resumed_request_note_no_tool =
     "<session_resumed>\n" ++
     "fx stopped before it answered the message above, because it crashed or its window was closed. " ++
     "Nothing ran. Answer that message now.\n" ++
@@ -229,13 +229,13 @@ pub const freeUserTurn = core_types.freeUserTurn;
 pub const dupeUserTurn = core_types.dupeUserTurn;
 pub const max_work_id_bytes: usize = 128;
 
-pub const WorkIdAssociation = enum {
+const WorkIdAssociation = enum {
     none,
     copy_event,
     already_associated,
 };
 
-pub const WorkIdError = error{
+const WorkIdError = error{
     InvalidWorkId,
     ConflictingWorkId,
 };
@@ -1279,7 +1279,7 @@ fn image_id_less_than(_: void, lhs: ImageAttachment, rhs: ImageAttachment) bool 
     return lhs.id < rhs.id;
 }
 
-pub const PersistedToolArgumentsSource = enum {
+const PersistedToolArgumentsSource = enum {
     schema_v3,
     legacy,
 };
@@ -1835,14 +1835,6 @@ pub const SessionRuntime = struct {
         return false;
     }
 
-    pub fn compactedTurnCount(self: *const SessionRuntime) usize {
-        if (self.agent.history.items.len == 0) return 0;
-        return switch (self.agent.history.items[0]) {
-            .compacted_summary => |entry| entry.removed_turn_count,
-            else => 0,
-        };
-    }
-
     pub fn compactionCount(self: *const SessionRuntime) usize {
         if (self.agent.history.items.len == 0) return 0;
         return switch (self.agent.history.items[0]) {
@@ -2090,7 +2082,7 @@ pub fn freeHistoryTurnSlice(alloc: Allocator, turns: []HistoryTurn) void {
 pub const dupeImageAttachmentSlice = core_types.dupeImageAttachmentSlice;
 /// Deep-copies one history turn; caller owns the returned turn and frees with freeHistoryTurn.
 pub const dupeHistoryTurn = core_types.dupeHistoryTurn;
-pub fn appendAssistantTurnWithExecution(
+fn appendAssistantTurnWithExecution(
     alloc: Allocator,
     current: []HistoryTurn,
     user_text: []const u8,
@@ -2190,7 +2182,7 @@ test "appendAssistantTurnWithExecution keeps source memory on allocation failure
 }
 
 /// Projects stored history into request messages while preserving stored turn order.
-pub fn appendHistoryMessages(
+fn appendHistoryMessages(
     alloc: Allocator,
     messages: *std.ArrayList(message.Message),
     history: []const HistoryTurn,
@@ -3162,7 +3154,7 @@ fn appendHistoryRangeChatMessages(
     }
 }
 /// Infers a conversation language tag from text using core's script-counting heuristic.
-pub fn inferConversationLanguage(text: []const u8, fallback: ConversationLanguage) ConversationLanguage {
+fn inferConversationLanguage(text: []const u8, fallback: ConversationLanguage) ConversationLanguage {
     const script = language_script.profile(text).script orelse return fallback;
     return switch (script) {
         .japanese => ConversationLanguage.literal("ja"),
@@ -3288,12 +3280,12 @@ pub fn formatCompactedContinuationMessage(alloc: Allocator, summary: []const u8)
     );
 }
 
-pub fn formatInterruptedHistoryContext(alloc: Allocator, entry: InterruptedHistoryTurn) ![]u8 {
+fn formatInterruptedHistoryContext(alloc: Allocator, entry: InterruptedHistoryTurn) ![]u8 {
     _ = entry;
     return alloc.dupe(u8, interrupted_turn_context);
 }
 
-pub fn formatCompletedToolSummary(alloc: Allocator, names: []const []u8) Allocator.Error![]u8 {
+fn formatCompletedToolSummary(alloc: Allocator, names: []const []u8) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
 
@@ -4046,9 +4038,8 @@ test "a steering handoff preserves partial text but only a real cancel closes th
     }
 }
 
-// From #6780's deep review (FXC-5049): a handoff with no partial reply saves
-// an empty assistant text, and the session's messages gained an empty
-// assistant message that the model's request never had.
+// A handoff with no partial reply saves an empty assistant text, which never
+// becomes an assistant message that the model's request did not have.
 test "a steering handoff with an empty partial reply adds no assistant message" {
     const alloc = std.testing.allocator;
     const history = [_]HistoryTurn{

@@ -14,8 +14,8 @@ const source_preparation = @import("source_preparation.zig");
 const transcript_presentation = @import("../../core/output/transcript_presentation.zig");
 
 const Allocator = std.mem.Allocator;
-pub const prepared_cache_overscan_max_rows: u16 = 192;
-pub const prepared_cache_max_bytes: usize = 2 * 1024 * 1024;
+const prepared_cache_overscan_max_rows: u16 = 192;
+const prepared_cache_max_bytes: usize = 2 * 1024 * 1024;
 
 pub fn preparedWindowRequest(
     page_request: full_transcript_page.Request,
@@ -56,7 +56,7 @@ test "prepared window always covers one complete visible viewport" {
     );
 }
 
-pub const FullDiffSnapshot = struct {
+const FullDiffSnapshot = struct {
     marker_id: u32,
     content: []u8,
 
@@ -527,7 +527,7 @@ pub const Load = struct {
     }
 };
 
-pub const WindowRequest = struct {
+const WindowRequest = struct {
     page_request: full_transcript_page.Request,
     target_offset: u32,
     start_row: u32,
@@ -760,9 +760,6 @@ test "a page build asked to stop ends at its next checkpoint with no page" {
     try std.testing.expect(task.takePreparedWindow() == null);
 }
 
-// FXC-4303: the page build made its checkpoint only after the projection
-// build, so a close, a resize, or a newer page waited for the whole
-// projection, such as the wrap of a retained command block of up to 1 MiB.
 test "a page build asked to stop ends inside its projection build" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     // More units than the checkpoint's work between two polls, and the rest

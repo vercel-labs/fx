@@ -42,12 +42,6 @@ pub const supported = @import("../config/experiment_build.zig").included and !@i
 /// The most monitors one agent runs at once.
 pub const max_monitors = saved.max_entries;
 
-/// The number of ended monitors retained for inspection.
-pub const max_history = saved.max_history;
-
-/// Upper bound on total rows returned by `Registry.snapshotMenuRows`.
-pub const max_menu_rows: usize = max_monitors + max_history;
-
 /// The most events one monitor emits before ending itself.
 pub const max_events: u32 = event_mod.max_events;
 
@@ -55,25 +49,25 @@ pub const max_events: u32 = event_mod.max_events;
 pub const low_events_warning_remaining: u32 = 10;
 
 /// Maximum bytes of bounded, terminal-safe latest output kept in memory per monitor (R3.7, R4.6).
-pub const max_latest_output_bytes = saved.max_preview_bytes;
+const max_latest_output_bytes = saved.max_preview_bytes;
 
 /// Maximum trailing bytes inspected when building `Item.latest_output` so a
 /// multi-MiB burst never causes a full scan for a 1 KiB preview.
 const latest_output_scan_bytes: usize = max_latest_output_bytes * 4;
 
 /// Maximum trailing lines kept in `Item.latest_output`.
-pub const max_latest_output_lines: usize = 6;
+const max_latest_output_lines: usize = 6;
 
 /// Maximum unposted monitor warning notices buffered per registry (R3.7).
-pub const max_pending_notices: usize = 32;
+const max_pending_notices: usize = 32;
 /// Bounded synchronous save attempts before confirming a stop or pre-launch transition.
 pub const stop_save_max_attempts: u8 = 3;
 
 /// Bounded periodic background save retries per registry version.
-pub const periodic_save_max_retries: u8 = 5;
+const periodic_save_max_retries: u8 = 5;
 
 /// A backing execution to reconcile on pause or stop on close.
-pub const ActiveExec = struct {
+const ActiveExec = struct {
     id: []u8,
     kind: SourceKind,
     exec_id: []u8,
@@ -126,7 +120,7 @@ pub const max_unread_output_bytes: usize = 1024 * 1024;
 pub const max_pending_bytes: usize = 64 * 1024;
 
 /// The longest incomplete stream line held between reads.
-pub const max_until_line_bytes: usize = 64 * 1024;
+const max_until_line_bytes: usize = 64 * 1024;
 
 /// The least time between two events of one monitor. `FX_TEST_MONITOR_GAP_MS`
 /// shortens it, to 100 ms at least, so a test need not wait ten seconds.
@@ -139,7 +133,7 @@ pub fn gapMs() i64 {
 /// Effective schedule interval in milliseconds. `FX_TEST_MONITOR_EVERY_MS`
 /// overrides parsed valid intervals (down to 100 ms) so E2E tests validate
 /// real `30s`..`30d` inputs without waiting 30 seconds per tick.
-pub fn effectiveIntervalMs(parsed_ms: i64) i64 {
+fn effectiveIntervalMs(parsed_ms: i64) i64 {
     const text = io_mod.getenv("FX_TEST_MONITOR_EVERY_MS") orelse return parsed_ms;
     const ms = std.fmt.parseInt(i64, text, 10) catch return parsed_ms;
     return if (ms < 100) parsed_ms else ms;
@@ -155,7 +149,7 @@ pub fn runTimeoutMs() usize {
 
 /// How often the loop looks at its monitors: once a second, or faster when a
 /// test shortens the event gap, schedule interval, or run timeout.
-pub fn pollGapMs() i64 {
+fn pollGapMs() i64 {
     var poll = @min(event_mod.poll_gap_ms, gapMs());
     poll = @min(poll, effectiveIntervalMs(poll));
     const timeout_i64: i64 = @intCast(@min(runTimeoutMs(), @as(usize, @intCast(event_mod.poll_gap_ms))));
@@ -165,16 +159,13 @@ pub fn pollGapMs() i64 {
 
 pub const SourceKind = saved.EntryKind;
 
-pub const Status = enum { running, stopping, paused, ended };
-
-pub const StopReason = saved.StopReason;
-const EndedItem = saved.EndedItem;
+pub const Status = enum { running, stopping, paused };
 
 pub const QueueResumeResult = enum { queued, already_queued, not_found, not_paused, stopping };
 
 /// Typed deferred control request queued on the owning monitor registry during
 /// input and executed on that owner's main-loop tick (R2.1).
-pub const DeferredAction = union(enum) {
+const DeferredAction = union(enum) {
     admission: AdmissionRequest,
     check_now: []const u8,
     confirm_stop: []const u8,
@@ -213,6 +204,9 @@ pub const AdmissionRequest = struct {
     start_args_json: ?[]const u8 = null,
     current_every: ?[]const u8 = null,
     until_pattern: ?[]const u8 = null,
+    /// Where the command ran, so Resume holds when the placement changed.
+    placement: ?saved.Placement = null,
+    placement_profile: ?[]const u8 = null,
 
     pub fn definition(self: AdmissionRequest) saved.Entry {
         return .{
@@ -224,13 +218,16 @@ pub const AdmissionRequest = struct {
             .every = self.current_every,
             .until = self.until_pattern,
             .start_args_json = self.start_args_json,
+            .placement = self.placement,
+            .placement_profile = self.placement_profile,
         };
     }
 
     fn matches(self: AdmissionRequest, other: AdmissionRequest) bool {
         return self.kind == other.kind and std.mem.eql(u8, self.body, other.body) and
             std.mem.eql(u8, self.label, other.label) and optionalSliceEql(self.current_every, other.current_every) and
-            optionalSliceEql(self.until_pattern, other.until_pattern) and optionalSliceEql(self.start_args_json, other.start_args_json);
+            optionalSliceEql(self.until_pattern, other.until_pattern) and optionalSliceEql(self.start_args_json, other.start_args_json) and
+            self.placement == other.placement and optionalSliceEql(self.placement_profile, other.placement_profile);
     }
 
     pub fn deinit(self: AdmissionRequest, alloc: Allocator) void {
@@ -242,7 +239,7 @@ pub const AdmissionRequest = struct {
     }
 };
 
-pub const PauseOutcome = struct {
+const PauseOutcome = struct {
     id: []u8,
     err_name: ?[]u8 = null,
 
@@ -270,7 +267,7 @@ pub const PauseResult = union(enum) {
     }
 };
 
-pub const CheckNowResult = union(enum) {
+const CheckNowResult = union(enum) {
     not_found,
     not_scheduled,
     paused,
@@ -289,7 +286,7 @@ pub const CheckNowResult = union(enum) {
 
 /// Ownership-transferred batch of deferred actions drained with the registry's
 /// own allocator (no clone, no allocation on drain).
-pub const DrainedActions = struct {
+const DrainedActions = struct {
     list: collections.List(DeferredAction) = .empty,
     alloc: Allocator,
 
@@ -577,9 +574,16 @@ pub const Item = struct {
     placement_profile: ?[]u8 = null,
     /// Whether this monitor is paused (kept in registry/snapshot, never polled).
     paused: bool = false,
+    /// Paused by fx on reopen (a deny rule, a changed placement, hooks), not
+    /// by the person: it is saved as running, so the next reopen checks again.
+    held: bool = false,
+    /// fx admitted this exact monitor's start: the agent's start passed its
+    /// permission check, or a reopen found fx's approval of it. Only an
+    /// approved monitor restarts on reopen or Resume (finding /284).
+    approved: bool = false,
     pause_reason: ?[]u8 = null,
-    /// True while a stream or scheduled command execution is active or pending
-    /// settlement; cleared only after confirmed stop or completed run.
+    /// True while a scheduled run is launching or running, so no second run
+    /// overlaps it. Not saved: a run cut short runs again on schedule.
     in_flight: bool = false,
     last_event_ms: ?i64 = null,
     last_hash: ?u64 = null,
@@ -592,10 +596,6 @@ pub const Item = struct {
     partial_line: std.ArrayList(u8) = .empty,
     /// The current line lost bytes at the read boundary or exceeded `max_until_line_bytes`.
     partial_overflow: bool = false,
-    /// Explicitly verified safe to stop and restart across an automatic
-    /// upgrade by the recovery layer. Never inferred from command text or
-    /// saved record fields alone.
-    restart_safe: bool = false,
     /// True while a pause-initiated stop waits on the active `exec_id` to exit.
     stopping: bool = false,
     stop_error: ?[]u8 = null,
@@ -618,14 +618,14 @@ pub const Item = struct {
     last_notice_fingerprint: ?u64 = null,
 };
 
-pub const NoticePriority = enum(u8) {
+const NoticePriority = enum(u8) {
     low_events = 1,
     failed = 2,
     timed_out = 3,
     unexpected_stop = 4,
 };
 
-pub const UnexpectedStop = union(enum) {
+const UnexpectedStop = union(enum) {
     exit_code: i64,
     signal: u32,
     unknown,
@@ -680,7 +680,7 @@ pub const Notice = struct {
 
 /// Owned batch transferred out of `Registry.takeNotices` without cloning.
 /// Free with `deinit(registry.alloc)`.
-pub const NoticeBatch = struct {
+const NoticeBatch = struct {
     list: std.ArrayList(Notice) = .empty,
 
     pub fn items(self: NoticeBatch) []const Notice {
@@ -691,52 +691,6 @@ pub const NoticeBatch = struct {
         for (self.list.items) |notice| notice.deinit(alloc);
         self.list.deinit(alloc);
         self.list = .empty;
-    }
-};
-
-/// One active streaming monitor eligible to drain before an automatic upgrade.
-pub const UpgradeCandidate = struct {
-    monitor_id: []u8,
-    exec_id: []u8,
-
-    pub fn deinit(self: UpgradeCandidate, alloc: Allocator) void {
-        mem_utils.free(alloc, self.monitor_id);
-        mem_utils.free(alloc, self.exec_id);
-    }
-};
-
-/// Why a registry's monitors cannot be drained for an automatic upgrade.
-pub const UpgradeBlockReason = enum {
-    unsaved_session,
-    unsaved_changes,
-    unconsumed_events,
-    unsafe_stream,
-    in_flight_schedule,
-    read_only_record,
-};
-
-/// Typed snapshot of active streaming monitors for automatic upgrade readiness.
-/// Owned by the allocator passed to `Registry.upgradeCandidateSnapshot`; free
-/// with `deinit`.
-pub const UpgradeCandidateSnapshot = struct {
-    session_id: ?[]u8 = null,
-    saved_version: u64 = 0,
-    block_reason: ?UpgradeBlockReason = null,
-    candidates: []UpgradeCandidate = &.{},
-
-    pub fn deinit(self: *UpgradeCandidateSnapshot, alloc: Allocator) void {
-        if (self.session_id) |sid| mem_utils.free(alloc, sid);
-        for (self.candidates) |candidate| candidate.deinit(alloc);
-        if (self.candidates.len > 0) mem_utils.free(alloc, self.candidates);
-        self.* = .{};
-    }
-
-    pub fn isBlocked(self: *const UpgradeCandidateSnapshot) bool {
-        return self.block_reason != null;
-    }
-
-    pub fn hasEligibleStreams(self: *const UpgradeCandidateSnapshot) bool {
-        return self.block_reason == null and self.candidates.len > 0;
     }
 };
 
@@ -789,7 +743,7 @@ pub const Seen = struct {
 
 /// Owned plan returned by `Registry.beginScheduledLaunch` so the app loop can
 /// verify policy and spawn a fresh 60s `managed_execution` outside the lock.
-pub const ScheduledLaunch = struct {
+const ScheduledLaunch = struct {
     command: []u8,
     until: ?[]u8,
     run_config: StoredRunConfig,
@@ -802,7 +756,7 @@ pub const ScheduledLaunch = struct {
 };
 
 /// Why a read produced no event.
-pub const SkipReason = enum { blank, repeat, queue_full, baseline_ok, unchanged };
+const SkipReason = enum { blank, repeat, queue_full, baseline_ok, unchanged };
 
 /// Why a monitor ended during `ingest`, `completeScheduledRun`, or `fireReminder`.
 pub const EndReason = enum { until, event_limit, command_ended, policy_denied };
@@ -853,7 +807,8 @@ pub const Change = struct {
     storage: std.heap.ArenaAllocator.State,
     next_id: u64,
     entries: []saved.Entry,
-    recent: []EndedItem,
+    /// Whether fx approved each entry, so its approval is saved beside it.
+    approved: []bool,
 
     pub fn deinit(self: Change, alloc: Allocator) void {
         mem_utils.deinit_arena(self.storage.promote(alloc));
@@ -871,8 +826,6 @@ pub const Registry = struct {
     /// outer, `mutex` inner.
     save_mutex: std.Io.Mutex = .init,
     items: collections.List(Item) = .empty,
-    /// Bounded recent ended monitors (newest first, at most `max_history`).
-    history: std.ArrayList(EndedItem) = .empty,
     /// Settled pause-stop outcomes waiting for the main loop to report.
     pause_outcomes: collections.List(PauseOutcome) = .empty,
     /// Owner-bound deferred control actions queued on input and drained on tick.
@@ -884,10 +837,6 @@ pub const Registry = struct {
     /// changed (`takeChange`).
     version: u64 = 0,
     saved_version: u64 = 0,
-    /// What the agent reads after a restart that ended its monitors, until the
-    /// loop posts it. Owned.
-    restart_note: ?[]u8 = null,
-    last_note_ms: i64 = 0,
     last_save_ms: i64 = 0,
     /// How many monitors the footer last showed (`takeCountChange`).
     shown_count: usize = 0,
@@ -906,6 +855,10 @@ pub const Registry = struct {
     /// Set when the opened session's monitor record uses a newer or malformed
     /// schema we must not rewrite or delete (RULES.md R3.5).
     read_only_record: bool = false,
+    /// Set with `read_only_record` when the record is an older one fx keeps
+    /// but never starts: the first monitor fx starts replaces it, so that
+    /// monitor survives the next reopen.
+    legacy_record: bool = false,
     /// Set once `releaseSession` runs right before `closeV2Session` drops the
     /// session's exclusive writer lock, preventing late writes after unlock (R3.6).
     session_released: bool = false,
@@ -915,10 +868,6 @@ pub const Registry = struct {
     /// Counts failed periodic background saves for `periodic_save_failed_version`.
     periodic_save_failures: u8 = 0,
     periodic_save_failed_version: u64 = 0,
-    /// Number of `persistNow` disk writes currently executing. Checked
-    /// lock-free by upgrade readiness so pending writes block without waiting
-    /// on `save_mutex` on the input/render loop (R2.1).
-    active_saves: std.atomic.Value(usize) = .init(0),
 
     pub const AddError = error{ TooManyMonitors, InvalidSchedule, InvalidUntil, UntilTooLong, OutOfMemory };
     pub const RestoreError = error{ TooManyMonitors, DuplicateId, InvalidId, InvalidSchedule, InvalidUntil, UntilTooLong, EventLimitReached, MissingRunConfig, UnexpectedRunConfig, OutOfMemory };
@@ -926,8 +875,6 @@ pub const Registry = struct {
     pub fn deinit(self: *Registry) void {
         for (self.items.items) |*item| freeItem(self.alloc, item);
         self.items.deinit(self.alloc);
-        for (self.history.items) |entry| freeEndedItem(self.alloc, entry);
-        self.history.deinit(self.alloc);
         for (self.pause_outcomes.items) |outcome| outcome.deinit(self.alloc);
         self.pause_outcomes.deinit(self.alloc);
         if (self.pending_actions.items.len > 0) {
@@ -937,7 +884,6 @@ pub const Registry = struct {
         self.pending_actions.deinit(self.alloc);
         for (self.pending_notices.items) |notice| notice.deinit(self.alloc);
         self.pending_notices.deinit(self.alloc);
-        if (self.restart_note) |text| mem_utils.free(self.alloc, text);
         if (self.session) |id| mem_utils.free(self.alloc, id);
     }
 
@@ -977,8 +923,7 @@ pub const Registry = struct {
             .label = label,
             .command = command,
             .until = until_pattern,
-            .in_flight = exec_id.len > 0,
-        }, exec_id, 0, null);
+        }, exec_id, 0, null, false);
     }
 
     /// Registers a scheduled command monitor whose first run (`initial_exec_id`)
@@ -1005,11 +950,10 @@ pub const Registry = struct {
             .until = until_pattern,
             .every = every_text,
             .next_run_ms = next_run_ms,
-            .in_flight = initial_exec_id.len > 0,
             .workspace_root = fp.resolved_cwd,
             .placement = toSavedPlacement(fp.placement),
             .placement_profile = fp.placement_profile,
-        }, initial_exec_id, every_ms, run_config);
+        }, initial_exec_id, every_ms, run_config, initial_exec_id.len > 0);
     }
 
     /// Registers a recurring reminder (`every` + `prompt`, no command). First
@@ -1032,7 +976,7 @@ pub const Registry = struct {
             .every = every_text,
             .next_run_ms = next_run_ms,
             .start_args_json = start_args_json,
-        }, "", every_ms, null);
+        }, "", every_ms, null, false);
     }
 
     /// A fresh start mints a new ID. Only a schedule
@@ -1055,25 +999,25 @@ pub const Registry = struct {
             .workspace_root = definition.workspace_root,
             .placement = definition.placement,
             .placement_profile = definition.placement_profile,
-            .in_flight = kind != .reminder,
         };
         switch (input) {
-            .stream => |exec_id| return self.addItem(alloc, entry, exec_id, 0, null),
+            .stream => |exec_id| return self.addItem(alloc, entry, exec_id, 0, null, false),
             .reminder => |args| {
                 entry.start_args_json = args;
-                return self.addItem(alloc, entry, "", interval_ms, null);
+                return self.addItem(alloc, entry, "", interval_ms, null, false);
             },
             .scheduled_command => |cfg| {
                 const fp = managed_execution.admittedFingerprint(cfg.authority);
                 entry.workspace_root = entry.workspace_root orelse fp.resolved_cwd;
                 entry.placement = toSavedPlacement(fp.placement);
                 entry.placement_profile = fp.placement_profile;
-                return self.addItem(alloc, entry, "", interval_ms, cfg);
+                // The caller launches the first run right after.
+                return self.addItem(alloc, entry, "", interval_ms, cfg, true);
             },
         }
     }
 
-    fn addItem(self: *Registry, alloc: Allocator, definition: saved.Entry, exec_id: []const u8, every_ms: i64, config: ?RunConfigInput) AddError![]u8 {
+    fn addItem(self: *Registry, alloc: Allocator, definition: saved.Entry, exec_id: []const u8, every_ms: i64, config: ?RunConfigInput, in_flight: bool) AddError![]u8 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -1086,13 +1030,21 @@ pub const Registry = struct {
         spec.id = minted_id;
         if (spec.started_at_ms <= 0) spec.started_at_ms = io_mod.milliTimestamp();
 
-        const item = try buildItem(self.alloc, spec, exec_id, every_ms, config, false);
+        var item = try buildItem(self.alloc, spec, exec_id, every_ms, config, false);
         errdefer freeItem(self.alloc, &item);
+        item.in_flight = in_flight;
+        // Every start reaches here only after its permission check passed.
+        item.approved = true;
         const caller_id = try dupeText(alloc, minted_id);
         errdefer mem_utils.free(alloc, caller_id);
 
         try self.items.append(self.alloc, item);
         if (definition.id.len == 0) self.next_id = minted_num +| 1;
+        if (self.legacy_record) {
+            debug_trace.logf("monitor", "event=record_replaced reason=legacy id={s}", .{traceId(minted_id)});
+            self.legacy_record = false;
+            self.read_only_record = false;
+        }
         self.version += 1;
         return caller_id;
     }
@@ -1125,15 +1077,41 @@ pub const Registry = struct {
         var spec = entry;
         spec.paused = paused;
         spec.pause_reason = pause_reason;
+        // An entry of an older record saved no placement: it takes the one
+        // its restart was admitted with, so the next reopen checks it.
+        if (spec.placement == null) if (config) |cfg| {
+            const fp = managed_execution.admittedFingerprint(cfg.authority);
+            spec.placement = toSavedPlacement(fp.placement);
+            spec.placement_profile = fp.placement_profile;
+        };
         const active_stream = !paused and kind == .stream;
-        spec.in_flight = if (paused) entry.in_flight else active_stream;
-        const item = try buildItem(self.alloc, spec, "", every_ms, config, true);
+        var item = try buildItem(self.alloc, spec, "", every_ms, config, true);
         errdefer freeItem(self.alloc, &item);
+        item.held = paused and !entry.paused;
 
         try self.items.append(self.alloc, item);
         if (number +| 1 > self.next_id) self.next_id = number +| 1;
         if (active_stream) self.version += 1;
         self.menu_revision +%= 1;
+    }
+
+    /// Marks restored monitor `id` as one fx approved, once its saved
+    /// approval covers the exact entry.
+    pub fn markApproved(self: *Registry, id: []const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return;
+        // Its approval is already saved, so nothing changed on disk.
+        self.items.items[index].approved = true;
+    }
+
+    pub fn isApproved(self: *Registry, id: []const u8) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return false;
+        return self.items.items[index].approved;
     }
 
     /// Attaches a restarted backing `exec_id` to a restored stream monitor.
@@ -1147,20 +1125,19 @@ pub const Registry = struct {
         const owned = try dupeText(self.alloc, exec_id);
         mem_utils.free(self.alloc, item.exec_id);
         item.exec_id = owned;
-        item.in_flight = exec_id.len > 0;
         return true;
     }
 
     /// Marks monitor `id` paused with `reason` (keeping it in the registry and
     /// snapshot without polling it).
-    pub fn pauseItem(self: *Registry, id: []const u8, reason: []const u8, clear_in_flight: bool) void {
+    pub fn pauseItem(self: *Registry, id: []const u8, reason: []const u8) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const index = self.indexOfLocked(id) orelse return;
         const item = &self.items.items[index];
         item.paused = true;
-        if (clear_in_flight) item.in_flight = false;
+        item.held = true;
         if (dupeText(self.alloc, reason)) |owned| {
             if (item.pause_reason) |old| mem_utils.free(self.alloc, old);
             item.pause_reason = owned;
@@ -1171,19 +1148,12 @@ pub const Registry = struct {
 
     /// Takes `id` out. Returns false when it is not a monitor.
     pub fn remove(self: *Registry, id: []const u8) bool {
-        return self.removeWithReason(id, .user_stopped, null);
-    }
-
-    /// Takes `id` out and records it in recent ended history with `reason` and
-    /// optional `detail`. Returns false when it is not a monitor.
-    pub fn removeWithReason(self: *Registry, id: []const u8, reason: StopReason, detail: ?[]const u8) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (self.items.items, 0..) |item, index| {
             if (!std.mem.eql(u8, item.id, id)) continue;
             const removed = self.items.orderedRemove(index);
-            self.recordEndedLocked(&removed, reason, detail, io_mod.milliTimestamp());
             freeItem(self.alloc, &removed);
             self.version += 1;
             return true;
@@ -1192,7 +1162,7 @@ pub const Registry = struct {
     }
 
     /// Removes `id` because its backing execution disappeared unexpectedly,
-    /// records it in recent history, and queues one unexpected-stop notice.
+    /// and queues one unexpected-stop notice.
     /// Returns false if already removed.
     pub fn removeUnexpected(self: *Registry, id: []const u8) bool {
         const io = io_mod.getIo();
@@ -1203,7 +1173,6 @@ pub const Registry = struct {
             self.queueNoticeLocked(item.id, item.label, .{ .unexpected_stop = .unknown }, noticeFingerprint(.unexpected_stop, 0)) catch |err|
                 debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
             const removed = self.items.orderedRemove(index);
-            self.recordEndedLocked(&removed, .command_ended, "entry gone", io_mod.milliTimestamp());
             freeItem(self.alloc, &removed);
             self.version += 1;
             return true;
@@ -1222,20 +1191,6 @@ pub const Registry = struct {
         return ids;
     }
 
-    pub fn noteLogEvicted(self: *Registry, session: []const u8, number: u64) void {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.session) |known| if (!std.mem.eql(u8, known, session)) return;
-        for (self.history.items) |*entry| {
-            if (!entry.has_log_file or saved.parseMonitorNumber(entry.id) != number) continue;
-            entry.has_log_file = false;
-            self.version += 1;
-            self.menu_revision +%= 1;
-            return;
-        }
-    }
-
     pub fn noteLogFailure(self: *Registry, id: []const u8) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -1248,7 +1203,6 @@ pub const Registry = struct {
     }
 
     /// Notes that `mon-N.log` now exists on disk so an open menu refreshes once.
-    /// Updates recent history too when the final read wrote after removal.
     pub fn noteLogWritten(self: *Registry, id: []const u8) void {
         self.noteSessionLogWritten(null, id);
     }
@@ -1268,16 +1222,6 @@ pub const Registry = struct {
                 self.version += 1;
                 self.menu_revision +%= 1;
             }
-            return;
-        }
-        for (self.history.items) |*entry| {
-            if (!std.mem.eql(u8, entry.id, id)) continue;
-            if (!entry.has_log_file) {
-                entry.has_log_file = true;
-                self.version += 1;
-                self.menu_revision +%= 1;
-            }
-            return;
         }
     }
 
@@ -1301,8 +1245,7 @@ pub const Registry = struct {
 
     /// Moves `id` out whole, preserving its execution ID, `until` regex,
     /// pending output, partial line, and event count, so a failed stop can put
-    /// it back with `restore`. Free a successful stop with `freeKept` or
-    /// `freeKeptWithReason`.
+    /// it back with `restore`. Free a successful stop with `freeKept`.
     pub fn removeKeeping(self: *Registry, id: []const u8) ?Item {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -1330,14 +1273,6 @@ pub const Registry = struct {
     }
 
     pub fn freeKept(self: *Registry, kept: Item) void {
-        self.freeKeptWithReason(kept, .agent_stopped, null);
-    }
-
-    pub fn freeKeptWithReason(self: *Registry, kept: Item, reason: StopReason, detail: ?[]const u8) void {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        self.recordEndedLocked(&kept, reason, detail, io_mod.milliTimestamp());
-        self.mutex.unlock(io);
         freeItem(self.alloc, &kept);
     }
 
@@ -1410,13 +1345,6 @@ pub const Registry = struct {
             if (item.paused) paused += 1;
         }
         return paused;
-    }
-
-    pub fn historyCount(self: *Registry) usize {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        return self.history.items.len;
     }
 
     /// Counts live non-reminder watches (stream and scheduled commands) and
@@ -1506,6 +1434,7 @@ pub const Registry = struct {
         }
 
         item.paused = true;
+        item.held = false;
         item.in_flight = false;
         item.stopping = false;
         self.version += 1;
@@ -1541,6 +1470,7 @@ pub const Registry = struct {
         }
         item.stopping = false;
         item.paused = true;
+        item.held = false;
         item.in_flight = false;
         self.pushPauseOutcomeLocked(id, null);
         self.version += 1;
@@ -1691,7 +1621,7 @@ pub const Registry = struct {
         if (item.pause_reason) |reason| mem_utils.free(self.alloc, reason);
         item.pause_reason = null;
         item.paused = false;
-        item.in_flight = item.kind == .stream;
+        item.held = false;
         if (item.kind != .stream) {
             if (item.next_run_ms) |next_ms| {
                 item.next_run_ms = schedule_mod.advanceNext(now_ms, next_ms, item.every_ms);
@@ -1805,16 +1735,7 @@ pub const Registry = struct {
             self.menu_revision +%= 1;
         }
         if (result == .post_final) {
-            const reason: StopReason = switch (result.post_final.reason) {
-                .until => .until_matched,
-                .event_limit => .event_limit,
-                .command_ended => .command_ended,
-                .policy_denied => .policy_denied,
-            };
-            var buf: [64]u8 = undefined;
-            const detail = if (reason == .command_ended) formatEndedDetail(&buf, endedOf(state)) else null;
             const removed = self.items.orderedRemove(index);
-            self.recordEndedLocked(&removed, reason, detail, now_ms);
             freeItem(self.alloc, &removed);
             self.version += 1;
         }
@@ -1980,7 +1901,7 @@ pub const Registry = struct {
     /// `next_run_ms` strictly past `now_ms` (`tests/tla/monitor/MonitorSchedule.tla`
     /// NoOverlapAndNoReminderProcess, SingleCatchUpAfterSleep). When ready to
     /// launch, marks `in_flight = true`, advances `next_run_ms`, and returns an
-    /// owned `ScheduledLaunch` so the caller persists `in_flight` before spawn.
+    /// owned `ScheduledLaunch` for the caller to spawn.
     pub fn beginScheduledLaunch(self: *Registry, alloc: Allocator, id: []const u8, now_ms: i64) Allocator.Error!?ScheduledLaunch {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -2018,8 +1939,8 @@ pub const Registry = struct {
         return .{ .command = cmd, .until = until, .run_config = cloned };
     }
 
-    /// Clears `in_flight` on a scheduled command whose pre-launch persist or
-    /// process spawn failed before any child started.
+    /// Clears `in_flight` on a scheduled command whose process spawn failed
+    /// before any child started.
     pub fn cancelScheduledInFlight(self: *Registry, id: []const u8) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -2124,7 +2045,6 @@ pub const Registry = struct {
                 errdefer mem_utils.free(alloc, label);
                 self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
                 const removed = self.items.orderedRemove(index);
-                self.recordEndedLocked(&removed, .event_limit, null, now_ms);
                 freeItem(self.alloc, &removed);
                 self.version += 1;
                 return .{ .post_final = .{
@@ -2157,7 +2077,6 @@ pub const Registry = struct {
             if (read.matchingLine(re, output, 0, false)) |line| {
                 const result = try untilResult(alloc, item, line, false);
                 const removed = self.items.orderedRemove(index);
-                self.recordEndedLocked(&removed, .until_matched, null, now_ms);
                 freeItem(self.alloc, &removed);
                 self.version += 1;
                 return result;
@@ -2190,7 +2109,6 @@ pub const Registry = struct {
                 errdefer mem_utils.free(alloc, label);
                 self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
                 const removed = self.items.orderedRemove(index);
-                self.recordEndedLocked(&removed, .event_limit, null, now_ms);
                 freeItem(self.alloc, &removed);
                 self.version += 1;
                 return .{ .post_final = .{
@@ -2239,7 +2157,6 @@ pub const Registry = struct {
             errdefer mem_utils.free(alloc, label);
             self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
             const removed = self.items.orderedRemove(index);
-            self.recordEndedLocked(&removed, .event_limit, null, now_ms);
             freeItem(self.alloc, &removed);
             self.version += 1;
             return .{ .post_final = .{
@@ -2308,7 +2225,6 @@ pub const Registry = struct {
             errdefer mem_utils.free(alloc, label);
             self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
             const removed = self.items.orderedRemove(index);
-            self.recordEndedLocked(&removed, .event_limit, null, now_ms);
             freeItem(self.alloc, &removed);
             self.version += 1;
             return .{ .post_final = .{
@@ -2364,7 +2280,6 @@ pub const Registry = struct {
             debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
         }
         const removed = self.items.orderedRemove(index);
-        self.recordEndedLocked(&removed, .policy_denied, reason, io_mod.milliTimestamp());
         freeItem(self.alloc, &removed);
         self.version += 1;
         return .{ .post_final = .{
@@ -2506,11 +2421,6 @@ pub const Registry = struct {
         }
     };
 
-    /// Pure rule for whether a closing session keeps its log folder.
-    pub fn closeLogAction(has_live: bool, has_pending_note: bool) CloseLogAction {
-        return if (has_live or has_pending_note) .keep else .remove_logs;
-    }
-
     /// Captures any unsaved monitor record change for `session_id` (bypassing
     /// `saveDue`) and decides whether to keep or remove its log folder. Returns
     /// null when the registry currently belongs to a different session.
@@ -2524,17 +2434,9 @@ pub const Registry = struct {
         if (self.read_only_record) {
             return .{ .change = null, .log_action = .keep };
         }
-        const log_action = closeLogAction(self.items.items.len > 0 or self.history.items.len > 0, self.restart_note != null);
+        const log_action: CloseLogAction = if (self.items.items.len > 0) .keep else .remove_logs;
         const change = try self.takeChangeLocked(alloc);
         return .{ .change = change, .log_action = log_action };
-    }
-
-    /// Whether a restart note is loaded in memory and has not yet posted.
-    pub fn hasRestartNote(self: *Registry) bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        return self.restart_note != null;
     }
 
     /// Marks the current session's on-disk record read-only (e.g. a newer
@@ -2544,6 +2446,17 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.read_only_record = value;
+        self.legacy_record = false;
+    }
+
+    /// Keeps the opened session's older record untouched until fx starts a
+    /// monitor of its own, which then replaces it (finding /284).
+    pub fn keepLegacyRecord(self: *Registry) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.read_only_record = true;
+        self.legacy_record = true;
     }
 
     pub fn isReadOnlyRecord(self: *Registry) bool {
@@ -2589,32 +2502,17 @@ pub const Registry = struct {
         return out.toOwnedSlice(alloc);
     }
 
-    /// Records that stream monitor `id`'s child process was confirmed stopped
-    /// during clean shutdown, permitting safe stream restart on next reopen.
-    pub fn markStreamStoppedForClose(self: *Registry, id: []const u8) void {
+    /// Clears `exec_id` once clean shutdown stopped monitor `id`'s command.
+    /// The monitor starts again on reopen; a run cut short runs on schedule.
+    pub fn clearExecForClose(self: *Registry, id: []const u8) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const index = self.indexOfLocked(id) orelse return;
         const item = &self.items.items[index];
-        if (item.kind != .stream) return;
         mem_utils.free(self.alloc, item.exec_id);
         item.exec_id = &.{};
         item.in_flight = false;
-        self.version += 1;
-    }
-
-    /// Clears `exec_id` during close while keeping `in_flight = true` so an
-    /// interrupted run or unconfirmed stop stays paused on reopen (R3.3).
-    pub fn clearExecKeepingInFlight(self: *Registry, id: []const u8) void {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const index = self.indexOfLocked(id) orelse return;
-        const item = &self.items.items[index];
-        mem_utils.free(self.alloc, item.exec_id);
-        item.exec_id = &.{};
-        item.in_flight = true;
         self.version += 1;
     }
 
@@ -2642,8 +2540,6 @@ pub const Registry = struct {
         session_override: ?[]const u8,
         max_attempts: u8,
     ) PersistResult {
-        _ = self.active_saves.fetchAdd(1, .acquire);
-        defer _ = self.active_saves.fetchSub(1, .release);
         const io = io_mod.getIo();
         self.save_mutex.lockUncancelable(io);
         defer self.save_mutex.unlock(io);
@@ -2657,7 +2553,6 @@ pub const Registry = struct {
             defer self.mutex.unlock(io);
             if (self.read_only_record) return .read_only;
             if (self.session_released) return .skipped;
-            if (self.restart_note != null) return .skipped;
             const sid: []const u8 = if (session_override) |req| blk: {
                 if (self.session) |known| {
                     if (!std.mem.eql(u8, known, req)) return .skipped;
@@ -2679,7 +2574,7 @@ pub const Registry = struct {
         var last_err: anyerror = error.Unexpected;
         var attempt: u8 = 0;
         while (attempt < attempts) : (attempt += 1) {
-            if (saved.saveWithHistory(alloc, home, sid, change.next_id, change.entries, change.recent)) |_| {
+            if (saved.save(alloc, home, sid, change.next_id, change.entries, change.approved)) |_| {
                 self.mutex.lockUncancelable(io);
                 defer self.mutex.unlock(io);
                 if (self.version == snap_version) {
@@ -2702,9 +2597,6 @@ pub const Registry = struct {
     fn takeChangeLocked(self: *Registry, alloc: Allocator) Allocator.Error!?Change {
         if (self.read_only_record) return null;
         if (self.version == self.saved_version) return null;
-        // Keep the on-disk record intact while an unposted restart note still
-        // depends on it (`tests/tla/monitor/MonitorRecords.tla` NoteNotLostBeforePost).
-        if (self.restart_note != null) return null;
         const change = try self.snapshotEntriesLocked(alloc);
         self.saved_version = self.version;
         return change;
@@ -2715,12 +2607,12 @@ pub const Registry = struct {
         errdefer mem_utils.deinit_arena(storage);
         const arena = storage.allocator();
         const entries = try arena.alloc(saved.Entry, self.items.items.len);
-        for (self.items.items, entries) |*item, *entry| {
+        const approved = try arena.alloc(bool, self.items.items.len);
+        for (self.items.items, entries, approved) |*item, *entry, *ok| {
             entry.* = try snapshotEntry(arena, item);
+            ok.* = item.approved;
         }
-        const recent = try arena.alloc(EndedItem, self.history.items.len);
-        for (self.history.items, recent) |entry, *copy| copy.* = try cloneEndedItem(arena, entry);
-        return .{ .storage = storage.state, .next_id = self.next_id, .entries = entries, .recent = recent };
+        return .{ .storage = storage.state, .next_id = self.next_id, .entries = entries, .approved = approved };
     }
 
     /// Whether the record is out of date, read without copying anything.
@@ -2730,138 +2622,6 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         if (self.read_only_record) return false;
         return self.version != self.saved_version;
-    }
-
-    /// Marks streaming monitor `id` as explicitly verified restart-safe (or not)
-    /// by the recovery layer. Returns false when `id` is missing, paused, or not a stream.
-    pub fn setRestartSafe(self: *Registry, id: []const u8, safe: bool) bool {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const index = self.indexOfLocked(id) orelse return false;
-        const item = &self.items.items[index];
-        if (item.kind != .stream or item.paused) return false;
-        item.restart_safe = safe;
-        return true;
-    }
-
-    pub const ActiveStream = struct { entry: saved.Entry, attached: bool };
-
-    /// The caller owns the arena and checks authority outside the lock.
-    pub fn snapshotActiveStreamsForUpgrade(self: *Registry, storage: *std.heap.ArenaAllocator) Allocator.Error![]const ActiveStream {
-        const arena = storage.allocator();
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        var streams: collections.List(ActiveStream) = .empty;
-        for (self.items.items) |*item| {
-            if (item.paused or item.kind != .stream) continue;
-            const entry = try snapshotDefinition(arena, item);
-            try streams.append(arena, .{ .entry = entry, .attached = item.exec_id.len != 0 });
-        }
-        return streams.items;
-    }
-
-    /// Typed snapshot of active (non-paused) streaming monitors eligible to
-    /// drain before an automatic upgrade. Paused items never block; in-flight
-    /// scheduled checks (including settled checks not yet consumed) and pending
-    /// writes block; clean quiet schedules allow; active streams require a saved
-    /// session, no unsaved changes, no unconsumed events, writable snapshot, and
-    /// explicit `restart_safe` verification.
-    pub fn upgradeCandidateSnapshot(
-        self: *Registry,
-        alloc: Allocator,
-        active_session_id: ?[]const u8,
-    ) Allocator.Error!UpgradeCandidateSnapshot {
-        if (self.active_saves.load(.acquire) > 0) {
-            return .{ .block_reason = .unsaved_changes };
-        }
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-
-        if (self.restart_note != null or self.pending_actions.items.len > 0 or self.pending_notices.items.len > 0 or self.pause_outcomes.items.len > 0) {
-            return .{ .saved_version = self.saved_version, .block_reason = .unconsumed_events };
-        }
-        if (!self.read_only_record and self.version != self.saved_version) {
-            return .{ .saved_version = self.saved_version, .block_reason = .unsaved_changes };
-        }
-
-        var stream_count: usize = 0;
-        for (self.items.items) |item| {
-            if (item.stopping) return .{ .block_reason = .unsaved_changes };
-            if (item.paused) continue;
-            switch (item.kind) {
-                .stream => stream_count += 1,
-                .scheduled_command => {
-                    if (item.in_flight or item.exec_id.len > 0) {
-                        return .{
-                            .saved_version = self.saved_version,
-                            .block_reason = .in_flight_schedule,
-                        };
-                    }
-                },
-                .reminder => {},
-            }
-        }
-        if (stream_count == 0) {
-            return .{ .saved_version = self.saved_version };
-        }
-        if (self.read_only_record) {
-            return .{
-                .saved_version = self.saved_version,
-                .block_reason = .read_only_record,
-            };
-        }
-
-        const sid = active_session_id orelse return .{
-            .saved_version = self.saved_version,
-            .block_reason = .unsaved_session,
-        };
-        const known = self.session orelse return .{
-            .saved_version = self.saved_version,
-            .block_reason = .unsaved_session,
-        };
-        if (sid.len == 0 or !std.mem.eql(u8, known, sid)) {
-            return .{
-                .saved_version = self.saved_version,
-                .block_reason = .unsaved_session,
-            };
-        }
-
-        for (self.items.items) |item| {
-            if (item.paused or item.kind != .stream) continue;
-            if (item.pending.items.len > 0 or item.partial_line.items.len > 0 or item.partial_overflow) {
-                return .{
-                    .saved_version = self.saved_version,
-                    .block_reason = .unconsumed_events,
-                };
-            }
-            if (!item.restart_safe or item.exec_id.len == 0 or item.events_emitted >= max_events) {
-                return .{
-                    .saved_version = self.saved_version,
-                    .block_reason = .unsafe_stream,
-                };
-            }
-        }
-
-        const owned_sid = try dupeText(alloc, sid);
-        errdefer mem_utils.free(alloc, owned_sid);
-        const out = try alloc.alloc(UpgradeCandidate, stream_count);
-        var copied: usize = 0;
-        errdefer {
-            for (out[0..copied]) |candidate| candidate.deinit(alloc);
-            mem_utils.free(alloc, out);
-        }
-        for (self.items.items) |item| {
-            if (item.paused or item.kind != .stream) continue;
-            const monitor_id = try dupeText(alloc, item.id);
-            errdefer mem_utils.free(alloc, monitor_id);
-            const exec_id = try dupeText(alloc, item.exec_id);
-            out[copied] = .{ .monitor_id = monitor_id, .exec_id = exec_id };
-            copied += 1;
-        }
-        return .{ .session_id = owned_sid, .saved_version = self.saved_version, .candidates = out };
     }
 
     /// Whether periodic background saving still has retry budget for the
@@ -2914,28 +2674,6 @@ pub const Registry = struct {
         self.periodic_save_failures = 0;
     }
 
-    /// Keeps `text` for the loop to post, and frees the one it replaces.
-    pub fn setRestartNote(self: *Registry, text: []u8) void {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.restart_note) |old| mem_utils.free(self.alloc, old);
-        self.restart_note = text;
-    }
-
-    /// The restart note, once, and at most one try a poll gap, so a post that
-    /// keeps failing does not spin the loop. Caller frees it with `alloc`.
-    pub fn takeRestartNote(self: *Registry, now_ms: i64) ?[]u8 {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const text = self.restart_note orelse return null;
-        if (!event_mod.pollDue(now_ms, self.last_note_ms, event_mod.poll_gap_ms)) return null;
-        self.last_note_ms = now_ms;
-        self.restart_note = null;
-        return text;
-    }
-
     /// Whether a save may be tried now: at most once a poll gap, so a record
     /// that cannot be written is retried slowly.
     pub fn saveDue(self: *Registry, now_ms: i64) bool {
@@ -2984,8 +2722,6 @@ pub const Registry = struct {
         const replacement: ?[]u8 = if (same_session) null else if (id) |open| try dupeText(self.alloc, open) else null;
         errdefer if (replacement) |value| mem_utils.free(self.alloc, value);
         const departed = try self.takeDeparted();
-        for (self.history.items) |entry| freeEndedItem(self.alloc, entry);
-        self.history.clearRetainingCapacity();
         for (self.pause_outcomes.items) |outcome| outcome.deinit(self.alloc);
         self.pause_outcomes.clearRetainingCapacity();
         if (self.pending_actions.items.len > 0) {
@@ -2997,6 +2733,7 @@ pub const Registry = struct {
         self.conversation = conversation;
         self.next_id = 1;
         self.read_only_record = false;
+        self.legacy_record = false;
         self.session_released = false;
         self.save_failure_reported = false;
         self.periodic_save_failures = 0;
@@ -3008,13 +2745,6 @@ pub const Registry = struct {
         if (!same_session) {
             if (self.session) |old| mem_utils.free(self.alloc, old);
             self.session = replacement;
-        }
-        // A restart note not yet posted belongs to the conversation that closed;
-        // its on-disk record stays intact for the next time that session opens.
-        if (self.restart_note) |note| {
-            mem_utils.free(self.alloc, note);
-            self.restart_note = null;
-            debug_trace.logf("monitor", "event=restart_note_dropped reason=session_changed", .{});
         }
         if (self.pending_notices.items.len > 0) {
             debug_trace.logf("monitor", "event=notices_dropped count={d} reason=session_changed", .{self.pending_notices.items.len});
@@ -3058,41 +2788,9 @@ pub const Registry = struct {
         return true;
     }
 
-    pub fn restoreRecent(self: *Registry, recent: []const EndedItem) Allocator.Error!void {
-        if (recent.len == 0) return;
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.history.items.len != 0) return;
-        try self.history.ensureTotalCapacity(self.alloc, recent.len);
-        errdefer {
-            for (self.history.items) |entry| freeEndedItem(self.alloc, entry);
-            self.history.clearRetainingCapacity();
-        }
-        for (recent) |entry| self.history.appendAssumeCapacity(try cloneEndedItem(self.alloc, entry));
-        self.menu_revision +%= 1;
-    }
-
-    fn recordEndedLocked(self: *Registry, item: *const Item, reason: StopReason, detail: ?[]const u8, now_ms: i64) void {
-        const ended = buildEndedItem(self.alloc, item, reason, detail, now_ms) catch |err| {
-            debug_trace.logf("monitor", "event=history_drop id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
-            return;
-        };
-        self.history.insert(self.alloc, 0, ended) catch |err| {
-            freeEndedItem(self.alloc, ended);
-            debug_trace.logf("monitor", "event=history_drop id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
-            return;
-        };
-        self.version += 1;
-        while (self.history.items.len > max_history) {
-            if (self.history.pop()) |oldest| freeEndedItem(self.alloc, oldest);
-        }
-        self.menu_revision +%= 1;
-    }
-
-    /// Snapshots all running, paused, stopping, and recently ended monitors for
-    /// the inline `/monitor` menu without performing disk I/O (derives log paths
-    /// purely from `has_log_file`, `home`, `session_id`, and `mon-N` ID).
+    /// Snapshots all running, paused, and stopping monitors for the inline
+    /// `/monitor` menu and the picker without performing disk I/O (derives log
+    /// paths purely from `has_log_file`, `home`, `session_id`, and `mon-N` ID).
     /// Caller owns the slice and each row (`row.deinit(alloc)`).
     pub fn snapshotMenuRows(
         self: *Registry,
@@ -3100,21 +2798,10 @@ pub const Registry = struct {
         home: ?[]const u8,
         session_id: ?[]const u8,
     ) Allocator.Error![]menu.Row {
-        return self.snapshotRows(alloc, home, session_id, true);
-    }
-
-    /// The combined picker never shows Recent, even when searching.
-    pub fn snapshotPickerRows(self: *Registry, alloc: Allocator) Allocator.Error![]menu.Row {
-        return self.snapshotRows(alloc, null, null, false);
-    }
-
-    fn snapshotRows(self: *Registry, alloc: Allocator, home: ?[]const u8, session_id: ?[]const u8, include_recent: bool) Allocator.Error![]menu.Row {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const history = if (include_recent) self.history.items else &.{};
-        const total = self.items.items.len + history.len;
-        const out = try alloc.alloc(menu.Row, total);
+        const out = try alloc.alloc(menu.Row, self.items.items.len);
         var built: usize = 0;
         errdefer {
             for (out[0..built]) |row| row.deinit(alloc);
@@ -3140,27 +2827,6 @@ pub const Registry = struct {
                 .status = if (item.stopping) .stopping else if (item.paused) .paused else .running,
                 .stop_detail = if (item.paused) item.pause_reason else item.stop_error,
                 .run_active = isActive(item.*) and item.kind == .scheduled_command and item.exec_id.len > 0,
-            });
-            built += 1;
-        }
-        for (history) |entry| {
-            out[built] = try snapshotRow(alloc, home, session_id, .{
-                .id = entry.id,
-                .label = entry.label,
-                .kind = entry.kind,
-                .body = entry.body,
-                .every = entry.every_text,
-                .until = entry.until_pattern,
-                .events_emitted = entry.events_emitted,
-                .started_at_ms = entry.started_at_ms,
-                .last_check_ms = entry.last_check_ms,
-                .last_exit_code = entry.last_exit_code,
-                .last_timed_out = entry.last_timed_out,
-                .latest_output = entry.latest_output,
-                .has_log_file = entry.has_log_file,
-                .status = .ended,
-                .stop_reason = entry.stop_reason,
-                .stop_detail = entry.stop_detail,
             });
             built += 1;
         }
@@ -3347,9 +3013,8 @@ fn snapshotEntry(arena: Allocator, item: *const Item) Allocator.Error!saved.Entr
     entry.baseline = if (item.baseline) |b| .{ .output_hash = b.output_hash, .exit_code = b.exit_code } else null;
     entry.last_hash = item.last_hash;
     entry.start_args_json = try dupeOptional(arena, item.start_args_json);
-    entry.paused = item.paused or item.stopping;
-    entry.pause_reason = try dupeOptional(arena, item.pause_reason);
-    entry.in_flight = item.in_flight;
+    entry.paused = (item.paused and !item.held) or item.stopping;
+    entry.pause_reason = if (item.held) null else try dupeOptional(arena, item.pause_reason);
     entry.details = .{
         .last_check_ms = item.last_check_ms,
         .last_event_ms = item.last_event_ms,
@@ -3389,49 +3054,6 @@ fn derivedLogPath(
     };
 }
 
-fn formatEndedDetail(buf: *[64]u8, ended: event_mod.Ended) ?[]const u8 {
-    return switch (ended) {
-        .exit_code => |code| std.mem.print(buf, "exit {d}", .{code}) catch null,
-        .signal => |sig| std.mem.print(buf, "signal {d}", .{sig}) catch null,
-        else => null,
-    };
-}
-
-fn buildEndedItem(
-    alloc: Allocator,
-    item: *const Item,
-    reason: StopReason,
-    detail: ?[]const u8,
-    ended_ms: i64,
-) Allocator.Error!EndedItem {
-    return cloneEndedItem(alloc, .{
-        .kind = item.kind,
-        .id = item.id,
-        .label = item.label,
-        .body = if (item.kind == .reminder) item.prompt orelse "" else item.command,
-        .every_text = item.every_text,
-        .until_pattern = item.until_pattern,
-        .events_emitted = item.events_emitted,
-        .started_at_ms = item.started_at_ms,
-        .last_check_ms = item.last_check_ms,
-        .last_exit_code = item.last_exit_code,
-        .last_timed_out = item.last_timed_out,
-        .latest_output = item.latest_output,
-        .has_log_file = item.has_log_file,
-        .stop_reason = reason,
-        .stop_detail = detail,
-        .ended_ms = ended_ms,
-    });
-}
-
-fn cloneEndedItem(alloc: Allocator, item: EndedItem) Allocator.Error!EndedItem {
-    return cloneRecord(alloc, item);
-}
-
-fn freeEndedItem(alloc: Allocator, entry: EndedItem) void {
-    freeRecordText(alloc, entry);
-}
-
 fn requestForItem(item: *const Item) AdmissionRequest {
     return .{
         .monitor_id = item.id,
@@ -3441,6 +3063,8 @@ fn requestForItem(item: *const Item) AdmissionRequest {
         .start_args_json = item.start_args_json,
         .current_every = item.every_text,
         .until_pattern = item.until_pattern,
+        .placement = if (item.placement) |placement| toSavedPlacement(placement) else null,
+        .placement_profile = item.placement_profile,
     };
 }
 
@@ -3521,7 +3145,7 @@ fn safeEncodedTailStart(encoded: []const u8, max_bytes: usize) usize {
 /// `latest_output_scan_bytes` window so multi-MiB output never triggers a full
 /// scan. Preserves the newest bytes/lines on UTF-8 boundaries when an earlier
 /// line is oversized. Returns null when blank.
-pub fn composeLatestOutput(alloc: Allocator, output: []const u8) Allocator.Error!?[]u8 {
+fn composeLatestOutput(alloc: Allocator, output: []const u8) Allocator.Error!?[]u8 {
     if (output.len == 0) return null;
     const scan_start = if (output.len > latest_output_scan_bytes)
         utf8StartAtOrAfter(output, output.len - latest_output_scan_bytes)
@@ -3588,7 +3212,7 @@ noinline fn duplicateStrings(alloc: Allocator, texts: []?[]const u8) Allocator.E
 }
 
 pub fn freeRecordText(alloc: Allocator, value: anytype) void {
-    comptime std.debug.assert(@TypeOf(value) == menu.Row or @TypeOf(value) == AdmissionRequest or @TypeOf(value) == EndedItem);
+    comptime std.debug.assert(@TypeOf(value) == menu.Row or @TypeOf(value) == AdmissionRequest);
     const fields = @typeInfo(@TypeOf(value)).@"struct";
     inline for (fields.field_names, fields.field_types) |name, T| {
         if (T == []const u8 or T == ?[]const u8) {
@@ -3630,7 +3254,6 @@ fn buildItem(alloc: Allocator, spec: saved.Entry, exec_id: []const u8, every_ms:
         .first_run_done = spec.first_run_done,
         .placement = if (spec.placement) |v| fromSavedPlacement(v) else null,
         .paused = spec.paused,
-        .in_flight = spec.in_flight,
         .last_hash = spec.last_hash,
         .events_emitted = spec.events_emitted,
         .has_log_file = spec.details.has_log_file,
@@ -4003,7 +3626,7 @@ test "monitor delivery releases the final line exactly once on allocation failur
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }
 
-test "monitor preview: a split line keeps its meaning in Active and Recent" {
+test "monitor preview: a split line keeps its meaning" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
@@ -4015,8 +3638,7 @@ test "monitor preview: a split line keeps its meaning in Active and Recent" {
         try std.testing.expectEqual(i == 3, result == .post_final);
         if (i == 1) try std.testing.expectEqualStrings("NOT DONE", registry.items.items[0].latest_output.?);
     }
-    try std.testing.expectEqual(StopReason.until_matched, registry.history.items[0].stop_reason);
-    try std.testing.expectEqualStrings("NOT DONE\nDONE", registry.history.items[0].latest_output.?);
+    try std.testing.expectEqual(@as(usize, 0), registry.items.items.len);
 }
 
 test "monitor preview: rolling past the cap and resuming never splice unrelated bytes" {
@@ -4092,7 +3714,7 @@ test "ingest: until wins tie on 100th event and 100th event without until ends m
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
 
-    // Case 1: 99 ordinary events, then `until` matches on event #100 -> `until` wins.
+    // Case 1: 99 ordinary events, then `until` matches on the 100th event -> `until` wins.
     const id1 = try registry.add(alloc, "shell-1", "tie", "cmd", "merged");
     defer alloc.free(id1);
     var line_buf: [32]u8 = undefined;
@@ -4256,7 +3878,7 @@ test "the list names each monitor with its end conditions, and says so when none
     try std.testing.expectEqualStrings("mon-1\tci\tgh pr checks 9 --watch\t0/100 events\n", one);
 }
 
-test "flushForSession flushes unsaved changes immediately, respects session ownership, and keeps logs while monitors or pending notes exist" {
+test "flushForSession flushes unsaved changes immediately, respects session ownership, and keeps logs while monitors exist" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
@@ -4287,31 +3909,15 @@ test "flushForSession flushes unsaved changes immediately, respects session owne
     try std.testing.expect(switched.opened);
     try std.testing.expect(!registry.hasUnsaved());
 
-    // A pending unposted restart note keeps logs on close even with 0 live monitors,
-    // and starting then stopping a monitor before the note posts does not wipe the record.
-    registry.setRestartNote(try alloc.dupe(u8, "pending note"));
-    const temp_id = try registry.add(alloc, "shell-tmp", "tmp", "sleep 60", null);
-    defer alloc.free(temp_id);
-    try std.testing.expect(registry.remove(temp_id));
-    const plan2 = (try registry.flushForSession(alloc, "sess-b")) orelse return error.ExpectedPlan;
-    defer plan2.deinit(alloc);
-    try std.testing.expectEqual(Registry.CloseLogAction.keep, plan2.log_action);
-    try std.testing.expect(plan2.change == null);
-
-    // Recent monitors still provide access to retained logs.
-    const posted = registry.takeRestartNote(20_000).?;
-    alloc.free(posted);
+    // Once the last monitor stops, the record goes and so do the logs.
     const id2 = try registry.add(alloc, "shell-2", "build", "sleep 60", null);
     defer alloc.free(id2);
     try std.testing.expect(registry.remove(id2));
-    const plan3 = (try registry.flushForSession(alloc, "sess-b")) orelse return error.ExpectedPlan;
-    defer plan3.deinit(alloc);
-    try std.testing.expectEqual(Registry.CloseLogAction.keep, plan3.log_action);
-    try std.testing.expect(plan3.change != null);
-    try std.testing.expectEqual(@as(usize, 0), plan3.change.?.entries.len);
-    try std.testing.expectEqual(2, plan3.change.?.recent.len);
-    try std.testing.expectEqualStrings(id2, plan3.change.?.recent[0].id);
-    try std.testing.expectEqualStrings(temp_id, plan3.change.?.recent[1].id);
+    const plan2 = (try registry.flushForSession(alloc, "sess-b")) orelse return error.ExpectedPlan;
+    defer plan2.deinit(alloc);
+    try std.testing.expectEqual(Registry.CloseLogAction.remove_logs, plan2.log_action);
+    try std.testing.expect(plan2.change != null);
+    try std.testing.expectEqual(@as(usize, 0), plan2.change.?.entries.len);
 
     _ = try registry.followSession("sess-c", 3);
     const empty = (try registry.flushForSession(alloc, "sess-c")).?;
@@ -4526,7 +4132,7 @@ test "restoreEntry restores reminder with id, started_at_ms, next_run_ms, events
     try std.testing.expect(!registry.contains("mon-4"));
 }
 
-test "restoreEntry handles active scheduled, active stream pending in_flight, config rules, and paused entries" {
+test "restoreEntry handles active scheduled, active stream, config rules, and paused entries" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
@@ -4565,13 +4171,12 @@ test "restoreEntry handles active scheduled, active stream pending in_flight, co
         .workspace_root = "/tmp",
         .placement = .local,
         .paused = true,
-        .in_flight = true,
     };
     // Paused restore rejects config.
     try std.testing.expectError(error.UnexpectedRunConfig, registry.restoreEntry(paused_entry, testRunConfig(), "paused"));
-    try registry.restoreEntry(paused_entry, null, "previous command may still be running after crash");
+    try registry.restoreEntry(paused_entry, null, "paused by you");
 
-    // Active stream restore rejects config, marks in_flight=true with empty exec_id, compiles until, and bumps version.
+    // Active stream restore rejects config, starts with an empty exec_id, compiles until, and bumps version.
     const stream_entry: saved.Entry = .{
         .id = "mon-4",
         .kind = .stream,
@@ -4581,7 +4186,6 @@ test "restoreEntry handles active scheduled, active stream pending in_flight, co
         .started_at_ms = 1_799_000_001_000,
         .workspace_root = "/tmp",
         .placement = .local,
-        .in_flight = false,
         .details = .{ .has_log_file = true, .latest_output = "booting" },
     };
     try std.testing.expectError(error.UnexpectedRunConfig, registry.restoreEntry(stream_entry, testRunConfig(), null));
@@ -4607,10 +4211,9 @@ test "restoreEntry handles active scheduled, active stream pending in_flight, co
     try std.testing.expectEqual(@as(usize, 3), change.entries.len);
     try std.testing.expect(change.entries[0].details.has_log_file);
     try std.testing.expectEqual(@as(?i64, 0), change.entries[0].details.last_exit_code);
-    try std.testing.expect(change.entries[2].in_flight);
     try std.testing.expectEqualStrings("booting", change.entries[2].details.latest_output.?);
 
-    // Overdue tick launches once with in_flight=true, then unchanged output stays silent and clears in_flight.
+    // An overdue tick launches once, then unchanged output stays silent.
     var launch = (try registry.beginScheduledLaunch(alloc, "mon-2", 1_800_000_060_000)).?;
     defer launch.deinit(alloc);
     try std.testing.expect((try registry.beginScheduledLaunch(alloc, "mon-2", 1_800_000_061_000)) == null);
@@ -4620,7 +4223,62 @@ test "restoreEntry handles active scheduled, active stream pending in_flight, co
 
     const listed = try registry.listText(alloc);
     defer alloc.free(listed);
-    try std.testing.expect(std.mem.find(u8, listed, "[paused: previous command may still be running after crash]") != null);
+    try std.testing.expect(std.mem.find(u8, listed, "[paused: paused by you]") != null);
+}
+
+test "monitor recovery: only a monitor fx started, or one whose approval a reopen found, is saved as approved" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const started = try registry.addReminder(alloc, "daily", "Check PRs", "1d", 86_400_000, 900_000, null);
+    defer alloc.free(started);
+    try registry.restoreEntry(.{ .id = "mon-7", .kind = .reminder, .label = "r", .every = "1d", .prompt = "Check", .next_run_ms = 5 }, null, null);
+    try std.testing.expect(registry.isApproved(started));
+    try std.testing.expect(!registry.isApproved("mon-7"));
+    {
+        const change = (try registry.takeChange(alloc)).?;
+        defer change.deinit(alloc);
+        try std.testing.expectEqualSlices(bool, &.{ true, false }, change.approved);
+    }
+    registry.markApproved("mon-7");
+    registry.markUnsaved();
+    const change = (try registry.takeChange(alloc)).?;
+    defer change.deinit(alloc);
+    try std.testing.expectEqualSlices(bool, &.{ true, true }, change.approved);
+}
+
+test "monitor recovery: a monitor fx holds on reopen is saved as running, and one the person paused stays paused" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const base: saved.Entry = .{ .id = "mon-1", .kind = .stream, .label = "watch", .command = "sleep 60", .workspace_root = "/tmp", .placement = .local };
+    // A deny rule held mon-1; the person paused mon-2.
+    try registry.restoreEntry(base, null, "permission policy denies this monitor");
+    var by_person = base;
+    by_person.id = "mon-2";
+    by_person.paused = true;
+    try registry.restoreEntry(by_person, null, "paused");
+    try std.testing.expectEqual(@as(usize, 0), registry.count());
+    registry.markUnsaved();
+    {
+        const change = (try registry.takeChange(alloc)).?;
+        defer change.deinit(alloc);
+        try std.testing.expect(!change.entries[0].paused);
+        try std.testing.expect(change.entries[0].pause_reason == null);
+        try std.testing.expect(change.entries[1].paused);
+        try std.testing.expectEqualStrings("paused", change.entries[1].pause_reason.?);
+    }
+    // Once the person resumes and pauses the held one, it stays paused.
+    try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume("mon-1"));
+    var req = registry.drainDeferredActions();
+    defer req.deinit();
+    try std.testing.expect(try registry.completeResume(req.items()[0].admission, .{ .stream = "" }, 1000));
+    const paused = try registry.pause(alloc, "mon-1");
+    defer paused.deinit(alloc);
+    try std.testing.expectEqual(PauseResult.paused, paused);
+    const change = (try registry.takeChange(alloc)).?;
+    defer change.deinit(alloc);
+    try std.testing.expect(change.entries[0].paused);
 }
 
 test "monitor recovery: a paused stream keeps its until rule across an interrupted run" {
@@ -4633,7 +4291,6 @@ test "monitor recovery: a paused stream keeps its until rule across an interrupt
         .label = "build",
         .command = "tail -f status.txt",
         .until = "^DONE$",
-        .in_flight = true,
     }, null, "interrupted");
     try std.testing.expectEqual(0, registry.count());
     try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume("mon-1"));
@@ -4678,10 +4335,7 @@ test "monitor save snapshot shares storage across fields and outlives the regist
     try std.testing.expectEqual(3, snapshot.entries.len);
     try std.testing.expectEqualStrings("check the build", snapshot.entries[2].prompt.?);
     try std.testing.expectEqualStrings("{}", snapshot.entries[0].start_args_json.?);
-    try std.testing.expectEqualStrings("mon-4", snapshot.recent[0].id);
-    try std.testing.expect(snapshot.recent[0].start_args_json == null);
-    try std.testing.expectEqualStrings("check the build", snapshot.recent[0].body);
-    try std.testing.expect(counted.alloc_index <= snapshot.entries.len + snapshot.recent.len);
+    try std.testing.expect(counted.alloc_index <= snapshot.entries.len);
 }
 
 test "monitor snapshots release partial copies on allocation failure" {
@@ -4693,9 +4347,8 @@ test "monitor snapshots release partial copies on allocation failure" {
             const id = try registry.add(owner, "shell-1", "stream", "echo status", "ready");
             defer owner.free(id);
             registry.noteLogWritten(id);
-            const ended = try registry.addReminder(owner, "build", "check it", "5m", 300_000, 400_000, "{}");
-            defer owner.free(ended);
-            try std.testing.expect(registry.removeWithReason(ended, .user_stopped, "stopped"));
+            const reminder = try registry.addReminder(owner, "build", "check it", "5m", 300_000, 400_000, "{}");
+            defer owner.free(reminder);
 
             const rows = try registry.snapshotMenuRows(alloc, "/tmp", "session-1");
             defer {
@@ -4704,11 +4357,10 @@ test "monitor snapshots release partial copies on allocation failure" {
             }
             try std.testing.expectEqual(2, rows.len);
             try std.testing.expect(rows[0].log_path != null);
-            try std.testing.expectEqualStrings("stopped", rows[1].stop_detail.?);
             const snapshot = (try registry.takeChange(alloc)).?;
             defer snapshot.deinit(alloc);
             try std.testing.expectEqualStrings("ready", snapshot.entries[0].until.?);
-            try std.testing.expectEqualStrings("5m", snapshot.recent[0].every_text.?);
+            try std.testing.expectEqualStrings("5m", snapshot.entries[1].every.?);
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
@@ -4777,222 +4429,43 @@ test "read-only record prevents flush and save changes until session switches, a
     try std.testing.expect(registry.noteSaveFailed());
 }
 
-test "monitor upgrade snapshot defaults restart_safe false and never infers safety from text" {
+test "a kept older record stays untouched until fx starts a monitor, which replaces it; a newer record stays read-only" {
     const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
+    const followed = try registry.followSession("sess-old", 1);
+    if (followed.departed) |d| registry.freeDeparted(d);
 
-    _ = try registry.followSession("sess-1", 1);
-    const stream_id = try registry.add(alloc, "shell-1", "logs", "tail -f /var/log/app.log", null);
-    defer alloc.free(stream_id);
-    const sched_id = try registry.addScheduledCommand(alloc, "shell-2", "poll", "echo ok", "1m", 60_000, 100_000, null, testRunConfig());
-    defer alloc.free(sched_id);
-    // Settle initial scheduled run so schedule is quiet while stream is evaluated.
-    const settled = try registry.completeScheduledRun(alloc, sched_id, "ok\n", 0, false, 40_000, true);
-    defer settled.deinit(alloc);
-    const rem_id = try registry.addReminder(alloc, "ping", "check status", "1d", 86_400_000, 100_000, null);
-    defer alloc.free(rem_id);
+    registry.keepLegacyRecord();
+    try std.testing.expectEqual(PersistResult.read_only, registry.persistNow(alloc, home, "sess-old", 1));
+    const plan = (try registry.flushForSession(alloc, "sess-old")).?;
+    defer plan.deinit(alloc);
+    try std.testing.expect(plan.change == null);
+    try std.testing.expectEqual(Registry.CloseLogAction.keep, plan.log_action);
 
-    if (try registry.takeChange(alloc)) |change| change.deinit(alloc);
+    const id = try registry.addReminder(alloc, "rem", "Check", "30d", 30 * 86_400_000, 1_800_000_000_000, null);
+    defer alloc.free(id);
+    try std.testing.expect(!registry.isReadOnlyRecord());
+    try std.testing.expectEqual(PersistResult{ .saved = 1 }, registry.persistNow(alloc, home, "sess-old", 1));
+    var loaded = saved.load(alloc, home, "sess-old").?;
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 1), loaded.entries.len);
+    const approvals = saved.loadApprovals(alloc, home, "sess-old");
+    try std.testing.expect(approvals.covers("sess-old", loaded.entries[0]));
 
-    // Default restart_safe is false regardless of benign command text.
-    try std.testing.expect(!registry.items.items[0].restart_safe);
-    var blocked = try registry.upgradeCandidateSnapshot(alloc, "sess-1");
-    defer blocked.deinit(alloc);
-    try std.testing.expectEqual(@as(?UpgradeBlockReason, .unsafe_stream), blocked.block_reason);
-    try std.testing.expect(!blocked.hasEligibleStreams());
-
-    // setRestartSafe rejects non-stream monitors and unknown IDs.
-    try std.testing.expect(!registry.setRestartSafe(sched_id, true));
-    try std.testing.expect(!registry.setRestartSafe(rem_id, true));
-    try std.testing.expect(!registry.setRestartSafe("mon-999", true));
-    try std.testing.expect(registry.setRestartSafe(stream_id, true));
-    try std.testing.expect(registry.items.items[0].restart_safe);
-}
-
-test "monitor upgrade snapshot enforces saved session, no unsaved changes, no unconsumed events, and streams only" {
-    const alloc = std.testing.allocator;
-    var registry: Registry = .{ .alloc = alloc };
-    defer registry.deinit();
-
-    // Empty clean registry has no eligible streams and is not blocked.
-    {
-        var empty = try registry.upgradeCandidateSnapshot(alloc, null);
-        defer empty.deinit(alloc);
-        try std.testing.expect(!empty.isBlocked());
-        try std.testing.expect(!empty.hasEligibleStreams());
-        try std.testing.expectEqual(@as(usize, 0), empty.candidates.len);
-    }
-
-    // Add a stream, a settled quiet scheduled command, and a reminder in a saved session.
-    _ = try registry.followSession("sess-42", 1);
-    const stream_id = try registry.add(alloc, "shell-10", "ci", "tail -f ci.log", "DONE");
-    defer alloc.free(stream_id);
-    const sched_id = try registry.addScheduledCommand(alloc, "shell-11", "check", "echo ok", "1m", 60_000, 100_000, null, testRunConfig());
-    defer alloc.free(sched_id);
-    const settled = try registry.completeScheduledRun(alloc, sched_id, "ok\n", 0, false, 40_000, true);
-    defer settled.deinit(alloc);
-    const rem_id = try registry.addReminder(alloc, "remind", "review", "1d", 86_400_000, 100_000, null);
-    defer alloc.free(rem_id);
-    try std.testing.expect(registry.setRestartSafe(stream_id, true));
-
-    // Unsaved changes block.
-    {
-        var snap = try registry.upgradeCandidateSnapshot(alloc, "sess-42");
-        defer snap.deinit(alloc);
-        try std.testing.expectEqual(@as(?UpgradeBlockReason, .unsaved_changes), snap.block_reason);
-    }
-
-    // Save changes.
-    if (try registry.takeChange(alloc)) |change| change.deinit(alloc);
-
-    // Unsaved / mismatched session blocks.
-    {
-        var no_session = try registry.upgradeCandidateSnapshot(alloc, null);
-        defer no_session.deinit(alloc);
-        try std.testing.expectEqual(@as(?UpgradeBlockReason, .unsaved_session), no_session.block_reason);
-
-        var wrong_session = try registry.upgradeCandidateSnapshot(alloc, "sess-other");
-        defer wrong_session.deinit(alloc);
-        try std.testing.expectEqual(@as(?UpgradeBlockReason, .unsaved_session), wrong_session.block_reason);
-    }
-
-    // Clean saved state returns ONLY the active stream candidate (never scheduled or reminder).
-    {
-        var eligible = try registry.upgradeCandidateSnapshot(alloc, "sess-42");
-        defer eligible.deinit(alloc);
-        try std.testing.expect(!eligible.isBlocked());
-        try std.testing.expect(eligible.hasEligibleStreams());
-        try std.testing.expectEqualStrings("sess-42", eligible.session_id.?);
-        try std.testing.expectEqual(@as(usize, 1), eligible.candidates.len);
-        try std.testing.expectEqualStrings(stream_id, eligible.candidates[0].monitor_id);
-        try std.testing.expectEqualStrings("shell-10", eligible.candidates[0].exec_id);
-    }
-
-    // Unconsumed buffered output (inside gap) blocks.
-    {
-        const buffered = try registry.ingest(alloc, stream_id, "line one\n", .running, 1000, false, true);
-        defer buffered.deinit(alloc);
-        try std.testing.expectEqual(IngestResult.buffered, buffered);
-        var snap = try registry.upgradeCandidateSnapshot(alloc, "sess-42");
-        defer snap.deinit(alloc);
-        try std.testing.expectEqual(@as(?UpgradeBlockReason, .unconsumed_events), snap.block_reason);
-
-        // Consuming the event unblocks again.
-        const posted = try registry.ingest(alloc, stream_id, "", .running, 12_000, true, true);
-        defer posted.deinit(alloc);
-        try std.testing.expect(posted == .post_event);
-        if (try registry.takeChange(alloc)) |change| change.deinit(alloc);
-        var after = try registry.upgradeCandidateSnapshot(alloc, "sess-42");
-        defer after.deinit(alloc);
-        try std.testing.expect(after.hasEligibleStreams());
-    }
-
-    // Unconsumed partial `until` line blocks.
-    {
-        const partial = try registry.ingest(alloc, stream_id, "DO", .running, 13_000, false, true);
-        defer partial.deinit(alloc);
-        try std.testing.expectEqual(IngestResult.buffered, partial);
-        // Clear pending to isolate partial_line check.
-        registry.items.items[0].pending.clearRetainingCapacity();
-        var snap = try registry.upgradeCandidateSnapshot(alloc, "sess-42");
-        defer snap.deinit(alloc);
-        try std.testing.expectEqual(@as(?UpgradeBlockReason, .unconsumed_events), snap.block_reason);
-        registry.items.items[0].partial_line.clearRetainingCapacity();
-    }
-
-    // Unposted restart note blocks.
-    {
-        registry.setRestartNote(try alloc.dupe(u8, "previous monitor"));
-        var snap = try registry.upgradeCandidateSnapshot(alloc, "sess-42");
-        defer snap.deinit(alloc);
-        try std.testing.expectEqual(@as(?UpgradeBlockReason, .unconsumed_events), snap.block_reason);
-        if (registry.takeRestartNote(50_000)) |note| alloc.free(note);
-    }
-
-    // markUnsaved blocks again.
-    {
-        registry.markUnsaved();
-        var snap = try registry.upgradeCandidateSnapshot(alloc, "sess-42");
-        defer snap.deinit(alloc);
-        try std.testing.expectEqual(@as(?UpgradeBlockReason, .unsaved_changes), snap.block_reason);
-    }
-}
-
-test "monitor upgrade snapshot blocks in-flight schedules and pending writes, allows paused and clean quiet schedules" {
-    const alloc = std.testing.allocator;
-    var registry: Registry = .{ .alloc = alloc };
-    defer registry.deinit();
-
-    _ = try registry.followSession("sess-v2", 1);
-
-    // Paused stream (even with in_flight = true from a prior crash) never blocks upgrade.
-    try registry.restoreEntry(.{
-        .id = "mon-1",
-        .kind = .stream,
-        .label = "paused-watch",
-        .command = "sleep 60",
-        .started_at_ms = 1_000,
-        .workspace_root = "/tmp",
-        .placement = .local,
-        .paused = true,
-        .in_flight = true,
-    }, null, "previous command may still be running after crash");
-    {
-        var snap = try registry.upgradeCandidateSnapshot(alloc, "sess-v2");
-        defer snap.deinit(alloc);
-        try std.testing.expect(!snap.isBlocked());
-        try std.testing.expect(!snap.hasEligibleStreams());
-        try std.testing.expect(!registry.setRestartSafe("mon-1", true));
-    }
-
-    // Scheduled command in flight blocks (even after takeChange persisted in_flight=true,
-    // covering both running checks and terminal checks not yet consumed by completeScheduledRun).
-    const sched_id = try registry.addScheduledCommand(alloc, "shell-2", "check", "echo ok", "5m", 300_000, 500_000, null, testRunConfig());
-    defer alloc.free(sched_id);
-    if (try registry.takeChange(alloc)) |change| change.deinit(alloc);
-    {
-        var snap = try registry.upgradeCandidateSnapshot(alloc, "sess-v2");
-        defer snap.deinit(alloc);
-        try std.testing.expectEqual(@as(?UpgradeBlockReason, .in_flight_schedule), snap.block_reason);
-    }
-
-    // Once settled and saved, a clean quiet schedule allows upgrade.
-    const settled = try registry.completeScheduledRun(alloc, sched_id, "ok\n", 0, false, 40_000, true);
-    defer settled.deinit(alloc);
-    if (try registry.takeChange(alloc)) |change| change.deinit(alloc);
-    {
-        var snap = try registry.upgradeCandidateSnapshot(alloc, "sess-v2");
-        defer snap.deinit(alloc);
-        try std.testing.expect(!snap.isBlocked());
-        try std.testing.expect(!snap.hasEligibleStreams());
-    }
-
-    // Pending write (active_saves > 0) blocks even when version == saved_version.
-    _ = registry.active_saves.fetchAdd(1, .acquire);
-    {
-        var snap = try registry.upgradeCandidateSnapshot(alloc, "sess-v2");
-        defer snap.deinit(alloc);
-        try std.testing.expectEqual(@as(?UpgradeBlockReason, .unsaved_changes), snap.block_reason);
-    }
-    _ = registry.active_saves.fetchSub(1, .release);
-
-    // Read-only record with an active stream blocks so we never promise a clean snapshot we cannot write.
-    const stream_id = try registry.start(alloc, .{
-        .label = "watch",
-        .command = "sleep 60",
-        .workspace_root = "/tmp",
-        .placement = .local,
-    }, .{ .stream = "shell-3" }, io_mod.milliTimestamp());
-    defer alloc.free(stream_id);
-    try std.testing.expect(registry.setRestartSafe(stream_id, true));
-    if (try registry.takeChange(alloc)) |change| change.deinit(alloc);
+    // A record of a newer fx never yields to a new start.
+    const switched = try registry.followSession("sess-newer", 2);
+    if (switched.departed) |d| registry.freeDeparted(d);
     registry.setReadOnlyRecord(true);
-    {
-        var snap = try registry.upgradeCandidateSnapshot(alloc, "sess-v2");
-        defer snap.deinit(alloc);
-        try std.testing.expectEqual(@as(?UpgradeBlockReason, .read_only_record), snap.block_reason);
-    }
+    const id2 = try registry.addReminder(alloc, "rem2", "Check 2", "30d", 30 * 86_400_000, 1_800_000_000_000, null);
+    defer alloc.free(id2);
+    try std.testing.expect(registry.isReadOnlyRecord());
+    try std.testing.expectEqual(PersistResult.read_only, registry.persistNow(alloc, home, "sess-newer", 2));
 }
 
 test "persistNow guards mismatched session IDs, post-release writes, read-only records, and unsaved conversations" {
@@ -5240,46 +4713,6 @@ test "monitor controls: check now prevents overlap and preserves next_run_ms" {
     }
     try std.testing.expectEqual(@as(?i64, 500_000), seen_after[0].next_run_ms);
     try std.testing.expectEqualStrings("shell-check", seen_after[0].exec_id);
-}
-
-test "monitor controls: recent ended history is bounded to 16, records stop reasons, clears on session switch, and never enters the active picker" {
-    const alloc = std.testing.allocator;
-    var registry: Registry = .{ .alloc = alloc };
-    defer registry.deinit();
-
-    // Add and stop 20 monitors -> history must hold only the most recent 16 (mon-20 down to mon-5).
-    var buf: [32]u8 = undefined;
-    for (1..21) |i| {
-        const exec = try std.mem.print(&buf, "shell-{d}", .{i});
-        const id = try registry.add(alloc, exec, "watch", "echo hi", null);
-        defer alloc.free(id);
-        const kept = registry.removeKeeping(id).?;
-        registry.freeKeptWithReason(kept, if (i % 2 == 0) .user_stopped else .agent_stopped, null);
-    }
-    try std.testing.expectEqual(@as(usize, max_history), registry.historyCount());
-
-    const rows = try registry.snapshotMenuRows(alloc, null, null);
-    defer {
-        for (rows) |row| row.deinit(alloc);
-        alloc.free(rows);
-    }
-    try std.testing.expectEqual(@as(usize, max_history), rows.len);
-    try std.testing.expectEqualStrings("mon-20", rows[0].id);
-    try std.testing.expectEqual(Status.ended, rows[0].status);
-    try std.testing.expectEqual(StopReason.user_stopped, rows[0].stop_reason.?);
-    try std.testing.expectEqualStrings("mon-5", rows[max_history - 1].id);
-    try std.testing.expectEqual(StopReason.agent_stopped, rows[max_history - 1].stop_reason.?);
-
-    const picker = try registry.snapshotPickerRows(alloc);
-    defer alloc.free(picker);
-    try std.testing.expectEqual(0, picker.len);
-    try std.testing.expectEqual(QueueResumeResult.not_found, try registry.queueResume("mon-20"));
-    try std.testing.expectEqual(QueueResumeResult.not_found, try registry.queueResume("mon-1"));
-    try std.testing.expectEqual(0, registry.count());
-
-    // Session switch clears history so ended monitors never leak across sessions.
-    _ = try registry.followSession("sess-next", 2);
-    try std.testing.expectEqual(@as(usize, 0), registry.historyCount());
 }
 
 test "monitor controls: capacity includes paused monitors" {
@@ -5615,7 +5048,7 @@ test "monitor details: optional preview and notice OOM never drops core delivery
     try std.testing.expect(!registry.contains(c_id));
 }
 
-test "monitor log: snapshot derives the retained path without disk access and clears it on switch" {
+test "monitor log: snapshot derives the retained path without disk access" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
@@ -5642,20 +5075,12 @@ test "monitor log: snapshot derives the retained path without disk access and cl
     try std.testing.expect(rows1[0].has_log_file);
     try std.testing.expect(std.mem.endsWith(u8, rows1[0].log_path.?, "mon-1.log"));
 
-    // Stopping the monitor moves it to history while retaining the path for ended watches.
+    // A stopped monitor leaves the list.
     const kept = registry.removeKeeping(id).?;
-    registry.freeKeptWithReason(kept, .user_stopped, null);
+    registry.freeKept(kept);
     const rows2 = try registry.snapshotMenuRows(alloc, "/nonexistent-home-no-disk-io", "sess-1");
-    defer {
-        for (rows2) |row| row.deinit(alloc);
-        alloc.free(rows2);
-    }
-    try std.testing.expectEqual(Status.ended, rows2[0].status);
-    try std.testing.expect(rows2[0].has_log_file);
-
-    try std.testing.expectEqualStrings(rows1[0].log_path.?, rows2[0].log_path.?);
-    _ = try registry.followSession("sess-2", 2);
-    try std.testing.expectEqual(0, registry.historyCount());
+    defer alloc.free(rows2);
+    try std.testing.expectEqual(@as(usize, 0), rows2.len);
 }
 
 test {

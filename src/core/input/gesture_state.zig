@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub const ctrl_c_exit_window_ms: i64 = 3000;
-pub const escape_clear_window_ms: i64 = 500;
+const escape_clear_window_ms: i64 = 500;
 pub const escape_interrupt_window_ms: i64 = 1000;
 
 pub const State = struct {
@@ -34,17 +34,17 @@ pub const State = struct {
     }
 };
 
-pub const PressResult = enum {
+const PressResult = enum {
     armed,
     activated,
 };
 
-pub const PressTransition = struct {
+const PressTransition = struct {
     next: State,
     result: PressResult,
 };
 
-pub const ClearTransition = struct {
+const ClearTransition = struct {
     next: State,
     cleared: bool,
 };

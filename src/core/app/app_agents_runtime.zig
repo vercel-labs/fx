@@ -793,7 +793,7 @@ pub const Handoffs = struct {
 /// agent that owns `host`, or a subagent's message to its parent. It owns
 /// copies of what it carries, so the poster never waits: a slot thread that
 /// waited on the loop could deadlock with a `/close` that joins it.
-pub const ReportPost = struct {
+const ReportPost = struct {
     host: *subagent_tool_host.Runtime,
     kind: enum { report, message },
     /// For a message: whether the host's owner sent it, so it goes to the
@@ -960,7 +960,7 @@ pub const Post = struct {
     }
 };
 
-pub const PostError = error{ OutOfMemory, Cancelled, Failed, ReceiverRestarting };
+const PostError = error{ OutOfMemory, Cancelled, Failed, ReceiverRestarting };
 
 /// Posts `post` and waits until the main loop takes it. Fails with
 /// `Cancelled` when `cancel` is set first or the app shuts down, and with
@@ -1237,7 +1237,7 @@ fn matchesSearchText(name: []const u8, title: []const u8, purpose: []const u8, s
 /// credits or a daily limit, whose wait already told main with its own reason
 /// (`noteChildWaiting`). The reason names the kind only: never the question, a
 /// field value or a URL (`R4.8`).
-pub fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: bool) ?[]const u8 {
+fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: bool) ?[]const u8 {
     return switch (source) {
         .agent_question, .route_recovery => null,
         .mcp_elicitation => if (sign_in) "an MCP server asks to sign in" else "an MCP server asks for input",
@@ -2416,7 +2416,7 @@ pub fn Runtime(comptime App: type) type {
         fn snapshotOriginMonitors(app: *App, owner: AgentsMenu.MonitorOwner) Allocator.Error![]monitor.menu.Row {
             if (comptime !monitor.supported or !@hasField(AppAgent, "monitors")) return &.{};
             const agent = monitorOwnerAgent(app, owner) orelse return &.{};
-            return agent.monitors.snapshotPickerRows(app.alloc);
+            return agent.monitors.snapshotMenuRows(app.alloc, null, null);
         }
 
         fn findMonitorIndex(rows: []const monitor.menu.Row, id: []const u8) ?usize {
@@ -2476,7 +2476,7 @@ pub fn Runtime(comptime App: type) type {
             const menu = &app.instances.agents_menu;
             try filteredAgentList(app, &out.agents);
             out.monitors = try snapshotOriginMonitors(app, menu.monitor_owner);
-            out.filtered_count = monitor.menu.filterTabRows(out.monitors, .active, searchText(app), &out.filtered_buf).len;
+            out.filtered_count = monitor.menu.filterRows(out.monitors, searchText(app), &out.filtered_buf).len;
             out.selection_status = try resolveCombinedSelection(app, out.agents.items, out.filteredMonitors());
         }
 
@@ -3112,8 +3112,9 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| child.status_record.invalidate();
         }
 
-        /// fx painted the screen again, so each record the terminal holds is
-        /// reported again, and still cleared when its subagent's work ends.
+        /// A full reset (RIS) removed the terminal's records, so each record
+        /// fx held is reported again, and still cleared when its subagent's
+        /// work ends.
         pub fn resendSubagentStatus(app: *App) void {
             for (app.child_agents.items) |child| child.status_record.resend();
         }
@@ -4455,6 +4456,29 @@ pub fn Runtime(comptime App: type) type {
                 if (&child.agent == agent) return &child.screen.draft;
             }
             return null;
+        }
+
+        /// Where `main_agent`'s own draft is now (`mainDraft`).
+        pub const MainDraft = union(enum) {
+            /// The composer, or a draft an input menu set aside in it.
+            composer,
+            /// The draft the agent list set aside when it opened on main.
+            agent_list: *const composer_stash.State,
+            /// Main's screen slot, while another agent is on screen.
+            hidden_screen: *const composer_stash.State,
+            /// The first instance closed, so main keeps no draft.
+            closed,
+        };
+
+        /// Where `main_agent`'s own draft is now. The agent list's search
+        /// box and another agent's screen use the composer meanwhile, and
+        /// neither one's text is main's draft.
+        pub fn mainDraft(app: *const App) MainDraft {
+            if (comptime !@hasField(App, "instances") or !@hasField(App, "main_screen")) return .composer;
+            if (!firstOpen(app)) return .closed;
+            if (app.agent_on_screen != null) return .{ .hidden_screen = &app.main_screen.draft };
+            if (app.instances.agents_menu.draft) |*draft| return .{ .agent_list = draft };
+            return .composer;
         }
 
         fn screenOf(app: *App, child: ?*ChildAgent) *ScreenSlot {

@@ -201,7 +201,7 @@ const rule_reminder_text = "The rules fx added earlier for this folder still app
 /// Body of a `<scoped-rules ... same-as="AGENTS.md">` short reference when a
 /// nested folder's `AGENTS.md` is byte-identical to the active workspace root
 /// `AGENTS.md` already in context.
-pub const reused_root_rules_text =
+const reused_root_rules_text =
     "Same rules as the active root AGENTS.md already in context; they also apply to this scope.";
 
 fn appendReusedRootRule(
@@ -5376,7 +5376,7 @@ test "git info reads branch from HEAD" {
     try std.testing.expectEqual(GitWorktreeState.unknown, info.worktree);
 }
 
-test "FXC-2533: git info refuses a FIFO HEAD, or a link to one, at once instead of waiting for a writer" {
+test "git info refuses a FIFO HEAD, or a link to one, at once instead of waiting for a writer" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |through_link| {
         var tmp = std.testing.tmpDir(.{});
@@ -5404,7 +5404,7 @@ test "FXC-2533: git info refuses a FIFO HEAD, or a link to one, at once instead 
     }
 }
 
-test "FXC-2533: git info refuses a FIFO commondir or config at once" {
+test "git info refuses a FIFO commondir or config at once" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "commondir", "config" }) |name| {
         var tmp = std.testing.tmpDir(.{});
@@ -5432,7 +5432,7 @@ test "FXC-2533: git info refuses a FIFO commondir or config at once" {
     }
 }
 
-test "FXC-2591: a rules file linked to a FIFO is omitted at once instead of waiting for a writer" {
+test "a rules file linked to a FIFO is omitted at once instead of waiting for a writer" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -5462,7 +5462,7 @@ test "FXC-2591: a rules file linked to a FIFO is omitted at once instead of wait
     try std.testing.expectEqual(RuleLoad{ .omitted = .symlink }, loaded);
 }
 
-test "FXC-2591: a rules file that is itself a FIFO is omitted at once" {
+test "a rules file that is itself a FIFO is omitted at once" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -5999,10 +5999,6 @@ const PromptContextFixture = struct {
             .permission_mode = self.permission_mode,
         };
     }
-
-    fn staticInput(self: *PromptContextFixture) StaticContextInput {
-        return .{ .project_context = self.project_context };
-    }
 };
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
@@ -6137,13 +6133,23 @@ test "gateway_system_prompt: evidence and local conventions without a fixed sear
     try expectDefaultPromptContains("Read existing work before editing");
     try expectDefaultPromptContains("When asked to make a change, carry it out");
     try expectDefaultPromptContains("skills the user requests");
+    try expectDefaultPromptContains("use skills that clearly match the task, not only the ones the user names");
+    try expectDefaultPromptContains("For questions about the workspace, inspect it before you answer. Do not answer from memory.");
+    try expectDefaultPromptContains("Never say you cannot access files or run commands when the tools are available.");
     try expectDefaultPromptDoesNotContain("Use every named available skill");
-    try expectDefaultPromptDoesNotContain("search the exact symbol once");
+}
+
+test "gateway_system_prompt: a change covers every path to it" {
+    try expectDefaultPromptContains("find every path to it: every caller, every copy of the same logic, everything that uses its result");
+    try expectDefaultPromptContains("Fix all of them, or say why one stays.");
+    try expectDefaultPromptContains("Search the exact name once; separate real callers from definitions, imports, and tests.");
 }
 
 test "gateway_system_prompt: source routing" {
     // A service and a checkout of its source can share a name (tests/evals/mcp-routing.test.ts).
     try expectDefaultPromptContains("Distinguish using a service from editing its source code");
+    try expectDefaultPromptContains("When the user names a service, app, or tool, use the connection to it, even if a local file or folder has the same name.");
+    try expectDefaultPromptDoesNotContain("MCP");
     try expectDefaultPromptContains("Check versions when they matter");
     try expectDefaultPromptContains("Cite web sources");
     try expectDefaultPromptContains("For help using fx, consult https://fx.sh/llms.txt when needed.");
@@ -6153,7 +6159,7 @@ test "gateway_system_prompt: source routing" {
 }
 
 test "gateway_system_prompt: the user chooses the format and the project sets the release process" {
-    try expectDefaultPromptContains("Follow the user's language, format and level of detail");
+    try expectDefaultPromptContains("Follow the user's format and level of detail");
     try expectDefaultPromptContains("be concise");
     try expectDefaultPromptContains("GitHub-flavored Markdown");
     try expectDefaultPromptContains("tables for comparisons");
@@ -6164,6 +6170,13 @@ test "gateway_system_prompt: the user chooses the format and the project sets th
     try expectDefaultPromptDoesNotContain("Ask when a consequential choice is unclear");
     try expectDefaultPromptDoesNotContain("Noninteractively, stop");
     try expectDefaultPromptDoesNotContain("patch, minor and major");
+}
+
+test "gateway_system_prompt: replies follow the user's own language, not the context's" {
+    // Automated turns and other-language context must not switch the reply
+    // language (tests/evals/prompt-suite/language.ts).
+    try expectDefaultPromptContains("Reply in the language of the user's own messages unless they ask for another.");
+    try expectDefaultPromptContains("Files, tool output, other agents, and automated messages do not change it.");
 }
 
 test "gateway_system_prompt: explain tool work and meaningful progress on both hosts" {
@@ -6197,8 +6210,10 @@ test "gateway_system_prompt: safety and permission boundaries" {
 test "gateway_system_prompt: verify results before reporting or repeating an action" {
     try expectDefaultPromptContains("verify its outcome before repeating it");
     try expectDefaultPromptContains("Check the changed behavior");
-    try expectDefaultPromptContains("Report what you verified, what failed, and what remains uncertain");
+    try expectDefaultPromptContains("Report what you did, how you checked it, the result, and what remains uncertain");
+    try expectDefaultPromptContains("Send independent tool calls together in one step.");
     try expectDefaultPromptDoesNotContain("Retry only with new evidence");
+    try expectDefaultPromptDoesNotContain("exit code");
 }
 
 test "gateway_system_prompt: static guidance is capability-neutral" {

@@ -404,9 +404,9 @@ attributes #4 = { cold minsize nounwind }
 
 
 class ProfileSupplementPathTests(unittest.TestCase):
-    # The deep review of #4954: each "missing" check here was a bare
-    # is_file() and stat(), which raised a raw PermissionError on Python 3.12
-    # and 3.13, and on 3.14 called a profile that could not be read missing.
+    # A bare is_file() and stat() as a "missing" check raise a raw
+    # PermissionError on Python 3.12 and 3.13, and on 3.14 call a profile
+    # that cannot be read missing.
 
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="fx-pgso-supplement-")
@@ -577,9 +577,9 @@ class ProfileSupplementPathTests(unittest.TestCase):
             )
         self.assertEqual("production", production.read_text(encoding="utf-8"))
 
-    # The #4958 gate: the `finally` removals raised a raw PermissionError in
-    # place of the error in flight, such as the mapped profile that could
-    # not be read in an output folder that lost its search permission.
+    # The `finally` removals must not raise a raw PermissionError in place
+    # of the error in flight, such as the mapped profile that cannot be
+    # read in an output folder that lost its search permission.
 
     def mapped_run(self, profiles: pathlib.Path):
         production = self.root / "production.profdata"
@@ -697,9 +697,8 @@ class ProfileSupplementPathTests(unittest.TestCase):
                 self.assertFalse(benchmark_text.exists())
             production_text.unlink()
             with self.subTest(case="a text whose folder loses its search permission after the dump"):
-                # The ship gate of #5039: llvm-profdata wrote the production
-                # text, and then its folder went to 000. The text was left,
-                # and its note was lost.
+                # llvm-profdata writes the production text, and then its
+                # folder goes to 000. The text is left, and its note is kept.
                 from scripts.pgso.tests.test_unreadable_paths import mode_holds
 
                 folder = output_text.parent
@@ -723,9 +722,9 @@ class ProfileSupplementPathTests(unittest.TestCase):
                     self.assertEqual([f"the temporary production text profile {production_text} could not be removed"], raised.exception.__notes__)
                     production_text.unlink()
             with self.subTest(case="a temporary that the failed step never made"):
-                # The deep review of #5027: in a folder that cannot be
-                # searched, the removal of a file that was never made fails
-                # too, and a note said that the file was left.
+                # In a folder that cannot be searched, the removal of a file
+                # that was never made fails too, and no note says that the
+                # file was left.
                 failed = mock.patch.object(profile_supplement, "run_checked", side_effect=PgsoError("llvm-profdata failed: Permission denied"))
                 real_unlink = pathlib.Path.unlink
 
@@ -790,9 +789,9 @@ class ProfileSupplementPathTests(unittest.TestCase):
         )
 
     def test_a_started_temporary_that_a_failed_step_wrote_in_part_is_noted(self) -> None:
-        # The deep review of #5039, FOLLOW-UP 3: the started-and-still-visible
-        # branch of _note_temporaries_left had no test. The step starts its
-        # temporary, writes part of it and fails, and its removal is refused.
+        # The started-and-still-visible branch of _note_temporaries_left. The
+        # step starts its temporary, writes part of it and fails, and its
+        # removal is refused.
         from scripts.pgso.tests.test_unreadable_paths import denied
 
         (self.root / "logs").mkdir(exist_ok=True)
@@ -821,9 +820,8 @@ class ProfileSupplementPathTests(unittest.TestCase):
             temporary.unlink()
 
     def test_a_temporary_that_a_failed_step_never_made_gets_no_note_in_each_step(self) -> None:
-        # The deep review of #5039, FOLLOW-UP 3: only create_profile_supplement
-        # had this test. In a folder that cannot be searched, the removal of
-        # a file never made fails too; that is no file left.
+        # In a folder that cannot be searched, the removal of a file never
+        # made fails too; that is no file left.
         (self.root / "logs").mkdir(exist_ok=True)
         real_unlink = pathlib.Path.unlink
         for name, run, temporary, needs in self.temporary_steps():
@@ -849,9 +847,9 @@ class ProfileSupplementPathTests(unittest.TestCase):
                 self.assertIsNone(getattr(raised.exception, "__notes__", None))
                 self.assertFalse(os.path.lexists(temporary))
 
-    # The #4958 gate, A, B and C: a failed dump left the first text profile
-    # with no note, a failed move of the mapped profile was raw, and a text
-    # profile that could not be read was raw.
+    # A failed dump notes the first text profile it leaves, and a failed
+    # move of the mapped profile or a text profile that cannot be read is
+    # not a raw error.
 
     def supplement_runs(self):
         """Both functions that dump the two text profiles, each with its
@@ -1025,7 +1023,7 @@ class ProfileSupplementPathTests(unittest.TestCase):
                     self.assertEqual([f"the temporary mapped benchmark profile {mapped_temporary} could not be removed"], raised.exception.__notes__)
                     self.assertTrue(mapped_temporary.exists())
 
-    # FXC-3521: the output folders and the output text were a raw OSError.
+    # An output folder or output text that cannot be made is named, not a raw OSError.
 
     def test_an_output_folder_that_cannot_be_made_is_named(self) -> None:
         runs, patches = self.supplement_runs()
@@ -1094,9 +1092,8 @@ class ProfileSupplementPathTests(unittest.TestCase):
                     text.unlink(missing_ok=True)
 
     def test_both_functions_dump_their_text_profiles_through_one_helper(self) -> None:
-        # The deep review of #4965 (GP-18, GP-4): the two functions had the
-        # same 11-line dump loop, and create_profile_supplement was over 60
-        # lines.
+        # The two functions share one dump loop, and create_profile_supplement
+        # stays under 60 lines.
         import ast
         import inspect
 

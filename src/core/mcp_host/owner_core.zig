@@ -35,13 +35,13 @@ pub const ClientId = enum(u32) { _ };
 
 /// One call, numbered once and never reused, so a late answer can never reach
 /// a later call.
-pub const CallId = enum(u32) { _ };
+const CallId = enum(u32) { _ };
 
 pub const max_clients = 256;
 pub const max_keys = 256;
 pub const max_calls = 1024;
 /// Calls one client may hold at once; the engine itself holds 24 per server.
-pub const max_calls_per_client = 24;
+const max_calls_per_client = 24;
 /// Keys one client may register for.
 pub const max_keys_per_client = 32;
 /// 2025 questions the owner holds at once. Each names no call, so the owner
@@ -112,14 +112,14 @@ pub const State = struct {
 pub const QuestionKind = enum { form, url };
 
 pub const Registered = struct { client: ClientId, key: Key, ask_form: bool, ask_url: bool };
-pub const CallRequest = struct { client: ClientId, id: u32, key: Key, tool: []const u8 = "", arguments: ?[]const u8 = null };
-pub const AnswerRequest = struct { client: ClientId, key: Key, slot: u8, n: u32, action: mcp.elicitation.Action, content: ?[]const u8 = null };
+const CallRequest = struct { client: ClientId, id: u32, key: Key, tool: []const u8 = "", arguments: ?[]const u8 = null };
+const AnswerRequest = struct { client: ClientId, key: Key, slot: u8, n: u32, action: mcp.elicitation.Action, content: ?[]const u8 = null };
 pub const Issued = struct { call: CallId, handle: engine.Handle };
-pub const IssueFailed = struct { call: CallId };
-pub const EngineCalled = struct { handle: engine.Handle, outcome: engine.Outcome, maybe_ran: bool, timed_out: bool, oversized: bool, answer: ?[]const u8 = null, refused_bytes: u32 = 0, refused_body: bool = false, lost_why: ?mcp.server.LostWhy = null };
-pub const EngineProgress = struct { handle: engine.Handle, progress: f64, total: ?f64, message: ?[]const u8 };
-pub const EngineInput = struct { handle: engine.Handle, requests: []const u8 };
-pub const EngineQuestion = struct { key: Key, slot: u8, n: u32, kind: QuestionKind, params: []const u8, version: ?[]const u8, required: bool = false };
+const IssueFailed = struct { call: CallId };
+const EngineCalled = struct { handle: engine.Handle, outcome: engine.Outcome, maybe_ran: bool, timed_out: bool, oversized: bool, answer: ?[]const u8 = null, refused_bytes: u32 = 0, refused_body: bool = false, lost_why: ?mcp.server.LostWhy = null };
+const EngineProgress = struct { handle: engine.Handle, progress: f64, total: ?f64, message: ?[]const u8 };
+const EngineInput = struct { handle: engine.Handle, requests: []const u8 };
+const EngineQuestion = struct { key: Key, slot: u8, n: u32, kind: QuestionKind, params: []const u8, version: ?[]const u8, required: bool = false };
 
 pub const Event = union(enum) {
     /// The shell numbered a new connection.

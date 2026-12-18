@@ -314,7 +314,7 @@ pub fn openPost(
     return .{ .handle = handle, .status = http_status, .retry_after_seconds = retry_after };
 }
 
-pub const GetResponse = struct {
+const GetResponse = struct {
     status: std.http.Status,
     /// Owned by the caller.
     body: []u8,
@@ -535,7 +535,7 @@ test "a refusal keeps the response's Retry-After" {
     try std.testing.expectEqual(@as(?std.http.Status, .too_many_requests), result.failed.http_status);
 }
 
-pub const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };
+const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };
 
 /// Names why a `HostStreamReader` stopped with `error.ReadFailed`.
 pub fn readFailure(reader: *const HostStreamReader, cancel_flag: *std.atomic.Value(bool)) ReadFailure {
@@ -1264,7 +1264,7 @@ test "a host GET stops on cancellation, on a failed status and at its deadline" 
     }
 }
 
-test "FXC-3457: a model request through the host pulses first and never opens once that pulse cancelled" {
+test "a model request through the host pulses first and never opens once that pulse cancelled" {
     for ([_]bool{ false, true }) |cancel_in_pulse| {
         errdefer std.debug.print("failed case: cancel_in_pulse={}\n", .{cancel_in_pulse});
         var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = "" }} };
@@ -1302,7 +1302,7 @@ const FailingPulse = struct {
     }
 };
 
-test "FXC-3608: a request through the host that is cancelled already, with no pulse, opens nothing and marks nothing sent" {
+test "a request through the host that is cancelled already, with no pulse, opens nothing and marks nothing sent" {
     // The Node addon has no pulse: its cancel comes from another thread.
     var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = "" }} };
     defer fake.deinit();
@@ -1319,7 +1319,7 @@ test "FXC-3608: a request through the host that is cancelled already, with no pu
     try std.testing.expectEqual(@as(usize, 0), host.opens);
 }
 
-test "FXC-3608: a pulse that fails before a request through the host opens stops it with that error and opens nothing" {
+test "a pulse that fails before a request through the host opens stops it with that error and opens nothing" {
     var fake = @import("host_transport_testing.zig").FakeTransport{ .responses = &.{.{ .status = 200, .body = "" }} };
     defer fake.deinit();
     var pulses: FailingPulse = .{};

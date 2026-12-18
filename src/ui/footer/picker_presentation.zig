@@ -59,7 +59,7 @@ fn teamQueryProjection(query: []const u8, width: u16) TeamQueryProjection {
     };
 }
 
-pub fn authPickerRowCount(view: auth_runtime.PickerView) u16 {
+fn authPickerRowCount(view: auth_runtime.PickerView) u16 {
     if (view.stage == .sign_in) {
         return switch (view.sign_in_source) {
             .chatgpt_subscription => 4,
@@ -781,13 +781,13 @@ pub fn authPickerReservedRows(view: auth_runtime.PickerView, terminal_rows: u16,
     return @min(authPickerRowCount(view), list_budget);
 }
 
-pub const PickerWindow = list_window.Window;
+const PickerWindow = list_window.Window;
 
 pub fn pickerWindow(count: usize, selected: usize, max_rows: u16) PickerWindow {
     return list_window.centered(count, selected, max_rows);
 }
 
-pub fn edgeScrollPickerWindow(count: usize, selected: usize, max_rows: u16) PickerWindow {
+fn edgeScrollPickerWindow(count: usize, selected: usize, max_rows: u16) PickerWindow {
     return list_window.edgeFromSelection(count, selected, max_rows);
 }
 
@@ -812,7 +812,7 @@ pub const SlashMenuLayout = struct {
     window: PickerWindow,
 };
 
-pub fn slashMenuLayout(
+fn slashMenuLayout(
     registry: command_specs.SlashRegistry,
     prefix: []const u8,
     skills: []const skill_runtime.Skill,
@@ -1056,7 +1056,7 @@ pub fn composeFilePickerOptionRow(
     return row;
 }
 
-pub fn composePickerStatusRow(
+fn composePickerStatusRow(
     alloc: Allocator,
     kind: input_presentation.PickerKind,
     model_stage: picker_state.ModelPickerStage,
@@ -1246,7 +1246,7 @@ fn appendStyledPathRange(
     if (cursor < source_end) try row.appendSlice(alloc, item.path[cursor..source_end]);
 }
 
-pub fn slashCompletionCommandColumnWidth(
+fn slashCompletionCommandColumnWidth(
     registry: command_specs.SlashRegistry,
     prefix: []const u8,
     window: PickerWindow,
@@ -1456,7 +1456,7 @@ pub const SlashMenuFrame = struct {
     }
 };
 
-pub fn composeSlashCompletionOptionRow(
+fn composeSlashCompletionOptionRow(
     alloc: Allocator,
     registry: command_specs.SlashRegistry,
     prefix: []const u8,
@@ -2980,10 +2980,9 @@ test "each subscription's sign-in action links its address only while a terminal
 }
 
 test "a sign-in address or code drawn as text shows its escapes and starts no sequence" {
-    // From #4762's review: when the Vercel address could not be a link, its
-    // row drew the address as the sign-in server sent it, and the code row
-    // drew the code the same way, so their escape sequences reached the
-    // terminal (R4.6).
+    // When the Vercel address cannot be a link, its row and the code row show
+    // their escapes as text, so no sequence from the sign-in server reaches
+    // the terminal (R4.6).
     const alloc = std.testing.allocator;
     const sequences = "\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\\x07\x1b[2J";
     const snapshot: login_flow.SignInSnapshot = .{

@@ -3,7 +3,7 @@
 //! waited (`launch_cursor.zig`). They wait in the terminal behind the bytes
 //! that filled the hold, so the input loop reads them in the delivery that
 //! the hold left open, maybe right after a paste's end marker. The paste
-//! guard drops every byte there (vercel-labs/fx/28), and `Owed` tells it
+//! guard drops every byte there, and `Owed` tells it
 //! which of those bytes were a whole owed reply, so the guard says it ignored
 //! input only when something else came after the paste. The match only
 //! counts bytes: it never gives one back, ends a delivery, or lets the paste
@@ -14,7 +14,7 @@
 //! answers: the background reply and its fence, then the answer to its plain
 //! cursor query, which it asks last. `ask_presentation.zig` reads them when
 //! they come, so the pty never echoes them into fx's output and the shell
-//! never reads them (FXC-4035).
+//! never reads them.
 
 const std = @import("std");
 const cursor_probe = @import("cursor_probe.zig");

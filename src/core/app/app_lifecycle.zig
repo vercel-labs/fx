@@ -50,10 +50,17 @@ const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?100
 const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const progress_abnormal_exit_restore = abnormal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
-const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ program_status.clear_sequence;
+const normal_exit_mode_restore = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence;
+const normal_exit_restore_prefix = normal_exit_mode_restore ++ program_status.clear_sequence;
 const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const progress_normal_exit_restore = normal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
+/// The normal exit's restore, but the root status record stays for the next
+/// fx that an update restart starts (`ExitRecords.keep_root`).
+const restart_exit_restore_prefix = normal_exit_mode_restore ++ program_status.subagent_records_clear_sequence;
+const restart_exit_restore = restart_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
+const progress_restart_exit_restore = restart_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
+const tmux_restart_exit_restore = restart_exit_restore_prefix ++ "\x1b[>4;0m";
 const alternate_screen_enter = "\x1b[?1049h";
 const alternate_mouse_tracking_enter = "\x1b[?1000h\x1b[?1006h";
 
@@ -72,6 +79,39 @@ var cut_restore: []const u8 = abnormal_exit_restore;
 /// Set once the exit gave the terminal back, so neither a cut nor a close
 /// signal during the exit restores it a second time.
 var terminal_given_back: std.atomic.Value(bool) = .init(false);
+
+/// What an exit leaves of fx's program status records in the terminal.
+pub const ExitRecords = enum {
+    /// fx quits, so every record goes.
+    clear_all,
+    /// An update restart replaces this process with the next fx, which takes
+    /// over the root record. The subagent records go, since the next fx holds
+    /// none. An end of the exit that does not start the next fx clears the
+    /// root record too (`takeKeptStatusRecord`).
+    keep_root,
+};
+
+/// Set once the exit gave the terminal back with the root status record kept
+/// for the next fx.
+var status_record_kept: std.atomic.Value(bool) = .init(false);
+
+/// True once, when the exit kept the root status record for the next fx of an
+/// update restart: the caller's end of the exit starts no next fx, so fx quits
+/// and writes `program_status.clear_sequence`. Async-signal-safe.
+pub fn takeKeptStatusRecord() bool {
+    return status_record_kept.swap(false, .acq_rel);
+}
+
+fn clearKeptStatusRecordForCut() void {
+    // Nothing is left to tell when this write fails.
+    if (takeKeptStatusRecord()) writeExitScreen(program_status.clear_sequence);
+}
+
+/// Test-only: an exit kept the root status record, as an update restart's does.
+pub fn keepStatusRecordForTest() void {
+    if (comptime !builtin.is_test) @compileError("keepStatusRecordForTest is test-only");
+    status_record_kept.store(true, .seq_cst);
+}
 
 /// The exit's last words, kept as the exit learns them so a cut can write
 /// them from the closer thread or a signal handler: the notices no frame
@@ -199,7 +239,7 @@ pub fn closeOnHangup(turn_running: bool) void {
 /// here comes from outside. Called before raw mode turns on, with the tty
 /// mode fx found at startup. A signal that fx's parent ignored stays ignored
 /// (`signal_disposition.zig`).
-pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
+fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
     installAbnormalExitHandlersWithProgress(tmux, false, found);
 }
 
@@ -479,6 +519,7 @@ fn resetExitLinesForTest() void {
     cut_owed_notices_len.store(0, .seq_cst);
     cut_unsent_line_len.store(0, .seq_cst);
     cut_resume_line_len.store(0, .seq_cst);
+    status_record_kept.store(false, .seq_cst);
 }
 
 /// Writes the exit's last words that it kept, unless another took them.
@@ -601,6 +642,7 @@ fn exitCutFinish(cause: closer.ExitCut) u8 {
         terminal_given_back.store(true, .release);
     }
     if (cause == .signal or deadline_restart == .none) {
+        clearKeptStatusRecordForCut();
         writeExitLines();
         debug_trace.logf("shutdown", "exit_ready cause=cut", .{});
         return 0;
@@ -614,6 +656,7 @@ fn exitCutFinish(cause: closer.ExitCut) u8 {
     } else {
         debug_trace.logf("upgrade", "event=relaunch_skipped reason=handoff_unavailable", .{});
     }
+    clearKeptStatusRecordForCut();
     const message = "fx: update installed, but relaunch failed after shutdown timed out.\n";
     _ = std.c.write(std.posix.STDERR_FILENO, message.ptr, message.len);
     writeExitResumeLine();
@@ -784,7 +827,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     return state;
 }
 
-pub const LaunchViewportConfig = struct {
+const LaunchViewportConfig = struct {
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
@@ -928,7 +971,7 @@ fn writeShutdownMarker(path: []const u8) !void {
 
 // Test-only barrier holding `shutdownInteractiveShell` before `disableRawMode`
 // (`tests/e2e/tui-resume.test.ts`); compiled out of libfx and returns after one
-// getenv when unset. Move onto `test_markers.zig` after PR #2295 merges.
+// getenv when unset.
 var before_disable_raw_test_hook: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
 
 fn holdBeforeDisableRawMode() void {
@@ -955,7 +998,7 @@ pub fn shutdownInteractiveShell(
     metrics: *Metrics,
     terminal_title: host.TerminalTitle,
 ) void {
-    shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, true);
+    shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, .clear_all, true);
 }
 
 /// Restores the terminal without removing TERM/HUP close handlers yet, so
@@ -966,8 +1009,9 @@ pub fn shutdownInteractiveShellForProcessExit(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
     terminal_title: host.TerminalTitle,
+    records: ExitRecords,
 ) void {
-    shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, false);
+    shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, records, false);
     // Also on an error path, which gives the terminal back before the exit
     // begins: a cut or a close signal then leaves it as it is.
     noteTerminalGivenBack();
@@ -978,14 +1022,16 @@ fn shutdownInteractiveShellWithOptions(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
     terminal_title: host.TerminalTitle,
+    records: ExitRecords,
     uninstall_close_handlers: bool,
 ) void {
     leaveAlternateScreens(terminal, shell, metrics);
     _ = writeLifecycleTerminalBytes(
         shell,
         metrics,
-        normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
+        exitRestoreSequence(records, io_mod.getenv("TMUX"), terminal_progress.supported()),
     ) catch {};
+    if (records == .keep_root) status_record_kept.store(true, .release);
     terminal_title.clear();
     record_tape.shutdown();
     holdBeforeDisableRawMode();
@@ -1517,6 +1563,16 @@ fn normalExitRestoreSequenceWithProgress(tmux: ?[]const u8, progress_enabled: bo
         normal_exit_restore;
 }
 
+fn exitRestoreSequence(records: ExitRecords, tmux: ?[]const u8, progress_enabled: bool) []const u8 {
+    switch (records) {
+        .clear_all => return normalExitRestoreSequenceWithProgress(tmux, progress_enabled),
+        .keep_root => {
+            if (tmux != null) return tmux_restart_exit_restore;
+            return if (progress_enabled) progress_restart_exit_restore else restart_exit_restore;
+        },
+    }
+}
+
 /// Full transcript steady state is `active`: the terminal owns the
 /// full-transcript alternate screen and the shell projection is active.
 /// The drift states exist only while a recovery or approval handoff path
@@ -1528,7 +1584,7 @@ const FullTranscriptLifecycleState = enum {
     projection_only,
 };
 
-pub const FullTranscriptApprovalTransition = enum {
+const FullTranscriptApprovalTransition = enum {
     inactive,
     closed,
     handed_off,
@@ -1645,7 +1701,7 @@ pub fn setApprovalScreenMouseTracking(
     try setAlternateScreenMouseTracking(terminal, shell, metrics, .file_approval, enabled);
 }
 
-pub fn enterCatalogMenuScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
+fn enterCatalogMenuScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
     try enterAlternateScreen(terminal, shell, metrics, .catalog_menu);
 }
 
@@ -1697,7 +1753,7 @@ pub fn closeFullTranscript(
     }
 }
 
-pub fn handoffFullTranscriptToApproval(
+fn handoffFullTranscriptToApproval(
     alloc: Allocator,
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
@@ -1781,6 +1837,9 @@ fn setAlternateScreenOwner(
     shell: *TranscriptRuntime,
     owner: shell_runtime.AlternateScreenOwner,
 ) void {
+    if (owner != .none and terminal.alternate_screen_owner != owner) {
+        terminal.alternate_screens_opened +%= 1;
+    }
     terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
     shell.screenChanged();
@@ -2605,7 +2664,7 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
         .raw_enabled = true,
     };
 
-    shutdownInteractiveShellForProcessExit(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    shutdownInteractiveShellForProcessExit(&terminal, &shell, &metrics, host.unavailable_terminal_title, .clear_all);
     shell.stdout_file.close(io_mod.getIo());
     try std.testing.expect(!terminal.raw_enabled);
 
@@ -2733,8 +2792,8 @@ test "a resume holds frames in a terminal larger than fx draws, and draws at a s
 }
 
 test "a resume into another size records it on the tape, and one fx keeps or refuses records nothing" {
-    // From #5419's review: a session recorded with FX_RECORD and resized while
-    // fx was stopped replayed the frames after `fg` at the old size.
+    // A session recorded with FX_RECORD and resized while fx is stopped
+    // replays the frames after `fg` at the new size.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2781,6 +2840,53 @@ test "exit and suspend restoration clear the program status record" {
         tmux_abnormal_exit_restore,
     }) |restore| {
         try std.testing.expect(std.mem.find(u8, restore, program_status.clear_sequence) != null);
+    }
+}
+
+test "an update restart's exit restore keeps the root status record and restores the rest as a quit does" {
+    const alloc = std.testing.allocator;
+    for ([_]?[]const u8{ null, "tmux" }) |tmux| {
+        for ([_]bool{ false, true }) |progress_enabled| {
+            const restart = exitRestoreSequence(.keep_root, tmux, progress_enabled);
+            const quit = exitRestoreSequence(.clear_all, tmux, progress_enabled);
+            try std.testing.expect(std.mem.find(u8, restart, program_status.clear_sequence) == null);
+            const expected = try std.mem.replaceOwned(u8, alloc, quit, program_status.clear_sequence, program_status.subagent_records_clear_sequence);
+            defer alloc.free(expected);
+            try std.testing.expectEqualStrings(expected, restart);
+        }
+    }
+}
+
+test "an update restart's exit gives the terminal back with the root status record kept for the next fx" {
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+    const found = try io_mod.tcgetattr(pty.slave);
+    defer terminal_given_back.store(false, .seq_cst);
+    defer status_record_kept.store(false, .seq_cst);
+
+    for ([_]ExitRecords{ .clear_all, .keep_root }) |records| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const out_path = "exit-records.out";
+        const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+        var shell = TranscriptRuntime{ .stdout_file = out_file };
+        defer shell.deinit(alloc);
+        var metrics = Metrics{};
+        var terminal = TerminalState{ .stdin_fd = pty.slave, .original_termios = found, .raw_enabled = true };
+
+        shutdownInteractiveShellForProcessExit(&terminal, &shell, &metrics, host.unavailable_terminal_title, records);
+        shell.stdout_file.close(io_mod.getIo());
+
+        var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+        defer read_file.close(io_mod.getIo());
+        const bytes = try io_mod.readFileToEnd(alloc, &read_file, 4096);
+        defer alloc.free(bytes);
+        try std.testing.expectEqual(records == .clear_all, std.mem.find(u8, bytes, program_status.clear_sequence) != null);
+        try std.testing.expectEqual(records == .keep_root, std.mem.find(u8, bytes, program_status.subagent_records_clear_sequence) != null);
+        try std.testing.expectEqual(records == .keep_root, status_record_kept.load(.acquire));
     }
 }
 
@@ -3306,6 +3412,48 @@ test "a failed save during shutdown prevents an upgrade at the deadline" {
     noteExitSaveFailure();
     try std.testing.expectEqual(@as(u8, 1), exitCutFinish(.deadline));
     try std.testing.expect(!CutFinishForTest.replaced.load(.seq_cst));
+}
+
+test "a cut exit that starts no next fx clears the status record an update restart kept" {
+    resetExitLinesForTest();
+    defer resetExitLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    defer terminal_given_back.store(false, .seq_cst);
+    defer status_record_kept.store(false, .seq_cst);
+    // The clear goes to a pipe in place of stdout, which here is the test runner's.
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    const stdout_copy = std.c.dup(std.posix.STDOUT_FILENO);
+    try std.testing.expect(stdout_copy >= 0);
+    defer _ = std.c.close(stdout_copy);
+    try std.testing.expect(std.c.dup2(pipe[1], std.posix.STDOUT_FILENO) >= 0);
+    _ = std.c.close(pipe[1]);
+    defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
+
+    // A close signal during the restart's exit quits.
+    status_record_kept.store(true, .seq_cst);
+    try std.testing.expectEqual(@as(u8, 0), exitCutFinish(.signal));
+    try std.testing.expect(!status_record_kept.load(.seq_cst));
+    // So does a restart whose exec at the deadline returns.
+    resetExitLinesForTest();
+    status_record_kept.store(true, .seq_cst);
+    CutFinishForTest.replaced.store(false, .seq_cst);
+    deadline_restart = CutFinishForTest.restart;
+    exit_began.store(true, .release);
+    try std.testing.expectEqual(@as(u8, 1), exitCutFinish(.deadline));
+    try std.testing.expect(CutFinishForTest.replaced.load(.seq_cst));
+    try std.testing.expect(!status_record_kept.load(.seq_cst));
+
+    // Stdout back, so the pipe's last writer is gone and its read ends.
+    try std.testing.expect(std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO) >= 0);
+    var buffer: [256]u8 = undefined;
+    var len: usize = 0;
+    while (len < buffer.len) {
+        const read = std.c.read(pipe[0], buffer[len..].ptr, buffer.len - len);
+        if (read <= 0) break;
+        len += @intCast(read);
+    }
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, buffer[0..len], program_status.clear_sequence));
 }
 
 test "owed notices are the ones no frame painted, and the exit counts the ones that did not fit" {

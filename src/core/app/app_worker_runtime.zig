@@ -13,6 +13,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_render_runtime = @import("app_render_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const authoritative_start_test_controls = @import("authoritative_start_test_controls.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
@@ -1341,7 +1342,10 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
             } else if (modal_active and !agent.stream.active) {
                 agent.stream.active = true;
-                agent.stream.turn_started_ms = io_mod.milliTimestamp();
+                // An approval can show before the turn's begin reaches this
+                // thread; the turn's clock still goes on from its prompt's.
+                const turn_id = if (comptime @hasDecl(@TypeOf(agent.worker), "activeTurnId")) agent.worker.activeTurnId() else 0;
+                agent.stream.turn_started_ms = presentedTurnStartMs(agent, turn_id, io_mod.milliTimestamp());
                 app.shell.render_requests.request(.footer);
             }
             // Waiting on an approval, a question, or a compaction is not the
@@ -1414,6 +1418,21 @@ pub fn Runtime(comptime App: type) type {
             return agent != on_screen;
         }
 
+        /// Once fx exits, or its restart let the held turns go so it can exit,
+        /// only a turn's new result changes the terminal's record: a turn
+        /// that returns for the relaunch goes on after it, so its return is
+        /// not news (`tests/e2e/tui-resume.test.ts` "upgrade ctrl-g during a
+        /// running turn stops it between steps and continues it after the
+        /// relaunch" and "upgrade ctrl-g during a turn's last request reports
+        /// the turn's result before the relaunch").
+        fn exiting(app: *const App) bool {
+            if (comptime @hasField(App, "should_exit")) {
+                if (app.should_exit) return true;
+            }
+            if (comptime !@hasDecl(App, "restartReleasing")) return false;
+            return app.restartReleasing();
+        }
+
         /// Tells the terminal what the user would see: a decision prompt,
         /// running work, or the result of the last turn.
         fn reportProgramStatus(
@@ -1434,7 +1453,11 @@ pub fn Runtime(comptime App: type) type {
                 .working
             else
                 .settled;
-            if (app.program_status.update(activity)) |report| {
+            const status_report = if (exiting(app))
+                app.program_status.updateWhileExiting(activity)
+            else
+                app.program_status.update(activity);
+            if (status_report) |report| {
                 debug_trace.logf("program_status", "report activity={s} settled={s}", .{
                     @tagName(activity),
                     @tagName(app.program_status.settled),
@@ -1736,14 +1759,24 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Asks for the frames of the wait row of the agent on screen: when
-        /// its wait changes, and on its beat, so the row shows once the wait
-        /// lasts, its seconds count, and its bullet blinks, with no frame in
-        /// between (`requestWaitRowDue`). Reads the same waits as the row
-        /// (`agents.waitsOf`).
+        /// Asks for the frames of the waiting row of the agent on screen:
+        /// when its clock changes, and on its beat, so its seconds count and
+        /// its bullet blinks, with no frame in between (`requestWaitRowDue`).
+        /// Reads the same clock as the row
+        /// (`app_render_runtime.Runtime.waitingRowClock`).
         fn advanceWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
             if (offScreen(app, agent)) return false;
-            return app.shell.render_requests.requestWaitRowDue(&agents.waitsOf(agent), now_ms);
+            return app.shell.render_requests.requestWaitRowDue(app_render_runtime.Runtime(App).waitingRowClock(app, agent), now_ms);
+        }
+
+        /// The start of turn `turn_id`'s clock as it begins on screen at
+        /// `now_ms`: its waiting prompt's clock from Enter when that prompt
+        /// is this turn, so the row goes on with no reset, or `now_ms` for
+        /// any other turn (`turn_clock.turnStartMs`).
+        fn presentedTurnStartMs(agent: *AppAgent, turn_id: u64, now_ms: i64) i64 {
+            if (comptime !agents.hasAgentField(App, "submission")) return now_ms;
+            const pending = agent.submission.pending orelse return now_ms;
+            return turn_clock.turnStartMs(pending.clock, turn_id, now_ms);
         }
 
         /// Keeps frames coming while the idle agent on screen shows "waiting
@@ -1783,7 +1816,7 @@ pub fn Runtime(comptime App: type) type {
                 .turn_thinking => |thinking| return if (thinking.tone.blinks()) thinking.label else null,
                 .none, .tool_slot => {},
             }
-            // Existence guard only: pass no clock so the label skips the counter.
+            // Existence guard only: no frame shows this label, so it reads no clock.
             if (!agent.stream.active and app.pacer.hasCompletedAssistantPresentationTail()) {
                 return activity_status.buildTurnLabel(buf, .{ .active = true, .phase = .generating }, 0);
             }
@@ -1945,7 +1978,8 @@ pub fn Runtime(comptime App: type) type {
                         resetStream(app, agent, true);
                         noteTurnStarted(app, agent, .user);
                         agent.stream.active = true;
-                        agent.stream.turn_started_ms = io_mod.milliTimestamp();
+                        // Read before `acceptPresentedPrompt` clears the waiting prompt.
+                        agent.stream.turn_started_ms = presentedTurnStartMs(agent, turn_id, io_mod.milliTimestamp());
                         app.shell.render_requests.request(.footer);
                         if (comptime @hasDecl(App, "acceptPresentedPrompt")) {
                             try App.acceptPresentedPrompt(app, agent, turn_id);
@@ -2687,8 +2721,6 @@ test "core.app_worker_runtime the Token Pass answer comes only from AI Gateway's
     try std.testing.expectEqual(token_pass.Answer.no_pass, app.model_cache.last.?);
 }
 
-// FXC-4463: the query's 160-byte label buffer holds fewer than 117 columns of
-// wide characters, and the label was cut inside a character with no "...".
 test "core.app_worker_runtime the web search row ends a wide query on a whole character with an ellipsis" {
     const alloc = std.testing.allocator;
     const wide = "\u{754c}";
@@ -3249,11 +3281,6 @@ const FakePacer = struct {
     deferred_presentation: ?assistant_pacer.DeferredPresentation = null,
     deferred_started_ns: ?i128 = null,
 
-    fn flushPendingText(self: *FakePacer, callbacks: anytype) !void {
-        _ = callbacks;
-        self.flushed += 1;
-    }
-
     fn hasCompletedAssistantPresentationTail(self: *const FakePacer) bool {
         return self.completed_assistant_presentation_tail;
     }
@@ -3277,11 +3304,6 @@ const FakeSubagents = struct {
 
     fn isViewActive(self: FakeSubagents) bool {
         return self.view_active;
-    }
-
-    fn childConversationRuntime(self: *FakeSubagents) ?*FakeShell {
-        if (!self.view_active) return null;
-        return &self.child_shell;
     }
 
     fn activeRenderRequests(self: *FakeSubagents) *render_request.RenderRequestState {
@@ -4113,9 +4135,9 @@ fn dropStaleCredential(_: *anyopaque, _: credentials.Credential) !CredentialEven
 }
 
 test "core.app_worker_runtime a credential event dropped as stale closes no sign-in, and a taken one closes it" {
-    // The deep review of #6142: after the person signed out and opened a new
-    // sign-in, a stale credential event the app dropped still closed it and
-    // said the session continued with another fx session's login.
+    // After the person signs out and opens a new sign-in, a stale credential
+    // event the app drops does not close it or say the session continues
+    // with another fx session's login.
     for ([_]CredentialEvent{ .dropped, .taken }) |outcome| {
         var app = FakeApp.init(std.testing.allocator);
         defer app.deinit();
@@ -7825,7 +7847,7 @@ test "a later turn's synced mark never says Cancelled for an earlier cancel whos
 
 test "an earlier turn's cancel whose log turn a later turn's write closed says Cancelled below, once (D108)" {
     // `tests/tla/turn_cancel/TurnCancel.tla` ShownCancelKept, and Q2 in
-    // `tests/tla/turn_cancel/design/DESIGN.md` (waiting for Pranit): no launch
+    // `tests/tla/turn_cancel/design/DESIGN.md`: no launch
     // resumes a turn whose log turn another turn's write closed.
     var app: NoticeApp = .{ .alloc = std.testing.allocator };
     const agent = app.agent();
@@ -7852,11 +7874,11 @@ test "an earlier turn's cancel whose log turn a later turn's write closed says C
 }
 
 test "when the current turn and an earlier waiting turn are final in one tick, the current turn's line says Cancelled first and the earlier one goes below it (D108)" {
-    // #5962's deep review, follow-up 3: turn 42 is cancelled before its
+    // Turn 42 is cancelled before its
     // first write while turn 41's notice waits below it. That write closes
     // turn 41's log turn and carries turn 42's mark, so both turns are final
-    // at once. Turn 41's "Cancelled" written first became the last line, and
-    // turn 42's "Cancelling…" could no longer be replaced
+    // at once. Turn 41's "Cancelled" written first would become the last
+    // line, and turn 42's "Cancelling…" could no longer be replaced
     // (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows).
     var app: NoticeApp = .{ .alloc = std.testing.allocator };
     const agent = app.agent();
@@ -8031,7 +8053,7 @@ test "an earlier cancel whose mark never syncs releases its line's pin once the 
 }
 
 test "a cancel notice that no slot keeps releases its line's pin and keeps saying Cancelling, on a new cancel and on a later turn's begin (D108)" {
-    // #6146's gate: a pinned line holds the lines after it out of scrollback,
+    // A pinned line holds the lines after it out of scrollback,
     // and a notice that the full list of earlier notices refuses never
     // settles, so its pin must be released, whether a new cancel or a later
     // turn's begin finds the list full (`takeCancelNoticeOnScreen`,
@@ -8084,9 +8106,9 @@ fn fillCancelNotices(app: *TranscriptNoticeApp) !u32 {
 }
 
 test "a cancel notice that a new cancel drops keeps the slot until its line's release succeeds (D108)" {
-    // #6290's deep review: `takeCancelNoticeOnScreen` gave the slot to the
-    // new notice before it released the dropped one's line, so a release
-    // that failed left that line pinned with no notice to release it.
+    // `takeCancelNoticeOnScreen` gives the slot to the new notice only after
+    // it releases the dropped one's line, so a release that fails never
+    // leaves that line pinned with no notice to release it.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8111,9 +8133,9 @@ test "a cancel notice that a new cancel drops keeps the slot until its line's re
 }
 
 test "off the screen, a new cancel notice still takes the slot, and the earlier one's release changes no line of the screen (D108)" {
-    // #6343's gate: the slot holds one notice and goes to the person's latest
-    // cancel. No caller is off the screen since #6350's deep review, which
-    // put the inbox's commands on main's screen, so the earlier line keeps
+    // The slot holds one notice and goes to the person's latest cancel. No
+    // caller is off the screen, since the inbox's commands run on main's
+    // screen, so the earlier line keeps
     // its pin here with no notice left to release it; the release only
     // never touches another agent's transcript.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
@@ -8136,8 +8158,7 @@ test "off the screen, a new cancel notice still takes the slot, and the earlier 
 }
 
 test "a cancel notice that a later turn's begin finds with the list full keeps the slot until its line's release succeeds (D108)" {
-    // #6290's deep review: `finishCancelNotice` emptied the slot before the
-    // release, as the settle did before #6290.
+    // `finishCancelNotice` empties the slot only after the release.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8160,9 +8181,8 @@ test "a cancel notice that a later turn's begin finds with the list full keeps t
 }
 
 test "a cancel notice that a later turn's begin finds with the list full keeps the slot while another agent is on the screen, and releases its line once its own is back (D108)" {
-    // #6350's deep review: `finishCancelNotice`'s release of a notice that
-    // the full list refuses asks whose transcript the screen holds, and no
-    // test showed it.
+    // `finishCancelNotice`'s release of a notice that the full list refuses
+    // asks whose transcript the screen holds.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8186,9 +8206,9 @@ test "a cancel notice that a later turn's begin finds with the list full keeps t
 }
 
 test "a waiting cancel notice releases its line's pin only while its own agent is on the screen, and keeps the line until then (D108)" {
-    // #6146's deep review: the release did not ask whose transcript the
-    // screen holds, so a subagent's notice could release a line of the agent
-    // on the screen, and the notice forgot its line before the release.
+    // The release asks whose transcript the screen holds, so a subagent's
+    // notice never releases a line of the agent on the screen, and the notice
+    // keeps its line until the release.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8208,10 +8228,10 @@ test "a waiting cancel notice releases its line's pin only while its own agent i
 }
 
 test "a cancel notice whose turn is final while another agent is on the screen changes no line of that screen (D108)" {
-    // #6215's test review: the settle paths ask whose transcript the screen
-    // holds, as the release does, and no test showed it. A hidden agent's
-    // ticks run inside `visitScreen`, which puts its own transcript on the
-    // screen, so here the check only keeps a settle off another agent's.
+    // The settle paths ask whose transcript the screen holds, as the release
+    // does. A hidden agent's ticks run inside `visitScreen`, which puts its
+    // own transcript on the screen, so here the check only keeps a settle off
+    // another agent's.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8232,7 +8252,7 @@ test "a cancel notice whose turn is final while another agent is on the screen c
     try std.testing.expect(app.entryLine(slot_line).?.lifecycle_pinned);
     try std.testing.expectEqual(@as(usize, 2), app.count(transcript_runtime.TranscriptRuntime.cancelling_label));
     try std.testing.expectEqual(@as(usize, 0), app.count("Cancelled"));
-    // #6215's deep review: both notices are kept, so once this agent is on
+    // Both notices are kept, so once this agent is on
     // the screen again, each says it.
     try std.testing.expect(agent.cancel_notice != null);
     try std.testing.expectEqual(@as(usize, 1), agent.closing_cancel_notices.len);
@@ -8246,8 +8266,8 @@ test "a cancel notice whose turn is final while another agent is on the screen c
 }
 
 test "a cancel notice whose settle fails keeps the notice, and the next tick says Cancelled (D108)" {
-    // #6215's deep review: the notice was forgotten before its settle, so a
-    // settle that failed left "Cancelling…" pinned for ever.
+    // The notice is kept until its settle succeeds, so a failed settle never
+    // leaves "Cancelling…" pinned for ever.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8298,9 +8318,9 @@ test "a waiting cancel notice whose settle fails stays waiting, and the next tic
 }
 
 test "a waiting cancel notice whose release fails keeps its line, and the next tick releases it (D108)" {
-    // #6146's deep review: the notice forgot its line before the release,
-    // so a release that failed was never tried again and the pin held every
-    // later line out of scrollback.
+    // The notice keeps its line until the release succeeds, so a failed
+    // release is tried again and the pin never holds every later line out of
+    // scrollback.
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
     const agent = app.agent();
@@ -8320,8 +8340,7 @@ test "a waiting cancel notice whose release fails keeps its line, and the next t
 }
 
 test "a question's cancel says Cancelled on its own pinned line, above a line that came after it (D108)" {
-    // #6146's deep review: only line notices had a test of the in-place
-    // settle above a later line.
+    // The in-place settle above a later line, for a question's notice.
     const alloc = std.testing.allocator;
     var app: TranscriptNoticeApp = .{ .alloc = alloc };
     defer app.deinit();
@@ -8348,11 +8367,11 @@ test "a question's cancel says Cancelled on its own pinned line, above a line th
 }
 
 test "a cancel whose turn is final a tick after an earlier waiting turn's says Cancelled on its own line, which the earlier one's line no longer follows (D108)" {
-    // #6052's deep review: turn 41's notice waits below turn 42, turn 41 is
+    // Turn 41's notice waits below turn 42, turn 41 is
     // final first and says "Cancelled" in a tick of its own, and then turn
-    // 42 is final. Turn 42's settle replaced the transcript's last line,
-    // which turn 41's "Cancelled" then was, so it wrote a second bare
-    // "Cancelled" and its own line kept saying "Cancelling…"
+    // 42 is final. Turn 42's settle must not replace the transcript's last
+    // line, which turn 41's "Cancelled" now is, or it would write a second
+    // bare "Cancelled" while its own line kept saying "Cancelling…"
     // (`tests/tla/turn_cancel/TurnCancel.tla` NoticeLineSettles).
     var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
     defer app.deinit();
@@ -8394,8 +8413,8 @@ test "when an earlier waiting turn and the current turn are final in one tick, e
 }
 
 test "two earlier turns' cancels that wait below a later turn each say Cancelled once their turn is final (D108)" {
-    // #5962's deep review: one earlier notice could wait below a later turn,
-    // so a second was dropped and kept saying "Cancelling…" for ever
+    // More than one earlier notice can wait below a later turn, so a second
+    // is not dropped to keep saying "Cancelling…" for ever
     // (`tests/tla/turn_cancel/TurnCancel.tla` NoticeKept, one_closing_slot).
     var app: NoticeApp = .{ .alloc = std.testing.allocator };
     const agent = app.agent();
@@ -8422,7 +8441,7 @@ test "two earlier turns' cancels that wait below a later turn each say Cancelled
 }
 
 test "of three earlier turns' cancels that wait below a later turn, the middle one says Cancelled first when only its turn is final, and the others keep waiting in order (D108)" {
-    // #6032's deep review: a notice that settles while an older one still
+    // A notice that settles while an older one still
     // waits leaves the others waiting, oldest first
     // (`tests/tla/turn_cancel/TurnCancel.tla` NoticeKept).
     var app: NoticeApp = .{ .alloc = std.testing.allocator };
@@ -8483,7 +8502,7 @@ test "an earlier turn's cancel that a later turn's write settled before the loop
 }
 
 test "a cancel of a later turn never drops an earlier turn's notice that did not settle: it says Cancelled below once that turn is final (D108)" {
-    // Follow-up to #5620's review: a second Esc before the loop's tick.
+    // A second Esc before the loop's tick.
     var app: NoticeApp = .{ .alloc = std.testing.allocator };
     const agent = app.agent();
     defer agent.worker.deinit(std.heap.c_allocator);
@@ -9284,4 +9303,72 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
     try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
     app.shell.render_requests.animation_next_deadline_ms = 11_000;
     try std.testing.expect(!RT.advanceSubagentWaitBlink(&app, &app.main_agent, 11_000));
+}
+
+test "program status writes only a turn's result once a restart lets the held turns go or fx exits" {
+    const alloc = std.testing.allocator;
+    const ExitFakeApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent,
+        shell: transcript_runtime.TranscriptRuntime = .{},
+        pacer: assistant_pacer.AssistantPacer = .{},
+        program_status: program_status.Reporter = .{},
+        program_status_reports: std.ArrayList(u8) = .empty,
+        should_exit: bool = false,
+        releasing: bool = false,
+
+        fn writeProgramStatus(self: *@This(), report: []const u8) void {
+            self.program_status_reports.appendSlice(self.alloc, report) catch unreachable;
+        }
+
+        pub fn restartReleasing(self: *const @This()) bool {
+            return self.releasing;
+        }
+    };
+
+    var app: ExitFakeApp = .{
+        .alloc = alloc,
+        .main_agent = .{ .monitors = .{ .alloc = alloc } },
+    };
+    defer {
+        app.main_agent.monitors.deinit();
+        app.main_agent.approval_prompt.deinit(alloc);
+        app.shell.deinit(alloc);
+        app.pacer.deinit(alloc);
+        app.program_status_reports.deinit(alloc);
+    }
+    const RT = Runtime(ExitFakeApp);
+    const working = "\x1b]7501;state=working:app=fx\x1b\\";
+    const idle = "\x1b]7501;state=idle:app=fx\x1b\\";
+    const done = "\x1b]7501;state=done:app=fx\x1b\\";
+
+    app.program_status.noteTurnStarted();
+    RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_000);
+    try std.testing.expectEqualStrings(working, app.program_status_reports.items);
+    app.program_status_reports.clearRetainingCapacity();
+
+    // A held turn returns only to go on after the relaunch, with no result,
+    // so the record stays working and goes to the next fx as working.
+    app.releasing = true;
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_100);
+    try std.testing.expectEqualStrings("", app.program_status_reports.items);
+    try std.testing.expectEqual(@as(?program_status.Held, .working), app.program_status.heldRecord());
+
+    // A failed handoff cancels the restart, and the turn stopped in this fx.
+    app.releasing = false;
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_200);
+    try std.testing.expectEqualStrings(idle, app.program_status_reports.items);
+    app.program_status_reports.clearRetainingCapacity();
+
+    // A turn whose answer ends it as fx exits still reports its result.
+    app.program_status.noteTurnStarted();
+    RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_300);
+    app.program_status_reports.clearRetainingCapacity();
+    app.should_exit = true;
+    app.program_status.noteTurnFinished(.completed);
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_400);
+    try std.testing.expectEqualStrings(done, app.program_status_reports.items);
+    app.program_status_reports.clearRetainingCapacity();
+    RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_500);
+    try std.testing.expectEqualStrings("", app.program_status_reports.items);
 }

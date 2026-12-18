@@ -10,14 +10,14 @@ pub const max_authority_text_bytes: usize = 4096;
 pub const max_command_bytes: usize = 64 * 1024;
 pub const max_shell_path_bytes: usize = 4096;
 pub const max_write_bytes: usize = 64 * 1024;
-pub const max_write_items: usize = 4096;
-pub const max_match_bytes: usize = 4096;
-pub const max_monitor_definitions: usize = 32;
-pub const max_list_results: usize = 256;
+const max_write_items: usize = 4096;
+const max_match_bytes: usize = 4096;
+const max_monitor_definitions: usize = 32;
+const max_list_results: usize = 256;
 pub const max_cell_text_bytes: usize = 64;
 pub const max_render_snapshot_bytes: usize = 8 * 1024 * 1024;
 pub const max_checkpoint_payload_bytes: usize = 64 * 1024 * 1024;
-pub const max_read_output_bytes: usize = 1024 * 1024;
+const max_read_output_bytes: usize = 1024 * 1024;
 pub const max_dimension: u16 = 4096;
 
 pub const Action = enum {
@@ -41,14 +41,14 @@ pub const Lifecycle = enum {
     closed,
 };
 
-pub const LifecycleEvent = enum {
+const LifecycleEvent = enum {
     child_started,
     child_exited,
     host_lost,
     close,
 };
 
-pub const LifecycleTransitionError = error{InvalidLifecycleTransition};
+const LifecycleTransitionError = error{InvalidLifecycleTransition};
 
 pub fn transition_lifecycle(
     current: Lifecycle,
@@ -128,7 +128,7 @@ pub const Backend = enum {
     tmux,
 };
 
-pub const PersistenceLevel = enum {
+const PersistenceLevel = enum {
     durable,
 };
 
@@ -153,7 +153,7 @@ pub const ReturnCondition = union(enum) {
     }
 };
 
-pub const PollSchedule = struct {
+const PollSchedule = struct {
     interval_ms: u64,
 
     pub fn validate(self: PollSchedule) error{InvalidSchedule}!void {
@@ -197,7 +197,7 @@ pub const NamedKey = enum {
     page_down,
 };
 
-pub const ControlInput = struct {
+const ControlInput = struct {
     character: u8,
 
     pub fn validate(self: ControlInput) error{InvalidControlInput}!void {
@@ -247,7 +247,7 @@ pub const Signal = enum {
     kill,
 };
 
-pub const ClosePolicy = enum {
+const ClosePolicy = enum {
     graceful,
     force,
 };
@@ -1116,7 +1116,7 @@ pub const Dimensions = struct {
     }
 };
 
-pub const RenderCursor = struct {
+const RenderCursor = struct {
     row: u16,
     column: u16,
     visible: bool = true,
@@ -1130,7 +1130,7 @@ pub const CursorShape = enum {
     bar,
 };
 
-pub const TerminalModes = struct {
+const TerminalModes = struct {
     alternate_screen: bool = false,
     origin: bool = false,
     autowrap: bool = true,
@@ -1411,7 +1411,7 @@ pub const ScreenRecovery = union(enum) {
     unavailable: ScreenUnavailableReason,
 };
 
-pub fn validate_checkpoint_anchor(
+fn validate_checkpoint_anchor(
     checkpoint: CheckpointEnvelope,
     output_cursor: RawCursor,
 ) error{
@@ -1587,7 +1587,7 @@ pub const AllowedControls = packed struct {
     }
 };
 
-pub fn intersect_controls(
+fn intersect_controls(
     left: AllowedControls,
     right: AllowedControls,
 ) AllowedControls {
@@ -1717,7 +1717,7 @@ pub const AuthorityGrant = struct {
     }
 };
 
-pub const RepeatedProbeAuthority = struct {
+const RepeatedProbeAuthority = struct {
     command: []const u8,
     cwd: []const u8,
     check_schedule: PollSchedule,
@@ -1917,7 +1917,7 @@ pub const ReadResult = struct {
     raw_range: ?RawRange = null,
 };
 
-pub const ScreenResult = struct {
+const ScreenResult = struct {
     session: SessionFacts,
     snapshot: RenderSnapshot,
 };
@@ -1927,7 +1927,7 @@ pub const WriteResult = struct {
     accepted_bytes: u32,
 };
 
-pub const ReturnOutcomeValidationError = error{InvalidReturnOutcome};
+const ReturnOutcomeValidationError = error{InvalidReturnOutcome};
 
 pub const ReturnOutcome = union(enum) {
     started,
@@ -1964,33 +1964,33 @@ pub const WaitResult = struct {
     outcome: ReturnOutcome,
 };
 
-pub const InspectResult = struct {
+const InspectResult = struct {
     session: SessionFacts,
     shell: []const u8,
     cwd: []const u8,
     command: ?[]const u8 = null,
 };
 
-pub const ListResult = struct {
+const ListResult = struct {
     sessions: []const SessionFacts,
 };
 
-pub const ResizeResult = struct {
+const ResizeResult = struct {
     session: SessionFacts,
     dimensions: Dimensions,
 };
 
-pub const SignalResult = struct {
+const SignalResult = struct {
     session: SessionFacts,
     signal: Signal,
 };
 
-pub const CloseResult = struct {
+const CloseResult = struct {
     session: SessionFacts,
     policy: ClosePolicy,
 };
 
-pub const ResultValidationError = error{
+const ResultValidationError = error{
     InvalidResult,
     InvalidSessionId,
     InvalidAttentionState,
@@ -2007,7 +2007,7 @@ pub const ResultValidationError = error{
     InvalidReturnOutcome,
 };
 
-pub const ActionResult = union(enum) {
+const ActionResult = union(enum) {
     start: StartResult,
     read: ReadResult,
     screen: ScreenResult,
@@ -2117,12 +2117,12 @@ pub const Result = union(enum) {
     }
 };
 
-pub const OwnedScreenResult = struct {
+const OwnedScreenResult = struct {
     session: SessionFacts,
     snapshot: OwnedRenderSnapshot,
 };
 
-pub const OwnedSuccessResult = union(enum) {
+const OwnedSuccessResult = union(enum) {
     start: StartResult,
     read: ReadResult,
     screen: OwnedScreenResult,

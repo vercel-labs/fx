@@ -13,7 +13,7 @@ pub const max_timestamp_ms: i64 = 253_402_300_799_999;
 const max_zone_name_len = 10;
 
 /// A fixed offset from UTC and its abbreviation.
-pub const Zone = struct {
+const Zone = struct {
     /// Seconds east of UTC.
     offset_s: i32,
     /// The abbreviation, such as `PDT`.

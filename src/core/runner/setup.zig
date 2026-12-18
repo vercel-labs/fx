@@ -10,8 +10,8 @@ const vercel = @import("vercel/vercel.zig");
 /// How long a setup prompt waits for an answer before it counts as no answer (U7, E15).
 pub const question_limit_ms: i64 = 15 * 60 * 1000;
 
-pub const step_copy = "copy";
-pub const step_create_project = "create project";
+const step_copy = "copy";
+const step_create_project = "create project";
 const step_write = "write";
 
 pub const Caller = enum { main, sub_agent };
@@ -41,7 +41,7 @@ pub const Login = union(enum) {
 
 pub const Consent = enum { missing, matches };
 
-pub const RemoteState = struct {
+const RemoteState = struct {
     user_id: []const u8,
     matches_intent: bool,
     consent: Consent,
@@ -67,7 +67,7 @@ pub const Owner = struct {
     user_id: []const u8,
 };
 
-pub const CopyPrompt = struct {
+const CopyPrompt = struct {
     owner: Owner,
     team: vercel.Team,
     project: ?vercel.Project,
@@ -134,7 +134,7 @@ pub const TeamMissing = struct {
     available: []const vercel.Team = &.{},
 };
 
-pub const ProjectMissing = struct {
+const ProjectMissing = struct {
     team: vercel.Team,
     name: []const u8,
 };

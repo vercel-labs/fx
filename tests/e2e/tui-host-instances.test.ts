@@ -479,6 +479,27 @@ function shellRun(id: string, command: string): Response {
   return call(id, "shell", { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, command } });
 }
 
+// The file in the workspace that B's held command makes when it starts.
+const B_COMMAND_STARTED = "b-command-started";
+
+// B's turn runs a command that never ends, so a prompt sent while it runs waits behind the turn. Every other prompt
+// gets its answer.
+function holdBOnCommand(body: string): Response {
+  const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
+  if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") {
+    return shellRun("wait_b", `: > ${B_COMMAND_STARTED}; while [ ! -f never ]; do sleep 0.2; done`);
+  }
+  return answerByLetter(body);
+}
+
+// Sends B's prompt and waits until its command runs. Before that, B's model request can still be out, and a prompt
+// sent then joins that request as steering instead of waiting behind the turn. Run it with
+// FX_TEST_STEER_YIELD_GRACE_MS set high, so a prompt that waits does not move the command to the background.
+async function sendBAndWaitForItsCommand(session: TmuxSession, workspace: string): Promise<void> {
+  await session.sendText("HOST_B held");
+  await waitForPath(join(workspace, B_COMMAND_STARTED), 15_000);
+}
+
 // A reply the test holds back until it calls `release`.
 interface Gate {
   promise: Promise<void>;
@@ -917,7 +938,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
   );
 
   test(
-    "/close on the first instance keeps its monitor record, stops its command, and a legacy record sends the restart note once",
+    "/close on the first instance keeps its monitor record, stops its command, and a resume restarts it with no message to the agent",
     async () => {
       const reuse = {
         home: createIsolatedTestHome(),
@@ -954,26 +975,28 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
           }
         });
 
-        // Reopen the same record as written by versions without recovery metadata.
-        const path = join(reuse.home, ".fx", "monitors", `${closedId}.json`);
-        const { next_id, monitors } = JSON.parse(readFileSync(path, "utf8"));
-        const { id, label, command } = monitors[0];
-        writeFileSync(path, JSON.stringify({ next_id, monitors: [{ id, label, command }] }));
-        const resumeAnswer = (_body: string): Response => text("monitor_resumed", "MONITOR_CLOSE_RESUMED");
-        const resumeBodies = await withHost(resumeAnswer, {
+        // Resume the closed session: fx approved that start, so the watch
+        // starts again and the agent hears nothing.
+        const oldPid = Number(readFileSync(join(reuse.workspace, "close-pid.txt"), "utf8"));
+        let restartedPid = 0;
+        const resumeBodies = await withHost(() => text("unexpected", "UNEXPECTED_AGENT_MESSAGE"), {
           reuse,
           args: `--resume ${shellQuote(closedId)}`,
           settings: { experimental: { monitor: true } },
           env: { FX_PERMISSION_MODE: "full-access" },
-        }, async ({ home, session }) => {
-          await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_RESUMED", 30_000);
-          expect(existsSync(join(home, ".fx", "monitors", `${closedId}.json`))).toBe(false);
+        }, async ({ home, workspace, session }) => {
+          restartedPid = await pidWrittenTo(join(workspace, "close-pid.txt"), { stale: oldPid });
+          expect(processAlive(restartedPid)).toBe(true);
+          await session.waitForPane((pane) => pane.includes("1 monitor"), 15_000);
+          const kept = JSON.parse(readFileSync(join(home, ".fx", "monitors", `${closedId}.json`), "utf8"));
+          expect(kept.schema_version).toBe(2);
+          expect(kept.monitors.map((m: { id: string; label: string }) => [m.id, m.label])).toEqual([["mon-1", "sleeper"]]);
         });
-        const noteReq = resumeBodies.find((body) => body.includes("were running in this session before it closed"));
-        expect(noteReq).toBeDefined();
-        expect(noteReq).toContain("mon-1");
-        expect(noteReq).toContain("sleeper");
-        expect(noteReq).toContain("sleep 600");
+        expect(resumeBodies).toHaveLength(0);
+        if (!(await waitForCondition(() => !processAlive(restartedPid), 15_000, 50))) {
+          signalProcess(restartedPid, "SIGKILL");
+          throw new Error(`restarted monitor process ${restartedPid} still running after fx exit`);
+        }
       } finally {
         cleanupIsolatedTestHome(reuse.home);
         rmSync(reuse.workspace, { recursive: true, force: true });
@@ -1047,7 +1070,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
   );
 
   test(
-    "/close on the second instance stops only its monitor, keeps its record, and leaves the first instance's monitor running",
+    "/close on the second instance stops only its monitor, keeps its record, leaves the first instance's monitor running, and an ask-mode resume restarts it",
     async () => {
       const reuse = {
         home: createIsolatedTestHome(),
@@ -1100,28 +1123,37 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
           expect(saved2.monitors[0].label).toBe("second-job");
         });
 
-        // A fresh ask-mode session cannot reuse full-access permission.
+        // Resuming the closed session in ask mode restarts only its own
+        // monitor, with no prompt and no model request.
         const marker = join(reuse.workspace, "c2-pid.txt");
-        const previous = readFileSync(marker, "utf8");
+        const previous = Number(readFileSync(marker, "utf8"));
+        let restartedPid = 0;
         const resumeBodies = await withHost(
-          () => text("unexpected", "UNEXPECTED_RESTART_NOTE"),
+          () => text("unexpected", "UNEXPECTED_AGENT_MESSAGE"),
           {
             reuse,
             args: `--ask --resume ${shellQuote(secondId)}`,
             settings: { experimental: { monitor: true }, session_titles: false },
           },
           async ({ session }) => {
+            restartedPid = await pidWrittenTo(marker, { stale: previous });
+            expect(processAlive(restartedPid)).toBe(true);
             await session.sendText("/monitor");
-            const pane = await session.waitForPane(p => p.includes("second-job") && p.includes("paused"), 15_000);
+            const pane = await session.waitForPane(p => p.includes("Monitors 1") && p.includes("second-job"), 15_000);
             const rows = pane.slice(pane.lastIndexOf("Monitors 1"));
             expect(rows).toContain("mon-1");
             expect(rows).toContain("second-job");
             expect(rows).not.toContain("first-job");
-            expect(readFileSync(marker, "utf8")).toBe(previous);
+            expect(rows).not.toContain("paused");
+            expect(pane).not.toContain("Would you like");
             await session.sendKeys("Escape");
           },
         );
         expect(resumeBodies).toHaveLength(0);
+        if (!(await waitForCondition(() => !processAlive(restartedPid), 15_000, 50))) {
+          signalProcess(restartedPid, "SIGKILL");
+          throw new Error(`restarted monitor process ${restartedPid} still running after fx exit`);
+        }
       } finally {
         cleanupIsolatedTestHome(reuse.home);
         rmSync(reuse.workspace, { recursive: true, force: true });
@@ -1163,7 +1195,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
   );
 
   test(
-    "a crash with monitors in both instances keeps each unknown command paused in its own session",
+    "a crash with monitors in both instances restarts each monitor in its own session",
     async () => {
       const reuse = {
         home: createIsolatedTestHome(),
@@ -1227,8 +1259,10 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
           }
         }
 
-        // Crash recovery must not repeat an interrupted command, even in full access.
-        const resumeBodies = await withHost(() => text("unexpected", "UNEXPECTED_RESTART_NOTE"), {
+        // Crash recovery starts each saved monitor again, in its own session,
+        // with no model request.
+        const restarted: number[] = [];
+        const resumeBodies = await withHost(() => text("unexpected", "UNEXPECTED_AGENT_MESSAGE"), {
           reuse,
           args: `--resume ${shellQuote(id1)}`,
           settings: { experimental: { monitor: true }, session_titles: false },
@@ -1239,19 +1273,27 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
               await switchAgent(session, 2);
               await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
             }
+            const pid = await pidWrittenTo(join(workspace, `cb${number}-pid.txt`), { stale: number === 1 ? pid1 : pid2 });
+            expect(processAlive(pid)).toBe(true);
+            restarted.push(pid);
             await session.sendText("/monitor");
-            const pane = await session.waitForPane(p => p.includes("Monitors 1") && p.includes("paused"), 15_000);
+            const pane = await session.waitForPane(p => p.includes("Monitors 1") && p.includes(`crash-${number}`), 15_000);
             const rows = pane.slice(pane.lastIndexOf("Monitors 1"));
             expect(rows).toContain("mon-1");
             expect(rows).toContain(`crash-${number}`);
             expect(rows).not.toContain(`crash-${3 - number}`);
+            expect(rows).not.toContain("paused");
             await session.sendKeys("Escape");
             await session.waitForComposer(15_000);
           }
-          expect(Number(readFileSync(join(workspace, "cb1-pid.txt"), "utf8"))).toBe(pid1);
-          expect(Number(readFileSync(join(workspace, "cb2-pid.txt"), "utf8"))).toBe(pid2);
         });
         expect(resumeBodies).toHaveLength(0);
+        for (const pid of restarted) {
+          if (!(await waitForCondition(() => !processAlive(pid), 15_000, 50))) {
+            signalProcess(pid, "SIGKILL");
+            throw new Error(`restarted monitor process ${pid} still running after fx exit`);
+          }
+        }
       } finally {
         cleanupIsolatedTestHome(reuse.home);
         rmSync(reuse.workspace, { recursive: true, force: true });
@@ -1264,7 +1306,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
     "a subagent started by a launched instance still gets no monitor tool",
     async () => {
       // The helper's turn answers only once fx 2 has saved the turn that sent
-      // its task, so its report starts a turn of its own (FXC-3832).
+      // its task, so its report starts a turn of its own.
       let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const respond = async (body: string): Promise<Response> => {
         if (!body.includes("LAUNCH_SUB_FROM_2") && body.includes("SUBAGENT_CHECK_MON")) {
@@ -1615,17 +1657,11 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     async () => {
       // The launched instance's turn runs a command that waits until the test ends, so the next prompt waits
       // behind the turn in its worker, as a prompt sent while a tool runs does.
-      const respond = (body: string) => {
-        const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
-        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
-        return answerByLetter(body);
-      };
-      await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access" } }, async ({ session }) => {
+      await withHost(holdBOnCommand, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" } }, async ({ session, workspace }) => {
         await session.sendText("/launch");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
-        await session.sendText("HOST_B held");
-        await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+        await sendBAndWaitForItsCommand(session, workspace);
         session.sendLiteralImmediate("HOST_C behind the turn");
         session.sendKeysImmediate(["Enter"]);
         await session.waitForPane(
@@ -1656,17 +1692,11 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
         // The first /close closes the launched instance and owes the notice for its queued prompt. The second closes
         // the last instance and ends fx. Right after the first, fx ends before a frame paints that notice, so the
         // exit writes it among its last words; once a frame showed it, the exit does not write it again (R3.8).
-        const respond = (body: string) => {
-          const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
-          if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
-          return answerByLetter(body);
-        };
-        await withHost(respond, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" }, remainOnExit: true }, async ({ session }) => {
+        await withHost(holdBOnCommand, { env: { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" }, remainOnExit: true }, async ({ session, workspace }) => {
           await session.sendText("/launch");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
-          await session.sendText("HOST_B held");
-          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          await sendBAndWaitForItsCommand(session, workspace);
           session.sendLiteralImmediate("HOST_C behind the turn");
           session.sendKeysImmediate(["Enter"]);
           await session.waitForPane(
@@ -2110,19 +2140,14 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
       // record in a session log.
       writeFileSync(join(fxHome, "sessions"), "not a folder");
       const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-close-")));
-      const respond = (body: string) => {
-        const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
-        if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
-        return answerByLetter(body);
-      };
       try {
-        await withHost(respond, { env: { FX_HOME: fxHome, FX_PERMISSION_MODE: "full-access" }, reuse: { home, workspace } }, async ({ session }) => {
+        const env = { FX_HOME: fxHome, FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000" };
+        await withHost(holdBOnCommand, { env, reuse: { home, workspace } }, async ({ session }) => {
           await session.waitForText("Sessions are not saved", 30_000);
           await session.sendText("/launch");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
-          await session.sendText("HOST_B held");
-          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          await sendBAndWaitForItsCommand(session, workspace);
           session.sendLiteralImmediate("HOST_C unsaved queued");
           session.sendKeysImmediate(["Enter"]);
           await session.waitForPane(
@@ -2156,23 +2181,21 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
     // A regular file where the sessions folder goes: fx starts, but keeps no session.
     writeFileSync(join(fxHome, "sessions"), "not a folder");
     const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-unsaved-exit-")));
-    const respond = (body: string) => {
-      const request = JSON.parse(body) as { prompt?: Array<{ role?: string }> };
-      if (letterOf(body) === "B" && request.prompt?.at(-1)?.role !== "tool") return shellRun("wait_b", "while [ ! -f never ]; do sleep 0.2; done");
-      return answerByLetter(body);
-    };
     try {
       await withHost(
-        respond,
-        { env: { FX_HOME: fxHome, FX_PERMISSION_MODE: "full-access", ...env }, reuse: { home, workspace }, remainOnExit: true },
+        holdBOnCommand,
+        {
+          env: { FX_HOME: fxHome, FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "600000", ...env },
+          reuse: { home, workspace },
+          remainOnExit: true,
+        },
         async (host) => {
           const { session } = host;
           await session.waitForText("Sessions are not saved", 30_000);
           await session.sendText("/launch");
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
-          await session.sendText("HOST_B held");
-          await session.waitForPane((pane) => pane.includes("HOST_B held"), 15_000);
+          await sendBAndWaitForItsCommand(session, workspace);
           session.sendLiteralImmediate("HOST_C unsaved queued");
           session.sendKeysImmediate(["Enter"]);
           await session.waitForPane(
@@ -3552,9 +3575,9 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const request = { action: "message", agent: "helper", message: "TREE_TASK make the marker" };
       // The helper answers only once fx 2 has saved the turn that sent its
       // message, so its report starts the next turn instead of joining that
-      // one before its receipt (FXC-3806). The hold is checked even when the
+      // one before its receipt. The hold is checked even when the
       // run fails, so a failed hold names itself, not the pane timeout it
-      // leads to (FXC-3832).
+      // leads to.
       let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const bodies = await withHost(async (body) => {
         const texts = userTexts(body);
@@ -3805,7 +3828,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       let home = "";
       // Each child answers only once fx 2 has saved the turn that sent its
       // message, as in "a launched instance's subagents work under that
-      // instance" (FXC-3806).
+      // instance".
       let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const bodies = await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
@@ -3885,7 +3908,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "a subagent whose profile lists a tool placed behind toolbox keeps toolbox to reach it",
     async () => {
       // The finder's turn answers only once main has saved the turn that sent
-      // its task, so its report cannot join that turn (FXC-3832).
+      // its task, so its report cannot join that turn.
       let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const bodies = await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
@@ -3998,7 +4021,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "a launched instance's subagent asks on that instance's screen, not the first's",
     async () => {
       // The writer's first turn answers only once fx 2 has saved the turn
-      // that sent its task, so its report starts a turn of its own (FXC-3832).
+      // that sent its task, so its report starts a turn of its own.
       let hold: ReturnType<typeof holdChildAnswer> | undefined;
       await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
@@ -5271,7 +5294,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "the agent list puts each instance's subagents under it and opens on the agent on screen",
     async () => {
       // The helper's turn answers only once fx 1 has saved the turn that sent
-      // its task, so its report starts a turn of its own (FXC-3832).
+      // its task, so its report starts a turn of its own.
       let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       await withHost(async (body) => {
         const texts = userTexts(body).join("\n");

@@ -49,7 +49,7 @@ pub const Response = struct {
     },
 };
 
-pub const ResultKind = enum { complete, input_required, unrecognized };
+const ResultKind = enum { complete, input_required, unrecognized };
 
 pub const Result = struct {
     /// The whole result object.

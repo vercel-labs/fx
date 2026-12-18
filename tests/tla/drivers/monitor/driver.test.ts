@@ -11,12 +11,11 @@ const STEP_TIMEOUT = 30_000;
 const SPEC_DIR = join(TLA_ROOT, "monitor");
 const MONITOR_ON = { experimental: { monitor: true }, session_titles: false };
 const BASE_ENV = { FX_SOUND: "0", FX_TRACE_SCOPES: "wiring,monitor" };
-const AUTO_ACTS = new Set(["reconcile", "deliver_legacy", "launch", "complete", "commit_stop"]);
+const AUTO_ACTS = new Set(["reconcile", "launch", "complete", "commit_stop"]);
 
 type GraphState = {
   act?: { name: string; kind?: string };
-  live: { sess: string; watch: string; kind: string; inFlight: boolean; legacyQueued: boolean };
-  obs: { legacyDelivered: number };
+  live: { sess: string; watch: string; kind: string; inFlight: boolean };
 };
 
 type LoadedGraph = {
@@ -27,10 +26,9 @@ type LoadedGraph = {
 
 type TraceObs = {
   op: "open" | "start" | "settled" | "stop" | "close";
-  kind: "none" | "reminder" | "sched";
+  kind: "none" | "stream" | "reminder" | "sched";
   watch: "none" | "active" | "stopped";
   inFlight: boolean;
-  legacyDelivered: number;
   invokedAgent: boolean;
 };
 
@@ -42,6 +40,14 @@ type MenuSnapshot = {
 
 function recordPath(profile: { home: string }, sessionId: string): string {
   return join(profile.home, ".fx", "monitors", `${sessionId}.json`);
+}
+
+function traceText(profile: { wiring: string }): string {
+  return existsSync(profile.wiring) ? readFileSync(profile.wiring, "utf8") : "";
+}
+
+function restoredStreams(profile: { wiring: string }): number {
+  return traceText(profile).match(/event=restored id=mon-1 kind=stream\b/g)?.length ?? 0;
 }
 
 function readSavedDeadline(profile: { home: string }, sessionId: string, monitorId: string): number | null {
@@ -82,26 +88,23 @@ async function inspectMonitorMenu(session: {
   };
 }
 
-async function buildDesignAGraph(name: string, initLegacy: boolean): Promise<LoadedGraph> {
+async function buildRecoveryGraph(name: string, initLegacy: boolean): Promise<LoadedGraph> {
   const dir = join(artifacts, name, "graph");
   mkdirSync(dir, { recursive: true });
   const cfg = [
     "SPECIFICATION GraphSpec",
     "CONSTANTS",
-    '  Design = "A"',
+    '  Design = "design"',
     '  Mutant = "none"',
     "  AllowFailures = FALSE",
     "  MaxTime = 4",
     "  MaxGen = 3",
-    "  MaxJournal = 2",
-    "  MaxRestarts = 1",
     `  InitLegacy = ${initLegacy ? "TRUE" : "FALSE"}`,
     "INVARIANTS",
     "  TypeOK",
     "  StopConfirmedBeforeAck",
     "  FailedWriteKeepsLastValid",
     "  OneOwner",
-    "  OldRecordsAsDataOnly",
     "  ReminderNoProcess",
     "  SingleActiveRun",
     "  PausedStoppedStayOff",
@@ -149,7 +152,6 @@ function viewGraphState(state: GraphState): string {
     watch: state.live.watch,
     kind: state.live.watch === "active" ? state.live.kind : "none",
     inFlight: state.live.inFlight,
-    legacyDelivered: state.obs.legacyDelivered,
   });
 }
 
@@ -180,7 +182,7 @@ function advanceGraph(
 function tlaObs(o: TraceObs): string {
   return `[op |-> "${o.op}", kind |-> "${o.kind}", watch |-> "${o.watch}", inFlight |-> ${
     o.inFlight ? "TRUE" : "FALSE"
-  }, legacyDelivered |-> ${o.legacyDelivered}, invokedAgent |-> ${o.invokedAgent ? "TRUE" : "FALSE"}]`;
+  }, invokedAgent |-> ${o.invokedAgent ? "TRUE" : "FALSE"}]`;
 }
 
 async function checkTraceWithTlc(name: string, initLegacy: boolean, observations: TraceObs[]) {
@@ -198,22 +200,18 @@ async function checkTraceWithTlc(name: string, initLegacy: boolean, observations
     [
       "SPECIFICATION TraceSpec",
       "CONSTANTS",
-      '  Design = "A"',
+      '  Design = "design"',
       '  Mutant = "none"',
       "  AllowFailures = FALSE",
       "  MaxTime = 4",
       "  MaxGen = 3",
-      "  MaxJournal = 2",
-      "  MaxRestarts = 1",
       `  InitLegacy = ${initLegacy ? "TRUE" : "FALSE"}`,
       "INVARIANTS",
       "  TypeOK",
       "  StopConfirmedBeforeAck",
       "  FailedWriteKeepsLastValid",
-      "  StorageBounded",
       "  OneOwner",
       "  ForkStartsClean",
-      "  OldRecordsAsDataOnly",
       "  ReminderNoProcess",
       "  SingleActiveRun",
       "  PausedStoppedStayOff",
@@ -221,15 +219,14 @@ async function checkTraceWithTlc(name: string, initLegacy: boolean, observations
       "PROPERTIES",
       "  PendingRecordedBeforeLaunch",
       "  OneOwnerWrites",
-      "  NoUnknownInFlightRestart",
-      "  RestoreOnlyPermittedSafeSameSession",
-      "  SafeWorkRestoredOnReopen",
-      "  DeniedOrUncertainPaused",
+      "  RunningRestartedOnReopen",
+      "  DeniedOrPlacementPaused",
+      "  HoldOnlyForDenyOrPlacement",
+      "  UnreadableKeptUntouched",
       "  RemindersAreQuiet",
       "  PausedStoppedRemainOff",
       "  NoDuplicateCheckOrEvent",
       "  OverdueCoalesced",
-      "  AutoUpgradeSafe",
       "  StoppedNeverRestarts",
       "CHECK_DEADLOCK FALSE",
       "",
@@ -248,9 +245,9 @@ const helpers = await targetHelpers();
 const { Profile } = await targetModule("shell-sessions.ts");
 
 test.skipIf(!helpers.tmuxAvailable())(
-  "legacy record invokes agent once as data only and never auto-restores (MonitorRecovery design A)",
+  "a legacy record holds no approval, so it stays untouched and starts nothing, with no model call (MonitorRecovery design)",
   async () => {
-    const graph = await buildDesignAGraph("legacy-record", true);
+    const graph = await buildRecoveryGraph("legacy-record", true);
     let graphCursor = settledStates(graph, graph.init);
 
     const profile = new Profile("mon-rec-legacy", binary);
@@ -259,109 +256,65 @@ test.skipIf(!helpers.tmuxAvailable())(
     try {
       profile.settings(MONITOR_ON);
       profile.answer("Seed legacy session.", "LEGACY_SEED_OK");
-      profile.answer("were running in this session before it closed", "LEGACY_DATA_NOTED");
+      profile.answer("were running in this session before it closed", "UNEXPECTED_RESTART_NOTE");
 
-      // Create a saved session and plant a pre-recovery legacy record on disk.
+      // Create a saved session and plant an unversioned legacy record on disk.
       const seed = await profile.launch({ env: BASE_ENV });
       await seed.prompt("Seed legacy session.", "LEGACY_SEED_OK");
       const sessionId = seed.current()!;
       await seed.quit();
 
       mkdirSync(join(profile.home, ".fx", "monitors"), { recursive: true });
-      writeFileSync(
-        recordPath(profile, sessionId),
-        JSON.stringify(
+      const marker = join(profile.workspace, "legacy-ran");
+      const text = JSON.stringify(
+        { next_id: 2, monitors: [{ id: "mon-1", label: "legacy-watch", command: `touch '${marker}'; sleep 600` }] },
+        null,
+        2,
+      );
+      writeFileSync(recordPath(profile, sessionId), text);
+
+      const emptyView = JSON.stringify({ sess: "S1", watch: "none", kind: "none", inFlight: false });
+      const closedView = JSON.stringify({ sess: "none", watch: "none", kind: "none", inFlight: false });
+
+      // Open twice: neither open starts the legacy entry, rewrites the
+      // record, makes a model request, or sends the agent a restart note.
+      for (let round = 1; round <= 2; round++) {
+        const reqBefore = profile.gateway.requests.length;
+        const shell = await profile.launch({ args: ["-r", sessionId], env: BASE_ENV });
+        await shell.session.waitForText("kept an older monitor record", STEP_TIMEOUT);
+        const menu = await inspectMonitorMenu(shell.session);
+        const newGatewayCalls = profile.gateway.requests.length - reqBefore;
+
+        observations.push(
+          { op: "open", kind: "none", watch: "none", inFlight: false, invokedAgent: false },
           {
-            next_id: 2,
-            monitors: [{ id: "mon-1", label: "legacy-watch", command: "sleep 600" }],
+            op: "settled",
+            kind: menu.active ? "stream" : "none",
+            watch: menu.active ? "active" : "none",
+            inFlight: menu.active,
+            invokedAgent: newGatewayCalls > 0,
           },
-          null,
-          2,
-        ),
-      );
+        );
 
-      // 1. Open session with legacy record: must invoke agent once as data, never auto-restore.
-      const reqBeforeFirst = profile.gateway.requests.length;
-      const first = await profile.launch({ args: ["-r", sessionId], env: BASE_ENV });
-      await first.session.waitForReplyAndTurnEnd("LEGACY_DATA_NOTED", STEP_TIMEOUT);
-      const firstReqs = profile.gateway.requests.slice(reqBeforeFirst);
-      const firstMenu = await inspectMonitorMenu(first.session);
+        const open = advanceGraph(graph, graphCursor, "open", undefined, emptyView);
+        expect(open.allowed).toEqual([emptyView]);
+        expect(open.next.size).toBeGreaterThan(0);
+        expect(restoredStreams(profile)).toBe(0);
+        expect(traceText(profile)).not.toContain("event=restart_noted");
+        expect(newGatewayCalls).toBe(0);
+        expect(menu.active).toBe(false);
+        expect(existsSync(marker)).toBe(false);
+        expect(readFileSync(recordPath(profile, sessionId), "utf8")).toBe(text);
+        graphCursor = open.next;
 
-      expect(firstReqs.length).toBe(1);
-      expect(firstReqs[0]!.body).toContain("were running in this session before it closed");
-      expect(firstReqs[0]!.body).toContain("legacy-watch");
-      expect(firstMenu.active).toBe(false);
+        await shell.quit();
+        const close = advanceGraph(graph, graphCursor, "close", undefined, closedView);
+        expect(close.next.size).toBeGreaterThan(0);
+        graphCursor = close.next;
+        observations.push({ op: "close", kind: "none", watch: "none", inFlight: false, invokedAgent: false });
+      }
 
-      const view1 = JSON.stringify({
-        sess: "S1",
-        watch: "none",
-        kind: "none",
-        inFlight: false,
-        legacyDelivered: 1,
-      });
-      const step1 = advanceGraph(graph, graphCursor, "open", undefined, view1);
-      expect(step1.next.size).toBeGreaterThan(0);
-      graphCursor = step1.next;
-
-      observations.push(
-        { op: "open", kind: "none", watch: "none", inFlight: false, legacyDelivered: 0, invokedAgent: false },
-        { op: "settled", kind: "none", watch: "none", inFlight: false, legacyDelivered: 1, invokedAgent: true },
-      );
-
-      await first.quit();
-      const close1 = advanceGraph(
-        graph,
-        graphCursor,
-        "close",
-        undefined,
-        JSON.stringify({ sess: "none", watch: "none", kind: "none", inFlight: false, legacyDelivered: 1 }),
-      );
-      expect(close1.next.size).toBeGreaterThan(0);
-      graphCursor = close1.next;
-      observations.push({
-        op: "close",
-        kind: "none",
-        watch: "none",
-        inFlight: false,
-        legacyDelivered: 1,
-        invokedAgent: false,
-      });
-
-      // 2. Reopen same session again: zero new gateway calls, still no monitor running.
-      const reqBeforeSecond = profile.gateway.requests.length;
-      const second = await profile.launch({ args: ["-r", sessionId], env: BASE_ENV });
-      const secondMenu = await inspectMonitorMenu(second.session);
-
-      expect(profile.gateway.requests.length).toBe(reqBeforeSecond);
-      expect(secondMenu.active).toBe(false);
-
-      const step2 = advanceGraph(graph, graphCursor, "open", undefined, view1);
-      expect(step2.next.size).toBeGreaterThan(0);
-      graphCursor = step2.next;
-      observations.push(
-        { op: "open", kind: "none", watch: "none", inFlight: false, legacyDelivered: 1, invokedAgent: false },
-        { op: "settled", kind: "none", watch: "none", inFlight: false, legacyDelivered: 1, invokedAgent: false },
-      );
-
-      await second.quit();
-      const close2 = advanceGraph(
-        graph,
-        graphCursor,
-        "close",
-        undefined,
-        JSON.stringify({ sess: "none", watch: "none", kind: "none", inFlight: false, legacyDelivered: 1 }),
-      );
-      expect(close2.next.size).toBeGreaterThan(0);
-      observations.push({
-        op: "close",
-        kind: "none",
-        watch: "none",
-        inFlight: false,
-        legacyDelivered: 1,
-        invokedAgent: false,
-      });
-
-      // Code -> Spec TLC replay against MonitorRecovery design A.
+      // Code -> Spec TLC replay against the MonitorRecovery design.
       const tlc = await checkTraceWithTlc("legacy-record", true, observations);
       expect(tlc.violated).toBe("NotAllMatched");
       passed = true;
@@ -409,9 +362,9 @@ const SCENARIOS: RecoveryScenario[] = [
 
 for (const sc of SCENARIOS) {
   test.skipIf(!helpers.tmuxAvailable())(
-    `${sc.name}: open/start/close/reopen/stop/reopen matches MonitorRecovery design A`,
+    `${sc.name}: open/start/close/reopen/stop/reopen matches MonitorRecovery design`,
     async () => {
-      const graph = await buildDesignAGraph(sc.name, false);
+      const graph = await buildRecoveryGraph(sc.name, false);
       let graphCursor = settledStates(graph, graph.init);
 
       const profile = new Profile(`mon-rec-${sc.kind}`, binary);
@@ -432,13 +385,13 @@ for (const sc of SCENARIOS) {
           graphCursor,
           "open",
           undefined,
-          JSON.stringify({ sess: "S1", watch: "none", kind: "none", inFlight: false, legacyDelivered: 0 }),
+          JSON.stringify({ sess: "S1", watch: "none", kind: "none", inFlight: false }),
         );
         expect(open1.next.size).toBeGreaterThan(0);
         graphCursor = open1.next;
         observations.push(
-          { op: "open", kind: "none", watch: "none", inFlight: false, legacyDelivered: 0, invokedAgent: false },
-          { op: "settled", kind: "none", watch: "none", inFlight: false, legacyDelivered: 0, invokedAgent: false },
+          { op: "open", kind: "none", watch: "none", inFlight: false, invokedAgent: false },
+          { op: "settled", kind: "none", watch: "none", inFlight: false, invokedAgent: false },
         );
 
         // 2. Start monitor and observe settled active mon-1.
@@ -452,7 +405,7 @@ for (const sc of SCENARIOS) {
           await first.session.waitForPane(() => {
             if (!existsSync(record)) return false;
             const entry = JSON.parse(readFileSync(record, "utf8")).monitors[0];
-            return entry?.first_run_done === true && entry.in_flight === false && entry.baseline?.exit_code === 0;
+            return entry?.first_run_done === true && entry.baseline?.exit_code === 0;
           }, STEP_TIMEOUT);
         }
         const startMenu = await inspectMonitorMenu(first.session);
@@ -464,14 +417,13 @@ for (const sc of SCENARIOS) {
           watch: "active",
           kind: sc.kind,
           inFlight: false,
-          legacyDelivered: 0,
         });
         const startStep = advanceGraph(graph, graphCursor, "start", sc.kind, startedView);
         expect(startStep.next.size).toBeGreaterThan(0);
         graphCursor = startStep.next;
         observations.push(
-          { op: "start", kind: sc.kind, watch: "active", inFlight: false, legacyDelivered: 0, invokedAgent: false },
-          { op: "settled", kind: sc.kind, watch: "active", inFlight: false, legacyDelivered: 0, invokedAgent: false },
+          { op: "start", kind: sc.kind, watch: "active", inFlight: false, invokedAgent: false },
+          { op: "settled", kind: sc.kind, watch: "active", inFlight: false, invokedAgent: false },
         );
 
         // 3. Close cleanly and capture saved future deadline.
@@ -485,7 +437,7 @@ for (const sc of SCENARIOS) {
           graphCursor,
           "close",
           undefined,
-          JSON.stringify({ sess: "none", watch: "none", kind: "none", inFlight: false, legacyDelivered: 0 }),
+          JSON.stringify({ sess: "none", watch: "none", kind: "none", inFlight: false }),
         );
         expect(close1.next.size).toBeGreaterThan(0);
         graphCursor = close1.next;
@@ -494,11 +446,10 @@ for (const sc of SCENARIOS) {
           kind: "none",
           watch: "none",
           inFlight: false,
-          legacyDelivered: 0,
           invokedAgent: false,
         });
 
-        // 4. Reopen same session: Design A must restore mon-1 quietly with preserved id,
+        // 4. Reopen same session: the design must restore mon-1 quietly with preserved id,
         // preserved deadline, and zero new gateway calls.
         const reqBeforeReopen = profile.gateway.requests.length;
         const second = await profile.launch({ args: ["-r", sessionId], env: BASE_ENV });
@@ -512,13 +463,12 @@ for (const sc of SCENARIOS) {
         const observedReopenWatch: "active" | "none" = reopenMenu.active ? "active" : "none";
 
         observations.push(
-          { op: "open", kind: "none", watch: "none", inFlight: false, legacyDelivered: 0, invokedAgent: false },
+          { op: "open", kind: "none", watch: "none", inFlight: false, invokedAgent: false },
           {
             op: "settled",
             kind: reopenMenu.active ? sc.kind : "none",
             watch: observedReopenWatch,
             inFlight: false,
-            legacyDelivered: 0,
             invokedAgent: newGatewayCalls > 0,
           },
         );
@@ -529,7 +479,6 @@ for (const sc of SCENARIOS) {
           watch: observedReopenWatch,
           kind: reopenMenu.active ? sc.kind : "none",
           inFlight: false,
-          legacyDelivered: 0,
         });
         const reopenStep = advanceGraph(graph, graphCursor, "open", undefined, reopenView);
 
@@ -555,14 +504,13 @@ for (const sc of SCENARIOS) {
           watch: "stopped",
           kind: "none",
           inFlight: false,
-          legacyDelivered: 0,
         });
         const stopStep = advanceGraph(graph, graphCursor, "stop", undefined, stoppedView);
         expect(stopStep.next.size).toBeGreaterThan(0);
         graphCursor = stopStep.next;
         observations.push(
-          { op: "stop", kind: sc.kind, watch: "stopped", inFlight: false, legacyDelivered: 0, invokedAgent: false },
-          { op: "settled", kind: "none", watch: "stopped", inFlight: false, legacyDelivered: 0, invokedAgent: false },
+          { op: "stop", kind: sc.kind, watch: "stopped", inFlight: false, invokedAgent: false },
+          { op: "settled", kind: "none", watch: "stopped", inFlight: false, invokedAgent: false },
         );
 
         await second.quit();
@@ -571,7 +519,7 @@ for (const sc of SCENARIOS) {
           graphCursor,
           "close",
           undefined,
-          JSON.stringify({ sess: "none", watch: "none", kind: "none", inFlight: false, legacyDelivered: 0 }),
+          JSON.stringify({ sess: "none", watch: "none", kind: "none", inFlight: false }),
         );
         expect(close2.next.size).toBeGreaterThan(0);
         graphCursor = close2.next;
@@ -580,7 +528,6 @@ for (const sc of SCENARIOS) {
           kind: "none",
           watch: "none",
           inFlight: false,
-          legacyDelivered: 0,
           invokedAgent: false,
         });
 
@@ -595,8 +542,8 @@ for (const sc of SCENARIOS) {
         expect(finalOpen.next.size).toBeGreaterThan(0);
         graphCursor = finalOpen.next;
         observations.push(
-          { op: "open", kind: "none", watch: "none", inFlight: false, legacyDelivered: 0, invokedAgent: false },
-          { op: "settled", kind: "none", watch: "stopped", inFlight: false, legacyDelivered: 0, invokedAgent: false },
+          { op: "open", kind: "none", watch: "none", inFlight: false, invokedAgent: false },
+          { op: "settled", kind: "none", watch: "stopped", inFlight: false, invokedAgent: false },
         );
 
         await third.quit();
@@ -606,7 +553,6 @@ for (const sc of SCENARIOS) {
           kind: "none",
           watch: "none",
           inFlight: false,
-          legacyDelivered: 0,
           invokedAgent: false,
         });
 

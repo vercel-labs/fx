@@ -18,7 +18,7 @@ const Allocator = std.mem.Allocator;
 /// The largest arguments text the layer reads. Larger calls are left as sent.
 pub const max_argument_bytes: usize = 1024 * 1024;
 /// Deeper arguments are left as sent, so a parse never costs many times its bytes.
-pub const max_argument_depth: usize = 64;
+const max_argument_depth: usize = 64;
 
 pub const Expected = enum {
     string,

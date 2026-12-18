@@ -21,7 +21,7 @@ const cancel_marker = @import("cancel_marker.zig");
 /// Whether a turn whose open log turn another turn's write closed is final,
 /// so its "Cancelling…" line says "Cancelled". No launch resumes such a
 /// turn, so the design says yes (`tests/tla/turn_cancel/design/DESIGN.md`
-/// Q2, waiting for Pranit). The session reads it as it closes the log turn,
+/// Q2). The session reads it as it closes the log turn,
 /// and the screen as a later turn begins.
 pub const closed_by_another_turn_is_final = true;
 

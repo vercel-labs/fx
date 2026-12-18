@@ -1,61 +1,64 @@
-%% Monitor recovery and automatic upgrade relaunch lifecycle from
-%% MonitorRecovery.tla (Design A atomic bounded snapshot; Design B bounded
-%% sequence journal with compaction), drawn from the TLC state graph
-%% (-dump dot,actionlabels).
+%% Monitor recovery lifecycle from MonitorRecovery.tla (Design = "design":
+%% one atomic snapshot per session), drawn from the TLC state graph
+%% (-dump dot,actionlabels). An update restart is a clean close and a reopen.
 %%
-%% Shortest path to the previous failure (recovery-current.cfg, depth 8,
-%% violates SafeWorkRestoredOnReopen):
-%%   Closed -> Reopening -> Idle -> Pending -> ActiveRunning
-%%   -> CleanClose (safe active saved) -> Reopening -> BrokenCurrent
+%% Shortest path to the previous failure (recovery-current.cfg, depth 3,
+%% violates RunningRestartedOnReopen):
+%%   Closed (saved stream, ask or auto mode) -> Reopening -> BrokenCurrent
 %%
-%% Left out of chart: clock ticks, policy changes while idle, busy work/subagent
-%% toggles, failed writes that keep the last valid saved state in place, Design B
-%% journal compaction, dropped delayed stale deliveries, duplicate ticks
-%% while running, upgrade cancel, and another fx process holding the session lock.
+%% Left out of chart: clock ticks, policy changes while idle, failed writes
+%% that keep the last valid snapshot, dropped delayed stale deliveries,
+%% duplicate ticks while running, and another fx process holding the
+%% session lock.
 stateDiagram-v2
     [*] --> Closed
 
-    Closed: Session closed (last valid state on disk)
+    Closed: Session closed (last valid snapshot on disk)
     Reopening: Reopening same session under exclusive lock
     Idle: Open session with no monitor
-    LegacyData: Old record queued for agent as data only
+    Untouched: Record fx cannot use kept untouched, starts nothing
+    Unapproved: Saved monitor fx never approved (forged), held, Resume refused, files kept byte-identical
+    Legacy: Older record kept untouched, starts nothing
     Pending: Start recorded pending on disk before launch
-    ActiveIdle: Active and quiet between runs (upgrades allowed)
-    ActiveRunning: Command in flight (upgrades blocked)
-    StreamDrained: Safe stream cleanly stopped and confirmed on disk for upgrade
-    Paused: Paused by user, policy, or uncertain crash (upgrades allowed)
+    ActiveIdle: Active and quiet between runs
+    ActiveRunning: Command in flight, recorded in the snapshot
+    Held: Held by a deny that applies or a changed placement
+    Paused: Paused by the person (stays paused across reopen)
     Stopping: Process stopped, confirming stop on disk
-    Stopped: Stop confirmed on disk and reported (stays off; no user restart)
+    Stopped: Stop confirmed on disk and reported (never comes back)
     ForkedClean: Forked session starts clean (source kept on disk)
-    BrokenCurrent: RULE BROKEN (SafeWorkRestoredOnReopen) - previous behavior: notify instead of restoring
+    BrokenCurrent: RULE BROKEN (RunningRestartedOnReopen) - previous behavior: ask/auto mode or in-flight work stays paused
 
-    Closed --> Reopening : reopen same session (also after upgrade relaunch)
+    Closed --> Reopening : reopen same session (also after an update restart)
     Reopening --> Idle : no saved monitor
-    Reopening --> LegacyData : old record loaded as data
-    LegacyData --> Idle : delivered to agent and retired
+    Reopening --> Untouched : unreadable, newer, or another session's record
+    Reopening --> Legacy : older unversioned record (holds no approval)
+    Reopening --> Unapproved : no approval fx saved covers the exact entry
+    Legacy --> Pending : fx starts a monitor; its record replaces the older one
 
-    Reopening --> ActiveIdle : permitted safe schedule or reminder restored quietly
-    Reopening --> ActiveRunning : permitted safe stream restored
-    Reopening --> Paused : saved paused, denied/uncertain policy, unsafe stream, or crashed mid-flight/pending
+    Reopening --> ActiveIdle : approved schedule or reminder restarts quietly, in every mode (also pending, held, or interrupted)
+    Reopening --> ActiveRunning : approved stream restarts, in every mode (also pending, held, or crashed in flight)
+    Reopening --> Held : deny applies or placement changed
+    Reopening --> Paused : person paused it
     Reopening --> Stopped : saved stopped stays off
-    Reopening --> BrokenCurrent : previous behavior posts a restart note
+    Reopening --> BrokenCurrent : previous behavior keeps it paused
 
     Idle --> Pending : record pending start on disk
-    Pending --> ActiveRunning : permitted command launches
+    Pending --> ActiveRunning : command launches
     Pending --> ActiveIdle : reminder arms quietly
-    Pending --> Paused : policy denied or uncertain
+    Pending --> Held : deny applies
 
-    ActiveIdle --> ActiveRunning : due tick launches coalesced check
+    ActiveIdle --> ActiveRunning : due tick launches one coalesced check
     ActiveRunning --> ActiveIdle : scheduled check completes
-    ActiveIdle --> Paused : pause or policy revoked at due tick
-    Paused --> ActiveIdle : explicit resume when policy allows
+    ActiveIdle --> Held : deny applies at due tick
+    ActiveIdle --> Paused : person pauses (also from Held)
+    Paused --> ActiveIdle : Resume, no prompt in any mode (also from Held)
+    Paused --> Held : Resume while a deny applies or placement changed
 
-    ActiveRunning --> StreamDrained : automatic upgrade cleanly stops safe stream on disk
-    StreamDrained --> Closed : upgrade relaunches after confirmed shutdown
-    ActiveIdle --> Closed : clean close, crash, or upgrade relaunch (also from Paused, Stopped, Idle)
-    ActiveRunning --> Closed : clean close (saves safe) or crash (leaves unknown in-flight)
+    ActiveIdle --> Closed : clean close or crash (also from Held, Paused, Stopped, Idle)
+    ActiveRunning --> Closed : clean close (saved not in flight) or crash (saved in flight)
 
-    ActiveIdle --> Stopping : stop or cancel (also from Pending, ActiveRunning, Paused)
+    ActiveIdle --> Stopping : stop (also from Pending, ActiveRunning, Held, Paused)
     Stopping --> Stopped : durable stop confirmed and reported
     ActiveIdle --> ForkedClean : /fork saves source and opens clean session
     ForkedClean --> Closed : close or crash fork

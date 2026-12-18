@@ -194,7 +194,7 @@ pub fn gatedTarget(app: anytype, taken: *const app_hook_gate_runtime.Taken) Gate
 
 /// The instruction filter state for a context gather on this agent: the lifecycle that the user's
 /// InstructionsLoaded hooks run with. An App without user hooks gets no filter.
-pub fn instructionFilterState(app: anytype, agent: anytype) runtime_user_hooks.InstructionFilterState {
+fn instructionFilterState(app: anytype, agent: anytype) runtime_user_hooks.InstructionFilterState {
     if (comptime !@hasField(@TypeOf(app.*), "user_hooks")) return .{};
     return .{ .lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent) };
 }
@@ -5548,7 +5548,7 @@ test "a fetch's status names its URL without a password or a credential's value 
     }
 }
 
-test "monitor readmission app adapter rechecks live rules and session state without agent, review model, transient grants, or hook bypass" {
+test "monitor readmission app adapter restarts without a rule, an agent, or a review model, and holds for deny rules and hooks" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -5572,25 +5572,17 @@ test "monitor readmission app adapter rechecks live rules and session state with
     const sched_5m: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"git push\"}" };
     const sched_10m: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"10m\",\"command\":\"git push\"}" };
 
-    // 1. Transient session grants on permission_engine must NEVER authorize readmission.
-    const grant_tool = try tool_admission.sessionGrantToolNameForCall(app.tool_registry, arena, sched_5m);
-    const grant_target = try app.permissionTargetForCall(arena, sched_5m);
-    try app.permission_engine.allow(alloc, grant_tool, grant_target, 0);
-    app.permission_engine.mode = .ask;
+    // 1-2. With no rule, ask and auto mode restart the saved monitor: the
+    // approval its start got covers it (R4.2). No agent, no review.
+    for ([_]PermissionMode{ .ask, .auto }) |mode| {
+        app.permission_engine.mode = mode;
+        const out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
+        try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+        try std.testing.expectEqual(command_admission.ShellAuthorizationSource.monitor_start, out.execution_authority.?.run_command.shell_allowed.source);
+    }
 
-    const no_perm_out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, no_perm_out.decision);
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.permission_required, no_perm_out.denial_reason.?);
-    try std.testing.expect(no_perm_out.execution_authority == null);
-
-    // 2. Auto mode with no covering rule/session state holds as unavailable review with zero agent/review calls.
-    app.permission_engine.mode = .auto;
-    const unavail_out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.deny, unavail_out.decision);
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, unavail_out.denial_reason.?);
-    try std.testing.expect(unavail_out.execution_authority == null);
-
-    // 3. Exact remembered session allow authorizes exact 5m schedule, while changed 10m cadence holds.
+    // 3. A remembered session allow still names its source; the authority
+    // names the exact cadence asked for.
     app.permission_engine.mode = .ask;
     const key_input: tool_admission.Input = .{
         .workspace_root = app.workspace_root,
@@ -5619,8 +5611,7 @@ test "monitor readmission app adapter rechecks live rules and session state with
     try std.testing.expectEqual(command_admission.ShellAuthorizationSource.session_state, exact_out.execution_authority.?.run_command.shell_allowed.source);
 
     const changed_cadence_out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_10m, .{ .placement = .local });
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, changed_cadence_out.decision);
-    try std.testing.expect(changed_cadence_out.execution_authority == null);
+    try std.testing.expectEqualStrings("10m", changed_cadence_out.execution_authority.?.run_command.shell_allowed.fingerprint.monitor_every.?);
 
     // 4. Configured deny rule overrides remembered session allow.
     const deny_rules = try alloc.alloc(types.PermissionRule, 1);
@@ -5666,7 +5657,8 @@ test "monitor readmission app adapter rechecks live rules and session state with
     try std.testing.expect(app.main_agent.worker.pending_permission_request_shared == null);
     try std.testing.expect(!app.main_agent.worker.permission_request_posted.load(.acquire));
 
-    // 6. Non-monitor host (runsMonitors == false) and reviewer-configured app hold with zero review calls.
+    // 6. A reviewer-configured app restarts with zero review calls, and a
+    // non-monitor host (runsMonitors == false) holds.
     const ForbiddenReviewer = struct {
         var review_calls: usize = 0;
 
@@ -5715,8 +5707,7 @@ test "monitor readmission app adapter rechecks live rules and session state with
 
     guarded.permission_engine.mode = .auto;
     const guarded_auto = try Runtime(GuardedApp).monitorStartReadmissionOutcome(&guarded, &guarded.main_agent, arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.deny, guarded_auto.decision);
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, guarded_auto.denial_reason.?);
+    try std.testing.expectEqual(ToolPermissionDecision.once, guarded_auto.decision);
     try std.testing.expectEqual(@as(usize, 0), ForbiddenReviewer.review_calls);
 
     guarded.runs_monitors = false;

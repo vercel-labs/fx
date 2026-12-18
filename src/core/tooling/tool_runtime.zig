@@ -151,7 +151,7 @@ pub const ToolLifecyclePublisher = struct {
 /// cleaned and empty to clear it, on the row of the shell call that
 /// `shell_call` names. It runs on a bridge task, so it only queues the
 /// change.
-pub const CommandStatusSink = struct {
+const CommandStatusSink = struct {
     context: *anyopaque,
     show_fn: *const fn (context: *anyopaque, shell_call: types.ToolLifecycleId, text: []const u8) void,
 };
@@ -2457,7 +2457,7 @@ test "a subagent whose MCP view the servers changed under hears why for toolbox 
     try expectContains(same.model_output, "No tool named mcp_fixture_echo is in the toolbox menu.");
 }
 
-test "FXC-2576: toolbox open of a tool on a changed MCP server gives people the plain name" {
+test "toolbox open of a tool on a changed MCP server gives people the plain name" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8343,10 +8343,6 @@ const McpFixture = struct {
 
     fn hasTrue(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
         return true;
-    }
-
-    fn hasFalse(_: *anyopaque, _: []const u8) bool {
-        return false;
     }
 
     fn validateArguments(raw_ctx: *anyopaque, arena: Allocator, _: []const u8, arguments_json: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.ValidationResult {

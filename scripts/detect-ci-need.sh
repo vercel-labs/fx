@@ -262,7 +262,7 @@ while IFS= read -r -d '' path; do
       fi ;;
     src/napi_*.zig | src/wasm_core_main.zig)
       require_libfx "$path: libfx entry point changed" ;;
-    src/acp/*)
+    src/acp/* | src/protocol/jsonrpc_codec.zig)
       require_libfx "$path: code libfx owns changed"
       require_acp "$path: ACP code changed" ;;
     # Before the src/core/hosts/* arm below, which would match this file and stop there.

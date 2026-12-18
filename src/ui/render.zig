@@ -259,17 +259,17 @@ pub const environmentTerminalMode = theme_detection.environmentMode;
 pub const parseOsc11Response = theme_protocol.parseOsc11Response;
 pub const truecolorSupportedForValues = theme_protocol.truecolorSupportedForValues;
 
-pub const InputLineView = struct {
+const InputLineView = struct {
     line: []const u8,
     cursor_col: u16,
 };
 
-pub const MultilineInfo = struct {
+const MultilineInfo = struct {
     total_lines: u16,
     cursor_line: u16,
 };
 
-pub fn countMultilineInfo(input: []const u8, cursor: usize, width: u16) MultilineInfo {
+fn countMultilineInfo(input: []const u8, cursor: usize, width: u16) MultilineInfo {
     const summary = visual_layout.summarize(.{ .input = input, .cursor = cursor, .terminal_cols = width }, null);
     return .{
         .total_lines = @intCast(@min(summary.total_rows, std.math.maxInt(u16))),
@@ -277,7 +277,7 @@ pub fn countMultilineInfo(input: []const u8, cursor: usize, width: u16) Multilin
     };
 }
 
-pub fn buildInputLineForRow(input: []const u8, cursor: usize, line_index: usize, total_lines: usize, width: u16, out: []u8) InputLineView {
+fn buildInputLineForRow(input: []const u8, cursor: usize, line_index: usize, total_lines: usize, width: u16, out: []u8) InputLineView {
     if (width == 0 or out.len == 0) return .{ .line = "", .cursor_col = 1 };
 
     const source = visual_layout.Source{ .input = input, .cursor = cursor, .terminal_cols = width };
@@ -675,12 +675,12 @@ pub fn buildHintLine(
     return out[0..end];
 }
 
-pub fn buildInputLine(input: []const u8, cursor: usize, width: u16, out: []u8) InputLineView {
+fn buildInputLine(input: []const u8, cursor: usize, width: u16, out: []u8) InputLineView {
     const ml = countMultilineInfo(input, cursor, width);
     return buildInputLineForRow(input, cursor, ml.cursor_line, ml.total_lines, width, out);
 }
 
-pub fn inputColumnForIndex(input: []const u8, cursor: usize, target: usize, width: u16) u16 {
+fn inputColumnForIndex(input: []const u8, cursor: usize, target: usize, width: u16) u16 {
     const summary = visual_layout.summarize(.{ .input = input, .cursor = cursor, .terminal_cols = width }, target);
     return visual_layout.projectedAnchorColumn(summary, width);
 }
@@ -1521,8 +1521,6 @@ test "buildHintLine fits styled auto mode by visible width" {
 }
 
 test "the hint line cuts a workspace name without the marks of the character it leaves out" {
-    // From #4651's deep review: the cut workspace name started with the
-    // accent of the character it left out, which joined the "…" before it.
     var buf: [256]u8 = undefined;
     const line = buildHintLine(false, true, "m", .ask, false, .auto, false, .{ .workspace_label = "\u{6f22}\u{0301}Z" }, 12, &buf);
     try std.testing.expectEqualStrings("ask · m · …Z", line);

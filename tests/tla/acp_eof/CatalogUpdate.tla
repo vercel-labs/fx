@@ -74,7 +74,7 @@
 (*                           wait checked the cancel flag only while the   *)
 (*                           load ran.                                     *)
 (*   "unlocked-mode-reply" - the mode reply reads the catalog without the  *)
-(*                           adoption lock (fx #5871), so it can read while *)
+(*                           adoption lock, so it can read while           *)
 (*                           the turn's thread replaces it.                *)
 (*   "eager-load-read"     - the reader reads the load on every wait, also  *)
 (*                           while a turn runs, whose thread can take and   *)

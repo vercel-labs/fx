@@ -202,7 +202,7 @@ function captureBackgrounds(capture: string): { char: string; bg: string }[][] {
 }
 
 /// The screen clears on the tape, counted over the joined writes, so a clear
-/// that two writes split counts once (FXC-4009).
+/// that two writes split counts once.
 async function fullDisplayClearCount(tapePath: string): Promise<number> {
   return sequenceOffsets(joinStdout(await readWholeStdoutFrames(tapePath, TIMEOUT)), "\x1b[2J").length;
 }
@@ -211,7 +211,7 @@ async function fullDisplayClearCount(tapePath: string): Promise<number> {
 /// that holds the alternate screen's only leave hides the cursor, restores
 /// the modes, and resets the screen when it does, before it ends. Read over
 /// the joined writes, so an update the terminal took in two writes reads
-/// whole (FXC-4005).
+/// whole.
 async function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
   const stdout = joinStdout((await readWholeStdoutFrames(tapePath, TIMEOUT)).slice(frameStart)).text;
   const restore = "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l";
@@ -244,7 +244,7 @@ async function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
 }
 
 /// `text` with each CSI and every other ECMA-35 escape, such as ESC 7 or
-/// ESC ( B, left out, so no byte of one is left as text (FXC-4133). An OSC's
+/// ESC ( B, left out, so no byte of one is left as text. An OSC's
 /// text stays, as it did when only CSI went.
 function withoutEscapes(text: string): string {
   return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/\x1b[ -/]*[0-~]/g, "");
@@ -254,8 +254,6 @@ test("withoutEscapes leaves no byte of ESC 7 or ESC ( B", () => {
   expect(withoutEscapes("pa01\x1b7pa02\x1b(Bpa03\x1b[1mpa04")).toBe("pa01pa02pa03pa04");
 });
 
-// FXC-4280: captureBackgrounds left all but the ESC of an escape it did not
-// read, so ESC 7, ESC ( B, or a mode change showed as cells.
 test("captureBackgrounds leaves no byte of ESC 7, ESC ( B, or another CSI", () => {
   const rows = captureBackgrounds("\x1b[44mpa\x1b7x\x1b(By\x1b[?25lz\x1b[2 qv\x1b[0mw\n\x1b[41mq");
   expect(rows.map((cells) => cells.map((cell) => cell.char).join(""))).toEqual(["paxyzvw", "q"]);
@@ -1593,7 +1591,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
   );
 
   test(
-    "FXC-2288_E1: reveal once on an unchanged read-only file reports No changes without a failure row",
+    "reveal once on an unchanged read-only file reports No changes without a failure row",
     async () => {
       const root = createIsolatedRoot();
       const target = join(root.external, "readonly.txt");
@@ -1613,8 +1611,8 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       );
 
       const gateway = startFakeGateway([
-        toolCall("fxc2288_e1_noop", "write_file", { path: target, content }),
-        finalText("fxc2288 e1 complete"),
+        toolCall("tst2288_e1_noop", "write_file", { path: target, content }),
+        finalText("tst2288 e1 complete"),
       ]);
       const launched = await launch(root, gateway, { width: 180, height: 40 });
 
@@ -1625,7 +1623,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       });
       await decide(launched.session, 1);
       const settled = await launched.session.waitForReplyAndTurnEnd(
-        "fxc2288 e1 complete",
+        "tst2288 e1 complete",
         TIMEOUT,
       );
 
@@ -1645,7 +1643,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
   );
 
   test(
-    "FXC-2288_E2: reveal once after the read-only file becomes a FIFO fails without hanging",
+    "reveal once after the read-only file becomes a FIFO fails without hanging",
     async () => {
       const root = createIsolatedRoot();
       const target = join(root.external, "readonly.txt");
@@ -1665,8 +1663,8 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       );
 
       const gateway = startFakeGateway([
-        toolCall("fxc2288_e2_fifo", "write_file", { path: target, content }),
-        finalText("fxc2288 e2 complete"),
+        toolCall("tst2288_e2_fifo", "write_file", { path: target, content }),
+        finalText("tst2288 e2 complete"),
       ]);
       const launched = await launch(root, gateway, { width: 180, height: 40 });
 
@@ -1679,7 +1677,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       execFileSync("mkfifo", [target]);
       await decide(launched.session, 1);
       const settled = await launched.session.waitForReplyAndTurnEnd(
-        "fxc2288 e2 complete",
+        "tst2288 e2 complete",
         5_000,
       );
 
@@ -2117,10 +2115,9 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
   test(
     "a wrapped diff row's gutter keeps the terminal's background under a theme that highlights changed words",
     async () => {
-      // From #4778's review: the gutter test above runs under a theme with no
-      // word background, so it read the same before and after the gutter
-      // stopped taking the text's styles. Geist draws changed words on a
-      // background, which a continuation's bar and indent must not take,
+      // The gutter test above runs under a theme with no word background, so
+      // it cannot tell whether the gutter takes the text's styles. Geist draws
+      // changed words on a background, which a continuation's bar and indent must not take,
       // while the wrapped word keeps it.
       const root = createIsolatedRoot();
       const target = join(root.workspace, "highlighted.txt");
@@ -2620,7 +2617,7 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
     // stopped, then the tool call asks for approval: the screen waits for
     // the terminal, the request stays open (a busy terminal never decides
     // it), and fx does not spin. The reply is short, so the stall cuts no
-    // history append (that cut is FXC-3246).
+    // history append.
     const root = createIsolatedRoot();
     const tracePath = join(root.root, "trace.log");
     writeFileSync(tracePath, "");
@@ -3009,12 +3006,11 @@ try:
     # and wait for the paint fx writes into it; repeat until the terminal
     # cuts that paint with its start kept.
     cut = r"screen paint cut bytes=\d+ resumed_at=\d+ accepted_bytes=\d+ held=(\d+)"
-    stream = bytearray()
     for _ in range(20):
         at = len(trace())
         if not select.select([master], [], [], 15.0)[0]:
             raise TimeoutError("fx wrote nothing to read for 15 s")
-        stream += os.read(master, 4096)
+        os.read(master, 4096)
         wait_trace(at, cut, "a paint into the room one read made")
         if re.search(cut, trace()[at:]).group(1) != "0": break
     else:
@@ -3026,18 +3022,18 @@ try:
     after = bytearray(); deadline = time.monotonic() + 15
     while time.monotonic() < deadline and "Apply this change?" not in after.decode("utf-8", "replace"):
         after += drain(master, 0.1)
-    # The stream holds the first cut paint, the kept one, and what fx wrote
-    # after the bounce. A paint that starts again clears the screen and
-    # writes the kept paint's first row again; a resume past the kept start
-    # writes only the rows after it.
-    stream += after
-    end = stream.find(b"Apply this change?")
+    # after holds the kept cut paint still buffered in the PTY at the bounce,
+    # then what fx wrote after the bounce (the pre-resize cut was already
+    # drained above and may stop before the first marker on a 1 KiB PTY). A
+    # paint that starts again clears the screen and writes the kept paint's
+    # first row again; a resume past the kept start writes only later rows.
+    end = after.find(b"Apply this change?")
     whole = []
-    for m in re.finditer(rb"\x1b\[\?25l\x1b\[H\x1b\[2J", stream[:end]):
-        row = re.compile(rb"_MARKER_(\d{3})_").search(stream, m.end(), end)
-        if row and stream.find(b"\x1b[2J", m.end(), row.start()) < 0: whole.append(int(row.group(1)))
+    for m in re.finditer(rb"\x1b\[\?25l\x1b\[H\x1b\[2J", after[:end]):
+        row = re.compile(rb"_MARKER_(\d{3})_").search(after, m.end(), end)
+        if row and after.find(b"\x1b[2J", m.end(), row.start()) < 0: whole.append(int(row.group(1)))
     print(json.dumps({"whole_paint_first_rows": whole}), file=sys.stderr)
-    print(json.dumps({"repainted_from_kept_start": len(whole) >= 3 and whole[-1] == whole[1], "approval_shown": end >= 0}))
+    print(json.dumps({"repainted_from_kept_start": len(whole) >= 2 and whole[-1] == whole[0], "approval_shown": end >= 0}))
 finally:
     proc.kill(); proc.wait(timeout=5)
 `;
@@ -3233,9 +3229,8 @@ describe.skipIf(!tmuxAvailable())("TUI terminal writes on a busy terminal", () =
   }, TIMEOUT * 4);
 });
 
-// FXC-4005: the check read the leave's own write, so an update the terminal
-// took in two writes failed it, and a leave that two writes split was not
-// found at all.
+// A check of the leave's own write alone would fail an update the terminal
+// took in two writes, and would not find a leave that two writes split.
 describe("expectAtomicApprovalExit over the joined writes", () => {
   const restore = "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l";
   const exit = `\x1b[?2026h\x1b[?25l${restore}\x1b[0m\x1b[2J\x1b[3J\x1b[Hrows\x1b[?2026l\x1b[?25h`;
@@ -3276,8 +3271,6 @@ describe("expectAtomicApprovalExit over the joined writes", () => {
   });
 });
 
-// FXC-4009: the count matched each write on its own, so a clear that a write
-// cut was not counted.
 test("fullDisplayClearCount counts a screen clear that two writes split once", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-clear-count-joined-"));
   try {
@@ -3292,7 +3285,7 @@ test("fullDisplayClearCount counts a screen clear that two writes split once", a
   }
 });
 
-// vercel-labs/fx/168: bytes that wait in the cooked tty while fx is stopped
+// Bytes that wait in the cooked tty while fx is stopped
 // at an approval read as type-ahead when `fg` resumes it. fx drops every
 // escape sequence there whole (`src/ui/terminal/cooked_typeahead.zig`), so
 // no digit of a terminal reply answers the approval: not of a private CSI
@@ -3346,7 +3339,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 // A file approval asked while the pane is below fx's 5-row minimum is never on
-// screen, so no yes key may answer it until a frame shows it (FXC-4491).
+// screen, so no yes key may answer it until a frame shows it.
 describe.skipIf(!tmuxAvailable())("tui: unseen file approval", () => {
   for (const key of ["Enter", "1"] as const) {
     test(`a file approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
