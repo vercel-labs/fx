@@ -47,7 +47,9 @@
 # designs A (single-line carrier item) and B (atomic pending file + carrier
 # item). accepted-current-survives shows fx before the fix loses accepted
 # prompts on a crash; accepted-design-a, accepted-design-a2, and
-# accepted-design-b must pass; the seven accepted-mutant-* configs must fail on
+# accepted-design-b must pass, and so must accepted-design-a2-cannot-hold, where
+# the log cannot hold one prompt, which goes on unrecorded; the eight
+# accepted-mutant-* configs must fail on
 # their planted bugs; accepted-simulate-ideal and accepted-simulate-nonideal
 # run random behaviors. accepted-design-a2 and accepted-simulate-nonideal
 # also fail delivery writes partway, which fx cuts back.
@@ -101,7 +103,7 @@ if [ "$#" -gt 0 ]; then
         if [ "$arg" = "readback" ]; then
             expanded="$expanded readback-current-pre-cut readback-current-multi-hop readback-design-a readback-design-b readback-restated readback-mutant-a-no-pre-cut readback-mutant-a-log-number readback-mutant-a-no-pending readback-mutant-b-no-pre-cut readback-current-idle-compact readback-a-idle-compact readback-current-failed-request readback-design-a-replay readback-design-a-by-number readback-current-compact-in-dropped readback-mutant-a-pieces-only readback-mutant-a-number-only readback-witness-failed-request readback-witness-multi-hop-cut readback-witness-pre-cut readback-witness-copy-cut readback-witness-stale readback-witness-retry readback-design-a-rewrite readback-mutant-a-one-turn readback-design-a-summaries readback-design-a-summaries-rewrite readback-mutant-a-hold-unflushed readback-mutant-a-inner-sinks readback-late-fifo readback-late-compact-first readback-late-owner-gate readback-late-owner-gate-reload readback-witness-late-copy readback-simulate-ideal readback-simulate-nonideal"
         elif [ "$arg" = "accepted" ]; then
-            expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-current-failed-write accepted-mutant-a2-cut-back-full-only accepted-simulate-ideal accepted-simulate-nonideal"
+            expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-a2-cannot-hold accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-mutant-a2-fail-open accepted-current-failed-write accepted-mutant-a2-cut-back-full-only accepted-simulate-ideal accepted-simulate-nonideal"
         else
             expanded="$expanded $arg"
         fi
@@ -182,6 +184,7 @@ LiveSessions live-simulate simulate -simulate num=${SIM_RUNS:-20000} -depth 60 -
 AcceptedInput accepted-current-survives AcceptedSurvives
 AcceptedInput accepted-design-a -
 AcceptedInput accepted-design-a2 -
+AcceptedInput accepted-design-a2-cannot-hold -
 AcceptedInput accepted-design-b -
 AcceptedInput accepted-mutant-a-two-lines NeverDeliveredTwice
 AcceptedInput accepted-mutant-a-show-before-write AcceptedSurvives
@@ -189,6 +192,7 @@ AcceptedInput accepted-mutant-b-no-dedupe NeverDeliveredTwice
 AcceptedInput accepted-mutant-a-withdraw-after-drop WithdrawnStaysGone
 AcceptedInput accepted-mutant-a2-marker-later DeliveredNeverRestored
 AcceptedInput accepted-mutant-a2-withdraw-before-composer AcceptedSurvives
+AcceptedInput accepted-mutant-a2-fail-open AcceptedSurvives
 AcceptedInput accepted-current-failed-write DeliveredNeverRestored
 AcceptedInput accepted-mutant-a2-cut-back-full-only DeliveredNeverRestored
 AcceptedInput accepted-simulate-ideal simulate $sim_accepted

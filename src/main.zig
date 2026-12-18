@@ -10555,7 +10555,7 @@ test "a hidden instance's prompt that the off-screen pass moved on is counted on
 
 /// Accepted-input hooks for a test worker: each prompt the worker takes is kept in the session log, as a real
 /// session's hooks do, so it counts as a queued prompt the person sent. With `fails`, each write fails, as a full
-/// disk does, so the worker queues the prompt with no record.
+/// disk does, so the worker refuses the prompt.
 const TestAcceptedInput = struct {
     next_id: u64 = 100,
     fails: bool = false,
@@ -10564,11 +10564,11 @@ const TestAcceptedInput = struct {
         return .{ .ctx = self, .record_accepted = recordAccepted, .record_withdrawn = recordWithdrawn };
     }
 
-    fn recordAccepted(ctx: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+    fn recordAccepted(ctx: *anyopaque, _: []const u8, _: []const types.ImageAttachment) worker_runtime.AcceptRecord {
         const self: *TestAcceptedInput = @ptrCast(@alignCast(ctx));
-        if (self.fails) return null;
+        if (self.fails) return .{ .failed = error.NoSpaceLeft };
         self.next_id += 1;
-        return self.next_id;
+        return .{ .recorded = self.next_id };
     }
 
     fn recordWithdrawn(_: *anyopaque, _: u64) void {}
@@ -11131,7 +11131,7 @@ test "closing an instance counts the queued prompts its session could not save" 
     try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued prompts were not sent.") != null);
 }
 
-test "closing an instance counts the queued prompts whose accepted-input write failed" {
+test "a hidden agent's waiting prompts whose records cannot be written never reach its worker" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -11154,15 +11154,17 @@ test "closing an instance counts the queued prompts whose accepted-input write f
     defer busy.deinit();
 
     try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
-    try std.testing.expectEqual(@as(usize, 2), second.agent.worker.queued_prompts.items.len);
-    for (second.agent.worker.queued_prompts.items) |queued| try std.testing.expectEqual(@as(?u64, null), queued.input_id);
+    try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
 
+    // The worker refuses each one, since a crash would lose a prompt with no record (FXC-4089).
+    try std.testing.expectEqual(@as(usize, 0), second.agent.worker.queued_prompts.items.len);
+
+    // The prompt still waiting when the instance closes is counted as not sent.
     try busy.closeInstance(&app, second);
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session: Your last prompt had not started, so it was not sent."));
 }
 
 test "/new says which of the main agent's queued prompts come back and which were not saved, in one notice" {

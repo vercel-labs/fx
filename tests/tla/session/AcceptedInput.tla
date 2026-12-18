@@ -9,8 +9,9 @@
 (*     (`src/core/session/session_adapter.zig` `recordInputAccepted`,      *)
 (*     `writePieces` with `input_delivered`, `recordInputsWithdrawn`;      *)
 (*     `src/core/agent/worker_runtime.zig` `accepted_input_hooks`;         *)
-(*     `src/core/app/app_session_runtime.zig`                              *)
-(*     `restorePendingAcceptedInputs`).                                    *)
+(*     `src/core/app/app_session_runtime.zig` `pollPendingInputRestore`,   *)
+(*     `applyPendingInputRestore`). A prompt whose `input_accepted` line   *)
+(*     cannot be written stays in the composer (`SubmitFailAcceptWrite`).  *)
 (*   - "current" (fx before the fix): queued prompts live only in          *)
 (*     `WorkerRuntime.queued_prompts` in RAM; `Boundary` and `TurnStarts`  *)
 (*     pop RAM before writing the log; `Restart` restores nothing;         *)
@@ -49,12 +50,14 @@ CONSTANTS
     MaxCrashes,   \* upper bound on process crashes
     MaxSwitches,  \* upper bound on session switches
     Design,       \* "current" | "a" | "a2" | "b"
-    Mutant,       \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer"
-    FailedWrite   \* "off" | "lines_stay" | "cut_back" | "cut_back_full_only"
+    Mutant,       \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer" | "a2_fail_open"
+    FailedWrite,  \* "off" | "lines_stay" | "cut_back" | "cut_back_full_only"
+    CannotHold    \* SUBSET Prompts: Design A2 prompts the log cannot hold (`logCannotHold`)
 
 ASSUME MaxPrompts \in Nat /\ MaxPrompts >= 1
 ASSUME MaxCrashes \in Nat
 ASSUME MaxSwitches \in Nat
+ASSUME CannotHold \subseteq 1..MaxPrompts
 ASSUME Design \in {"current", "a", "a2", "b"}
 ASSUME Mutant \in {
     "none",
@@ -63,7 +66,8 @@ ASSUME Mutant \in {
     "b_no_dedupe",
     "a_withdraw_after_drop",
     "a2_marker_later",
-    "a2_withdraw_before_composer"
+    "a2_withdraw_before_composer",
+    "a2_fail_open"
 }
 ASSUME FailedWrite \in {"off", "lines_stay", "cut_back", "cut_back_full_only"}
 ASSUME FailedWrite # "off" => Design = "a2"
@@ -91,7 +95,7 @@ VARIABLES
     everShown,              \* SUBSET Prompts: every id ever shown as accepted
     withdrawn,              \* SUBSET Prompts: ids retracted by the user
     restoredToComposer,     \* SUBSET Prompts: ids restored into composer and withdrawn
-    failedAccept,           \* SUBSET Prompts: ids admitted fail-open with no accepted record
+    failedAccept,           \* SUBSET Prompts: ids admitted with no accepted record (CannotHold, or Mutant a2_fail_open)
     notices,                \* SUBSET Prompts: ids covered by a user-visible notice
     turnOpen,               \* BOOLEAN: whether a turn is open in the worker
     crashed,                \* BOOLEAN: TRUE while process is down after a crash
@@ -265,6 +269,7 @@ Submit(id) ==
     /\ inFlight.kind = "none"
     /\ RestoreIdle
     /\ id \in Prompts \ submitted
+    /\ Design = "a2" => id \notin CannotHold
     /\ submitted' = submitted \cup {id}
     /\ acceptedOrder' = Append(acceptedOrder, id)
     /\ memQueue' = Append(memQueue, id)
@@ -288,8 +293,16 @@ Submit(id) ==
                    inFlight, inFlightWithdraw, pendingRestoreWithdraw,
                    pendingRestoreComposer>>
 
-(* Design A2 fail-open admission (plan E8): record_accepted fails and       *)
-(* returns null, so the prompt enters memQueue without a log record.        *)
+(* Design A2: the `input_accepted` line of prompt id cannot be written, as  *)
+(* on a full disk (`AcceptRecord.failed`). fx refuses the prompt: it stays  *)
+(* in the person's own composer, a notice says why, and fx neither queues   *)
+(* nor shows it, so the person can send it again later (FXC-4089). Mutant   *)
+(* a2_fail_open is fx before that: the prompt enters memQueue without a log *)
+(* record (plan E8), so a crash loses a prompt fx showed as accepted. The  *)
+(* log cannot hold a prompt in CannotHold at all, such as a paste above a  *)
+(* log line's limit before the session has a folder for blobs, and a retry *)
+(* would fail the same way, so that prompt goes on without a record, as    *)
+(* before FXC-4089 (`AcceptRecord.unrecorded`).                             *)
 SubmitFailAcceptWrite(id) ==
     /\ ~crashed
     /\ inSession
@@ -297,12 +310,16 @@ SubmitFailAcceptWrite(id) ==
     /\ RestoreIdle
     /\ Design = "a2"
     /\ id \in Prompts \ submitted
-    /\ submitted' = submitted \cup {id}
-    /\ acceptedOrder' = Append(acceptedOrder, id)
-    /\ memQueue' = Append(memQueue, id)
-    /\ failedAccept' = failedAccept \cup {id}
+    /\ IF Mutant = "a2_fail_open" \/ id \in CannotHold
+         THEN /\ submitted' = submitted \cup {id}
+              /\ acceptedOrder' = Append(acceptedOrder, id)
+              /\ memQueue' = Append(memQueue, id)
+              /\ failedAccept' = failedAccept \cup {id}
+              /\ UNCHANGED notices
+         ELSE /\ notices' = notices \cup {id}
+              /\ UNCHANGED <<submitted, acceptedOrder, memQueue, failedAccept>>
     /\ UNCHANGED <<composer, log, pendingFile, delivered, screen, everShown,
-                   withdrawn, restoredToComposer, notices, turnOpen, crashed,
+                   withdrawn, restoredToComposer, turnOpen, crashed,
                    inSession, afterRestart, crashes, switches, ambientTurns,
                    inFlight, inFlightAccept, inFlightWithdraw,
                    pendingRestoreWithdraw, pendingRestoreComposer>>
@@ -315,7 +332,7 @@ SubmitFromComposer(id) ==
     /\ RestoreIdle
     /\ Design = "a2"
     /\ composer # <<>>
-    /\ id \in Prompts \ submitted
+    /\ id \in Prompts \ (submitted \cup CannotHold)
     /\ composer' = <<>>
     /\ submitted' = submitted \cup {id}
     /\ acceptedOrder' = Append(acceptedOrder, id)
@@ -773,13 +790,13 @@ Withdrawn(id) == id \in withdrawn
 
 \* Every id ever shown as accepted is, at every state after a Restart,
 \* delivered, withdrawn, pending (queued or in the composer), or already
-\* restored to the composer and withdrawn from the log.
-\* Prompts in failedAccept (fail open, plan E8) were admitted in memory with
-\* input_id = null after record_accepted failed and therefore have no durable
-\* log record; they are excluded here because they cannot survive a crash.
+\* restored to the composer and withdrawn from the log. A prompt whose record
+\* could not be written is never shown, so it needs no exception; Mutant
+\* a2_fail_open breaks this rule. A prompt the log cannot hold went on with no
+\* record, so a crash loses it, as before FXC-4089.
 AcceptedSurvives ==
     afterRestart =>
-        \A id \in everShown \ failedAccept :
+        \A id \in everShown \ (failedAccept \cap CannotHold) :
             Delivered(id) \/ Withdrawn(id) \/ Pending(id) \/ (id \in restoredToComposer)
 
 \* No prompt id is ever delivered more than once.
@@ -815,12 +832,12 @@ RestoredInOrder ==
     /\ SeqInAcceptedOrder(memQueue)
     /\ SeqInAcceptedOrder(composer)
 
-\* While the process is running, any accepted id (excluding fail-open E8
-\* prompts that had no durable record) that is neither delivered, withdrawn,
-\* nor pending has a user-visible notice or was already restored to composer.
+\* While the process is running, any accepted id that is neither delivered,
+\* withdrawn, nor pending has a user-visible notice or was already restored
+\* to composer. A prompt the log cannot hold, which a crash lost, is left out.
 NoSilentDrop ==
     ~crashed =>
-        \A id \in everShown \ failedAccept :
+        \A id \in everShown \ (failedAccept \cap CannotHold) :
             Delivered(id) \/ Withdrawn(id) \/ Pending(id) \/ (id \in notices) \/ (id \in restoredToComposer)
 
 \* No item line appears outside an open turn; accepted, withdrawn, and

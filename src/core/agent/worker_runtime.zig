@@ -353,12 +353,26 @@ pub const SteeringMessage = struct {
 };
 
 /// Host persistence callbacks for crash-safe accepted user inputs.
-/// `record_accepted` runs outside `worker_mutex` because the host does I/O; it
-/// returns null on failure so admission fails open (E8).
+/// `record_accepted` runs outside `worker_mutex` because the host does I/O.
 pub const AcceptedInputHooks = struct {
     ctx: *anyopaque,
-    record_accepted: *const fn (ctx: *anyopaque, text: []const u8, images: []const types.ImageAttachment) ?u64,
+    record_accepted: *const fn (ctx: *anyopaque, text: []const u8, images: []const types.ImageAttachment) AcceptRecord,
     record_withdrawn: *const fn (ctx: *anyopaque, input_id: u64) void,
+};
+
+/// What writing the `input_accepted` line of a prompt the person typed gave.
+pub const AcceptRecord = union(enum) {
+    /// The session log keeps the prompt under this id.
+    recorded: u64,
+    /// The prompt goes on without a record: the session keeps no log, or its log cannot hold this prompt, such
+    /// as a paste above a log line's limit before the session has a folder for blobs. Writing it again would
+    /// fail the same way, so refusing it would keep the prompt from ever being sent
+    /// (`tests/tla/submit_gate/SubmitRecord.tla` CannotHoldNeverRefused).
+    unrecorded,
+    /// The session keeps a log and the line could not be written, for this reason, as on a full disk. A crash
+    /// would lose the prompt, so it never leaves the composer (`tests/tla/session/AcceptedInput.tla`
+    /// AcceptedSurvives, `tests/tla/submit_gate/SubmitRecord.tla` RefusedNeverSent).
+    failed: anyerror,
 };
 
 /// Frees boundary messages and the slice, all from `alloc`.
@@ -1329,6 +1343,9 @@ pub const WorkerRuntime = struct {
     /// then counts are all still queued. Guarded by `worker_mutex`.
     parent_switch_held: bool = false,
     accepted_input_hooks: ?AcceptedInputHooks = null,
+    /// Why the last prompt this worker refused with `error.InputNotSaved` could not be recorded, so the host
+    /// that sent it can say why (`unsavedInputCause`). Guarded by `worker_mutex`.
+    unsaved_input_cause: ?anyerror = null,
     /// The app's restart phase, the one stop request every agent's worker
     /// reads (`RestartPhase`). The running turn reads it at each step
     /// boundary and stops there (`Config.yield_flag`), the worker reads it
@@ -2778,7 +2795,16 @@ pub const WorkerRuntime = struct {
             queued.resumed.checkpoint == null and
             queued.resumed.request == null)
         {
-            recorded_here = recordAcceptedUserInput(accepted_hooks, queued.turn_id, queued.prompt, queued.images);
+            switch (recordAcceptedUserInput(accepted_hooks, queued.turn_id, queued.prompt, queued.images)) {
+                .recorded => |id| recorded_here = id,
+                .unrecorded => {},
+                .failed => |cause| {
+                    self.worker_mutex.lockUncancelable(io_mod.getIo());
+                    self.unsaved_input_cause = cause;
+                    self.worker_mutex.unlock(io_mod.getIo());
+                    return error.InputNotSaved;
+                },
+            }
             queued.input_id = recorded_here;
         }
 
@@ -2871,35 +2897,44 @@ pub const WorkerRuntime = struct {
         hooks.record_withdrawn(hooks.ctx, input_id);
     }
 
-    /// Writes the `input_accepted` line of a prompt the person typed and returns its id, or null when the session
-    /// keeps no log or the write failed, so the prompt goes on unrecorded (E8). Traces kind and size, never text.
+    /// Writes the `input_accepted` line of a prompt the person typed. Traces kind and size, never text.
     fn recordAcceptedUserInput(
         accepted_hooks: ?AcceptedInputHooks,
         turn_id: u64,
         text: []const u8,
         images: []const types.ImageAttachment,
-    ) ?u64 {
-        if (comptime !runtime_profile.host.durable_sessions) return null;
+    ) AcceptRecord {
+        if (comptime !runtime_profile.host.durable_sessions) return .unrecorded;
         const hooks = accepted_hooks orelse {
             debug_trace.eventf("worker", "accepted_input_unrecorded", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=no_hook", .{text.len});
-            return null;
+            return .unrecorded;
         };
-        return hooks.record_accepted(hooks.ctx, text, images) orelse {
-            debug_trace.eventf("worker", "accepted_input_unrecorded", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=record_failed", .{text.len});
-            return null;
-        };
+        const record = hooks.record_accepted(hooks.ctx, text, images);
+        switch (record) {
+            .recorded => {},
+            .unrecorded => debug_trace.eventf("worker", "accepted_input_unrecorded", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=host", .{text.len}),
+            .failed => |cause| debug_trace.eventf("worker", "accepted_input_refused", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=record_failed err={s}", .{ text.len, @errorName(cause) }),
+        }
+        return record;
     }
 
     /// Records a prompt the person typed that waits before this worker, such as one the submit gate holds while a
     /// hook check runs, through the same writer as the worker's own admission, so a crash during the wait keeps
     /// it (R3.4). The caller keeps the id with the prompt, hands it on in `QueuedPrompt.input_id` so the prompt
     /// gets no second record, and withdraws it if the prompt leaves first (`withdrawAcceptedInput`).
-    pub fn acceptUserInput(self: *WorkerRuntime, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) ?u64 {
-        if (comptime !runtime_profile.host.durable_sessions) return null;
+    pub fn acceptUserInput(self: *WorkerRuntime, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) AcceptRecord {
+        if (comptime !runtime_profile.host.durable_sessions) return .unrecorded;
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         const hooks = self.accepted_input_hooks;
         self.worker_mutex.unlock(io_mod.getIo());
         return recordAcceptedUserInput(hooks, turn_id, text, images);
+    }
+
+    /// Why the last prompt this worker refused with `error.InputNotSaved` could not be recorded.
+    pub fn unsavedInputCause(self: *WorkerRuntime) ?anyerror {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.unsaved_input_cause;
     }
 
     /// Withdraws a record `acceptUserInput` wrote, for a prompt that left before this worker took it.
@@ -16280,7 +16315,7 @@ test "eb03: record_accepted runs unlocked before prompt enters queue snapshot an
         saw_unlocked: bool = false,
         saw_absent_from_snapshot: bool = false,
 
-        fn recordAccepted(raw: *anyopaque, text: []const u8, _: []const types.ImageAttachment) ?u64 {
+        fn recordAccepted(raw: *anyopaque, text: []const u8, _: []const types.ImageAttachment) AcceptRecord {
             _ = text;
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.accept_calls += 1;
@@ -16288,11 +16323,11 @@ test "eb03: record_accepted runs unlocked before prompt enters queue snapshot an
                 self.saw_unlocked = true;
                 self.runtime.worker_mutex.unlock(io_mod.getIo());
             }
-            var snap = self.runtime.snapshotSteeringPresentation(self.alloc) catch return null;
+            var snap = self.runtime.snapshotSteeringPresentation(self.alloc) catch |err| return .{ .failed = err };
             defer snap.deinit(self.alloc);
             self.saw_absent_from_snapshot = snap.messages.len == 0;
             self.next_id += 1;
-            return self.next_id;
+            return .{ .recorded = self.next_id };
         }
 
         fn recordWithdrawn(_: *anyopaque, _: u64) void {}
@@ -16342,13 +16377,13 @@ test "eb03: record_accepted runs unlocked before prompt enters queue snapshot an
     try std.testing.expectEqual(@as(?u64, 102), work.prompt.input_id);
 }
 
-test "eb03: record_accepted fail-open on null return or unset hook traces kind and size without text" {
+test "a prompt whose record fails is refused with its cause, an unset hook lets it go unrecorded, and the trace holds no text" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "eb03-failopen.log" });
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "eb03-refused.log" });
     defer alloc.free(trace_path);
 
     debug_trace.resetForTest();
@@ -16357,10 +16392,10 @@ test "eb03: record_accepted fail-open on null return or unset hook traces kind a
 
     const FailingHook = struct {
         calls: usize = 0,
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) AcceptRecord {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
-            return null;
+            return .{ .failed = error.NoSpaceLeft };
         }
         fn recordWithdrawn(_: *anyopaque, _: u64) void {}
     };
@@ -16377,12 +16412,13 @@ test "eb03: record_accepted fail-open on null return or unset hook traces kind a
         .record_withdrawn = FailingHook.recordWithdrawn,
     };
 
-    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, secret_one, "model"));
+    // The refused prompt stays its caller's, which frees it, and nothing is queued (FXC-4089).
+    const refused = try makePrompt(alloc, secret_one, "model");
+    try std.testing.expectError(error.InputNotSaved, runtime.admitInteractivePrompt(alloc, refused));
+    freeQueuedPrompt(alloc, refused);
     try std.testing.expectEqual(@as(usize, 1), failing_hook.calls);
-    const first = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestUnexpectedResult;
-    defer freeWorkItem(alloc, first);
-    try std.testing.expectEqual(@as(?u64, null), first.prompt.input_id);
-    runtime.finishProcessing();
+    try std.testing.expectEqual(@as(?anyerror, error.NoSpaceLeft), runtime.unsavedInputCause());
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
 
     runtime.accepted_input_hooks = null;
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, secret_two, "model"));
@@ -16395,6 +16431,8 @@ test "eb03: record_accepted fail-open on null return or unset hook traces kind a
     defer file.close(io_mod.getIo());
     const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
     defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=accepted_input_refused") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "err=NoSpaceLeft") != null);
     try std.testing.expect(std.mem.find(u8, trace, "event=accepted_input_unrecorded") != null);
     try std.testing.expect(std.mem.find(u8, trace, "kind=user") != null);
     try std.testing.expect(std.mem.find(u8, trace, "bytes=19") != null);
@@ -16407,10 +16445,10 @@ test "eb03: child mail, parent steering, work_id task, and recovery resume never
     const alloc = std.testing.allocator;
     const HookState = struct {
         calls: usize = 0,
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) AcceptRecord {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
-            return 999;
+            return .{ .recorded = 999 };
         }
         fn recordWithdrawn(_: *anyopaque, _: u64) void {}
     };
@@ -16447,10 +16485,10 @@ test "eb03: recovery_resume prompt never calls record_accepted and gets no input
     const alloc = std.testing.allocator;
     const HookState = struct {
         calls: usize = 0,
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) AcceptRecord {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
-            return 999;
+            return .{ .recorded = 999 };
         }
         fn recordWithdrawn(_: *anyopaque, _: u64) void {}
     };
@@ -16482,10 +16520,10 @@ test "eb03: record_withdrawn runs before removal on retract and discard paths, a
         withdrawn_count: usize = 0,
         still_present_at_withdraw: [8]bool = @splat(false),
 
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) AcceptRecord {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.next_id += 1;
-            return self.next_id;
+            return .{ .recorded = self.next_id };
         }
 
         fn recordWithdrawn(raw: *anyopaque, input_id: u64) void {
@@ -16576,10 +16614,10 @@ test "eb03: admitPrompt OOM rolls back accepted input and popQueuedSteerForEdit 
         withdrawn_count: usize = 0,
         last_withdrawn: u64 = 0,
 
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) AcceptRecord {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.next_id += 1;
-            return self.next_id;
+            return .{ .recorded = self.next_id };
         }
         fn recordWithdrawn(raw: *anyopaque, input_id: u64) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -16626,11 +16664,11 @@ test "FXC-4084: a prompt recorded before the worker keeps its one record through
         withdrawn_count: usize = 0,
         last_withdrawn: u64 = 0,
 
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) AcceptRecord {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.accepted_count += 1;
             self.next_id += 1;
-            return self.next_id;
+            return .{ .recorded = self.next_id };
         }
         fn recordWithdrawn(raw: *anyopaque, input_id: u64) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -16649,7 +16687,7 @@ test "FXC-4084: a prompt recorded before the worker keeps its one record through
     };
 
     // The submit gate records the prompt when it leaves the composer, through the worker's own writer.
-    const input_id = runtime.acceptUserInput(7, "held prompt", &.{}).?;
+    const input_id = runtime.acceptUserInput(7, "held prompt", &.{}).recorded;
     try std.testing.expectEqual(@as(u64, 301), input_id);
 
     // A refused admission writes nothing: the record is the caller's, which still has the prompt.
@@ -16668,14 +16706,14 @@ test "FXC-4084: a prompt recorded before the worker keeps its one record through
 
     // An admitted prompt goes on with the id it came with and gets no second record.
     var taken = try makePrompt(alloc, "held prompt", "model");
-    taken.input_id = runtime.acceptUserInput(8, "held prompt", &.{});
+    taken.input_id = runtime.acceptUserInput(8, "held prompt", &.{}).recorded;
     try runtime.enqueuePrompt(alloc, taken);
     try std.testing.expectEqual(@as(usize, 2), state.accepted_count);
     try std.testing.expectEqual(@as(?u64, 302), runtime.queued_prompts.items[0].input_id);
 
     // Without a session log there is no record, and admission tries none either.
     runtime.accepted_input_hooks = null;
-    try std.testing.expectEqual(@as(?u64, null), runtime.acceptUserInput(9, "unsaved", &.{}));
+    try std.testing.expectEqual(AcceptRecord.unrecorded, runtime.acceptUserInput(9, "unsaved", &.{}));
 }
 
 test "crash snapshot of the worker returns null at once while another thread holds its lock" {

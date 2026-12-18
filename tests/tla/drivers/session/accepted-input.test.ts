@@ -1,9 +1,11 @@
 // Runs the real fx binary along tests/tla/session/AcceptedInput.tla (Design
 // "a2"): launches fx in tmux with a fake gateway and the stalled HTTP MCP
-// fixture across six scenarios covering Submit during a held MCP call,
+// fixture across seven scenarios covering Submit during a held MCP call,
 // delivery at a steering boundary, retract via Up, /new, SIGKILL, -c,
-// resubmitting restored composer text as a new prompt, and a delivery write
-// the disk cuts short (`FailedWrite = "cut_back"`). After each step the
+// resubmitting restored composer text as a new prompt, a delivery write the
+// disk cuts short (`FailedWrite = "cut_back"`), and a prompt whose record
+// cannot be written (`FX_TEST_INPUT_ACCEPTED_FAIL`), which stays in the
+// composer until the write works. After each step the
 // driver reads fx's session log (`input_accepted`, `input_delivered`,
 // `input_withdrawn`, `item user` and `steering`) and tmux pane (`┋` rows,
 // composer, scrollback notices), and TLC checks each trace against the "a2"
@@ -45,10 +47,12 @@ const RESTORE_PLURAL_NOTICE =
   "prompts you sent before fx stopped were not delivered. They are back in the composer.";
 const SWITCH_SINGULAR_NOTICE =
   "1 queued prompt was not sent. It comes back when you reopen the session you left.";
+const UNSAVED_NOTICE = "fx could not save this prompt (the disk is full), so it was not sent. It stays in the composer.";
 
 type Op =
   | "turn_started"
   | "show"
+  | "refused"
   | "boundary_commit"
   | "close_turn"
   | "withdraw"
@@ -131,6 +135,7 @@ const TRACE_CFG = [
   '  Design = "a2"',
   '  Mutant = "none"',
   '  FailedWrite = "cut_back"',
+  "  CannotHold = {}",
   "INIT TraceInit",
   "NEXT TraceNext",
   "INVARIANT NotAllMatched",
@@ -433,9 +438,10 @@ function observe(opts: {
   const scrollback = opts.scrollback ?? "";
   const screen = opts.pane === undefined ? [] : opts.prompts.filter((p) => hasQueuedRow(pane, p.text)).map((p) => p.id);
   const compText = opts.pane === undefined ? "" : composerText(pane);
-  // Withdraw puts text back in the edit buffer locally; AcceptedInput models crash/resume composer restore.
+  // Withdraw puts text back in the edit buffer locally, and a refused prompt never left it; AcceptedInput models
+  // only crash/resume composer restore.
   const composer =
-    opts.pane === undefined || opts.op === "withdraw"
+    opts.pane === undefined || opts.op === "withdraw" || opts.op === "refused"
       ? []
       : opts.prompts.filter((p) => compText.includes(p.text)).map((p) => p.id);
 
@@ -469,6 +475,7 @@ function observe(opts: {
 }
 
 let keptKillTrace: Observation[] | null = null;
+let keptRefusedTrace: Observation[] | null = null;
 
 // ---------------------------------------------------------------------------
 // Scenarios
@@ -1240,6 +1247,123 @@ test.skipIf(!tmuxAvailable() || !PRELOADS_LIBRARIES)(
 // ---------------------------------------------------------------------------
 // Planted rejections and empty trace guard
 
+test.skipIf(!tmuxAvailable())(
+  "scenario 7: a prompt whose record cannot be written stays in the composer, then goes once the write works and survives SIGKILL",
+  async () => {
+    const fixture = createFixture("fx-tla-eb03-refused-");
+    const mcpFixture = startModernMcpHttpFixture("stall_call");
+    writeStalledMcpConfig(fixture.home, mcpFixture.url);
+    const failWrites = join(fixture.root, "fail-input-accepted");
+
+    const p1 = "Start the stalled MCP call before a refused prompt.";
+    const p2 = "REFUSED_UNTIL_THE_WRITE_WORKS";
+    const resumedMarker = "RESUMED_AFTER_REFUSED";
+    const prompts: PromptSpec[] = [
+      { id: 1, text: p1 },
+      { id: 2, text: p2 },
+    ];
+    let inResume = false;
+    let resumeReqCount = 0;
+
+    const gateway = startDynamicFakeGateway((body) => {
+      if (inResume) {
+        resumeReqCount += 1;
+        return fakeGatewayFinalText(resumedMarker);
+      }
+      if (body.includes("call_mcp")) return fakeGatewayFinalText("MCP_DONE");
+      if (body.includes("select_mcp")) {
+        return fakeGatewayToolCall("call_mcp", "toolbox", {
+          run: "mcp_fixture_echo",
+          arguments: { text: "hello" },
+        });
+      }
+      if (body.includes(p1)) {
+        return fakeGatewayToolCall("select_mcp", "toolbox", {
+          open: "mcp_fixture_echo",
+        });
+      }
+      return fakeGatewayFinalText("UNEXPECTED");
+    });
+
+    const observations: Observation[] = [];
+    let active: InstanceType<typeof TmuxSession> | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first", { FX_TEST_INPUT_ACCEPTED_FAIL: failWrites })).session;
+      await active.sendText(p1);
+      await waitForCondition(
+        () => mcpFixture.requests.some((req: any) => req.message.method === "tools/call"),
+        "MCP tools/call held",
+      );
+      await waitForCondition(
+        () => existsSync(storeRoot(fixture.home)) && rootSessionIds(fixture.home).length === 1,
+        "session on disk",
+      );
+      const sessionId = onlySessionId(fixture.home);
+      await waitForCondition(
+        () => (logLines(fixture.home, sessionId) as any[]).some((l) => l.kind === "turn_started"),
+        "turn 1 started on disk",
+      );
+      observations.push(observe({ op: "turn_started", id: 1, home: fixture.home, sessionId, prompts, pane: await active.capturePane() }));
+
+      // The write fails: the prompt stays in the composer with a notice, and no queued row or record appears.
+      writeFileSync(failWrites, "");
+      active.sendLiteralImmediate(p2);
+      active.sendKeysImmediate(["Enter"]);
+      const refusedPane = await active.waitForPane((pane) => pane.includes(UNSAVED_NOTICE), PANE_WAIT_TIMEOUT);
+      expect(composerText(refusedPane)).toBe(p2);
+      expect(hasQueuedRow(refusedPane, p2)).toBe(false);
+      observations.push(observe({ op: "refused", id: 2, home: fixture.home, sessionId, prompts, pane: refusedPane, activeNotices: [2] }));
+
+      // The write works again: Enter sends the same text, with its record.
+      rmSync(failWrites);
+      active.sendKeysImmediate(["Enter"]);
+      const queuedPane = await waitForQueuedRow(active, p2);
+      observations.push(observe({ op: "show", id: 2, home: fixture.home, sessionId, prompts, pane: queuedPane, activeNotices: [2] }));
+
+      await endFx(active, "SIGKILL");
+      active = null;
+      observations.push(observe({ op: "crash", id: 0, home: fixture.home, sessionId, prompts }));
+
+      inResume = true;
+      const second = await launchFx(fixture, gateway, "-c", "second", {}, false);
+      active = second.session;
+      const resumed = await waitForResumedPaneSettled(active, p1, () => resumeReqCount > 0, resumedMarker);
+      await waitForCondition(
+        () => (logLines(fixture.home, sessionId) as any[]).some((l) => l.kind === "turn_committed"),
+        "resumed turn committed on disk",
+      );
+      observations.push(
+        observe({
+          op: "restart",
+          id: 0,
+          home: fixture.home,
+          sessionId,
+          prompts,
+          pane: resumed.pane,
+          scrollback: resumed.scrollback,
+        }),
+      );
+      expect(composerText(resumed.pane)).toBe(p2);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      mcpFixture.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+
+    const dir = join(artifacts, "refused-until-write-works");
+    writeJson(join(dir, "observations.json"), observations);
+    const result = await checkTrace(observations, dir);
+    if (result.verdict === "ACCEPTED") keptRefusedTrace = observations;
+    expect(result.verdict, result.detail).toBe("ACCEPTED");
+  },
+  TIMEOUT,
+);
+
+// ---------------------------------------------------------------------------
+// Planted rejections and empty trace guard
+
 test.skipIf(!tmuxAvailable())("planted: missing input_accepted on submit is rejected", async () => {
   if (!keptKillTrace) throw new Error("kill scenario must pass first");
   const bad = structuredClone(keptKillTrace);
@@ -1258,6 +1382,16 @@ test.skipIf(!tmuxAvailable())("planted: empty composer after crash is rejected (
   const result = await checkTrace(bad, join(artifacts, "planted-lost-after-kill"));
   expect(result.verdict).toBe("REJECTED");
   expect(result.firstMismatch?.step).toBe(bad.length);
+});
+
+test.skipIf(!tmuxAvailable())("planted: a prompt sent without its record and shown as queued is rejected (fx before FXC-4089)", async () => {
+  if (!keptRefusedTrace) throw new Error("refused scenario must pass first");
+  const bad = structuredClone(keptRefusedTrace);
+  bad[1]!.screen = [2];
+  bad[1]!.notices = [];
+  const result = await checkTrace(bad, join(artifacts, "planted-fail-open"));
+  expect(result.verdict).toBe("REJECTED");
+  expect(result.firstMismatch?.step).toBe(2);
 });
 
 test("an empty trace is TOOL_ERROR", async () => {

@@ -208,22 +208,25 @@ pub fn SubmitRuntime(comptime App: type) type {
         }
         const completion_rt = input_completion_runtime.CompletionRuntime(App);
 
-        const PromptAdmission = enum {
+        const PromptAdmission = union(enum) {
             rejected,
             /// Refused: `submission_state.held_prompt_cap` prompts already wait behind the pending one. The
             /// caller says why, in its own words for where the prompt goes.
             held_list_full,
+            /// Refused: the session keeps a log and the prompt's record could not be written, for this reason when
+            /// known. The caller says so, in its own words for where the prompt goes (`writeUnsavedPromptNotice`).
+            not_saved: ?anyerror,
             pending,
             /// Waits behind the pending prompt until the worker has that one.
             held,
             enqueued,
 
             fn refused(admission: PromptAdmission) bool {
-                return admission == .rejected or admission == .held_list_full;
+                return admission == .rejected or admission == .held_list_full or admission == .not_saved;
             }
         };
 
-        const PendingInstall = enum {
+        const PendingInstall = union(enum) {
             unavailable,
             installed,
             /// Another prompt waits to start and the worker does not have it yet, so the new prompt waits behind
@@ -232,6 +235,8 @@ pub fn SubmitRuntime(comptime App: type) type {
             /// `submission_state.held_prompt_cap` prompts already wait behind it, so the new one stays in the
             /// composer.
             held_list_full,
+            /// The prompt's record could not be written, for this reason, so the worker never gets it.
+            not_saved: anyerror,
         };
 
         const PendingSnapshotCleanup = enum {
@@ -881,13 +886,32 @@ pub fn SubmitRuntime(comptime App: type) type {
             return true;
         }
 
-        /// The draft's prompt left the composer, so the session log keeps it from now on (R3.4), through the
+        /// The draft's prompt leaves the composer, so the session log keeps it from now on (R3.4), through the
         /// worker's own writer, until the worker takes it with this id or it leaves before that
-        /// (`tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash, OneRecord).
-        fn recordDraftAccepted(agent: *AppAgent, draft: *PendingPromptDraft) void {
-            if (comptime !agents.hasAgentField(App, "worker")) return;
-            if (comptime !@hasDecl(@TypeOf(agent.worker), "acceptUserInput")) return;
-            draft.input_id = agent.worker.acceptUserInput(draft.turn_id, draft.prompt, draft.images);
+        /// (`tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash, OneRecord). Returns why the record could
+        /// not be written, when it could not: the prompt then stays in the composer (RefusedNeverSent).
+        fn recordDraftAccepted(agent: *AppAgent, draft: *PendingPromptDraft) ?anyerror {
+            if (comptime !agents.hasAgentField(App, "worker")) return null;
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "acceptUserInput")) return null;
+            switch (agent.worker.acceptUserInput(draft.turn_id, draft.prompt, draft.images)) {
+                .recorded => |input_id| draft.input_id = input_id,
+                .unrecorded => {},
+                .failed => |cause| return cause,
+            }
+            return null;
+        }
+
+        /// Says that the prompt's record could not be written, and why when the cause is known, then `outcome`:
+        /// what happens to the prompt (FXC-4089).
+        fn writeUnsavedPromptNotice(app: *App, cause: ?anyerror, outcome: []const u8) !void {
+            var plain_buf: [96]u8 = undefined;
+            var body_buf: [320]u8 = undefined;
+            const printed = if (cause) |err|
+                std.mem.print(&body_buf, "fx could not save this prompt ({s}), so it {s}", .{ types.plainErrorText(@errorName(err), &plain_buf), outcome })
+            else
+                std.mem.print(&body_buf, "fx could not save this prompt, so it {s}", .{outcome});
+            const body = printed catch "fx could not save this prompt, so it was not sent.";
+            try app.writeDomainNotice(.{ .topic = "prompt", .tone = .@"error", .body = body }, true);
         }
 
         /// The draft leaves before the worker took it, so its record leaves the session log too, and no resume
@@ -1458,7 +1482,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             return switch (try enqueuePromptForSubmit(app, agent, text, &.{})) {
                 .pending, .held, .enqueued => .applied,
                 .held_list_full => .busy,
-                .rejected => .rejected,
+                .rejected, .not_saved => .rejected,
             };
         }
 
@@ -1479,6 +1503,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             switch (try enqueuePromptForSubmit(app, agents.screenAgentOf(app), text, &.{})) {
                 .pending, .held, .enqueued => {},
                 .held_list_full => try writeHeldListFullNotice(app, "was not sent. Run the command again to retry."),
+                .not_saved => |cause| try writeUnsavedPromptNotice(app, cause, "was not sent. Run the command again to retry."),
                 .rejected => try app.writeDomainNotice(.{
                     .topic = "",
                     .tone = .@"error",
@@ -1714,15 +1739,27 @@ pub fn SubmitRuntime(comptime App: type) type {
                 .installed => return .pending,
                 .held => return .held,
                 .held_list_full => return .held_list_full,
+                .not_saved => |cause| return .{ .not_saved = cause },
                 .unavailable => {},
             }
             if (!try preflightQueuedPrompt(app, agent)) return .rejected;
-            const accepted = if (comptime @hasDecl(App, "enqueuePromptWithSkillBindings"))
-                try App.enqueuePromptWithSkillBindings(app, agent, prompt, skill_tokens)
+            const accepted = (if (comptime @hasDecl(App, "enqueuePromptWithSkillBindings"))
+                App.enqueuePromptWithSkillBindings(app, agent, prompt, skill_tokens)
             else
-                try App.enqueuePrompt(app, prompt);
+                App.enqueuePrompt(app, prompt)) catch |err| {
+                // The worker refused it, so it stays in the composer (`tests/tla/session/AcceptedInput.tla`
+                // SubmitFailAcceptWrite). An App whose enqueue cannot fail that way never matches.
+                if (@as(anyerror, err) == error.InputNotSaved) return .{ .not_saved = unsavedInputCause(agent) };
+                return err;
+            };
             if (!accepted) return .rejected;
             return .enqueued;
+        }
+
+        fn unsavedInputCause(agent: *AppAgent) ?anyerror {
+            if (comptime !agents.hasAgentField(App, "worker")) return null;
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "unsavedInputCause")) return null;
+            return agent.worker.unsavedInputCause();
         }
 
         fn installPendingSubmission(
@@ -1767,7 +1804,11 @@ pub fn SubmitRuntime(comptime App: type) type {
                 agent.pending_images.items,
                 skill_tokens,
             );
-            recordDraftAccepted(agent, &draft);
+            if (recordDraftAccepted(agent, &draft)) |cause| {
+                draft.deinit(app.alloc);
+                agent.worker.releaseTurnStartHold();
+                return .{ .not_saved = cause };
+            }
             agent.submission.pending = PendingSubmission.init(draft);
             // Taken here, before the composer empties, which forgets the draft refresh.
             if (comptime @hasDecl(App, "takeDraftSkillRefresh")) {
@@ -1813,7 +1854,10 @@ pub fn SubmitRuntime(comptime App: type) type {
                 agent.pending_images.items,
                 skill_tokens,
             );
-            recordDraftAccepted(agent, &draft);
+            if (recordDraftAccepted(agent, &draft)) |cause| {
+                draft.deinit(app.alloc);
+                return .{ .not_saved = cause };
+            }
             held.appendAssumeCapacity(draft);
             app.shell.render_requests.request(.transcript);
             app.shell.render_requests.request(.footer);
@@ -1840,16 +1884,21 @@ pub fn SubmitRuntime(comptime App: type) type {
         fn admittedTurnId(agent: *AppAgent, admission: PromptAdmission) ?u64 {
             if (comptime !agents.hasAgentField(App, "submission") or !agents.hasAgentField(App, "last_prompt_turn_id")) return null;
             return switch (admission) {
-                .rejected, .held_list_full => null,
+                .rejected, .held_list_full, .not_saved => null,
                 .pending => if (agent.submission.pending) |pending| pending.draft.turn_id else null,
                 .held => if (agent.submission.held.items.len > 0) agent.submission.held.items[agent.submission.held.items.len - 1].turn_id else null,
                 .enqueued => agent.last_prompt_turn_id,
             };
         }
 
-        /// Whether Enter keeps the composer's text: the prompt was refused. A full held list says why.
+        /// Whether Enter keeps the composer's text: the prompt was refused. A full held list and a prompt fx
+        /// could not save say why.
         fn composerKeepsPrompt(app: *App, admission: PromptAdmission) !bool {
-            if (admission == .held_list_full) try writeHeldListFullNotice(app, "stays in the composer.");
+            switch (admission) {
+                .held_list_full => try writeHeldListFullNotice(app, "stays in the composer."),
+                .not_saved => |cause| try writeUnsavedPromptNotice(app, cause, "was not sent. It stays in the composer."),
+                else => {},
+            }
             return admission.refused();
         }
 
@@ -2958,6 +3007,7 @@ const PendingLifecycleFake = struct {
             delete_count: usize = 0,
             cancel_count: usize = 0,
             log: FakeAcceptLog = .{},
+            unsaved_cause: ?anyerror = null,
 
             pub fn tryHoldTurnStart(self: *@This()) bool {
                 if (self.held) return false;
@@ -2999,12 +3049,16 @@ const PendingLifecycleFake = struct {
                 self.queued_turn_id = null;
             }
 
-            pub fn acceptUserInput(self: *@This(), turn_id: u64, text: []const u8, images: []const types.ImageAttachment) ?u64 {
+            pub fn acceptUserInput(self: *@This(), turn_id: u64, text: []const u8, images: []const types.ImageAttachment) worker_runtime.AcceptRecord {
                 return self.log.accept(turn_id, text, images);
             }
 
             pub fn withdrawAcceptedInput(self: *@This(), input_id: u64) void {
                 self.log.records[input_id - 1].withdrawn += 1;
+            }
+
+            pub fn unsavedInputCause(self: *@This()) ?anyerror {
+                return self.unsaved_cause;
             }
         } = .{},
         session: struct {
@@ -3061,6 +3115,9 @@ const PendingLifecycleFake = struct {
     held_admission_fails_at: ?usize = null,
     /// Prompts sent straight to the worker's queue.
     enqueued_prompt_count: usize = 0,
+    /// The worker refuses a prompt sent straight to its queue because its record cannot be written, for this
+    /// reason.
+    enqueue_unsaved_cause: ?anyerror = null,
     last_notice: [256]u8 = undefined,
     last_notice_len: usize = 0,
 
@@ -3093,6 +3150,10 @@ const PendingLifecycleFake = struct {
     }
 
     fn enqueuePrompt(self: *PendingLifecycleFake, _: []const u8) !bool {
+        if (self.enqueue_unsaved_cause) |cause| {
+            self.agent().worker.unsaved_cause = cause;
+            return error.InputNotSaved;
+        }
         self.enqueued_prompt_count += 1;
         return true;
     }
@@ -3199,7 +3260,8 @@ const PendingLifecycleFake = struct {
 };
 
 /// The session log the fake worker's writer keeps: one record for each prompt `acceptUserInput` took, by id from
-/// 1, and what became of it. `saves` off keeps none, as a session that saves no log.
+/// 1, and what became of it. `saves` off keeps none, as a session that saves no log. `write_fails` fails each
+/// write, as a full disk does.
 const FakeAcceptLog = struct {
     const Record = struct {
         turn_id: u64,
@@ -3211,14 +3273,16 @@ const FakeAcceptLog = struct {
     };
 
     saves: bool = true,
+    write_fails: bool = false,
     records: [80]Record = undefined,
     len: usize = 0,
 
-    fn accept(self: *FakeAcceptLog, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) ?u64 {
-        if (!self.saves) return null;
+    fn accept(self: *FakeAcceptLog, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) worker_runtime.AcceptRecord {
+        if (!self.saves) return .unrecorded;
+        if (self.write_fails) return .{ .failed = error.NoSpaceLeft };
         self.records[self.len] = .{ .turn_id = turn_id, .text_bytes = text.len, .images = images.len };
         self.len += 1;
-        return self.len;
+        return .{ .recorded = self.len };
     }
 
     fn noteHanded(self: *FakeAcceptLog, input_id: ?u64) void {
@@ -4612,4 +4676,79 @@ test "FXC-4084: a session that saves no log records nothing, and its waiting pro
     try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
     try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.log.len);
+}
+
+test "FXC-4089: a prompt whose record cannot be written stays in the composer, is never held, and says why" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    app.agent().worker.log.write_fails = true;
+
+    const admission = try Runtime.enqueuePromptForSubmit(&app, app.agent(), "first", &.{});
+    try std.testing.expectEqual(Runtime.PromptAdmission{ .not_saved = error.NoSpaceLeft }, admission);
+    // `tests/tla/submit_gate/SubmitRecord.tla` RefusedNeverSent: nothing waits to reach the worker, and the
+    // turn-start hold the prompt took goes back, so the next prompt can start a turn.
+    try std.testing.expect(app.agent().submission.pending == null);
+    try std.testing.expect(!app.agent().worker.held);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.log.len);
+    // Enter keeps the text in the composer and says why.
+    try std.testing.expectEqual(@as(usize, 0), app.notice_count);
+    try std.testing.expect(try Runtime.composerKeepsPrompt(&app, admission));
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings("fx could not save this prompt (the disk is full), so it was not sent. It stays in the composer.", app.lastNotice());
+
+    // Once the write works again, the same Enter sends it.
+    app.agent().worker.log.write_fails = false;
+    try std.testing.expectEqual(Runtime.PromptAdmission.pending, try Runtime.enqueuePromptForSubmit(&app, app.agent(), "first", &.{}));
+    try std.testing.expectEqual(@as(?u64, 1), app.agent().submission.pending.?.draft.input_id);
+}
+
+test "FXC-4089: a prompt sent behind a waiting one whose record cannot be written stays in the composer, and the waiting ones go on" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try recordedPendingFake(std.testing.allocator, "first");
+    defer app.deinit();
+    _ = try holdPrompt(&app, "second");
+    app.agent().worker.log.write_fails = true;
+
+    const admission = try Runtime.enqueuePromptForSubmit(&app, app.agent(), "third", &.{});
+    try std.testing.expectEqual(Runtime.PromptAdmission{ .not_saved = error.NoSpaceLeft }, admission);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);
+    try std.testing.expect(try Runtime.composerKeepsPrompt(&app, admission));
+    try std.testing.expectEqualStrings("fx could not save this prompt (the disk is full), so it was not sent. It stays in the composer.", app.lastNotice());
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(PendingPhase.queued, app.agent().submission.pending.?.phase);
+    try std.testing.expectEqual(@as(usize, 1), app.held_admission_count);
+    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.log.len);
+}
+
+test "FXC-4089: a prompt the worker refuses because its record cannot be written stays in the composer, with the worker's reason" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    // A turn runs, so the prompt goes straight to the worker, whose admission records it.
+    app.enqueue_unsaved_cause = error.ReadOnlyFileSystem;
+
+    const admission = try Runtime.enqueuePromptForSubmit(&app, app.agent(), "steer this", &.{});
+    try std.testing.expectEqual(Runtime.PromptAdmission{ .not_saved = error.ReadOnlyFileSystem }, admission);
+    try std.testing.expectEqual(@as(usize, 0), app.enqueued_prompt_count);
+    try std.testing.expect(try Runtime.composerKeepsPrompt(&app, admission));
+    try std.testing.expect(std.mem.startsWith(u8, app.lastNotice(), "fx could not save this prompt ("));
+    try std.testing.expect(std.mem.endsWith(u8, app.lastNotice(), "), so it was not sent. It stays in the composer."));
+}
+
+test "FXC-4089: /sandbox setup says its prompt was not sent when its record cannot be written, since the composer was cleared" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    app.agent().worker.log.write_fails = true;
+
+    try Runtime.submitUserPrompt(&app, "Help me choose where fx runs remote shell commands.");
+    try std.testing.expect(app.agent().submission.pending == null);
+    try std.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try std.testing.expectEqualStrings("fx could not save this prompt (the disk is full), so it was not sent. Run the command again to retry.", app.lastNotice());
 }

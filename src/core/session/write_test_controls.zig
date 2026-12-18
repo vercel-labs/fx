@@ -9,9 +9,9 @@
 //! a subagent finishes lists each record once";
 //! `tests/tla/drivers/session/write.test.ts`). The cancel mark has three
 //! more (`noteCancelMarkSynced`, `cancelMarkDeferred`, and `holdCancelScan`
-//! for inline tests), and a failed tool-call
-//! write one (`toolCallsWriteFails`). Only tests set the
-//! controls, so the libfx artifacts leave them out.
+//! for inline tests), a failed tool-call write one (`toolCallsWriteFails`),
+//! and a failed accepted-input write one (`inputAcceptedWriteFails`). Only
+//! tests set the controls, so the libfx artifacts leave them out.
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -98,6 +98,19 @@ pub fn toolCallsWriteFails() bool {
     if (comptime build_options.libfx or builtin.is_test) return false;
     const value = io_mod.getenv("FX_TEST_SESSION_TOOL_CALLS_FAIL") orelse return false;
     return std.mem.eql(u8, value, "1");
+}
+
+/// With `FX_TEST_INPUT_ACCEPTED_FAIL` set to an absolute path, each write of
+/// a typed prompt's `input_accepted` line fails as a full disk fails it while
+/// that file exists, so a test can show that such a prompt stays in the
+/// composer and is never sent, then send it once the file is gone
+/// (`tests/e2e/tui-hooks.test.ts`, "a prompt fx cannot save stays in the
+/// composer, whether it would wait for a hook check or go straight to the
+/// worker"; `tests/tla/drivers/session/accepted-input.test.ts`).
+pub fn inputAcceptedWriteFails() bool {
+    if (comptime build_options.libfx or builtin.is_test) return false;
+    const path = io_mod.getenvAbsolutePath("FX_TEST_INPUT_ACCEPTED_FAIL") orelse return false;
+    return pathExists(path);
 }
 
 fn pathExists(path: []const u8) bool {

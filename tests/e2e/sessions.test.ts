@@ -9331,13 +9331,16 @@ test.skipIf(!tmuxAvailable())("an app whose disk fills keeps running, and the se
     const id = onlySessionId(fixture.home);
     const log = join(storeRoot(fixture.home), id, "log.jsonl");
 
-    // No room at all: the prompt is refused before the model is asked, and
-    // nothing reaches the log.
+    // No room at all: fx cannot save the prompt, so it is not sent. It stays
+    // in the composer, the model is not asked, and nothing reaches the log
+    // (FXC-4089).
     const asked = gateway.requests.length;
     const whole = readFileSync(log);
     let app2 = await launch(id, Math.floor(whole.length / SH_LIMIT_BLOCK));
     await app2.sendText("The disk is already full.");
-    await app2.waitForText("Request failed: a file-size limit was reached", TIMEOUT);
+    await app2.waitForPane((pane) => pane.replace(/\s+/g, " ").includes("fx could not save this prompt (a file-size limit was reached), so it was not sent. It stays in the composer."), TIMEOUT);
+    await app2.waitForPane((pane) => gridComposerText(pane) === "The disk is already full.", TIMEOUT);
+    await app2.sendKeys("C-u");
     await app2.waitForComposer(TIMEOUT);
     await quit();
     expect(gateway.requests.length).toBe(asked);
@@ -9947,6 +9950,15 @@ function fillDisk(mountpoint: string) {
 type GridAttempt = { entered: boolean; said: string };
 
 const GRID_RESTORE_SINGULAR_NOTICE = "1 prompt you sent before fx stopped was not delivered. It is back in the composer.";
+
+/// The start of the notice for a prompt fx could not save, which stays in the
+/// composer unsent (FXC-4089).
+const GRID_PROMPT_NOT_SAVED = "fx could not save this prompt";
+
+function gridPromptKept(screen: string): boolean {
+  const text = screen.replace(/\s+/g, " ");
+  return text.includes(GRID_PROMPT_NOT_SAVED) && text.includes("so it was not sent. It stays in the composer.");
+}
 
 function gridComposerText(pane: string): string {
   const lines = pane.split("\n");
@@ -10597,16 +10609,20 @@ async function gridEnterOnce(entry: GridEntry, c: GridCase, gateway: any, token:
         const deadline = Date.now() + TIMEOUT;
         while (Date.now() < deadline) {
           screen = await session.captureFullScrollback();
-          if (screen.includes(answer) || /✗ .*|[Cc]ouldn't save/.test(screen.slice(screen.lastIndexOf(prompt)))) break;
+          if (screen.includes(answer) || gridPromptKept(screen) || /✗ .*|[Cc]ouldn't save/.test(screen.slice(screen.lastIndexOf(prompt)))) break;
           await Bun.sleep(100);
         }
+        // A prompt fx could not save was not sent and stays in the composer
+        // (FXC-4089), so it is cleared before /quit.
+        const kept = gridPromptKept(screen);
+        if (kept) await session.sendKeys("C-u");
         // The reply shows even when saving it fails, so read the turn's end.
         await session.waitForComposer(TIMEOUT);
         screen = await session.captureFullScrollback();
-        const turn = screen.slice(screen.lastIndexOf(prompt));
+        const turn = screen.slice(kept ? screen.lastIndexOf(GRID_PROMPT_NOT_SAVED) : screen.lastIndexOf(prompt));
         await session.sendText("/quit");
         await exit("after /quit");
-        return { entered: turn.includes(answer) && !/✗ |[Cc]ouldn't save/.test(turn), said: `${turn}\n${readFileSync(stderrPath, "utf8")}` };
+        return { entered: !kept && turn.includes(answer) && !/✗ |[Cc]ouldn't save/.test(turn), said: `${turn}\n${readFileSync(stderrPath, "utf8")}` };
       } catch (error) {
         await keepGridScreen(session, token);
         throw error;
