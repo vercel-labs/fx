@@ -4365,6 +4365,44 @@ else:
         with self.assertRaisesRegex(PgsoError, "candidate created profile output"):
             reject_profile_outputs(before, {generated})
 
+    def test_no_merge_functions_collects_deterministically_with_concurrent_workers(self) -> None:
+        from scripts.pgso.pipeline import collect_no_merge_functions
+
+        bench_a = self.paths.profiles / "bench-a.profdata"
+        bench_b = self.paths.profiles / "bench-b.profdata"
+        bench_a.write_bytes(b"a")
+        bench_b.write_bytes(b"b")
+        self.paths.startup_profiles.mkdir(parents=True, exist_ok=True)
+        startup = self.paths.startup_profiles / "direct-help.profdata"
+        startup.write_bytes(b"s")
+
+        llvm_profdata = self.write_executable(
+            "fake-profdata-conc",
+            """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+src = sys.argv[sys.argv.index('--counts') + 1]
+if src.endswith('bench-a.profdata'):
+    name = 'z_func'
+elif src.endswith('bench-b.profdata'):
+    name = 'a_func'
+else:
+    name = 'm_func'
+out.write_text(f'Counters:\\n  fx;{name}:\\n    Hash: 0x1\\n    Counters: 1\\n    Block counts: [1]\\n', encoding='utf-8')""",
+        )
+        toolchain = self.make_toolchain(llvm_profdata=llvm_profdata)
+        with mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "3"}):
+            result = collect_no_merge_functions(
+                toolchain,
+                self.paths,
+                benchmark_profiles=(bench_a, bench_b),
+                startup_scenarios=("direct-help",),
+            )
+        self.assertEqual(self.paths.no_merge_functions, result)
+        self.assertEqual(
+            "a_func\nm_func\nz_func\n",
+            self.paths.no_merge_functions.read_text(encoding="utf-8"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

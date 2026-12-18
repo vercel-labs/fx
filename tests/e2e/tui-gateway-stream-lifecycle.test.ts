@@ -15399,6 +15399,91 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
     TIMEOUT * 4,
   );
 
+  /** The effort and speed one outgoing request asked for. */
+  function requestSettings(body: string): { reasoning?: string; speed?: string } {
+    const request = JSON.parse(body) as { reasoning?: string; providerOptions?: { gateway?: { speed?: string } } };
+    return { reasoning: request.reasoning, speed: request.providerOptions?.gateway?.speed };
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "the continued request carries the effort and speed picked with the replacement model, typed or in the picker",
+    async () => {
+      let denyBeta = false;
+      const run = await launchModelRecoveryTui("continue-settings", {
+        denyAlpha: () => true,
+        catalogHasAlpha: () => true,
+        onRequest: ({ model }) => (denyBeta && model === BETA ? modelNotFound(BETA) : undefined),
+      });
+      try {
+        const rejection = ["The provider rejected this request · press Esc"];
+        // Low and fast on alpha; the typed pick asks for high and normal.
+        await run.tmuxSession.sendText(`/model ${ALPHA} low fast`);
+        await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
+        await run.tmuxSession.sendText("MREC_SETTINGS_TYPED_DOWN");
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, ...rejection], TIMEOUT);
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "low", speed: "fast" });
+        await run.tmuxSession.sendText(`/model ${BETA} high normal`);
+        const continued = await run.tmuxSession.waitForReplyAndTurnEnd(`_${BETA}`, TIMEOUT);
+        expect(continued).toContain(`Continuing with ${BETA} (effort: high, speed: normal)`);
+        expect(run.sent.at(-1)!.model).toBe(BETA);
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "high", speed: undefined });
+
+        // High and normal on beta; the typed pick asks for low and fast.
+        denyBeta = true;
+        await run.tmuxSession.sendText("MREC_SETTINGS_TYPED_UP");
+        await run.tmuxSession.waitForAllText([`Model '${BETA}' not found`, ...rejection], TIMEOUT);
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "high", speed: undefined });
+        await run.tmuxSession.sendText(`/model ${GAMMA} low fast`);
+        await run.tmuxSession.waitForReplyAndTurnEnd(`_${GAMMA}`, TIMEOUT);
+        expect(run.sent.at(-1)!.model).toBe(GAMMA);
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual({ reasoning: "low", speed: "fast" });
+
+        // The picker: the request asks for the effort and speed it announces,
+        // not the ones the rejected request had.
+        await run.tmuxSession.sendText(`/model ${BETA} low fast`);
+        await run.tmuxSession.waitForText(`Switched to ${BETA} (`, TIMEOUT);
+        await run.tmuxSession.sendText("MREC_SETTINGS_PICKER");
+        await run.tmuxSession.waitForAllText([`Model '${BETA}' not found`, ...rejection], TIMEOUT);
+        const rejectedSettings = requestSettings(run.sent.at(-1)!.body);
+        expect(rejectedSettings).toEqual({ reasoning: "low", speed: "fast" });
+        await run.tmuxSession.sendText("/model");
+        await run.tmuxSession.waitForAllText(["esc close", GAMMA], TIMEOUT);
+        await run.tmuxSession.sendLiteral("model-gamma");
+        await run.tmuxSession.waitForAllText(["esc close", GAMMA], TIMEOUT);
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForPane(
+          (pane) => (lastComposerLine(pane)?.includes(`/model ${GAMMA}`) ?? false) && pane.includes("high"),
+          TIMEOUT,
+        );
+        // Move off the current effort and speed in both rows.
+        const effortStage = await run.tmuxSession.capturePane();
+        const effortLine = lastComposerLine(effortStage) ?? "";
+        await run.tmuxSession.sendKeys("Down");
+        await run.tmuxSession.waitForPane((pane) => pane !== effortStage, TIMEOUT);
+        await run.tmuxSession.sendKeys("Enter");
+        const speedStage = await run.tmuxSession.waitForPane(
+          (pane) => (lastComposerLine(pane) ?? "") !== effortLine && pane.includes("fast"),
+          TIMEOUT,
+        );
+        await run.tmuxSession.sendKeys("Down");
+        await run.tmuxSession.waitForPane((pane) => pane !== speedStage, TIMEOUT);
+        await run.tmuxSession.sendKeys("Enter");
+        const picked = await run.tmuxSession.waitForReplyAndTurnEnd(`_${GAMMA}`, TIMEOUT);
+        const announced = [...picked.matchAll(new RegExp(`Continuing with ${GAMMA} \\(effort: (\\w+), speed: (\\w+)\\)`, "g"))].at(-1);
+        expect(announced).toBeDefined();
+        const [, effort, speed] = announced!;
+        const pickedSettings = { reasoning: effort, speed: speed === "fast" ? "fast" : undefined };
+        expect(pickedSettings).not.toEqual(rejectedSettings);
+        expect(run.sent.at(-1)!.model).toBe(GAMMA);
+        expect(requestSettings(run.sent.at(-1)!.body)).toEqual(pickedSettings);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
   /** The PNG images one outgoing request carries. */
   function pngsIn(body: string): number {
     return (JSON.parse(body).prompt as Array<{ content?: unknown }>)

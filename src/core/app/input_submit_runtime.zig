@@ -1029,10 +1029,6 @@ pub fn SubmitRuntime(comptime App: type) type {
             return app.input_runtime.composer_history.claimImageSnapshots(images);
         }
 
-        fn submitInput(app: *App, max_prompt_history: usize) !void {
-            try submit(app, max_prompt_history);
-        }
-
         pub fn submit(app: *App, max_prompt_history: usize) !void {
             // A pending upgrade restart never holds a prompt: it goes out at
             // once, and the restart waits for the next idle moment. Only in

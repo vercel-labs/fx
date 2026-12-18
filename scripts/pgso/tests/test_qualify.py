@@ -7,11 +7,12 @@ import json
 import os
 import pathlib
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
 
-from scripts.pgso import linux, macos
+from scripts.pgso import linux, macos, runner
 from scripts.pgso.model import PgsoError
 from scripts.pgso.pipeline import PipelinePaths
 from scripts.pgso.profile_supplement import MappedProfile, ProfileSupplement
@@ -21,6 +22,7 @@ from scripts.pgso.qualify import (
     STARTUP_COMMANDS,
     BenchmarkPair,
     EvidenceRecorder,
+    ProfileLinkedBenchmark,
     _read_hyperfine_samples,
     _round_runs,
     build_benchmark_pair,
@@ -1442,6 +1444,7 @@ class PgsoQualificationTests(unittest.TestCase):
         self.assertNotIn("production_flags", apply.call_args.kwargs)
         self.assertNotIn("production_flags", link.call_args.kwargs)
 
+    @mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "1"})
     def test_builds_all_profile_linked_benchmarks_before_candidate_link(self) -> None:
         paths = PipelinePaths.create(self.root / "run")
         paths.merged_profile.write_bytes(b"production profile")
@@ -1634,6 +1637,115 @@ class PgsoQualificationTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(PgsoError, "required evidence"):
             recorder.complete()
+
+    @mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "3"})
+    def test_concurrent_benchmarks_merge_in_plan_order_after_all_supplements(self) -> None:
+        paths = PipelinePaths.create(self.root / "parallel")
+        selectors = [plan.selector for plan in BENCHMARK_PLANS]
+        barrier = threading.Barrier(len(selectors), timeout=5)
+        ready = {name: threading.Event() for name in selectors}
+        ready[selectors[-1]].set()
+        events = []
+
+        def build(_toolchain, _repo_root, output_dir, plan):
+            barrier.wait()
+            return types.SimpleNamespace(merged_profile=output_dir / "profile", profile_use_ir=output_dir / "ir")
+
+        def prepare(_toolchain, **kwargs):
+            name = kwargs["output_text"].stem
+            self.assertTrue(ready[name].wait(5))
+            events.append(f"create:{name}")
+            index = selectors.index(name)
+            if index > 0:
+                ready[selectors[index - 1]].set()
+            return ProfileSupplement(text="supplement", function_names=(name,), total_counter_value=8)
+
+        def merge(_toolchain, **kwargs):
+            events.append(f"merge:{kwargs['supplement_text'].stem}")
+
+        with (
+            mock.patch("scripts.pgso.qualify.build_benchmark_pair", side_effect=build),
+            mock.patch("scripts.pgso.qualify.create_profile_supplement", side_effect=prepare),
+            mock.patch("scripts.pgso.qualify.merge_profile_supplement", side_effect=merge),
+        ):
+            linked = build_profile_linked_benchmarks(object(), self.root, paths)
+        self.assertEqual(selectors, list(linked))
+        self.assertEqual(
+            [*(f"create:{name}" for name in reversed(selectors)), *(f"merge:{name}" for name in selectors)],
+            events,
+        )
+
+    def test_relink_profile_linked_benchmarks_runs_concurrently_and_preserves_plan_order(self) -> None:
+        paths = PipelinePaths.create(self.root / "relink-conc")
+        paths.merged_profile.write_bytes(b"production profile")
+        linked_in: dict[str, ProfileLinkedBenchmark] = {}
+        for plan in BENCHMARK_PLANS:
+            pair_root = paths.root / "heavy" / plan.selector
+            pair_paths = PipelinePaths.create(pair_root, selector=plan.selector)
+            pair_paths.merged_profile.write_bytes(b"bench")
+            linked_in[plan.selector] = ProfileLinkedBenchmark(
+                pair=BenchmarkPair(
+                    selector=plan.selector,
+                    control_binary=pair_root / "external-control" / plan.profile_module,
+                    candidate_binary=pair_paths.candidate_binary,
+                    bitcode_sha256="b" * 64,
+                    merged_raw_profiles=1,
+                    merged_profile=pair_paths.merged_profile,
+                    profile_use_ir=pair_paths.profile_use_ir,
+                ),
+                supplement_path=paths.profiles / "supplements" / f"{plan.selector}.proftext",
+                supplement=ProfileSupplement(
+                    text="supplement\n",
+                    function_names=("fx;core.output.diff.compute",),
+                    total_counter_value=8,
+                ),
+            )
+
+        barrier = threading.Barrier(len(BENCHMARK_PLANS), timeout=5)
+
+        def fake_map(_toolchain, **kwargs):
+            barrier.wait()
+            kwargs["output_text"].write_text("mapped\n")
+            kwargs["output_profile"].write_bytes(b"mapped")
+            return MappedProfile(text="mapped\n", compatible_function_names=("core.output.diff.compute",), total_counter_value=16)
+
+        def fake_apply(_tc, pair_paths, _sha, **_kwargs):
+            pair_paths.profile_use_ir.write_text("ir\n")
+
+        with (
+            mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "3"}),
+            mock.patch("scripts.pgso.qualify.create_mapped_benchmark_profile", side_effect=fake_map),
+            mock.patch("scripts.pgso.qualify.apply_profile", side_effect=fake_apply),
+            mock.patch("scripts.pgso.qualify.link_candidate", side_effect=lambda _tc, pp, **_k: pp.candidate_binary),
+            mock.patch("scripts.pgso.qualify.verify_supplement_functions", return_value={"core.output.diff.compute": "speed"}),
+        ):
+            relinked = relink_profile_linked_benchmarks(object(), paths, linked_in)
+
+        self.assertEqual(tuple(plan.selector for plan in BENCHMARK_PLANS), tuple(relinked))
+
+    def test_build_profile_linked_benchmarks_cancels_siblings_and_skips_merge_on_failure(self) -> None:
+        paths = PipelinePaths.create(self.root / "bench-fail")
+        started = threading.Barrier(2, timeout=5)
+        cancelled = threading.Event()
+
+        def build(_toolchain, _repo_root, _output_dir, plan):
+            self.assertIn(plan.selector, ("file_index", "ui_activity"))
+            started.wait()
+            if plan.selector == "ui_activity":
+                raise PgsoError("benchmark build failed")
+            self.assertTrue(runner._worker_cancel_event().wait(5))
+            cancelled.set()
+            raise runner.PipelineCancelled("cancelled")
+
+        with (
+            mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "2"}),
+            mock.patch("scripts.pgso.qualify.build_benchmark_pair", side_effect=build),
+            mock.patch("scripts.pgso.qualify.merge_profile_supplement") as merge,
+            self.assertRaisesRegex(PgsoError, "benchmark build failed"),
+        ):
+            build_profile_linked_benchmarks(object(), self.root, paths)
+        self.assertTrue(cancelled.is_set())
+        merge.assert_not_called()
 
 
 if __name__ == "__main__":

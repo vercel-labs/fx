@@ -49,11 +49,6 @@ pub const Contact = struct {
     /// computers share holds both computers' records; a reader lists only
     /// its own computer's.
     host: []const u8,
-
-    /// Whether `other` names the same process launch.
-    pub fn sameLaunch(self: Contact, other: Contact) bool {
-        return self.pid == other.pid and self.started_ms == other.started_ms and std.mem.eql(u8, self.host, other.host);
-    }
 };
 
 pub const DecodeError = error{ Invalid, Incompatible, OutOfMemory };

@@ -61,7 +61,7 @@ from scripts.pgso.model import (
     write_text_replacing,
 )
 from scripts.pgso import outliner_suffix
-from scripts.pgso.runner import PipelineCancelled, emit_progress, hermetic_environment, run_checked
+from scripts.pgso.runner import PipelineCancelled, emit_progress, hermetic_environment, run_build_steps, run_checked
 from scripts.pgso.toolchain import (
     DEFAULT_TARGET,
     IR_COLD_PRE_MINSIZE_SCRIPT,
@@ -1523,13 +1523,22 @@ def exempt_cold_startup_functions(
         )
     defined = set(attributes["defined"])
     cold = set(attributes["minsize"])
-    benchmark_functions: set[str] = set()
-    for index, benchmark_profile in enumerate(benchmark_profiles):
+
+    def collect_benchmark_executed(index: int, benchmark_profile: pathlib.Path) -> set[str]:
         _require_nonempty_file(benchmark_profile, "benchmark training profile")
         listing = paths.logs / f"startup-benchmark-functions-{index}.txt"
         profdata("show", "--all-functions", "--counts", str(benchmark_profile), "-o", str(listing),
                  log_name=f"startup-benchmark-functions-{index}.json")
-        benchmark_functions |= executed_functions(read_text(listing, "benchmark function listing"))
+        return executed_functions(read_text(listing, "benchmark function listing"))
+
+    benchmark_functions: set[str] = set()
+    for functions in run_build_steps(
+        tuple(
+            lambda index=index, benchmark_profile=benchmark_profile: collect_benchmark_executed(index, benchmark_profile)
+            for index, benchmark_profile in enumerate(benchmark_profiles)
+        )
+    ):
+        benchmark_functions |= functions
     exempt = (startup & cold) - benchmark_functions
 
     text_profile = paths.logs / "production.proftext"
@@ -1592,8 +1601,8 @@ def collect_no_merge_functions(
         profiles.append((f"startup-{name}", profile))
     if not profiles:
         return None
-    excluded: set[str] = set()
-    for tag, profile in profiles:
+
+    def collect_profile_executed(tag: str, profile: pathlib.Path) -> set[str]:
         listing = paths.logs / f"no-merge-{tag}.txt"
         run_checked(
             (
@@ -1611,7 +1620,16 @@ def collect_no_merge_functions(
             log_path=paths.logs / f"no-merge-{tag}.json",
             require_empty_stderr=True,
         )
-        excluded |= executed_functions(read_text(listing, "no-merge function listing", errors="surrogateescape"))
+        return executed_functions(read_text(listing, "no-merge function listing", errors="surrogateescape"))
+
+    excluded: set[str] = set()
+    for functions in run_build_steps(
+        tuple(
+            lambda tag=tag, profile=profile: collect_profile_executed(tag, profile)
+            for tag, profile in profiles
+        )
+    ):
+        excluded |= functions
     if not excluded:
         if paths.selector == "fx":
             raise PgsoError("benchmark and startup profiles executed no functions")

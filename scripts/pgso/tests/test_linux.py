@@ -261,6 +261,34 @@ class LinuxPlatformTests(unittest.TestCase):
                     self.paths,
                 )
 
+    def test_control_link_is_first_when_the_other_build_cached_the_runtime(self) -> None:
+        libc = self.root / "libc.a"
+        libc.write_bytes(b"runtime")
+        argv = ["ld.lld", "-static", "-o", "/cache/fx", "/cache/fx_zcu.o", str(libc)]
+        link = " ".join(argv)
+        stderr = "   +- compile exe fx safe x86_64-linux failure\nerror: " + link + "\n"
+        linux.record_control_build(self.toolchain(), CommandResult(("zig", "build"), 0, "", stderr, 1.0), self.paths)
+        record = json.loads((self.paths.logs / "control-link.json").read_text())
+        self.assertEqual(argv, record["argv"])
+        self.assertEqual({str(libc): sha256_file(libc)}, record["inputs"])
+
+        for text, count in (
+            (stderr + link, 2),
+            ("error: ld.lld -r /cache/part.o -o /cache/partial", 0),
+            ("error: failed to run " + link, 0),
+        ):
+            with self.subTest(text=text), self.assertRaisesRegex(PgsoError, f"found {count}"):
+                linux.record_control_build(self.toolchain(), CommandResult(("zig", "build"), 0, "", text, 1.0), self.paths)
+
+    def test_control_link_ignores_mid_line_mentions_in_verbose_build_logs(self) -> None:
+        archive = "error: ar rcs /cache/libc.a " + "/cache/input.o " * 10000
+        command = "ld.lld -static /cache/fx_zcu.o -o /cache/fx"
+        text = f"{archive}\r\nerror: failed to run {command}\nerror: ld.lld -r x.o -o y.o\r\n\terror: {command}"
+        self.assertEqual(shlex.split(command), linux._final_link(text))
+        for separator in ("\n", "\r", "\r\n", "\u2028"):
+            with self.subTest(separator=separator), self.assertRaisesRegex(PgsoError, "found 2"):
+                linux._final_link(text + separator + command)
+
     def test_relink_swaps_only_the_zig_object_and_output(self) -> None:
         crt1, libc = self.root / "crt1.o", self.root / "libc.a"
         self.write_control_link(inputs=(crt1, libc))

@@ -2733,10 +2733,6 @@ const App = struct {
         try self.flushRequestedFrame();
     }
 
-    pub fn flushDirectTerminalShutdownOutcome(self: *App) !void {
-        try RenderAppRuntime.flushRequestedFrame(@as(*Self, self), self.screenAgent());
-    }
-
     fn snapshotAndAdmitInteractivePromptWithSkillBindings(
         self: *App,
         agent: *agents.Agent,
@@ -3199,10 +3195,6 @@ const App = struct {
 
     pub fn wireMcp(self: *App, tc: *tool_runtime.Context) void {
         self.mcp.wire(tc);
-    }
-
-    pub fn addMcpSlack(self: *App) !void {
-        return app_commands.Handlers(App).addSlack(self);
     }
 
     /// The refresh of `agent`'s selected tool, under the agent's own mode and MCP view.
@@ -3740,10 +3732,6 @@ const App = struct {
 
     pub fn isModelCacheFailed(self: *App) bool {
         return self.model_cache.isFailed();
-    }
-
-    pub fn isModelCacheReady(self: *App) bool {
-        return self.model_cache.isReady();
     }
 
     pub fn modelCacheFailure(self: *App) ?model_catalog.FailureCategory {
@@ -4929,17 +4917,6 @@ const App = struct {
     /// main's own question or session change takes the prompt.
     pub fn returnLentQuestion(self: *App) void {
         _ = AgentsAppRuntime.returnQuestion(self);
-    }
-
-    /// Gives the wait card a view holds back to its subagent, before a menu,
-    /// the alternate screen or another screen takes the footer.
-    pub fn returnLentWaitCard(self: *App) void {
-        _ = AgentsAppRuntime.returnWaitCard(self);
-    }
-
-    /// Whether the view on screen shows a wait card.
-    pub fn waitCardShows(self: *const App) bool {
-        return self.wait_card_lender != null;
     }
 
     /// The open agent at address `key`, or null once it closed.
@@ -23608,6 +23585,85 @@ test "the sign-in a view opens for a subagent shows over main's running turn, an
     app.auth.openPicker(alloc);
     try std.testing.expectEqual(composer_menu.SignInPicker.Place.hidden, menus.signInPlace(&app, &app.main_agent));
     try std.testing.expectEqual(&app.main_agent, app.signInAgentFor(&app.main_agent));
+}
+
+test "Ctrl+C and Ctrl+D on a subagent's team list over main's running turn step it back, and the agent list goes back, and main's turn runs on" {
+    const alloc = std.testing.allocator;
+    const composer_menu = @import("core/app/composer_menu.zig");
+    const menus = composer_menu.Menus(App);
+    const Surface = enum { team_list, agent_list };
+    for ([_][]const u8{ "\x03", "\x04" }) |key| {
+        for (std.enums.values(Surface)) |surface| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            errdefer std.debug.print("key=0x{x} surface={t} turn_running={} turn_cancel_requested={} exit_armed={} picker_open={} picker_stage={t}\n", .{
+                key[0],
+                surface,
+                app.main_agent.stream.active,
+                app.main_agent.worker.worker_cancel_requested.load(.seq_cst),
+                app.input_runtime.gestures.ctrlCExitArmed(),
+                app.auth.pickerView().active,
+                app.auth.pickerView().stage,
+            });
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.auth.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            defer {
+                app.main_agent.approval_prompt.deinit(alloc);
+                app.main_agent.question_prompt.deinit(alloc);
+            }
+            app.rebindAfterInit(&app.main_agent);
+            const signer = try addTestChildAgent(&app, "signer-id");
+            signer.name = try alloc.dupe(u8, "signer");
+
+            // Main's turn runs, as while it waits for the subagent, and both
+            // wait to send again after a sign-in.
+            app.main_agent.stream.active = true;
+            app.main_agent.submission.retry_after_auth = true;
+            signer.agent.submission.retry_after_auth = true;
+            switch (surface) {
+                // The card's Sign in signed in for the subagent, and its
+                // team list shows over main's turn.
+                .team_list => {
+                    app.auth.openPicker(alloc);
+                    var teams: @import("core/auth/login_flow.zig").TeamSelection = .{};
+                    defer teams.deinit(alloc);
+                    app.auth.openTeamPicker(alloc, &teams);
+                    App.AgentsAppRuntime.noteSignInTarget(&app, &signer.agent);
+                    try std.testing.expectEqual(@as(?composer_menu.Surface, .sign_in), menus.top(&app, &app.main_agent));
+                },
+                .agent_list => {
+                    try App.AgentsAppRuntime.openMenu(&app);
+                    try std.testing.expectEqual(@as(?composer_menu.Surface, .agents), menus.top(&app, &app.main_agent));
+                },
+            }
+
+            try sendTerminalBytes(&app, key);
+
+            // Main's turn is not cancelled, and the key is no exit press.
+            try std.testing.expect(app.main_agent.stream.active);
+            try std.testing.expect(!app.main_agent.worker.worker_cancel_requested.load(.seq_cst));
+            try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+            try std.testing.expect(!app.should_exit);
+            try std.testing.expect(app.main_agent.submission.retry_after_auth);
+            switch (surface) {
+                // The team list steps back to the picker's first screen, as
+                // Esc does there, for the subagent the sign-in is for.
+                .team_list => {
+                    try std.testing.expect(app.auth.pickerView().active);
+                    try std.testing.expectEqual(auth_runtime.PickerStage.root, app.auth.pickerView().stage);
+                    try std.testing.expect(!signer.agent.submission.retry_after_auth);
+                },
+                // Ctrl+C goes back to the agent the list opened on. The list
+                // keeps Ctrl+D, as every key it does not name.
+                .agent_list => try std.testing.expectEqual(key[0] == 4, App.AgentsAppRuntime.menuActive(&app)),
+            }
+        }
+    }
 }
 
 test "on a subagent's own screen, Esc on the sign-in for its wait closes it and ends that wait, as for any turn that waits for a sign-in" {

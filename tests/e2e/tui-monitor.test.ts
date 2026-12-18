@@ -444,6 +444,54 @@ scenario("a crash restarts the v2 snapshot's monitor on reopen with the same id,
   expect(kept.monitors.map((m: { id: string; paused: boolean }) => [m.id, m.paused])).toEqual([["mon-1", false], ["mon-2", false]]);
 });
 
+scenario("a snapshot whose monitors all ended opens without a warning, and a new monitor there survives the next reopen", async (profile) => {
+  profile.script("Say hi.", [() => fakeGatewayFinalText("HI_DONE")]);
+  const first = await profile.launch({ env: TRACED });
+  await first.session.sendText("Say hi.");
+  await first.session.waitForReplyAndTurnEnd("HI_DONE", 30_000);
+  const id = first.current()!;
+  await first.quit();
+
+  // Earlier builds kept ended monitors only in a `recent` history, so a
+  // session whose monitors all ended saved an empty monitor list.
+  mkdirSync(join(profile.home, ".fx", "monitors"), { recursive: true });
+  writeFileSync(
+    recordPath(profile, id),
+    JSON.stringify({
+      schema_version: 2,
+      session_id: id,
+      next_id: 7,
+      monitors: [],
+      recent: [{ kind: "stream", id: "mon-6", label: "ci", body: "gh pr checks", stop_reason: "until_matched" }],
+    }),
+  );
+
+  profile.script("Watch the quiet job.", [
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
+    () => fakeGatewayFinalText("QUIET_STARTED"),
+  ]);
+  const second = await profile.launch({ args: ["--resume", id], env: TRACED });
+  await second.session.sendText("Watch the quiet job.");
+  await second.session.waitForReplyAndTurnEnd("QUIET_STARTED", 30_000);
+  expect(await second.session.capturePane()).not.toContain("malformed");
+  // The new monitor takes the next id after the old ones, so it never reuses an old log.
+  expect(monitorTrace(profile, "event=start id=mon-7")).toHaveLength(1);
+  const pid = await pidOf(profile);
+  await second.quit();
+  expect(processAlive(pid)).toBe(false);
+  const saved = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
+  expect(saved.monitors.map((m: { id: string; paused: boolean }) => [m.id, m.paused])).toEqual([["mon-7", false]]);
+
+  // The record was writable, so the monitor restarts on the next reopen with no model call.
+  const reqsBeforeReopen = profile.gateway.requests.length;
+  const third = await profile.launch({ args: ["--resume", id], env: TRACED });
+  await third.session.waitForText("restored 1 saved monitor", 30_000);
+  expect(monitorTrace(profile, "event=restored id=mon-7 kind=stream")).toHaveLength(1);
+  expect(processAlive(await pidOf(profile, pid))).toBe(true);
+  expect(profile.gateway.requests.length).toBe(reqsBeforeReopen);
+  await third.quit();
+});
+
 scenario("a crashed v2 session opened from /resume picker restarts its monitor, and a legacy record opened there starts nothing and stays untouched", async (profile) => {
   profile.script("Watch the quiet job.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
