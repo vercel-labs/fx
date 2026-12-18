@@ -8,8 +8,8 @@
       "passes": false
     },
     {
-      "name": "each ACP v1 message type encodes and decodes the same: the protocol module's tests check every schema message has a type, and decode every sample of every message and encode it back to the same bytes, twice",
-      "argv": ["zig", "test", "src/protocol/protocol.zig"],
+      "name": "each ACP v1 message type encodes and decodes the same: zig test src/protocol/protocol.zig passes, and among its passed tests are the two that check every schema message has a type and that every sample of every message decodes and encodes back to the same bytes, twice",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-t", "ci/arch-v2", "-p", "test_acp_round_trip.py"],
       "passes": false
     }
   ]
