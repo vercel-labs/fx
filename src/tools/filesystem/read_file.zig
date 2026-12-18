@@ -680,7 +680,7 @@ test "read_file decode parses its arguments in the scratch allocator and leaves 
     try std.testing.expect(turn.requested_bytes < 4096);
 }
 
-test "FXC-4866: read_file names a field it does not take and a wrong path in one refusal" {
+test "read_file names a field it does not take and a wrong path in one refusal" {
     const alloc = std.testing.allocator;
     const fields_note = "; its fields are path, start_line, line_count, for_edit";
     for ([_][2][]const u8{

@@ -727,7 +727,7 @@ test "an Interrupt hook does not run for a steering interruption" {
     try std.testing.expect(!ran);
 }
 
-test "FXC-4596: steering the pulse learns of after a call a hook stopped the turn on stays queued for the next turn" {
+test "steering the pulse learns of after a call a hook stopped the turn on stays queued for the next turn" {
     const alloc = std.testing.allocator;
     var user_fixture = try UserStopFixture.init(alloc);
     defer user_fixture.deinit(alloc);
@@ -2107,7 +2107,7 @@ test "common Stop cancellation during dispatch persists interrupted candidate" {
     );
 }
 
-test "FXC-4690: steering that cancels the Stop hooks of the last allowed step's reply stays queued for the next turn" {
+test "steering that cancels the Stop hooks of the last allowed step's reply stays queued for the next turn" {
     const alloc = std.testing.allocator;
     // The reply ran a provider tool and stops, so the step's end delivers it.
     const provider_calls = [_]ToolCall{.{
@@ -2482,8 +2482,6 @@ test "the step after a tool step starts out of the tools phase, before its compa
     try std.testing.expect(std.mem.findScalar(types.TurnPhase, hooks.turn_phases.items, .running) != null);
 }
 
-// From #6039's deep review (FXC-4659): the step took its steering while the step before it still held the tools
-// phase, so a steer typed between that take and the step's Working waited for no tool, and its request left without it.
 test "a steer typed as the step after a tool step takes its steering joins that step's request" {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
@@ -2521,8 +2519,6 @@ test "a steer typed as the step after a tool step takes its steering joins that 
     try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
 }
 
-// From #6039's deep review (FXC-4659): a failed attempt that streamed a tool call kept the step in the tools phase,
-// though the call never runs, through the wait to send it again and the whole resend.
 test "a request that failed after streaming a tool call waits and resends out of the tools phase" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_lost", "terminal", "{\"action\":\"exec\",\"command\":\"lost\"}")};
@@ -2674,7 +2670,7 @@ test "common Stop steer submitted during the hook joins the turn for every final
 
         // A reply that runs no tool of fx's holds no tools phase, so the steer
         // asks the turn to stop at once, also after a provider-run tool's
-        // streamed start (FXC-4659).
+        // streamed start.
         try std.testing.expect(handler.cut_short);
         // The steer reaches the turn's next request, and the turn ends once,
         // with the updated reply.
@@ -2835,9 +2831,6 @@ const WorkerTurn = struct {
     }
 };
 
-// From #6478's deep review (FXC-4720): the reply ended the tools phase its provider-run tool's start began, which
-// asked the turn to stop for the steer that waited. The boundary right after the reply took nothing while that cancel
-// stood, so the steer ran as a turn of its own, and the user's Stop hooks were cut short for nothing.
 test "a steer typed while a reply with a provider-run tool streams joins the turn, whatever Stop hooks run" {
     const alloc = std.testing.allocator;
     for (all_stop_hooks) |stop_hooks| for (std.enums.values(ProviderSearchReply)) |shape| {
@@ -2863,8 +2856,6 @@ test "a steer typed while a reply with a provider-run tool streams joins the tur
     };
 }
 
-// From #6580's deep review (FXC-4793): the reply's end asked the turn to stop for the image that waited, and that
-// cancel stood while the user's Stop hooks started, so none of them ran for the finished reply.
 test "an image typed while a reply with a provider-run tool streams runs next, and the reply's turn completes" {
     const alloc = std.testing.allocator;
     for (all_stop_hooks) |stop_hooks| for (std.enums.values(ProviderSearchReply)) |shape| {
@@ -2889,9 +2880,6 @@ test "an image typed while a reply with a provider-run tool streams runs next, a
     };
 }
 
-// From #6580's deep review (FXC-4793): on the turn's last step, the reply's end asked the turn to stop for the
-// prompt that waited, and nothing spent that cancel, so fx's own Stop saw it: a steer was taken and lost as the
-// turn failed at its step limit, and an image ended the finished reply as interrupted.
 test "a prompt that waited for a reply with a provider-run tool on the turn's last step runs next, and the reply's turn completes" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |image| for (all_stop_hooks) |stop_hooks| for (std.enums.values(ProviderSearchReply)) |shape| {
@@ -2915,8 +2903,6 @@ test "a prompt that waited for a reply with a provider-run tool on the turn's la
     };
 }
 
-// From #6478's deep review (FXC-4720): after fx's own Stop let the reply end, a steer during the user's Stop hooks
-// stopped them, and the turn ended without looking for it, so it ran as a turn of its own.
 test "a steer typed as the user's Stop hooks start after fx's own Stop joins the turn" {
     const alloc = std.testing.allocator;
     var turn: WorkerTurn = undefined;
@@ -2939,8 +2925,6 @@ test "a steer typed as the user's Stop hooks start after fx's own Stop joins the
     try turn.expectOneCompletedTurn("Updated answer", 0);
 }
 
-// From #6580's deep review (FXC-4793): once fx's own Stop let the reply end, the turn looked for steering as its
-// final boundary before the user's Stop hooks ran, which closed it to mail while those hooks still could go on.
 test "a subagent's report that comes as the user's Stop hooks start after fx's own Stop joins the turn" {
     const alloc = std.testing.allocator;
     var turn: WorkerTurn = undefined;
@@ -2965,8 +2949,6 @@ test "a subagent's report that comes as the user's Stop hooks start after fx's o
     try turn.expectOneCompletedTurn("Updated answer", 0);
 }
 
-// From #6580's deep review (FXC-4793): the boundary before the user's Stop hooks closed the turn to steering and
-// mail, and when those hooks asked for another reply, the turn stayed closed for the rest of its steps.
 test "a user Stop hook that continues the turn after fx's own Stop leaves the turn open to steering and mail" {
     const alloc = std.testing.allocator;
     var turn: WorkerTurn = undefined;
@@ -2989,9 +2971,6 @@ test "a user Stop hook that continues the turn after fx's own Stop leaves the tu
     try turn.expectOneCompletedTurn("Updated answer", 0);
 }
 
-// From #6478's deep review (FXC-4720): a resend that does not wait, such as the one after a malformed tool call,
-// passed the attempt's cancel check before it left the failed attempt's tools phase, so the steer that waited for
-// that tool call asked to stop only after the check, and the resend was built and sent without it.
 test "a steer that waited for a failed attempt's tool call stops a resend that does not wait before it is built" {
     const alloc = std.testing.allocator;
     const malformed_calls = [_]ToolCall{toolCall("call_malformed", "read_file", "{\"path\":\"a\"}")};

@@ -1116,7 +1116,7 @@ test "a session approval lets an asked action run, and never a tool the child la
     );
 }
 
-test "FXC-2119: decideToolAuthority maps shell run to run_command and shell interact/stop to terminal" {
+test "decideToolAuthority maps shell run to run_command and shell interact/stop to terminal" {
     const alloc = std.testing.allocator;
     const workspace = "/tmp/workspace";
     const run_target = "/tmp/workspace::echo hello";
@@ -1186,7 +1186,7 @@ test "FXC-2119: decideToolAuthority maps shell run to run_command and shell inte
     }
 }
 
-test "FXC-2262: decideToolAuthority separates run_command and terminal grants and maps renamed command tools" {
+test "decideToolAuthority separates run_command and terminal grants and maps renamed command tools" {
     const shell_snapshot = @import("../terminal/shell_snapshot.zig");
     const alloc = std.testing.allocator;
     const workspace = "/tmp/workspace";

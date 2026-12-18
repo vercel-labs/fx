@@ -1860,7 +1860,7 @@ describe("effect-aware command permissions", () => {
 
   // A TUI-hosted subagent reads another repository's rule file only as its
   // own read_file would: under its own mode, tools, and rules, never under the
-  // full-access root that started it (vercel-labs/fx/73, vercel-labs/fx/74).
+  // full-access root that started it.
   async function hostedChildOutsideRules(child: { tools: string[]; denyRead: boolean }) {
     const root = createIsolatedRoot();
     const front = join(root.home, "code", "front");
@@ -4923,7 +4923,7 @@ describe("effect-aware command permissions", () => {
         ]);
         await activeSession.sendText("/quit");
         // The shell creates the file before printf writes the status in it,
-        // so wait for the text, not only for the file (FXC-4318).
+        // so wait for the text, not only for the file.
         const outerReturn = await waitForFileState(outerReturnPath, (state) => (state ?? "") !== "", {
           timeoutMs: TIMEOUT,
           describe: "the outer shell's exit status",

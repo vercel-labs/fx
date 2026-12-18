@@ -1538,7 +1538,7 @@ test "a profile's prompt adds to fx's prompt, or replaces it when the profile sa
     try testing.expectEqualStrings("BASE", try systemPrompt(arena, &empty, "BASE"));
 }
 
-test "FXC-2612: a FIFO profile settings file counts as settings, without blocking" {
+test "a FIFO profile settings file counts as settings, without blocking" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

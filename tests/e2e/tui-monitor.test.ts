@@ -1379,7 +1379,7 @@ scenario("a reminder asks once in ask mode, arrives as untrusted child mail, and
 });
 
 // "Don't ask again for this reminder" covers that prompt and cadence alone:
-// another cadence or another prompt asks again (`vercel-labs/fx/116`).
+// another cadence or another prompt asks again.
 scenario("an always approval for one reminder asks again for another cadence or prompt", async (profile) => {
   profile.script("Remind me hourly to check CI.", [
     () => fakeGatewayToolCall("r1", "monitor", { action: "start", every: "1h", prompt: "Check the CI run", label: "ci" }),

@@ -984,7 +984,7 @@ pub fn Runtime(comptime App: type) type {
         /// Ends a late drop at the end of the delivery that carried its
         /// paste's end marker: every byte in that delivery came with the
         /// paste, and only a later delivery holds the person's key
-        /// (`paste_framing.LateRest`, vercel-labs/fx/164). A sequence the
+        /// (`paste_framing.LateRest`). A sequence the
         /// delivery cut short may be the start marker of the paste's next
         /// block, so the drop waits until it finishes or its timeout ends it
         /// and its event routes (`routeQuietTerminalAction`). It waits as
@@ -1002,7 +1002,7 @@ pub fn Runtime(comptime App: type) type {
         /// end it: a paste that stalled over the composer may pause again
         /// in its next block after an approval opens, and a digit it sends
         /// late would approve
-        /// (`paste_framing.LateRest.holdNextBlockForDecision`, vercel-labs/fx/224).
+        /// (`paste_framing.LateRest.holdNextBlockForDecision`).
         /// It says so, since the keys it drops look like the person's.
         fn holdLatePasteForDecision(app: *App, agent: *AppAgent) !void {
             if (!app.input_runtime.late_paste.inNextBlock()) return;
@@ -1091,8 +1091,7 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.late_paste.begin(owner, now);
             // A menu that borrows the composer for its search acts on Enter,
             // as `/settings` sets the permission mode: the paste's rest holds
-            // every key until its end marker, as a decision's does
-            // (vercel-labs/fx#6281 review B3).
+            // every key until its end marker, as a decision's does.
             const holds_to_end = owner == .composer and paste_rt.composerBorrowedAsQuery(app);
             if (holds_to_end) app.input_runtime.late_paste.holdToEndMarker();
             app.terminal_input_runtime.resetEscapeDecoder();
@@ -1295,8 +1294,7 @@ pub fn Runtime(comptime App: type) type {
         /// the next read may finish it: an arrow key's tail then stays an
         /// arrow key, not Esc and text. A late drop that waited for the
         /// sequence at its delivery's end ends only after its event routes,
-        /// so a decision's hold still covers an Esc in that delivery
-        /// (vercel-labs/fx/181).
+        /// so a decision's hold still covers an Esc in that delivery.
         pub fn routeQuietTerminalAction(
             app: *App,
             now: i64,
@@ -3567,7 +3565,7 @@ pub fn Runtime(comptime App: type) type {
             if (!agent.session_persistence.fork_menu.asking()) return false;
             // The question is a decision, so a paste over it can stall and
             // send an Esc byte of its own. While that paste is open, Esc only
-            // closes the question and never forks (vercel-labs/fx/181).
+            // closes the question and never forks.
             if (app.input_runtime.late_paste.holdsDecisionPaste()) {
                 debug_trace.logf("input", "fork question closed reason=decision_paste_open", .{});
                 return cancelForkMenu(app, agent);
@@ -12588,7 +12586,7 @@ test "app_input_runtime usage dashboard accepts search typing, refreshes on ctrl
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 }
 
-test "FXC-1930: one Esc closes /usage with a typed query, clears the query, and gives back the stashed draft" {
+test "one Esc closes /usage with a typed query, clears the query, and gives back the stashed draft" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -12606,7 +12604,7 @@ test "FXC-1930: one Esc closes /usage with a typed query, clears the query, and 
     try std.testing.expect(app.input_runtime.usage_draft == null);
 }
 
-test "FXC-1930: Esc on a /usage detail with a query goes back to the filtered table, and the next Esc closes" {
+test "Esc on a /usage detail with a query goes back to the filtered table, and the next Esc closes" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -12869,7 +12867,7 @@ test "B1829 T4: Ctrl+C under /usage with search and pasted block clears pasted_b
     try std.testing.expectEqualStrings("keep my prompt", app.input_runtime.usage_draft.?.edit.input.items);
 }
 
-test "FXC-2023 T3: Left arrow under borrowed composer moves cursor instead of stepping back provider or model picker" {
+test "Left arrow under borrowed composer moves cursor instead of stepping back provider or model picker" {
     const alloc = std.testing.allocator;
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -12898,7 +12896,7 @@ test "FXC-2023 T3: Left arrow under borrowed composer moves cursor instead of st
     }
 }
 
-test "FXC-2023 T4: Right arrow under /mcp menu moves cursor without inserting inline slash completion" {
+test "Right arrow under /mcp menu moves cursor without inserting inline slash completion" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -12914,7 +12912,7 @@ test "FXC-2023 T4: Right arrow under /mcp menu moves cursor without inserting in
     try std.testing.expect(app.mcp.hostMenuActive());
 }
 
-test "FXC-2079 T1: Tab under /mcp menu keeps filter text without running inline completions" {
+test "Tab under /mcp menu keeps filter text without running inline completions" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -12928,7 +12926,7 @@ test "FXC-2079 T1: Tab under /mcp menu keeps filter text without running inline 
     try std.testing.expect(app.mcp.hostMenuActive());
 }
 
-test "FXC-2079 T2: insert_newline under /mcp menu stays a no-op like other catalog menus" {
+test "insert_newline under /mcp menu stays a no-op like other catalog menus" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -12940,7 +12938,7 @@ test "FXC-2079 T2: insert_newline under /mcp menu stays a no-op like other catal
     try std.testing.expect(app.mcp.hostMenuActive());
 }
 
-test "FXC-2121: insert_newline under /help and /settings menus leaves filter text unchanged" {
+test "insert_newline under /help and /settings menus leaves filter text unchanged" {
     const alloc = std.testing.allocator;
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -12964,7 +12962,7 @@ test "FXC-2121: insert_newline under /help and /settings menus leaves filter tex
     }
 }
 
-test "FXC-2079 T3: open_all_sessions under /mcp menu stays a no-op like other catalog menus" {
+test "open_all_sessions under /mcp menu stays a no-op like other catalog menus" {
     const alloc = std.testing.allocator;
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -15318,7 +15316,7 @@ test "the control keys /fork's question drops still reach the sign-in picker alo
     }
 }
 
-test "FXC-2133: fork question ignores Ctrl+D, Tab, Ctrl+K, Ctrl+J, and Shift/Alt+Enter" {
+test "fork question ignores Ctrl+D, Tab, Ctrl+K, Ctrl+J, and Shift/Alt+Enter" {
     const alloc = std.testing.allocator;
     const setupQuestion = struct {
         fn init(a: std.mem.Allocator) !RoutingFakeApp {
@@ -15388,7 +15386,7 @@ test "FXC-2133: fork question ignores Ctrl+D, Tab, Ctrl+K, Ctrl+J, and Shift/Alt
     }
 }
 
-test "FXC-2133: wait card blocks Shift+Tab, Super+R, Ctrl+P, Ctrl+T, and Shift/Alt+Enter" {
+test "wait card blocks Shift+Tab, Super+R, Ctrl+P, Ctrl+T, and Shift/Alt+Enter" {
     const alloc = std.testing.allocator;
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -15430,7 +15428,7 @@ test "FXC-2133: wait card blocks Shift+Tab, Super+R, Ctrl+P, Ctrl+T, and Shift/A
     }
 }
 
-test "FXC-2133: waitCardHoldsKeys yields to agent list and empty-draft Ctrl+D behind wait card does not quit" {
+test "waitCardHoldsKeys yields to agent list and empty-draft Ctrl+D behind wait card does not quit" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -15465,7 +15463,7 @@ test "FXC-2133: waitCardHoldsKeys yields to agent list and empty-draft Ctrl+D be
     try std.testing.expectEqual(false, Runtime(AgentsMenuWaitCardApp).waitCardHoldsKeys(&card_app, &card_app.main_agent));
 }
 
-test "FXC-2247: wait card holds Shift+Tab before hidden catalog menu cyclers" {
+test "wait card holds Shift+Tab before hidden catalog menu cyclers" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15508,7 +15506,7 @@ test "FXC-2247: wait card holds Shift+Tab before hidden catalog menu cyclers" {
     try std.testing.expect(std.mem.find(u8, trace, "shift+tab ignored reason=wait_card_holds_keys") != null);
 }
 
-test "FXC-2247: wait card holds Left and Right before hidden usage, settings, and mcp menus" {
+test "wait card holds Left and Right before hidden usage, settings, and mcp menus" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15678,7 +15676,7 @@ test "FXC-2247: wait card holds Left and Right before hidden usage, settings, an
     try std.testing.expect(std.mem.find(u8, trace, "wait card dropped key action=cursor_right reason=card_holds_keys") != null);
 }
 
-test "FXC-2247: wait card holds Ctrl+R before hidden usage menu reload" {
+test "wait card holds Ctrl+R before hidden usage menu reload" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15702,7 +15700,7 @@ test "FXC-2247: wait card holds Ctrl+R before hidden usage menu reload" {
     try std.testing.expect(std.mem.find(u8, trace, "wait card dropped key byte=0x12 reason=card_holds_keys") != null);
 }
 
-test "FXC-2247: wait card holds Left and Right before hidden /statusline menu while full transcript stays first" {
+test "wait card holds Left and Right before hidden /statusline menu while full transcript stays first" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15751,7 +15749,7 @@ test "FXC-2247: wait card holds Left and Right before hidden /statusline menu wh
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "wait card dropped key action=cursor_right reason=card_holds_keys"));
 }
 
-test "FXC-2247: wait card holds Left and Right before hidden /info panel" {
+test "wait card holds Left and Right before hidden /info panel" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15778,7 +15776,7 @@ test "FXC-2247: wait card holds Left and Right before hidden /info panel" {
     try std.testing.expect(std.mem.find(u8, trace, "wait card dropped key action=cursor_right reason=card_holds_keys") != null);
 }
 
-test "FXC-2247: wait card holds Left and Right before hidden /workspace menu" {
+test "wait card holds Left and Right before hidden /workspace menu" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15836,7 +15834,7 @@ fn hiddenStatusPanelForTest(alloc: std.mem.Allocator) !info_panel.Snapshot {
     };
 }
 
-test "FXC-2429: wait card over hidden /statusline and /status takes Down and Enter for its own choice" {
+test "wait card over hidden /statusline and /status takes Down and Enter for its own choice" {
     const alloc = std.testing.allocator;
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -15875,7 +15873,7 @@ test "FXC-2429: wait card over hidden /statusline and /status takes Down and Ent
     }
 }
 
-test "FXC-2429: wait card over hidden /statusline lets Ctrl+O open the full transcript" {
+test "wait card over hidden /statusline lets Ctrl+O open the full transcript" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15892,7 +15890,7 @@ test "FXC-2429: wait card over hidden /statusline lets Ctrl+O open the full tran
     try std.testing.expect(app.agent().wait_card_prompt.isActive());
 }
 
-test "FXC-2429: wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+T, Super+R, and Shift+Enter with a trace" {
+test "wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+T, Super+R, and Shift+Enter with a trace" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -15936,7 +15934,7 @@ test "FXC-2429: wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+
     }
 }
 
-test "FXC-2429: with no wait card, Down and Up still move a visible /statusline" {
+test "with no wait card, Down and Up still move a visible /statusline" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -15948,7 +15946,7 @@ test "FXC-2429: with no wait card, Down and Up still move a visible /statusline"
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.statusline_menu.selected_index);
 }
 
-test "FXC-2429: with no wait card, Ctrl+O over a visible /statusline stays with the menu, as on main" {
+test "with no wait card, Ctrl+O over a visible /statusline stays with the menu, as on main" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -15959,7 +15957,7 @@ test "FXC-2429: with no wait card, Ctrl+O over a visible /statusline stays with 
     try std.testing.expect(app.input_runtime.statusline_menu.active);
 }
 
-test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held by the card" {
+test "wait card over hidden /settings and /fork traces Super+R as held by the card" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -16000,7 +15998,7 @@ test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held
     try std.testing.expect(std.mem.find(u8, trace, "open_all_sessions ignored reason=fork_menu_active") == null);
 }
 
-test "FXC-2484: wait card over hidden /workspace takes Down and Enter for its own choice" {
+test "wait card over hidden /workspace takes Down and Enter for its own choice" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -19387,7 +19385,7 @@ test "app_input_runtime bytes after an owed reply that follows a paste's end are
     launch.giveUp(.hold_full);
     launch.owed.oweBackground(true);
 
-    // vercel-labs/fx/28: a clipboard that holds a paste end, then bytes shaped like each owed reply, Enter, and a
+    // A clipboard that holds a paste end, then bytes shaped like each owed reply, Enter, and a
     // start marker. The replies release nothing: the Enter is not typed, and the start marker opens no next block.
     try feedRoutingBytes(
         &app,
@@ -22464,7 +22462,7 @@ test "a bracketed paste that stalls over an approval ends, says the paste is sti
     try std.testing.expectEqualStrings(input_paste_runtime.decision_paste_open_notice, app.notice_body.items);
 
     // Until its end marker, the paste may only have paused: an arrow and an
-    // Enter are dropped, however long the gap (vercel-labs/fx/163).
+    // Enter are dropped, however long the gap.
     try feedRoutingBytes(&app, "\x1b[C\r");
     try std.testing.expectEqual(@as(u8, 0), app.agent().approval_prompt.decision.choice_index);
     try std.testing.expect(app.agent().worker.submitted_permission == null);
@@ -22503,7 +22501,7 @@ test "a bracketed paste that stalls in an approval's amendment drops its part, k
     try std.testing.expect(!app.input_runtime.paste.active());
     try std.testing.expectEqualStrings("keep ", app.agent().approval_prompt.decision.selectedDraft());
     // An amendment is a decision: its Enter approves, so the paste holds the
-    // keys until its end marker, however long the gap (vercel-labs/fx/204).
+    // keys until its end marker, however long the gap.
     try std.testing.expectEqualStrings(input_paste_runtime.decision_paste_open_notice, app.notice_body.items);
     try feedRoutingBytes(&app, "x");
     try std.testing.expectEqualStrings("keep ", app.agent().approval_prompt.decision.selectedDraft());
@@ -22541,7 +22539,7 @@ test "the late rest of a stalled paste never answers an approval, and keys after
         try std.testing.expect(app.agent().worker.submitted_permission == null);
 
         // A quiet gap ends nothing: only the paste's end marker does, with
-        // its delivery (vercel-labs/fx/163).
+        // its delivery.
         at = try stallRoutingPasteAt(&app, at + 1);
         if (std.mem.find(u8, tail, "\x1b[201~") == null) {
             try feedRoutingBytes(&app, "\x1b[C\r");
@@ -22572,7 +22570,7 @@ test "a part of an escape at the end of the late end marker's delivery never joi
     _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
     // One delivery: the paste's late end marker, then the start of an
     // escape, which may be the start marker of the paste's next block, so
-    // the drop waits for it (vercel-labs/fx#6281 review F4).
+    // the drop waits for it.
     try feedRoutingBytes(&app, "\x1b[201~\x1b[1");
     try std.testing.expect(app.input_runtime.late_paste.active());
     try std.testing.expect(app.agent().worker.submitted_permission == null);
@@ -22606,7 +22604,7 @@ test "the late rest of a stalled paste never sends an approval's amendment, and 
         try std.testing.expect(app.agent().approval_prompt.isActive());
         try std.testing.expect(app.agent().worker.submitted_permission == null);
         try std.testing.expectEqualStrings("keep ", app.agent().approval_prompt.decision.selectedDraft());
-        // A quiet gap ends nothing over an amendment (vercel-labs/fx/204).
+        // A quiet gap ends nothing over an amendment.
         if (std.mem.find(u8, tail, "\x1b[201~") == null) {
             try feedRoutingBytes(&app, "x\r");
             try std.testing.expectEqualStrings("keep ", app.agent().approval_prompt.decision.selectedDraft());
@@ -22643,7 +22641,7 @@ test "the late rest of a stalled paste never answers a question, and keys after 
             try feedRoutingBytes(&app, tail);
             at = try stallRoutingPasteAt(&app, at + 1);
             // A choice is a decision: only its paste's end marker ends the
-            // drop (vercel-labs/fx/163). A free-form answer takes text, and
+            // drop. A free-form answer takes text, and
             // a quiet gap ends its drop.
             if (!freeform and std.mem.find(u8, tail, "\x1b[201~") == null) {
                 try feedRoutingBytes(&app, "2");
@@ -23098,7 +23096,7 @@ fn stallRoutingPasteIntoNextBlock(app: *RoutingFakeApp) !void {
 
 test "a decision's stalled paste holds the keys across a quiet gap in its next block, so a late digit or Enter approves or chooses nothing" {
     const alloc = std.testing.allocator;
-    // Each item is one delivery after the pause (vercel-labs/fx/204).
+    // Each item is one delivery after the pause.
     const lates = [_][]const []const u8{ &.{ "1", "\r" }, &.{"\r"}, &.{"y\t\x1b[C\r"} };
     for (std.enums.values(RoutingLateHoldDecision)) |decision| {
         for (lates) |deliveries| {
@@ -23141,7 +23139,7 @@ test "a composer paste's stalled next block holds the keys like a decision's onc
         if (when == .in_next_block) try openRoutingLateHoldDecision(&app, .approval);
 
         // The paste may only have paused again: a quiet gap ends nothing
-        // while a decision shows (vercel-labs/fx/224).
+        // while a decision shows.
         try pauseRoutingLatePaste(&app);
         try std.testing.expect(app.input_runtime.late_paste.active());
         try std.testing.expectEqualStrings(input_paste_runtime.decision_paste_open_notice, app.notice_body.items);
@@ -23221,7 +23219,7 @@ test "a decision's hold outlives its decision, closed from elsewhere or by a can
     for ([_]bool{ false, true }) |in_next_block| {
         // An answer from elsewhere closes the approval. The paste's rest in
         // later reads is still the paste's, so it types and sends nothing,
-        // a slash command included (vercel-labs/fx/219, vercel-labs/fx/181).
+        // a slash command included.
         errdefer std.log.err("in_next_block={}", .{in_next_block});
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
@@ -23257,7 +23255,7 @@ test "a decision's hold outlives its decision, closed from elsewhere or by a can
     }
     {
         // Esc cancels the approval and its turn. The hold carries into the
-        // composer, where typed keys send nothing (vercel-labs/fx/181), and a
+        // composer, where typed keys send nothing, and a
         // new paste ends it. Inside the open block, the new paste's markers
         // are pasted text, so its end marker ends the block and its text is
         // dropped with it.
@@ -23283,7 +23281,7 @@ test "a decision's hold outlives its decision, closed from elsewhere or by a can
     }
     {
         // Ctrl+C denies the approval and the turn goes on: the hold carries
-        // to the next approval (vercel-labs/fx/177), and past the turn's end
+        // to the next approval, and past the turn's end
         // to the next turn's, which only a cancel answers until a new paste.
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
@@ -23403,7 +23401,7 @@ test "an Esc right after the late end marker of a paste that stalled over /fork'
         try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
 
         // The Esc reaches the question while the hold still covers it, so it
-        // closes the question and forks nothing (vercel-labs/fx/181).
+        // closes the question and forks nothing.
         try passRoutingSequenceWait(&app);
         try std.testing.expect(!app.input_runtime.late_paste.active());
         try std.testing.expect(!app.agent().session_persistence.fork_menu.active());
@@ -29002,7 +29000,7 @@ test "app_input_runtime mouse and paste ingress update the idle upgrade quiet ti
     try std.testing.expect(app.upgrader.last_user_input_ms.? > 2_000);
 }
 
-test "FXC-2205: app.mcp-only probes work without mcpHostMenuKey" {
+test "app.mcp-only probes work without mcpHostMenuKey" {
     const McpOnlyFakeApp = struct {
         alloc: std.mem.Allocator,
         input_runtime: core_input_runtime.Runtime = .{},

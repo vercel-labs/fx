@@ -2633,7 +2633,7 @@ describe("custom connection command auth", () => {
       });
 
       // The shell creates the file before it writes the pid: wait for the
-      // whole line (FXC-4311).
+      // whole line.
       helperPid = await pidWrittenTo(pidFile, { timeoutMs: 5000 });
       expect(processAlive(helperPid)).toBe(true);
 

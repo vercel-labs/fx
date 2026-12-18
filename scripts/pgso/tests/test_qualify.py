@@ -626,7 +626,6 @@ class PgsoQualificationTests(unittest.TestCase):
             _read_hyperfine_samples(path, expected_samples=50)
 
     def test_startup_measurement_refuses_a_hyperfine_export_that_is_not_utf_8(self) -> None:
-        # The gate of #4661: UnicodeDecodeError was not caught.
         path = self.write_hyperfine_export([])
         path.write_bytes(b"\xff{}")
 
@@ -1288,7 +1287,7 @@ class PgsoQualificationTests(unittest.TestCase):
             heavy_workload_samples("x\x1b")
 
     def test_only_file_index_allows_fifteen_percent_regression(self) -> None:
-        # FXC-3171: the v0.0.19 release measured file-index-100k 11% slower
+        # The v0.0.19 release measured file-index-100k 11% slower
         # than its control on Linux x86_64. Only that workload has 15%.
         self.assertEqual(0.15, heavy_workload_maximum_regression("file-index-100k"))
         self.assertEqual(MAXIMUM_REGRESSION, heavy_workload_maximum_regression("ui-activity"))

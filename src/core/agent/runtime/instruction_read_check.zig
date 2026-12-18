@@ -144,7 +144,7 @@ fn testCheck(
     };
 }
 
-test "a child's outside rule file is judged under the child's own mode, grants, and authority, not the root's (vercel-labs/fx/73)" {
+test "a child's outside rule file is judged under the child's own mode, grants, and authority, not the root's" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var fake = test_support.FakeAgentRuntimeDeps.init(std.testing.allocator);
@@ -183,7 +183,7 @@ test "a child's outside rule file is judged under the child's own mode, grants, 
     }
 }
 
-test "an agent whose tool set has no built-in read_file loads no outside rule file (vercel-labs/fx/74)" {
+test "an agent whose tool set has no built-in read_file loads no outside rule file" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     var fake = test_support.FakeAgentRuntimeDeps.init(std.testing.allocator);

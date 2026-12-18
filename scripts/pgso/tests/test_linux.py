@@ -79,8 +79,7 @@ class LinuxPlatformTests(unittest.TestCase):
         return argv
 
     def test_an_os_release_that_is_not_utf_8_is_a_pgso_error(self) -> None:
-        # The deep review of #4661: UnicodeDecodeError was not caught, so a
-        # bad /etc/os-release ended the run in a traceback.
+        # A bad /etc/os-release must not end the run in a traceback.
         def undecodable(*_args: object, **_kwargs: object) -> str:
             return b"PRETTY_NAME=\xff".decode("utf-8")
 
@@ -114,7 +113,7 @@ class LinuxPlatformTests(unittest.TestCase):
                 )
 
     def test_each_linux_ceiling_leaves_the_preferred_headroom_over_the_hooks_candidate(self) -> None:
-        # vercel-labs/fx#2146's candidates at 46bdc05012, the change that adds user hooks.
+        # The candidates at 46bdc05012, the change that adds user hooks.
         for name, size_bytes, ceiling_mib in (
             ("Linux arm64", 8_282_912, linux.ARM64.SIZE_CEILING_MIB),
             ("Linux x86_64", 10_622_344, linux.X86_64.SIZE_CEILING_MIB),
@@ -288,9 +287,9 @@ class LinuxPlatformTests(unittest.TestCase):
             linux.relink_argv(self.toolchain(), self.paths, self.root / "o", self.root / "b")
 
     def test_a_control_link_input_that_cannot_be_checked_is_a_pgso_error(self) -> None:
-        # The deep review of #4791: _control_link checked each input with
-        # is_file() and its hash outside any OSError handler, so an input in a
-        # folder without search permission ended the run in a traceback.
+        # _control_link checks each input with is_file() and its hash inside an
+        # OSError handler, so an input in a folder without search permission
+        # does not end the run in a traceback.
         crt1 = self.root / "crt1.o"
         libc = self.root / "libc\x1b[2J\u202e.a"
         self.write_control_link(inputs=(crt1, libc))
@@ -312,8 +311,8 @@ class LinuxPlatformTests(unittest.TestCase):
         argv = linux.relink_argv(self.toolchain(), self.paths, self.root / "o", self.root / "b")
         self.assertIn(str(libc), argv)
 
-    # The deep review of #4825: the missing-record and changed-input messages
-    # printed their paths raw, beside a line that escapes them.
+    # The missing-record and changed-input messages escape their paths, as
+    # the line beside them does.
     ODD_NAME = "\n\x1b[2J\u202e"
 
     def test_a_missing_control_link_record_is_named_escaped(self) -> None:

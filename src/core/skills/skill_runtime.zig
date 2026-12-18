@@ -5702,7 +5702,7 @@ fn waitForAdoptedRefreshForTest(
     }
 }
 
-test "FXC-2612: a FIFO skill resource fails at once, and regular resources still open" {
+test "a FIFO skill resource fails at once, and regular resources still open" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

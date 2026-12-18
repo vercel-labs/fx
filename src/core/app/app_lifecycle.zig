@@ -928,7 +928,7 @@ fn writeShutdownMarker(path: []const u8) !void {
 
 // Test-only barrier holding `shutdownInteractiveShell` before `disableRawMode`
 // (`tests/e2e/tui-resume.test.ts`); compiled out of libfx and returns after one
-// getenv when unset. Move onto `test_markers.zig` after PR #2295 merges.
+// getenv when unset.
 var before_disable_raw_test_hook: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
 
 fn holdBeforeDisableRawMode() void {
@@ -2733,8 +2733,8 @@ test "a resume holds frames in a terminal larger than fx draws, and draws at a s
 }
 
 test "a resume into another size records it on the tape, and one fx keeps or refuses records nothing" {
-    // From #5419's review: a session recorded with FX_RECORD and resized while
-    // fx was stopped replayed the frames after `fg` at the old size.
+    // A session recorded with FX_RECORD and resized while fx is stopped
+    // replays the frames after `fg` at the new size.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

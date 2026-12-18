@@ -653,7 +653,7 @@ test "shell request corrections stop after the complete repeated batch" {
     }
 }
 
-test "FXC-4824: a shell validation streak that steering goes on past ends with the step that broke it" {
+test "a shell validation streak that steering goes on past ends with the step that broke it" {
     const alloc = std.testing.allocator;
     const call: ToolCall = .{ .id = "invalid", .name = "shell", .arguments_json = "{}" };
     const e1 = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"E1\"]}}";
@@ -797,7 +797,7 @@ test "identical failure escalation counts exact repeats within one turn" {
     try std.testing.expectEqual(@as(u32, 1), try next_turn.observe(alloc, edit_call, true));
 }
 
-test "FXC-4149: a shell call with its fields in another order keeps the same failure streak" {
+test "a shell call with its fields in another order keeps the same failure streak" {
     const alloc = std.testing.allocator;
     const spellings = [_][]const u8{
         "{\"action\":\"run\",\"command\":\"exit 7\"}",
@@ -814,7 +814,7 @@ test "FXC-4149: a shell call with its fields in another order keeps the same fai
     }
 }
 
-test "FXC-4149: the identical failure count reads arguments as parsed JSON" {
+test "the identical failure count reads arguments as parsed JSON" {
     const alloc = std.testing.allocator;
     var state: IdenticalFailureEscalationState = .{};
     defer state.deinit(alloc);
@@ -840,7 +840,7 @@ test "FXC-4149: the identical failure count reads arguments as parsed JSON" {
     try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call("read_file", deep), true));
 }
 
-test "FXC-4149: the retry identity frees what it parsed when an allocation fails" {
+test "the retry identity frees what it parsed when an allocation fails" {
     const Sweep = struct {
         fn run(alloc: Allocator) !void {
             _ = try retryIdentity(alloc, "test\x00", .{ .id = "c", .name = "shell", .arguments_json = "{\"command\":\"ls\",\"env\":{\"B\":\"2\",\"A\":\"1\"},\"action\":\"run\"}" });
@@ -1427,9 +1427,8 @@ fn pushGrantEvent(hooks: *const AgentRuntimeDeps, alloc: Allocator, grant: Permi
 }
 
 test "a grant event frees what it copied when an allocation fails" {
-    // From #5517's and #5767's deep reviews: when the target path's copy
-    // failed, the tool name's copy was never freed, and no test drove the
-    // push itself.
+    // When the target path's copy fails, the tool name's copy is freed too,
+    // and the test drives the push itself.
     const support = @import("tests/support.zig");
     const worker_runtime = @import("../worker_runtime.zig");
     const Sweep = struct {
@@ -1702,7 +1701,7 @@ test "turn file mutation denial state is local and does not retain approvals" {
     try std.testing.expect(child_denials.preservedOutcome(action_b) != null);
 }
 
-test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls back to exact read grants" {
+test "an equality-disclosure once with no recorded grants falls back to exact read grants" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const target_path = "/workspace/secret.txt";
@@ -1751,7 +1750,7 @@ test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls bac
     try std.testing.expectEqual(@as(u64, 7), grants.items[0].shell_epoch);
 }
 
-test "FXC-2592: a grant offer fallback traces write_file without the target path" {
+test "a grant offer fallback traces write_file without the target path" {
     try expectGrantOfferFallbackTrace(
         .{ .write = .{
             .path = @constCast(@as([]const u8, "/workspace/secret.txt")),
@@ -1762,7 +1761,7 @@ test "FXC-2592: a grant offer fallback traces write_file without the target path
     );
 }
 
-test "FXC-2592: a grant offer fallback traces edit_file without the target path" {
+test "a grant offer fallback traces edit_file without the target path" {
     try expectGrantOfferFallbackTrace(
         .{ .edit = .{
             .path = @constCast(@as([]const u8, "/workspace/secret.txt")),
@@ -1846,7 +1845,7 @@ fn expectGrantOfferFallbackTrace(
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, target_path));
 }
 
-test "FXC-2434: dynamicToolReviewSchema returns OutOfMemory on allocation failure" {
+test "dynamicToolReviewSchema returns OutOfMemory on allocation failure" {
     const DynamicFunctionTool = @import("../stream_provider.zig").DynamicFunctionTool;
     const tools = [_]DynamicFunctionTool{.{
         .name = "mcp_tool",

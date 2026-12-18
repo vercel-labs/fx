@@ -1274,8 +1274,6 @@ function normalizedPaneText(pane: string): string {
     .trim();
 }
 
-// FXC-4324: this reader left all but the ESC of an escape it did not read
-// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
 test("normalizedPaneText leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
   expect(normalizedPaneText(`pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04\n  pa05`)).toBe("pa01pa02pa03pa04 pa05");
 });
@@ -1973,7 +1971,7 @@ function heldReadResponse(
 /// `ESC[?25h` or `ESC[?25l` from that draw to the next paint's start, or null
 /// when no paint drew it. It reads `text`, fx's stdout writes joined, one
 /// character for each byte, so a draft or a marker that two writes split reads
-/// whole (FXC-4165).
+/// whole.
 function cursorAfterLastDraw(text: string, draft: string): "h" | "l" | null {
   const drawn = text.lastIndexOf(Buffer.from(draft, "utf8").toString("binary"));
   if (drawn < 0) return null;
@@ -1982,8 +1980,6 @@ function cursorAfterLastDraw(text: string, draft: string): "h" | "l" | null {
   return (shown.at(-1)?.[1] as "h" | "l" | undefined) ?? null;
 }
 
-// FXC-4165: the check read each write on its own, so a draft or a cursor
-// marker that the terminal took in two writes went unseen.
 test("the cursor check after a typed draft reads a paint that two writes split", () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-draft-cursor-joined-"));
   try {
@@ -2003,10 +1999,9 @@ test("the cursor check after a typed draft reads a paint that two writes split",
   }
 });
 
-// FXC-4276: the checks of the first paint after an Enter read the first write
-// after it alone, so a paint that the terminal took in two writes showed only
-// its start: a text in the rest was missed, and a check that a text is absent
-// passed.
+// A paint that the terminal takes in two writes shows only its start in the
+// first write after an Enter: a check of that write alone would miss a text in
+// the rest, and a check that a text is absent would pass.
 test("the first paint after Enter is read across the writes that split it", () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-first-paint-joined-"));
   try {
@@ -2084,7 +2079,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
   // An attempt that streamed a tool call and failed runs none of its calls, so the turn leaves the tools phase
   // before it waits to send the request again: a steer during the wait joins the resend in place, and a steer during
-  // the resend's reply cuts that reply short (FXC-4659, FXC-4720).
+  // the resend's reply cuts that reply short.
   test("a steer during the wait after a failed tool-call attempt joins the resend, and a steer during the resend cuts it short", async () => {
     const waitSteer = "STEER_DURING_RETRY_WAIT";
     const replySteer = "STEER_DURING_RESEND_REPLY";
@@ -7863,7 +7858,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         );
         writeFileSync(releasePath, "go");
         // The shell's >> creates the file before printf writes in it, so wait
-        // for the text, not only for the file (FXC-4344).
+        // for the text, not only for the file.
         await waitForFileState(effectPath, (state) => (state ?? "").includes("once"), {
           timeoutMs: TIMEOUT,
           describe: "the text once",
@@ -10772,7 +10767,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         { url: "user:secret@agentclientprotocol.com/docs", row: unreadable },
         { url: "https://evil.test\\@example.com/spoof", row: unreadable },
         { url: "file://srv/share/x", row: unreadable },
-        // The #4187 review's TUI form: an '@' before a port that is not a number.
+        // The TUI form: an '@' before a port that is not a number.
         { url: "https://user:pw@host:tok_test_T3/x", row: unreadable },
       ];
       // The search of the user's session, which starts with a straight quote.
@@ -13895,7 +13890,7 @@ test.skipIf(!tmuxAvailable())("a provider-run search without an input start appe
 // results, and then the whole answer. Rows after a live search row stay out
 // of terminal history, so each search row must end when its result streams
 // in: otherwise the answer rows that scroll off the top show nowhere until
-// the reply ends (FXC-3544).
+// the reply ends.
 test.skipIf(!tmuxAvailable())("an answer streamed after provider-run searches reaches scrollback while the reply streams", async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-scrollback-")));
   const home = join(root, "home"), workspace = join(root, "workspace");
@@ -13957,7 +13952,7 @@ test.skipIf(!tmuxAvailable())("an answer streamed after provider-run searches re
 
 // A steer typed while a reply streams after a provider-run search waits for the
 // search, then joins the turn as the reply ends: no tool of fx's runs, so the
-// turn takes it there instead of running it as a turn of its own (FXC-4720).
+// turn takes it there instead of running it as a turn of its own.
 test.skipIf(!tmuxAvailable())("a steer typed while a reply streams after a provider-run search joins the turn", async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-steer-")));
   const home = join(root, "home"), workspace = join(root, "workspace");
@@ -14030,7 +14025,7 @@ test.skipIf(!tmuxAvailable())("a steer typed while a reply streams after a provi
 // A reply is refused whole when any call in it breaks admission, here a
 // call whose id is not a string. A valid provider-run search after it in
 // the same reply must not end early: its row would read as done, and its
-// large result would be stored, before fx refuses the reply (FXC-3544).
+// large result would be stored, before fx refuses the reply.
 test.skipIf(!tmuxAvailable())("a provider-run search after a refused call of the same reply never ends early", async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-refused-")));
   const home = join(root, "home"), workspace = join(root, "workspace");
@@ -14089,7 +14084,7 @@ test.skipIf(!tmuxAvailable())("a provider-run search after a refused call of the
 // id back, so a provider-run search with the same id makes the reply hold it
 // twice, and fx refuses the reply whole. A search later in that reply must not
 // end early: it would read as done, and its large result would be stored,
-// before fx refuses the reply (FXC-3544).
+// before fx refuses the reply.
 test.skipIf(!tmuxAvailable())("a provider-run search after a call sent again under a taken id never ends early", async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-search-sent-again-")));
   const home = join(root, "home"), workspace = join(root, "workspace");

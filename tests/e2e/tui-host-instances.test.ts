@@ -1264,7 +1264,7 @@ describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
     "a subagent started by a launched instance still gets no monitor tool",
     async () => {
       // The helper's turn answers only once fx 2 has saved the turn that sent
-      // its task, so its report starts a turn of its own (FXC-3832).
+      // its task, so its report starts a turn of its own.
       let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const respond = async (body: string): Promise<Response> => {
         if (!body.includes("LAUNCH_SUB_FROM_2") && body.includes("SUBAGENT_CHECK_MON")) {
@@ -3552,9 +3552,9 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const request = { action: "message", agent: "helper", message: "TREE_TASK make the marker" };
       // The helper answers only once fx 2 has saved the turn that sent its
       // message, so its report starts the next turn instead of joining that
-      // one before its receipt (FXC-3806). The hold is checked even when the
+      // one before its receipt. The hold is checked even when the
       // run fails, so a failed hold names itself, not the pane timeout it
-      // leads to (FXC-3832).
+      // leads to.
       let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const bodies = await withHost(async (body) => {
         const texts = userTexts(body);
@@ -3805,7 +3805,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       let home = "";
       // Each child answers only once fx 2 has saved the turn that sent its
       // message, as in "a launched instance's subagents work under that
-      // instance" (FXC-3806).
+      // instance".
       let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const bodies = await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
@@ -3885,7 +3885,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "a subagent whose profile lists a tool placed behind toolbox keeps toolbox to reach it",
     async () => {
       // The finder's turn answers only once main has saved the turn that sent
-      // its task, so its report cannot join that turn (FXC-3832).
+      // its task, so its report cannot join that turn.
       let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       const bodies = await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
@@ -3998,7 +3998,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "a launched instance's subagent asks on that instance's screen, not the first's",
     async () => {
       // The writer's first turn answers only once fx 2 has saved the turn
-      // that sent its task, so its report starts a turn of its own (FXC-3832).
+      // that sent its task, so its report starts a turn of its own.
       let hold: ReturnType<typeof holdChildAnswer> | undefined;
       await withHost(async (body) => {
         const texts = userTexts(body).join("\n");
@@ -5271,7 +5271,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     "the agent list puts each instance's subagents under it and opens on the agent on screen",
     async () => {
       // The helper's turn answers only once fx 1 has saved the turn that sent
-      // its task, so its report starts a turn of its own (FXC-3832).
+      // its task, so its report starts a turn of its own.
       let hold: ReturnType<typeof holdChildAnswerInOrder> | undefined;
       await withHost(async (body) => {
         const texts = userTexts(body).join("\n");

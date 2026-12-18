@@ -367,7 +367,7 @@ test "Codex catalog parser keeps visible API models and live capabilities" {
     try std.testing.expectEqual(@as(u32, 272_000), model.context_window);
 }
 
-test "FXC-4107: the Codex catalog parse gives back wiped every block that held a quoted secret" {
+test "the Codex catalog parse gives back wiped every block that held a quoted secret" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // Escaped, the secret is only in the copies the parse decodes.
     const json =

@@ -1188,10 +1188,10 @@ while :; do sleep 1; done
     TIMEOUT * 2,
   );
 
-  // G's lost prompt (Dec 13): fx itself failed before the request left, the
-  // turn ended as a normal one, and after the relaunch the prompt showed only
-  // "Failed" and was never sent. Here a gateway address fx cannot use is the
-  // cause, and the relaunch, as in G's case, clears it.
+  // fx itself fails before the request leaves. The turn must not end as a
+  // normal one whose prompt, after the relaunch, shows only "Failed" and is
+  // never sent. Here a gateway address fx cannot use is the cause, and the
+  // relaunch clears it.
   test(
     "a prompt fx could not send stays with its reason, survives a quit, and goes out once after the relaunch",
     async () => {
@@ -1322,7 +1322,7 @@ while :; do sleep 1; done
     TIMEOUT * 3,
   );
 
-  // Pranit, Dec 14: text typed in the box but not sent survives a quit, a
+  // Text typed in the box but not sent survives a quit, a
   // crash, or a restart. It is kept as typed, as a sent prompt is.
   for (const resumed of [false, true]) test(
     `unsent box text survives a hard stop (${resumed ? "resumed" : "new"} session), privately, until it is sent`,
@@ -1374,7 +1374,7 @@ while :; do sleep 1; done
     TIMEOUT * 3,
   );
 
-  // Deep review of the unsent-text change: a draft that came back is kept on
+  // A draft that came back is kept on
   // disk from the moment it shows, so a hard stop right after a reopen
   // keeps it.
   test("a draft that came back survives a hard stop right after the reopen", async () => {

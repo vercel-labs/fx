@@ -1,6 +1,5 @@
 """scripts/tests/process_state.py: a zombie and a process whose state cannot
-be read are stopped, by /proc where it is there and by `ps` elsewhere (the
-deep review of #5000)."""
+be read are stopped, by /proc where it is there and by `ps` elsewhere."""
 
 from __future__ import annotations
 
@@ -69,8 +68,8 @@ def hidden_proc_record(pid: int):
 
 class ProcessStateTests(unittest.TestCase):
     def test_a_process_that_proc_hides_is_running(self) -> None:
-        # The deep review of #5022: a /proc record that refuses to be read
-        # raised PermissionError out of process_state.
+        # A /proc record that refuses to be read does not raise
+        # PermissionError out of process_state.
         first, second = hidden_proc_record(os.getpid())
         with first, second:
             self.assertIsNone(process_state.process_state(os.getpid()))
@@ -93,9 +92,9 @@ class ProcessStateTests(unittest.TestCase):
             child.wait()
 
     def test_a_process_that_its_reaper_takes_is_stopped(self) -> None:
-        # FXC-3651: /proc shows a zombie as dead ("X") while its reaper takes
-        # it, so running() said a tmux server ran again right after it said
-        # the server's zombie had stopped, and the corpus cleanup test failed.
+        # /proc shows a zombie as dead ("X") while its reaper takes it. Each
+        # of these states is stopped, so running() never says a tmux server
+        # runs again right after it said the server's zombie stopped.
         for state in ("Z", "X", "x"):
             with self.subTest(state=state), mock.patch.object(os, "kill"), mock.patch.object(process_state, "process_state", return_value=state):
                 self.assertFalse(process_state.running(12345))
@@ -112,8 +111,8 @@ class ProcessStateTests(unittest.TestCase):
         self.assertTrue(process_state.running(os.getpid()))
 
     def test_a_live_process_whose_state_cannot_be_read_is_running(self) -> None:
-        # The #5017 gate: a hidden pid, or a `ps` that prints nothing for a
-        # process that runs, is not a process that stopped.
+        # A hidden pid, or a `ps` that prints nothing for a process that
+        # runs, is not a process that stopped.
         with self.subTest(case="no state"), mock.patch.object(process_state, "process_state", return_value=None):
             self.assertTrue(process_state.running(os.getpid()))
         with self.subTest(case="ps prints nothing"), without_proc(), mock.patch.object(process_state.subprocess, "run", return_value=mock.Mock(stdout="")):

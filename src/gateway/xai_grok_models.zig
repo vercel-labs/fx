@@ -509,7 +509,7 @@ test "Grok catalog parser joins provider-owned subscription capabilities and mod
     try std.testing.expect(!second.has_vision);
 }
 
-test "FXC-4107: the Grok catalog parses give back wiped every block that held a quoted secret" {
+test "the Grok catalog parses give back wiped every block that held a quoted secret" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // Escaped, the secret is only in the copies each parse decodes.
     const subscription_plain =

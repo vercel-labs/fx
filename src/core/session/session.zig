@@ -4046,9 +4046,8 @@ test "a steering handoff preserves partial text but only a real cancel closes th
     }
 }
 
-// From #6780's deep review (FXC-5049): a handoff with no partial reply saves
-// an empty assistant text, and the session's messages gained an empty
-// assistant message that the model's request never had.
+// A handoff with no partial reply saves an empty assistant text, which never
+// becomes an assistant message that the model's request did not have.
 test "a steering handoff with an empty partial reply adds no assistant message" {
     const alloc = std.testing.allocator;
     const history = [_]HistoryTurn{

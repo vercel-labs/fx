@@ -699,7 +699,7 @@ test "Vision total failures have status detail while mixed success remains succe
     try std.testing.expect(totalFailureStatusDetail(&mixed_success_records) == null);
 }
 
-test "FXC-2296: buildUserPrompt allocation sweep returns OutOfMemory and never WriteFailed" {
+test "buildUserPrompt allocation sweep returns OutOfMemory and never WriteFailed" {
     const Sweep = struct {
         fn run(alloc: Allocator) !void {
             const ids = [_]usize{ 1, 2 };

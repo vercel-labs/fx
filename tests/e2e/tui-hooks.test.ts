@@ -1161,7 +1161,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// FXC-4084: in a saved session, the prompts a ConfigChange check holds have left the composer, so the session log
+// In a saved session, the prompts a ConfigChange check holds have left the composer, so the session log
 // keeps them from Enter on (R3.4). A copy of the profile taken while the check waits resumes with both back in the
 // composer, in order and once, and nothing reaches the model until the person sends them. The original goes on: the
 // check's release sends both once, and each has one accepted line and one delivered line.
@@ -1246,7 +1246,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// FXC-4091: a real crash between Enter and the worker. fx dies by SIGKILL while a /fast hook check holds two prompts,
+// A real crash between Enter and the worker. fx dies by SIGKILL while a /fast hook check holds two prompts,
 // before the worker has either, and the next launch of the same profile gives both back in the composer, in order and
 // once, with no request to the model (`tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash, RestoredOnce,
 // RestoredInOrder, NoAutoSend). Enter then sends them in one request, and the resume withdrew their old records.
@@ -1325,7 +1325,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// FXC-4084: a held prompt keeps all of a paste larger than a log line takes, which its record keeps as a blob, and
+// A held prompt keeps all of a paste larger than a log line takes, which its record keeps as a blob, and
 // an image attached to a held prompt keeps its snapshot. A copy taken while the check waits gives both back, and
 // sends them only when the person does.
 test.skipIf(!tmuxAvailable())(
@@ -1396,7 +1396,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// FXC-4084: Ctrl+C while a /fast check holds two prompts stops the check, as Esc twice does, and drops no prompt:
+// Ctrl+C while a /fast check holds two prompts stops the check, as Esc twice does, and drops no prompt:
 // both go out once, with fast mode off, and each has one accepted line and one delivered line. The prompt history
 // is off, and the session log keeps the prompts all the same: it is not the composer's history.
 test.skipIf(!tmuxAvailable())(
@@ -1447,7 +1447,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// FXC-4084: a session with no turn yet is not saved, and holding its first prompts saves nothing (D2): no session
+// A session with no turn yet is not saved, and holding its first prompts saves nothing (D2): no session
 // folder appears while the check waits. The release sends both once, and the first turn saves each prompt with one
 // accepted line and one delivered line.
 test.skipIf(!tmuxAvailable())(
@@ -1526,7 +1526,7 @@ test.skipIf(!tmuxAvailable())(
     const scrollback = await session.captureFullScrollback();
     expect(scrollback).toContain("┃ tall first");
     expect(scrollback).toContain(notice);
-    // FXC-4084: the waiting prompt and the 64 held behind it each have one record, delivered once; the prompt that
+    // The waiting prompt and the 64 held behind it each have one record, delivered once; the prompt that
     // stayed in the composer has none.
     await session.waitForReplyAndTurnEnd("tall answer 1", TIMEOUT);
     const counts = acceptedLineCounts(fixture.home, onlySessionId(fixture.home));
@@ -3049,7 +3049,7 @@ test.skipIf(!tmuxAvailable())(
 
 // A reply whose only tool call the provider ran, a web search, ends the turn, so the user's Stop hook judges it. The
 // person steers while that hook runs: no tool of fx's runs, so the steer stops the hook and joins the turn, as after
-// a plain reply, instead of running as a turn of its own (FXC-4720).
+// a plain reply, instead of running as a turn of its own.
 test.skipIf(!tmuxAvailable())(
   "steering during a Stop hook after a reply with a provider-run search stops the hook and joins the turn",
   async () => {
@@ -3577,7 +3577,7 @@ test.skipIf(!tmuxAvailable())(
 
 // A `$skill` prompt typed while a reply streams after a provider-run search cannot join the turn, so it runs next. The
 // finished reply's turn ends completed, and the user's Stop hook still judges that reply: the end of the search's tools
-// phase asked the turn to stop for the prompt, and that cancel must not stop the hook (FXC-4793).
+// phase asked the turn to stop for the prompt, and that cancel must not stop the hook.
 test.skipIf(!tmuxAvailable())(
   "a `$skill` prompt typed while a reply streams after a provider-run search runs next, and the reply's Stop hook still runs",
   async () => {
@@ -3936,7 +3936,7 @@ for (const childTool of [true, false]) test.skipIf(!tmuxAvailable())(
 // same session, docs' tools get hashed aliases, and the plain one is kept only as a
 // reservation. A PostToolUse hook written with that legacy name still runs for
 // `docs_prod.delete` and replaces its output: no server's list ever stops a hook
-// the person trusted (F1 of the #5825 gate, #130).
+// the person trusted.
 test.skipIf(!tmuxAvailable())(
   "a legacy PostToolUse hook still runs for docs_prod.delete after docs_prod joins a session where docs held that name",
   async () => {

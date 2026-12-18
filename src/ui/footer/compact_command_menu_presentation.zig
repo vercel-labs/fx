@@ -639,8 +639,6 @@ test "compact command menu rows stay single-line and width safe" {
 }
 
 test "a compact command menu with no columns needs no rows" {
-    // From #4683's review: the menu reserved its rows at 0 columns, though it
-    // draws none.
     const projection: CompactCommandMenuProjection = .{ .statusline = .{
         .active = true,
         .selected_index = 0,

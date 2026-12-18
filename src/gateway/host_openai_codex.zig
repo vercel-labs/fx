@@ -304,7 +304,7 @@ test "host Codex catalog sends the pinned client version through the host" {
     try std.testing.expectEqualStrings("gpt-6.1-sol", catalog.items[0].id);
 }
 
-test "FXC-4107: host Codex catalog gives back wiped every block of an answer that quotes a secret" {
+test "host Codex catalog gives back wiped every block of an answer that quotes a secret" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // The answer outgrows the 16 KiB read, and quotes the secret in a field
     // the catalog does not keep.

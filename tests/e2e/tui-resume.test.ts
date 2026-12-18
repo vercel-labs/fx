@@ -198,12 +198,12 @@ function signal(): { fired: Promise<void>; fire: () => void } {
   return { fired, fire };
 }
 
-// From #5696's deep review (FXC-4037): the last pattern took only escapes
-// whose final byte is from `@` to `_`, so ESC 7, ESC 8, ESC =, ESC >, ESC c,
-// and ESC ( B left a byte as text, joined to the word after it.
+// A last pattern that took only escapes whose final byte is from `@` to `_`
+// would leave a byte of ESC 7, ESC 8, ESC =, ESC >, ESC c, and ESC ( B as
+// text, joined to the word after it.
 test("withoutEscapes leaves no byte of an escape as text", () => {
   // ESC 0 and ESC ~ are the first and last final bytes, and ESC $ ( B has
-  // two intermediates (FXC-4133).
+  // two intermediates.
   const escapes = ["\x1b7", "\x1b8", "\x1b=", "\x1b>", "\x1bc", "\x1b(B", "\x1bM", "\x1b0", "\x1b~", "\x1b$(B", "\x1b[1m", "\x1b[?2026h", "\x1b]8;;https://fx.sh\x1b\\", "\x1b]0;title\x07"];
   for (const escape of escapes) expect(withoutEscapes(`pa01${escape}pa02`), JSON.stringify(escape)).toBe("pa01pa02");
 });
@@ -220,8 +220,7 @@ function tapesShowed(tapes: readonly string[], texts: readonly string[], framesR
       const screen = grid.join("\n");
       for (const text of texts) if (screen.includes(text)) seen.add(text);
     }
-    // fx's writes, joined, so a text that two writes split reads whole
-    // (FXC-4165).
+    // fx's writes, joined, so a text that two writes split reads whole.
     const joined = joinStdout(readTapeFrames(tape, { ignoreTruncatedTail: true }));
     const written = withoutEscapes(Buffer.from(joined.text, "binary").toString("utf8"));
     for (const text of texts) if (written.includes(text)) seen.add(text);
@@ -229,9 +228,6 @@ function tapesShowed(tapes: readonly string[], texts: readonly string[], framesR
   return texts.filter((text) => seen.has(text));
 }
 
-// FXC-4165: tapesShowed read each write on its own, so a text that two
-// writes split and the second one erased at once showed on no grid and in no
-// write.
 test("tapesShowed finds a text that two writes split and the second one erased", () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-tapes-showed-joined-"));
   try {
@@ -677,8 +673,6 @@ async function waitForSessionPickerClosed(session: TmuxSession): Promise<string>
   );
 }
 
-// FXC-4324: this reader left all but the ESC of an escape it did not read
-// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
 test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
   expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
 });
@@ -1490,7 +1484,7 @@ async function expectAltExitToPreserveNormalViewport(tapePath: string, after = -
   const leaveAlternate = Buffer.from("\x1b[?1049l");
   const synchronizedEnd = Buffer.from("\x1b[?2026l");
   // fx's writes, joined, without the tape's frame headers between them, so a
-  // marker that two writes split reads whole (FXC-4005).
+  // marker that two writes split reads whole.
   const tape = await writtenBytesHolding(tapePath, "leave of the alternate screen and the frame after it", (bytes) => {
     const leave = bytes.lastIndexOf(leaveAlternate);
     return leave > Math.max(after, bytes.lastIndexOf(enterAlternate)) &&
@@ -1507,8 +1501,6 @@ async function expectAltExitToPreserveNormalViewport(tapePath: string, after = -
   expect(firstNormalFrame.includes(Buffer.from("\x1b[1;1H\x1b[2K"))).toBe(false);
 }
 
-// FXC-4005: the check searched the tape file itself, so a marker that two
-// writes split had a frame header in its middle and was not found.
 test("the normal viewport check after the alternate screen reads markers that two writes split", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-joined-"));
   try {
@@ -1528,7 +1520,7 @@ test("the normal viewport check after the alternate screen reads markers that tw
   }
 });
 
-// FXC-4134: both live callers check the tape while fx still runs, and fx
+// Both live callers check the tape while fx still runs, and fx
 // writes a frame's header and its payload in two writes
 // (`src/core/workspace/record_tape.zig`), so the check can find the last
 // frame cut short. It waits until the frame is whole, and then still sees a
@@ -1579,9 +1571,9 @@ async function checkEachCutBeforeTheRestArrives(
   }
 }
 
-// FXC-4225: a check that settled before its 1 ms timer fired left the timer
-// to write into a dir that the test had already removed, and the ENOENT
-// failed whichever test ran next.
+// A check that settles before its 1 ms timer fires must leave no timer to
+// write into a dir that the test has already removed, or the ENOENT fails
+// whichever test runs next.
 test("the half-written frame check leaves no late write once a check settles early", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-alt-exit-settled-early-"));
   try {
@@ -4114,7 +4106,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText(questionMarker, TIMEOUT);
 
       // fx records a write after the terminal takes it, so the screen can
-      // show the question before the tape holds it (FXC-4202).
+      // show the question before the tape holds it.
       const tape = await writtenBytesHolding(tapePath, "the question", (bytes) =>
         bytes.includes(questionMarker), TIMEOUT);
       const questionOffset = tape.lastIndexOf(Buffer.from(questionMarker));
@@ -19444,7 +19436,7 @@ async function waitForDollarPromptList(terminal: TmuxSession): Promise<string> {
   return terminal.waitForPane((pane) => composerText(pane) === "run $s1" && pane.includes(RESTORE_SKILL), TIMEOUT);
 }
 
-// #5384: each prompt fx puts back in the composer shows the `$` list of its
+// Each prompt fx puts back in the composer shows the `$` list of its
 // `$` word, as the same text typed does.
 test.skipIf(!tmuxAvailable())("a failed prompt that ends in a $ word comes back with that word's list", async () => {
   await withSavedDollarPrompt((id) => ["--resume", id], async (terminal, failedRequests) => {
@@ -19661,7 +19653,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
-// From #6818's deep review (FXC-5038): an exit while a request waits to be
+// An exit while a request waits to be
 // sent again leaves the turn for the next launch, so its start capture runs on
 // (D98). Once the request ended, as when the person cancels the
 // out-of-credits card, the turn will not resume, so an exit during its end
@@ -19722,7 +19714,7 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 2,
 );
 
-// From #6818's deep review (FXC-5038): a resumed turn's prompt goes last in
+// A resumed turn's prompt goes last in
 // the launch's Up recall, but a prompt with no words, such as an image that
 // `fx ask` sent with only spaces, adds no blank line there, so one Up brings
 // back the prompt before it.

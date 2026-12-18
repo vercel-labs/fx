@@ -929,7 +929,7 @@ test "a subagent's tool calls are decided against its admission, whichever engin
     );
 }
 
-test "FXC-2119: resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
+test "resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
     const alloc = std.testing.allocator;
     const Host = struct {
         var current_rules: []types.PermissionRule = &.{};

@@ -1521,8 +1521,6 @@ test "buildHintLine fits styled auto mode by visible width" {
 }
 
 test "the hint line cuts a workspace name without the marks of the character it leaves out" {
-    // From #4651's deep review: the cut workspace name started with the
-    // accent of the character it left out, which joined the "…" before it.
     var buf: [256]u8 = undefined;
     const line = buildHintLine(false, true, "m", .ask, false, .auto, false, .{ .workspace_label = "\u{6f22}\u{0301}Z" }, 12, &buf);
     try std.testing.expectEqualStrings("ask · m · …Z", line);

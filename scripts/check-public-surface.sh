@@ -69,6 +69,16 @@ if [[ -n "$personal_project_slugs" ]]; then
   exit 1
 fi
 
+# Which ticket, pull request, or review led to a line is history: it goes in
+# the commit and the pull request, not in a comment or a test name (R4.9,
+# R6.4). Only the code folders are scanned, because ci/arch-v2/ names its
+# check files by ticket.
+history_notes="$(clean_git . grep -n -E "(^|[^A-Za-z0-9_])FXC-[0-9]+|[Dd]eep[ -]review|[Ss]hip gate|#[0-9]{3,}'s|vercel-labs/fx/[0-9]+" -- src tests scripts benchmarks sdk build.zig build_test_env.zig build_cold_blobs.zig ':(exclude)scripts/check-public-surface.sh' ':(exclude)sdk/AGENTS.md' || true)"
+if [[ -n "$history_notes" ]]; then
+  printf 'Tracked ticket IDs or review notes found; keep that history in the commit and the pull request:\n%s\n' "$history_notes" | report
+  exit 1
+fi
+
 capture='tests/e2e/fixtures/fx-render-bug-20260510-075848.tar.gz'
 archive_listing="$(tar -tzvf "$capture")"
 unexpected_owners="$(grep -Ev '[[:space:]]root([/]|[[:space:]]+)root[[:space:]]' <<<"$archive_listing" || true)"

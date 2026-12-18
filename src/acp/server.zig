@@ -7177,7 +7177,7 @@ test "ACP initialize request validation requires a uint16 protocol version" {
     }
 }
 
-test "FXC-2206: ACP initialize params return OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+test "ACP initialize params return OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
     var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
     try std.testing.expectError(
         error.OutOfMemory,

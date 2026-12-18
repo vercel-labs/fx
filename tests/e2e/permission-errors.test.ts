@@ -167,7 +167,7 @@ async function runTtyPromptPermissionsCase(
 
 describe("generic permission typed errors", () => {
   test(
-    "a deny rule keyed by the tool name shell refuses a shell call by name and through toolbox (FXC-2496)",
+    "a deny rule keyed by the tool name shell refuses a shell call by name and through toolbox",
     async () => {
       const root = createIsolatedRoot("fx-permission-tool-name-deny-");
       const direct = join(root.workspace, "direct-marker.txt");
@@ -497,7 +497,7 @@ describe("generic permission typed errors", () => {
     TIMEOUT,
   );
 
-  describe("FXC-2262: subagent shell run, interact, and stop obey mixed terminal and bash rules in ask and auto modes", () => {
+  describe("subagent shell run, interact, and stop obey mixed terminal and bash rules in ask and auto modes", () => {
     function toolResultText(body: string, callId: string): string | null {
       const parsed = JSON.parse(body) as {
         prompt?: Array<{ content?: unknown }>;

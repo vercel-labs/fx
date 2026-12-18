@@ -3991,7 +3991,7 @@ test "a GPT-6 compaction during the lower-effort resend after a cut reply names 
     try expectCompactionNamesAnchor(&gateway, &hooks, 1, "high");
     // The compacted part goes as the agent's requests sent it, update included.
     try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"xhigh\"");
-    // The block leads the resend, and the resend itself keeps its lowered effort and sends no update (FXC-1415).
+    // The block leads the resend, and the resend itself keeps its lowered effort and sends no update.
     try expectBodyContains(&gateway, 2, "cmp_1");
     try expectBodyNotContains(&gateway, 2, "\"reasoning\":\"high\"");
     try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
@@ -6494,7 +6494,7 @@ test "steering that comes after a reply the step kept starts the next step" {
     try std.testing.expectEqual(@as(usize, 2), steps.highest);
 }
 
-test "FXC-4690: steering that comes after a reply the last allowed step kept stays queued for the next turn" {
+test "steering that comes after a reply the last allowed step kept stays queued for the next turn" {
     const alloc = std.testing.allocator;
     const steering = [_][]const u8{"STEER_AFTER_REPLY"};
     const completions = [_]FakeCompletion{
@@ -7141,7 +7141,7 @@ const CancelInPulseAfter = struct {
     }
 };
 
-test "FXC-4467: a cancel only the pulse reads, after a resumed turn checks its images, ends the turn at its next check" {
+test "a cancel only the pulse reads, after a resumed turn checks its images, ends the turn at its next check" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" }};
     for ([_]CancelInPulseAfter.Wait{ .image_check, .prompt_image_save, .runtime_context }) |after| {
@@ -11583,8 +11583,8 @@ test "a provider-run search row ends when its result streams in, before the answ
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
     // Rows after a live row stay out of terminal history, so the answer
-    // after the search reaches scrollback only once the search row ends
-    // (FXC-3544). The reply's end does not end the row a second time.
+    // after the search reaches scrollback only once the search row ends.
+    // The reply's end does not end the row a second time.
     var finished: usize = 0;
     var first_finished: ?usize = null;
     var answer: ?usize = null;

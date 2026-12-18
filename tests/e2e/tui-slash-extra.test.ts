@@ -1710,7 +1710,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         expect(Number(failure[2])).toBe(replyBytes);
         expect(Number(failure[1])).toBeLessThan(replyBytes);
 
-        // The notice follows the failure by about 2 s (FXC-2215), so it waits on its own timeout.
+        // The notice follows the failure by about 2 s, so it waits on its own timeout.
         await session.waitForText("Failed to copy to clipboard.", 15_000);
         const helperPid = Number(readFileSync(helperPidPath, "utf8").trim());
         expect(processIsGone(helperPid)).toBe(true);

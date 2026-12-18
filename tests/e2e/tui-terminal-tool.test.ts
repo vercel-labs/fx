@@ -571,7 +571,7 @@ test.skipIf(!tmuxAvailable())(
     const pidTempPath = `${pidPath}.$$.tmp`;
     // The wait for the command's start ends well inside the test's own
     // limit, so a start that never comes fails here, with the folder's
-    // files, instead of at the test's limit (FXC-4347). The gateway's reply
+    // files, instead of at the test's limit. The gateway's reply
     // and the test both wait on this one wait.
     const startWaitMs = 20_000;
     const stubbornStarted = waitForPath(pidPath, startWaitMs);

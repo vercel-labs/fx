@@ -3791,7 +3791,7 @@ test "a built-in remote run with no config is admitted, and a refused setup star
     }
 }
 
-test "FXC-2113: a shell placement refusal gives the plain provider reason as display text" {
+test "a shell placement refusal gives the plain provider reason as display text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
@@ -3830,7 +3830,7 @@ test "FXC-2113: a shell placement refusal gives the plain provider reason as dis
     try std.testing.expectEqualStrings(tool_admission.refusal_prefix ++ "the sandbox provider cannot be used: fx-test \"reason", plain);
 }
 
-test "FXC-2621: a settings read refusal fills the display sink with the plain settings path" {
+test "a settings read refusal fills the display sink with the plain settings path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home_name = "bad\x1b[31m\x07\n\"home";
@@ -3866,7 +3866,7 @@ test "FXC-2621: a settings read refusal fills the display sink with the plain se
     try std.testing.expect(std.mem.findScalar(u8, plain, '\n') == null);
 }
 
-test "FXC-2621: an ensureRemote refusal fills the display sink with the plain workspace folder" {
+test "an ensureRemote refusal fills the display sink with the plain workspace folder" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
@@ -6910,7 +6910,7 @@ test "a stop failure counts as busy only for a retryable capacity refusal" {
     try std.testing.expect(!(try stopFailure(alloc, success, &code_buffer)).busy);
 }
 
-test "FXC-2254: stopFailure returns OutOfMemory instead of none on parse OOM" {
+test "stopFailure returns OutOfMemory instead of none on parse OOM" {
     const alloc = testing_allocator.no_resize;
     const body = try alloc.dupe(u8, "{\"error\":{\"code\":\"TerminalCapacityExceeded\",\"retryable\":true}}");
     const result: tool_dispatch.ToolResult = .{ .failure = body };

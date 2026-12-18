@@ -382,7 +382,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
     try std.testing.expect(Host.stored_ultrafast);
     Host.status = 0;
     // The environment's Ultrafast applies to the run, and no save keeps it,
-    // a compaction's neither (FXC-3397).
+    // a compaction's neither.
     active.turn_settings.ultrafast_mode = false;
     active.run_sources.ultrafast_mode = .env;
     try commitWasmSession(&active);
@@ -1270,7 +1270,7 @@ fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8
 ///
 /// A child that waits on an approval is stopped, as the reload always did,
 /// since in ACP an approval reaches no client and the wait would last until
-/// the child's turn ends (#1722 changes that). Its work ends interrupted and
+/// the child's turn ends. Its work ends interrupted and
 /// owes its report. The other children go on.
 ///
 /// What the reload may not do to a working child is destroy the MCP host its
@@ -5036,8 +5036,8 @@ test "eb03: formatPendingInputsNotice formats singular and plural notices with p
     );
 }
 
-// From #6151's review (FXC-4417): the replay sends the notice as an agent
-// message, which loses its escapes as the live one does; the prompts lose
+// The replay sends the notice as an agent message, which loses its escapes
+// as the live one does; the prompts lose
 // theirs first, so a link one of them opens never takes fx's line breaks or
 // the prompt after it.
 test "the not-delivered notice keeps each prompt's escapes to that prompt" {
@@ -5052,8 +5052,6 @@ test "the not-delivered notice keeps each prompt's escapes to that prompt" {
     );
 }
 
-// #6151's review (FXC-4417): replayed results that lose their escapes had no
-// test of `planToolCallFrame` itself.
 test "a replayed tool result loses its escapes, a failure's and a shell's too" {
     const alloc = std.testing.allocator;
     var identities: tool_call_identities.Record = .{};
@@ -5584,7 +5582,7 @@ test "ACP writeAvailableCommandsArray advertises native commands only outside mi
     try std.testing.expectEqualStrings("[]", minimal_out.writer.buffered());
 }
 
-test "FXC-2427: an MCP identity lookup that runs out of memory fails the session replay" {
+test "an MCP identity lookup that runs out of memory fails the session replay" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -5639,7 +5637,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
         }
     }
 
-    // FXC-2586: without a live catalog the replay reads the recorded
+    // Without a live catalog the replay reads the recorded
     // identity, and its out-of-memory errors fail the replay too.
     fail_index = 0;
     while (true) : (fail_index += 1) {
@@ -5658,7 +5656,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
     }
 }
 
-test "FXC-2586: session replay uses the live MCP identity over the recorded one, and the recorded one without a live catalog" {
+test "session replay uses the live MCP identity over the recorded one, and the recorded one without a live catalog" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -5701,7 +5699,7 @@ test "FXC-2586: session replay uses the live MCP identity over the recorded one,
     try std.testing.expectEqualStrings("Recorded title", recorded.title);
 }
 
-test "FXC-2245: ACP history replay uses display_output when present and falls back to output" {
+test "ACP history replay uses display_output when present and falls back to output" {
     const new_output = "Path not found: nowhere&quot;dir";
     const old_output = "Path not found: old&quot;dir";
     const alloc = std.testing.allocator;

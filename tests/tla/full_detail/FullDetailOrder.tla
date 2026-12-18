@@ -36,14 +36,14 @@
 \*                    out of every write but the commit
 \*   SplitFailures    FALSE: a replay puts failed attempts after the text
 \*   FailedTextAbove  a replay puts a failed attempt that showed the text
-\*                    above it (#3571)
+\*                    above it
 \*   RowsAfterCancel  the live view shows a failed attempt's waiting line
-\*                    under the turn's Cancelled line (#3571)
+\*                    under the turn's Cancelled line
 \*   TailOnly         only a line that comes right after the turn's
 \*                    Cancelled line goes above it, so a command's notice
 \*                    between them leaves the line under the turn's end
 \*   NoticeAboveEnd   a command's notice that comes right after the turn's
-\*                    Cancelled line goes above it too (#3631)
+\*                    Cancelled line goes above it too
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Steps, MaxFails, PinTop, RecordsSaved, SplitFailures, FailedTextAbove, RowsAfterCancel, TailOnly, NoticeAboveEnd

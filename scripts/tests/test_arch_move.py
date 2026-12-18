@@ -31,7 +31,7 @@ REAL_FILES = ("scripts/detect-ci-need.sh", "scripts/detect-session-compat-need.s
 # Small detectors in the shape of the real ones: first-match case arms in
 # two blocks, an arm whose patterns span two lines, and clean-git.sh sourced
 # from beside them. The tests use these, not the real files, so a later
-# change to the real detectors never fails the FXC-3911 check.
+# change to the real detectors never fails these tests.
 FIXTURE_DETECTORS = {
     "scripts/clean-git.sh": 'clean_git() {\n  local root=$1\n  shift\n  git -C "$root" "$@"\n}\n',
     "scripts/detect-ci-need.sh": """#!/usr/bin/env bash
@@ -731,7 +731,7 @@ def padded(n: int, *lines: str) -> str:
 
 class MoveRuleTakesRealMovesTest(unittest.TestCase):
     """The arch-v2 move rule (ci/arch-v2/pr_rules.py) takes exactly what this
-    script writes (FXC-5016): for a folder named in the map, for each file of
+    script writes: for a folder named in the map, for each file of
     that folder named instead, and for files whose unit test group follows
     them or stays."""
 
@@ -760,7 +760,7 @@ class MoveRuleTakesRealMovesTest(unittest.TestCase):
 
     def test_an_arm_line_with_trailing_spaces_passes(self) -> None:
         # The script adds the new paths before the arm's `)` and keeps the
-        # spaces after it (FXC-5147).
+        # spaces after it.
         for after in ("  ", "\t"):
             with self.subTest(after=after):
                 detector = FIXTURE_DETECTORS["scripts/detect-ci-need.sh"].replace("    src/acp/*)\n", f"    src/acp/*){after}\n")

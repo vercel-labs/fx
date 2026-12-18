@@ -65,7 +65,7 @@ pub const KnownWait = enum {
     /// N906: turning the subagent host off joins its slot threads.
     subagent_slots_join,
     /// N906: a close stops the commands, awaits their stops, and joins their
-    /// threads (`stopAllAndJoin`). Bounded since #5433.
+    /// threads (`stopAllAndJoin`). Bounded.
     command_threads_stop,
     /// N963, macOS only: a sound cue starts `afplay`.
     sound_cue_spawn,

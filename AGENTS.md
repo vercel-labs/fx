@@ -106,6 +106,7 @@ Use a distinctive test name in the filter and confirm the intended tests ran. Pr
 
 * Format changed Zig files with `zig fmt`. Use `camelCase` for functions, `snake_case` for variables, fields, and files, and `PascalCase` for types. Use `pub` only for declarations used outside the file.
 * Write `fx` except in exact identifiers. Use kebab-case for CLI flags. No emoji in code, output, or docs. Don't use double hyphens as punctuation in prose.
+* Comments and test names say what the code does and why. Leave out ticket IDs, pull request numbers, review stages, and people's names: that history goes in the commit and the PR (R4.9, R6.4). `scripts/check-public-surface.sh` checks this.
 * Treat any fixture, screenshot, trace, or example you plan to share as public. Use synthetic data and paths such as `/Users/example/`. Never include personal paths, credentials, team IDs, internal slugs, or private conversations (R4.8, R4.9). Don't commit generated state from `.fx/`, `.zig-cache/`, or `zig-out/`.
 
 ## Architecture

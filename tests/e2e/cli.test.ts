@@ -1047,7 +1047,7 @@ describe("cli: closed terminal", () => {
   // How long the helper waits for fx to exit once it closed fx's terminal,
   // before it kills fx. fx exits within milliseconds of a hang-up, so only fx
   // that never ends reaches this, not a runner that stalls fx for a few
-  // seconds, as the old 2 s could (FXC-3792). It is what is left of the test's
+  // seconds, as a 2 s bound could. It is what is left of the test's
   // 15 s TIMEOUT after NEEDLE_BOUND_S, less 2 s to start and clean up, so a
   // real hang fails here with fx killed and its wait printed.
   const CHILD_EXIT_BOUND_S = 5;
@@ -1609,7 +1609,7 @@ describe("cli: closed terminal", () => {
             argv,
             cwd: home,
             needle: "input hidden",
-            // macOS gives the pty a controlling terminal, as a real window does, so the Keychain prompt stays on it; FXC-451 tracks the hang-up without SIGHUP.
+            // macOS gives the pty a controlling terminal, as a real window does, so the Keychain prompt stays on it; a hang-up without SIGHUP is a known gap.
             controllingTerminal: process.platform === "darwin",
             env: {
               HOME: home,
@@ -1709,7 +1709,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "FXC-2465: fx login codex with the terminal closed while it waits for browser authorization exits 129 with empty stderr",
+    "fx login codex with the terminal closed while it waits for browser authorization exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
       const issuer = Bun.serve({
@@ -2914,9 +2914,9 @@ describe("cli: closed terminal", () => {
   test.skipIf(!Bun.which("python3"))(
     "fx provider codex whose terminal closes just before its model list returns exits 129 quietly",
     async () => {
-      // The gate of #4566: the watch polls stdout every 50 ms, so a list that
-      // returned in that window after the hang-up printed an activation error
-      // and exited 1. The list here returns the moment the terminal is closed.
+      // The watch polls stdout every 50 ms, so a list that returns in that
+      // window after the hang-up must not print an activation error and exit
+      // 1. The list here returns the moment the terminal is closed.
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-pty-list-race-")));
       const asked = settleable();
       const held = settleable();
@@ -4305,7 +4305,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "FXC-2532: fx login vercel with the terminal closed while it waits for authentication exits 129 with empty stderr",
+    "fx login vercel with the terminal closed while it waits for authentication exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
       const issuer = startFakeIssuer({ pendingDeviceSignIn: true });
@@ -4447,7 +4447,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "FXC-2532: fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
+    "fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
       const google = Bun.serve({
@@ -4488,7 +4488,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "FXC-2532: fx login grok with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
+    "fx login grok with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
       const grokIssuer = Bun.serve({
@@ -4680,7 +4680,7 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
-  // FXC-4585: a terminal whose paste mode is on sends a pasted code between
+  // A terminal whose paste mode is on sends a pasted code between
   // its markers; fx reads the code without them.
   test(
     "fx login grok signs in with a pasted code that came between paste markers",
@@ -13877,7 +13877,7 @@ describe("cli: ask success", () => {
             FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           },
         });
-        // The notice restarts fx ask's area at the screen's top (FXC-3850),
+        // The notice restarts fx ask's area at the screen's top,
         // which moves the notice into the scrollback.
         await session.waitForScrollbackText("(available: low, medium, high)", 30_000);
         const lines = (await session.captureFullScrollback()).split("\n").map((line) => line.trimEnd());
@@ -17740,17 +17740,17 @@ describe("cli: ask stream events", () => {
       // A key that mixes a literal %4a and a JSON \u escape (/178).
       const mixedKey = (value: string) => `{"%4a\\u0070i_key": "${value}"}`;
       const mixedCommand = `printf '%s\\n' '${mixedKey(opaque[32])}'`;
-      // A cookie header whose display mask would erase the word api_key, and a key whose literal backslashes sit beside a real escape (deep review of #6269, B1 and B2).
+      // A cookie header whose display mask would erase the word api_key, and a key whose literal backslashes sit beside a real escape.
       writeFileSync(join(workspace, "hostile.txt"), `head: ok\nCookie: "sid=1; api_key: "${opaque[36]}"\n{"\\\\u004api\\u005fkey": "${opaque[37]}"}\n`, "utf8");
       writeFileSync(join(workspace, "secret.toml"), `client_secret = """part-one"\\n${opaque[17]}"""\nowner = "demo"\n`, "utf8");
-      // A JSON escape and a URL escape in either order, an escape with a non-hex digit in it, and JSON inside a JSON string whose outer writer spells a byte with an escape of its own (deep review of #6302).
+      // A JSON escape and a URL escape in either order, an escape with a non-hex digit in it, and JSON inside a JSON string whose outer writer spells a byte with an escape of its own.
       const reverseKey = (value: string) => `x: \\\\u004a%70i_key: ${value}`;
       const bothKey = (value: string) => `\\u0061pi%5Fkey=${value}`;
       const plusKey = (value: string) => `{"\\u+04a\\u0070i_key": "${value}"}`;
       const underKey = (value: string) => `{"\\u0_4a\\u0070i_key": "${value}"}`;
       const outerKey = (value: string) => `{"output_delta":"{\\"\\\\\\\\u004a\\\\u0070\\u0069_key\\": \\"${value}\\"}"}`;
       writeFileSync(join(workspace, "outer.json"), `head: ok\n${outerKey(opaque[43])}\n`, "utf8");
-      // An escape that the decode before it writes, as a real JSON or URL decoder reads it; JSON nested three levels deep that a command prints, in its shell call's result; and a value before a doubled backslash on a nested key's line (deep review of #6470).
+      // An escape that the decode before it writes, as a real JSON or URL decoder reads it; JSON nested three levels deep that a command prints, in its shell call's result; and a value before a doubled backslash on a nested key's line.
       const synUKey = (value: string) => String.raw`{"o":"{\"\\\u00750061pi_key\":\"${value}\"}"}`;
       const synBsKey = (value: string) => String.raw`{"o":"{\"\u005cu0061pi_key\":\"${value}\"}"}`;
       const synHexKey = (value: string) => String.raw`{"o":"{\"\\u00\u00361pi_key\":\"${value}\"}"}`;
@@ -19436,7 +19436,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
   const COPY_QUESTION = "Copy this repository";
 
   // CSI, OSC, then every other ECMA-35 escape, such as ESC 7 or ESC ( B,
-  // so no byte of one is left as text (FXC-4133).
+  // so no byte of one is left as text.
   function plainText(text: string): string {
     return text
       .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "")

@@ -1585,7 +1585,7 @@ test "a resumed turn asks its open question as the question tool itself, and a c
     var results = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "toolbox", null)};
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
 
-    // FXC-4370: a cancel only the one-thread host's pulse has read counts too.
+    // A cancel only the one-thread host's pulse has read counts too.
     const CancellingPulse = struct {
         fn run(raw: *anyopaque) anyerror!void {
             const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
@@ -1634,7 +1634,7 @@ test "a resumed turn asks its open question as the question tool itself, and a c
     }
 }
 
-test "FXC-4467: a cancel only the pulse reads after a stopped question ends asks no next question and keeps no error as the answer" {
+test "a cancel only the pulse reads after a stopped question ends asks no next question and keeps no error as the answer" {
     const support = @import("tests/support.zig");
     // A host whose question tool ends, answered or with error.Cancelled,
     // before its pulse reads the cancel, as the libfx web host's can.
@@ -4596,7 +4596,7 @@ test "a prepared call of a tool fx does not know names it as visible text" {
     try std.testing.expectEqual(@as(?[]const u8, null), passed.display_output);
 }
 
-test "FXC-2576: a prepared terminal keeps its plain display text beside the model text" {
+test "a prepared terminal keeps its plain display text beside the model text" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7910,8 +7910,8 @@ fn sentHistory(job: QueuedPrompt) []const HistoryTurn {
 /// The options of the compaction request made from a step's own `options`.
 /// On a model that takes effort changes as messages, it names the session's
 /// first effort, the one a provider block saves as `reasoning_anchor`, even
-/// when the step names another: a lower-effort resend after a cut reply
-/// (FXC-1415), or a resend without the updates a fallback refused (D106).
+/// when the step names another: a lower-effort resend after a cut reply,
+/// or a resend without the updates a fallback refused (D106).
 /// After such a refusal it sends no updates, as the compaction's own resend
 /// does (`text_completion.zig` compactWithProvider).
 fn compactionRequestOptions(
@@ -8166,7 +8166,7 @@ fn needsUserFailureKind(
 
 /// Whether the request uses an fx login on AI Gateway. Only such a login
 /// retries a 401 that follows a refresh that worked, since the refresh proved
-/// the login good and the refusal is the gateway's (vercel-labs/fx#1858), and
+/// the login good and the refusal is the gateway's, and
 /// only its sign-in wait shows the provider's reason, which the gateway
 /// builtin masks. A ChatGPT or Grok subscription signs in again as before.
 fn gatewayLogin(credential_source: ?types.CredentialSource) bool {
@@ -9205,7 +9205,7 @@ const ProviderEventContext = struct {
 /// A call the provider ran streamed its final result, so its row ends now,
 /// as it would when the reply ends. Until a row ends, the rows after it stay
 /// out of terminal history, and the reply often streams its whole answer
-/// after its searches (FXC-3544). The step's end skips a row ended here.
+/// after its searches. The step's end skips a row ended here.
 fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     const stream = ctx.stream;
     const visible = stream.provisional_statuses.visibleId(call) != null;
@@ -10046,8 +10046,8 @@ fn appendPermissionFeedbackAfterToolResult(
 }
 
 test "a feedback event that push_event refuses is freed once" {
-    // From #5275's deep review: push_event frees the event when it fails,
-    // and an errdefer here freed it again.
+    // push_event frees the event when it fails, so no errdefer here frees it
+    // again.
     const support = @import("tests/support.zig");
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
@@ -20190,7 +20190,7 @@ test "file mutation execution freshness gives true reasons for host tools and de
     );
 }
 
-test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with target_kind none" {
+test "resolveLiveToolAuthority resolves toolbox_lookup calls with target_kind none" {
     const builtin_tools = @import("../../../builtins/tools.zig");
     const support = @import("tests/support.zig");
     const alloc = std.testing.allocator;

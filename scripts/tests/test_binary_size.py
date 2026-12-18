@@ -466,7 +466,7 @@ def reads_contents(workflow: str) -> bool:
 
 class ActionStepTests(unittest.TestCase):
     def test_a_deeper_copy_of_the_step_line_is_not_the_step(self) -> None:
-        # The deep review of #5976: a workflow-depth `- name:` line, as in a
+        # A workflow-depth `- name:` line, as in a
         # block scalar, holds the composite step's line as a substring.
         doc = "    - name: Doc\n      run: |\n        - name: Smoke\n"
         step = "    - name: Smoke\n      run: fx --version\n"
@@ -573,7 +573,7 @@ class CompareStepShellTests(unittest.TestCase):
 
 class NoShellTests(unittest.TestCase):
     def test_the_step_tests_fail_when_no_bash_is_found(self) -> None:
-        # The deep review of #6503: with no bash, the loops ran nothing and passed.
+        # With no bash, the loops would run nothing and pass.
         with unittest.mock.patch(f"{__name__}.bash_shells", return_value=[]):
             for name in (
                 "test_push_without_extra_arguments_runs_in_every_bash",
@@ -659,7 +659,7 @@ class BinarySizeWorkflowTests(unittest.TestCase):
 
     def test_a_pull_request_measures_against_the_merge_commits_first_parent(self) -> None:
         # The base the pull request recorded lags behind main once main moves,
-        # so its delta would include main's own changes (FXC-3916).
+        # so its delta would include main's own changes.
         self.assertNotIn("pull_request.base.sha", self.workflow)
         self.assertEqual([], re.findall(r"^      BASE_SHA:", self.compare, re.MULTILINE))
         step = workflow_step(self.compare, BASE_STEP)
@@ -804,10 +804,10 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         self.assertFalse(reads_contents(self.workflow.replace("  contents: read", "  contents: write")))
 
     def test_the_permissions_check_reads_only_the_workflows_whole_block(self) -> None:
-        # The deep review of #6247: the check read only `contents: read` as
-        # the first line right after a bare `permissions:` line, so a comment
-        # after the header failed it, and a block that YAML refuses, with the
-        # key twice or a second permissions: key, passed.
+        # The check reads the whole block, not only a `contents: read` line
+        # right after a bare `permissions:` line: a comment after the header
+        # passes, and a block that YAML refuses, with the key twice or a
+        # second permissions: key, fails.
         block = "permissions:\n  contents: read\n"
         self.assertIn(f"\n{block}", self.workflow)
         self.assertTrue(reads_contents(self.workflow.replace(block, "permissions: # least\n  actions: read\n  contents: read # only\n", 1)))
@@ -815,8 +815,8 @@ class BinarySizeWorkflowTests(unittest.TestCase):
             "permissions:\n  contents: read\n  contents: write\n",
             "permissions:\n  contents: read\npermissions: write-all\n",
             "permissions:#least\n  contents: read\n",
-            # The deep review of #6384: a block under a one-line value read
-            # as both, so `contents: read` counted, which YAML refuses.
+            # YAML refuses a block under a one-line value, so its
+            # `contents: read` does not count.
             "permissions: write-all\n  contents: read\n",
         ):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
@@ -1364,7 +1364,7 @@ def compare_command(root: pathlib.Path, *extra: str) -> list[str]:
 
 
 class CompareInputTests(unittest.TestCase):
-    """Outside input that the compare command reads (deep review of #6341)."""
+    """Outside input that the compare command reads."""
 
     def test_empty_status_or_path_is_refused_in_both_formats(self) -> None:
         for text in ("M\x00\x00", "\x00foo.txt\x00", "\tfoo.txt\n", "M\t\n", " \tfoo.txt\n"):
@@ -1434,7 +1434,7 @@ class CompareInputTests(unittest.TestCase):
 
 
 class ElfEdgeTests(unittest.TestCase):
-    """Malformed ELF files the attribution reads (deep review of #6341)."""
+    """Malformed ELF files the attribution reads."""
 
     SECTION_HEADER_BYTES = 64
 
@@ -1497,8 +1497,8 @@ ZIG_MODES = {
 
 
 class AttributionBuildTests(unittest.TestCase):
-    """The attribution's builds, with fake Zig executables (deep review of
-    #6341): one unstripped build per commit, each with its own Zig, and no
+    """The attribution's builds, with fake Zig executables: one unstripped
+    build per commit, each with its own Zig, and no
     worktree or temporary folder left on any failure."""
 
     def setUp(self) -> None:
@@ -1645,7 +1645,7 @@ def run_bash(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[st
 
 
 class WorkflowFollowUpTests(unittest.TestCase):
-    """The workflow and the report action (deep review of #6341)."""
+    """The workflow and the report action."""
 
     def setUp(self) -> None:
         self.workflow = WORKFLOW_PATH.read_text(encoding="utf-8")

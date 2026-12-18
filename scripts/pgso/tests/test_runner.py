@@ -163,9 +163,8 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual("original", installed[signal.SIGTERM])
 
     def test_a_signal_in_the_middle_of_the_guards_swap_back_leaves_nothing_swapped(self) -> None:
-        # The deep review of #4503 (follow-up 1): Ctrl-C right after the
-        # guard put SIGINT's handler back raised in the middle of the swap
-        # back, and SIGTERM stayed with the guard.
+        # Ctrl-C right after the guard puts SIGINT's handler back must not
+        # raise in the middle of the swap back and leave SIGTERM with the guard.
         originals = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
         self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in originals.items()])
         signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -225,7 +224,7 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertEqual("cancelled", json.loads((root / "off-main.json").read_text())["status"])
 
     def test_a_command_needs_a_time_limit_of_some_seconds(self) -> None:
-        # The deep review of #4503 (follow-up 2): NaN and infinity passed.
+        # NaN and infinity are refused too.
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp)
             for limit in (None, True, 0, -1, float("nan"), float("inf")):
@@ -233,8 +232,8 @@ class PgsoRunnerTests(unittest.TestCase):
                     run_checked(["true"], cwd=root, env={}, timeout_s=limit, log_path=root / "limit.json")
 
     def test_a_result_that_cannot_be_written_fails_the_command(self) -> None:
-        # The ship gate of #4559: a result that a stdout which does not block
-        # never took ended the command with exit 0 and no result.
+        # A result that a stdout which does not block never takes must not end
+        # the command with exit 0 and no result.
         from scripts.pgso import corpus, distributed
 
         read_end, write_end, _ = full_pipe()
@@ -254,9 +253,8 @@ class PgsoRunnerTests(unittest.TestCase):
                 self.assertIn("could not write the result to stdout", errors.getvalue())
 
     def test_a_listing_waits_for_room_on_a_stdout_that_does_not_block(self) -> None:
-        # The deep review of #4503 (follow-up 5): the pgso entry points wrote
-        # their results with print, which raises BlockingIOError on such a
-        # stream once it is full.
+        # The pgso entry points do not write their results with print, which
+        # raises BlockingIOError on such a stream once it is full.
         from scripts.pgso import corpus
 
         read_end, write_end, held = full_pipe()
@@ -341,11 +339,10 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertEqual([], errors)
 
     def test_after_a_heartbeat_that_takes_long_the_command_waits_a_whole_period(self) -> None:
-        # The deep review of #4595 (B1): a heartbeat that waited for room on
-        # a full stdout left the next one due at once, so each later wait was
-        # a look of none, the command's output was read one chunk a heartbeat,
-        # and it ran past its limit. A clock that moves only when the test
-        # moves it.
+        # A heartbeat that waits for room on a full stdout must not leave the
+        # next one due at once: each later wait would be a look of none, the
+        # command's output would be read one chunk a heartbeat, and it would
+        # run past its limit. A clock that moves only when the test moves it.
         period = runner.COMMAND_HEARTBEAT_SECONDS
         for heartbeat_seconds in (period * 0.99, period, period * 2.5):
             with self.subTest(heartbeat_seconds=heartbeat_seconds):
@@ -386,7 +383,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual([period, period / 2], waits)
 
     def test_a_stall_after_a_heartbeat_leaves_one_look_then_a_whole_period(self) -> None:
-        # The deep review of #4871 (follow-up 1): the script can be stopped,
+        # The script can be stopped,
         # such as by SIGSTOP, after a heartbeat set the next one and before
         # the loop reads the clock again. The next heartbeat is then already
         # due, and the wait for it is below zero, which `Child.wait` refuses.
@@ -406,7 +403,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual([period, period * 2.5, period * 3.5], heartbeats)
 
     def test_a_stall_before_the_first_wait_leaves_one_look_then_a_whole_period(self) -> None:
-        # The deep review of #4871 (follow-up 1): a stall between the
+        # A stall between the
         # command's start and the first wait leaves the first heartbeat due.
         period = runner.COMMAND_HEARTBEAT_SECONDS
         clock = SteppedClock(period * 1.5)
@@ -418,8 +415,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual([period * 1.5, period * 2.5], heartbeats)
 
     def test_a_heartbeat_that_runs_past_the_deadline_ends_the_wait_at_once(self) -> None:
-        # The deep review of #4871 (follow-up 1): no test let a heartbeat
-        # cross the deadline.
+        # A heartbeat crosses the deadline.
         period = runner.COMMAND_HEARTBEAT_SECONDS
         clock = SteppedClock(0.0)
         child = RecordedChild(clock, waits_until_end=None)
@@ -435,9 +431,9 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual([period], heartbeats)
 
     def test_a_command_that_writes_much_ends_in_time_while_heartbeats_wait_on_a_full_stdout(self) -> None:
-        # The deep review of #4595 (B1): with each heartbeat waiting
-        # SINK_WAIT_SECONDS on a full stdout, every wait after the first was a
-        # look that read one chunk, so a healthy command timed out.
+        # With each heartbeat waiting SINK_WAIT_SECONDS on a full stdout, every
+        # wait after the first would be a look that reads one chunk, and a
+        # healthy command would time out.
         read_end, write_end, _ = full_pipe()
         self.addCleanup(os.close, read_end)
         sink = open(write_end, "w", encoding="utf-8", closefd=True)
@@ -489,8 +485,8 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertIn("heartbeat.json", output)
 
     def test_progress_lines_show_the_command_and_its_log_path_escaped(self) -> None:
-        # The gate of #4661: the command and the log path, which can come from
-        # TMPDIR, reached the progress lines raw.
+        # The command and the log path, which can come from TMPDIR, reach the
+        # progress lines escaped.
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp) / "logs\x1b]0;t\x07"
             root.mkdir()
@@ -517,8 +513,8 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual("[pgso] error: first\n     | \tsecond \\x1b already escaped \\x1b[2J\n", stdout.getvalue())
 
     def test_a_line_break_in_a_progress_message_cannot_start_a_progress_entry(self) -> None:
-        # The gate of #4687: a line feed in outside text started a new line
-        # that could read as the pipeline's own "[pgso]" entry.
+        # A line feed in outside text must not start a new line that could
+        # read as the pipeline's own "[pgso]" entry.
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
             runner.emit_progress("command started: /tmp/a\n[pgso] command passed in 0.001s: fake")
@@ -527,9 +523,9 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual(1, sum(line.startswith("[pgso]") for line in lines))
 
     def test_a_line_break_in_a_progress_message_cannot_start_a_workflow_command(self) -> None:
-        # The deep review of #4698: GitHub Actions strips the white space at
-        # the start of a line before it looks for "::command::", so a gutter
-        # of spaces alone let "\n::error::" in outside text start one.
+        # GitHub Actions strips the white space at the start of a line before
+        # it looks for "::command::", so a gutter of spaces alone would let
+        # "\n::error::" in outside text start one.
         for command in ("::error::injected", "::warning::x", "::add-mask::x", "::stop-commands::t", "\t::error::x"):
             with self.subTest(command=command):
                 stdout = io.StringIO()
@@ -541,7 +537,7 @@ class PgsoRunnerTests(unittest.TestCase):
 
     def test_a_progress_entry_goes_to_the_sink_its_caller_names(self) -> None:
         # corpus.py's retry line goes to stderr through emit_progress, with
-        # the same prefix and gutter (the deep review of #4698).
+        # the same prefix and gutter.
         stdout = io.StringIO()
         stderr = io.StringIO()
         with contextlib.redirect_stdout(stdout):
@@ -550,7 +546,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual("[pgso] retrying: a\n     | b\\x1b\n", stderr.getvalue())
 
     def test_outside_text_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The deep review of #4730: the runner also reads "##[command]"
+        # The runner also reads "##[command]"
         # anywhere in a line, so the gutter cannot stop it.
         for text in ("##[add-mask]x", "mid ##[error title=forged]x", "a\n##[warning]b", "###[set-output name=a]b", "#\t#[error]x"):
             with self.subTest(text=text):
@@ -566,7 +562,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual("plain # [x] #x [y]", runner.display_line("plain # [x] #x [y]"))
 
     def test_a_json_result_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The #4753 gate: the unit-tests summary keeps a child's error, and
+        # The unit-tests summary keeps a child's error, and
         # json.dumps leaves "##[" as it is.
         value = {"error": "fx-test ended early ##[add-mask]x", "list": ["###[error]y"]}
         for options in ({"indent": 2, "sort_keys": True}, {"separators": (",", ":"), "sort_keys": True}):
@@ -578,7 +574,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual(json.dumps({"a": [1, "b"]}) + "\n", runner.json_result({"a": [1, "b"]}))
 
     def test_the_unit_tests_summary_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The #4753 gate: `python3 -m scripts.pgso unit-tests` prints its
+        # `python3 -m scripts.pgso unit-tests` prints its
         # summary, which keeps the first run's error, as JSON on stdout.
         import argparse
 
@@ -599,7 +595,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual(summary, json.loads(stdout.getvalue()))
 
     def test_a_line_break_in_a_command_or_log_path_stays_behind_the_gutter(self) -> None:
-        # The deep review of #4698: run_checked's own lines, with a line feed
+        # run_checked's own lines, with a line feed
         # in the command and in the log path.
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp) / "logs\n[pgso] fake"
@@ -778,9 +774,9 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertEqual(-signal.SIGTERM, log["returncode"])
 
     def test_output_reaches_a_stdout_that_does_not_block_once_it_has_room(self) -> None:
-        # The deep review of #4457: a write to a stdout that `bun test` left
-        # set not to block raised BlockingIOError, and the reader closed the
-        # child's pipe in the middle of its output.
+        # A write to a stdout that `bun test` left set not to block can raise
+        # BlockingIOError, and the reader must not close the child's pipe in
+        # the middle of its output.
         read_end, write_end, held = full_pipe()
         self.addCleanup(os.close, read_end)
         sink = open(write_end, "w", encoding="utf-8", closefd=True)
@@ -1086,7 +1082,7 @@ GUTTERED = SHOWN.replace("\n", "\n     | ")
 
 class ErrorTextTests(unittest.TestCase):
     """How PGSO prints a PgsoError: escaped, with its line breaks and tabs
-    kept (the deep review of #4620)."""
+    kept."""
 
     def test_display_text_keeps_line_breaks_and_tabs_and_escapes_the_rest(self) -> None:
         self.assertEqual(SHOWN, runner.display_text(HOSTILE))
@@ -1102,8 +1098,8 @@ class ErrorTextTests(unittest.TestCase):
         self.assertEqual(f"PGSO failed: {GUTTERED}\n", stderr.getvalue())
 
     def test_every_pgso_command_puts_an_error_s_later_lines_behind_the_gutter(self) -> None:
-        # The deep review of #4698: the stderr errors of the pgso, corpus and
-        # distributed commands kept a line feed in outside text at column 0.
+        # The stderr errors of the pgso, corpus and distributed commands keep
+        # no line feed in outside text at column 0.
         from scripts.pgso import __main__ as pgso_main
         from scripts.pgso import corpus, distributed
 

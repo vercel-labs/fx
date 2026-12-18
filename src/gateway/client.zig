@@ -13704,7 +13704,7 @@ test "credits GET returns a whole 200 body" {
     try std.testing.expectEqualStrings("{\"data\":[]}", fetched.body);
 }
 
-test "FXC-4281: credits GET reads an answer at its size cap, refuses one past it, and wipes both" {
+test "credits GET reads an answer at its size cap, refuses one past it, and wipes both" {
     const alloc = std.testing.allocator;
     const note = "{\"note\":\"SECRET_MARK\"}";
     inline for (.{ credits_response_max_bytes, credits_response_max_bytes + 1 }) |body_len| {

@@ -460,7 +460,7 @@ test "redact_error_detail masks a key that a cut marker ends, in JSON strings an
 }
 
 test "redact_error_detail holds a bounded amount of memory for many strings and large held secrets" {
-    // vercel-labs/fx/242: a small error body of many short strings, with
+    // A small error body of many short strings, with
     // several large headers, must not make fx hold a copy of every secret
     // for each string.
     const string_count = 2000;

@@ -1844,7 +1844,7 @@ test "a Gemini API key refusal masks a JSON-escaped key with an edge space befor
     // The escape hides each key from the mask of the raw body, and its parse
     // decodes it whole, edge space and all.
     const cases = [_]Case{
-        // The #5627 review's form: the trailing space ends the message.
+        // The trailing space ends the message.
         .{
             .key = "AIza-hostile-key-0123456789abcdef ",
             .body = "{\"error\":{\"code\":403,\"message\":\"refused \\u0041Iza-hostile-key-0123456789abcdef \"}}",
@@ -1906,7 +1906,7 @@ fn fuzzRefusalShowsNoKeyPiece(_: void, smith: *std.testing.Smith) !void {
 test "a Gemini API key refusal shows no piece of the key, wherever the key falls in its body" {
     const fuzz_seed = @import("fuzz_seed");
     const seeds = [_][]const u8{
-        // Spaces push the key across the parse bound, as in the #5395 review.
+        // Spaces push the key across the parse bound.
         fuzz_seed.encode(&.{ .{ .bytes = &@as([max_refusal_parse_bytes - 7]u8, @splat(0xc0)) }, .{ .int = 1 }, .{ .int = max_refusal_parse_bytes - 7 }, .{ .int = 0 } }),
         // The key across the detail's cut, in a JSON refusal.
         fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = types.provider_failure_detail_max_bytes - 8 }, .{ .int = 1 } }),

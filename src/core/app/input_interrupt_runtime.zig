@@ -678,11 +678,10 @@ test "a cancel of a later turn parks the notice of an earlier turn that did not 
 }
 
 test "a cancel pressed after a turn ended on its own leaves room for every later turn's notice below the next turns (D108)" {
-    // #5962's deep review: Esc right after turn 41 ended on its own made a
-    // notice of no turn, which waited below the next turn for ever and took
-    // the one place, so turn 42's notice was dropped once turn 43 began and
-    // never said "Cancelled" (`tests/tla/turn_cancel/TurnCancel.tla`
-    // HeldNoticesSettle, NoticeKept).
+    // Esc right after turn 41 ends on its own makes no notice of no turn, so
+    // nothing holds the one place below the next turn for ever, and turn 42's
+    // notice still says "Cancelled" once turn 43 begins
+    // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle, NoticeKept).
     const alloc = std.testing.allocator;
     const Prompt = struct {
         fn isActive(_: *const @This()) bool {
@@ -837,8 +836,7 @@ test "a cancel pressed after the worker ended its turn on its own writes no Canc
 test "with no saved session, a press that cancelled no turn writes no Cancelled line and no tool-row Cancelled" {
     // No mark is due, so a press that cancelled a turn says "Cancelled" at
     // once; this press cancelled none, so it says nothing
-    // (`tests/tla/cancel_notice/CancelNotice.tla` NoFalseCancel, #6032's
-    // deep review).
+    // (`tests/tla/cancel_notice/CancelNotice.tla` NoFalseCancel).
     const types = @import("../shared/types.zig");
     const alloc = std.testing.allocator;
     const Prompt = struct {

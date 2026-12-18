@@ -4372,7 +4372,7 @@ for (const [label, key] of [["n", "n"], ["Esc", "Escape"]] as const) {
 
 // `/fork`'s question is a decision. A paste that starts over it and stalls
 // stays open until its end marker, and an Esc byte it sends may be its own, so
-// that Esc only closes the question and never forks (vercel-labs/fx/181).
+// that Esc only closes the question and never forks.
 test.skipIf(!tmuxAvailable())("an Esc while a paste over /fork's question is open closes the question and makes no fork", async () => {
   const { fixture, gateway, app, source } = await startChatWithSubagents("fx-v2-app-fork-paste-esc-");
   let open: { session: TmuxSession; stderrPath: string } | undefined = app;
@@ -5692,8 +5692,8 @@ test("holdChildAnswerInOrder holds each answer for main's save, and names a miss
   }
 });
 
-// FXC-4299: a failed wait answered 500, which fx sends again, so a run whose
-// hold failed waited out runFx's whole bound before the test could name the
+// A failed wait answers 500, which fx sends again, so a run whose hold
+// failed would wait out runFx's whole bound before the test could name the
 // failed wait.
 test("a failed holdChildAnswerInOrder wait ends the fx ask run at once, with one request of the child's", async () => {
   const fixture = createFixture("fx-v2-hold-failed-");

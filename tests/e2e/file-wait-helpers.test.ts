@@ -164,8 +164,8 @@ describe("shownFileState", () => {
     expect(shownFileState(join(folder, "link"))).toBe("(nothing)");
   });
 
-  // FXC-4344: a name with an escape code in it went into the failure text raw,
-  // and JSON quoting left DEL and the C1 controls, such as the one-byte CSI, raw.
+  // JSON quoting alone leaves DEL and the C1 controls, such as the one-byte
+  // CSI, raw.
   test("quotes a name or text with a control character in it, so no escape code reaches the log raw", () => {
     const folder = tempFolder();
     writeFileSync(join(folder, "a\u001b[2Jred.txt"), "x");
@@ -226,8 +226,8 @@ describe("waitForFileState", () => {
     expect(Date.now() - started).toBeLessThan(5_000);
   });
 
-  // FXC-4302: a wait for a file that never came showed only "(nothing)", not
-  // the file that went to another name beside it.
+  // A wait for a file that never comes shows the file that went to another
+  // name beside it, not only "(nothing)".
   test("a failed wait on nothing also shows its folder, and a failed wait on a file does not", async () => {
     const folder = tempFolder();
     writeFileSync(join(folder, "other.txt"), "went elsewhere\n");

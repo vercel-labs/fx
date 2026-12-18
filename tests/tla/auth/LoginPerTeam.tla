@@ -1,7 +1,7 @@
 ---- MODULE LoginPerTeam ----
 \* fx logins kept side by side, one per login key (Vercel account and team;
 \* later ChatGPT, Grok, Google account), shared by several fx processes on one
-\* profile, each with several chats (FXC-3064). Design "B" is the landed store
+\* profile, each with several chats. Design "B" is the landed store
 \* for the Vercel login (src/core/auth/login_store.zig, oauth_session.zig):
 \* one entry per key (~/.fx/logins/<key>.json: the team, the account, and the
 \* id of its credential, no secret) and an index of keys (~/.fx/logins.json),

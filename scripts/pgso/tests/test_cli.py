@@ -57,7 +57,7 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("hyperfine", arguments.hyperfine)
 
     def test_the_time_limit_is_some_seconds(self) -> None:
-        # The deep review of #4503 (follow-up 2): NaN and infinity passed.
+        # NaN and infinity are refused too.
         for limit in ("0", "-1", "nan", "inf"):
             with self.subTest(limit=limit), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parse_args([*self.required_arguments(), "--timeout-seconds", limit])
@@ -158,8 +158,7 @@ class PgsoCliTests(unittest.TestCase):
         self.assertEqual("passed", payload["status"])
 
     def test_read_only_reporting_refuses_a_manifest_that_is_not_utf_8(self) -> None:
-        # The gate of #4661: UnicodeDecodeError was not caught, so `report`
-        # ended in a traceback.
+        # UnicodeDecodeError is caught too, so `report` gives no traceback.
         output = self.root / "output"
         output.mkdir()
         (output / "manifest.json").write_bytes(b"\xff{}")
@@ -218,10 +217,9 @@ class PgsoCliTests(unittest.TestCase):
         self.assertFalse(payload["eligible"])
 
     def test_a_failure_the_manifest_cannot_record_stays_the_one_raised(self) -> None:
-        # The #5081 gate: when recorder.fail could not write the evidence
-        # manifest, that write's error took the place of the real one. Now
-        # the real error, a KeyboardInterrupt or a SystemExit too, is raised
-        # with the failed write as a note.
+        # When recorder.fail cannot write the evidence manifest, the real
+        # error, a KeyboardInterrupt or a SystemExit too, is raised with the
+        # failed write as a note.
         import os
         import re
 
@@ -263,7 +261,7 @@ class PgsoCliTests(unittest.TestCase):
             locked = mode_holds(lambda: (output / "probe").write_text(""))
         finally:
             os.chmod(output, 0o755)
-        # The deep review of #5147: only this part needs a real folder at 555,
+        # Only this part needs a real folder at 555,
         # so only it is left out when this user can write there (root), and
         # the cases above stay reported as run.
         if locked:
@@ -403,9 +401,8 @@ class PgsoCliTests(unittest.TestCase):
         return arguments, manifest_path, heavy_kwargs, hyperfine
 
     def test_the_all_command_names_a_record_it_cannot_read(self) -> None:
-        # The deep review of #4965: the control binary and merged profile
-        # records were a bare sha256_file and stat(), and the profile-use IR
-        # and candidate layout a bare read_text, each a raw OSError.
+        # The control binary and merged profile records, the profile-use IR,
+        # and the candidate layout each give a named error, not a raw OSError.
         from scripts.pgso.tests.test_unreadable_paths import denied
 
         layout = PipelinePaths.create(self.root / "layout")

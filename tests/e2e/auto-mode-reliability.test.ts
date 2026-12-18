@@ -281,7 +281,7 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
-    "FXC-2672: a sequential review hold on a saved session keeps its bounded preview out of later review evidence",
+    "a sequential review hold on a saved session keeps its bounded preview out of later review evidence",
     async () => {
       const root = createIsolatedRoot();
       writeFileSync(
@@ -498,8 +498,8 @@ describe("lean auto mode reliability", () => {
     TIMEOUT * 2,
   );
 
-  // The #4550 deep review: a routine command that reloads the startup files
-  // was checked before its own reload and refused with exit 126 on every try.
+  // A routine command that reloads the startup files is checked after its
+  // own reload, so it is not refused with exit 126 on every try.
   test(
     "a routine command that reloads the startup files runs after one review",
     async () => {

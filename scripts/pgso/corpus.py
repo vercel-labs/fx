@@ -1349,7 +1349,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("only --list is supported by this module")
     try:
         # A manifest that is missing or wrong is an error that names
-        # outside text, such as its path, not a traceback (the gate of #4639).
+        # outside text, such as its path, not a traceback.
         corpus = load_corpus(arguments.manifest)
         lines = [_list_line("training", scenario.name, scenario.test_file or "direct") for scenario in corpus.scenarios]
         lines += [_list_line("verification", scenario.name, scenario.test_file or "direct") for scenario in corpus.verification_scenarios]

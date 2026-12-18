@@ -3367,7 +3367,7 @@ fn isFormatCodepoint(codepoint: u21) bool {
 /// control byte, no code point that `isNonPrintingCodepoint` names, and no
 /// format character (`isFormatCodepoint`), such as a right-to-left override,
 /// a zero-width space, or a soft hyphen. The reader sees only a link's text,
-/// so no part of its address may turn around or hide (FXC-3745). The markdown
+/// so no part of its address may turn around or hide. The markdown
 /// parser makes a link only of such an address, and a table keeps only such
 /// a link. Only an address refuses every format character: the terminal-safe
 /// escapes show only what `isNonPrintingCodepoint` names, and other text
@@ -3407,8 +3407,6 @@ test "a link's address is UTF-8 text with no control and no character that draws
     }
 }
 
-// #5443's gate: a soft hyphen and the Mongolian vowel separator still made
-// links, as the escapes' list lacks them.
 test "a link's address holds no format character, such as a soft hyphen" {
     const refused = [_]u21{
         0x00ad, 0x0600,  0x0605,  0x06dd,  0x070f,  0x0890,  0x0891,  0x08e2,  0x180e,  0xfff9,
@@ -3429,9 +3427,8 @@ test "a link's address holds no format character, such as a soft hyphen" {
 }
 
 test "terminal-safe text shows every bidirectional control and line separator as an escape" {
-    // The deep review of #4629: the Arabic letter mark passed through.
     const alloc = std.testing.allocator;
-    // The deep review of #4645: all 14, not 9 of them.
+    // All 14 of them, the Arabic letter mark too.
     var encoded = try encodeTerminalSafeInline(alloc, "a\u{061c}b\u{200e}\u{200f}c\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}d\u{2066}\u{2067}\u{2068}\u{2069}e\u{2028}\u{2029}f", std.math.maxInt(usize));
     defer encoded.deinit(alloc);
     try std.testing.expectEqualStrings("a\\u{061c}b\\u{200e}\\u{200f}c\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}d\\u{2066}\\u{2067}\\u{2068}\\u{2069}e\\u{2028}\\u{2029}f", encoded.bytes);
@@ -3861,7 +3858,7 @@ const inline_token_shapes = [_]TokenShape{
     .{ .prefix = "vca_", .body = .random, .min_bytes = 16 },
     // Google API keys: `AIza` and 35 bytes, or fewer when a provider quotes
     // part of one. A longer run is masked whole, since a key that more token
-    // bytes follow is still a key (vercel-labs/fx/236).
+    // bytes follow is still a key.
     .{ .prefix = "AIza", .body = .random, .min_bytes = 16 },
     // Google OAuth access tokens, which can hold dots, as `ya29.c.` ones do.
     // A piece as long as the shortest body, so a token at the floor matches.
@@ -9032,8 +9029,6 @@ test "clippedLabel clips by display width with an ellipsis" {
     try std.testing.expectEqualStrings("short", fits);
 }
 
-// FXC-4463: a label whose kept text was longer than its buffer was cut at the
-// buffer's last byte, inside a character, and lost its "...".
 test "clippedLabel keeps whole characters and its ellipsis when the kept text is longer than its buffer" {
     var backing: [64]u8 = undefined;
     const wide = "\u{65e5}";
@@ -9359,8 +9354,8 @@ test "suffixTerminalSafeByWidth preserves escape and UTF-8 token boundaries" {
 }
 
 test "terminal-safe suffix cuts leave out the marks of the character they cut" {
-    // From #4624's deep review: the kept end started with the accent of the
-    // character the cut left out, which joined the "…" before it.
+    // The kept end never starts with the accent of the character the cut
+    // leaves out, which would join the "…" before it.
     try std.testing.expectEqualStrings("x", suffixTerminalSafeByWidth("prefix/\u{6f22}\u{0301}x", 1));
     // A mark of a kept character stays with it.
     try std.testing.expectEqualStrings("e\u{0301}x", suffixTerminalSafeByWidth("prefix/e\u{0301}x", 2));
@@ -9373,8 +9368,8 @@ test "terminal-safe suffix cuts leave out the marks of the character they cut" {
     // A cut that leaves out only marks leaves an empty end.
     try std.testing.expectEqualStrings("", suffixTerminalSafeByWidth("prefix/\u{6f22}\u{0301}\u{0302}", 1));
     // A basename that starts with a mark keeps it, and the start of the
-    // basename never passes the cut (#4651's ship gate: without the clamp
-    // the start underflows).
+    // basename never passes the cut (without the clamp the start
+    // underflows).
     var mark_basename = try encodeTerminalSafePathTail(std.testing.allocator, "aaaa/\u{0301}b", 6);
     defer mark_basename.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("…\u{0301}b", mark_basename.bytes);
@@ -9473,7 +9468,7 @@ test "dupeValidUtf8 escapes only bytes outside valid sequences" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(fixed));
 }
 
-test "FXC-2296: maskSecrets and maskSecretsWith return OutOfMemory and never WriteFailed" {
+test "maskSecrets and maskSecretsWith return OutOfMemory and never WriteFailed" {
     const Sweep = struct {
         fn run(alloc: std.mem.Allocator) !void {
             var values: SecretValues = .{};

@@ -1,7 +1,7 @@
 // fx's own control files (`src/core/permissions/control_file_targets.zig`): a file tool that changes one always asks
-// the person, in every permission mode, and where no one can answer the change does not run (finding /184). The
+// the person, in every permission mode, and where no one can answer the change does not run. The
 // rule is only an admission rule: it never holds, puts back, or reads another program's files, so the person's own
-// changes from any terminal, and other fx windows of any build, work as before (#4589, reverted in #6309).
+// changes from any terminal, and other fx windows of any build, work as before.
 import { afterEach, describe, expect, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -245,7 +245,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(gateway.classifierRequests).toHaveLength(0);
   }, TIMEOUT * 2);
 
-  // FXC-4782: the settings change stops before fx reads the file, and the subagent gets a plain refusal, not a failed turn.
+  // The settings change stops before fx reads the file, and the subagent gets a plain refusal, not a failed turn.
   test("under fx ask, a subagent's edit or write of a read-denied ~/.fx/settings.json gets the same refusal, and its turn goes on", async () => {
     const root = createRoot({ ...SETTINGS, permission: { read: "deny" } });
     const settingsPath = join(root.fxDir, "settings.json");
@@ -328,7 +328,7 @@ function toolResultText(body: string, callId: string): string | null {
 }
 
 // A control file reached through a symlink, as in a dotfiles setup, is the same control file: the target resolves to
-// the file outside fx's folder, and fx resolves each control location the same way (review item B3 of #4589).
+// the file outside fx's folder, and fx resolves each control location the same way.
 describe("a control file reached through a symlink still needs the person", () => {
   const MODES = [["--auto"], ["--full-access"]];
 
@@ -492,7 +492,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }, TIMEOUT * 3);
 
   // A relative link's `..` leaves the folder the link really sits in, as GNU Stow writes them, so a dangling one inside
-  // a symlinked control folder leads into the dotfiles tree, not beside the link (review item B1 of #6359).
+  // a symlinked control folder leads into the dotfiles tree, not beside the link.
   test("a dangling relative link with .. inside a symlinked control folder: a write to the file it leads to is refused", async () => {
     const variants = [
       {
@@ -575,7 +575,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }, TIMEOUT * 2);
 
   // The system follows a link in a target before it applies the `..` after it, so `sub/..`, with `~/.fx/sub` a link
-  // into the workspace, is the workspace, not `~/.fx` (review item 1 of #6569).
+  // into the workspace, is the workspace, not `~/.fx`.
   test("a dangling control link whose target passes a symlinked folder before ..: a write to the file it leads to is refused", async () => {
     const variants = [
       { name: "relative mcp.json", link: "mcp.json", target: () => "sub/../planted-mcp.json", real: "planted-mcp.json", refusal: CONTROL_FILE_REFUSAL },
@@ -605,7 +605,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }, TIMEOUT * 7);
 
   // A folder made unsearchable hides the symlinked control file inside it, so fx cannot tell which file it leads to:
-  // until it can, every change needs the person (review item B2 of #6359). The runner rule is the agent folder test's.
+  // until it can, every change needs the person. The runner rule is the agent folder test's.
   const hiddenControlFiles = [
     {
       name: "sandbox config, existing, edited with full access",
@@ -677,7 +677,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }
 
   // A dotfiles tree linked file by file, as GNU Stow does, puts a symlink to a plain file in the agents folder: it leads
-  // to no agent's file, so it stops no change (review item B3 of #6359).
+  // to no agent's file, so it stops no change.
   test("a symlink to a plain file in ~/.fx/agents does not stop a write in the workspace", async () => {
     for (const mode of MODES) {
       const root = createRoot();
@@ -696,8 +696,7 @@ describe("a control file reached through a symlink still needs the person", () =
     }
   }, TIMEOUT * 3);
 
-  // The refusal names the control file itself; an agent folder fx cannot check is a reason only for other files
-  // (review item F1 of #6359).
+  // The refusal names the control file itself; an agent folder fx cannot check is a reason only for other files.
   test.skipIf(FOLDER_PERMISSIONS_IGNORED)("while an agent folder cannot be checked, the refusal for ~/.fx/mcp.json names it as a control file", async () => {
     const root = createRoot();
     const locked = join(root.fxDir, "agents", "locked");
@@ -722,7 +721,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }, TIMEOUT * 2);
 });
 
-// The person's normal use while other fx windows run: the cases that broke under #4589.
+// The person's normal use while other fx windows run.
 describe("the person's own changes and other fx windows work as before", () => {
   // One `fx ask --json` whose agent runs `echo hi` once.
   async function sayHi(root: Root) {

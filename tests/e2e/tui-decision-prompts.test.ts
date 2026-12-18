@@ -1424,8 +1424,6 @@ function hasQuestionSelection(paneEscapes: string, ordinal: number, selectedLabe
   return false;
 }
 
-// FXC-4324: this reader left all but the ESC of an escape it did not read
-// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
 test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
   expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
 });
@@ -2326,8 +2324,6 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
-  // From #5639's deep review (FXC-4027): a mark that the wrap left alone
-  // drew a row of its own in the command rows, with only its indent.
   test(
     "command approval draws no row for a mark that the wrap leaves alone, after a resize too",
     async () => {
@@ -3053,7 +3049,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
   // The next block of a decision's paste can pause in transit too. No quiet
   // gap ends its hold, so a digit or an Enter that comes after the pause
-  // approves nothing (vercel-labs/fx/204).
+  // approves nothing.
   test(
     "a digit or an Enter after a pause in the next block of a paste that stalled over an approval runs nothing",
     async () => {
@@ -3088,7 +3084,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   // A paste that stalled over the composer, before an approval opened, can
   // pause again in its next block. That block's markers frame its bytes as
   // pasted, so with the approval open no quiet gap ends its hold, and a
-  // digit it sends after the pause approves nothing (vercel-labs/fx/224).
+  // digit it sends after the pause approves nothing.
   test(
     "a digit after a pause in the next block of a composer paste that stalled before an approval opened runs nothing",
     async () => {
@@ -3161,7 +3157,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   // A paste can pause in transit for any length of time, so no timer can
   // tell a paused paste from an ended one. A paste over an approval stays a
   // paste until its end marker, and a digit it sends after a long pause
-  // never decides (vercel-labs/fx/163).
+  // never decides.
   test(
     "a paste over an approval that pauses past every timer answers nothing when it goes on",
     async () => {
@@ -3193,8 +3189,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
   // The bytes that come in the same read as a paste's end marker came with
   // the paste: a person cannot type into a delivery already in flight. After
-  // a pause, an end marker and a digit in one delivery never decide
-  // (vercel-labs/fx/164).
+  // a pause, an end marker and a digit in one delivery never decide.
   test(
     "a digit in the same delivery as a paused paste's end marker answers nothing",
     async () => {
@@ -3222,7 +3217,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
   // A paste can carry a Ctrl+C or an Esc byte of its own, which looks the
   // same as the person's: no key ends a decision's paste quarantine, so the
-  // paste's rest never answers a later approval (vercel-labs/fx/177).
+  // paste's rest never answers a later approval.
   test(
     "a Ctrl+C byte inside a paste that stalled over an approval does not let the paste's rest answer the next approval",
     async () => {
@@ -3259,7 +3254,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   // A paste whose end marker never comes keeps its quarantine on, on every
-  // screen (vercel-labs/fx/181): Esc only cancels the approval, and typed keys,
+  // screen: Esc only cancels the approval, and typed keys,
   // the composer's included, are dropped until a new paste ends the
   // quarantine. That paste lands in the composer and sends nothing; then the
   // next approval takes a typed key.
@@ -3312,8 +3307,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
   // A paste's own Ctrl+C or Esc byte clears the approval, and from then on no
   // decision shows. The paste's rest is still a paste, so it never reaches the
-  // composer, where a slash command and an Enter would change a setting
-  // (vercel-labs/fx/181). The rest in the same delivery as the Ctrl+C, and the
+  // composer, where a slash command and an Enter would change a setting.
+  // The rest in the same delivery as the Ctrl+C, and the
   // rest in a later delivery after an Esc, are both dropped.
   for (const form of ["ctrl-c, rest in the same delivery", "esc, rest in a later delivery"] as const) {
     test(
@@ -3368,7 +3363,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   // /settings acts on keys: Left and Right change the highlighted setting,
   // the permission mode among them. A paste over its search that stalls holds
   // every key until its end marker, as over a decision, so its late keys
-  // change nothing (vercel-labs/fx#6281 review B3).
+  // change nothing.
   test(
     "a paste over /settings that pauses past every timer changes no permission mode",
     async () => {
@@ -5964,7 +5959,7 @@ function approvalAnswersIn(tracePath: string): string[] {
 }
 
 // A pane below fx's 5-row minimum draws no frame, so an approval asked then is
-// never on screen (FXC-4491). A yes key must wait for the frame that shows it.
+// never on screen. A yes key must wait for the frame that shows it.
 describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
   for (const key of ["Enter", "1", "2"] as const) {
     test(`a command approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
@@ -6076,7 +6071,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     await ctx.session.waitForText("saved-session permission rule updated", TIMEOUT);
   }, 60_000);
 
-  // From #6337's deep review (FXC-4655): an amended yes paints "1. Yes, " and
+  // An amended yes paints "1. Yes, " and
   // the person's draft, scrolled to fit, so a narrow pane that shows that
   // prefix whole takes its Enter.
   test("an amended yes in a 36-column pane answers Enter", async () => {

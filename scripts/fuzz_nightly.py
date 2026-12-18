@@ -358,9 +358,9 @@ def confirm_reproducer(
     if runner(fuzz_command(target.name, None), root, timeout).returncode != 0:
         return None
     # Each candidate waits in a folder outside the source tree, and the build
-    # replays it from there. Written into tests/fuzz/corpus/, a candidate that
-    # a stopped run left there was replayed by every later build and by
-    # `zig build test` (FXC-4208).
+    # replays it from there. A candidate that a stopped run left in
+    # tests/fuzz/corpus/ would be replayed by every later build and by
+    # `zig build test`.
     with tempfile.TemporaryDirectory(prefix="fx-fuzz-candidate-") as folder:
         for data in candidates:
             path = pathlib.Path(folder) / f"{target.name}-{input_digest(data)}"
@@ -397,7 +397,7 @@ def fuzz_target(
     # first replays the target's saved inputs and its own seeds. A build that
     # runs out of time before its test starts has not started fuzzing, so it
     # is not a hang. One that runs out of time after hung on one of those
-    # inputs (FXC-4124).
+    # inputs.
     status, outcome = fuzz_run(target, root, 1, build_timeout, runner, verbose=True)
     if status == STATUS_HANG and not _test_started(outcome.output):
         status = STATUS_BUILD_ERROR

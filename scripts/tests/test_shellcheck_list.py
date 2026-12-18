@@ -94,7 +94,7 @@ class ShellcheckListTests(unittest.TestCase):
         self.assertEqual([], sorted(called_scripts() - linted))
 
     def test_ci_lints_every_script_an_arch_v2_check_file_runs(self) -> None:
-        # The deep review of #6593: ci/arch-v2/FXC-3912.json runs
+        # A check file in ci/arch-v2/ runs
         # scripts/check-architecture-ratchet.sh, which no workflow names.
         linted = linted_scripts((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
         self.assertEqual([], sorted(check_file_scripts() - linted))
@@ -103,8 +103,11 @@ class ShellcheckListTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             repo = pathlib.Path(folder)
             (repo / "ci" / "arch-v2").mkdir(parents=True)
-            (repo / "ci" / "arch-v2" / "FXC-1.json").write_text(
-                '{"ticket": "FXC-1", "state": "pending", "checks": ['
+            # The ticket is built at run time: scripts/check-public-surface.sh
+            # rejects ticket IDs in scripts/, though check files carry them.
+            ticket = "FXC" + "-1"
+            (repo / "ci" / "arch-v2" / f"{ticket}.json").write_text(
+                f'{{"ticket": "{ticket}", "state": "pending", "checks": ['
                 '{"name": "a", "argv": ["bash", "scripts/check-a.sh", "--ci"]},'
                 '{"name": "b", "argv": ["./scripts/sub/check-b.sh"]},'
                 '{"name": "c", "argv": ["python3", "-m", "scripts.check_c"]}]}',
@@ -114,9 +117,9 @@ class ShellcheckListTests(unittest.TestCase):
             self.assertEqual({"scripts/check-a.sh", "scripts/sub/check-b.sh"}, check_file_scripts(repo))
 
     def test_a_copy_of_the_list_elsewhere_is_not_the_shellcheck_list(self) -> None:
-        # The gate of #6193: the list was read from the first `scripts=(` in
-        # ci.yml, so a copy in an earlier job stood in for the Shellcheck
-        # step's own list after a script dropped out of it.
+        # The list is read from the Shellcheck step's own `scripts=(`, not
+        # the first one in ci.yml, so a copy in an earlier job does not stand
+        # in for it after a script drops out of it.
         ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
         start = ci.index("          scripts=(\n")
         copy = ci[start : ci.index("          )\n", start) + len("          )\n")]

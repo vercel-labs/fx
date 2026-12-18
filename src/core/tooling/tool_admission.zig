@@ -275,7 +275,7 @@ pub fn permissionTargetKindForCallWithRegistry(
 /// normalizes to `"bash"`), stream monitors use `"monitor:stream"`, scheduled
 /// monitors use `"monitor:scheduled:<every>"`, and reminders name their cadence
 /// and prompt (`reminderGrantToolName`), keeping grant domains strictly
-/// disjoint without encoding prefixes into command text (`vercel-labs/fx/96`).
+/// disjoint without encoding prefixes into command text.
 pub fn sessionGrantToolNameForCall(
     tool_registry: tool_dispatch.Registry,
     arena: Allocator,
@@ -297,8 +297,8 @@ pub fn sessionGrantToolNameForCall(
 
 /// A reminder's grant domain: its cadence and prompt as the approval shows
 /// them, so "don't ask again for this reminder" covers that reminder alone,
-/// never another prompt or cadence, a command monitor, or a monitor action
-/// (`vercel-labs/fx/116`). The label is not part of it. Caller owns the
+/// never another prompt or cadence, a command monitor, or a monitor action.
+/// The label is not part of it. Caller owns the
 /// returned slice through `arena`.
 fn reminderGrantToolName(arena: Allocator, call: ToolCall) ![]const u8 {
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
@@ -2345,7 +2345,7 @@ fn requestPermissionOutcomeResolved(
     // A rule that takes the tool away from the tools fx sends refuses its
     // call too, by name or through toolbox: a shell or monitor call is
     // otherwise judged only as `bash` or `terminal`, which a rule keyed
-    // `shell` never names (FXC-2496).
+    // `shell` never names.
     // An MCP tool's call is hidden by either of its names; a toolbox open of
     // one is decided below as `mcp_select_tool` with them.
     const hidden = if (call.toolbox_lookup == null) if (mcp_names) |names|
@@ -2441,7 +2441,7 @@ fn requestPermissionOutcomeResolved(
     }
 
     if (input.session_permission_state) |state| {
-        // Deny wins before any allow (`vercel-labs/fx/95`): for a monitor
+        // Deny wins before any allow: for a monitor
         // command, check the plain-run ("foreground") key first so a saved
         // deny on the underlying shell command overrides an earlier saved
         // allow on the monitor key. A plain-run allow never approves a monitor.
@@ -4066,7 +4066,7 @@ fn placementDestination(command: command_admission.CommandContext) command_envir
 
 /// Mode field for `session_permission_state.commandKeyV2`. Carried as its own
 /// length-prefixed key field so raw shell command text can never collide with
-/// monitor keys (`vercel-labs/fx/96`), while plain captured runs keep the
+/// monitor keys, while plain captured runs keep the
 /// existing `"foreground"` mode so saved keys stay readable (`RULES.md` R3.5).
 fn commandStateMode(
     arena: Allocator,
@@ -6106,7 +6106,7 @@ test "a saved MCP allow stands under the alias and asks under the permission nam
     try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, call, .ask, &.{})).decision);
 }
 
-test "a saved deny under one MCP name holds when the other name's key is too long to build (#53)" {
+test "a saved deny under one MCP name holds when the other name's key is too long to build" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -6135,7 +6135,7 @@ test "a saved deny under one MCP name holds when the other name's key is too lon
     try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, denied.decision);
 }
 
-test "an MCP call none of whose saved-rule keys fx can build is refused while the session has saved rules (#53)" {
+test "an MCP call none of whose saved-rule keys fx can build is refused while the session has saved rules" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -8979,7 +8979,7 @@ test "an instruction file is never readable without a built-in read_file, whatev
     }};
     input.permission_rules = .{ .rules = &denied };
 
-    // A profile that keeps glob_files but not read_file (vercel-labs/fx/74).
+    // A profile that keeps glob_files but not read_file.
     input.tool_registry = .{ .tools = &.{test_builtin_tools.glob_files} };
     try std.testing.expect(!try instructionReadAllowed(input, arena, rules_path, .ask, &.{}));
     input.permission_rules = .{};
@@ -10029,8 +10029,8 @@ test "a routine command that skips review holds only under the snapshot epoch it
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
-// The #4550 deep review: a reload call checked the names before its own
-// reload and bound that epoch, so the runner refused it with exit 126 on
+// A reload call checks the names before its own reload, so it binds no
+// epoch: a bound epoch would make the runner refuse it with exit 126 on
 // every try.
 test "a routine command that asks to reload the startup files goes to review and binds no epoch" {
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
@@ -10115,7 +10115,7 @@ test "routine commands go to review while the snapshot has fallen back" {
 }
 
 // A command the snapshot cannot carry runs the startup files in full, so fx
-// cannot tell which names they define (the #4550 deep review). Admission
+// cannot tell which names they define. Admission
 // reaches this check only for a routine command, and no routine command holds
 // a NUL today, so the check is called directly.
 test "a routine user command that cannot run from the snapshot goes to review" {
@@ -11957,7 +11957,7 @@ test "a permission request hook approves a file change prompt" {
     try std.testing.expect(authorization.prepared != null);
 }
 
-test "FXC-2336_U1: a PermissionRequest hook allow on a file mutation records only the exact target once grants" {
+test "a PermissionRequest hook allow on a file mutation records only the exact target once grants" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12048,7 +12048,7 @@ fn expectOnlyExactOnceGrants(
     try std.testing.expect(!permissions.sessionGrantAllowed(authorization.approved_once_grants, "write_file", sibling_path));
 }
 
-test "FXC-2441: a PreToolUse hook allow on a file write records only the exact target once grant" {
+test "a PreToolUse hook allow on a file write records only the exact target once grant" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12100,7 +12100,7 @@ test "FXC-2441: a PreToolUse hook allow on a file write records only the exact t
     try expectOnlyExactOnceGrants(authorization, target_path, sibling_path);
 }
 
-test "FXC-2441: an automatic reversible workspace write records only the exact target once grant" {
+test "an automatic reversible workspace write records only the exact target once grant" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12148,7 +12148,7 @@ test "FXC-2441: an automatic reversible workspace write records only the exact t
     try expectOnlyExactOnceGrants(authorization, target_path, sibling_path);
 }
 
-test "FXC-2441: an automatic review clear of a file write records only the exact target once grant" {
+test "an automatic review clear of a file write records only the exact target once grant" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12200,7 +12200,7 @@ test "FXC-2441: an automatic review clear of a file write records only the exact
     try expectOnlyExactOnceGrants(authorization, target_path, sibling_path);
 }
 
-test "FXC-2441: a new-file write through the automatic reversible bypass returns once with exact grants" {
+test "a new-file write through the automatic reversible bypass returns once with exact grants" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12477,7 +12477,7 @@ test "/189: a subagent in a tree no person answers stops a control-file edit bef
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
-test "FXC-4782: a subagent in a tree no person answers gets a plain permission refusal for a settings change it may not read" {
+test "a subagent in a tree no person answers gets a plain permission refusal for a settings change it may not read" {
     const alloc = std.testing.allocator;
     var fx: ControlFileFixture = undefined;
     try fx.init(alloc);
@@ -12529,7 +12529,7 @@ test "FXC-4782: a subagent in a tree no person answers gets a plain permission r
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
-test "FXC-2592: FXC-2441 an automatic reversible workspace edit records only the exact target once grant" {
+test "an automatic reversible workspace edit records only the exact target once grant" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12577,7 +12577,7 @@ test "FXC-2592: FXC-2441 an automatic reversible workspace edit records only the
     try expectOnlyExactOnceGrants(authorization, target_path, sibling_path);
 }
 
-test "FXC-2441: a PermissionRequest hook allow on a no-op write under read ask records only exact read grants" {
+test "a PermissionRequest hook allow on a no-op write under read ask records only exact read grants" {
     const alloc = std.testing.allocator;
     var fx = try ExternalNoopFixture.init(alloc);
     defer fx.deinit(alloc);
@@ -13019,7 +13019,7 @@ test "every placement error gives a refusal text that names its reason" {
     try std.testing.expect(std.mem.find(u8, invalid_text, "Fix ~/.fx/sandbox/config.json") != null);
 }
 
-test "FXC-2113: placeErrorText encodes SandboxConfigInvalid path and diagnostic" {
+test "placeErrorText encodes SandboxConfigInvalid path and diagnostic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -13044,7 +13044,7 @@ test "FXC-2113: placeErrorText encodes SandboxConfigInvalid path and diagnostic"
     try std.testing.expect(std.mem.endsWith(u8, text, invalid_config_suffix));
 }
 
-test "FXC-2113: placeErrorText encodes SandboxProviderUnavailable provider name" {
+test "placeErrorText encodes SandboxProviderUnavailable provider name" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -13079,7 +13079,7 @@ test "FXC-2113: placeErrorText encodes SandboxProviderUnavailable provider name"
     );
 }
 
-test "FXC-2113: placeErrorText encodes SandboxWorkspaceUnresolved path" {
+test "placeErrorText encodes SandboxWorkspaceUnresolved path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -13106,7 +13106,7 @@ test "FXC-2113: placeErrorText encodes SandboxWorkspaceUnresolved path" {
     );
 }
 
-test "FXC-2113: placeErrorText encodes SandboxStateUnavailable path" {
+test "placeErrorText encodes SandboxStateUnavailable path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -13173,7 +13173,7 @@ fn expectPlainDisplay(texts: model_context_encoding.ModelAndDisplay, plain: []co
     try std.testing.expect(std.mem.find(u8, display, "&#x") == null);
 }
 
-test "FXC-2113: SandboxConfigInvalid refusal keeps the plain config path for display" {
+test "SandboxConfigInvalid refusal keeps the plain config path for display" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -13194,7 +13194,7 @@ test "FXC-2113: SandboxConfigInvalid refusal keeps the plain config path for dis
     try expectPlainDisplay(texts, "bad\x1b[31m\x07\n\"cfg/sandbox/config.json");
 }
 
-test "FXC-2113: SandboxProviderUnavailable refusal keeps the plain provider name for display" {
+test "SandboxProviderUnavailable refusal keeps the plain provider name for display" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -13214,7 +13214,7 @@ test "FXC-2113: SandboxProviderUnavailable refusal keeps the plain provider name
     try expectPlainDisplay(texts, "the provider /no/such/bad\x1b[31m\x07\n\"prov is not an executable file");
 }
 
-test "FXC-2113: SandboxWorkspaceUnresolved refusal keeps the plain folder for display" {
+test "SandboxWorkspaceUnresolved refusal keeps the plain folder for display" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -13232,7 +13232,7 @@ test "FXC-2113: SandboxWorkspaceUnresolved refusal keeps the plain folder for di
     try expectPlainDisplay(texts, "the workspace folder /Users/example/bad\x1b[31m\x07\n\"ws could not be resolved: the file was not found");
 }
 
-test "FXC-2113: SandboxStateUnavailable refusal keeps the plain state folder for display" {
+test "SandboxStateUnavailable refusal keeps the plain state folder for display" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -13256,7 +13256,7 @@ test "FXC-2113: SandboxStateUnavailable refusal keeps the plain state folder for
     try expectPlainDisplay(texts, state_path);
 }
 
-test "FXC-2113: a sandbox refusal with a clean outside value has no display text" {
+test "a sandbox refusal with a clean outside value has no display text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -14650,7 +14650,7 @@ test "remote runner cwd refusal encodes control bytes and quotes in workspace_ro
     );
 }
 
-test "FXC-2596: remote cwd refusal display writes control bytes in workspace_root as visible escapes" {
+test "remote cwd refusal display writes control bytes in workspace_root as visible escapes" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -14787,7 +14787,7 @@ test "2090_U5: read_file deny rule is not bypassed on always no-op recheck" {
     try std.testing.expect(recheck.decision.isDenied());
 }
 
-test "FXC-2158_U1: second non-reprompting reveal-once recheck after disk change keeps disclosure guard and fails closed" {
+test "second non-reprompting reveal-once recheck after disk change keeps disclosure guard and fails closed" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -14913,7 +14913,7 @@ test "FXC-2158_U1: second non-reprompting reveal-once recheck after disk change 
     try std.testing.expectEqual(ToolPermissionDecision.deny, ask_second.decision);
 }
 
-test "FXC-2245: remote runner cwd refusal traces plain workspace_root while keeping scalar-encoded model text" {
+test "remote runner cwd refusal traces plain workspace_root while keeping scalar-encoded model text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -15203,7 +15203,7 @@ test "raw shell commands never collide with monitor keys, old plain-run keys sti
         .mcp_runtime = .{},
     };
 
-    // #96: A raw shell command whose text looks like an internal monitor prefix
+    // A raw shell command whose text looks like an internal monitor prefix
     // must NEVER collide with a stream or scheduled monitor's saved-session key.
     const attacker_stream_cmd: ToolCall = .{
         .id = "atk1",
@@ -15260,7 +15260,7 @@ test "raw shell commands never collide with monitor keys, old plain-run keys sti
     );
     try std.testing.expect(session_permission_state.RuleKey.eql(legacy_plain_key, k_plain));
 
-    // #95: Saved allow on the scheduled key + saved deny on the plain key MUST deny.
+    // Saved allow on the scheduled key + saved deny on the plain key MUST deny.
     var s0: session_permission_state.State = .{};
     defer s0.deinit(std.testing.allocator);
     var r1 = try session_permission_state.apply(std.testing.allocator, s0, .{ .set = .{

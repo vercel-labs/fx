@@ -446,7 +446,7 @@ fn initRuntimeFromTools(alloc: Allocator, tools: std.json.Value) !void {
     runtime.deinit();
 }
 
-test "FXC-2206: a host tool's schema parse returns OutOfMemory at every allocation" {
+test "a host tool's schema parse returns OutOfMemory at every allocation" {
     const json =
         \\[{"name":"lookup","description":"find a row","inputSchema":{"type":"object","properties":{"id":{"type":"string"}}}}]
     ;

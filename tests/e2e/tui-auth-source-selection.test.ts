@@ -910,7 +910,7 @@ function startFakeGrokOAuth(options: {
   userinfoSub?: string;
   modelsResponse?: () => Promise<Response | void>;
   /**
-   * Sign in a Grok Team, as the reporters of #461 describe xAI: its access
+   * Sign in a Grok Team: its access
    * tokens name the Team in principal_type and principal_id claims, userinfo
    * refuses them, and a refresh that doesn't name the Team gets a token for
    * the person's own account.
@@ -6453,7 +6453,7 @@ tmuxTest(
   60_000,
 );
 
-// The deep review of #6142: a turn of the original session waits, hidden, for
+// A turn of the original session waits, hidden, for
 // a Vercel sign-in. The fork on screen signs out of its fx login, which leaves
 // no selection, and another fx session then saves another Vercel account's
 // login before its team is chosen. That login names no team, and nothing ties
@@ -16575,8 +16575,8 @@ async function showGatewayInstanceBesideCodexFirst() {
   return { fx: session, tracePath, creditsBeforeShow, credits: () => credits };
 }
 
-// FXC-2999: the check asked the first instance's provider, Codex, which has
-// no credits lookup, so no credits request left fx and it answered none.
+// The first instance's provider, Codex, has no credits lookup, so a check
+// that asked it would send no credits request and answer none.
 tmuxTest(
   "the Token Pass check asks AI Gateway's credits when the first instance runs on Codex",
   async () => {
@@ -16591,8 +16591,8 @@ tmuxTest(
   60_000,
 );
 
-// FXC-2999: /credits asked the first instance's provider, Codex, and said
-// credits are unavailable on the AI Gateway instance on show.
+// Asking the first instance's provider, Codex, would say credits are
+// unavailable on the AI Gateway instance on show.
 tmuxTest(
   "/credits on an AI Gateway instance asks AI Gateway when the first instance runs on Codex",
   async () => {
@@ -17827,8 +17827,8 @@ function codexSawSecret(requests: Array<{ authorization: string | null; body: st
   return requests.filter((request) => request.authorization?.includes(secret) || request.body.includes(secret)).length;
 }
 
-// FXC-3009: the title of an instance's first prompt used the first instance's
-// provider: Codex refused the AI Gateway key, so no title request left fx.
+// The title of an instance's first prompt uses its own provider: Codex
+// refuses the AI Gateway key, so a title request there would never leave fx.
 tmuxTest(
   "an AI Gateway instance beside a Codex first instance titles its session on AI Gateway",
   async () => {
@@ -17849,8 +17849,8 @@ tmuxTest(
   90_000,
 );
 
-// FXC-3009: the reverse; AI Gateway refused the ChatGPT token, so no title
-// request left fx.
+// The reverse; AI Gateway refuses the ChatGPT token, so a title request
+// there would never leave fx.
 tmuxTest(
   "a Codex instance beside an AI Gateway first instance titles its session on Codex",
   async () => {
@@ -17872,8 +17872,8 @@ tmuxTest(
   90_000,
 );
 
-// FXC-3009: in auto mode the instance's safety review used the first
-// instance's reviewer, AI Gateway's, and sent it the ChatGPT token (R4.8).
+// In auto mode the instance's safety review never uses the first instance's
+// reviewer, AI Gateway's, which would get the ChatGPT token (R4.8).
 tmuxTest(
   "a Codex instance beside an AI Gateway first instance reviews on Codex and never sends AI Gateway its ChatGPT token",
   async () => {
@@ -17901,8 +17901,8 @@ tmuxTest(
   90_000,
 );
 
-// FXC-3009: the reverse; Codex's reviewer refused the AI Gateway key, so the
-// review was unavailable and fx asked the person.
+// The reverse; Codex's reviewer refuses the AI Gateway key, so the review
+// would be unavailable and fx would ask the person.
 tmuxTest(
   "an AI Gateway instance beside a Codex first instance reviews on AI Gateway and never sends Codex its AI Gateway key",
   async () => {

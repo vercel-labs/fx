@@ -22,6 +22,10 @@ REAL_TEAM_ID = "team_" + "AbCdEfGhIjKlMnOpQrStUvWx"
 ZERO_TEAM_ID = "team_" + "0" * 24
 # Allowed only inside the render fixture archive, so it is built at run time too.
 ARCHIVE_GUEST_PATH = "/Users/" + "guest/"
+# History notes the script rejects in the code folders, built at run time for the same reason.
+TICKET_ID = "FXC" + "-1234"
+REVIEW_NOTE = "From #" + "1234's deep" + " review"
+FINDING_ID = "vercel-labs/fx/" + "89"
 
 
 def utf8_locale() -> str:
@@ -139,6 +143,30 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         code, output = self.check(LC_ALL=utf8_locale())
         self.assertEqual(1, code, output)
         self.assertIn("corpus/input:1:/Users/al", output)
+
+    def test_a_ticket_id_in_a_code_comment_fails(self) -> None:
+        self.write("src/a.zig", f"// Keeps the row ({TICKET_ID}).\n".encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(f"src/a.zig:1:// Keeps the row ({TICKET_ID}).", output)
+
+    def test_a_review_note_in_a_test_name_fails(self) -> None:
+        self.write("tests/e2e/a.test.ts", f'test("{REVIEW_NOTE}: a row stays", () => {{}});\n'.encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(f'tests/e2e/a.test.ts:1:test("{REVIEW_NOTE}', output)
+
+    def test_a_security_finding_id_in_a_script_comment_fails(self) -> None:
+        self.write("scripts/a.py", f"# The scan stays bounded ({FINDING_ID}).\n".encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(f"scripts/a.py:1:# The scan stays bounded ({FINDING_ID}).", output)
+
+    def test_a_ticket_named_file_outside_the_code_folders_and_a_longer_word_pass(self) -> None:
+        self.write(f"ci/arch-v2/{TICKET_ID}.json", f'{{"ticket": "{TICKET_ID}"}}\n'.encode())
+        self.write("src/a.zig", f'const name = "X{TICKET_ID}";\n'.encode())
+        code, output = self.check()
+        self.assertEqual(0, code, output)
 
     def check_bytes(self) -> tuple[int, bytes]:
         subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
