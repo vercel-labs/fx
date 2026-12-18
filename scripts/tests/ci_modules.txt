@@ -6,6 +6,7 @@ scripts.tests.test_check_architecture_lane
 scripts.tests.test_check_architecture_ratchet
 scripts.tests.test_check_boundaries
 scripts.tests.test_check_cli_shape
+scripts.tests.test_check_declaration_use
 scripts.tests.test_check_provider_versions
 scripts.tests.test_check_static_tls
 scripts.tests.test_check_test_sleeps

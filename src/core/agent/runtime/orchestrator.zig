@@ -9342,38 +9342,6 @@ fn optionalBytesEqual(current: ?[]const u8, next: []const u8) bool {
     return std.mem.eql(u8, value, next);
 }
 
-/// Refreshes the job's login in `mode` and takes it, with its team, through
-/// `adoptJobCredential`. `rejected_token`, with `.force`, is the access token
-/// the provider just answered 401 for: the saved login then rotates only while
-/// it still holds that token (`tests/tla/auth/SharedLoginRefresh.tla`
-/// NoRedundantRotation).
-fn refreshGatewayCredentialForJob(
-    deps: *const AgentRuntimeDeps,
-    alloc: Allocator,
-    job: *QueuedPrompt,
-    job_arena: Allocator,
-    mode: CredentialRefreshMode,
-    rejected_token: ?[]const u8,
-    active_api_key: *[]const u8,
-    owned_api_key: *?[]u8,
-    trace_ctx: TraceContext,
-    no_active_google_account: *bool,
-) !bool {
-    return refreshGatewayCredentialForJobPinned(
-        deps,
-        alloc,
-        job,
-        job_arena,
-        mode,
-        rejected_token,
-        active_api_key,
-        owned_api_key,
-        trace_ctx,
-        no_active_google_account,
-        false,
-    );
-}
-
 fn refreshGatewayCredentialForJobPinned(
     deps: *const AgentRuntimeDeps,
     alloc: Allocator,

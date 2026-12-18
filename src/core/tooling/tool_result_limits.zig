@@ -299,7 +299,7 @@ fn truncatedParts(text: []const u8, max_bytes: usize, marker: []const u8) Trunca
     return .{ .kept = text[0..text_utils.utf8BackwardBoundary(text, prefix_cap)], .cut = true };
 }
 
-pub fn truncateText(arena: std.mem.Allocator, opts: TruncateOptions) ![]const u8 {
+fn truncateText(arena: std.mem.Allocator, opts: TruncateOptions) ![]const u8 {
     const parts = truncatedParts(opts.text, opts.max_bytes, opts.marker);
     if (!parts.cut) return parts.kept;
 

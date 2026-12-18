@@ -674,7 +674,7 @@ pub const ModelFailureDiagnostic = struct {
 };
 
 /// The words `parseEnvBool` reads, as fx lists them.
-pub const env_bool_words = "1, true, on, yes, 0, false, off, or no";
+const env_bool_words = "1, true, on, yes, 0, false, off, or no";
 
 /// The env-var booleans: `1`, `true`, `on`, or `yes`, and `0`, `false`, `off`,
 /// or `no`, in any case. The caller trims the text.
@@ -3994,7 +3994,7 @@ pub const RecoveryRecordWrite = union(enum) {
     clear,
 };
 
-pub const SavedRecoveryRecord = struct {
+const SavedRecoveryRecord = struct {
     record: [32]u8,
     /// When the write goes before a send the recovery module made on its own
     /// after a failure: that send's try and cause. The session keeps them

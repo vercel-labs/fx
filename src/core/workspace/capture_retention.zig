@@ -178,7 +178,7 @@ pub const Config = struct {
 
 pub const EvictionReason = enum { orphan, budget };
 
-pub const Eviction = struct {
+const Eviction = struct {
     key: []const u8,
     reason: EvictionReason,
     /// Refs deleted; a ref a capture moved meanwhile stays.

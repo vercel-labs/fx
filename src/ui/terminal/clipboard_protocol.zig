@@ -266,7 +266,7 @@ const PasteEventOutcome = union(enum) {
     }
 };
 
-pub const TextOutcome = union(enum) {
+const TextOutcome = union(enum) {
     /// The decoded text bytes the terminal sent.
     text: std.ArrayList(u8),
     /// The clipboard holds no text for the requested MIME type.

@@ -279,7 +279,7 @@ const open_backends = struct {
 /// tty command acts after the save. Later starts are refused. Bounded by
 /// each registry's exit grace and join limits. A runtime that frees its
 /// backend meanwhile waits for this to end.
-pub fn closeEveryTerminal() void {
+fn closeEveryTerminal() void {
     const zio = io_mod.getIo();
     open_backends.mutex.lockUncancelable(zio);
     defer open_backends.mutex.unlock(zio);

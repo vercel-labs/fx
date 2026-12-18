@@ -9,7 +9,7 @@
 const std = @import("std");
 
 /// The first send and one more.
-pub const max_sends: u8 = 2;
+const max_sends: u8 = 2;
 /// The pause before the second send.
 pub const retry_wait_ms: i64 = 500;
 /// The time from the start of the first send to the end of the last one.

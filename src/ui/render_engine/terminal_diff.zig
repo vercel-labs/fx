@@ -127,7 +127,7 @@ pub const FrameReset = enum {
     }
 };
 
-pub const FrameCommitInput = struct {
+const FrameCommitInput = struct {
     previous: *vt_emulator.Grid,
     /// Polled for input right before the frame is written: a frame that a
     /// key interrupts there has written nothing (`error.InputPending`).

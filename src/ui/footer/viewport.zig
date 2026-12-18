@@ -136,14 +136,6 @@ pub const FooterViewport = struct {
         self.rows.clearRetainingCapacity();
     }
 
-    pub fn beginFrame(self: *FooterViewport, alloc: Allocator, geometry: Geometry) void {
-        self.clearRows(alloc);
-        self.geometry = geometry;
-        self.cursor = .{ .row = geometry.input_base, .col = 1 };
-        self.cursor_visible = true;
-        self.has_frame = true;
-    }
-
     pub fn installComposedFrame(
         self: *FooterViewport,
         alloc: Allocator,

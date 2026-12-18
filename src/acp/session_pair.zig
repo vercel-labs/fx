@@ -40,7 +40,7 @@ const RunProvider = struct { id: ProviderId, origin: Origin };
 /// (row D, open): the model it picked, whether nothing chose it, the model a
 /// new session saves before the flags, and the model the settings name for a
 /// `--provider` flag's provider.
-pub const Initialize = struct {
+const Initialize = struct {
     model: []const u8,
     start_model: bool,
     seed_model: []const u8,

@@ -120,7 +120,7 @@ pub fn decideAdmission(live_count: usize) Admission {
     return if (live_count < max_live_entries) .admit else .capacity_exhausted;
 }
 
-pub const Presentation = enum {
+const Presentation = enum {
     observe_initially,
     return_running,
 };
@@ -197,7 +197,7 @@ pub const DeliveryState = struct {
     }
 };
 
-pub const Tombstone = struct {
+const Tombstone = struct {
     terminal_state: TerminalState,
     status: ?command_contract.CommandStatus,
     delivered_output_end: u64,

@@ -171,7 +171,7 @@ fn appendLeavingOut(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8
 /// none: the escape sequences and zero-width characters after it draw no
 /// cell, as `rowFirstCell` reads them. An opener from here on is one that
 /// `appendRowText` leaves out.
-pub fn rowCellsEnd(text: []const u8) usize {
+fn rowCellsEnd(text: []const u8) usize {
     var scan: RowCellsScan = .{ .text = text };
     while (scan.next()) |_| {}
     return scan.cells_end;

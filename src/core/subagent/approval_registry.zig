@@ -20,7 +20,7 @@ pub const Error = error{
     WrongChild,
 };
 
-pub const ResolveResult = enum { accepted, rejected };
+const ResolveResult = enum { accepted, rejected };
 
 pub const WorkerRoute = struct {
     context: *anyopaque,

@@ -29,7 +29,7 @@ const CurrentExecutablePathFn = *const fn (
     []u8,
 ) upgrade_helpers.ExecutablePathError![]const u8;
 
-pub const Deps = struct {
+const Deps = struct {
     ctx: ?*anyopaque = null,
     current_executable_path: CurrentExecutablePathFn = currentExecutablePathDefault,
 };

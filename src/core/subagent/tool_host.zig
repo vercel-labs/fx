@@ -373,7 +373,7 @@ test "managed execution receipts retain the pending contract" {
 /// supplies its own, since only it can build that agent's next turn: the
 /// report joins a running turn, or wakes the idle agent with the user's last
 /// request as root context. It never interrupts the model.
-pub const ReportSink = struct {
+const ReportSink = struct {
     context: ?*anyopaque = null,
     /// Called with the host the delivery comes from. It never blocks: the
     /// runtime copies what it keeps and delivers it later.
@@ -440,7 +440,7 @@ pub const ModelOverrideResolver = struct {
 /// Checks a subagent's waiting call as if the parent made it, under the
 /// parent's own permission mode, rules, grants, reviewer and prompter.
 /// Null means allowed; otherwise the reason it was refused, owned by `arena`.
-pub const ApprovalCheck = struct {
+const ApprovalCheck = struct {
     context: *anyopaque,
     check_fn: *const fn (*anyopaque, Allocator, types.ToolCall) anyerror!?[]const u8,
 };

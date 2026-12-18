@@ -3160,7 +3160,7 @@ fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
 /// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the change still
 /// reaches the agent it was made for (`gatedTarget`) and no hook refused it; a drop names its cause. A model pick's
 /// effort, once allowed, changes its model too.
-pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
+fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
     const Notices = app_permission_runtime.Runtime(@TypeOf(app.*));
     const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
         .agent => |agent| agent,
