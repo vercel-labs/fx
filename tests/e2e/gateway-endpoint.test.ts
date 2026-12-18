@@ -168,9 +168,13 @@ function settingsPath(home: string): string {
   return join(home, ".fx", "settings.json");
 }
 
-/** A temp HOME with the setting, its key file, and a saved fx login it selects. */
+/**
+ * A temp HOME with the setting, its key file, and a saved fx login it selects.
+ * With `signedIn: false`, the setting and its key file are the only credential,
+ * as a setup tool such as Vercel Desktop leaves a profile.
+ */
 async function setUp(
-  options: { hostname?: "127.0.0.1" | "::1"; keyMode?: number; baseUrl?: string; provider?: string; issuer?: string } = {},
+  options: { hostname?: "127.0.0.1" | "::1"; keyMode?: number; baseUrl?: string; provider?: string; issuer?: string; signedIn?: boolean } = {},
 ) {
   const gateway = new StrictGateway(options.hostname ?? "127.0.0.1");
   const home = createIsolatedTestHome();
@@ -178,12 +182,13 @@ async function setUp(
   fixtures.push(fixture);
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
   chmodSync(join(home, ".fx"), 0o700);
-  writeFxLogin(home, options.issuer ?? "https://vercel.com", LOGIN_TOKEN);
+  const signedIn = options.signedIn ?? true;
+  if (signedIn) writeFxLogin(home, options.issuer ?? "https://vercel.com", LOGIN_TOKEN);
   writeFileSync(
     settingsPath(home),
     JSON.stringify({
       ...(options.provider ? { provider: options.provider } : {}),
-      credential_source: "fx_login",
+      ...(signedIn ? { credential_source: "fx_login" } : {}),
       gateway_endpoint: { base_url: options.baseUrl ?? gateway.baseUrl, key_file: KEY_FILE },
       models: { gateway: MODEL },
     }) + "\n",
@@ -359,6 +364,16 @@ describe("gateway endpoint setting", () => {
     expect(ask.code, ask.stderr).toBe(0);
     expect(ask.stdout).toContain(ANSWER);
     expect(gateway.routes).toContain(CHAT);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  test("fx ask runs on the endpoint when the setting and its key file are the only credential", async () => {
+    const { fixture, gateway } = await setUp({ signedIn: false });
+    gateway.plan(MODELS, CHAT, CREDITS);
+    const ask = await fx(fixture, ["ask", "--json", "--auto", "Say the answer."], { AI_GATEWAY_API_KEY: undefined });
+    expect(ask.code, ask.stderr).toBe(0);
+    expect(JSON.parse(ask.stdout).final_output).toBe(ANSWER);
+    expect(gateway.agentChatBearers).toEqual([`Bearer ${KEY}`]);
     expectOnlyTheEndpoint(fixture);
   }, TIMEOUT);
 
