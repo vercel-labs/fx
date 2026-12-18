@@ -1036,7 +1036,7 @@ pub const Registry = struct {
         var item = try buildItem(self.alloc, spec, exec_id, every_ms, config, false);
         errdefer freeItem(self.alloc, &item);
         var copies: usize = 0;
-        for (self.items.items) |*old| copies += @intFromBool(isHeldCopy(old, &item));
+        for (self.items.items) |*old| copies += @intFromBool(isHeldCopy(old, definitionView(&item)));
         // A start reports errors in its own request (`every`, `until`) before the limit, which counts the held copies it replaces.
         if (self.items.items.len - copies >= max_monitors) return error.TooManyMonitors;
         item.in_flight = in_flight;
@@ -1050,7 +1050,7 @@ pub const Registry = struct {
         while (copies > 0 and index > 0) {
             index -= 1;
             const old = &self.items.items[index];
-            if (!isHeldCopy(old, &self.items.items[self.items.items.len - 1])) continue;
+            if (!isHeldCopy(old, definitionView(&self.items.items[self.items.items.len - 1]))) continue;
             debug_trace.logf("monitor", "event=drop id={s} reason=replaced_by_start", .{traceId(old.id)});
             const removed = self.items.orderedRemove(index);
             freeItem(self.alloc, &removed);
@@ -1111,6 +1111,24 @@ pub const Registry = struct {
         if (number +| 1 > self.next_id) self.next_id = number +| 1;
         if (active_stream) self.version += 1;
         self.menu_revision +%= 1;
+    }
+
+    /// Whether a start of `definition` fits under the limit, where the held
+    /// copies it would replace do not count: the same rule `start` applies, so
+    /// a tool can ask before it spawns anything. A tool asks before admission
+    /// settles the placement, so this ignores it; `start` matches it exactly.
+    pub fn fitsStart(self: *Registry, definition: saved.Entry) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var copies: usize = 0;
+        for (self.items.items) |*old| {
+            var probe = definition;
+            probe.placement = if (old.placement) |p| toSavedPlacement(p) else null;
+            probe.placement_profile = old.placement_profile;
+            copies += @intFromBool(isHeldCopy(old, probe));
+        }
+        return self.items.items.len - copies < max_monitors;
     }
 
     /// Marks restored monitor `id` as one fx approved, once its saved
@@ -3107,9 +3125,9 @@ fn definitionView(item: *const Item) saved.Entry {
 
 /// Whether `old` is a copy of `new` that fx holds and never approved, such as
 /// one an older fx started: `new`, which fx approved, replaces it.
-fn isHeldCopy(old: *const Item, new: *const Item) bool {
+fn isHeldCopy(old: *const Item, new: saved.Entry) bool {
     return !old.approved and old.held and old.paused and !old.stopping and old.exec_id.len == 0 and
-        saved.sameDefinition(definitionView(old), definitionView(new));
+        saved.sameDefinition(definitionView(old), new);
 }
 
 fn optionalSliceEql(a: ?[]const u8, b: ?[]const u8) bool {

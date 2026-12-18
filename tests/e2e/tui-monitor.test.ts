@@ -833,6 +833,84 @@ scenario("the agent starting the same command under a new label replaces the hel
   await third.quit();
 });
 
+/// Fills the session with 16 monitors: a watch (mon-1) and 15 reminders, then
+/// takes back fx's approval of the watch only, as an older fx left it.
+async function fillWithHeldWatch(profile: Profile, env: Record<string, string>): Promise<{ id: string; pid: number }> {
+  const reminders = Array.from({ length: 15 }, (_, i) => () => fakeGatewayToolCall(`r${i}`, "monitor", { action: "start", every: "1d", prompt: `Check ${i}`, label: `r${i}` }));
+  profile.script("Fill the monitors.", [
+    () => fakeGatewayToolCall("w1", "monitor", { action: "start", command: QUIET, label: "old" }),
+    ...reminders,
+    () => fakeGatewayFinalText("FILLED"),
+  ]);
+  const first = await profile.launch({ env });
+  await first.session.sendText("Fill the monitors.");
+  await first.session.waitForReplyAndTurnEnd("FILLED", 60_000);
+  const id = first.current()!;
+  const pid = await pidOf(profile);
+  await first.quit();
+  const ledger = JSON.parse(readFileSync(approvalsPath(profile, id), "utf8"));
+  expect(ledger.approved).toHaveLength(16);
+  ledger.approved.shift();
+  writeFileSync(approvalsPath(profile, id), JSON.stringify(ledger));
+  return { id, pid };
+}
+
+scenario("at the monitor limit, the agent starting the same command under a new label replaces the held copy fx holds no approval for, and a different command meets the limit", async (profile) => {
+  const env = { ...TRACED, FX_PERMISSION_MODE: "full-access" };
+  const { id, pid } = await fillWithHeldWatch(profile, env);
+  const second = await profile.launch({ args: ["-r", id], env });
+  await second.session.waitForText("paused 1 saved monitor", 30_000);
+  expect(monitorTrace(profile, "event=restore_paused id=mon-1 reason=unapproved")).toHaveLength(1);
+  profile.script("Start it again.", [
+    () => fakeGatewayToolCall("n1", "monitor", { action: "start", command: QUIET, label: "new" }),
+    () => fakeGatewayToolCall("n2", "monitor", { action: "start", command: "echo other; sleep 600", label: "other" }),
+    () => fakeGatewayFinalText("AGAIN_DONE"),
+  ]);
+  const before = profile.gateway.requests.length;
+  await second.session.sendText("Start it again.");
+  await second.session.waitForReplyAndTurnEnd("AGAIN_DONE", 30_000);
+  expect(monitorTrace(profile, "event=drop id=mon-1 reason=replaced_by_start")).toHaveLength(1);
+  expect(monitorTrace(profile, "event=start id=mon-17")).toHaveLength(1);
+  const newPid = await pidOf(profile, pid);
+  expect(processAlive(newPid)).toBe(true);
+  expect(profile.gateway.requests.length).toBe(before + 3);
+  expect(profile.gateway.requests.at(-1)!.body).toContain("monitor limit reached");
+  await second.quit();
+  expect(processAlive(newPid)).toBe(false);
+  const saved = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
+  expect(saved.monitors).toHaveLength(16);
+  expect(saved.monitors.map((m: { id: string }) => m.id)).not.toContain("mon-1");
+});
+
+scenario("at the monitor limit, a held copy saved with another placement is no copy: the start's shell is stopped and the limit holds", async (profile) => {
+  const env = { ...TRACED, FX_PERMISSION_MODE: "full-access" };
+  const { id, pid } = await fillWithHeldWatch(profile, env);
+  // The check before the shell starts leaves the placement out; the final
+  // match in the registry does not, so this start spawns, then is refused.
+  const record = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
+  record.monitors[0].placement = "isolated";
+  writeFileSync(recordPath(profile, id), JSON.stringify(record));
+
+  const second = await profile.launch({ args: ["-r", id], env });
+  await second.session.waitForText("paused 1 saved monitor", 30_000);
+  profile.script("Start it again.", [
+    () => fakeGatewayToolCall("n1", "monitor", { action: "start", command: QUIET, label: "new" }),
+    () => fakeGatewayFinalText("REFUSED_DONE"),
+  ]);
+  await second.session.sendText("Start it again.");
+  await second.session.waitForReplyAndTurnEnd("REFUSED_DONE", 30_000);
+  const refusal = profile.gateway.requests.at(-1)!.body;
+  expect(refusal).toContain("monitor limit reached: 16 monitors run.");
+  // Not the check before the shell starts, which adds "Stop one first."
+  expect(refusal).not.toContain("Stop one first");
+  expect(monitorTrace(profile, "event=drop")).toHaveLength(0);
+  const spawnedPid = await pidOf(profile, pid);
+  await waitFor(() => !processAlive(spawnedPid), "the refused start's shell to stop", 15_000);
+  await second.quit();
+  const saved = JSON.parse(readFileSync(recordPath(profile, id), "utf8"));
+  expect(saved.monitors[0]).toMatchObject({ id: "mon-1", placement: "isolated" });
+});
+
 scenario("/284: once the agent starts a monitor in a session with a forged snapshot, fx replaces both files and the next reopen restarts only that monitor", async (profile) => {
   const shell = await profile.launch({ env: TRACED });
   await shell.prompt("Forge session.", "FORGE_OK");
