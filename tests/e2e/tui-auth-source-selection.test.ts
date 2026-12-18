@@ -7410,6 +7410,153 @@ tmuxTest(
   60_000,
 );
 
+/** A model reply that stays open until `finish`, and records whether fx
+ * closed it first, as a cancelled request does. */
+function heldMainReply() {
+  const encoder = new TextEncoder();
+  let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let cancelled = false;
+  let finished = false;
+  const stop = () => {
+    if (timer) clearInterval(timer);
+    timer = undefined;
+  };
+  const response = new Response(
+    new ReadableStream<Uint8Array>({
+      start(value) {
+        controller = value;
+        const keepAlive = () => {
+          if (finished || cancelled) return;
+          try {
+            value.enqueue(encoder.encode(": hold-response\n\n"));
+          } catch {
+            cancelled = true;
+            stop();
+          }
+        };
+        keepAlive();
+        timer = setInterval(keepAlive, 50);
+      },
+      cancel() {
+        cancelled = true;
+        stop();
+      },
+    }),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+  return {
+    response,
+    get cancelled() {
+      return cancelled;
+    },
+    finish(text: string) {
+      if (finished || cancelled || !controller) throw new Error("the held reply is not open");
+      finished = true;
+      stop();
+      controller.enqueue(encoder.encode(
+        `data: ${JSON.stringify({ type: "text-delta", id: "answer_1", delta: text })}\n\n` +
+          `data: ${JSON.stringify({ type: "finish", finishReason: { unified: "stop", raw: "stop" } })}\n\ndata: [DONE]\n\n`,
+      ));
+      controller.close();
+    },
+  };
+}
+
+// The card's Sign in opens a subagent's sign-in, and its team list shows over
+// main's running turn. Ctrl+C there steps the picker back, as Esc does, and
+// never reaches main's turn: main's request stays open, and its reply lands.
+tmuxTest(
+  "Ctrl+C on a subagent's team list over main's running turn closes the list, and main's request stays open",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-team-list-ctrl-c-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    const mainReply = heldMainReply();
+    let mainHeld = false;
+    let mainArrived!: () => void;
+    const mainOpen = new Promise<void>((resolve) => {
+      mainArrived = resolve;
+    });
+    let releaseRefusal!: () => void;
+    const refusalHeld = new Promise<void>((resolve) => {
+      releaseRefusal = resolve;
+    });
+    // Main hands a task to a subagent, and its next request stays open. The
+    // subagent's request is refused once main's is open. A later request of
+    // main's, such as for the subagent's message, gets a reply at once.
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      if (!body.includes("TEAM_STOP_MAIN_TASK")) {
+        await refusalHeld;
+        return Response.json({ error: { message: "bad request from test", type: "invalid_request_error" } }, { status: 400 });
+      }
+      if (!body.includes('"main_call_1"')) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "signer", message: "TEAM_STOP_CHILD_TASK" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      if (mainHeld) return fakeGatewayFinalText("TEAM_STOP_MAIN_LATER");
+      mainHeld = true;
+      mainArrived();
+      return mainReply.response;
+    }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+      teams: [
+        { id: "team_alpha", slug: "alpha-team", name: "Alpha Team" },
+        { id: "team_beta", slug: "beta-team", name: "Beta Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_alpha");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "input,auth",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("TEAM_STOP_MAIN_TASK");
+    await mainOpen;
+    releaseRefusal();
+    const card = await session.waitForPane((pane) => pane.includes(cardOf("signer")) && pane.includes("Sign in"), TIMEOUT);
+    const signIn = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      .find((match) => match?.[2].includes("Sign in"));
+    if (!signIn) throw new Error(`no Sign in option in:\n${card}`);
+    await session.sendKeys(signIn[1]);
+    await session.waitForPane((pane) => pane.includes("Vercel team · Search:") && pane.includes("Beta Team"), TIMEOUT);
+
+    await session.sendKeys("C-c");
+    const stepped = await session.waitForPane(
+      (pane) => !pane.includes("Vercel team · Search:") || pane.includes("Cancelled"),
+      TIMEOUT,
+    );
+    expect(stepped).not.toContain("Vercel team · Search:");
+    expect(stepped).not.toContain("Cancelled");
+    expect(stepped).not.toContain("ctrl+c again");
+    expect(mainReply.cancelled).toBe(false);
+
+    // The picker's first screen closes on the next Ctrl+C, and the subagent,
+    // which still waits, lends its card again.
+    await session.sendKeys("C-c");
+    const closed = await session.waitForPane((pane) => pane.includes(cardOf("signer")), TIMEOUT);
+    expect(closed).not.toContain("Cancelled");
+    expect(closed).not.toContain("ctrl+c again");
+    expect(mainReply.cancelled).toBe(false);
+
+    // Main's request was never cancelled, so its reply lands.
+    mainReply.finish("TEAM_STOP_MAIN_DONE");
+    await session.waitForText("TEAM_STOP_MAIN_DONE", TIMEOUT);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 tmuxTest(
   "a Codex sign-in that opens over a card's Change model gives the draft back, and the next key is kept",
   async () => {
