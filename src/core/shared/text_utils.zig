@@ -3172,9 +3172,6 @@ fn cutShortSecretStart(text: []const u8, floor: usize, end: usize) ?usize {
     return earliest;
 }
 
-/// What a redacted value is shown as.
-const redacted_marker = "[redacted]";
-
 /// RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
 pub fn isUriScheme(text: []const u8) bool {
     if (text.len == 0 or !std.ascii.isAlphabetic(text[0])) return false;
@@ -5583,14 +5580,6 @@ test "hasSecretKeyPart finds the key rule's names and parts with any separator a
     for (secret) |word| try std.testing.expect(hasSecretKeyPart(word));
     const plain = [_][]const u8{ "name", "owner", "region", "api", "key", "private", "pass" };
     for (plain) |word| try std.testing.expect(!hasSecretKeyPart(word));
-}
-
-fn firstDelimiter(text: []const u8, start: usize, delimiters: []const u8) usize {
-    var index = start;
-    while (index < text.len) : (index += 1) {
-        if (std.mem.findScalar(u8, delimiters, text[index]) != null) return index;
-    }
-    return text.len;
 }
 
 fn isAssignmentKeyChar(c: u8) bool {

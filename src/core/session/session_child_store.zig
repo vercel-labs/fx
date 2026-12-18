@@ -208,18 +208,8 @@ pub const ManagedFile = struct {
         return reader.interface.readSliceShort(out);
     }
 
-    pub fn relativeName(self: ManagedFile) []const u8 {
-        return self.impl.relative_name;
-    }
-
     pub fn displayPath(self: ManagedFile) ?[]const u8 {
         return self.impl.display_path;
-    }
-
-    /// Returns the verified open descriptor for immediate child stdio
-    /// inheritance. The ManagedFile remains the owner and must outlive spawn.
-    pub fn childStdioFile(self: ManagedFile) std.Io.File {
-        return self.impl.file;
     }
 };
 

@@ -45,8 +45,6 @@ pub const getProjectByName = api.getProjectByName;
 pub const createProject = api.createProject;
 
 pub const Stream = stream.Stream;
-pub const StreamCall = stream.Call;
-pub const StreamBody = stream.Body;
 pub const StreamLimits = stream.Limits;
 pub const StreamError = stream.StreamError;
 pub const openStream = stream.open;
@@ -57,15 +55,9 @@ pub const reattach_limits = stream.reattach_limits;
 pub const fsWriteLimits = stream.fsWriteLimits;
 pub const max_log_line_bytes = stream.max_log_line_bytes;
 
-pub const SandboxOutcome = sandbox.Outcome;
 pub const SandboxContext = sandbox.Context;
-pub const SandboxCommand = sandbox.Command;
 pub const SandboxSession = sandbox.Session;
-pub const ensureSandbox = sandbox.ensure;
-pub const runSandboxCommand = sandbox.runCommand;
 
-pub const PushOptions = sync.Options;
-pub const PushResult = sync.Result;
 pub const pushRoot = sync.push;
 pub const SandboxFailure = sandbox.Failure;
 pub const loginRejected = attempt.loginRejected;
@@ -83,8 +75,6 @@ pub const extend_below_ms = sandbox.extend_below_ms;
 
 pub const bringBack = bring_back.run;
 pub const BringBackInput = bring_back.Input;
-pub const BringBackResult = bring_back.Result;
-pub const BringBackReport = bring_back.Report;
 pub const BringBackCounts = bring_back.Counts;
 pub const BringBackFile = sandbox.BringBackFile;
 pub const SizeNote = sandbox.SizeNote;

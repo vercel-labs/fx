@@ -13,10 +13,10 @@ How fx decides, for each model request, where images go: inline, through the vis
 - Q5: Yes. The model gets images only when it can read them, a notice only when they are withheld, and the core gets flags, never bytes.
 - Q6: One turn loop per session builds requests. Parallel tools finish before the next request is built, and subagents run their own turn loops. No two writers share a core state.
 - Q7: The turn loop is the core state's only writer (`orchestrator.zig:6888-6891`, this change), so nothing is lost.
-- Q8: A reply nothing waits for, stale or duplicated, is ignored. A request delivered while a reply is owed replaces the waiting one, and the reply answers the newest. A reply after its turn ended meets a reset state.
+- Q8: A reply nothing waits for, stale or duplicated, is ignored. A request delivered while a reply is owed replaces the waiting one, and the reply answers the newest. A reply after its turn ended, or after the person picked another model, meets a state that waits for none.
 - Q9: Yes, today. The route is chosen before tool images trigger a second catalog check (`orchestrator.zig:7372` against `:7485`), so one request can mix two support values. The design asks first and decides after the reply (`image_route.zig:166-190`, this change), and `OneSnapshot` checks it.
 - Q10: The resolver's catalog, which its owner already guards against concurrent readers (`gateway_provider.zig:165-166`). It is unchanged. The core's state is a turn-local value.
-- Q11: A request delivered twice runs nothing more (`DuplicateRequestIsQuiet`). Model request retries are the gateway step's, unchanged.
+- Q11: A request delivered twice runs nothing more (`DuplicateRequestIsQuiet`). Model request retries are the gateway step's, unchanged. A request that a refused model's replacement continues is a new request on the picked model: the shell sends `model_changed` with the picked model's support first, so the route follows that model and not the refused one (`ModelChanged`, L16).
 - Q12: The capability request is a GET and safe to repeat, but the core never repeats it within a turn. A lost reply ends with the turn, and the next turn asks again.
 - Q13: `resolve_capabilities` is idempotent, keyed per turn by `resolved`. `notify_catalog_down` is not idempotent, keyed per turn by `notified`. `send` and `fail` happen once per request, and the core never re-emits them.
 - Q14: The catalog fetch keeps the transport's deadline. A timeout leaves the resolver failed and support unknown, so the request goes out without images and with the "could not confirm" notice. The caller assumes nothing about vision.
@@ -48,21 +48,22 @@ Not applicable: Q17, Q20, Q23, Q28 (the core writes nothing that can be partial,
 
 The laws `step` obeys. Each one is a named invariant or property in `spec/ImageRoute.tla`, checked by TLC over the whole model and on traces of the real core.
 
-- **L1 VisionImpliesNative**: a model the catalog lists with `vision` takes images inline, whatever its `file-input` tag says. One listed without vision does not, and an unlisted model or an unreachable catalog leaves support unknown.
+- **L1 VisionImpliesNative**: a model the catalog lists with `vision` takes images inline, whatever its `file-input` tag says. One listed without vision does not, and an unlisted model or an unreachable catalog leaves support unknown. A model the person picks during the turn is judged by its own entry, not the refused model's.
 - **L2 RouteModeCoherent**: the vision tool is offered exactly on the fallback route.
 - **L3 NativeExcludesFallback**: native delivery and the vision tool never meet in one request.
 - **L4 OneSnapshot**: a request's route, vision tool mode, and tool image handling all follow the one support value the state holds after the step (ordering).
 - **L5 UnknownNeverInline**: no image goes to a model the catalog has not confirmed (ownership: the catalog decides).
 - **L6 NoSilentWithhold**: tool images and images from earlier turns are attached, or withheld with a notice the model can act on, never neither. The vision tool is required exactly while images attached this turn wait for it (`RequiredWhenPending`).
 - **L7 FailExactlyWhenUnroutable**: a request whose images were attached this turn and have no route fails, with the reason that matches support. Nothing else fails, so an image from an earlier turn never blocks a turn.
-- **L8 ResolveOncePerTurn**: the core asks for capabilities only when images wait on unknown support (`ResolveOnlyWhenNeeded`), and at most once per turn (idempotence). This also makes the shell's effect loop end. A cancel that ends the ask before its reply leaves no reply owed: the shell sets the core back to its state before that request, so a request that steering starts in the same turn asks again, and none waits on a reply that never comes.
+- **L8 ResolveOncePerTurn**: the core asks for capabilities only when images wait on unknown support (`ResolveOnlyWhenNeeded`), and at most once per turn and model (idempotence). This also makes the shell's effect loop end. A cancel that ends the ask before its reply leaves no reply owed: the shell sets the core back to its state before that request, so a request that steering starts in the same turn asks again, and none waits on a reply that never comes.
 - **L9 NotifyOncePerTurn**: the user hears about a down catalog only for images it withholds (`NotifyOnlyWhenDown`), and at most once per turn (idempotence).
 - **L10 DuplicateRequestIsQuiet**: a request delivered while a reply is owed runs nothing, and a reply nothing waits for changes nothing (`StaleReplyIsQuiet`) (idempotence and ordering).
 - **L11 Bounded**: at most one waiting request, and at most two effects per step, a notice and then one answer (bounds).
-- **L12 Answered**: every request that waits for a reply is answered, unless its turn ends first (liveness).
+- **L12 Answered**: every request that waits for a reply is answered, unless its turn ends or the person picks another model first (liveness).
 - **L13 DecideOnlyWhenReady**: a decision comes only once no reply is owed. While one is owed, the turn has asked once and decided nothing (`PendingWaitsForReply`) (ordering).
 - **L14 TurnResets**: a new turn, and a new process after a crash, start with no request waiting and no capability request or notice spent.
 - **L15 AskedBeforeUnknown**: a turn judges support unknown, by withholding images as unconfirmed or by failing for it, only after it asked the catalog in that turn (ordering).
+- **L16 ModelChangeResets**: when the person picks another model for a request the turn's model refused, the turn goes on with nothing owed or emitted and its capability request unspent, so it asks the catalog about the picked model before it judges that model's support unknown. The catalog-down notice the turn gave stays spent.
 
 ## Enforcement
 
@@ -76,7 +77,7 @@ The laws `step` obeys. Each one is a named invariant or property in `spec/ImageR
 | R4 | pass | The gateway catalog is the source, the resolver caches it, and the core keeps one snapshot per turn that only a reply to its own request replaces. | `inv:VisionImpliesNative`, `inv:OneSnapshot`, `prop:StaleReplyIsQuiet` |
 | R5 | pass | One event per request, at most one capability request per turn, at most two effects per step. Image bytes per request are capped as in Q2. | `inv:Bounded`, `prop:ResolveOncePerTurn`, `inv:ResolveOnlyWhenNeeded` |
 | R6 | pass | Only the capability request repeats safely, and the core still sends it once per turn. Sends, failures, and notices are never re-emitted. | `prop:DuplicateRequestIsQuiet`, `prop:NotifyOncePerTurn`, `prop:ResolveOncePerTurn` |
-| R7 | pass | Crashes, a down or missing catalog, and lost, stale, and duplicated replies are actions in the model, and the code is checked on traces that inject them. | `inv:UnknownNeverInline`, `inv:TurnResets`, `prop:Answered`, `inv:FailExactlyWhenUnroutable`, `driver:code-to-spec`, `driver:binary-to-spec` |
+| R7 | pass | Crashes, a down or missing catalog, a model picked mid-turn, and lost, stale, and duplicated replies are actions in the model, and the code is checked on traces that inject them. | `inv:UnknownNeverInline`, `inv:TurnResets`, `prop:Answered`, `inv:FailExactlyWhenUnroutable`, `driver:code-to-spec`, `driver:binary-to-spec` |
 | R8 | n/a | No saved format or protocol changes (Q27). The routing decision is never saved. | |
 | R9 | pass | It drops two inherited flaws: the `file-input` rule and the re-resolve after the route is chosen. | `mutation:S1`, `mutation:C1`, `mutation:S2`, `mutation:C7`, `inv:OneSnapshot` |
 | R10 | fail | Accepted. The reported bug needs one line. The pure core, its harness, and the drivers exist so the ordering fix (Q9) is checkable against a model, as G6 requires. | `review:the core adds no setting, cache, or provider table; Q34 and Final design name what could be removed`, `driver:spec-to-code` |
@@ -86,7 +87,7 @@ The laws `step` obeys. Each one is a named invariant or property in `spec/ImageR
 
 | Law | Statement | Enforced by |
 | --- | --- | --- |
-| L1 | Vision means native | `inv:VisionImpliesNative`, `trace:VisionImpliesNative`, `mutation:S1`, `mutation:C1`, `zig:src/core/images/image_route.zig#a catalog that lists vision makes image input native with or without file input`, `zig:src/core/config/model_capabilities.zig#image input support distinguishes unknown native and non native capability`, `zig:src/core/agent/runtime/tests/gateway_flow.zig#processQueuedPrompt routes images natively whenever the catalog lists vision`, `e2e:tests/e2e/file-tool-paths.test.ts#read_file attaches a workspace image inline for a vision model without file input`, `sdk:sdk/tests/test-agent-images.mjs#A host tool's image reaches a model the catalog lists with vision but not` |
+| L1 | Vision means native | `inv:VisionImpliesNative`, `trace:VisionImpliesNative`, `mutation:S1`, `mutation:C1`, `mutation:S24`, `mutation:C23`, `zig:src/core/images/image_route.zig#a model picked during a turn routes the next request by its own support`, `zig:src/core/images/image_route.zig#a catalog that lists vision makes image input native with or without file input`, `zig:src/core/config/model_capabilities.zig#image input support distinguishes unknown native and non native capability`, `zig:src/core/agent/runtime/tests/gateway_flow.zig#processQueuedPrompt routes images natively whenever the catalog lists vision`, `e2e:tests/e2e/file-tool-paths.test.ts#read_file attaches a workspace image inline for a vision model without file input`, `sdk:sdk/tests/test-agent-images.mjs#A host tool's image reaches a model the catalog lists with vision but not` |
 | L2 | Vision tool only on the fallback route | `inv:RouteModeCoherent`, `trace:RouteModeCoherent`, `mutation:S18`, `mutation:C17`, `zig:src/core/images/image_route.zig#every decision reads one support value` |
 | L3 | Native excludes the vision tool | `inv:NativeExcludesFallback`, `trace:NativeExcludesFallback`, `mutation:S19`, `mutation:C18`, `sdk:sdk/tests/test-agent-images.mjs#a native image model is not offered the vision tool` |
 | L4 | One snapshot per request | `inv:OneSnapshot`, `trace:OneSnapshot`, `mutation:S2`, `mutation:C7` |
@@ -101,6 +102,7 @@ The laws `step` obeys. Each one is a named invariant or property in `spec/ImageR
 | L13 | Decide only when no reply is owed | `inv:DecideOnlyWhenReady`, `inv:PendingWaitsForReply`, `trace:DecideOnlyWhenReady`, `trace:PendingWaitsForReply`, `mutation:S13`, `mutation:C12`, `mutation:S14`, `mutation:C13` |
 | L14 | Turns and processes start clean | `inv:TurnResets`, `trace:TurnResets`, `mutation:S9`, `mutation:C8` |
 | L15 | Unknown only after asking | `inv:AskedBeforeUnknown`, `trace:AskedBeforeUnknown`, `mutation:S23`, `mutation:C22`, `zig:src/core/images/image_route.zig#the core keeps the model's laws on arbitrary event sequences`, `zig:src/core/images/image_route.zig#the core keeps the model's laws on seeded random event sequences` |
+| L16 | A picked model starts its own snapshot | `prop:ModelChangeResets`, `trace:ModelChangeResets`, `mutation:S25`, `mutation:C24`, `mutation:S26`, `mutation:C25`, `zig:src/core/images/image_route.zig#a model picked during a turn is asked about once, and the catalog notice stays spent`, `zig:src/core/agent/runtime/tests/gateway_flow.zig#a model picked for a refused request routes the turn's image by the picked model's support` |
 
 ## Final design
 
@@ -113,7 +115,7 @@ The laws `step` obeys. Each one is a named invariant or property in `spec/ImageR
 `src/core/images/image_route.zig` (this change) imports only `std` outside its tests.
 
 - **State** (`:107-116`): `support`, the turn's one capability snapshot; `resolved` and `notified`, the turn's spent capability request and notice; `pending`, the request waiting for a reply, if any.
-- **Events** (`:118-127`): `turn_started(Support)`, `request_ready(Request)`, and `capabilities_resolved(Support)`. Time does not enter. I/O results arrive as `capabilities_resolved`, and failures arrive as the support value they produce.
+- **Events** (`:118-127`): `turn_started(Support)`, `request_ready(Request)`, `capabilities_resolved(Support)`, and `model_changed(Support)`, which a pick for a refused request sends. Time does not enter. I/O results arrive as `capabilities_resolved`, and failures arrive as the support value they produce.
 - **Effects** (`:135-146`), a tagged union of values: `resolve_capabilities`, `notify_catalog_down`, `send(Decision)`, and `fail(FailReason)`. At most two per step, returned in a fixed buffer with no allocation (`:148-156`).
 - **`step`** (`:158-164`) dispatches to three pure functions: `onRequest` (`:166-181`), `onResolved` (`:183-190`), and `decide` (`:192-205`). `decision` (`:207-225`) maps one support value and one request to a route, a vision tool mode, and a tool image handling. Absence is `?Request`, and errors are the `fail` effect. Nothing panics, and mutation is limited to `var next` copies inside one function.
 - **`abstract`** (`:235-251`) maps a state onto the spec's `support`, `resolved`, `notified`, and `pending`.
@@ -122,7 +124,7 @@ The laws `step` obeys. Each one is a named invariant or property in `spec/ImageR
 
 The turn loop in `processQueuedPromptLoop` is the only code that runs effects.
 
-- It starts the core's state with `turn_started` (`orchestrator.zig:6888-6891`, this change).
+- It starts the core's state with `turn_started` (`orchestrator.zig:6888-6891`, this change), and sends `model_changed` when a pick for a refused request moves the turn to another model (`modelChangedForImages`).
 - For each request, it builds the `Request` flags, including whether a tool image survives `withholdDroppedImages` (`requestHasToolImages`, `:6199-6208`).
 - It then runs the effect loop: a capability request becomes `deps.resolve_model_capabilities` and its reply event, a notice is recorded, and `send` or `fail` is taken (`:7325-7366`).
 - The decision drives the user-image projection, the vision tool mode, tool image materialization, and the notice (`:7367-7496`).

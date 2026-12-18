@@ -5999,10 +5999,6 @@ const PromptContextFixture = struct {
             .permission_mode = self.permission_mode,
         };
     }
-
-    fn staticInput(self: *PromptContextFixture) StaticContextInput {
-        return .{ .project_context = self.project_context };
-    }
 };
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
@@ -6137,13 +6133,23 @@ test "gateway_system_prompt: evidence and local conventions without a fixed sear
     try expectDefaultPromptContains("Read existing work before editing");
     try expectDefaultPromptContains("When asked to make a change, carry it out");
     try expectDefaultPromptContains("skills the user requests");
+    try expectDefaultPromptContains("use skills that clearly match the task, not only the ones the user names");
+    try expectDefaultPromptContains("For questions about the workspace, inspect it before you answer. Do not answer from memory.");
+    try expectDefaultPromptContains("Never say you cannot access files or run commands when the tools are available.");
     try expectDefaultPromptDoesNotContain("Use every named available skill");
-    try expectDefaultPromptDoesNotContain("search the exact symbol once");
+}
+
+test "gateway_system_prompt: a change covers every path to it" {
+    try expectDefaultPromptContains("find every path to it: every caller, every copy of the same logic, everything that uses its result");
+    try expectDefaultPromptContains("Fix all of them, or say why one stays.");
+    try expectDefaultPromptContains("Search the exact name once; separate real callers from definitions, imports, and tests.");
 }
 
 test "gateway_system_prompt: source routing" {
     // A service and a checkout of its source can share a name (tests/evals/mcp-routing.test.ts).
     try expectDefaultPromptContains("Distinguish using a service from editing its source code");
+    try expectDefaultPromptContains("When the user names a service, app, or tool, use the connection to it, even if a local file or folder has the same name.");
+    try expectDefaultPromptDoesNotContain("MCP");
     try expectDefaultPromptContains("Check versions when they matter");
     try expectDefaultPromptContains("Cite web sources");
     try expectDefaultPromptContains("For help using fx, consult https://fx.sh/llms.txt when needed.");
@@ -6197,8 +6203,10 @@ test "gateway_system_prompt: safety and permission boundaries" {
 test "gateway_system_prompt: verify results before reporting or repeating an action" {
     try expectDefaultPromptContains("verify its outcome before repeating it");
     try expectDefaultPromptContains("Check the changed behavior");
-    try expectDefaultPromptContains("Report what you verified, what failed, and what remains uncertain");
+    try expectDefaultPromptContains("Report what you did, how you checked it, the result, and what remains uncertain");
+    try expectDefaultPromptContains("Send independent tool calls together in one step.");
     try expectDefaultPromptDoesNotContain("Retry only with new evidence");
+    try expectDefaultPromptDoesNotContain("exit code");
 }
 
 test "gateway_system_prompt: static guidance is capability-neutral" {

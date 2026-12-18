@@ -533,10 +533,6 @@ pub const TurnContext = struct {
         return self.hosted_worker orelse &self.worker;
     }
 
-    pub fn managedExecutionRuntime(self: *TurnContext) *managed_execution.Runtime {
-        return &self.managed_executions;
-    }
-
     pub fn appendLiveText(_: *TurnContext, _: []const u8) void {}
 
     pub fn appendLiveEvent(
