@@ -11489,6 +11489,14 @@ fn buildToolExecutionRootUserContext(
     );
 }
 
+/// Whether a request's images can go through the vision tool: the provider
+/// offers it, it is registered, and the model takes tools, since the fallback
+/// asks the model to call it.
+fn visionToolReachable(deps: *const AgentRuntimeDeps, config: Config, capabilities: model_capabilities.Capabilities) bool {
+    return config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null and
+        !capabilities.refuses_tools;
+}
+
 /// The vision tool mode the request offers, for the mode the image route chose.
 fn visionToolMode(mode: image_route.VisionMode) runtime_gateway_step.VisionToolMode {
     return switch (mode) {
@@ -13657,19 +13665,16 @@ fn processQueuedPromptLoop(
             // decision it returns (`tests/tla/image_route/spec/ImageRoute.tla`
             // OneSnapshot).
             const user_images = requestUserImages(recovery_source_messages, current_user_message_index);
-            const request_catalog_failure = if (deps.model_catalog_failure) |failure| failure(deps.ctx) else null;
-            // The fallback asks the model to call the vision tool, which a
-            // model that takes no tools cannot do.
-            const vision_fallback = config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null and
-                !request_capabilities.refuses_tools;
-            var image_event: image_route.Event = .{ .request_ready = .{
+            var request_catalog_failure = if (deps.model_catalog_failure) |failure| failure(deps.ctx) else null;
+            var image_request: image_route.Request = .{
                 .user_images = job.images.len > 0 or user_images.this_turn,
                 .earlier_images = user_images.earlier,
                 .pending_images = pending_image_ids.len > 0,
                 .tool_images = requestHasToolImages(recovery_source_messages),
-                .fallback = vision_fallback,
+                .fallback = visionToolReachable(deps, config, request_capabilities),
                 .catalog_down = request_catalog_failure != null,
-            } };
+            };
+            var image_event: image_route.Event = .{ .request_ready = image_request };
             var image_decision: ?image_route.Decision = null;
             var image_failure: ?image_route.FailReason = null;
             var notify_catalog_down = false;
@@ -13698,6 +13703,21 @@ fn processQueuedPromptLoop(
                     .fail => |reason| image_failure = reason,
                 };
                 image_event = reply orelse break;
+                // The reply can change the request's other facts too, as for
+                // a picked model the catalog fx held did not list: whether
+                // the model takes tools, and so can call the vision tool, and
+                // whether the catalog is down, which asking may have found
+                // out first. The core gets the request again with both, and
+                // the reply answers that newest request
+                // (`tests/tla/image_route/spec/ImageRoute.tla` RequestReady).
+                request_catalog_failure = if (deps.model_catalog_failure) |failure| failure(deps.ctx) else null;
+                image_request.fallback = visionToolReachable(deps, config, request_capabilities);
+                image_request.catalog_down = request_catalog_failure != null;
+                const refreshed = image_route.step(image_route_state, .{ .request_ready = image_request });
+                // A request delivered while a reply is owed runs nothing
+                // (ImageRoute.tla DuplicateRequestIsQuiet).
+                std.debug.assert(refreshed.effects().len == 0);
+                image_route_state = refreshed.state;
             }
             if (image_failure) |reason| switch (reason) {
                 .capability_unknown => {

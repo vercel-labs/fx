@@ -3253,6 +3253,183 @@ test "a model picked for a refused request routes the turn's image by the picked
     }
 }
 
+/// A model the person picks for a refused request, which the catalog fx holds
+/// does not list, so the turn asks the catalog about it before the model's
+/// first request.
+const UnlistedPick = enum {
+    /// The model reads neither images nor tools; an image is attached now.
+    toolless_attached,
+    /// The model reads neither images nor tools; an earlier turn left an image.
+    toolless_earlier,
+    /// The catalog goes down as the turn asks about the model; an earlier
+    /// turn left an image.
+    catalog_down_earlier,
+    /// The model takes tools but no images; an image is attached now.
+    tools_attached,
+};
+
+/// Runs `case` for a waiting subagent's request, then a root request, and
+/// checks that each image choice of the picked model's request reads the
+/// catalog's answer about that model: whether it reads images, whether it
+/// takes tools and so can call the vision tool, and whether the catalog is
+/// down (`tests/tla/image_route/design/DESIGN.md` L7, L9, L16).
+fn expectUnlistedPickRoute(case: UnlistedPick) !void {
+    const alloc = std.testing.allocator;
+    const refused = "test/refused-plain";
+    const picked = "test/picked-unlisted";
+    const not_found: FakeCompletion = .{
+        .status = .not_found,
+        .err_body = "{\"error\":{\"message\":\"Model 'refused' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+    };
+    const vision_calls = [_]ToolCall{toolCall("call_pick_vision", "vision", "{\"image_ids\":[1],\"focus\":\"inspect\"}")};
+    const vision_reply = "{\"images\":[{\"image_id\":1,\"status\":\"ok\",\"summary\":\"text route evidence\",\"visible_text\":[],\"details\":[]}]}";
+    const listed = [_]ModelCapabilityOverride{
+        .{ .model = refused, .capabilities = .{ .image_input_support = .non_native } },
+        .{ .model = picked, .capabilities = .{ .image_input_support = .unknown } },
+    };
+    const toolless: model_capabilities.Capabilities = .{ .catalog_listed = true, .refuses_tools = true, .image_input_support = .non_native, .context_window = 32_000 };
+    const with_tools: model_capabilities.Capabilities = .{ .catalog_listed = true, .image_input_support = .non_native, .context_window = 32_000 };
+    const to_answer = [_]FakeCompletion{ not_found, .{ .content = "Picked model answer" } };
+    const to_vision = [_]FakeCompletion{
+        not_found,
+        .{ .tool_calls = &vision_calls },
+        .{ .content = vision_reply },
+        .{ .content = "Text route answer" },
+    };
+    for ([_]runtime_config.TurnOrigin{ .subagent, .root }) |origin| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const image_path = try writeTestImagePath(alloc, &tmp);
+        defer alloc.free(image_path);
+        const image = try testCapturedImage(alloc, &tmp, image_path, 1);
+        defer types.freeImageAttachment(alloc, image);
+        var images = [_]types.ImageAttachment{image};
+        const answered = [_]ModelCapabilityOverride{ listed[0], .{ .model = picked, .capabilities = switch (case) {
+            .toolless_attached, .toolless_earlier => toolless,
+            .catalog_down_earlier => .{ .image_input_support = .unknown },
+            .tools_attached => with_tools,
+        } } };
+        var gateway = FakeGateway.init(alloc, switch (case) {
+            .toolless_attached => to_answer[0..1],
+            .toolless_earlier, .catalog_down_earlier => to_answer[0..],
+            .tools_attached => to_vision[0..],
+        });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.capability_overrides = &answered;
+        hooks.available_capability_overrides = &listed;
+        if (case == .catalog_down_earlier) hooks.catalog_down_on_resolving = picked;
+        hooks.tool_registry = .{ .tools = test_support.vision_agent_test_tools[0..] };
+        var vision_runtime = VisionAgentToolRuntime{ .alloc = alloc };
+        defer vision_runtime.deinit();
+        hooks.execute_delegate = vision_runtime.delegate();
+        var fixture = PromptFixture{};
+        var continue_flag: std.atomic.Value(bool) = .init(false);
+        var pick_flag: std.atomic.Value(bool) = .init(false);
+        var config = fixture.config();
+        const picks = [_][]const u8{picked};
+        if (origin == .root) {
+            config.recovery_continue_flag = &continue_flag;
+            config.recovery_model_pick_flag = &pick_flag;
+            hooks.pick_on_need_user = &pick_flag;
+            hooks.missing_model_picks = &picks;
+        } else {
+            pickForSubagentWait(&hooks, &config, &continue_flag, &pick_flag, picked, null);
+        }
+        var history = [_]HistoryTurn{.{ .assistant = .{
+            .user = .{ .text = @constCast("What is on this screen? [Image #1]"), .images = &images },
+            .assistant = @constCast("A sign-in form."),
+        } }};
+        var job = fixture.job();
+        job.model = @constCast(refused);
+        job.authorized_image_catalog = &images;
+        switch (case) {
+            .toolless_attached, .tools_attached => {
+                job.prompt = @constCast("Describe the attached image.");
+                job.images = &images;
+            },
+            .toolless_earlier, .catalog_down_earlier => {
+                job.prompt = @constCast("Which button signs in?");
+                job.history = history[0..];
+            },
+        }
+
+        switch (case) {
+            .toolless_attached => {
+                // No route reaches the picked model, and the turn says why
+                // before it sends the model anything.
+                try std.testing.expectError(error.SubscriptionNativeImageUnavailable, runFakePrompt(&gateway, &hooks, config, job));
+                try expectRequestModels(&gateway, &.{refused});
+                var said_why = false;
+                for (hooks.texts.items) |text| said_why = said_why or std.mem.find(u8, text, picked ++ " can't read images or use tools") != null;
+                try std.testing.expect(said_why);
+            },
+            .toolless_earlier => {
+                // The turn goes on without the earlier image, which leaves
+                // the request as a note, and without tools.
+                try runFakePrompt(&gateway, &hooks, config, job);
+                try expectRequestModels(&gateway, &.{ refused, picked });
+                try expectBodyNotContains(&gateway, 1, "\"type\":\"file\"");
+                try expectBodyNotContains(&gateway, 1, "\"name\":\"vision\"");
+                try expectBodyContains(&gateway, 1, "\"tools\":[]");
+                try expectBodyContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
+                try expectBodyContains(&gateway, 1, "this model does not accept inline images and no vision fallback is available");
+                try std.testing.expectEqualStrings("Picked model answer", hooks.finish_assistant_text.?);
+            },
+            .catalog_down_earlier => {
+                // The image waits for a catalog that can confirm the
+                // model, and the user hears once why it is not sent.
+                try runFakePrompt(&gateway, &hooks, config, job);
+                try expectRequestModels(&gateway, &.{ refused, picked });
+                try expectBodyNotContains(&gateway, 1, "\"type\":\"file\"");
+                try expectBodyNotContains(&gateway, 1, "\"name\":\"vision\"");
+                try expectBodyContains(&gateway, 1, "fx could not confirm image input support for this model");
+                var notices: usize = 0;
+                for (hooks.texts.items) |text| {
+                    if (std.mem.find(u8, text, "Earlier images aren't reaching the model right now") != null) notices += 1;
+                }
+                try std.testing.expectEqual(@as(usize, 1), notices);
+                try std.testing.expectEqualStrings("Picked model answer", hooks.finish_assistant_text.?);
+            },
+            .tools_attached => {
+                // The image waits for the vision tool, which the model
+                // must call first.
+                try runFakePrompt(&gateway, &hooks, config, job);
+                try expectRequestModels(&gateway, &.{ refused, picked, "google/gemini-2.5-flash", picked });
+                try expectBodyContains(&gateway, 1, "\"toolChoice\":{\"type\":\"required\"}");
+                try expectBodyContains(&gateway, 1, "\"name\":\"vision\"");
+                try expectBodyContains(&gateway, 1, "[Image #1]");
+                try expectBodyNotContains(&gateway, 1, "\"type\":\"file\"");
+                try expectBodyContains(&gateway, 2, "\"type\":\"file\"");
+                try expectBodyContains(&gateway, 3, "text route evidence");
+                try std.testing.expectEqualStrings("Text route answer", hooks.finish_assistant_text.?);
+            },
+        }
+        // Each case asked the catalog about the picked model before its
+        // request was judged.
+        var asked_picked = false;
+        for (hooks.capability_queries.items) |model| asked_picked = asked_picked or std.mem.eql(u8, model, picked);
+        try std.testing.expect(asked_picked);
+    }
+}
+
+test "an unlisted model picked for a refused request without tools or image input fails an attached image and says why" {
+    try expectUnlistedPickRoute(.toolless_attached);
+}
+
+test "an unlisted model picked for a refused request without tools or image input goes on without an earlier image" {
+    try expectUnlistedPickRoute(.toolless_earlier);
+}
+
+test "an unlisted model picked for a refused request tells the user once that a catalog gone down holds an earlier image" {
+    try expectUnlistedPickRoute(.catalog_down_earlier);
+}
+
+test "an unlisted model picked for a refused request that takes tools but no images sends an attached image through the vision tool" {
+    try expectUnlistedPickRoute(.tools_attached);
+}
+
 test "processQueuedPrompt rejects unadvertised native-route Vision calls before permission or execution" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
