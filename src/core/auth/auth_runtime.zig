@@ -1788,7 +1788,7 @@ const StartupCredentialTask = struct {
 
 pub const ProviderPreparationKind = std.meta.Tag(ProviderPreparationIntent);
 
-const ProviderPreparationIntent = union(enum) {
+pub const ProviderPreparationIntent = union(enum) {
     provider: struct {
         target: model_provider.ProviderId,
         allow_login: bool,
@@ -1851,6 +1851,8 @@ pub const ProviderPreparation = struct {
     catalog: ?model_catalog.ProviderResult = null,
     credits: ?output_contracts.CreditsSnapshot = null,
     failure: ?anyerror = null,
+    /// When the main thread started it, for the activity row's clock.
+    started_ms: i64 = 0,
 
     fn start(alloc: Allocator, runtime: *const Runtime, input: ProviderPreparationInput) !*ProviderPreparation {
         const self = try alloc.create(ProviderPreparation);
@@ -2123,6 +2125,37 @@ test "provider preparation cancellation reaches blocked transport and teardown j
     try std.testing.expect(catalog.cancelled.load(.acquire));
     try std.testing.expect(!runtime.providerPreparationPending());
     runtime.stopProviderPreparation();
+}
+
+test "a running provider preparation tells when it started and what it switches to, until a cancel" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    try std.testing.expectEqual(@as(?i64, null), runtime.providerPreparationStartedMs());
+    try std.testing.expectEqual(@as(?ProviderPreparationIntent, null), runtime.providerPreparationIntent());
+    try std.testing.expectEqual(@as(?ProviderPreparationIntent, null), runtime.pickerView().preparation);
+
+    var catalog: PreparationTestCatalog = .{};
+    const candidate: credentials.Credential = .{ .source = .ai_gateway_api_key, .token = @constCast("key") };
+    const before_ms = io_mod.milliTimestamp();
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+        .catalog_provider = catalog.provider(),
+        .models_path = "/models",
+        .candidate = candidate,
+    });
+    defer runtime.stopProviderPreparation();
+    try waitForPreparationTest(&catalog.entered);
+    const started_ms = runtime.providerPreparationStartedMs() orelse return error.TestExpectedStart;
+    try std.testing.expect(started_ms >= before_ms and started_ms <= io_mod.milliTimestamp());
+    try std.testing.expect(runtime.providerPreparationIntent().?.provider.target == .gateway);
+    try std.testing.expectEqualStrings(pending_choice_label, runtime.pickerView().choiceDescription(.{ .provider = .gateway }));
+
+    // A cancelled switch is no longer the person's to wait for.
+    try std.testing.expect(runtime.cancelProviderPreparation());
+    try std.testing.expectEqual(@as(?i64, null), runtime.providerPreparationStartedMs());
+    try std.testing.expectEqual(@as(?ProviderPreparationIntent, null), runtime.providerPreparationIntent());
+    try std.testing.expectEqual(@as(?ProviderPreparationIntent, null), runtime.pickerView().preparation);
 }
 
 test "provider preparation at exit is cancelled and left running instead of waited for" {
@@ -2597,6 +2630,27 @@ pub const Choice = union(enum) {
 /// background.
 pub const team_list_loading_label = "loading teams...";
 
+/// What the row of the provider or team a switch prepares for says until
+/// the switch ends.
+pub const pending_choice_label = "pending";
+
+/// Whether a preparation switches to picker row `choice`: its provider, its
+/// team's row in the loaded team list, and AI Gateway for a team pick that
+/// turns it on.
+pub fn preparationTargets(intent: ProviderPreparationIntent, choice: Choice) bool {
+    return switch (intent) {
+        .provider => |request| switch (choice) {
+            .provider => |provider| provider.eql(request.target),
+            .source, .action, .team => false,
+        },
+        .team => |team| switch (choice) {
+            .team => |index| index == team.index,
+            .provider => |provider| team.activate_gateway and provider == .gateway,
+            .source, .action => false,
+        },
+    };
+}
+
 const google_plan_linked_details = [_][]const u8{
     "Sign out on this device: /logout google",
     "Disconnect Google Account: /logout google --disconnect",
@@ -2635,6 +2689,9 @@ pub const PickerView = struct {
     google_plan_current_label: []const u8 = "",
     /// Google accounts are saved but none is active.
     google_saved_without_active: bool = false,
+    /// The running preparation, whose rows say pending until the switch
+    /// ends (`preparationTargets`).
+    preparation: ?ProviderPreparationIntent = null,
 
     pub fn activeSourceLabel(self: PickerView) []const u8 {
         return sourceLabelOrMissing(self.active_source);
@@ -2763,6 +2820,9 @@ pub const PickerView = struct {
     }
 
     pub fn choiceDescription(self: PickerView, choice: Choice) []const u8 {
+        if (self.preparation) |intent| {
+            if (preparationTargets(intent, choice)) return pending_choice_label;
+        }
         return switch (choice) {
             .provider => |provider| if (provider.eql(self.active_provider)) "current" else "available",
             .source => |source| if (self.active_source == source) "current" else "available",
@@ -3697,11 +3757,34 @@ pub const Runtime = struct {
         if (self.provider_preparation != null) return error.ProviderPreparationInProgress;
         self.freeFinishedProviderPreparations();
         self.cancelPromptCredentialRefresh();
-        self.provider_preparation = try ProviderPreparation.start(alloc, self, input);
+        const task = try ProviderPreparation.start(alloc, self, input);
+        task.started_ms = io_mod.milliTimestamp();
+        self.provider_preparation = task;
     }
 
     pub fn providerPreparationPending(self: *const Self) bool {
         return self.provider_preparation != null;
+    }
+
+    /// The preparation that still runs for the person, or null with none or
+    /// once a cancel was asked for.
+    fn runningPreparation(self: *const Self) ?*const ProviderPreparation {
+        const task = self.provider_preparation orelse return null;
+        if (task.cancel_requested.load(.seq_cst)) return null;
+        return task;
+    }
+
+    /// When the running preparation started, or null with none.
+    pub fn providerPreparationStartedMs(self: *const Self) ?i64 {
+        const task = self.runningPreparation() orelse return null;
+        return task.started_ms;
+    }
+
+    /// The provider or team the running preparation switches to, or null
+    /// with none.
+    pub fn providerPreparationIntent(self: *const Self) ?ProviderPreparationIntent {
+        const task = self.runningPreparation() orelse return null;
+        return task.input.intent;
     }
 
     /// Whether the preparation that runs switches the provider or the
@@ -4027,6 +4110,7 @@ pub const Runtime = struct {
             .google_plan_label = self.google_plan_label_buf[0..self.google_plan_label_len],
             .google_plan_current_label = self.google_plan_current_label_buf[0..self.google_plan_current_label_len],
             .google_saved_without_active = self.google_saved_without_active,
+            .preparation = self.providerPreparationIntent(),
         };
     }
 
@@ -7998,6 +8082,47 @@ test "change team view marks the session team as current" {
     };
 
     try std.testing.expectEqualStrings("current", view.choiceDescription(.{ .team = 0 }));
+}
+
+test "a picker row says pending for the provider or team a switch prepares, and only that row" {
+    var team_id = [_]u8{ 't', 'e', 'a', 'm', '_', '1' };
+    var team_slug = [_]u8{ 'v', 'e', 'r', 'c', 'e', 'l' };
+    var team_name = [_]u8{ 'V', 'e', 'r', 'c', 'e', 'l' };
+    var other_id = [_]u8{ 't', 'e', 'a', 'm', '_', '2' };
+    var other_slug = [_]u8{ 'a', 'c', 'm', 'e' };
+    var other_name = [_]u8{ 'A', 'c', 'm', 'e' };
+    const teams = [_]login_flow.Team{
+        .{ .id = &team_id, .slug = &team_slug, .name = &team_name },
+        .{ .id = &other_id, .slug = &other_slug, .name = &other_name },
+    };
+    var view = PickerView{
+        .active = true,
+        .available_sources = .empty,
+        .selected_choice = .{ .team = 1 },
+        .active_source = .stored_key,
+        .active_provider = .codex,
+        .include_skip = false,
+        .stage = .change_team,
+        .teams = &teams,
+        .current_team = "team_1",
+    };
+    try std.testing.expectEqualStrings("", view.choiceDescription(.{ .team = 1 }));
+
+    // The person picked Acme, and its switch prepares: Acme waits, Vercel is still current.
+    view.preparation = .{ .team = .{ .index = 1, .activate_gateway = true } };
+    try std.testing.expectEqualStrings(pending_choice_label, view.choiceDescription(.{ .team = 1 }));
+    try std.testing.expectEqualStrings("current", view.choiceDescription(.{ .team = 0 }));
+    // That team pick turns AI Gateway on, so its row waits too.
+    try std.testing.expectEqualStrings(pending_choice_label, view.choiceDescription(.{ .provider = .gateway }));
+    try std.testing.expectEqualStrings("current", view.choiceDescription(.{ .provider = .codex }));
+    view.preparation = .{ .team = .{ .index = 1, .activate_gateway = false } };
+    try std.testing.expectEqualStrings("available", view.choiceDescription(.{ .provider = .gateway }));
+
+    view.preparation = .{ .provider = .{ .target = .grok, .allow_login = true, .origin = .manual } };
+    try std.testing.expectEqualStrings(pending_choice_label, view.choiceDescription(.{ .provider = .grok }));
+    try std.testing.expectEqualStrings("current", view.choiceDescription(.{ .provider = .codex }));
+    try std.testing.expectEqualStrings("", view.choiceDescription(.{ .team = 1 }));
+    try std.testing.expectEqualStrings("current", view.choiceDescription(.{ .source = .stored_key }));
 }
 
 test "auth picker cancellation preserves the active credential source" {

@@ -13,6 +13,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_render_runtime = @import("app_render_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const authoritative_start_test_controls = @import("authoritative_start_test_controls.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
@@ -1341,7 +1342,10 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
             } else if (modal_active and !agent.stream.active) {
                 agent.stream.active = true;
-                agent.stream.turn_started_ms = io_mod.milliTimestamp();
+                // An approval can show before the turn's begin reaches this
+                // thread; the turn's clock still goes on from its prompt's.
+                const turn_id = if (comptime @hasDecl(@TypeOf(agent.worker), "activeTurnId")) agent.worker.activeTurnId() else 0;
+                agent.stream.turn_started_ms = presentedTurnStartMs(agent, turn_id, io_mod.milliTimestamp());
                 app.shell.render_requests.request(.footer);
             }
             // Waiting on an approval, a question, or a compaction is not the
@@ -1736,14 +1740,24 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Asks for the frames of the wait row of the agent on screen: when
-        /// its wait changes, and on its beat, so the row shows once the wait
-        /// lasts, its seconds count, and its bullet blinks, with no frame in
-        /// between (`requestWaitRowDue`). Reads the same waits as the row
-        /// (`agents.waitsOf`).
+        /// Asks for the frames of the waiting row of the agent on screen:
+        /// when its clock changes, and on its beat, so its seconds count and
+        /// its bullet blinks, with no frame in between (`requestWaitRowDue`).
+        /// Reads the same clock as the row
+        /// (`app_render_runtime.Runtime.waitingRowClock`).
         fn advanceWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
             if (offScreen(app, agent)) return false;
-            return app.shell.render_requests.requestWaitRowDue(&agents.waitsOf(agent), now_ms);
+            return app.shell.render_requests.requestWaitRowDue(app_render_runtime.Runtime(App).waitingRowClock(app, agent), now_ms);
+        }
+
+        /// The start of turn `turn_id`'s clock as it begins on screen at
+        /// `now_ms`: its waiting prompt's clock from Enter when that prompt
+        /// is this turn, so the row goes on with no reset, or `now_ms` for
+        /// any other turn (`turn_clock.turnStartMs`).
+        fn presentedTurnStartMs(agent: *AppAgent, turn_id: u64, now_ms: i64) i64 {
+            if (comptime !agents.hasAgentField(App, "submission")) return now_ms;
+            const pending = agent.submission.pending orelse return now_ms;
+            return turn_clock.turnStartMs(pending.clock, turn_id, now_ms);
         }
 
         /// Keeps frames coming while the idle agent on screen shows "waiting
@@ -1783,7 +1797,7 @@ pub fn Runtime(comptime App: type) type {
                 .turn_thinking => |thinking| return if (thinking.tone.blinks()) thinking.label else null,
                 .none, .tool_slot => {},
             }
-            // Existence guard only: pass no clock so the label skips the counter.
+            // Existence guard only: no frame shows this label, so it reads no clock.
             if (!agent.stream.active and app.pacer.hasCompletedAssistantPresentationTail()) {
                 return activity_status.buildTurnLabel(buf, .{ .active = true, .phase = .generating }, 0);
             }
@@ -1945,7 +1959,8 @@ pub fn Runtime(comptime App: type) type {
                         resetStream(app, agent, true);
                         noteTurnStarted(app, agent, .user);
                         agent.stream.active = true;
-                        agent.stream.turn_started_ms = io_mod.milliTimestamp();
+                        // Read before `acceptPresentedPrompt` clears the waiting prompt.
+                        agent.stream.turn_started_ms = presentedTurnStartMs(agent, turn_id, io_mod.milliTimestamp());
                         app.shell.render_requests.request(.footer);
                         if (comptime @hasDecl(App, "acceptPresentedPrompt")) {
                             try App.acceptPresentedPrompt(app, agent, turn_id);

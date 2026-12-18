@@ -5,7 +5,6 @@ pub const StreamState = types.StreamState;
 const compaction_activity = @import("compaction_activity.zig");
 const turn_clock = @import("turn_clock.zig");
 const ActivityProjection = @import("activity_runtime.zig").ActivityProjection;
-const wait = @import("../wait/wait.zig");
 
 /// A compaction's own clock, which starts at zero whatever started it. The
 /// turn clock holds still meanwhile (`syncWaitingClock`), so the turn goes on
@@ -168,20 +167,29 @@ pub fn buildTurnLabel(buf: []u8, stream: StreamState, now_ms: i64) ?[]const u8 {
     return out.buffered();
 }
 
-/// The activity row for a wait the person can feel, such as
-/// `• Loading skills (2s)`: the wait's fixed words and its seconds, with the
-/// thinking row's bullet and blink. Borrows `buf` or a static label.
-pub fn waitProjection(buf: []u8, shown: wait.Wait, now_ms: i64) ActivityProjection {
-    const label = writeWaitLabel(buf, shown, now_ms) catch "•";
+/// The activity row while a prompt or a switch the person started waits to
+/// start, such as `• Working (2s)`, on `clock` from its Enter: one word for
+/// every setup wait fx does on its own. Borrows `buf`.
+pub fn waitingProjection(buf: []u8, clock: turn_clock.Marks, now_ms: i64) ActivityProjection {
+    const stream = waitingStream(clock);
+    const label = buildTurnLabel(buf, stream, now_ms) orelse markedTurnPhaseLabel(.working);
     return .{ .turn_thinking = .{ .label = label, .tone = .live } };
 }
 
-fn writeWaitLabel(buf: []u8, shown: wait.Wait, now_ms: i64) ![]const u8 {
-    var out: std.Io.Writer = .fixed(buf);
-    try out.print("• {s} (", .{shown.name.words()});
-    try writeElapsed(&out, wait.seconds(shown, now_ms));
-    try out.writeByte(')');
-    return out.buffered();
+/// `clock` as a working turn's stream, which the row and its blink read.
+pub fn waitingStream(clock: turn_clock.Marks) StreamState {
+    return .{ .active = true, .turn_started_ms = clock.started_ms, .waiting_since_ms = clock.waiting_since_ms };
+}
+
+/// When a waiting row on `clock` next looks different after `now_ms`: its
+/// bullet's next edge, on the blink's beat from the clock's start, which is
+/// also when its seconds change. Null while the clock holds still or before
+/// it starts, when the row has nothing to move.
+pub fn nextBeatMs(clock: turn_clock.Marks, now_ms: i64) ?i64 {
+    if (clock.started_ms <= 0 or clock.waiting_since_ms > 0) return null;
+    if (now_ms < clock.started_ms) return clock.started_ms;
+    const edges_passed = @divFloor(now_ms - clock.started_ms, activity_blink_half_period_ms);
+    return clock.started_ms + (edges_passed + 1) * activity_blink_half_period_ms;
 }
 
 pub const activity_blink_half_period_ms: i64 = 500;
@@ -191,8 +199,6 @@ pub const activity_clock_ms_per_second: i64 = 2 * activity_blink_half_period_ms;
 comptime {
     // The turn and compaction clocks count seconds in `turn_clock.zig`.
     std.debug.assert(activity_clock_ms_per_second == std.time.ms_per_s);
-    // A wait row repaints only on its beat, which is the blink's.
-    std.debug.assert(wait.row_edge_ms == activity_blink_half_period_ms);
 }
 
 fn turnMarks(stream: StreamState) turn_clock.Marks {
@@ -218,7 +224,9 @@ pub fn activityBlinkVisible(stream: StreamState, now_ms: i64) ?bool {
 }
 
 fn appendTurnElapsedSuffix(writer: *std.Io.Writer, stream: StreamState, now_ms: i64) !void {
-    const seconds = turnSeconds(stream, now_ms) orelse return;
+    // A wall clock that stepped back behind the start shows (0s): the row
+    // never shows a word with no clock once one runs.
+    const seconds = turnSeconds(stream, now_ms) orelse if (stream.turn_started_ms > 0) 0 else return;
     try writer.writeAll(" (");
     try writeElapsed(writer, seconds);
     try writer.writeByte(')');
@@ -612,13 +620,36 @@ test "waiting clock does not start without an active stream" {
     try std.testing.expectEqual(@as(i64, 0), stream.waiting_since_ms);
 }
 
-test "buildTurnLabel hides elapsed seconds when the clock runs behind the mark" {
+test "buildTurnLabel shows zero seconds, never a bare word, when the clock runs behind the mark" {
     var buf: [64]u8 = undefined;
     const label = buildTurnLabel(&buf, .{
         .active = true,
         .turn_started_ms = 2_000,
     }, 1_000);
-    try std.testing.expectEqualStrings("• Working", label.?);
+    try std.testing.expectEqualStrings("• Working (0s)", label.?);
+}
+
+test "a waiting row says Working on its clock from Enter, and moves only on the blink's beat" {
+    var buf: [64]u8 = undefined;
+    const clock: turn_clock.Marks = .{ .started_ms = 10_000 };
+    try std.testing.expectEqualStrings("• Working (0s)", waitingProjection(&buf, clock, 10_000).turn_thinking.label);
+    try std.testing.expectEqual(ActivityProjection.Tone.live, waitingProjection(&buf, clock, 10_000).turn_thinking.tone);
+    try std.testing.expectEqualStrings("• Working (1m15s)", waitingProjection(&buf, clock, 85_000).turn_thinking.label);
+    // One blink cycle from Enter: lit for the first half of each second.
+    try std.testing.expectEqual(@as(?bool, true), activityBlinkVisible(waitingStream(clock), 10_000));
+    try std.testing.expectEqual(@as(?bool, false), activityBlinkVisible(waitingStream(clock), 10_500));
+    try std.testing.expectEqual(@as(?bool, true), activityBlinkVisible(waitingStream(clock), 11_000));
+    try std.testing.expectEqual(@as(?i64, 10_500), nextBeatMs(clock, 10_000));
+    try std.testing.expectEqual(@as(?i64, 11_000), nextBeatMs(clock, 10_500));
+    try std.testing.expectEqual(@as(?i64, 12_500), nextBeatMs(clock, 12_499));
+    // Before its start the row waits for the start; a held clock and no clock never move.
+    try std.testing.expectEqual(@as(?i64, 10_000), nextBeatMs(clock, 9_000));
+    try std.testing.expectEqual(@as(?i64, null), nextBeatMs(.{ .started_ms = 10_000, .waiting_since_ms = 12_000 }, 13_000));
+    try std.testing.expectEqual(@as(?i64, null), nextBeatMs(.{}, 13_000));
+    // A held clock keeps its seconds and a steady bullet.
+    const held: turn_clock.Marks = .{ .started_ms = 10_000, .waiting_since_ms = 12_400 };
+    try std.testing.expectEqualStrings("• Working (2s)", waitingProjection(&buf, held, 60_000).turn_thinking.label);
+    try std.testing.expectEqual(@as(?bool, true), activityBlinkVisible(waitingStream(held), 60_700));
 }
 
 test "buildCompletedTurnLabel renders token progress without approximation markers" {
