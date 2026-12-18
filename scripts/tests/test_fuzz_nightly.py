@@ -342,9 +342,9 @@ class ConfirmReproducerTests(unittest.TestCase):
             self.assertEqual([], list(existing.iterdir()))
 
     def test_a_candidate_is_never_in_the_source_corpus_so_a_stopped_run_leaves_none(self) -> None:
-        # FXC-4208: each candidate sat in tests/fuzz/corpus/<target>/ while its
-        # replay ran, and a run stopped then, by a kill that runs no cleanup,
-        # left it there for every later build and `zig build test` to replay.
+        # A candidate in tests/fuzz/corpus/<target>/ while its replay runs
+        # would stay there after a kill that runs no cleanup, for every later
+        # build and `zig build test` to replay.
         # What is under the corpus while the replay runs is what a kill leaves.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -391,9 +391,8 @@ class FuzzTargetTests(unittest.TestCase):
             self.assertEqual("ok", json.loads((root / "out" / "result.json").read_text())["status"])
 
     def test_each_round_prints_and_logs_its_seconds(self) -> None:
-        # From #5724's deep review (FXC-4051): a round's time could be read
-        # only from the job's log times, so a round near the limit showed
-        # only once it passed it.
+        # A round's time is not only in the job's log times, so a round near
+        # the limit shows before it passes it.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             # The deadline, the end of the build, then the end of each round.
@@ -489,7 +488,7 @@ class FuzzTargetTests(unittest.TestCase):
 
     def test_a_build_that_runs_out_of_time_in_the_instrumented_compile_is_a_build_error(self) -> None:
         # The plain test binary's line comes first, so only the last command
-        # says what the build was doing when its limit stopped it (FXC-4270).
+        # says what the build was doing when its limit stopped it.
         for output, status in ((INSTRUMENTED_COMPILE, "build-error"), (STARTED_INSTRUMENTED_TEST, "hang")):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
                 root = pathlib.Path(tmp)
@@ -514,7 +513,7 @@ class FuzzTargetTests(unittest.TestCase):
     def test_an_escape_that_is_not_sgr_hides_no_command_line(self) -> None:
         # A CSI such as ESC [ 2 K or ESC [ ? 25 l, and an ECMA-35 escape such as
         # ESC ( B or ESC 7, go whole too, so the last command still says what
-        # the build was doing (#6025's gate).
+        # the build was doing.
         escapes = "\x1b[2K\x1b[?25l\x1b(B\x1b7"
         for output, status in ((STARTED_TEST, "hang"), (INSTRUMENTED_COMPILE, "build-error")):
             last_start = output.rstrip("\n").rfind("\n") + 1
@@ -543,9 +542,9 @@ class FuzzTargetTests(unittest.TestCase):
         return result, calls, printed.getvalue()
 
     def test_a_saved_input_that_hangs_at_replay_in_the_build_is_a_hang(self) -> None:
-        # FXC-4124: the build's test replays the target's saved inputs first.
-        # One that hung that replay made the run say build-error, which says
-        # the target did not build.
+        # The build's test replays the target's saved inputs first. One that
+        # hangs that replay is a hang, not a build-error, which says the
+        # target did not build.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             corpus = root / "tests" / "fuzz" / "corpus" / TARGET.name
@@ -568,7 +567,7 @@ class FuzzTargetTests(unittest.TestCase):
 
     def test_a_build_hang_with_no_corpus_folder_is_a_hang(self) -> None:
         # A target with no saved inputs has no corpus folder; its seeds can
-        # still hang the replay (FXC-4271).
+        # still hang the replay.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
 
@@ -606,7 +605,7 @@ class FuzzTargetTests(unittest.TestCase):
 
     def test_a_failure_in_the_builds_iteration_writes_the_confirmed_reproducer(self) -> None:
         # The build's one iteration of fuzzing found the failure, so its input
-        # is recorded as a round's would be (FXC-4271).
+        # is recorded as a round's would be.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             inputs = root / ".zig-cache" / "f"
@@ -773,7 +772,7 @@ class DebugFuzzCheckTests(unittest.TestCase):
 
     def test_a_debug_check_that_runs_out_of_time_while_it_compiles_is_a_build_error(self) -> None:
         # Only a run whose test started can hang on an input; one stopped in
-        # the Debug compile could not build the target (FXC-4271).
+        # the Debug compile could not build the target.
         for output, status in ((COMPILED, "build-error"), (STARTED_TEST, "hang")):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
                 status_seen, _ = check_debug_fuzz(
@@ -918,8 +917,7 @@ class DebugFuzzCheckTests(unittest.TestCase):
 
 class ToolStartTests(unittest.TestCase):
     """A tool that cannot start fails the run with FuzzNightlyError, which
-    main turns into exit 2, never an OSError traceback (the deep review of
-    #4536)."""
+    main turns into exit 2, never an OSError traceback."""
 
     def test_a_fuzzer_command_that_cannot_start_fails_with_the_reason(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -950,7 +948,7 @@ class ToolStartTests(unittest.TestCase):
 
 class ReportWithoutResultTests(unittest.TestCase):
     """The Fuzz workflow's "Report failure" step runs after any failed run,
-    also one that stopped before it wrote result.json (the gate of #4545)."""
+    also one that stopped before it wrote result.json."""
 
     def test_a_run_that_wrote_no_result_is_reported_as_failed_before_fuzzing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -995,7 +993,7 @@ def opened_issue(result: dict) -> tuple[str, list[list[str]]]:
 
 class SetupBodyTests(unittest.TestCase):
     def test_a_run_that_wrote_no_result_points_at_the_workflow_log(self) -> None:
-        # The review of #4567: such a run stopped before it wrote fuzz.log.
+        # Such a run stopped before it wrote fuzz.log.
         with tempfile.TemporaryDirectory() as tmp:
             result = fuzz_nightly.read_result(pathlib.Path(tmp), "sse_framing")
         body = issue_body(result, "https://example.invalid/run/1", "abc123")
@@ -1005,8 +1003,7 @@ class SetupBodyTests(unittest.TestCase):
 
 class UnreadableResultTests(unittest.TestCase):
     """A result.json that `issue_body` cannot read is reported as a run that
-    did not start, as a missing one is, never a traceback that opens no issue
-    (the gate of #4567)."""
+    did not start, as a missing one is, never a traceback that opens no issue."""
 
     def test_an_unreadable_result_opens_an_issue_that_says_so(self) -> None:
         cases = {
@@ -1023,7 +1020,7 @@ class UnreadableResultTests(unittest.TestCase):
             "reproducer as a number": json.dumps(
                 {"target": "sse_framing", "test": "t", "status": "failure", "rounds": 1, "reproducer": 5}
             ).encode(),
-            # The deep review of #4577: JSON's true and false load as bool,
+            # JSON's true and false load as bool,
             # which isinstance counts as int.
             "rounds as true": json.dumps({"target": "sse_framing", "test": "t", "status": "failure", "rounds": True}).encode(),
             "timeout as false": json.dumps(
@@ -1043,8 +1040,8 @@ class UnreadableResultTests(unittest.TestCase):
                 self.assertEqual(["issue", "create"], calls[-1][:2])
 
     def test_a_result_that_cannot_be_read_from_disk_opens_an_issue_that_says_so(self) -> None:
-        # The deep review of #4577: an OSError from the read, such as a
-        # permission error, ended the report with a traceback.
+        # An OSError from the read, such as a permission error, does not end
+        # the report with a traceback.
         with tempfile.TemporaryDirectory() as tmp:
             (pathlib.Path(tmp) / "result.json").write_text("{}")
             denied = PermissionError(13, "Permission denied")
@@ -1059,8 +1056,7 @@ class UnreadableResultTests(unittest.TestCase):
 
 
 class StatusBodyTests(unittest.TestCase):
-    """Each status `run` and `check` give has its own words in the issue (the
-    gate of #4567)."""
+    """Each status `run` and `check` give has its own words in the issue."""
 
     RESULT = {"target": "url_policy", "test": "url policy fuzz", "rounds": 0, "round_timeout_seconds": 600, "reproducer": None}
 
@@ -1093,7 +1089,7 @@ class StatusBodyTests(unittest.TestCase):
 
 class WorkflowPathTests(unittest.TestCase):
     """A change to a script that fuzz_nightly.py imports, directly or through
-    another, starts both fuzz workflows on a pull request (FXC-4337)."""
+    another, starts both fuzz workflows on a pull request."""
 
     def test_each_fuzz_workflow_starts_for_every_helper_fuzz_nightly_imports(self) -> None:
         helpers = imported_helpers("scripts/fuzz_nightly.py")
@@ -1116,9 +1112,9 @@ class WorkflowPathTests(unittest.TestCase):
                 return reader("w.yml")
 
     def test_the_workflow_readers_read_only_whole_header_lines(self) -> None:
-        # The deep review of #6247: these read raw header lines, so a comment
-        # after `pull_request:`, `paths:`, or `jobs:`, or a comment line in
-        # the list, failed a workflow that GitHub reads well. A header that
+        # These read whole header lines, so a comment after `pull_request:`,
+        # `paths:`, or `jobs:`, or a comment line in the list, passes, as
+        # GitHub reads it. A header that
         # YAML does not read as one, such as `pull_request:#pr`, still raises.
         job = "  fuzz:\n    runs-on: x\n    steps:\n      - run: python3 scripts/fuzz_nightly.py\n"
         commented = "on: # pr\n  pull_request: # pr\n    paths: # pr\n      - a # first\n      # - b\n      - \"c\"\n  workflow_dispatch:\n"
@@ -1126,8 +1122,8 @@ class WorkflowPathTests(unittest.TestCase):
         for bad in ("on:\n  pull_request:#pr\n    paths:\n      - a\n", "on:\n  pull_request:\n    paths:\n      - a#pr more\n"):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 self.read_written(pull_request_paths, f"{bad}jobs:\n{job}")
-        # The deep review of #6384: only spaces were counted, so a tab after
-        # the indent ended the list, and its entry dropped out unseen.
+        # A tab after the indent fails the read, so the list's entry never
+        # drops out unseen.
         for line in ("    \t- b", "      \t- b"):
             with self.subTest(line=line), self.assertRaisesRegex(AssertionError, "a tab in the indent"):
                 self.read_written(pull_request_paths, f"on:\n  pull_request:\n    paths:\n      - a\n{line}\njobs:\n{job}")

@@ -56,7 +56,7 @@ export async function loadEdge(worktree: string) {
     };
   }
   const { createChatgptAuthorizer, isCodexRequest } = await import(join(sdk, "chatgpt.js"));
-  // Before #1210 the authorizer took the credentials callback as `chatgpt`.
+  // Older SDK builds' authorizer takes the credentials callback as `chatgpt`.
   const legacy = (await Bun.file(join(sdk, "chatgpt.js")).text()).includes("createChatgptAuthorizer({ chatgpt,");
   return {
     shape: legacy ? ("chatgpt-legacy" as const) : ("chatgpt" as const),

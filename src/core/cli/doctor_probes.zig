@@ -1219,12 +1219,12 @@ fn groupProbeSettled(err: std.posix.KillError) !bool {
     };
 }
 
-test "FXC-2261: doctor group probe retries PermissionDenied and settles on ProcessNotFound" {
+test "doctor group probe retries PermissionDenied and settles on ProcessNotFound" {
     try std.testing.expectEqual(false, try groupProbeSettled(error.PermissionDenied));
     try std.testing.expectEqual(true, try groupProbeSettled(error.ProcessNotFound));
 }
 
-test "FXC-2431: doctor group probe reports an unexpected kill error instead of settling" {
+test "doctor group probe reports an unexpected kill error instead of settling" {
     try std.testing.expectError(error.Unexpected, groupProbeSettled(error.Unexpected));
 }
 

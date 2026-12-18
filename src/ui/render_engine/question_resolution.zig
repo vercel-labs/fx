@@ -84,7 +84,7 @@ pub fn compose(
 /// `compose` that counts its work for `checkpoint`: each answer pair, the
 /// rows it draws, and the bytes its pass for the characters no row holds
 /// reads, so a pending key stops many answers or one long one in Ctrl+O
-/// (R2.1, FXC-4617).
+/// (R2.1).
 pub fn composeInterruptible(
     alloc: Allocator,
     answers: []const types.QuestionAnswer,
@@ -211,7 +211,7 @@ fn writeField(
 /// Writes `text`, a row's text after its prefix or indent, without the
 /// zero-width marks before its first character, on the blanks before it too
 /// (`blankLength`): they have no character of the row's own to mark, so they
-/// would join the blank or the ordinal before it (FXC-3447). The blanks and
+/// would join the blank or the ordinal before it. The blanks and
 /// the escape sequences among them stay.
 pub fn writeWithoutLeadingMarks(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     // The bytes from `kept` on are still to write.
@@ -265,7 +265,7 @@ pub const WrappedTextLine = struct {
 /// or a combining mark between two spaces. tmux 3.6 draws such a character on
 /// the space before it, which the wrap drops at the break, so the characters
 /// go with that break too: they make no row of their own, at a row's start or
-/// after its last break (FXC-3803). A line of only such characters keeps its
+/// after its last break. A line of only such characters keeps its
 /// row, as an empty line does.
 pub fn nextWrappedTextLine(text: []const u8, start: usize, content_width: usize) WrappedTextLine {
     var content_start = start;
@@ -322,19 +322,16 @@ fn cutTextRow(text: []const u8, start: usize, content_width: usize) TextRow {
 }
 
 test "an answered question draws no mark on the blank before its question or its answer" {
-    // From #4788's review: the answered rows wrote the text straight after
-    // the ordinal's space or the indent, so a mark at its start joined that
-    // blank.
     const alloc = std.testing.allocator;
     const vt_emulator = @import("../../core/terminal/engine.zig");
-    // From #4844's ship gate: an answer that starts with a space, a no-break
-    // space, or an ideographic space and then a mark kept the mark on it.
+    // An answer that starts with a space, a no-break space, or an ideographic
+    // space and then a mark keeps no mark on that space.
     const answers = [_]types.QuestionAnswer{
         .{ .question = "\u{0301}Which one?", .answer = "\u{0301}this one" },
         .{ .question = "**\u{0301}Bold** question", .answer = "an answer that wraps\n\u{0301}on its own line" },
         .{ .question = " \u{0301}Spaced?", .answer = " \u{0301}a spaced answer" },
         .{ .question = "\u{00A0}\u{0301}No-break?", .answer = "\u{3000}\u{0301}an ideographic one" },
-        // From #4844's deep review: the other Unicode spaces kept the mark.
+        // The other Unicode spaces.
         .{ .question = "\u{202F}\u{0301}Narrow?", .answer = "\u{2003}\u{0301}an em one" },
         .{ .question = "\u{2000}\u{0301}En quad?", .answer = "\u{205F}\u{0301}a math one" },
         .{ .question = "\u{1680}\u{0301}Ogham?", .answer = "\u{200A}\u{0301}a hair one" },
@@ -402,10 +399,6 @@ fn drawsACellForTest(row: []const u8) bool {
     return false;
 }
 
-// FXC-3803: a break left a zero-width character alone, such as a zero-width
-// space between two spaces, and it was a row of its own that drew only its
-// indent. tmux 3.6 draws such a character on the space before it, which the
-// wrap drops at a break, so the character goes with that break too.
 test "a question row never holds only the zero-width characters that a break left alone" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, width: usize, rows: []const []const u8 };
@@ -427,7 +420,7 @@ test "a question row never holds only the zero-width characters that a break lef
         .{ .text = "abc\n\u{200b}\ndef", .width = 3, .rows = &.{ "abc", "\u{200b}", "def" } },
         .{ .text = "\u{200b}", .width = 3, .rows = &.{"\u{200b}"} },
         // An escape draws no cell, but it is no zero-width character, so a
-        // row with one stays, and the escape is not lost (FXC-3840).
+        // row with one stays, and the escape is not lost.
         .{ .text = "aaaa \x1b\u{0301} bbbb", .width = 4, .rows = &.{ "aaaa", "\x1b\u{0301}", "bbbb" } },
         .{ .text = "aaaa \x1b \u{0301} bbbb", .width = 4, .rows = &.{ "aaaa", "\x1b \u{0301}", "bbbb" } },
         .{ .text = "aaaa \x1b\ncccc", .width = 4, .rows = &.{ "aaaa", "\x1b", "cccc" } },
@@ -456,10 +449,6 @@ fn columnOfForTest(alloc: Allocator, row: []const u8, cols: u16, codepoint: u21)
     return null;
 }
 
-// From #5544's ship gate (FXC-3840): the answered block starts each row at
-// `content_start`, past the zero-width characters that a break left alone.
-// Started at the row's own start, the row drew the break space after them as
-// a blank before its text.
 test "an answered row that a break starts past a lone mark starts under the answer's first column" {
     const alloc = std.testing.allocator;
     const cols: u16 = 15;
@@ -479,9 +468,9 @@ test "an answered row that a break starts past a lone mark starts under the answ
     try std.testing.expectEqual(a_column, b_column);
 }
 
-// FXC-3803: tmux 3.6 draws a mark right after a line break, at column 0,
-// nowhere, and a mark after an indent on the indent's blank, which FXC-3447
-// keeps it off. A mark alone between two breaks sits on the break space
+// tmux 3.6 draws a mark right after a line break, at column 0, nowhere, and
+// a mark after an indent on the indent's blank, so the rows keep it off that
+// blank. A mark alone between two breaks sits on the break space
 // there, which the wrap drops.
 test "an answered row draws a mark after a line break, an indent, or a break on no blank and in no row of its own" {
     const alloc = std.testing.allocator;
@@ -562,9 +551,8 @@ test "dupeAnswers frees what it copied when an allocation fails" {
 }
 
 test "an answered question draws the control bytes of its question and answer as text" {
-    // From FXC-3645 (R4.6): a resume decodes the saved result, whose JSON can
-    // hold any control byte, and the block drew the question and the answer
-    // as they came.
+    // A resume decodes the saved result, whose JSON can hold any control
+    // byte, so the block draws the question and the answer as text (R4.6).
     const alloc = std.testing.allocator;
     const raw = "a \x1b[2J b \x1b[31mred c \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ d \xc2\x9b31m e";
     const answers = [_]types.QuestionAnswer{.{ .question = "Pick " ++ raw, .answer = "ans " ++ raw }};

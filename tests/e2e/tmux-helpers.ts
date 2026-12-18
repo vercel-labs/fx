@@ -2043,7 +2043,7 @@ export class TmuxSession {
   /**
    * As `waitForText`, on the scrollback and the pane: for text that can leave
    * the pane before a look finds it. After fx ask's prompt the reply starts
-   * at the screen's top (FXC-3850), so the line tmux writes for a dead pane
+   * at the screen's top, so the line tmux writes for a dead pane
    * can scroll a short reply into the scrollback.
    */
   async waitForScrollbackText(
@@ -2194,7 +2194,7 @@ export class TmuxSession {
     } catch (err) {
       // A kill-session that hung did not end the session, so it stays live:
       // a later kill() tries again, and the end-of-run hook ends it
-      // (`killLiveTmuxSessions`, FXC-4602). Any other failure is a session
+      // (`killLiveTmuxSessions`). Any other failure is a session
       // that already ended.
       if (tmuxCallTimedOut(err)) {
         throw new Error(`tmux kill-session for ${this.name} did not end within ${TMUX_STOP_CALL_LIMIT_MS} ms`, { cause: err });
@@ -2249,7 +2249,7 @@ export class TmuxSession {
     try {
       this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
     } catch {}
-    // Its files go too, as kill() removes them (FXC-4446, FXC-4602).
+    // Its files go too, as kill() removes them.
     rmSync(this.exitStatusPath, { force: true });
     rmSync(this.launchScriptPath, { force: true });
   }
@@ -2304,7 +2304,7 @@ export class TmuxSession {
 /// running are killed: a kill() for each took 4.9 s of the hook's 5 s for
 /// tui-slash-menu.test.ts on an M-series Mac, and more on the macOS runner.
 /// A kill that throws still ends its session by name, the later sessions
-/// still end, and the errors are thrown together at the end (FXC-4349).
+/// still end, and the errors are thrown together at the end.
 export async function killLiveTmuxSessions(): Promise<void> {
   const running = new Map<string, ReadonlySet<string> | null>();
   const failures: unknown[] = [];
@@ -2321,15 +2321,14 @@ export async function killLiveTmuxSessions(): Promise<void> {
 
 /// How long the end-of-run hook waits for one session's kill, which takes
 /// about a second at most, before it ends the session by name and goes on, so
-/// a kill that never returns stops no later one (FXC-4446). The timer bounds
+/// a kill that never returns stops no later one. The timer bounds
 /// only the kill's waits: each of its tmux calls is synchronous and blocks the
 /// test process, so each has its own limit, `TMUX_STOP_CALL_LIMIT_MS`.
 const RUN_END_KILL_LIMIT_MS = 2_000;
 
 /// The longest one tmux call that stops a session may take. These calls are
 /// synchronous, so a tmux that hangs would block the whole test process and
-/// every timer in it; past this, tmux is killed and the call throws
-/// (FXC-4446).
+/// every timer in it; past this, tmux is killed and the call throws.
 const TMUX_STOP_CALL_LIMIT_MS = 2_000;
 const TMUX_STOP_CALL_OPTIONS = { stdio: "pipe", timeout: TMUX_STOP_CALL_LIMIT_MS, killSignal: "SIGKILL" } as const;
 

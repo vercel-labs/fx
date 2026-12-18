@@ -143,6 +143,9 @@ pub const CredentialFailure = struct {
     /// could not check it is still the person's account
     /// (`error.OldFxLoginChanged`): the chat waits for them to confirm it.
     older_fx_changed_login: bool = false,
+    /// The issuer did not answer fx's check of the fx login's account
+    /// (`error.UserInfoUnavailable`): no refresh ran, and a retry checks again.
+    account_check_unavailable: bool = false,
     /// Why the gateway endpoint setting or its key file cannot be used,
     /// which names its own fix.
     cause: ?gateway_endpoint.LoadError = null,
@@ -170,6 +173,7 @@ pub fn classifyCredentialFailure(
         .damaged_google_session = source == .google_subscription and isGoogleSessionDamagedError(err),
         .no_active_google_account = source == .google_subscription and err == error.GoogleNoActiveAccount,
         .older_fx_changed_login = source == .fx_login and err == error.OldFxLoginChanged,
+        .account_check_unavailable = source == .fx_login and (err == error.UserInfoUnavailable or err == error.FxLoginAccountCheckUnavailable),
         .reason = switch (err) {
             error.InvalidGrant,
             error.AccessDenied,
@@ -501,6 +505,10 @@ fn loadCredentialForRefresh(
 pub const CredentialPreparationError = Allocator.Error || gateway_endpoint.LoadError || error{
     CredentialStorageUnavailable,
     CredentialTemporarilyUnavailable,
+    /// The issuer did not answer fx's check of the fx login's account; no
+    /// refresh ran. A temporary failure, named apart only for its text
+    /// (`CredentialFailure.account_check_unavailable`).
+    FxLoginAccountCheckUnavailable,
     CredentialRefreshPersistenceUncertain,
     CredentialAuthorityChanged,
     GoogleSignInRequired,
@@ -670,6 +678,7 @@ test "requested credential source follows provider authority" {
 
 pub fn preparationError(failure: CredentialFailure) ?CredentialPreparationError {
     if (failure.cause) |cause| return cause;
+    if (failure.account_check_unavailable) return error.FxLoginAccountCheckUnavailable;
     return switch (failure.reason) {
         .invalid_credential => null,
         .invalid_storage => error.CredentialStorageUnavailable,
@@ -684,6 +693,7 @@ pub fn preparationFailureNotice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.CredentialStorageUnavailable => "Saved credential storage is unavailable. Check the saved credential, then retry.",
         error.CredentialTemporarilyUnavailable => "Credential refresh is temporarily unavailable. Retry shortly.",
+        error.FxLoginAccountCheckUnavailable => credentials.account_check_unavailable_cli_message,
         error.CredentialRefreshPersistenceUncertain => "Credential could not be saved. Check authentication storage before signing in again.",
         error.CredentialAuthorityChanged => "The credential account or team changed. Review authentication before retrying.",
         error.GoogleSignInRequired => credentials.google_sign_in_required_message,
@@ -2929,6 +2939,10 @@ pub const StatusSnapshot = struct {
                 .cli => credentials.older_fx_changed_login_cli_message,
                 .interactive => credentials.older_fx_changed_login_interactive_message,
             };
+            if (failure.account_check_unavailable) return switch (surface) {
+                .cli => credentials.account_check_unavailable_cli_message,
+                .interactive => credentials.account_check_unavailable_interactive_message,
+            };
             if (failure.source == .google_subscription and failure.reason == .invalid_credential) {
                 return credentials.google_sign_in_required_message;
             }
@@ -3889,15 +3903,6 @@ pub const Runtime = struct {
         }
     }
 
-    pub fn refreshGrokSourceInventory(self: *Self, alloc: Allocator) !void {
-        if (self.auth_mode == .host_managed) return;
-        if (try credentials.sourceExists(alloc, self.secret_store, .grok_subscription)) {
-            self.source_inventory.insert(.grok_subscription);
-        } else if (self.credentialSource() != .grok_subscription) {
-            self.source_inventory.remove(.grok_subscription);
-        }
-    }
-
     fn refreshSourceInventoryWithProbe(
         self: *Self,
         alloc: Allocator,
@@ -4337,10 +4342,6 @@ pub const Runtime = struct {
         self.sign_in_code_visible = !self.sign_in_code_visible;
         if (self.sign_in_code_visible) _ = self.secret_entries_opened.fetchAdd(1, .release);
         return true;
-    }
-
-    pub fn signInReturnsToRoot(self: *const Self) bool {
-        return self.sign_in_returns_to_root;
     }
 
     pub fn signInBrowserUrlAlloc(self: *Self, alloc: Allocator) !?[]u8 {
@@ -5720,9 +5721,8 @@ test "a hidden worker's own refreshed sign-in passes another provider's selectio
 }
 
 test "a hidden worker refuses a teamless fx login or a refresh for a request that named no account, with or without a selection" {
-    // The deep review of #6142: another Vercel account's fx login, saved
-    // before its team was chosen, went out on a hidden fx login request with
-    // that request's old team.
+    // Another Vercel account's fx login, saved before its team was chosen,
+    // never goes out on a hidden fx login request with that request's old team.
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
     defer runtime.deinit(alloc);
@@ -9666,4 +9666,13 @@ test "an issuer outage during an fx login account check is a failure to retry, n
     try std.testing.expectEqual(CredentialFailureReason.temporary_unavailable, failure.reason);
     try std.testing.expect(failure.retryable());
     try std.testing.expect(!failure.older_fx_changed_login);
+    try std.testing.expect(failure.account_check_unavailable);
+    try std.testing.expect(!classifyCredentialFailure(.fx_login, error.ConnectionRefused).account_check_unavailable);
+    // `fx ask` and ACP show the check's own text, through the same error.
+    const prepared = preparationError(failure).?;
+    try std.testing.expectEqual(error.FxLoginAccountCheckUnavailable, prepared);
+    try std.testing.expectEqualStrings(credentials.account_check_unavailable_cli_message, preparationFailureNotice(prepared).?);
+    const again = classifyCredentialFailure(.fx_login, prepared);
+    try std.testing.expectEqual(CredentialFailureReason.temporary_unavailable, again.reason);
+    try std.testing.expect(again.account_check_unavailable);
 }

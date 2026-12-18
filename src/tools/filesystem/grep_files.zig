@@ -880,7 +880,7 @@ test "grep_files clips a long match line at a whole UTF-8 character" {
     try std.testing.expect(std.mem.find(u8, result.body, "\\x") == null);
 }
 
-test "FXC-2428: context read of a match swapped for a FIFO returns no context without hanging" {
+test "context read of a match swapped for a FIFO returns no context without hanging" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -905,7 +905,7 @@ test "FXC-2428: context read of a match swapped for a FIFO returns no context wi
     try std.testing.expect(content == null);
 }
 
-test "FXC-2533: context_lines shows the lines around a match in a workspace symlink to a regular file" {
+test "context_lines shows the lines around a match in a workspace symlink to a regular file" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -930,7 +930,7 @@ test "FXC-2533: context_lines shows the lines around a match in a workspace syml
     );
 }
 
-test "FXC-2533: a symlink to a FIFO gives no context lines and does not hang" {
+test "a symlink to a FIFO gives no context lines and does not hang" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -1093,7 +1093,7 @@ test "grep_files decodes invalid argument shapes as failures" {
     try expectDecodeFailure("{\"pattern\":\"needle\",\"mode\":2}", "grep_files field \"mode\" must be a string");
 }
 
-test "FXC-4866: grep_files names the fields it does not take and a wrong pattern in one refusal" {
+test "grep_files names the fields it does not take and a wrong pattern in one refusal" {
     const fields_note = "; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset";
     try expectDecodeFailure("{\"query\":\"needle\",\"limit\":5}", "grep_files has no fields \"query\", \"limit\"; requires string field \"pattern\"" ++ fields_note);
     try expectDecodeFailure("{\"pattern\":null,\"glob\":\"*.zig\"}", "grep_files has no field \"glob\"; field \"pattern\" must be a string" ++ fields_note);

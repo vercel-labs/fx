@@ -866,7 +866,7 @@ fn writeRedactedEntryValue(
         return writeRedactedJsonValue(alloc, writer, value, policy, shouldRedactArgumentValue(key, value));
     }
     // The display rule is the whole mask here: a second `maskSecrets` pass
-    // would cut a URL's tail after a `key=` it sees (FXC-2944), so ACP,
+    // would cut a URL's tail after a `key=` it sees, so ACP,
     // `fx ask` and libfx show what `url_reader.writeDisplay` shows. A `url`
     // that is not a string holds no URL a reader reads, so none of it shows.
     switch (value) {
@@ -1534,7 +1534,7 @@ test "redactToolArgumentsJson redacts credential keys without hiding benign meta
     );
 }
 
-test "FXC-2231: redactToolArgumentsJson allocation sweep returns OutOfMemory and never WriteFailed" {
+test "redactToolArgumentsJson allocation sweep returns OutOfMemory and never WriteFailed" {
     const arguments_json =
         \\{"url":"https://user:secret@example.com/path?token=abc","token":"secret-value-123456","count":7}
     ;
@@ -1677,7 +1677,7 @@ test "every saved input of the tool_arguments_redaction fuzz target starts with 
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_arguments_redaction, fuzz_redaction_input_bytes);
 }
 
-test "FXC-2296: appendFileEvidenceForTool returns OutOfMemory on parse OOM and keeps malformed JSON empty" {
+test "appendFileEvidenceForTool returns OutOfMemory on parse OOM and keeps malformed JSON empty" {
     const call = ToolCall{
         .id = "c1",
         .name = "read_file",

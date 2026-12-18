@@ -5581,8 +5581,7 @@ pub fn dupePermissionGrant(alloc: std.mem.Allocator, grant: PermissionGrant) std
 }
 
 test "a grant's copy frees what it copied when an allocation fails" {
-    // From #5767's deep review: the one copy of a grant that every grant
-    // copy uses, with its own sweep.
+    // The one copy of a grant that every grant copy uses, with its own sweep.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
             const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
@@ -5612,8 +5611,6 @@ pub fn appendPermissionGrantCopy(alloc: std.mem.Allocator, grants: *std.ArrayLis
 }
 
 test "a grant appended to a list frees its copy when an allocation fails" {
-    // From #5831's deep review: four list appends copied a grant by hand,
-    // and three of them left the copy when the append failed.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
             var grants: std.ArrayList(PermissionGrant) = .empty;

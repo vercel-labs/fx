@@ -1271,7 +1271,7 @@ async function waitForMcpServerReady(
 }
 
 describe("gateway stream lifecycle", () => {
-  test("FXC-2612: a skill resource that is a FIFO fails at once through the built binary", async () => {
+  test("a skill resource that is a FIFO fails at once through the built binary", async () => {
     const root = createFixtureRoot("skill-fifo-resource");
     const directory = join(root.workspace, ".agents", "skills", "fifo-workflow");
     mkdirSync(directory, { recursive: true });

@@ -1650,7 +1650,7 @@ describe("/mcp in the shell", () => {
 
   // /mcp's confirmation is a decision: a paste over it that pauses past
   // every timer stays a paste until its end marker, and its late Enter never
-  // confirms (vercel-labs/fx#6281 review B3).
+  // confirms.
   test.skipIf(!tmuxAvailable())("a paste over /mcp's confirmation that pauses past every timer approves no server", async () => {
     const root = createRoot(
       { mcpServers: {} },
@@ -2622,8 +2622,8 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(list.stdout).not.toContain("res ");
   }, 120_000);
 
-  // Each holds one kind of byte the URL rules refuse. The first is the config the review of #3079 ran: a CR and an LF,
-  // then a header of the URL's own.
+  // Each holds one kind of byte the URL rules refuse. The first is a CR and an LF, then a header
+  // of the URL's own.
   const refusedMetadataUrls: [string, string][] = [
     ["a CR and an LF", "https://fx.example.com/client.json\r\nX-Injected:1"],
     ["a space", "https://fx.example.com/my client.json"],
@@ -2689,8 +2689,8 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
   }
 
   // Each case holds one kind of byte the rule refuses and none of the other, so each fails on its own when fx lets
-  // that kind through: a CR and an LF with no space (the header the review of the IPv6 loopback change put in the
-  // request line), and a space with no control character.
+  // that kind through: a CR and an LF with no space (a header in the request line),
+  // and a space with no control character.
   const refusedUrlBytes: [string, string, number[], number[]][] = [
     ["a CR and an LF and no space", "/mcp\r\nX-Injected:1", [0x0d, 0x0a], [0x20]],
     ["a space and no control character", "/my mcp", [0x20], [0x0d, 0x0a]],

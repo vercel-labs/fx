@@ -987,7 +987,7 @@ const corpus_cases = [_]CorpusCase{
     .{ .input = "https://hooks.example.com/services/sk-" ++ fake_api_key_body, .hidden = &.{fake_api_key_body} },
     .{ .input = "https://example.com/p?next=https://other.example/cb?sig=tok_test_123", .hidden = &.{"tok_test_123"} },
     .{ .input = "https://8.8.8.8:/a b?v=1#&=#/cb?X-Amz-Signature=tok_test_V%40&flag", .hidden = &.{"tok_test_"} },
-    // The #4487 review's nested URLs (FXC-3349).
+    // Nested URLs.
     .{ .input = "https://example.com/p?next=https://user:tok_test_N1@other.com/x", .hidden = &.{"tok_test_N1"} },
     .{ .input = "https://example.com/p#https://user:tok_test_N2@other.com/x", .hidden = &.{"tok_test_N2"} },
     .{ .input = "https://example.com/p?cb=http://user:tok_test_N3@other.com/x", .hidden = &.{"tok_test_N3"} },
@@ -997,7 +997,7 @@ const corpus_cases = [_]CorpusCase{
     .{ .input = "https://example.com/v1?next=https://user:tok_test_WN1@other.com/x", .hidden = &.{"tok_test_WN1"} },
     .{ .input = "https://example.com/r/https://user:tok_test_P1@other.com/x", .hidden = &.{"tok_test_P1"} },
     .{ .input = "https://example.com/r/https://user:pw@host:tok_test_P5/x?q=zig", .hidden = &.{ "user:pw", "tok_test_P5" } },
-    // The #4654 review's nested URLs (FXC-3429).
+    // More nested URLs.
     .{ .input = "https://example.com/p?a=https://a.com;token=tok_test_REG1", .hidden = &.{"tok_test_REG1"} },
     .{ .input = "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", .hidden = &.{"tok_test_REG2"} },
     .{ .input = "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", .hidden = &.{"tok_test_ADV1"} },
@@ -1010,7 +1010,7 @@ const corpus_cases = [_]CorpusCase{
     .{ .input = "https://example.com/p#https://user:pw&tok_test_A3?@other.com/x", .hidden = &.{"tok_test_A3"} },
     .{ .input = "https://example.com/p#https://o.com;token=tok_test_A6 &k=v@&xhttps://user:pw&tok_test_A7?@other.com/x", .hidden = &.{"tok_test_A"} },
     .{ .input = "https://example.com/x;token=tok_test_TOP1", .known_limit = true },
-    // The #4756 review's joined URLs (FXC-3553).
+    // Joined URLs.
     .{ .input = "https://a.com}https://user:tok_test_BYP1@b.com/y", .hidden = &.{"tok_test_BYP1"} },
     .{ .input = "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", .hidden = &.{"tok_test_BYP2"} },
     .{ .input = "https://example.com/p?a=https://a.com\"https://user:tok_test_BYP3@b.com/y", .hidden = &.{"tok_test_BYP3"} },
@@ -1033,7 +1033,7 @@ const corpus_cases = [_]CorpusCase{
     .{ .input = "http://https://host:tok_test_RP7/x", .hidden = &.{"tok_test_RP7"} },
     .{ .input = "http://https://other.com/x;token=tok_test_RP8", .hidden = &.{"tok_test_RP8"} },
     .{ .input = "https://ttps://https://user:tok_test_RP9", .hidden = &.{"tok_test_RP9"} },
-    // The #5114 review's nested user info past a `/`, `?` or `@` (FXC-3596).
+    // Nested user info past a `/`, `?` or `@`.
     .{ .input = "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x", .hidden = &.{"tok_test_LEAK1"} },
     .{ .input = "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x", .hidden = &.{"tok_test_LEAK2"} },
     .{ .input = "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x", .hidden = &.{"tok_test_LEAK3"} },
@@ -1049,7 +1049,7 @@ test "url_reader display shows no hidden part of any corpus URL" {
         const shown = try displayAlloc(std.testing.allocator, case.input);
         defer std.testing.allocator.free(shown);
         if (case.known_limit) {
-            // The FXC-3024 query rule hides only user info, credential keys and known token
+            // The query rule hides only user info, credential keys and known token
             // shapes, so a secret in the path, or under another key with no known token
             // shape, shows as written.
             try std.testing.expectEqualStrings(case.input, shown);
@@ -1462,7 +1462,7 @@ test "maskSecretsKeepingShownUrls shows no secret of a URL joined by a byte no h
     }) |url| {
         errdefer std.debug.print("url: {s}\n", .{url});
         // The URL as written never stays as if shown: it is masked as
-        // `maskSecrets` masks free text, whose own rule (FXC-3261) finds
+        // `maskSecrets` masks free text, whose own rule finds
         // user info only after an `https://` and before any `/`, `?` or `#`.
         for ([_][]const u8{ url, "{\"url\":\"" ++ url ++ "\"}", "see " ++ url ++ " now" }) |text| {
             try std.testing.expectEqualStrings(try text_utils.maskSecrets(arena, text), try maskSecretsKeepingShownUrls(arena, text));

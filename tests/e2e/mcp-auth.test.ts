@@ -1456,9 +1456,8 @@ describe("MCP login", () => {
     expect(existsSync(keptSignOuts(root))).toBe(false);
   }, 60_000);
 
-  // Before, a logout of a server that was up removed the names of its tools, and fx wrote them back at once from the
-  // list the server still held, so the next launch named the signed-out account's tools (Vercel Security Review
-  // vercel-labs/fx/234).
+  // A logout of a server that is up removes the names of its tools, and fx must not write them back at once from the
+  // list the server still holds, or the next launch names the signed-out account's tools.
   test.skipIf(!tmuxAvailable())("a shell's /mcp logout of a server that is up removes the names of its tools, and they stay removed", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
@@ -1529,8 +1528,8 @@ describe("MCP login", () => {
     expect(second.code).toBe(0);
   }, 60_000);
 
-  // A terminal that hangs up ends the wait quietly with 129, as fx login does (FXC-2532).
-  test("FXC-2568: fx mcp login exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
+  // A terminal that hangs up ends the wait quietly with 129, as fx login does.
+  test("fx mcp login exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     // The fake browser follows the authorize URL unless told not to, and that approves the login at once. Skip it so the wait stays open.
@@ -1548,7 +1547,7 @@ describe("MCP login", () => {
     expect(await statusOf(root)).toEqual(["idle", null]);
   }, 30_000);
 
-  test("FXC-2568: fx mcp login waiting for a pasted address exits 129 when its terminal hangs up, with /dev/null on stdin", async () => {
+  test("fx mcp login waiting for a pasted address exits 129 when its terminal hangs up, with /dev/null on stdin", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth);
@@ -1565,7 +1564,7 @@ describe("MCP login", () => {
   }, 30_000);
 
   for (const stdin of ["devnull", "pipe"] as const) {
-    test(`FXC-2568: fx mcp login keeps waiting for a pasted address on a live terminal with ${stdin} on stdin`, async () => {
+    test(`fx mcp login keeps waiting for a pasted address on a live terminal with ${stdin} on stdin`, async () => {
       upstream = startModernMcpHttpFixture("json");
       auth = startAuthFixture(upstream.url);
       const root = createRoot(auth);
@@ -1583,7 +1582,7 @@ describe("MCP login", () => {
     }, 30_000);
   }
 
-  test("FXC-2595: fx mcp login waiting for a pasted address on a terminal stdin exits 129 when the terminal hangs up", async () => {
+  test("fx mcp login waiting for a pasted address on a terminal stdin exits 129 when the terminal hangs up", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth);
@@ -1602,7 +1601,7 @@ describe("MCP login", () => {
 
   // `add` waits for the browser when it signs in, so a terminal that hangs up
   // there must end the add as quietly as `login` does, and keep the server.
-  test("FXC-2595: fx mcp add exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
+  test("fx mcp add exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url, { registration: true });
     const root = createRoot(auth, false, "http", auth.url, false);
@@ -2345,9 +2344,9 @@ describe("MCP login", () => {
     expect(readFileSync(storePath, "utf8")).toBe(before);
   }, 120_000);
 
-  // From FXC-3348: a typed login links its sign-in address in the transcript, and
-  // an address past the terminal engine's 4096-byte limit failed the frame, so fx
-  // ended with "out of memory".
+  // A typed login links its sign-in address in the transcript, and an address
+  // past the terminal engine's 4096-byte limit must not fail the frame and end
+  // fx with "out of memory".
   test.skipIf(!tmuxAvailable())("a typed /mcp login with a sign-in address longer than the terminal engine reads keeps fx running through resizes and scrollback", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url, { authorizationEndpointPad: 5 * 1024 });
@@ -2365,9 +2364,8 @@ describe("MCP login", () => {
     await tui.waitForStableScrollback((scrollback) => scrollback.includes("Sign in to fixture in your browser."), 20_000);
     await tui.waitForComposer(10_000);
     expect(tui.isAlive()).toBe(true);
-    // From #4644's deep review: the first paint drew, but a resize and a
-    // scroll read the notice again in other grids, which still failed on
-    // its link. The notice now shows a link that long as text to copy.
+    // A resize and a scroll read the notice again in other grids, so the
+    // notice shows a link that long as text to copy.
     await tui.resizeWindow(90, 30);
     await tui.resizeWindow(140, 36);
     await tui.waitForComposer(10_000);
@@ -3003,7 +3001,7 @@ describe("MCP login", () => {
       await session.waitForText("fixture needs login · /mcp", 15_000);
       await session.sendText("/mcp login fixture");
       // The opener creates the log before it writes the URL in it, so wait for
-      // the whole line, not only for the file (FXC-4318).
+      // the whole line, not only for the file.
       expect(await waitForFileText(root.openLog, "\n", 20_000)).toBe(true);
       // The user denies it at the authorization server, which sends the browser back with an error.
       const approved = await fetch(readFileSync(root.openLog, "utf8").trim(), { redirect: "manual" });
@@ -3974,10 +3972,10 @@ describe("MCP login", () => {
     expect(auth.tokenExchanges).toBe(0);
   }, 60_000);
 
-  // From #4653's deep review: an address the screen can't link draws in rows
-  // below the heading. With 30 combining marks on each of 68 letters, a piece
-  // that fits its row takes more than 4096 bytes, and before #4653 the row cut
-  // it at that many bytes behind "...", so the end of the address was gone.
+  // An address the screen can't link draws in rows below the heading. With 30
+  // combining marks on each of 68 letters, a piece that fits its row takes more
+  // than 4096 bytes, and the row must not cut it at that many bytes behind
+  // "...", which would lose the end of the address.
   test.skipIf(!tmuxAvailable())("while a sign-in waits, an address the screen can't link draws whole, however many bytes its marks take", async () => {
     const letters = 68;
     const marks = 30;
@@ -4697,9 +4695,9 @@ describe("MCP login", () => {
     expect(screen).not.toContain("Log out");
   }, 90_000);
 
-  // From #5370's deep review: a sign-in in the shell saved its login, then gave the server fresh flags, which
-  // forgot the saved login's digest. Its first refresh then took its own saved login for another fx's, and a
-  // logout in another fx did not stop it from saving a refreshed login again.
+  // A sign-in in the shell saves its login, then gives the server fresh flags that keep the saved login's
+  // digest, so its first refresh never takes its own saved login for another fx's, and a logout in another fx
+  // stops it from saving a refreshed login again.
   async function shellSignedIn() {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
@@ -4744,8 +4742,8 @@ describe("MCP login", () => {
     expect(readFileSync(storePath, "utf8")).not.toContain(ACCESS_REFRESHED);
   }, 90_000);
 
-  // From the security review of #5400: a second login whose save failed kept the first login's digest, so a
-  // logout took the saved first login for the one the shell held and revoked only the second.
+  // A second login whose save failed must not keep the first login's digest, or a logout takes the saved first
+  // login for the one the shell holds and revokes only the second.
   test.skipIf(!tmuxAvailable())("a logout after a second login whose save failed revokes both logins", async () => {
     upstream = startModernMcpHttpFixture("json");
     const options: { rotateAuthorizationToken?: boolean } = {};
@@ -4780,8 +4778,6 @@ describe("MCP login", () => {
     expect(revokedTokens(auth).sort()).toEqual([REFRESH_INITIAL, REFRESH_ROTATED].sort());
   }, 120_000);
 
-  // From the deep review of #5400: a second login whose save failed left no saved login as the shell's own, so
-  // after another fx logged out of the saved first login, the shell's refresh saved a login back.
   test.skipIf(!tmuxAvailable())("a second login whose save failed stays logged out after another fx logs out of the first", async () => {
     upstream = startModernMcpHttpFixture("json");
     const options: { rotateAuthorizationToken?: boolean } = {};
@@ -4822,9 +4818,9 @@ describe("MCP login", () => {
     expect(JSON.parse(readFileSync(storePath, "utf8")).servers).toEqual([]);
   }, 120_000);
 
-  // From the deep review of #5600: a second sign-in whose save also failed forgot the saved login the first
-  // replaced. After a logout in another fx, the shell saved a login back; with the first login still saved, the
-  // shell took it back in place of refreshing its own.
+  // A second sign-in whose save also fails keeps the saved login the first replaced. After a logout in another
+  // fx, the shell saves no login back; with the first login still saved, the shell refreshes its own and does
+  // not take that one back.
   async function twoFailedSignIns() {
     upstream = startModernMcpHttpFixture("json");
     const options: { rotateAuthorizationToken?: boolean } = {};
@@ -6162,7 +6158,7 @@ describe("MCP login", () => {
       rmSync(root.openLog, { force: true });
       const login = runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
       // A read can see the start of the URL before the opener wrote all of
-      // its line, so wait for the whole line (FXC-4344).
+      // its line, so wait for the whole line.
       expect(await waitForFileText(root.openLog, "\n", 10_000)).toBe(true);
       const authorization = await fetch(readFileSync(root.openLog, "utf8").trim(), { redirect: "manual" });
       const callback = authorization.headers.get("location");

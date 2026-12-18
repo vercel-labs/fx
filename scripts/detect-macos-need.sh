@@ -166,7 +166,7 @@ while IFS= read -r -d '' path; do
   case "$path" in
     .github/workflows/macos.yml)
       require_sdk_native "$path: the macOS checks changed" ;;
-    scripts/detect-macos-need.sh | scripts/zig_platform_code.py | scripts/child_process.py | scripts/clean_git.py | scripts/clean-git.sh | scripts/zig_facts.py | scripts/zig_facts.zig | scripts/__init__.py | scripts/ci-diff-base.sh | scripts/smoke-binary.sh | scripts/unit_test_shards.py | scripts/unit_test_weights.json | scripts/zig_imports.py | scripts/zig_text.py | scripts/download-tla2tools.sh | scripts/download-verified.sh | .github/actions/setup-zig/action.yml | tests/e2e/ci-run-files.sh | tests/e2e/ci-retry-filter.ts | tests/e2e/ci-shards.ts | tests/e2e/e2e-part.ts | "$platform_list" | tests/e2e/macos-shard-weights.json)
+    scripts/detect-macos-need.sh | scripts/zig_platform_code.py | scripts/child_process.py | scripts/clean_git.py | scripts/clean-git.sh | scripts/zig_facts.py | scripts/zig_facts.zig | scripts/__init__.py | scripts/ci-diff-base.sh | scripts/smoke-binary.sh | scripts/unit_test_shards.py | scripts/named_modules.py | scripts/unit_test_weights.json | scripts/zig_imports.py | scripts/zig_text.py | scripts/download-tla2tools.sh | scripts/download-verified.sh | .github/actions/setup-zig/action.yml | tests/e2e/ci-run-files.sh | tests/e2e/ci-retry-filter.ts | tests/e2e/ci-shards.ts | tests/e2e/e2e-part.ts | "$platform_list" | tests/e2e/macos-shard-weights.json)
       require "$path: the macOS checks changed" ;;
     # The signing tests the unit job runs on macOS, and the files they load.
     scripts/tests/test_macos_signing.py | scripts/tests/test_signed_macos.py | scripts/compare_signed_macos.py | \

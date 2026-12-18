@@ -653,7 +653,7 @@ class FindNightProfileTests(unittest.TestCase):
         return answer
 
     def test_a_night_counts_only_for_a_target_whose_own_aggregate_passed(self) -> None:
-        # The Dec 11 night: Linux passed, the macOS aggregate was skipped.
+        # A night where Linux passed and the macOS aggregate was skipped.
         api = self.nights({2: {"aarch64-linux": "success", "aarch64-macos": "skipped"}, 1: {"aarch64-linux": "success", "aarch64-macos": "success"}})
         self.assertEqual(2, stale.find_night_profile("o/r", "aarch64-linux", api)["run_id"])
         self.assertEqual({"run_id": 1, "head_sha": "1111", "artifact": "pgso-candidate-1-attempt-1"}, stale.find_night_profile("o/r", "aarch64-macos", api))
@@ -819,7 +819,7 @@ class StaleWorkflowRulesTests(unittest.TestCase):
 
     def test_linux_runs_on_pull_requests_for_every_helper_the_check_imports(self) -> None:
         # A change to a script that stale.py imports, directly or through
-        # another, starts the check (FXC-4337).
+        # another, starts the check.
         text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
         helpers = {helper for helper in imported_helpers("scripts/pgso/stale.py") if not helper.startswith("scripts/pgso/")}
         self.assertIn("scripts/zig_verbose.py", helpers)
@@ -827,7 +827,7 @@ class StaleWorkflowRulesTests(unittest.TestCase):
 
     def test_linux_runs_on_pull_requests_for_every_script_the_check_runs(self) -> None:
         # The candidate job runs scripts/smoke-binary.sh, so a change to it
-        # alone starts the check (FXC-4348).
+        # alone starts the check.
         text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
         runs = scripts_run_by("pgso-stale-linux-arm64.yml")
         self.assertEqual({"scripts/__init__.py", "scripts/pgso/__init__.py", "scripts/pgso/stale.py", "scripts/smoke-binary.sh"}, runs)
@@ -843,9 +843,9 @@ class StaleWorkflowRulesTests(unittest.TestCase):
             )
 
     def test_the_permissions_reader_reads_only_whole_lines(self) -> None:
-        # The deep review of #6193: `permissions:#note` read as the key, and a
-        # comment after `jobs:` or a job header hid the job, so its block was
-        # read under the job above it, or as the workflow's.
+        # `permissions:#note` is not the key, and a comment after `jobs:` or a
+        # job header must not hide the job, or its block reads under the job
+        # above it, or as the workflow's.
         with self.assertRaisesRegex(AssertionError, "not a whole permissions: header"):
             permissions("permissions:#note\n")
         text = (WORKFLOWS / "pgso-stale-macos-arm64.yml").read_text(encoding="utf-8")
@@ -858,9 +858,8 @@ class StaleWorkflowRulesTests(unittest.TestCase):
         for bad in ("permissions:\n  contents:read\n", "permissions:\n  contents: read#x more\n", "permissions:\n   contents: read\n"):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 permissions(bad + "jobs:\n  a:\n    runs-on: x\n")
-        # The deep review of #6247: YAML reads `contents: #note` as an empty
-        # value, not `#note`, and refuses a key twice in one block, which
-        # read as its last value.
+        # YAML reads `contents: #note` as an empty value, not `#note`, and
+        # refuses a key twice in one block, not as its last value.
         for bad, message in (
             ("permissions:\n  contents: #note\n", "not one key: value"),
             ("permissions:\n  contents: #\n", "not one key: value"),
@@ -925,10 +924,10 @@ class NightlyNameTests(unittest.TestCase):
             self.assertIn(f"name: {stale.TARGETS[target].artifact_prefix}${{{{ github.sha }}}}-attempt-", text, target)
 
     def test_the_job_readers_read_only_whole_job_lines(self) -> None:
-        # The deep review of #6247: these read job headers anywhere in the
-        # file. A comment after a job header hid the job, so its call was read
-        # under the job above it, and a copy of the call line in another job's
-        # run script read as that job's call.
+        # These read only whole job header lines. A comment after a job header
+        # must not hide the job, or its call reads under the job above it, and
+        # a copy of the call line in another job's run script is not that
+        # job's call.
         call = "    uses: ./.github/workflows/pgso-macos-arm64.yml\n"
         doc = "  docs:\n    runs-on: x\n    steps:\n      - run: |\n          uses: ./.github/workflows/pgso-macos-arm64.yml\n"
         self.assertEqual("build-macos-arm64", caller_job(f"jobs:\n{doc}  build-macos-arm64: # macOS\n{call}", "pgso-macos-arm64.yml"))
@@ -940,10 +939,8 @@ class NightlyNameTests(unittest.TestCase):
             job_name("jobs:\n  a:\n    runs-on: x\n  aggregate:#last\n    name: Aggregate\n", "aggregate")
         with self.assertRaisesRegex(AssertionError, "no aggregate job"):
             job_name("env:\n  aggregate:\n    name: Aggregate\njobs:\n  a:\n    runs-on: x\n", "aggregate")
-        # The deep review of #6384: YAML reads `name: # shown` as an empty
-        # name, but `# shown` read as the name.
-        # The deep review of #6524: after `name: ` with a space, the next line
-        # read as the name.
+        # YAML reads `name: # shown` as an empty name, not `# shown`. After
+        # `name: ` with a space, the next line is not the name.
         for empty in ("    name: # shown\n", "    name:\t#\n", "    name:\n", "    name: \n", "    name:   \n"):
             with self.subTest(empty=empty), self.assertRaisesRegex(AssertionError, "the aggregate job has no name"):
                 job_name(f"jobs:\n  aggregate:\n{empty}    needs: [a]\n", "aggregate")
@@ -952,10 +949,10 @@ class NightlyNameTests(unittest.TestCase):
         self.assertEqual("Aggregate", job_name("jobs:\n  aggregate:\n    name:   Aggregate\n", "aggregate"))
 
     def test_the_job_name_reader_reads_only_the_jobs_own_lines(self) -> None:
-        # The deep review of #6384: the stale-candidate and report names were
-        # read with `<job>:\n    name: (.+)\n` anywhere in the file, so a
-        # comment after the job header or a key before `name:` failed a good
-        # workflow, and a copy outside jobs: or a longer job id read as the job.
+        # The stale-candidate and report names are not read with
+        # `<job>:\n    name: (.+)\n` anywhere in the file: a comment after the
+        # job header or a key before `name:` would fail a good workflow, and a
+        # copy outside jobs: or a longer job id would read as the job.
         self.assertEqual("Report", job_name("jobs:\n  report: # issue\n    needs: [a]\n    name: Report # shown\n", "report"))
         decoys = "env:\n  report:\n    name: Wrong\njobs:\n  stale-report:\n    name: Wrong too\n"
         self.assertEqual("Report", job_name(f"{decoys}  report:\n    name: Report\n", "report"))

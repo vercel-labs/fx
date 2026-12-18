@@ -1696,11 +1696,6 @@ pub const SkillMenu = struct {
         self.window_start = 0;
     }
 
-    pub fn openFocused(self: *SkillMenu, items: []const Skill, text: []const u8, filter: SkillMenuSourceFilter, index: usize) void {
-        self.beginOpenFocused(filter, index);
-        self.clamp(items, text);
-    }
-
     fn beginOpenFocused(self: *SkillMenu, filter: SkillMenuSourceFilter, index: usize) void {
         self.active = true;
         self.source_filter = filter;
@@ -3893,7 +3888,7 @@ fn renderSkillPrompt(
     if (skills.len == 0) return .{ .text = try alloc.dupe(u8, "") };
     const budget = SkillPromptBudget.resolve(limits.skill_catalog_bytes, context_window);
     const header =
-        "Skills provide task instructions.\n" ++
+        "Skills provide task instructions. Use named skills and skills that clearly match the task before you start.\n" ++
         "Read selected skills completely, including required references. Descriptions may be shortened; metadata is not loaded instructions.\n" ++
         "<available_skills>\n";
     const footer = "</available_skills>\n";
@@ -5703,7 +5698,7 @@ fn waitForAdoptedRefreshForTest(
     }
 }
 
-test "FXC-2612: a FIFO skill resource fails at once, and regular resources still open" {
+test "a FIFO skill resource fails at once, and regular resources still open" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6263,6 +6258,18 @@ test "buildSkillsSystemPromptSection includes all visible skills without active 
     try std.testing.expect(std.mem.find(u8, result.text, "- review: review help") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "Explicitly referenced skills") == null);
     try std.testing.expect(std.mem.find(u8, result.text, "Run deploy steps") == null);
+}
+
+test "skill catalog header tells the model to use matching skills, not only named ones" {
+    const alloc = std.testing.allocator;
+    const skills = [_]Skill{
+        .{ .name = "changelog", .description = "changelog entry format", .path = "/tmp/changelog", .source = .workspace_fx },
+    };
+    var result = try buildSkillsSystemPromptSectionWithLimits(alloc, &skills, .{});
+    defer result.deinit(alloc);
+    try std.testing.expect(std.mem.startsWith(u8, result.text, "Skills provide task instructions."));
+    try std.testing.expect(std.mem.find(u8, result.text, "Use named skills and skills that clearly match the task before you start.\n") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "Read selected skills completely, including required references.") != null);
 }
 
 test "skill catalog uses model capacity and preserves explicit byte overrides" {

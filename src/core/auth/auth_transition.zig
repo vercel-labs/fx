@@ -354,10 +354,9 @@ test "a worker takes a refresh of its own sign-in, and the app's selection only 
 }
 
 test "a worker refuses a refresh that nothing ties to its request: an fx login with no team, or a request with no account" {
-    // The deep review of #6142: another Vercel account's fx login, or one
-    // saved before its team is chosen, names no team and no account. Taken
-    // with no selection or past another provider's, it went out with the
-    // request's old team.
+    // Another Vercel account's fx login, or one saved before its team is
+    // chosen, names no team and no account. Taken with no selection or past
+    // another provider's, it would go out with the request's old team.
     const teamless_fx_login: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .fx_login, .account_id = null, .team = null };
     const fx_job: WorkerSignIn = .{ .source = .fx_login, .account_id = null };
     const gateway_key: CredentialAuthorityFacts = .{ .provider = .gateway, .source = .ai_gateway_api_key, .account_id = null, .team = null };

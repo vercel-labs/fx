@@ -766,6 +766,7 @@ test {
     _ = @import("core/workspace/render_metrics.zig");
     _ = @import("core/workspace/repo_root.zig");
     _ = @import("core/workspace/statusline_identity.zig");
+    _ = @import("core/workspace/stop_key_metrics.zig");
     _ = @import("core/workspace/subagent_turn_metrics.zig");
     _ = @import("core/workspace/tool_call_metrics.zig");
     _ = @import("core/workspace/tool_files.zig");
@@ -782,6 +783,7 @@ test {
     _ = @import("gateway/client.zig");
     _ = @import("gateway/configured_responses.zig");
     _ = @import("gateway/configured_transport.zig");
+    _ = @import("gateway/error_codes.zig");
     _ = @import("gateway/function_tools.zig");
     _ = @import("gateway/gateway_charge.zig");
     _ = @import("gateway/gemini_errors.zig");

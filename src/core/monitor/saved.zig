@@ -1,5 +1,7 @@
-//! Per-session atomic monitor snapshot. Legacy records are data for the agent;
-//! the app rechecks current permissions before restoring newer records.
+//! Per-session atomic monitor snapshot, and beside it fx's approvals: one
+//! digest of each monitor whose start fx admitted. On reopen a saved monitor
+//! starts again only when its approval is there; a record alone runs nothing
+//! (finding /284). Older unversioned records hold no approval and never start.
 
 const std = @import("std");
 const json_decode = @import("../shared/json_decode.zig");
@@ -45,48 +47,7 @@ pub const EntryKind = enum {
     reminder,
 };
 
-pub const max_history: usize = 16;
 pub const max_preview_bytes: usize = 1024;
-
-pub const StopReason = enum {
-    user_stopped,
-    agent_stopped,
-    until_matched,
-    event_limit,
-    command_ended,
-    policy_denied,
-
-    pub fn label(self: StopReason) []const u8 {
-        return switch (self) {
-            .user_stopped => "stopped",
-            .agent_stopped => "stopped by agent",
-            .until_matched => "until matched",
-            .event_limit => "event limit",
-            .command_ended => "command ended",
-            .policy_denied => "policy denied",
-        };
-    }
-};
-
-pub const EndedItem = struct {
-    kind: EntryKind,
-    id: []const u8,
-    label: []const u8,
-    body: []const u8,
-    start_args_json: ?[]const u8 = null,
-    every_text: ?[]const u8 = null,
-    until_pattern: ?[]const u8 = null,
-    events_emitted: u32 = 0,
-    started_at_ms: i64 = 0,
-    last_check_ms: ?i64 = null,
-    last_exit_code: ?i64 = null,
-    last_timed_out: bool = false,
-    latest_output: ?[]const u8 = null,
-    has_log_file: bool = false,
-    stop_reason: StopReason,
-    stop_detail: ?[]const u8 = null,
-    ended_ms: i64 = 0,
-};
 
 pub const Details = struct {
     last_check_ms: ?i64 = null,
@@ -135,7 +96,6 @@ pub const Entry = struct {
     start_args_json: ?[]const u8 = null,
     paused: bool = false,
     pause_reason: ?[]const u8 = null,
-    in_flight: bool = false,
     details: Details = .{},
 };
 
@@ -147,7 +107,6 @@ pub const Loaded = struct {
     session_id: ?[]const u8 = null,
     next_id: u64 = 1,
     entries: []Entry,
-    recent: []const EndedItem = &.{},
     skipped_entries: usize = 0,
 
     pub fn deinit(self: *Loaded) void {
@@ -166,54 +125,39 @@ pub const LoadStatus = union(enum) {
     session_mismatch,
 };
 
-/// Why a valid v2 monitor entry stays paused instead of activating on reopen.
+/// Why a saved monitor entry stays paused instead of starting on reopen.
 pub const PauseKind = enum {
+    /// fx holds no approval of this exact monitor: it never started it, or
+    /// the record changed since (finding /284).
+    unapproved,
     already_paused,
-    in_flight,
     workspace_changed,
     placement_missing,
     policy_denied,
-    permission_required,
     hooks_required,
     uncertain,
 };
 
 /// Pure pre-admission recovery plan for one saved entry (R1.5: no I/O, no
-/// clock, no allocation). Legacy records always route to the agent; v2
-/// snapshots never invoke the agent.
+/// clock, no allocation).
 pub const PreAdmissionPlan = union(enum) {
-    route_to_agent,
     needs_admission,
     keep_paused: PauseKind,
     skip_exhausted,
     skip_invalid,
 };
 
-/// Noninteractive permission verdict returned by the real admission adapter.
-pub const AdmissionVerdict = enum {
-    allowed,
-    denied,
-    hold_permission,
-    hold_invalid,
-};
-
-/// Pure post-admission recovery action for one v2 monitor entry (R1.5).
-pub const PostAdmissionPlan = union(enum) {
-    restore_active,
-    keep_paused: PauseKind,
-};
-
-/// Pure pre-admission recovery check (R1.5). Overdue schedules and reminders
-/// proceed to `.needs_admission` so normal polling performs one coalesced check
-/// after current authority is verified.
+/// Pure pre-admission recovery check (R1.5). `approved` says whether fx's
+/// approvals cover this exact entry; without one it never starts. Overdue
+/// schedules and reminders proceed to `.needs_admission` so normal polling
+/// performs one coalesced check after current authority is verified.
 pub fn planPreAdmission(
-    format: Format,
     entry: Entry,
+    approved: bool,
     current_workspace: []const u8,
     duplicate_id: bool,
     max_events: u32,
 ) PreAdmissionPlan {
-    if (format == .legacy) return .route_to_agent;
     if (duplicate_id or parseMonitorNumber(entry.id) == null) return .skip_invalid;
     const kind = entry.kind orelse return .skip_invalid;
 
@@ -244,47 +188,25 @@ pub fn planPreAdmission(
     }
 
     if (entry.events_emitted >= max_events) return .skip_exhausted;
+    if (!approved) return .{ .keep_paused = .unapproved };
     if (entry.paused) return .{ .keep_paused = .already_paused };
-    if (entry.in_flight) return .{ .keep_paused = .in_flight };
 
     const saved_ws = entry.workspace_root orelse return .{ .keep_paused = .workspace_changed };
     if (saved_ws.len == 0 or current_workspace.len == 0 or !std.mem.eql(u8, saved_ws, current_workspace)) {
         return .{ .keep_paused = .workspace_changed };
     }
-
-    switch (kind) {
-        .stream, .scheduled_command => {
-            if (entry.placement == null) return .{ .keep_paused = .placement_missing };
-        },
-        .reminder => {
-            if (entry.start_args_json == null) return .{ .keep_paused = .uncertain };
-        },
-    }
+    if (kind != .reminder and entry.placement == null) return .{ .keep_paused = .placement_missing };
     return .needs_admission;
 }
 
-/// Pure post-admission decision (R1.5).
-pub fn planPostAdmission(verdict: AdmissionVerdict) PostAdmissionPlan {
-    return switch (verdict) {
-        .allowed => .restore_active,
-        .denied => .{ .keep_paused = .policy_denied },
-        .hold_permission => .{ .keep_paused = .permission_required },
-        .hold_invalid => .{ .keep_paused = .uncertain },
-    };
-}
-
 /// Human-readable default pause reason for each `PauseKind`.
-pub fn defaultPauseReason(kind: PauseKind, entry_kind: ?EntryKind) []const u8 {
+pub fn defaultPauseReason(kind: PauseKind) []const u8 {
     return switch (kind) {
+        .unapproved => "fx has no record of starting this monitor; ask the agent to start it again",
         .already_paused => "paused",
-        .in_flight => if (entry_kind == .stream)
-            "previous command may still be running after crash"
-        else
-            "previous run result unknown after interruption",
         .workspace_changed => "workspace changed since monitor started",
-        .placement_missing => "saved sandbox placement unavailable",
+        .placement_missing => "sandbox placement changed or is unavailable",
         .policy_denied => "permission policy denies this monitor",
-        .permission_required => "permission requires approval or review",
         .hooks_required => "only an agent tool call can check hooks",
         .uncertain => "saved monitor data could not be verified",
     };
@@ -408,29 +330,160 @@ fn recordPath(alloc: Allocator, home: []const u8, session_id: []const u8) ![]u8 
     return profile_paths.rootPath(alloc, home, &.{ folder_name, name });
 }
 
-/// Saves `entries` and `next_id` as the session's versioned snapshot record,
-/// or removes the record when there are no active monitors.
-pub fn save(alloc: Allocator, home: []const u8, session_id: []const u8, next_id: u64, entries: []const Entry) !void {
-    return saveWithHistory(alloc, home, session_id, next_id, entries, &.{});
+/// The approvals' path beside the record.
+fn approvalsPath(alloc: Allocator, home: []const u8, session_id: []const u8) ![]u8 {
+    if (!isValidSessionId(session_id)) return error.InvalidSessionId;
+    const name = try fmt_rt.allocPrint(alloc, "{s}.approvals.json", .{session_id});
+    defer alloc.free(name);
+    return profile_paths.rootPath(alloc, home, &.{ folder_name, name });
 }
 
-pub fn saveWithHistory(alloc: Allocator, home: []const u8, session_id: []const u8, next_id: u64, entries: []const Entry, recent: []const EndedItem) !void {
+/// Saves `entries` and `next_id` as the session's versioned snapshot record,
+/// and beside it the approvals of the entries whose `approved` flag is set,
+/// or removes both when there are no monitors. The approvals go first: a
+/// failure between the two writes leaves an entry without its approval,
+/// which stays paused on reopen.
+pub fn save(alloc: Allocator, home: []const u8, session_id: []const u8, next_id: u64, entries: []const Entry, approved: []const bool) !void {
+    std.debug.assert(approved.len == entries.len);
     const path = try recordPath(alloc, home, session_id);
     defer alloc.free(path);
-    if (entries.len == 0 and recent.len == 0) return remove(path);
-    const text = try encodeWithHistory(alloc, session_id, next_id, entries, recent);
+    const approvals_path = try approvalsPath(alloc, home, session_id);
+    defer alloc.free(approvals_path);
+    if (entries.len == 0) {
+        try remove(approvals_path);
+        return remove(path);
+    }
+    const text = try encodeSnapshot(alloc, session_id, next_id, entries);
     defer alloc.free(text);
+    const approvals = try encodeApprovals(alloc, session_id, entries, approved);
+    defer alloc.free(approvals);
     const folder = try profile_paths.rootPath(alloc, home, &.{folder_name});
     defer alloc.free(folder);
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), folder);
+    try io_mod.writeFileAtomic(alloc, approvals_path, approvals);
     try io_mod.writeFileAtomic(alloc, path, text);
 }
 
-/// Removes the session's record. A record that is already gone is fine.
+const approvals_schema_version: u32 = 1;
+const max_approvals_bytes: usize = 4096;
+
+/// What fx approved, for one saved definition in session `session_id`: a
+/// SHA-256 digest of every field a start call names and of where it runs
+/// (workspace, placement, profile). A changed field, another session, or a
+/// moved monitor gives another digest, so an approval covers only the exact
+/// monitor fx started (R4.2).
+pub fn approvalDigest(session_id: []const u8, entry: Entry) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    const kind: []const u8 = if (entry.kind) |k| @tagName(k) else "";
+    const placement: []const u8 = if (entry.placement) |p| @tagName(p) else "";
+    for ([_][]const u8{
+        "fx monitor approval v1",
+        session_id,
+        entry.id,
+        kind,
+        entry.label,
+        entry.command,
+        entry.until orelse "",
+        entry.every orelse "",
+        entry.prompt orelse "",
+        entry.start_args_json orelse "",
+        entry.workspace_root orelse "",
+        placement,
+        entry.placement_profile orelse "default",
+    }) |field| {
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, field.len, .little);
+        hasher.update(&len);
+        hasher.update(field);
+    }
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+fn encodeApprovals(alloc: Allocator, session_id: []const u8, entries: []const Entry, approved: []const bool) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    json.beginObject() catch return error.OutOfMemory;
+    writeField(&json, "schema_version", approvals_schema_version) catch return error.OutOfMemory;
+    writeField(&json, "session_id", session_id) catch return error.OutOfMemory;
+    json.objectField("approved") catch return error.OutOfMemory;
+    json.beginArray() catch return error.OutOfMemory;
+    for (entries, approved) |entry, ok| {
+        if (!ok) continue;
+        const digest = approvalDigest(session_id, entry);
+        json.write(&std.fmt.bytesToHex(digest, .lower)) catch return error.OutOfMemory;
+    }
+    json.endArray() catch return error.OutOfMemory;
+    json.endObject() catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+/// The approvals fx saved for one session. Empty when the file is missing,
+/// unreadable, malformed, or another session's: nothing is then approved.
+pub const Approvals = struct {
+    digests: [max_entries][32]u8 = undefined,
+    count: usize = 0,
+
+    pub fn covers(self: *const Approvals, session_id: []const u8, entry: Entry) bool {
+        const digest = approvalDigest(session_id, entry);
+        for (self.digests[0..self.count]) |known| {
+            if (std.mem.eql(u8, &known, &digest)) return true;
+        }
+        return false;
+    }
+};
+
+pub fn loadApprovals(alloc: Allocator, home: []const u8, session_id: []const u8) Approvals {
+    const path = approvalsPath(alloc, home, session_id) catch return .{};
+    defer alloc.free(path);
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow) catch |err| {
+        if (err != error.FileNotFound) debug_trace.logf("monitor", "event=approvals_unreadable err={s}", .{@errorName(err)});
+        return .{};
+    };
+    defer file.close(io_mod.getIo());
+    const bytes = io_mod.readFileToEnd(alloc, &file, max_approvals_bytes + 1) catch |err| {
+        debug_trace.logf("monitor", "event=approvals_unreadable err={s}", .{@errorName(err)});
+        return .{};
+    };
+    defer alloc.free(bytes);
+    return decodeApprovals(alloc, bytes, session_id) orelse {
+        debug_trace.logf("monitor", "event=approvals_ignored reason=malformed", .{});
+        return .{};
+    };
+}
+
+fn decodeApprovals(alloc: Allocator, bytes: []const u8, session_id: []const u8) ?Approvals {
+    if (bytes.len > max_approvals_bytes) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+    const version = obj.get("schema_version") orelse return null;
+    if (version != .integer or version.integer != approvals_schema_version) return null;
+    const sid = obj.get("session_id") orelse return null;
+    if (sid != .string or !std.mem.eql(u8, sid.string, session_id)) return null;
+    const list = obj.get("approved") orelse return null;
+    if (list != .array or list.array.items.len > max_entries) return null;
+    var approvals: Approvals = .{};
+    for (list.array.items) |item| {
+        if (item != .string or item.string.len != 64) return null;
+        _ = std.fmt.hexToBytes(&approvals.digests[approvals.count], item.string) catch return null;
+        approvals.count += 1;
+    }
+    return approvals;
+}
+
+/// Removes the session's record and approvals. Files already gone are fine.
 pub fn clear(alloc: Allocator, home: []const u8, session_id: []const u8) void {
     const path = recordPath(alloc, home, session_id) catch return;
     defer alloc.free(path);
-    remove(path) catch |err| debug_trace.logf("monitor", "event=record_clear_failed err={s}", .{@errorName(err)});
+    const approvals_path = approvalsPath(alloc, home, session_id) catch return;
+    defer alloc.free(approvals_path);
+    for ([_][]const u8{ approvals_path, path }) |file| {
+        remove(file) catch |err| debug_trace.logf("monitor", "event=record_clear_failed err={s}", .{@errorName(err)});
+    }
 }
 
 fn remove(path: []const u8) !void {
@@ -468,8 +521,9 @@ pub fn loadStatus(alloc: Allocator, home: []const u8, session_id: []const u8) Lo
     return status;
 }
 
-/// The monitors the session's record holds, or null when it holds none or
-/// cannot be read.
+/// The monitors the session's record holds, or null when it cannot be read.
+/// A current-format snapshot may hold no monitors; an older record with none
+/// is null.
 pub fn load(alloc: Allocator, home: []const u8, session_id: []const u8) ?Loaded {
     return switch (loadStatus(alloc, home, session_id)) {
         .loaded => |loaded| loaded,
@@ -488,10 +542,6 @@ fn encode(alloc: Allocator, next_id: u64, entries: []const Entry) ![]u8 {
 /// never silently truncates any field: returns `error.RecordTooLarge` if any
 /// field, entry count, or total byte count exceeds its bound (R3.7).
 /// Caller owns the result.
-pub fn encodeSnapshot(alloc: Allocator, session_id: ?[]const u8, next_id: u64, entries: []const Entry) ![]u8 {
-    return encodeWithHistory(alloc, session_id, next_id, entries, &.{});
-}
-
 noinline fn writeField(json: *std.json.Stringify, name: []const u8, value: anytype) std.Io.Writer.Error!void {
     try json.objectField(name);
     try json.write(value);
@@ -518,8 +568,7 @@ fn writeRecord(json: *std.json.Stringify, record: anytype) std.Io.Writer.Error!v
     try json.endObject();
 }
 
-fn encodeWithHistory(alloc: Allocator, session_id: ?[]const u8, next_id: u64, entries: []const Entry, recent: []const EndedItem) ![]u8 {
-    if (recent.len > max_history) return error.RecordTooLarge;
+pub fn encodeSnapshot(alloc: Allocator, session_id: ?[]const u8, next_id: u64, entries: []const Entry) ![]u8 {
     const is_v2 = session_id != null;
     if (session_id) |sid| {
         if (!isValidSessionId(sid)) return error.InvalidSessionId;
@@ -561,12 +610,6 @@ fn encodeWithHistory(alloc: Allocator, session_id: ?[]const u8, next_id: u64, en
         try writeEntry(&json, entry, is_v2);
     }
     try json.endArray();
-    if (recent.len > 0) {
-        try json.objectField("recent");
-        try json.beginArray();
-        for (recent) |item| try writeRecord(&json, item);
-        try json.endArray();
-    }
     try json.endObject();
     if (out.written().len >= max_file_bytes) return error.RecordTooLarge;
     return out.toOwnedSlice();
@@ -613,7 +656,6 @@ fn writeEntry(json: *std.json.Stringify, entry: Entry, is_v2: bool) std.Io.Write
     }
     if (is_v2 or entry.paused) try writeField(json, "paused", entry.paused);
     try writeNonEmptyStrField(json, "pause_reason", entry.pause_reason);
-    if (is_v2 or entry.in_flight) try writeField(json, "in_flight", entry.in_flight);
     if (is_v2) {
         try json.objectField("details");
         try writeRecord(json, entry.details);
@@ -687,12 +729,10 @@ fn decodeInto(
         };
         try entries.append(arena, entry);
     }
-    if (strict) {
-        if (root.object.get("recent")) |raw| {
-            loaded.recent = try readHistory(arena, raw, entries.items, &next_id);
-        }
-    }
-    if (entries.items.len == 0 and loaded.recent.len == 0) return error.Malformed;
+    // A snapshot with no monitors is valid: earlier builds wrote one when
+    // every monitor had ended and only their history remained. It restores
+    // nothing, keeps `next_id`, and leaves the record writable.
+    if (entries.items.len == 0 and !(strict and list.array.items.len == 0)) return error.Malformed;
 
     loaded.schema_version = schema_version;
     loaded.format = format;
@@ -782,10 +822,11 @@ fn decodeEntry(arena: Allocator, item: std.json.Value, strict: bool, next_id: *u
     const paused = try readEntryBool(obj, "paused", strict);
     const pause_reason = try readEntryNonEmptyText(obj, "pause_reason", max_pause_reason_bytes, strict);
 
-    if (strict and (!obj.contains("in_flight") or !obj.contains("paused") or !obj.contains("events_emitted") or kind == null or parseMonitorNumber(id) == null)) {
+    // An earlier snapshot saved `in_flight`; a run cut short restarts on
+    // schedule, so it no longer matters.
+    if (strict and (!obj.contains("paused") or !obj.contains("events_emitted") or kind == null or parseMonitorNumber(id) == null)) {
         return error.Malformed;
     }
-    const in_flight = try readEntryBool(obj, "in_flight", strict);
 
     var details: Details = .{};
     if (strict) {
@@ -816,29 +857,11 @@ fn decodeEntry(arena: Allocator, item: std.json.Value, strict: bool, next_id: *u
         .start_args_json = start_args_json,
         .paused = paused,
         .pause_reason = pause_reason,
-        .in_flight = in_flight,
     };
 }
 
 fn byteCount(value: ?[]const u8) usize {
     return if (value) |bytes| bytes.len else 0;
-}
-
-fn readHistory(arena: Allocator, raw: std.json.Value, active: []const Entry, next_id: *u64) error{ Malformed, OutOfMemory }![]const EndedItem {
-    if (raw != .array or raw.array.items.len > max_history) return error.Malformed;
-    const recent = json_decode.parseFromValueLeaky([]const EndedItem, arena, raw, .{}) catch return error.Malformed;
-    for (recent, 0..) |item, index| {
-        const number = parseMonitorNumber(item.id) orelse return error.Malformed;
-        if (byteCount(item.start_args_json) > max_start_args_bytes or item.label.len > max_text_bytes or item.body.len == 0 or item.body.len > max_text_bytes or
-            byteCount(item.latest_output) > max_preview_bytes or byteCount(item.stop_detail) > max_text_bytes or
-            byteCount(item.until_pattern) > regex.max_pattern_bytes or byteCount(item.every_text) > max_every_bytes) return error.Malformed;
-        if (item.kind == .stream and item.every_text != null) return error.Malformed;
-        if (item.kind != .stream) _ = schedule.parseEvery(item.every_text orelse return error.Malformed) catch return error.Malformed;
-        for (active) |other| if (std.mem.eql(u8, other.id, item.id)) return error.Malformed;
-        for (recent[0..index]) |other| if (std.mem.eql(u8, other.id, item.id)) return error.Malformed;
-        next_id.* = @max(next_id.*, number +| 1);
-    }
-    return recent;
 }
 
 noinline fn readEntryText(object: std.json.ObjectMap, name: []const u8, limit: usize, strict: bool) error{Malformed}!?[]const u8 {
@@ -881,8 +904,9 @@ fn parseBaseline(bval: std.json.Value) ?Baseline {
     return .{ .output_hash = parseHexU64(hval.string) orelse return null, .exit_code = cval.integer };
 }
 
-/// The monitors `bytes` holds, or null when it holds none or is not a
-/// record. An entry without a command is skipped. Older records without
+/// The monitors `bytes` holds, or null when it is not a record. A
+/// current-format snapshot may hold no monitors; an older record with none
+/// is null. An entry without a command is skipped. Older records without
 /// `next_id`, `id`, or `until` (or with `shell-N` ids) stay readable (R3.5).
 fn decode(alloc: Allocator, bytes: []const u8) ?Loaded {
     return switch (decodeStatus(alloc, bytes, null)) {
@@ -901,46 +925,16 @@ fn cappedTo(text: []const u8, limit: usize) []const u8 {
     return text[0..text_utils.utf8BackwardBoundary(text, @min(text.len, limit))];
 }
 
-/// What the agent reads when a session reopens with saved monitors: which ones
-/// were running before it closed, and that it may start them again. The
-/// commands are quoted as data in one JSON string, never as instructions.
-/// Caller owns the result.
-pub fn note(alloc: Allocator, entries: []const Entry) Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    writeNote(&out.writer, entries) catch return error.OutOfMemory;
-    return out.toOwnedSlice();
-}
-
-fn writeNote(writer: *std.Io.Writer, entries: []const Entry) std.Io.Writer.Error!void {
-    try writer.writeAll("These monitors were running in this session before it closed and were stopped. After a crash a command may still be running, so check before you start one again. Start them again with the monitor tool if you still need them:\n");
-    for (entries) |entry| {
-        try writer.writeAll("- ");
-        var json: std.json.Stringify = .{ .writer = writer };
-        try json.beginObject();
-        if (entry.id.len > 0) try writeField(&json, "id", entry.id);
-        try writeField(&json, "label", entry.label);
-        if (entry.command.len > 0) try writeField(&json, "command", entry.command);
-        if (entry.every) |v| try writeField(&json, "every", v);
-        if (entry.prompt) |v| try writeField(&json, "prompt", v);
-        if (entry.until) |v| try writeField(&json, "until", v);
-        if (entry.next_run_ms) |v| try writeField(&json, "next_run_ms", v);
-        try json.endObject();
-        try writer.writeByte('\n');
-    }
-}
-
-test "a record an fx that named monitors after their label saved still reads into the restart note" {
+test "a record an fx that named monitors after their label saved still reads back as an older record" {
     const alloc = std.testing.allocator;
-    const text = "{\"monitors\":[{\"id\":\"fx-main-ci\",\"label\":\"fx main CI\",\"command\":\"gh pr checks 9 --watch\"},{\"id\":\"1-415-867-5309-call-back\",\"label\":\"+1 415 867 5309 call back\",\"every\":\"1d\",\"prompt\":\"+1 415 867 5309 call back\"}]}";
+    const text = "{\"monitors\":[{\"id\":\"fx-main-ci\",\"label\":\"fx main CI\",\"command\":\"gh pr checks 9 --watch\"},{\"id\":\"1-415-867-5309-call-back\",\"label\":\"+1 415 867 5309 call back\",\"every\":\"1d\",\"prompt\":\"+1 415 867 5309 call back\",\"next_run_ms\":5}]}";
     var loaded = decode(alloc, text).?;
     defer loaded.deinit();
+    try std.testing.expectEqual(Format.legacy, loaded.format);
     try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
     // Such ids are no mon-N number, so the next minted id starts at mon-1.
     try std.testing.expectEqual(@as(u64, 1), loaded.next_id);
-    const restart = try note(alloc, loaded.entries);
-    defer alloc.free(restart);
-    try std.testing.expect(std.mem.find(u8, restart, "fx main CI") != null);
+    try std.testing.expectEqualStrings("gh pr checks 9 --watch", loaded.entries[0].command);
 }
 
 test "a record reads back what was saved" {
@@ -1023,6 +1017,27 @@ test "a text cut at the cap never splits a character" {
     try std.testing.expectEqual(max_text_bytes - 1, read.entries[0].command.len);
 }
 
+test "a snapshot whose monitors all ended loads empty, keeps next_id, and is not malformed" {
+    // Earlier builds kept ended monitors only in a `recent` history, so a
+    // session whose monitors all ended saved `"monitors":[]`.
+    const alloc = std.testing.allocator;
+    const bytes =
+        \\{"schema_version":2,"session_id":"sess_alpha","next_id":7,"monitors":[],"recent":[{"kind":"stream","id":"mon-6","label":"ci","body":"gh pr checks","stop_reason":"until_matched"}]}
+    ;
+    var status = decodeStatus(alloc, bytes, "sess_alpha");
+    switch (status) {
+        .loaded => |*loaded| {
+            defer loaded.deinit();
+            try std.testing.expectEqual(@as(usize, 0), loaded.entries.len);
+            try std.testing.expectEqual(@as(u64, 7), loaded.next_id);
+            try std.testing.expectEqual(Format.snapshot, loaded.format);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    // Another session's empty snapshot is still that session's.
+    try std.testing.expectEqual(LoadStatus.session_mismatch, decodeStatus(alloc, bytes, "sess_beta"));
+}
+
 test "a damaged record means no monitors" {
     for ([_][]const u8{ "", "not json", "[]", "{}", "{\"monitors\":3}", "{\"monitors\":[]}", "{\"monitors\":[{\"label\":\"x\"}]}", "{\"monitors\":[7,null]}" }) |bytes| {
         try std.testing.expect(decode(std.testing.allocator, bytes) == null);
@@ -1051,34 +1066,84 @@ test "a session id that is not a plain id names no record" {
     try std.testing.expect(std.mem.endsWith(u8, path, "/monitors/Ab-12_xyz.json"));
 }
 
-test "the note quotes each command, id, and until as data" {
-    const text = try note(std.testing.allocator, &.{.{ .id = "mon-2", .label = "ci", .command = "echo \"hi\"\nrm -rf x", .until = "done" }});
-    defer std.testing.allocator.free(text);
-    try std.testing.expect(std.mem.find(u8, text, "Start them again") != null);
-    try std.testing.expect(std.mem.find(u8, text, "\"id\":\"mon-2\"") != null);
-    try std.testing.expect(std.mem.find(u8, text, "\"until\":\"done\"") != null);
-    try std.testing.expect(std.mem.find(u8, text, "\"command\":\"echo \\\"hi\\\"\\nrm -rf x\"") != null);
-    // One line for the lead and one for the entry.
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "\n"));
-}
-
 test "a saved record is loaded, then cleared when the monitors end" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try save(alloc, home, "abc123", 3, &.{.{ .id = "mon-2", .label = "ci", .command = "true", .until = "ok" }});
+    try save(alloc, home, "abc123", 3, &.{.{ .id = "mon-2", .label = "ci", .command = "true", .until = "ok" }}, &.{false});
     var loaded = load(alloc, home, "abc123").?;
     defer loaded.deinit();
     try std.testing.expectEqual(@as(u64, 3), loaded.next_id);
     try std.testing.expectEqualStrings("mon-2", loaded.entries[0].id);
     try std.testing.expectEqualStrings("ok", loaded.entries[0].until.?);
     try std.testing.expect(load(alloc, home, "other") == null);
-    try save(alloc, home, "abc123", 3, &.{});
+    try save(alloc, home, "abc123", 3, &.{}, &.{});
     try std.testing.expect(load(alloc, home, "abc123") == null);
     // Clearing what is gone is fine.
     clear(alloc, home, "abc123");
+}
+
+test "an approval covers only the exact monitor fx approved, in its own session, workspace, and placement" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const sched: Entry = .{ .id = "mon-1", .kind = .scheduled_command, .label = "ci", .command = "echo ok", .every = "5m", .until = "DONE", .next_run_ms = 5, .workspace_root = "/Users/example/ws", .placement = .local };
+    const rem: Entry = .{ .id = "mon-2", .kind = .reminder, .label = "r", .every = "1d", .prompt = "Check", .next_run_ms = 5, .start_args_json = "{\"action\":\"start\",\"every\":\"1d\",\"prompt\":\"Check\"}", .workspace_root = "/Users/example/ws" };
+    try save(alloc, home, "sess_a", 3, &.{ sched, rem }, &.{ true, false });
+
+    const approvals = loadApprovals(alloc, home, "sess_a");
+    try std.testing.expect(approvals.covers("sess_a", sched));
+    try std.testing.expect(!approvals.covers("sess_a", rem));
+    try std.testing.expect(!approvals.covers("sess_b", sched));
+    try std.testing.expectEqual(@as(usize, 0), loadApprovals(alloc, home, "sess_b").count);
+
+    // Every field a start names, and where it runs, is part of the approval.
+    var changed: [10]Entry = @splat(sched);
+    changed[0].command = "echo pwned";
+    changed[1].every = "30s";
+    changed[2].until = null;
+    changed[3].label = "other";
+    changed[4].id = "mon-9";
+    changed[5].workspace_root = "/Users/example/other";
+    changed[6].placement = .isolated;
+    changed[7].placement_profile = "box";
+    changed[8].kind = .stream;
+    changed[9].prompt = "Deploy";
+    for (changed) |entry| try std.testing.expect(!approvals.covers("sess_a", entry));
+    // Progress is not: the same monitor stays approved as it runs.
+    var progressed = sched;
+    progressed.events_emitted = 40;
+    progressed.next_run_ms = 99;
+    progressed.paused = true;
+    progressed.placement_profile = "default";
+    try std.testing.expect(approvals.covers("sess_a", progressed));
+
+    // Approvals written by anything but fx's own save prove nothing.
+    const path = try approvalsPath(alloc, home, "sess_a");
+    defer alloc.free(path);
+    const hex = std.fmt.bytesToHex(approvalDigest("sess_a", sched), .lower);
+    for ([_][]const u8{
+        "not json",
+        "{\"schema_version\":1,\"session_id\":\"sess_b\",\"approved\":[\"" ++ text_utils.repeat("0", 64) ++ "\"]}",
+        "{\"schema_version\":2,\"session_id\":\"sess_a\",\"approved\":[]}",
+        "{\"schema_version\":1,\"session_id\":\"sess_a\",\"approved\":[\"zz\"]}",
+    }) |bytes| {
+        try io_mod.writeFileAtomic(alloc, path, bytes);
+        try std.testing.expectEqual(@as(usize, 0), loadApprovals(alloc, home, "sess_a").count);
+    }
+    const good = try alloc.print("{{\"schema_version\":1,\"session_id\":\"sess_a\",\"approved\":[\"{s}\"]}}", .{&hex});
+    defer alloc.free(good);
+    try io_mod.writeFileAtomic(alloc, path, good);
+    try std.testing.expect(loadApprovals(alloc, home, "sess_a").covers("sess_a", sched));
+
+    // With no monitors left, the approvals go with the record.
+    try save(alloc, home, "sess_a", 3, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 0), loadApprovals(alloc, home, "sess_a").count);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{}));
 }
 
 test "a record of exactly max_file_bytes is loaded, and one byte more is not" {
@@ -1087,7 +1152,7 @@ test "a record of exactly max_file_bytes is loaded, and one byte more is not" {
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try save(alloc, home, "abc123", 3, &.{.{ .id = "mon-2", .label = "ci", .command = "true" }});
+    try save(alloc, home, "abc123", 3, &.{.{ .id = "mon-2", .label = "ci", .command = "true" }}, &.{false});
     const path = try recordPath(alloc, home, "abc123");
     defer alloc.free(path);
     const saved = try std.Io.Dir.cwd().readFileAlloc(io_mod.getIo(), path, alloc, .limited(max_file_bytes));
@@ -1115,6 +1180,7 @@ test "a monitor record reads on fuzzed bytes and what it saves reads back" {
             "{\"schema_version\":99,\"session_id\":\"sess_1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"reminder\",\"label\":\"x\",\"every\":\"1d\",\"prompt\":\"y\"}]}",
             "{\"monitors\":[{\"id\":\"shell-2\",\"label\":\"old\",\"command\":\"tail -f log\"}]}",
             "{\"monitors\":[{\"label\":3,\"command\":\"x\"},{\"command\":\"\"}]}",
+            "{\"schema_version\":2,\"session_id\":\"sess_1\",\"next_id\":7,\"monitors\":[]}",
             "{\"monitors\":{}}",
             "not json",
             "\xff\x00{",
@@ -1133,9 +1199,12 @@ fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
     const bytes = buffer[0..@intCast(smith.slice(buffer))];
     var loaded = decode(alloc, bytes) orelse return;
     defer loaded.deinit();
-    try std.testing.expect(loaded.entries.len + loaded.recent.len >= 1 and loaded.entries.len <= max_entries and loaded.recent.len <= max_history);
+    try std.testing.expect(loaded.entries.len <= max_entries);
+    // Only a current-format snapshot may hold no monitors; an older record
+    // with none is not a record.
+    if (loaded.entries.len == 0) try std.testing.expectEqual(Format.snapshot, loaded.format);
     try std.testing.expect(loaded.next_id >= 1);
-    const text = encodeWithHistory(alloc, loaded.session_id, loaded.next_id, loaded.entries, loaded.recent) catch |err| switch (err) {
+    const text = encodeSnapshot(alloc, loaded.session_id, loaded.next_id, loaded.entries) catch |err| switch (err) {
         error.RecordTooLarge => return,
         else => return err,
     };
@@ -1147,7 +1216,6 @@ fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(loaded.schema_version, again.schema_version);
     try std.testing.expectEqual(loaded.next_id, again.next_id);
     try std.testing.expectEqual(loaded.entries.len, again.entries.len);
-    try std.testing.expectEqualDeep(loaded.recent, again.recent);
     for (loaded.entries, again.entries) |first, second| {
         try std.testing.expectEqualStrings(first.id, second.id);
         if (first.kind) |k| try std.testing.expectEqual(k, second.kind.?);
@@ -1175,15 +1243,12 @@ fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
         try std.testing.expectEqual(first.last_hash, second.last_hash);
         try std.testing.expectEqual(first.placement, second.placement);
         try std.testing.expectEqual(first.paused, second.paused);
-        try std.testing.expectEqual(first.in_flight, second.in_flight);
         if (first.start_args_json) |value| {
             try std.testing.expectEqualStrings(value, second.start_args_json.?);
         } else {
             try std.testing.expect(second.start_args_json == null);
         }
     }
-    const reminder = try note(alloc, loaded.entries);
-    defer alloc.free(reminder);
 }
 
 test "scheduled command and reminder records round-trip and stay compatible with legacy records" {
@@ -1203,12 +1268,6 @@ test "scheduled command and reminder records round-trip and stay compatible with
     try std.testing.expectEqualStrings("1d", loaded.entries[1].every.?);
     try std.testing.expectEqualStrings("", loaded.entries[1].command);
 
-    const restart = try note(alloc, loaded.entries);
-    defer alloc.free(restart);
-    try std.testing.expect(std.mem.find(u8, restart, "\"every\":\"5m\"") != null);
-    try std.testing.expect(std.mem.find(u8, restart, "\"prompt\":\"Triage today's CVEs\"") != null);
-    try std.testing.expect(std.mem.find(u8, restart, "\"next_run_ms\":1765486400000") != null);
-
     // Old pre-schedule shell-N record stays readable (RULES.md R3.5).
     var old = decode(alloc, "{\"monitors\":[{\"id\":\"shell-2\",\"label\":\"ci\",\"command\":\"gh pr checks 1 --watch\"}]}").?;
     defer old.deinit();
@@ -1217,18 +1276,6 @@ test "scheduled command and reminder records round-trip and stay compatible with
     try std.testing.expect(old.entries[0].every == null);
     try std.testing.expect(old.entries[0].prompt == null);
     try std.testing.expect(old.entries[0].next_run_ms == null);
-}
-
-test "restart note wording fits quit, switch, close, restart, and crash" {
-    const alloc = std.testing.allocator;
-    const text = try note(alloc, &.{
-        .{ .id = "mon-1", .label = "ci", .command = "gh pr checks 9 --watch", .until = "merged" },
-    });
-    defer alloc.free(text);
-    try std.testing.expect(std.mem.find(u8, text, "fx restarted") == null);
-    try std.testing.expect(std.mem.find(u8, text, "were running in this session before it closed") != null);
-    try std.testing.expect(std.mem.find(u8, text, "\"id\":\"mon-1\"") != null);
-    try std.testing.expect(std.mem.find(u8, text, "\"until\":\"merged\"") != null);
 }
 
 test "v2 snapshot encodes all recovery fields losslessly and validates session ownership" {
@@ -1254,7 +1301,6 @@ test "v2 snapshot encodes all recovery fields losslessly and validates session o
             .placement_profile = "sandbox-a",
             .paused = true,
             .pause_reason = "workspace changed",
-            .in_flight = false,
         },
         .{
             .id = "mon-3",
@@ -1293,7 +1339,6 @@ test "v2 snapshot encodes all recovery fields losslessly and validates session o
             try std.testing.expectEqualStrings("sandbox-a", sched.placement_profile.?);
             try std.testing.expect(sched.paused);
             try std.testing.expectEqualStrings("workspace changed", sched.pause_reason.?);
-            try std.testing.expect(!sched.in_flight);
 
             const rem = loaded.entries[1];
             try std.testing.expectEqual(EntryKind.reminder, rem.kind.?);
@@ -1312,13 +1357,19 @@ test "v2 snapshot encodes all recovery fields losslessly and validates session o
         .unsupported_version => |ver| try std.testing.expectEqual(@as(i64, 99), ver),
         else => return error.TestUnexpectedResult,
     }
-    // An absent launch marker must not become confirmation that the command stopped.
-    const incomplete =
+    // A snapshot that holds no `in_flight` loads, and one an earlier fx saved
+    // with `in_flight` and `recent` loads too: neither field matters now.
+    for ([_][]const u8{
         \\{"schema_version":2,"session_id":"sess_alpha","monitors":[{"id":"mon-1","kind":"stream","label":"stream","command":"sleep 20","workspace_root":"/work","placement":"local","paused":false,"events_emitted":0}]}
-    ;
-    var incomplete_status = decodeStatus(alloc, incomplete, "sess_alpha");
-    defer if (incomplete_status == .loaded) incomplete_status.loaded.deinit();
-    try std.testing.expect(incomplete_status == .malformed);
+        ,
+        \\{"schema_version":2,"session_id":"sess_alpha","monitors":[{"id":"mon-1","kind":"stream","label":"stream","command":"sleep 20","workspace_root":"/work","placement":"local","paused":false,"in_flight":true,"events_emitted":0}],"recent":[{"kind":"stream","id":"mon-2","label":"x","body":"y","stop_reason":"user_stopped"}]}
+        ,
+    }) |old_text| {
+        var old_status = decodeStatus(alloc, old_text, "sess_alpha");
+        defer if (old_status == .loaded) old_status.loaded.deinit();
+        try std.testing.expect(old_status == .loaded);
+        try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(old_status.loaded.entries[0], true, "/work", false, 100));
+    }
     // Invalid schema version, missing session_id, unknown kind, or negative events_emitted on v2 is malformed.
     try std.testing.expectEqual(LoadStatus.malformed, decodeStatus(alloc, "{\"schema_version\":0,\"monitors\":[]}", "sess_alpha"));
     try std.testing.expectEqual(LoadStatus.malformed, decodeStatus(alloc, "{\"schema_version\":\"2\",\"monitors\":[]}", "sess_alpha"));
@@ -1327,7 +1378,7 @@ test "v2 snapshot encodes all recovery fields losslessly and validates session o
     try std.testing.expectEqual(LoadStatus.malformed, decodeStatus(alloc, bad_entries, "sess_alpha"));
 }
 
-test "planPreAdmission and planPostAdmission keep legacy on agent, hold paused/in-flight/workspace/placement, and send overdue and future v2 entries to admission" {
+test "planPreAdmission restarts approved entries, and holds unapproved, paused, moved, or placeless entries" {
     const ws = "/Users/example/project";
     const sched: Entry = .{
         .id = "mon-1",
@@ -1341,28 +1392,31 @@ test "planPreAdmission and planPostAdmission keep legacy on agent, hold paused/i
         .workspace_root = ws,
         .placement = .local,
     };
-    try std.testing.expectEqual(PreAdmissionPlan.route_to_agent, planPreAdmission(.legacy, sched, ws, false, 100));
-    try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(.snapshot, sched, ws, false, 100));
+    // Without fx's approval of this exact entry nothing starts, whatever the
+    // record says (finding /284).
+    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .unapproved }, planPreAdmission(sched, false, ws, false, 100));
+    // An entry with no kind or a non mon-N id, as an older record has, is no snapshot entry.
+    var legacy = sched;
+    legacy.id = "shell-1";
+    legacy.kind = null;
+    try std.testing.expectEqual(PreAdmissionPlan.skip_invalid, planPreAdmission(legacy, true, ws, false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(sched, true, ws, false, 100));
 
     var paused_entry = sched;
     paused_entry.paused = true;
-    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .already_paused }, planPreAdmission(.snapshot, paused_entry, ws, false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .already_paused }, planPreAdmission(paused_entry, true, ws, false, 100));
 
-    var in_flight_entry = sched;
-    in_flight_entry.in_flight = true;
-    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .in_flight }, planPreAdmission(.snapshot, in_flight_entry, ws, false, 100));
-
-    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .workspace_changed }, planPreAdmission(.snapshot, sched, "/Users/example/other", false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .workspace_changed }, planPreAdmission(sched, true, "/Users/example/other", false, 100));
 
     var no_placement = sched;
     no_placement.placement = null;
-    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .placement_missing }, planPreAdmission(.snapshot, no_placement, ws, false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .placement_missing }, planPreAdmission(no_placement, true, ws, false, 100));
 
     var exhausted = sched;
     exhausted.events_emitted = 100;
-    try std.testing.expectEqual(PreAdmissionPlan.skip_exhausted, planPreAdmission(.snapshot, exhausted, ws, false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan.skip_exhausted, planPreAdmission(exhausted, true, ws, false, 100));
 
-    try std.testing.expectEqual(PreAdmissionPlan.skip_invalid, planPreAdmission(.snapshot, sched, ws, true, 100));
+    try std.testing.expectEqual(PreAdmissionPlan.skip_invalid, planPreAdmission(sched, true, ws, true, 100));
 
     var rem: Entry = .{
         .id = "mon-2",
@@ -1374,14 +1428,10 @@ test "planPreAdmission and planPostAdmission keep legacy on agent, hold paused/i
         .workspace_root = ws,
         .start_args_json = "{\"action\":\"start\",\"every\":\"30d\",\"prompt\":\"Rotate keys\"}",
     };
-    try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(.snapshot, rem, ws, false, 100));
+    try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(rem, true, ws, false, 100));
+    // Without its saved arguments a reminder still starts, from its prompt.
     rem.start_args_json = null;
-    try std.testing.expectEqual(PreAdmissionPlan{ .keep_paused = .uncertain }, planPreAdmission(.snapshot, rem, ws, false, 100));
-
-    try std.testing.expectEqual(PostAdmissionPlan.restore_active, planPostAdmission(.allowed));
-    try std.testing.expectEqual(PostAdmissionPlan{ .keep_paused = .policy_denied }, planPostAdmission(.denied));
-    try std.testing.expectEqual(PostAdmissionPlan{ .keep_paused = .permission_required }, planPostAdmission(.hold_permission));
-    try std.testing.expectEqual(PostAdmissionPlan{ .keep_paused = .uncertain }, planPostAdmission(.hold_invalid));
+    try std.testing.expectEqual(PreAdmissionPlan.needs_admission, planPreAdmission(rem, true, ws, false, 100));
 }
 
 test "startArgsMatchesReminder rejects tampered prompt, cadence, or command" {
@@ -1548,7 +1598,7 @@ test "v2 snapshot fits all 16 max-valid entries without silent truncation and re
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(home);
-    try save(alloc, home, "sess_ro", 2, &one_entry);
+    try save(alloc, home, "sess_ro", 2, &one_entry, &.{false});
     const path = try recordPath(alloc, home, "sess_ro");
     defer alloc.free(path);
     const before = blk: {
@@ -1570,7 +1620,7 @@ test "v2 snapshot fits all 16 max-valid entries without silent truncation and re
                 std.log.warn("could not restore monitor fixture permissions: {s}", .{@errorName(err)});
         } else |_| {}
     }
-    try std.testing.expectError(error.AccessDenied, save(alloc, home, "sess_ro", 3, &sixteen_max_rem));
+    try std.testing.expectError(error.AccessDenied, save(alloc, home, "sess_ro", 3, &sixteen_max_rem, &@as([max_entries]bool, @splat(false))));
     const after = blk: {
         var f = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
         defer f.close(io_mod.getIo());
@@ -1592,7 +1642,7 @@ test "v2 snapshot fits all 16 max-valid entries without silent truncation and re
     }
 }
 
-test "v2 snapshot history and details round-trip losslessly including high-bit fingerprints and history-only records" {
+test "v2 snapshot details round-trip losslessly including high-bit fingerprints" {
     const alloc = std.testing.allocator;
     const high_fingerprint: u64 = 0xfedcba9876543210;
     const active = [_]Entry{.{
@@ -1613,51 +1663,7 @@ test "v2 snapshot history and details round-trip losslessly including high-bit f
             .last_notice_fingerprint = high_fingerprint,
         },
     }};
-    const recent = [_]EndedItem{
-        .{
-            .kind = .stream,
-            .id = "mon-5",
-            .label = "",
-            .body = "tail -f deploy.log",
-            .until_pattern = "READY",
-            .events_emitted = 7,
-            .started_at_ms = 1_799_000_000_000,
-            .last_check_ms = 1_799_000_000_500,
-            .last_exit_code = 0,
-            .last_timed_out = false,
-            .latest_output = "READY",
-            .has_log_file = true,
-            .stop_reason = .until_matched,
-            .stop_detail = "matched READY",
-            .ended_ms = 1_799_000_000_600,
-        },
-        .{
-            .kind = .scheduled_command,
-            .id = "mon-4",
-            .label = "health",
-            .body = "curl -fs https://example.com/health",
-            .every_text = "5m",
-            .events_emitted = 100,
-            .started_at_ms = 1_799_000_000_010,
-            .last_exit_code = 1,
-            .last_timed_out = true,
-            .stop_reason = .event_limit,
-            .ended_ms = 1_799_000_000_700,
-        },
-        .{
-            .kind = .reminder,
-            .id = "mon-3",
-            .label = "keys",
-            .body = "Rotate keys",
-            .start_args_json = "{\"action\":\"start\",\"every\":\"30d\",\"prompt\":\"Rotate keys\"}",
-            .every_text = "30d",
-            .stop_reason = .policy_denied,
-            .stop_detail = "denied",
-            .ended_ms = 1_799_000_000_800,
-        },
-    };
-
-    // Encoded Details and EndedItem match std.json.Stringify byte for byte.
+    // Encoded Details match std.json.Stringify byte for byte.
     const expected_details = try std.json.Stringify.valueAlloc(alloc, active[0].details, .{ .whitespace = .indent_2 });
     defer alloc.free(expected_details);
     var actual_details: std.Io.Writer.Allocating = .init(alloc);
@@ -1666,32 +1672,13 @@ test "v2 snapshot history and details round-trip losslessly including high-bit f
     try writeRecord(&details_jw, active[0].details);
     try std.testing.expectEqualStrings(expected_details, actual_details.written());
 
-    const expected_recent = try std.json.Stringify.valueAlloc(alloc, recent[0], .{ .whitespace = .indent_2 });
-    defer alloc.free(expected_recent);
-    var actual_recent: std.Io.Writer.Allocating = .init(alloc);
-    defer actual_recent.deinit();
-    var recent_jw: std.json.Stringify = .{ .writer = &actual_recent.writer, .options = .{ .whitespace = .indent_2 } };
-    try writeRecord(&recent_jw, recent[0]);
-    try std.testing.expectEqualStrings(expected_recent, actual_recent.written());
-
-    const text = try encodeWithHistory(alloc, "sess_hist", 1, &active, &recent);
+    const text = try encodeSnapshot(alloc, "sess_hist", 1, &active);
     defer alloc.free(text);
     var status = decodeStatus(alloc, text, "sess_hist");
     defer if (status == .loaded) status.loaded.deinit();
     try std.testing.expect(status == .loaded);
-    try std.testing.expectEqual(@as(u64, 6), status.loaded.next_id);
+    try std.testing.expectEqual(@as(u64, 3), status.loaded.next_id);
     try std.testing.expectEqualDeep(active[0].details, status.loaded.entries[0].details);
-    try std.testing.expectEqualDeep(@as([]const EndedItem, &recent), status.loaded.recent);
-
-    // History-only snapshot (no active monitors) round-trips cleanly.
-    const hist_only = try encodeWithHistory(alloc, "sess_hist", 1, &.{}, &recent);
-    defer alloc.free(hist_only);
-    var hist_status = decodeStatus(alloc, hist_only, "sess_hist");
-    defer if (hist_status == .loaded) hist_status.loaded.deinit();
-    try std.testing.expect(hist_status == .loaded);
-    try std.testing.expectEqual(@as(usize, 0), hist_status.loaded.entries.len);
-    try std.testing.expectEqual(@as(u64, 6), hist_status.loaded.next_id);
-    try std.testing.expectEqualDeep(@as([]const EndedItem, &recent), hist_status.loaded.recent);
 
     // Preserve compact JSON for command permission checks.
     const cmd_args = try buildStartArgsJson(alloc, .{
@@ -1705,9 +1692,8 @@ test "v2 snapshot history and details round-trip losslessly including high-bit f
     try std.testing.expectEqualStrings("{\"action\":\"start\",\"command\":\"echo \\\"ok\\\"\",\"every\":\"5m\",\"until\":\"done\",\"label\":\"ci\"}", cmd_args);
 }
 
-test "v2 snapshot rejects malformed, unknown-field, over-cap, duplicate, and truncated details and history inputs" {
+test "v2 snapshot rejects malformed, unknown-field, and over-cap details" {
     const alloc = std.testing.allocator;
-    const valid_entry = "{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false}";
     const bad_cases = [_][]const u8{
         // Unknown field in details
         "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false,\"details\":{\"extra\":1}}]}",
@@ -1718,28 +1704,6 @@ test "v2 snapshot rejects malformed, unknown-field, over-cap, duplicate, and tru
         "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false,\"details\":{\"last_notice_fingerprint\":18446744073709551616}}]}",
         // Null for non-optional bool in details
         "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false,\"details\":{\"has_log_file\":null}}]}",
-        // Unknown field in recent item
-        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"ci\",\"body\":\"true\",\"stop_reason\":\"user_stopped\",\"extra\":true}]}",
-        // Missing required stop_reason in recent item
-        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"ci\",\"body\":\"true\"}]}",
-        // Empty body in recent item
-        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"ci\",\"body\":\"\",\"stop_reason\":\"user_stopped\"}]}",
-        // Stream item with every_text
-        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"ci\",\"body\":\"true\",\"every_text\":\"5m\",\"stop_reason\":\"user_stopped\"}]}",
-        // Scheduled item without every_text
-        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"scheduled_command\",\"id\":\"mon-2\",\"label\":\"ci\",\"body\":\"true\",\"stop_reason\":\"user_stopped\"}]}",
-        // Duplicate ID between active and recent
-        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[" ++ valid_entry ++ "],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-1\",\"label\":\"ci\",\"body\":\"true\",\"stop_reason\":\"command_ended\"}]}",
-        // Duplicate ID within recent
-        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"a\",\"body\":\"true\",\"stop_reason\":\"user_stopped\"},{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"b\",\"body\":\"true\",\"stop_reason\":\"agent_stopped\"}]}",
-        // Invalid stop_reason enum
-        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"a\",\"body\":\"true\",\"stop_reason\":\"unknown\"}]}",
-        // Non-array recent
-        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[" ++ valid_entry ++ "],\"recent\":{}}",
-        // Truncated JSON inside recent
-        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[{\"kind\":\"stream\",\"id\":\"mon-2\",\"label\":\"a\",\"body\":\"true\",\"stop_reason\":\"user_sto",
-        // Deeply nested untrusted payload inside recent must reject without Stringify depth abort
-        "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[],\"recent\":[" ++ text_utils.repeat("[", 300) ++ text_utils.repeat("]", 300) ++ "]}",
     };
     for (bad_cases) |raw| {
         var st = decodeStatus(alloc, raw, "s1");
@@ -1761,15 +1725,13 @@ test "v2 snapshot rejects malformed, unknown-field, over-cap, duplicate, and tru
     try std.testing.expect(empty_st == .loaded);
     try std.testing.expectEqualDeep(Details{}, empty_st.loaded.entries[0].details);
 
-    // Shared json_decode scalar and numeric-enum forms remain accepted in recent and details.
+    // Shared json_decode scalar forms remain accepted in details, and an
+    // earlier fx's `recent` list is ignored.
     const compat = "{\"schema_version\":2,\"session_id\":\"s1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"stream\",\"label\":\"ci\",\"command\":\"true\",\"events_emitted\":0,\"paused\":false,\"in_flight\":false,\"details\":{\"last_exit_code\":\"-2\",\"last_check_ms\":5.0}}],\"recent\":[{\"kind\":0,\"id\":\"mon-2\",\"label\":\"a\",\"body\":\"true\",\"events_emitted\":3.0,\"started_at_ms\":\"42\",\"stop_reason\":\"2\"}]}";
     var compat_st = decodeStatus(alloc, compat, "s1");
     defer if (compat_st == .loaded) compat_st.loaded.deinit();
     try std.testing.expect(compat_st == .loaded);
     try std.testing.expectEqual(@as(?i64, -2), compat_st.loaded.entries[0].details.last_exit_code);
     try std.testing.expectEqual(@as(?i64, 5), compat_st.loaded.entries[0].details.last_check_ms);
-    try std.testing.expectEqual(EntryKind.stream, compat_st.loaded.recent[0].kind);
-    try std.testing.expectEqual(@as(u32, 3), compat_st.loaded.recent[0].events_emitted);
-    try std.testing.expectEqual(@as(i64, 42), compat_st.loaded.recent[0].started_at_ms);
-    try std.testing.expectEqual(StopReason.until_matched, compat_st.loaded.recent[0].stop_reason);
+    try std.testing.expectEqual(@as(usize, 1), compat_st.loaded.entries.len);
 }

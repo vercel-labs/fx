@@ -10,7 +10,7 @@ const vt_emulator = @import("../../core/terminal/engine.zig");
 threadlocal var test_measure_steps: usize = 0;
 
 /// Tests turn this off to measure a run of tabs at the row's last column one
-/// tab at a time, so a test can compare the two (FXC-4178).
+/// tab at a time, so a test can compare the two.
 threadlocal var test_skip_tab_runs: bool = true;
 
 /// Where a run of tabs that reached the row's last column ends: the tabs
@@ -288,11 +288,6 @@ fn engineRows(bytes: []const u8, cols: u16) !u16 {
     return @max(stats.max_row_touched, 1);
 }
 
-// From #5701's ship gate: the measure kept the column of a tab at a full row
-// past the row's end, so it gave the character after the tab a row of its
-// own. fx's terminal engine, as xterm, keeps such a tab on the row's last
-// column, and the character after it draws there, so the transcript painter
-// found fewer rows than it measured and ended fx with AnsiBandOverflow.
 test "the measure counts the rows that fx's terminal engine draws for tabs" {
     const alloc = std.testing.allocator;
     const leads = [_][]const u8{ "a", "\u{754c}", "a\u{301}" };
@@ -304,7 +299,7 @@ test "the measure counts the rows that fx's terminal engine draws for tabs" {
         // The leads put the tab before, at, and past a row's end.
         const counts = [_]usize{ 0, 1, cols_usize - 1, cols_usize, cols_usize + 1, 2 * cols_usize - 1, 2 * cols_usize, 2 * cols_usize + 1 };
         for (leads) |lead| for (counts) |count| for (tails) |tail| {
-            // At one column no row holds a wide character (FXC-3620).
+            // At one column no row holds a wide character.
             const wide = std.mem.find(u8, lead, "\u{754c}") != null or std.mem.find(u8, tail, "\u{754c}") != null;
             if (cols == 1 and wide) continue;
             text.clearRetainingCapacity();
@@ -321,11 +316,6 @@ test "the measure counts the rows that fx's terminal engine draws for tabs" {
     }
 }
 
-// From #5540's deep review (FXC-3989): the reply wrap writes a tab as spaces,
-// so after a full row a tab writes nothing and the next character starts the
-// next row. No character is lost, and the wrap's rows draw as measured in
-// every terminal, though a raw tab there keeps the next character on the full
-// row (the test above).
 test "the reply wrap's rows for a tab past the row's end draw as measured" {
     const alloc = std.testing.allocator;
     const one_column = try assistant_wrap.wrapAssistantText(alloc, "a\tx", 1);
@@ -510,8 +500,8 @@ fn expectTabRunSkipKeepsMeasures(text: []const u8, cols: u16) !void {
     try std.testing.expectEqualDeep(results[1], results[0]);
 }
 
-// From #5818's deep review (FXC-4178): the measures stepped one tab at a time
-// at the row's last column, where a tab moves no column.
+// At the row's last column a tab moves no column, so the measures step over
+// a run of tabs there at once.
 test "a measure steps over a run of tabs at the row's last column at once" {
     const alloc = std.testing.allocator;
     const Measure = enum { walk, skip_rows, rows };
@@ -538,7 +528,7 @@ test "a measure steps over a run of tabs at the row's last column at once" {
     };
 }
 
-// From #5818's deep review (FXC-4178): the runs here start at each column near
+// The runs here start at each column near
 // the row's end, and at a cursor already past it, and reach and pass it.
 test "a measure gives the same result with the tab-run skip as one tab at a time" {
     const alloc = std.testing.allocator;

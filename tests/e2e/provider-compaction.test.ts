@@ -479,7 +479,7 @@ describe("provider compaction", () => {
   });
 
   // A reply shaped like a block that its model cannot read back is not a
-  // block (FXC-4524): the other family's block, an OpenAI block with no
+  // block: the other family's block, an OpenAI block with no
   // sealed content, or an Anthropic block whose signed text is blank. fx
   // writes its own summary in its place, before anything is saved, and the
   // compacted turns stay saved word for word.
@@ -511,9 +511,9 @@ describe("provider compaction", () => {
   }
 
   // When the instructions and tools fill most of the model's room, the
-  // request passes 80% of it after a turn or two, and fx compacted at almost
-  // every turn: compaction can only shrink the conversation. It now starts
-  // when the conversation fills 80% of the room they leave (FXC-1376).
+  // request passes 80% of it after a turn or two, but compaction can only
+  // shrink the conversation, so fx would compact at almost every turn. It
+  // starts when the conversation fills 80% of the room they leave.
   test("a model whose instructions and tools fill most of its room compacts once the conversation fills its share, not at every turn", async () => {
     const model = "xai/grok-5";
     const shortStep = (request: { body: Body }) => ({ kind: "final" as const, text: `Turn ${Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0)} done. ${"Some detail of the answer. ".repeat(10)}` });
@@ -694,7 +694,7 @@ describe("provider compaction", () => {
   test("a GPT-6 compaction during the lower-effort resend after a cut reply names the session's first effort it saves (D106)", async () => {
     // Turn 7 asks for medium. Its first reply spends its output limit
     // reasoning and reports a nearly full window, so fx sends the step again
-    // at low (FXC-1415) and compacts first. The compaction request names the
+    // at low and compacts first. The compaction request names the
     // session's first effort, high, which the block saves; the resend keeps
     // its own low.
     const model = FAMILIES.openai.model;

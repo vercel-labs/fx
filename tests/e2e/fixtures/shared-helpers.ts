@@ -227,7 +227,7 @@ export function runGit(cwd: string, args: string[]) {
 
 /// `text` without its terminal escape sequences: each OSC, each whole CSI,
 /// and every other ECMA-35 escape, such as ESC 7 or ESC ( B, whose final byte
-/// can be below `@`. No byte of an escape is left as text (FXC-4133).
+/// can be below `@`. No byte of an escape is left as text.
 export function withoutEscapes(text: string): string {
   return text
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")

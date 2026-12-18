@@ -2416,7 +2416,7 @@ pub fn Runtime(comptime App: type) type {
         fn snapshotOriginMonitors(app: *App, owner: AgentsMenu.MonitorOwner) Allocator.Error![]monitor.menu.Row {
             if (comptime !monitor.supported or !@hasField(AppAgent, "monitors")) return &.{};
             const agent = monitorOwnerAgent(app, owner) orelse return &.{};
-            return agent.monitors.snapshotPickerRows(app.alloc);
+            return agent.monitors.snapshotMenuRows(app.alloc, null, null);
         }
 
         fn findMonitorIndex(rows: []const monitor.menu.Row, id: []const u8) ?usize {
@@ -2476,7 +2476,7 @@ pub fn Runtime(comptime App: type) type {
             const menu = &app.instances.agents_menu;
             try filteredAgentList(app, &out.agents);
             out.monitors = try snapshotOriginMonitors(app, menu.monitor_owner);
-            out.filtered_count = monitor.menu.filterTabRows(out.monitors, .active, searchText(app), &out.filtered_buf).len;
+            out.filtered_count = monitor.menu.filterRows(out.monitors, searchText(app), &out.filtered_buf).len;
             out.selection_status = try resolveCombinedSelection(app, out.agents.items, out.filteredMonitors());
         }
 
@@ -4456,6 +4456,29 @@ pub fn Runtime(comptime App: type) type {
                 if (&child.agent == agent) return &child.screen.draft;
             }
             return null;
+        }
+
+        /// Where `main_agent`'s own draft is now (`mainDraft`).
+        pub const MainDraft = union(enum) {
+            /// The composer, or a draft an input menu set aside in it.
+            composer,
+            /// The draft the agent list set aside when it opened on main.
+            agent_list: *const composer_stash.State,
+            /// Main's screen slot, while another agent is on screen.
+            hidden_screen: *const composer_stash.State,
+            /// The first instance closed, so main keeps no draft.
+            closed,
+        };
+
+        /// Where `main_agent`'s own draft is now. The agent list's search
+        /// box and another agent's screen use the composer meanwhile, and
+        /// neither one's text is main's draft.
+        pub fn mainDraft(app: *const App) MainDraft {
+            if (comptime !@hasField(App, "instances") or !@hasField(App, "main_screen")) return .composer;
+            if (!firstOpen(app)) return .closed;
+            if (app.agent_on_screen != null) return .{ .hidden_screen = &app.main_screen.draft };
+            if (app.instances.agents_menu.draft) |*draft| return .{ .agent_list = draft };
+            return .composer;
         }
 
         fn screenOf(app: *App, child: ?*ChildAgent) *ScreenSlot {

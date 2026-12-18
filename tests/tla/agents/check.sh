@@ -1,8 +1,8 @@
 #!/bin/sh
 # Model-check WorkerStart, when a chat's worker thread starts and when it is
-# joined (FXC-4422), and require each config's expected verdict.
+# joined, and require each config's expected verdict.
 #
-# current.cfg is fx before FXC-4422, which started the thread when the chat
+# current.cfg is earlier fx, which started the thread when the chat
 # opened, so an idle chat held one (IdleHoldsNoThread). design-a.cfg, the
 # design fx implements, starts it in the admission that offers the chat its
 # first work, before that admission queues, and design-a-wide.cfg checks it

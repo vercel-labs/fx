@@ -566,11 +566,11 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
   }, TIMEOUT * 6);
 
   test("Esc during the fill at 21 columns: the shorter \"Cancelled\" never leaves a blank row under the footer", async () => {
-    // From #4818's review: at 100 columns "Cancelling…" and "Cancelled" both
-    // take one row, so the case above never meets the row a shorter line
-    // frees. At 21 columns "Cancelling…" takes 3 rows and "Cancelled" 2, and
-    // with no prompt after it the footer stayed raised over a blank row
-    // until the fill ended.
+    // At 100 columns "Cancelling…" and "Cancelled" both take one row, so the
+    // case above never meets the row a shorter line frees. At 21 columns
+    // "Cancelling…" takes 3 rows and "Cancelled" 2, and with no prompt after
+    // it the footer must not stay raised over a blank row until the fill
+    // ends.
     const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", prompt: "Read the files.", cols: 21, escOnly: true, sliceBytes: 4096 });
     expectFacts(result, 3000);
     expect(result.anchor_kept_rewrites).toBeGreaterThan(0);
@@ -715,7 +715,7 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     // to the next one, and the queue of bytes fx owes stays small however
     // long the stall (`tests/tla/flow_ledger/OwedQueue.tla` ProgressBounded).
     // The stop needs a write the terminal refuses. Since a cut frame's tail is
-    // owed instead of repainted (#4942), the turn's small frames alone may not
+    // owed instead of repainted, the turn's small frames alone may not
     // fill the stopped terminal within the wait (the Linux arm64 PGSO build did
     // not), so a reply streams right after the stop and its rows make the
     // refusal certain. The reply stays open, so the turn keeps reporting.
@@ -805,8 +805,8 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
   test.skipIf(!Bun.which("python3"))("Ctrl+C while a terminal that reads nothing is owed a resize redraw: fx reads both presses and ends at once, cleanly", async () => {
     // The terminal never reads again. fx still reads keys, so the person's
     // Ctrl+C pair ends it, without waiting for the redraw it owes: on macOS,
-    // whose pty queues that output, restoring the terminal's mode once
-    // waited for it to drain (FXC-3566).
+    // whose pty queues that output, restoring the terminal's mode must not
+    // wait for it to drain.
     const result = await resumeWithLiveTurn({
       lines: 3000,
       send: "launch",
@@ -820,8 +820,8 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
   test.skipIf(!Bun.which("python3"))("Ctrl+Z while a terminal that reads nothing is owed a redraw: fx stops at once and redraws after it continues", async () => {
     // fx runs under job control, as under a login shell, and the terminal
     // never reads before fx stops. Ctrl+Z still stops it at once: on macOS,
-    // whose pty queues that output, restoring the terminal's mode once
-    // waited for it to drain (FXC-3566, FXC-3570).
+    // whose pty queues that output, restoring the terminal's mode must not
+    // wait for it to drain.
     const result = await resumeWithLiveTurn({
       lines: 3000,
       send: "launch",

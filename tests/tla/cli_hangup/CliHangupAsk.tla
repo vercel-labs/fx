@@ -18,7 +18,7 @@
 (* `AskContext.terminalHungUp`).                                           *)
 (*                                                                         *)
 (*   - `design`: as above.                                                 *)
-(*   - `today`: fx before FXC-4011: only the presentation's write finds    *)
+(*   - `today`: earlier fx: only the presentation's write finds            *)
 (*     the hang-up, and the mail loop reads only a question's flag.        *)
 (* Planted bugs on `design`: `presenter_only` (no poll of stdout) and      *)
 (* `tree_question_only` (the mail loop reads only a question's flag).      *)

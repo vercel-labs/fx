@@ -1857,6 +1857,14 @@ fn writeAskUsage(deps: RunDeps, usage: []const u8) !void {
     try deps.write_stderr(deps.stderr_ctx, "\n");
 }
 
+/// The `error` `fx ask --json` reports for `err`. An outage of the fx login's
+/// account check keeps the code of any temporary credential failure, which
+/// scripts already retry; only its text names the check.
+fn askErrorCode(err: anyerror) []const u8 {
+    if (err == error.FxLoginAccountCheckUnavailable) return @errorName(error.CredentialTemporarilyUnavailable);
+    return @errorName(err);
+}
+
 fn askErrorNotice(err: anyerror) ?[]const u8 {
     if (auth_runtime.preparationFailureNotice(err)) |notice| return notice;
     if (config_runtime.modelNotSelectedMessage(err)) |message| return message;
@@ -2127,7 +2135,7 @@ fn runWithParsedOptions(
             }
         }
         if (options.json_output or options.stream_events) {
-            try writeErrorResultOutput(alloc, deps, options.stream_events, @errorName(err), 1);
+            try writeErrorResultOutput(alloc, deps, options.stream_events, askErrorCode(err), 1);
         }
         return 1;
     };
@@ -2264,10 +2272,11 @@ fn missingCredentialResult(
     /// older fx that changed the shared fx login.
     load_failure: ?credentials.LoadFailure,
 ) !PromptRunResult {
+    const failure = if (load_failure) |failed| auth_runtime.classifyCredentialFailure(failed.source, failed.err) else null;
     const status = auth_runtime.StatusSnapshot{
         .required_source = auth_runtime.requestedSource(provider, preferred),
         .google_saved_without_active = auth_runtime.googleSavedWithoutActive(alloc, provider),
-        .failure = if (load_failure) |failure| auth_runtime.classifyCredentialFailure(failure.source, failure.err) else null,
+        .failure = failure,
     };
     const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
     const message = (try status.missingHelpFor(alloc, .cli, definition)).?;
@@ -2275,10 +2284,24 @@ fn missingCredentialResult(
     try options.deps.write_stderr(options.deps.stderr_ctx, "fx ask: ");
     try options.deps.write_stderr(options.deps.stderr_ctx, message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "\n");
+    // A script that reads only `--json` can tell an older fx's change of the
+    // shared login from a missing one, and what to do about it.
+    const notices: []JsonNotice = if (failure != null and failure.?.older_fx_changed_login) blk: {
+        const text = try alloc.dupe(u8, message);
+        errdefer alloc.free(text);
+        const list = try alloc.alloc(JsonNotice, 1);
+        list[0] = .{ .topic = "auth", .tone = "error", .text = text };
+        break :blk list;
+    } else &.{};
+    errdefer {
+        freeJsonNoticeTexts(alloc, notices);
+        if (notices.len > 0) alloc.free(notices);
+    }
     return .{
         .exit_code = 1,
         .assistant_output = try alloc.dupe(u8, ""),
         .error_code = "MissingCredentials",
+        .notices = notices,
     };
 }
 
@@ -2625,7 +2648,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     const run_paste_mode = beginRunPasteMode();
     defer if (run_paste_mode) ask_presentation.endPasteMode();
     // Before the mode goes off: the shell gets no rest of a paste fx read
-    // part of (vercel-labs/fx/188).
+    // part of.
     defer if (run_paste_mode) ask_presentation.settleOpenPasteAtExit();
     if (options.output_mode.isTerminal()) {
         presenter = ask_presentation.Runtime.init(alloc, .{
@@ -3094,7 +3117,7 @@ fn runAskTurn(
             if (!options.output_mode.capturesJson() and !ctx.turn_failure_told) return err;
             var failed_result = try takePromptRunResult(ctx, alloc);
             failed_result.exit_code = 1;
-            failed_result.error_code = @errorName(err);
+            failed_result.error_code = askErrorCode(err);
             return failed_result;
         },
     };
@@ -5738,7 +5761,7 @@ fn askTerminalMcpQuestionAnswers(
     // The person answers one prompt at a time, and stdin has one reader: a
     // command's approval prompt lets the presentation go while it waits, so
     // only this lock keeps a question from reading an answer meant for it,
-    // also with no presentation (vercel-labs/fx#5971 review B2). Taken before
+    // also with no presentation. Taken before
     // the presentation's lock, as the approval prompt takes it, and given
     // back before the answers are freed.
     ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
@@ -6682,7 +6705,7 @@ fn promptRealPermissionApproval(
     if (stop) |ends| if (ends.isSet()) return error.Cancelled;
 
     // Only keys typed after the prompt showed approve: what waits now came
-    // before it (vercel-labs/fx/160).
+    // before it.
     const before = dropWaitingDecisionInput("before the approval prompt");
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
     try write_stderr(stderr_ctx, label);
@@ -6756,7 +6779,7 @@ fn dropWaitingDecisionInput(reason: []const u8) decision_line.Drop {
 
 /// `dropWaitingDecisionInput` from fx ask's input `fd`.
 /// Whether the drop left a line open goes to `fx_ask_line_open`, so fx ask's
-/// end reads its rest (vercel-labs/fx/228).
+/// end reads its rest.
 pub fn dropWaitingDecisionInputFrom(fd: std.posix.fd_t, reason: []const u8) decision_line.Drop {
     const marks = ask_presentation.paste_marks;
     const drop = decision_line.dropWaiting(fd, &marks.fx_ask_stdin, &marks.fx_ask_read_cut, reason);
@@ -8663,7 +8686,7 @@ fn promptFromPipeForTest(alloc: Allocator, bytes: []const u8, resource_byte_limi
     return readPromptFromFile(alloc, read_end, resource_byte_limit);
 }
 
-test "FXC-2444: readPromptFromFile reads a Linux /proc file that reports size 0" {
+test "readPromptFromFile reads a Linux /proc file that reports size 0" {
     if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/proc/self/status", .{});
     defer file.close(io_mod.getIo());
@@ -8672,7 +8695,7 @@ test "FXC-2444: readPromptFromFile reads a Linux /proc file that reports size 0"
     try std.testing.expect(std.mem.startsWith(u8, input, "Name:"));
 }
 
-test "FXC-2444: readPromptFromFile reads a piped prompt and keeps the exact resource limit" {
+test "readPromptFromFile reads a piped prompt and keeps the exact resource limit" {
     const alloc = std.testing.allocator;
     const piped = try promptFromPipeForTest(alloc, "piped prompt\n", 64);
     defer alloc.free(piped);
@@ -13842,7 +13865,7 @@ test "an answer write that finds the stdout terminal hung up sets the hang-up fl
     var stdout: TestCapture = .{};
     defer stdout.deinit(std.testing.allocator);
     var ctx: AskContext = undefined;
-    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
     ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
     ctx.deps.write_stdout = HungUpStdout.write;
@@ -14121,7 +14144,7 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
     );
     defer presenter.deinit();
     var ctx: AskContext = undefined;
-    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
     ctx.presenter = &presenter;
     const Expected = @TypeOf(presenter.activity_row);
@@ -14213,10 +14236,9 @@ const ScriptedStdin = struct {
 };
 
 test "an MCP question reads its answers only while it owns the terminal's prompt lock, so an open approval prompt never reads them" {
-    // From #5415's security review: a command's approval prompt lets the
-    // presentation go while it waits, so a question that took only the
-    // presentation could read stdin beside it, and a `y` meant for one could
-    // answer the other.
+    // A command's approval prompt lets the presentation go while it waits,
+    // so a question that took only the presentation could read stdin beside
+    // it, and a `y` meant for one could answer the other.
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
     defer stdout_capture.deinit(alloc);
@@ -14280,8 +14302,8 @@ test "an MCP question that ends before its last answer returns null and frees th
 }
 
 test "an MCP question writes its text, labels, and descriptions terminal-safe, whatever the server's checks left" {
-    // From #5283's deep review: the prompt wrote them raw, safe only because
-    // the elicitation code cleans each field first.
+    // The prompt never counts on the elicitation code to clean each field
+    // first.
     const alloc = std.testing.allocator;
     var stdout_capture = TestCapture{};
     defer stdout_capture.deinit(alloc);
@@ -15557,7 +15579,7 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
         .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
     });
     var ctx: AskContext = undefined;
-    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
     ctx.alloc = alloc;
     ctx.cfg = testConfig();
