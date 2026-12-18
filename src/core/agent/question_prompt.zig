@@ -9,7 +9,7 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const ChoiceDirection = enum {
+const ChoiceDirection = enum {
     previous,
     next,
 };

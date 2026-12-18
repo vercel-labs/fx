@@ -13,9 +13,9 @@ pub const max_encoded_line_bytes: usize = 4 * 1024;
 pub const max_encoded_preview_bytes: usize = 24 * 1024;
 pub const max_request_projection_bytes: usize = 32 * 1024;
 
-pub const LineOp = enum(u8) { equal, add, remove };
+const LineOp = enum(u8) { equal, add, remove };
 
-pub const EditKind = enum(u8) { edited, added };
+const EditKind = enum(u8) { edited, added };
 
 pub const diff_block_start_prefix: []const u8 = "\x1b]9050;";
 pub const diff_block_end_prefix: []const u8 = "\x1b]9051;";
@@ -140,14 +140,14 @@ pub fn markedDiffBlockId(bytes: []const u8) ?u32 {
     return id;
 }
 
-pub const DiffLine = struct {
+const DiffLine = struct {
     op: LineOp,
     old_num: ?u32 = null,
     new_num: ?u32 = null,
     text: []const u8,
 };
 
-pub const PreviewOptions = struct {
+const PreviewOptions = struct {
     max_lines: usize = max_preview_lines,
     max_indexed_lines: usize = canonical_max_indexed_lines,
     max_matrix_cells: usize = canonical_max_matrix_cells,
@@ -258,14 +258,14 @@ fn previewLineEql(a: PreviewLine, b: PreviewLine) bool {
         std.mem.eql(u8, a.text, b.text);
 }
 
-pub const ProjectedLine = struct {
+const ProjectedLine = struct {
     op: PreviewOp,
     old_line: ?u32 = null,
     new_line: ?u32 = null,
     text: []u8,
 };
 
-pub const BoundedDiffProjection = struct {
+const BoundedDiffProjection = struct {
     lines: []ProjectedLine,
     additions: usize,
     deletions: usize,
@@ -561,7 +561,7 @@ test "an owned review copies a review at the fallback limit with the same rows" 
     }
 }
 
-pub const FileReviewError = error{
+const FileReviewError = error{
     OutOfMemory,
     ArithmeticOverflow,
 };
@@ -1207,7 +1207,7 @@ pub fn buildBoundedPreview(
     );
 }
 
-pub const FileChangeFullView = struct {
+const FileChangeFullView = struct {
     after_content: []const u8,
     lifecycle_id: types.ToolLifecycleId,
 };
@@ -1717,7 +1717,7 @@ fn diffPreviewOp(op: LineOp) PreviewOp {
     };
 }
 
-pub fn countStats(diff: []const DiffLine) Stats {
+fn countStats(diff: []const DiffLine) Stats {
     var stats: Stats = .{};
     for (diff) |line| {
         switch (line.op) {
@@ -1732,7 +1732,7 @@ pub fn countStats(diff: []const DiffLine) Stats {
 pub const context_lines: usize = 2;
 const max_display_lines: usize = 6;
 
-pub fn formatUnified(
+fn formatUnified(
     alloc: Allocator,
     diff: []const DiffLine,
     styles: FormatStyles,

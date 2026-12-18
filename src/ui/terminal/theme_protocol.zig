@@ -8,7 +8,7 @@ pub const Background = struct {
     rgb: Rgb,
 };
 
-pub const ResponseStatus = enum { invalid, pending, complete };
+const ResponseStatus = enum { invalid, pending, complete };
 
 const primary_device_attributes_prefix = "\x1b[?";
 

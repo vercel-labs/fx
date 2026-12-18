@@ -6,10 +6,10 @@
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
 
-pub const clone_deadline_ms: u64 = 60_000;
-pub const max_source_bytes: usize = 1024;
-pub const max_ref_bytes: usize = 200;
-pub const commit_hex_bytes: usize = 40;
+const clone_deadline_ms: u64 = 60_000;
+const max_source_bytes: usize = 1024;
+const max_ref_bytes: usize = 200;
+const commit_hex_bytes: usize = 40;
 pub const token_hex_bytes: usize = 16;
 
 const clone_folder_name = "mod";

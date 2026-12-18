@@ -32,7 +32,7 @@ pub fn applyTheme(theme: shared_theme.Theme) void {
 
 /// How a markdown structure part looks when the theme leaves its color
 /// (`heading`, `quote`, `list_marker`, `rule`) empty, as the builtins do.
-pub const Unthemed = enum { dim, plain };
+const Unthemed = enum { dim, plain };
 
 pub const Mark = struct { open: []const u8, close: []const u8 };
 

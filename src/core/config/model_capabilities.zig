@@ -290,7 +290,7 @@ const full_window_output_divisor: u32 = 8;
 /// any text, when the first request set no limit and the provider's default ran
 /// out. A known context window bounds it as it bounds a full-window limit; null
 /// when that leaves no room.
-pub fn emptyLengthRetryOutputTokens(capabilities: Capabilities) ?u32 {
+fn emptyLengthRetryOutputTokens(capabilities: Capabilities) ?u32 {
     const window = capabilities.context_window orelse return full_window_output_tokens;
     const bounded = @min(full_window_output_tokens, window / full_window_output_divisor);
     return if (bounded == 0) null else bounded;
@@ -523,7 +523,7 @@ fn chosenEffortRejection(
 /// Every host decides with `effortVerdict` and applies its own rule to the
 /// answer: fx ask refuses the run, fx acp refuses the request that set the
 /// effort, and the terminal runs the turn at the session's own effort.
-pub const EffortVerdict = union(enum) {
+const EffortVerdict = union(enum) {
     /// The model lists it, or it is the default.
     listed,
     /// The model's catalog could not be read, so nothing names its levels,
@@ -620,7 +620,7 @@ pub fn reasoningEffortAtIndex(capabilities: Capabilities, index: usize) types.Re
     return capabilities.reasoning_efforts.values[(index - 1) % capabilities.reasoning_efforts.len];
 }
 
-pub fn reasoningEffortLabelAtIndex(capabilities: *const Capabilities, index: usize) []const u8 {
+fn reasoningEffortLabelAtIndex(capabilities: *const Capabilities, index: usize) []const u8 {
     if (index == 0 or capabilities.reasoning_efforts.len == 0) return "default";
     return capabilities.reasoning_efforts.values[(index - 1) % capabilities.reasoning_efforts.len].displayLabel();
 }

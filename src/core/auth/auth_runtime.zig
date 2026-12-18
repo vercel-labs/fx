@@ -1007,7 +1007,7 @@ pub const SavedApiKey = struct {
 /// take seconds. It runs on a worker so the event loop keeps drawing; the worker
 /// performs I/O only and hands the loaded credential back for the main thread to
 /// adopt, keeping `selected_credential` single-threaded.
-pub const ApiKeySaveOutcome = union(enum) {
+const ApiKeySaveOutcome = union(enum) {
     gateway_refused,
     gateway_unavailable: ?anyerror,
     store_unsupported_for_keychain,
@@ -1717,7 +1717,7 @@ pub const StartupCredentialRequest = struct {
     }
 };
 
-pub const StartupCredentialOutcome = union(enum) {
+const StartupCredentialOutcome = union(enum) {
     /// The credential, when present, is owned by `std.heap.c_allocator`.
     resolved: credentials.Resolution,
     failed: anyerror,
@@ -1788,7 +1788,7 @@ const StartupCredentialTask = struct {
 
 pub const ProviderPreparationKind = std.meta.Tag(ProviderPreparationIntent);
 
-pub const ProviderPreparationIntent = union(enum) {
+const ProviderPreparationIntent = union(enum) {
     provider: struct {
         target: model_provider.ProviderId,
         allow_login: bool,
@@ -2597,7 +2597,7 @@ pub const Choice = union(enum) {
 /// background.
 pub const team_list_loading_label = "loading teams...";
 
-pub const google_plan_linked_details = [_][]const u8{
+const google_plan_linked_details = [_][]const u8{
     "Sign out on this device: /logout google",
     "Disconnect Google Account: /logout google --disconnect",
     "Manage access: " ++ google_oauth.connections_url,
@@ -2606,7 +2606,7 @@ pub const google_plan_linked_details = [_][]const u8{
 
 /// The Google plan row while Google accounts are saved but none is active:
 /// choosing it signs in, which picks the account to use.
-pub const google_plan_none_active_label = "No Google account active · Sign in with Google (AI Ultra)";
+const google_plan_none_active_label = "No Google account active · Sign in with Google (AI Ultra)";
 
 pub const PickerView = struct {
     active: bool,
@@ -2858,7 +2858,7 @@ fn teamFilter(teams: []const login_flow.Team, query: []const u8) fuzzy_match.Fil
     return .init(.{ .teams = teams, .query = query }, teams.len);
 }
 
-pub const GatewayTeamStatus = enum {
+const GatewayTeamStatus = enum {
     set,
     unset,
     unknown,
@@ -2872,7 +2872,7 @@ pub const GatewayTeamStatus = enum {
     }
 };
 
-pub const MissingHelpSurface = enum {
+const MissingHelpSurface = enum {
     cli,
     interactive,
 };
@@ -3219,7 +3219,7 @@ pub const ProviderCredentialSelection = union(enum) {
     failed: credentials.LoadFailure,
 };
 
-pub const PickerOpening = struct {
+const PickerOpening = struct {
     context: *anyopaque,
     run: *const fn (context: *anyopaque) void,
 };

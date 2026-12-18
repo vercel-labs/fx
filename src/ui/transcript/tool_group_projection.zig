@@ -11385,7 +11385,7 @@ fn materializeExpandedOverride(
     return out.toOwnedSlice();
 }
 
-pub fn buildStyledFocused(
+fn buildStyledFocused(
     alloc: std.mem.Allocator,
     entries: []const TranscriptEntry,
     details: []const ToolDetailRecord,

@@ -30,7 +30,7 @@ pub const VisionRequestError = error{
     FocusTooLong,
 };
 
-pub const VisionResultError = error{
+const VisionResultError = error{
     InvalidVisionJson,
     InvalidVisionResult,
     InvalidImageId,
@@ -40,7 +40,7 @@ pub const VisionResultError = error{
     TooManyProviderImages,
 };
 
-pub const VisionSource = union(enum) {
+const VisionSource = union(enum) {
     image_ids: []usize,
     paths: [][]u8,
 
@@ -116,7 +116,7 @@ pub const VisionFailure = union(enum) {
 
 pub const FailureCode = std.meta.Tag(VisionFailure);
 
-pub const ImageEvidence = struct {
+const ImageEvidence = struct {
     summary: []u8,
     visible_text: [][]u8,
     details: [][]u8,
@@ -128,7 +128,7 @@ pub const ImageEvidence = struct {
     }
 };
 
-pub const ImageOutcome = union(enum) {
+const ImageOutcome = union(enum) {
     ok: ImageEvidence,
     failed: VisionFailure,
 };
@@ -493,7 +493,7 @@ fn write_failure_diagnostic(
 }
 
 /// Projects only stable attachment IDs. The caller owns the returned bytes.
-pub fn project_image_references(
+fn project_image_references(
     alloc: Allocator,
     catalog: []const types.ImageAttachment,
 ) (Allocator.Error || error{ InvalidImageId, InvalidImageCatalog })![]u8 {
@@ -824,12 +824,12 @@ pub const VisionRoute = enum {
     text_only,
 };
 
-pub const VisionGate = enum {
+const VisionGate = enum {
     vision_required,
     unrestricted,
 };
 
-pub const VisionAttempt = union(enum) {
+const VisionAttempt = union(enum) {
     start,
     valid: []const usize,
     malformed,
@@ -837,7 +837,7 @@ pub const VisionAttempt = union(enum) {
     cancelled,
 };
 
-pub const PendingTransitionDisposition = enum {
+const PendingTransitionDisposition = enum {
     unchanged,
     settled,
     rejected_malformed,
@@ -846,7 +846,7 @@ pub const PendingTransitionDisposition = enum {
     not_applicable,
 };
 
-pub const PendingImageTransition = struct {
+const PendingImageTransition = struct {
     pending_ids: []usize,
     gate: VisionGate,
     disposition: PendingTransitionDisposition,

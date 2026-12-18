@@ -23,7 +23,7 @@ pub const Depth = enum {
     }
 };
 
-pub const ScrollDirection = enum {
+const ScrollDirection = enum {
     up,
     down,
 };
@@ -53,7 +53,7 @@ pub const Snapshot = struct {
     projection_cols: ?u16,
 };
 
-pub const OffsetSelection = struct {
+const OffsetSelection = struct {
     state: State,
     offset: u32,
 };

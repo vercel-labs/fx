@@ -2,9 +2,9 @@ const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 
 pub const description_max_bytes: usize = 1024;
-pub const truncation_marker = "... [truncated]";
+const truncation_marker = "... [truncated]";
 
-pub const JsonType = enum {
+const JsonType = enum {
     string,
     integer,
     boolean,
@@ -50,7 +50,7 @@ const PropertyShape = union(enum) {
     array_objects: *const ObjectSchemaSpec,
 };
 
-pub const PropertyBounds = struct {
+const PropertyBounds = struct {
     min_length: u32 = no_u32_bound,
     max_length: u32 = no_u32_bound,
     minimum: u64 = no_u64_bound,
@@ -95,7 +95,7 @@ const PackedShapeKind = enum(u8) {
     array_objects,
 };
 
-pub const PackedProperty = struct {
+const PackedProperty = struct {
     name: PackedSpan,
     description: PackedSpan,
     shape_payload: PackedSpan = .{},
@@ -135,7 +135,7 @@ const AdditionalProps = enum(u8) {
     }
 };
 
-pub const PackedObject = struct {
+const PackedObject = struct {
     props_start: u16 = 0,
     one_of_start: u16 = 0,
     required: PackedSpan = .{},
@@ -146,7 +146,7 @@ pub const PackedObject = struct {
     additional_properties: AdditionalProps = .unset,
 };
 
-pub const PackedSchemaPool = struct {
+const PackedSchemaPool = struct {
     blob: []const u8 = "",
     properties: []const PackedProperty = &.{},
     objects: []const PackedObject = &.{},

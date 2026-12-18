@@ -57,7 +57,7 @@ pub const Action = enum {
 
 const ShellKind = enum { executable };
 
-pub const ShellInput = struct {
+const ShellInput = struct {
     kind: ShellKind,
     path: []const u8,
     clean_start: bool = false,
@@ -78,14 +78,14 @@ pub const Input = struct {
     force: bool = false,
 };
 
-pub const public_field_names = blk: {
+const public_field_names = blk: {
     const field_names = @typeInfo(Input).@"struct".field_names;
     var names: [field_names.len][]const u8 = undefined;
     for (field_names, 0..) |field_name, index| names[index] = field_name;
     break :blk names;
 };
 
-pub const ActionFieldContract = struct {
+const ActionFieldContract = struct {
     allowed: []const []const u8,
     required: []const []const u8,
     conflicts: []const tool_result_errors.TerminalActionFieldConflict = &.{},

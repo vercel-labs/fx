@@ -16,7 +16,7 @@ pub const retry_wait_ms: i64 = 500;
 pub const budget_ms: i64 = 20_000;
 /// A second send that would get less time than this, or than one full deadline when that is
 /// shorter, is not sent.
-pub const min_retry_deadline_ms: i64 = 1_000;
+const min_retry_deadline_ms: i64 = 1_000;
 
 /// What one send of a request ended with.
 pub const Result = union(enum) {

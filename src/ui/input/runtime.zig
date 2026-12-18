@@ -36,12 +36,12 @@ const InputRuntime = core_input_runtime.Runtime;
 const Allocator = std.mem.Allocator;
 const InsertResult = composer_insertion.InsertResult;
 
-pub const DeferredTerminalInputSource = enum {
+const DeferredTerminalInputSource = enum {
     theme_monitor,
     cursor_probe,
 };
 
-pub const TerminalInputOwner = enum {
+const TerminalInputOwner = enum {
     theme_monitor,
     paste,
     fx_input,
@@ -589,12 +589,12 @@ test "text edits undo and redo without snapshotting structured state" {
     try std.testing.expectEqualStrings("ab", runtime.edit_state.input.items);
 }
 
-pub const DeferredSessionInput = union(enum) {
+const DeferredSessionInput = union(enum) {
     byte: u8,
     delivery_epoch,
 };
 
-pub const PendingClipboardTextTarget = struct {
+const PendingClipboardTextTarget = struct {
     owner: paste_framing.Owner,
     buffer_limit: usize,
     max_input_len: usize,

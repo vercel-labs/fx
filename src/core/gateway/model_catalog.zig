@@ -162,7 +162,7 @@ pub const ProviderResult = union(enum) {
     failure: Failure,
 };
 
-pub const FetchFn = *const fn (
+const FetchFn = *const fn (
     ?*anyopaque,
     Allocator,
     FetchInput,
@@ -170,7 +170,7 @@ pub const FetchFn = *const fn (
 
 /// Returns the owned name of the exact place a fetch for `endpoint` and
 /// `access` reads, or null to keep no copy of it.
-pub const CopyScopeFn = *const fn (Allocator, []const u8, credentials.CatalogAccess) Allocator.Error!?[]u8;
+const CopyScopeFn = *const fn (Allocator, []const u8, credentials.CatalogAccess) Allocator.Error!?[]u8;
 
 pub const Provider = struct {
     /// When set, context must outlive every in-flight fetch and capability lookup.

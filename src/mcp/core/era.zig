@@ -367,7 +367,7 @@ pub const Detector = struct {
 };
 
 /// The client versions a JSON array of strings lists.
-pub fn listedIn(config: Config, array: []const u8) wire.DecodeError!Listed {
+fn listedIn(config: Config, array: []const u8) wire.DecodeError!Listed {
     var listed: Listed = .{};
     for (config.legacy) |version| listed.legacy = listed.legacy or try wire.arrayHasString(array, version);
     for (config.preferred, 0..) |version, i| {

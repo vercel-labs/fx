@@ -210,7 +210,7 @@ pub const RunChoices = struct {
 
 /// A `--provider` the session does not keep, because the run has no model
 /// of that provider that a session keeps.
-pub const ProviderNotKept = struct {
+const ProviderNotKept = struct {
     provider: model_provider.ProviderId,
     /// Where the run's model came from instead.
     model_source: ?ValueSource,
@@ -351,7 +351,7 @@ pub fn runChoices(values: RunValues) RunChoices {
 
 /// The provider and model this run's process gives a resumed session, from
 /// a flag or the environment (`resumedRunPair`).
-pub const ProcessPair = struct {
+const ProcessPair = struct {
     /// The provider the process gives, with the model the run resolved for
     /// it from the settings.
     provider: ?ProviderModel = null,
@@ -700,7 +700,7 @@ pub const RecoveryToolState = enum {
     uncertain,
 };
 
-pub const TurnAuthority = struct {
+const TurnAuthority = struct {
     provider: model_provider.ProviderId,
     model: []u8,
     credential_source: ?types.CredentialSource = null,
@@ -1337,12 +1337,12 @@ fn validateSessionMetadata(metadata: SessionMetadata) !void {
     }
 }
 
-pub const EncodeSummary = struct {
+const EncodeSummary = struct {
     encoded_bytes: u64,
     sha256: [Sha256.digest_length]u8,
 };
 
-pub const DecodeLimits = struct {
+const DecodeLimits = struct {
     max_history_turns: usize = std.math.maxInt(usize),
     max_value_bytes: usize = std.math.maxInt(usize) / 2,
 };
@@ -1555,7 +1555,7 @@ pub fn turnNamesImages(turn: session.HistoryTurn, stored: ?*const StoredImages) 
 
 /// Whether writing the items of `execution` after `from` names a tool image:
 /// one the host stored, when `stored` is given, or one the session dropped.
-pub fn executionNamesImages(execution: session.ExecutionMemory, from: ExecutionCounts, stored: ?*const StoredImages) bool {
+fn executionNamesImages(execution: session.ExecutionMemory, from: ExecutionCounts, stored: ?*const StoredImages) bool {
     for (execution.tool_steps[from.tool_steps..]) |step| for (step.tool_results) |result| {
         if (toolImagesNameImages(result.tool_images, stored)) return true;
     };
@@ -1798,7 +1798,7 @@ pub fn parseHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Histor
 
 /// Like `parseHistoryTurn`, but resolves `inline_blob` image references
 /// against `image_blobs`, the raw blob section of a libfx kernel checkpoint.
-pub fn parseHistoryTurnWithImageBlobs(
+fn parseHistoryTurnWithImageBlobs(
     alloc: Allocator,
     value: std.json.Value,
     image_blobs: ?*ImageBlobReader,
@@ -2792,7 +2792,7 @@ fn writeSnapshotLocator(writer: *std.Io.Writer, value: ?[]const u8) !void {
     try writeDurableBytes(writer, locator);
 }
 
-pub const ExecutionMemoryJsonFormat = enum {
+const ExecutionMemoryJsonFormat = enum {
     durable,
     presentation,
 };

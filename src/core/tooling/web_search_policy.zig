@@ -10,7 +10,7 @@ pub const BackendPolicy = struct {
     features: BackendCapabilities,
 };
 
-pub const InputFeatures = struct {
+const InputFeatures = struct {
     has_allowed_domains: bool = false,
     has_blocked_domains: bool = false,
 };
@@ -44,7 +44,7 @@ pub fn selectBackend(policy: WebSearchPolicy, input: InputFeatures) ?BackendPoli
     return null;
 }
 
-pub fn backendCanSatisfy(backend: BackendPolicy, input: InputFeatures) bool {
+fn backendCanSatisfy(backend: BackendPolicy, input: InputFeatures) bool {
     if (!backendPolicyIsAdmitted(backend)) return false;
     if (input.has_allowed_domains and !strictFilterIsSupported(backend.features.allowed_domains)) return false;
     if (input.has_blocked_domains and !strictFilterIsSupported(backend.features.blocked_domains)) return false;

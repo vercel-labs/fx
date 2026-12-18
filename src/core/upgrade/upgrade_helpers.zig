@@ -484,7 +484,7 @@ fn fetchTextWithin(
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
-pub const DownloadProgress = struct {
+const DownloadProgress = struct {
     ctx: *anyopaque,
     start: *const fn (*anyopaque, ?u64) void,
     update: *const fn (*anyopaque, u64, ?u64) void,

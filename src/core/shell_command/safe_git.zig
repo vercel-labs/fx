@@ -542,7 +542,7 @@ fn storeHookNames(arena: Allocator, ready: StoreReady, store: Store, base: *std.
     return .{ .names = names.items };
 }
 
-pub const PreparedStore = union(enum) {
+const PreparedStore = union(enum) {
     ready: StoreReady,
     refused: Refusal,
 };
@@ -552,7 +552,7 @@ pub const ObjectFormat = enum { sha1, sha256 };
 /// Content conversion settings copied from the user's repository, so the
 /// store records the same tree the user's git would. Null leaves global
 /// config in charge.
-pub const Conversions = struct {
+const Conversions = struct {
     file_mode: ?bool = null,
     symlinks: ?bool = null,
     autocrlf: ?enum { true, false, input } = null,
@@ -569,7 +569,7 @@ pub const Store = struct {
 };
 
 /// The kind of an index entry, as git writes it in octal.
-pub const EntryMode = enum {
+const EntryMode = enum {
     file,
     executable,
     symlink,
@@ -796,7 +796,7 @@ pub fn runStore(arena: Allocator, ready: StoreReady, store: Store, command: Stor
     return runStoreWith(arena, ready, store, command, limits, &base, capture_path);
 }
 
-pub const ScopedStore = union(enum) { ready: StoreReady, failed: Failure };
+const ScopedStore = union(enum) { ready: StoreReady, failed: Failure };
 
 /// `ready` with the hooks config defines for `store` listed once, in the
 /// store's own context, so a run of commands against that one store, such
@@ -1051,7 +1051,7 @@ pub const RepositoryFacts = struct {
 };
 
 /// Why `repositoryFacts` could not read the repository.
-pub const FactsFailure = enum {
+const FactsFailure = enum {
     /// git could not start.
     spawn_failed,
     /// A git run passed its deadline.
@@ -1068,7 +1068,7 @@ pub const FactsFailure = enum {
     config_unreadable,
 };
 
-pub const FactsResult = union(enum) {
+const FactsResult = union(enum) {
     ok: RepositoryFacts,
     failed: FactsFailure,
 };

@@ -1032,7 +1032,7 @@ pub const ProvisionalToolStatuses = struct {
     }
 };
 
-pub const ToolPresentationGroupObservation = struct {
+const ToolPresentationGroupObservation = struct {
     has_visible_tool_calls: bool,
     has_visible_text: bool,
     saw_tool_start: bool,
@@ -1042,7 +1042,7 @@ pub const ToolPresentationGroupObservation = struct {
     asked_question: bool,
 };
 
-pub const ToolPresentationGroupTransition = struct {
+const ToolPresentationGroupTransition = struct {
     tool_group_id: ?types.ToolPresentationGroupId,
     active_group_id: ?types.ToolPresentationGroupId,
 };
@@ -1574,7 +1574,7 @@ pub noinline fn startToolVisibleLifecycle(
     return true;
 }
 
-pub fn finishDeniedToolStatus(
+fn finishDeniedToolStatus(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     turn_id: u64,
@@ -2164,7 +2164,7 @@ test "a shell call's finish keeps in the turn only its delta and its row" {
     try std.testing.expect(turn.requested_bytes < 64_000 + 4096);
 }
 
-pub const ToolOutcomeDecision = struct {
+const ToolOutcomeDecision = struct {
     outcome: types.ToolOutcomeKind,
     label: []const u8,
     detail: ?[]const u8 = null,

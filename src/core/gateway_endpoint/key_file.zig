@@ -54,7 +54,7 @@ pub const Folder = struct {
 };
 
 /// What the access control list call said about a descriptor.
-pub const Acl = enum { none, present, unreadable };
+const Acl = enum { none, present, unreadable };
 
 /// The facts the checks read about a descriptor. Tests supply the two an
 /// ordinary user cannot arrange, the owner and the ACL call's result,

@@ -358,7 +358,7 @@ pub const StartupState = struct {
 };
 
 /// Where `fx status` found the selected model.
-pub const ModelOrigin = enum {
+const ModelOrigin = enum {
     env,
     settings,
     default,
@@ -449,7 +449,7 @@ pub fn loadStartupStateWithAuthMode(
 /// settings and binds configured provider names like the launch flag does.
 /// `model_override` is the run's `--model`. It stands in for a provider without
 /// a saved model; callers still apply it over the selected or resumed model.
-pub fn loadStartupStateForRun(
+fn loadStartupStateForRun(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     secret_store: host.SecretStore,

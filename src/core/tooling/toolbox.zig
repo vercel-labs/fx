@@ -874,7 +874,7 @@ fn renderTo(w: *std.Io.Writer, entries: []const Entry, limits: Limits) std.Io.Wr
 }
 
 /// The longest change note, in bytes; past it, names are counted.
-pub const max_change_note_bytes = 4 * 1024;
+const max_change_note_bytes = 4 * 1024;
 
 /// A hash of what `entries` lists: each entry's kind and name, in order. A
 /// conversation compares it with its menu's to see the toolbox change.
@@ -960,7 +960,7 @@ fn writeLine(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     if (start < text.len) try model_context_encoding.writeScalar(w, text[start..]);
 }
 
-pub const ShortLine = struct {
+const ShortLine = struct {
     text: []const u8,
     /// True when the sentence was longer than the limit and ends early.
     cut: bool,

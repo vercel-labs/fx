@@ -273,7 +273,7 @@ pub fn looksLikeInstallCommand(input: []const u8) bool {
     return looksLikeSkillsInstallCommand(std.mem.trim(u8, input, " \t\r\n"));
 }
 
-pub fn removeSkill(skills_dir: []const u8, name: []const u8) !void {
+fn removeSkill(skills_dir: []const u8, name: []const u8) !void {
     try skill_contract.validateManagedSkillName(name);
 
     var dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), skills_dir, .{});
@@ -281,7 +281,7 @@ pub fn removeSkill(skills_dir: []const u8, name: []const u8) !void {
     try dir.deleteTree(io_mod.getIo(), name);
 }
 
-pub fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []const u8) ![]const u8 {
+fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []const u8) ![]const u8 {
     try skill_contract.validateManagedSkillName(name);
 
     try io_mod.makeDirRecursive(skills_dir);

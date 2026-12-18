@@ -385,7 +385,7 @@ pub fn rangeReadHandle(alloc: Allocator, arguments_json: []const u8) Allocator.E
 /// A search of a saved output, as a row names it: the output's handle, with
 /// the suffix `validate` restores, and the text it looks for, as the row
 /// repeats it. Free it with `deinit`.
-pub const OutputSearch = struct {
+const OutputSearch = struct {
     handle: []u8,
     quoted_query: []u8,
 

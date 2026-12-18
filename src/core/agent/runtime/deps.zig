@@ -63,7 +63,7 @@ pub const TurnProgress = struct {
 
 /// Borrows checkpoint slices only for the call. A sink must synchronously copy
 /// or serialize anything it retains, including when a save fails.
-pub const RecoveryCheckpointEffect = struct {
+const RecoveryCheckpointEffect = struct {
     set: *const fn (ctx: *anyopaque, checkpoint: session_codec.RecoveryCheckpoint) anyerror!void,
     /// Terminally dead turns clear the durable checkpoint so a later resume
     /// cannot resurrect a turn the product already called stopped.
@@ -71,7 +71,7 @@ pub const RecoveryCheckpointEffect = struct {
 };
 
 /// Presentation only. Called outside history publication's worker critical section.
-pub const CompactionActivityEffect = struct {
+const CompactionActivityEffect = struct {
     begin: *const fn (ctx: *anyopaque, origin: compaction_activity.Origin, turn_id: ?u64) compaction_activity.OperationId,
     running: *const fn (ctx: *anyopaque, id: compaction_activity.OperationId, stage: compaction_activity.Stage) void,
     settle: *const fn (ctx: *anyopaque, id: compaction_activity.OperationId, feedback: compaction_activity.Feedback) void,
@@ -81,7 +81,7 @@ pub const CompactionActivityEffect = struct {
     asked: ?*const fn (ctx: *anyopaque, id: compaction_activity.OperationId) void = null,
 };
 
-pub const ContextCompactionCommitEffect = struct {
+const ContextCompactionCommitEffect = struct {
     commit: *const fn (
         ctx: *anyopaque,
         summary: types.CompactedSummaryHistoryTurn,

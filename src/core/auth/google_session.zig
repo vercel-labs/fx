@@ -40,7 +40,7 @@ pub const auth_file_name = profile_paths.google_auth_file_name;
 pub const lock_file_name = "google-auth.lock";
 pub const schema_version: i64 = 1;
 pub const max_record_bytes: usize = 256 * 1024;
-pub const max_accounts: usize = 16;
+const max_accounts: usize = 16;
 const max_field_bytes: usize = 8 * 1024;
 const max_scopes_per_account: usize = 32;
 

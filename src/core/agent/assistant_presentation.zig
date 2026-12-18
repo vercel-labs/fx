@@ -170,7 +170,7 @@ pub const StagedAssistantTail = struct {
     events: []Event,
 };
 
-pub const AssistantTail = struct {
+const AssistantTail = struct {
     events: []Event,
     /// When fx's worker queued the tail for the screen. The TUI's reveal
     /// counts its window from here, so a screen that falls behind catches up
@@ -228,7 +228,7 @@ fn textWordCount(text: []const u8) usize {
 /// reveal that shows part of a tail. A cut text keeps each escape sequence
 /// whole and closes the styles and the link it leaves open. The caller owns
 /// the result (`freeEventSlice`).
-pub fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocator.Error![]Event {
+fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocator.Error![]Event {
     var out: std.ArrayList(Event) = .empty;
     errdefer {
         for (out.items) |*event| event.deinit(alloc);
@@ -1259,7 +1259,7 @@ pub const OpenLinePreview = enum {
 };
 
 /// What a provisional render found on the held text.
-pub const ProvisionalResult = struct {
+const ProvisionalResult = struct {
     /// An open-end rule, a hidden block-marker line, or split UTF-8 changed the open line.
     open_end_applied: bool = false,
     /// The held pipe row was completed with a display delimiter row.
@@ -1267,7 +1267,7 @@ pub const ProvisionalResult = struct {
 };
 
 /// Frees the events from `first` on, then removes them from `events`.
-pub fn deinitEventsFrom(alloc: Allocator, events: *std.ArrayList(Event), first: usize) void {
+fn deinitEventsFrom(alloc: Allocator, events: *std.ArrayList(Event), first: usize) void {
     for (events.items[first..]) |*event| event.deinit(alloc);
     events.shrinkRetainingCapacity(first);
 }

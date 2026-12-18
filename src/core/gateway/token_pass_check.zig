@@ -105,7 +105,7 @@ pub fn answerOf(snapshot: output_contracts.CreditsSnapshot) ?token_pass.Answer {
 }
 
 /// Whether a check may save the answer it gets, or only read the saved one.
-pub const SavedAnswerUse = enum { read_and_save, read_only };
+const SavedAnswerUse = enum { read_and_save, read_only };
 
 /// For `fx ask` and ACP: the answer saved for the team, refreshed by a
 /// credits check that runs while the session works. Without a saved answer,

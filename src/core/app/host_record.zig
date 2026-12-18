@@ -119,7 +119,7 @@ fn movedOn(records: []const Record, pick: Record, id: []const u8) bool {
 
 /// Whether `id` is safe as a session or group id, and so as a file name:
 /// 1 to 128 ASCII letters, digits, `-`, or `_`.
-pub fn isValidId(id: []const u8) bool {
+fn isValidId(id: []const u8) bool {
     if (id.len == 0 or id.len > max_id_len) return false;
     for (id) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return false;
@@ -239,7 +239,7 @@ pub fn write(alloc: Allocator, dir_path: []const u8, record: Record) !void {
 /// The groups of `records` past the newest `keep`, oldest last written
 /// first, leaving out `keep_group`, which the caller is about to use.
 /// Caller owns the slice; its strings are borrowed from `records`.
-pub fn staleGroups(alloc: Allocator, records: []const Record, keep: usize, keep_group: ?[]const u8) ![]const []const u8 {
+fn staleGroups(alloc: Allocator, records: []const Record, keep: usize, keep_group: ?[]const u8) ![]const []const u8 {
     const order = try alloc.alloc(usize, records.len);
     defer alloc.free(order);
     for (order, 0..) |*slot, index| slot.* = index;

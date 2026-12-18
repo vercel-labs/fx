@@ -22,7 +22,7 @@ pub const Layout = struct {
     prefix: []const u8,
 };
 
-pub const DiscoverError = error{ OutOfMemory, InvalidGitFile };
+const DiscoverError = error{ OutOfMemory, InvalidGitFile };
 
 /// Returns the innermost repository containing the absolute directory
 /// `start`, or null when there is none. All memory belongs to `arena`. As in
@@ -53,7 +53,7 @@ pub fn discover(arena: Allocator, start: []const u8) DiscoverError!?Layout {
     }
 }
 
-pub const NestedRepo = enum { none, repository, invalid };
+const NestedRepo = enum { none, repository, invalid };
 
 /// Classifies whether the absolute directory `dir` holds a repository of its
 /// own, distinguishing a malformed `.git` file so fail-closed callers do not

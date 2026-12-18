@@ -78,7 +78,7 @@ pub const FrameInvalidationReason = enum {
     screen_recolor,
 };
 
-pub fn frameInvalidationSeverity(reason: FrameInvalidationReason) u8 {
+fn frameInvalidationSeverity(reason: FrameInvalidationReason) u8 {
     return switch (reason) {
         .reserved_gap_clear => 0,
         .external_clear, .toggle_command_output, .screen_recolor => 1,
@@ -105,7 +105,7 @@ pub const FrameInvalidationRange = struct {
     bottom: u16,
 };
 
-pub const FrameInvalidationError = error{
+const FrameInvalidationError = error{
     TooManyFrameInvalidations,
 };
 
@@ -160,7 +160,7 @@ pub const FrameInvalidationSet = struct {
     }
 };
 
-pub const FrameRepaintWindowOptions = struct {
+const FrameRepaintWindowOptions = struct {
     include_transcript: bool = true,
     retained_transcript_band: FrameBand = FrameBand.empty(.transcript),
 };
@@ -317,7 +317,7 @@ pub const FooterPaintResult = struct {
     cursor_col: u16,
 };
 
-pub const PaintPlanError = error{
+const PaintPlanError = error{
     InvalidPaintPlan,
     InvalidTerminalDimensions,
     TerminalTooSmall,
@@ -407,7 +407,7 @@ pub const PaintPlan = struct {
     }
 };
 
-pub fn validateBandInLayout(layout: Layout, band: FrameBand, expected_owner: CellOwner, allow_empty: bool) PaintPlanError!void {
+fn validateBandInLayout(layout: Layout, band: FrameBand, expected_owner: CellOwner, allow_empty: bool) PaintPlanError!void {
     if (band.owner != expected_owner) return error.InvalidBand;
     if (band.isEmpty()) {
         if (allow_empty) return;
@@ -417,7 +417,7 @@ pub fn validateBandInLayout(layout: Layout, band: FrameBand, expected_owner: Cel
     if (band.bottom > layout.rows) return error.InvalidBand;
 }
 
-pub fn bandsOverlap(a: FrameBand, b: FrameBand) bool {
+fn bandsOverlap(a: FrameBand, b: FrameBand) bool {
     if (a.isEmpty() or b.isEmpty()) return false;
     return a.bottom >= b.top and b.bottom >= a.top;
 }
@@ -426,7 +426,7 @@ fn rejectBandOverlap(a: FrameBand, b: FrameBand) PaintPlanError!void {
     if (bandsOverlap(a, b)) return error.BandOverlap;
 }
 
-pub fn validateFooterBand(layout: Layout, footer: footer_layout.FooterRows, band: FrameBand) PaintPlanError!void {
+fn validateFooterBand(layout: Layout, footer: footer_layout.FooterRows, band: FrameBand) PaintPlanError!void {
     if (band.isEmpty()) {
         if (footer.total_rows != 0) return error.InvalidBand;
         return;
@@ -538,7 +538,7 @@ fn includeBand(top: *u16, bottom: *u16, band: FrameBand) void {
     if (band.bottom > bottom.*) bottom.* = band.bottom;
 }
 
-pub fn validateCursor(layout: Layout, cursor: FrameCursorTarget) PaintPlanError!void {
+fn validateCursor(layout: Layout, cursor: FrameCursorTarget) PaintPlanError!void {
     if (!cursor.visible) return;
     if (cursor.row == 0 or cursor.row > layout.rows) return error.CursorOutOfBounds;
     if (cursor.col == 0 or cursor.col > layout.cols) return error.CursorOutOfBounds;

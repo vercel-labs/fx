@@ -8,17 +8,17 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 
 pub const default_max_tool_result_bytes: usize = 64 * 1024;
-pub const unsized_tool_view_max_bytes: usize = 16 * 1024;
+const unsized_tool_view_max_bytes: usize = 16 * 1024;
 pub const min_configured_tool_result_bytes: usize = 1024;
 
 /// Whether a tool's output size is chosen by the model (file reads, fetches) or
 /// produced by an external stream the model did not size in advance (shell, MCP).
-pub const ToolOutputSizing = enum {
+const ToolOutputSizing = enum {
     model_sized,
     unsized_external,
 };
 
-pub fn toolOutputSizing(tool_name: []const u8) ToolOutputSizing {
+fn toolOutputSizing(tool_name: []const u8) ToolOutputSizing {
     if (std.mem.eql(u8, tool_name, "shell") or types.isMcpToolName(tool_name)) {
         return .unsized_external;
     }
@@ -36,7 +36,7 @@ pub fn effectiveInlineCapForTool(tool_name: []const u8, max_tool_result_bytes: u
     return effectiveInlineCap(max_tool_result_bytes, toolOutputSizing(tool_name));
 }
 
-pub const HeadTailSplit = struct {
+const HeadTailSplit = struct {
     head_end: usize,
     tail_start: usize,
     omitted_bytes: usize,
@@ -156,7 +156,7 @@ pub fn resolveMaxToolResultBytes(setting: ?usize, default_value: usize) usize {
     return setting orelse default_value;
 }
 
-pub const PreparedModelOutput = struct {
+const PreparedModelOutput = struct {
     model_output: []u8,
     truncated: bool,
 };
@@ -277,7 +277,7 @@ pub fn prepareInlineResult(
     };
 }
 
-pub const TruncateOptions = struct {
+const TruncateOptions = struct {
     text: []const u8,
     max_bytes: usize,
     marker: []const u8,
@@ -288,12 +288,12 @@ pub const TruncateOptions = struct {
 /// What `truncateText` keeps of a text: all of it, or, when it is longer
 /// than `max_bytes`, a start that ends on a UTF-8 boundary and leaves room
 /// for the marker. Borrows `text`.
-pub const TruncatedParts = struct {
+const TruncatedParts = struct {
     kept: []const u8,
     cut: bool,
 };
 
-pub fn truncatedParts(text: []const u8, max_bytes: usize, marker: []const u8) TruncatedParts {
+fn truncatedParts(text: []const u8, max_bytes: usize, marker: []const u8) TruncatedParts {
     if (text.len <= max_bytes) return .{ .kept = text, .cut = false };
     const prefix_cap = if (max_bytes > marker.len) max_bytes - marker.len else 0;
     return .{ .kept = text[0..text_utils.utf8BackwardBoundary(text, prefix_cap)], .cut = true };

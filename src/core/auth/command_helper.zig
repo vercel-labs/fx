@@ -14,7 +14,7 @@ const testing_pid = @import("../shared/testing_pid.zig");
 const process_tree = @import("../execution/process_tree.zig");
 
 pub const max_output_bytes: usize = 16 * 1024;
-pub const max_stderr_bytes: usize = 4 * 1024;
+const max_stderr_bytes: usize = 4 * 1024;
 pub const max_token_bytes: usize = 16 * 1024;
 pub const max_headers: usize = 16;
 pub const max_header_value_bytes: usize = 4 * 1024;

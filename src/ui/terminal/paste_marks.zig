@@ -89,7 +89,7 @@ pub var fx_ask_stdin: Tracker = .{ .published = &fx_ask_paste_open };
 
 /// Whether `fx_ask_stdin` has a paste open, for any thread or a signal
 /// handler.
-pub var fx_ask_paste_open = std.atomic.Value(bool).init(false);
+var fx_ask_paste_open = std.atomic.Value(bool).init(false);
 
 /// A read of fx ask's stdin stopped at its byte bound with input still
 /// waiting: what waits may be the rest of a paste whose start marker the

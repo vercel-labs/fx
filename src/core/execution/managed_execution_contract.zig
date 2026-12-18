@@ -125,23 +125,23 @@ pub const Presentation = enum {
     return_running,
 };
 
-pub fn initialPresentation(yield_time_ms: u32) Presentation {
+fn initialPresentation(yield_time_ms: u32) Presentation {
     return if (yield_time_ms == 0) .return_running else .observe_initially;
 }
 
-pub const CancellationPoint = enum {
+const CancellationPoint = enum {
     before_spawn,
     after_spawn_before_publication,
     published_wait,
 };
 
-pub const CancellationDecision = enum {
+const CancellationDecision = enum {
     no_process_effect,
     stop_and_join_unpublished,
     detach_waiter,
 };
 
-pub fn cancellationDecision(point: CancellationPoint) CancellationDecision {
+fn cancellationDecision(point: CancellationPoint) CancellationDecision {
     return switch (point) {
         .before_spawn => .no_process_effect,
         .after_spawn_before_publication => .stop_and_join_unpublished,
@@ -149,7 +149,7 @@ pub fn cancellationDecision(point: CancellationPoint) CancellationDecision {
     };
 }
 
-pub const OutputRange = struct {
+const OutputRange = struct {
     start: u64,
     end: u64,
 };
@@ -203,7 +203,7 @@ pub const Tombstone = struct {
     delivered_output_end: u64,
 };
 
-pub fn toTombstone(
+fn toTombstone(
     state: State,
     delivery: DeliveryState,
 ) error{ NotTerminal, DeliveryPending }!Tombstone {

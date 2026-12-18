@@ -27,10 +27,10 @@ pub const contract_version = "1";
 /// Every refusal exits with this code: the command did not run (L6).
 pub const exit_did_not_run: u8 = 125;
 /// The command may have run, and its result is unknown (L6, V7).
-pub const exit_unknown: u8 = 255;
+const exit_unknown: u8 = 255;
 /// A stop, by SIGTERM (V10). A stop by SIGINT exits 130 and one by SIGHUP 129: 128 plus the
 /// signal, as a shell reports it (`stoppedExit`).
-pub const exit_stopped: u8 = 143;
+const exit_stopped: u8 = 143;
 /// The longest team or project id the command line may carry.
 const max_id_bytes: usize = 256;
 /// The length of a repo key: the sixteen lowercase hex digits that name the state folder (L5).

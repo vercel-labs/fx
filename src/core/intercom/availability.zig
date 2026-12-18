@@ -48,7 +48,7 @@ pub const View = struct {
 
 /// The most chats a reader remembers. Past it, the closed ones it found
 /// first are forgotten first; a chat that is open or lost stays.
-pub const max_peers = 1024;
+const max_peers = 1024;
 
 pub const Peers = struct {
     list: std.ArrayList(Peer) = .empty,

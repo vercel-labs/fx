@@ -228,7 +228,7 @@ pub fn hasJsonFlag(start: Parser) bool {
 
 /// The whole numbers a flag takes when its placeholder names a range, such as
 /// `--limit <1-100>`; null for any other placeholder.
-pub fn valueRange(flag: []const u8) ?struct { min: u64, max: u64 } {
+fn valueRange(flag: []const u8) ?struct { min: u64, max: u64 } {
     const space = std.mem.findScalarLast(u8, flag, ' ') orelse return null;
     const placeholder = flag[space + 1 ..];
     if (placeholder.len < 5 or placeholder[0] != '<' or placeholder[placeholder.len - 1] != '>') return null;

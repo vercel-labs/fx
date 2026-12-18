@@ -423,7 +423,7 @@ fn freeNames(alloc: std.mem.Allocator, names: *collections.List([]u8)) void {
 /// named mod plus any unpinned versions of uninstalled mods. It can wait on
 /// another fx's store lock, up to the lock deadline in `ops`, so a loader on the
 /// input or render path runs it on another thread.
-pub fn collectNames(alloc: std.mem.Allocator, root_path: []const u8, ops: ModPins.Ops, names: []const []u8) void {
+fn collectNames(alloc: std.mem.Allocator, root_path: []const u8, ops: ModPins.Ops, names: []const []u8) void {
     // A cancel ends the cleanup, the sweep too, and stays requested for the caller; the next change of each mod left
     // collects it.
     collectEach(root_path, ops, names) catch return ops.store_ops.io.recancel();

@@ -142,7 +142,7 @@ const Continuation = struct {
 
 /// Folder of the side files older v2 sessions kept, under `~/.fx`; a
 /// session moves out of it on its first writable open (D47).
-pub const files_dir_name = profile_paths.session_files_dir_name;
+const files_dir_name = profile_paths.session_files_dir_name;
 /// Folder of v2 sessions' hosted terminal state, under `~/.fx` (D45).
 pub const terminal_dir_name = profile_paths.terminal_dir_name;
 /// The folder that holds fx's folder (`profile_paths.rootParent`), opened for
@@ -640,7 +640,7 @@ fn traceDiagnostic(_: ?*anyopaque, event: sm.Diagnostic) void {
 // Commands: `fx session {id}`, `fx session recover`, doctor
 
 /// What the session commands report, in the names fx's CLI knows.
-pub const CommandError = error{
+const CommandError = error{
     SessionNotFound,
     InvalidSessionId,
     SessionBusy,
@@ -1147,7 +1147,7 @@ pub const AgentAddress = struct {
 };
 
 /// What `fx session <target>` names, before any session is read.
-pub const SessionTarget = union(enum) {
+const SessionTarget = union(enum) {
     /// No `/`: a session id alone.
     session,
     agent: AgentAddress,
@@ -6408,8 +6408,8 @@ fn putBodies(handle: sm.Session, bodies: []Body) PutBodyError!void {
 /// The side files an ACP client's settings came from, as `acp`'s
 /// `client_instructions.file_name` and `tool_call_identities.file_name`
 /// name them under the `client` folder (D46).
-pub const moved_client_prompt_file = "client/system-prompt.txt";
-pub const moved_tool_identities_file = "client/mcp-tool-identities.json";
+const moved_client_prompt_file = "client/system-prompt.txt";
+const moved_tool_identities_file = "client/mcp-tool-identities.json";
 const moved_client_prompt_max = 64 * 1024;
 const moved_tool_identities_max = 256 * 1024;
 /// Blobs listed on one `moved_files` line: about 270 KiB of hashes.
@@ -7905,7 +7905,7 @@ pub fn convertAll(store: *Store, alloc: Allocator) !ConvertReport {
 
 /// A session an older fx saved as a subagent that no conversion takes, and
 /// why no fx opens it (D88). Its v1 folder is kept as it is.
-pub const KeptChild = struct {
+const KeptChild = struct {
     id: []u8,
     reason: []u8,
     /// Whether its converted copy left something out that its folder
@@ -7913,7 +7913,7 @@ pub const KeptChild = struct {
     keeps: bool = false,
 };
 
-pub fn freeKeptChildren(alloc: Allocator, kept: []KeptChild) void {
+fn freeKeptChildren(alloc: Allocator, kept: []KeptChild) void {
     for (kept) |child| {
         alloc.free(child.id);
         alloc.free(child.reason);
@@ -9473,7 +9473,7 @@ const list_page_size: usize = 256;
 /// out `active_id`. A saved session always has a turn (D2), so each one can
 /// be resumed. Stops with `error.Cancelled` once `cancel` is set. Caller
 /// owns the list and every summary; safe from any thread.
-pub fn listSummaries(
+fn listSummaries(
     store: *Store,
     alloc: Allocator,
     active_id: ?[]const u8,

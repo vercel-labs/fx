@@ -13,7 +13,7 @@ const max_explanation_bytes: usize = 256;
 const max_subagent_origin_bytes: usize = 128;
 /// The longest MCP server or tool name a request carries. MCP tool names are
 /// at most 128 characters, and fx's own server names are short config keys.
-pub const max_mcp_name_bytes: usize = 256;
+const max_mcp_name_bytes: usize = 256;
 pub const FileApprovalIntent = file_mutation_contract.FileApprovalIntent;
 pub const FileApprovalScope = file_mutation_contract.FileApprovalScope;
 
@@ -201,7 +201,7 @@ test "permission request bounds the subagent origin" {
     );
 }
 
-pub const PreviewCloneError = diff_mod.PreviewValidationError || error{
+const PreviewCloneError = diff_mod.PreviewValidationError || error{
     OutOfMemory,
     RequestProjectionTooLarge,
 };
@@ -386,7 +386,7 @@ fn checkedConstMul(comptime a: usize, comptime b: usize) usize {
         @compileError("file permission request capacity overflows usize");
 }
 
-pub const max_file_request_footprint_bytes = checkedConstAdd(
+const max_file_request_footprint_bytes = checkedConstAdd(
     checkedConstAdd(
         checkedConstAdd(
             checkedConstAdd(
@@ -497,7 +497,7 @@ fn requestOriginLen(origin: RequestOrigin) RequestCloneError!usize {
     };
 }
 
-pub fn dupeFileApprovalRequest(
+fn dupeFileApprovalRequest(
     alloc: Allocator,
     request: FileApprovalRequest,
 ) RequestCloneError!FileApprovalRequest {
@@ -517,7 +517,7 @@ pub fn dupeFileApprovalRequest(
     };
 }
 
-pub fn deinitFileApprovalRequest(
+fn deinitFileApprovalRequest(
     alloc: Allocator,
     request: FileApprovalRequest,
 ) void {
