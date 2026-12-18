@@ -15171,17 +15171,14 @@ pub const TranscriptRuntime = struct {
     }
 
     fn commitCompactToolRows(self: *TranscriptRuntime, rows: []const transcript_blocks.RowProvenance) void {
-        for (rows) |row| self.commitCompactToolRow(row.source);
-    }
-
-    /// Marks the call a painted row of a live tool group shows, so the row
-    /// keeps its failure and status in place when later calls join.
-    fn commitCompactToolRow(self: *TranscriptRuntime, source: transcript_blocks.LineProvenance) void {
-        if (source != .entry or source.entry.projection_part != .group_child) return;
-        const detail = self.toolDetailPtr(source.entry.entry_id) orelse return;
-        if (detail.origin != .live or detail.compact_row_shown) return;
-        detail.compact_row_shown = true;
-        derived.noteEntryId(&self.notebook, detail.entry_id);
+        for (rows) |row| {
+            if (row.source != .entry or row.source.entry.projection_part != .group_child) continue;
+            const detail = self.toolDetailPtr(row.source.entry.entry_id) orelse continue;
+            // Keep visible failures and status details when later calls join.
+            if (detail.origin != .live or detail.compact_row_shown) continue;
+            detail.compact_row_shown = true;
+            derived.noteEntryId(&self.notebook, detail.entry_id);
+        }
     }
 
     fn recordRenderCommit(
@@ -22823,7 +22820,10 @@ fn checkLiveToolRows(bytes: []const u8) !void {
                 return error.TestExpectedLinesNeverShrink;
             }
             last.* = shown;
-            for (source.line_provenance) |line| rt.commitCompactToolRow(line);
+            var rows: std.ArrayList(transcript_blocks.RowProvenance) = .empty;
+            defer rows.deinit(std.testing.allocator);
+            for (source.line_provenance, 0..) |line, row| try rows.append(std.testing.allocator, .{ .row = @intCast(row), .source = line });
+            rt.commitCompactToolRows(rows.items);
         }
     };
 
