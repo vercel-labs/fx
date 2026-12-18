@@ -161,13 +161,15 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 
 
 def _final_link(text: str) -> list[str]:
-    # Zig prefixes the first --verbose-link line with "error: " even on
-    # success. With cached runtime archives, the final link can come first.
+    # A verbose build log can be several MiB. Split only lines that mention
+    # the linker. Zig prefixes the first command with "error: " even on success.
     links = []
-    for line in text.splitlines():
-        command = line.strip().removeprefix("error: ")
-        if command.startswith("ld.lld ") and " -r " not in command:
-            links.append(command)
+    for match in re.finditer(r"ld\.lld [^\n]*", text):
+        start = text.rfind("\n", 0, match.start()) + 1
+        for line in text[start:match.end()].splitlines():
+            command = line.strip().removeprefix("error: ")
+            if command.startswith("ld.lld ") and " -r " not in command:
+                links.append(command)
     if len(links) != 1:
         raise PgsoError(f"control build must print one final ld.lld link, found {len(links)}")
     return shlex.split(links[0])

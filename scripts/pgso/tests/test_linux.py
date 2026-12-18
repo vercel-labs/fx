@@ -280,6 +280,15 @@ class LinuxPlatformTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(PgsoError, f"found {count}"):
                 linux.record_control_build(self.toolchain(), CommandResult(("zig", "build"), 0, "", text, 1.0), self.paths)
 
+    def test_control_link_ignores_mid_line_mentions_in_verbose_build_logs(self) -> None:
+        archive = "error: ar rcs /cache/libc.a " + "/cache/input.o " * 10000
+        command = "ld.lld -static /cache/fx_zcu.o -o /cache/fx"
+        text = f"{archive}\r\nerror: failed to run {command}\nerror: ld.lld -r x.o -o y.o\r\n\terror: {command}"
+        self.assertEqual(shlex.split(command), linux._final_link(text))
+        for separator in ("\n", "\r", "\r\n", "\u2028"):
+            with self.subTest(separator=separator), self.assertRaisesRegex(PgsoError, "found 2"):
+                linux._final_link(text + separator + command)
+
     def test_relink_swaps_only_the_zig_object_and_output(self) -> None:
         crt1, libc = self.root / "crt1.o", self.root / "libc.a"
         self.write_control_link(inputs=(crt1, libc))
