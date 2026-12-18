@@ -2575,6 +2575,74 @@ test "a Ctrl+O open that waits for its page follows a resize and opens at the ne
     try std.testing.expect(runtime.takeReadyFullTranscriptOpen());
 }
 
+// FXC-4529: a page that failed while Ctrl+O was closed kept its failure after
+// a newer page replaced it, and that failure cancelled the next Ctrl+O, or
+// closed it once it opened, with a preparation failure it did not have.
+test "a failed Ctrl+O page that newer content replaced does not end the next open" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
+    defer runtime.deinit(alloc);
+    const oversized = try alloc.alloc(u8, full_transcript_snapshot_clone_max_bytes + 1);
+    @memset(oversized, 'x');
+    _ = try runtime.appendRawBytesEntryClassified(alloc, oversized, .unknown_raw);
+    try runtime.prewarmFullTranscriptPage(null, null);
+    try std.testing.expect(runtime.full_transcript_failed_request != null);
+    try std.testing.expect(!runtime.takeFullTranscriptPreparationFailure());
+
+    // The transcript is cleared, and Ctrl+O waits for the next page, which builds.
+    runtime.clearTranscript(alloc);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row\n", .unknown_raw);
+    try std.testing.expect(!runtime.requestFullTranscriptOpen());
+    try runtime.prewarmFullTranscriptPage(null, null);
+    try std.testing.expect(runtime.full_transcript_failed_request == null);
+    try std.testing.expect(!runtime.takeFullTranscriptPreparationFailure());
+    const next = runtime.full_transcript_page_load.task orelse return error.TestExpectedPageBuild;
+    if (next.future) |*future| {
+        future.await(io_mod.getIo());
+        next.future = null;
+    }
+    _ = try runtime.pollFullTranscriptPageLoad();
+    try std.testing.expect(runtime.takeReadyFullTranscriptOpen());
+    try std.testing.expect(!runtime.takeFullTranscriptPreparationFailure());
+}
+
+// FXC-4529: a resize back to the width of the page already built returned
+// before it stopped the build for the width in between, which then ran on
+// for a page that could never install.
+test "a resize back to the built page's width stops the page build for the other width" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
+    defer runtime.deinit(alloc);
+    for (0..3) |_| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row\n", .unknown_raw);
+    }
+    try runtime.prewarmFullTranscriptPage(null, null);
+    const first = runtime.full_transcript_page_load.task orelse return error.TestExpectedPageBuild;
+    if (first.future) |*future| {
+        future.await(io_mod.getIo());
+        first.future = null;
+    }
+    _ = try runtime.pollFullTranscriptPageLoad();
+    try std.testing.expect(runtime.fullTranscriptPreparedForOpen());
+    const built_width = runtime.layout.cols;
+
+    runtime.layout.cols = 6;
+    try runtime.prewarmFullTranscriptPage(null, null);
+    const other = runtime.full_transcript_page_load.task orelse return error.TestExpectedPageBuild;
+    try std.testing.expectEqual(@as(u16, 6), other.source.request.cols);
+
+    runtime.layout.cols = built_width;
+    try runtime.prewarmFullTranscriptPage(null, null);
+    try std.testing.expect(other.cancel_requested.load(.acquire));
+    if (other.future) |*future| {
+        future.await(io_mod.getIo());
+        other.future = null;
+    }
+    _ = try runtime.pollFullTranscriptPageLoad();
+    try std.testing.expect(!runtime.full_transcript_page_load.busy());
+    try std.testing.expect(runtime.fullTranscriptPreparedForOpen());
+}
+
 test "opening the full transcript leaves compact command projection unchanged" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = .{
@@ -16441,7 +16509,7 @@ pub const TranscriptRuntime = struct {
                         .{ installed.source.request.content_revision, installed.source.request.cols },
                     );
                     self.discardInstalledFullTranscriptPage();
-                    self.full_transcript_failed_request = null;
+                    self.forgetFullTranscriptFailure();
                     return true;
                 }
             }
@@ -16476,7 +16544,7 @@ pub const TranscriptRuntime = struct {
                     }
                     page.?.prepared_window = window;
                     page.?.presented_offset = window.target_offset;
-                    self.full_transcript_failed_request = null;
+                    self.forgetFullTranscriptFailure();
                     return true;
                 }
             }
@@ -16528,7 +16596,7 @@ pub const TranscriptRuntime = struct {
                     .presented_offset = prepared_window.target_offset,
                 };
                 self.full_transcript_installed_page_retired = false;
-                self.full_transcript_failed_request = null;
+                self.forgetFullTranscriptFailure();
             }
         }
 
@@ -16633,6 +16701,14 @@ pub const TranscriptRuntime = struct {
         return true;
     }
 
+    /// A page failure stands only for the request that failed. Once another
+    /// request replaces it, or a page builds, it is no longer reported, so it
+    /// cannot end the next Ctrl+O (FXC-4529).
+    fn forgetFullTranscriptFailure(self: *TranscriptRuntime) void {
+        self.full_transcript_failed_request = null;
+        self.full_transcript_failure_pending = false;
+    }
+
     pub fn takeFullTranscriptPreparationFailure(self: *TranscriptRuntime) bool {
         const pending = self.full_transcript_failure_pending and
             (self.fullTranscriptActive() or self.full_transcript_open_request != null);
@@ -16730,9 +16806,16 @@ pub const TranscriptRuntime = struct {
         }
         const request = self.full_transcript_open_request orelse
             self.desiredFullTranscriptPageRequest();
+        // A page built for another surface never installs
+        // (`pollFullTranscriptPageLoad`), whatever this call goes on to do.
+        if (self.full_transcript_page_load.busy() and
+            !self.full_transcript_page_load.hasCompatibleRequest(request))
+        {
+            self.full_transcript_page_load.cancelActive();
+        }
         if (self.full_transcript_failed_request) |failed| {
             if (full_transcript_page.sameRequest(request, failed)) return;
-            self.full_transcript_failed_request = null;
+            self.forgetFullTranscriptFailure();
         }
         if (self.full_transcript_installed_page) |*page| {
             if (full_transcript_page.sameRequest(request, page.source.request)) return;
@@ -16753,12 +16836,7 @@ pub const TranscriptRuntime = struct {
             self.full_transcript_window_load.cancelActive();
             return;
         }
-        if (self.full_transcript_page_load.busy()) {
-            if (!self.full_transcript_page_load.hasCompatibleRequest(request)) {
-                self.full_transcript_page_load.cancelActive();
-            }
-            return;
-        }
+        if (self.full_transcript_page_load.busy()) return;
         var source = self.snapshotFullTranscriptPage(
             request,
             capability,
@@ -16787,7 +16865,7 @@ pub const TranscriptRuntime = struct {
         var source_owned = true;
         errdefer if (source_owned) source.deinit(std.heap.c_allocator);
         try self.full_transcript_page_load.schedule(source);
-        self.full_transcript_failed_request = null;
+        self.forgetFullTranscriptFailure();
         source_owned = false;
     }
 
