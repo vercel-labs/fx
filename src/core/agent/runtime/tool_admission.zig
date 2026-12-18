@@ -1013,15 +1013,18 @@ test "the same action is reviewed again after an unavailable review until the tu
     try std.testing.expectEqual(max_turn_unavailable_reviews, cache.unavailable_reviews);
 }
 
-/// Human denials retained only for the current agent turn. Entries use the
-/// canonical external file action rather than the provider's tool-call ID.
+/// Explicit user and parent denials retained only for the current agent turn.
+/// Entries use the canonical external file action rather than the provider's
+/// tool-call ID. Unanswered requests (`.parent_unanswered`) are not retained.
 pub const TurnFileMutationDenials = struct {
-    identities: std.ArrayList(
-        tooling_tool_admission.FileMutationActionIdentity,
-    ) = .empty,
+    const Entry = struct {
+        identity: tooling_tool_admission.FileMutationActionIdentity,
+        reason: types.ToolPermissionDenialReason,
+    };
+    entries: std.ArrayList(Entry) = .empty,
 
     pub noinline fn deinit(self: *TurnFileMutationDenials, alloc: Allocator) void {
-        self.identities.deinit(alloc);
+        self.entries.deinit(alloc);
         self.* = .{};
     }
 
@@ -1033,20 +1036,20 @@ pub const TurnFileMutationDenials = struct {
     ) Allocator.Error!void {
         const reason = outcome.denial_reason orelse
             outcome.decision.denialReason() orelse return;
-        if (outcome.decision != .deny or reason != .user_denied) return;
+        if (outcome.decision != .deny or (reason != .user_denied and reason != .parent_denied)) return;
         if (self.preservedOutcome(identity) != null) return;
-        try self.identities.append(alloc, identity);
+        try self.entries.append(alloc, .{ .identity = identity, .reason = reason });
     }
 
     pub fn preservedOutcome(
         self: TurnFileMutationDenials,
         identity: tooling_tool_admission.FileMutationActionIdentity,
     ) ?command_admission.PermissionOutcome {
-        for (self.identities.items) |denied| {
-            if (denied.eql(identity)) {
+        for (self.entries.items) |denied| {
+            if (denied.identity.eql(identity)) {
                 return .{
                     .decision = .deny,
-                    .denial_reason = .user_denied,
+                    .denial_reason = denied.reason,
                 };
             }
         }
@@ -1685,6 +1688,11 @@ test "turn file mutation denial state is local and does not retain approvals" {
         action_a,
         .{ .decision = .policy_denied, .denial_reason = .policy_denied },
     );
+    try root_denials.rememberHumanDenial(
+        std.testing.allocator,
+        action_a,
+        .{ .decision = .deny, .denial_reason = .parent_unanswered },
+    );
     try std.testing.expect(root_denials.preservedOutcome(action_a) == null);
 
     try root_denials.rememberHumanDenial(
@@ -1695,12 +1703,12 @@ test "turn file mutation denial state is local and does not retain approvals" {
     try child_denials.rememberHumanDenial(
         std.testing.allocator,
         action_b,
-        .{ .decision = .deny, .denial_reason = .user_denied },
+        .{ .decision = .deny, .denial_reason = .parent_denied },
     );
-    try std.testing.expect(root_denials.preservedOutcome(action_a) != null);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .user_denied), root_denials.preservedOutcome(action_a).?.denial_reason);
     try std.testing.expect(root_denials.preservedOutcome(action_b) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_a) == null);
-    try std.testing.expect(child_denials.preservedOutcome(action_b) != null);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .parent_denied), child_denials.preservedOutcome(action_b).?.denial_reason);
 }
 
 test "an equality-disclosure once with no recorded grants falls back to exact read grants" {
