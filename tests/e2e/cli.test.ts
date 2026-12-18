@@ -65,6 +65,8 @@ import {
   grokBillingBody,
   grokSettingsBody,
   type ReportRow,
+  tokenPassBase,
+  tokenPassCreditsBody,
   USAGE_NOW_MS,
   usageEnv,
   usageFake,
@@ -2135,10 +2137,62 @@ describe("cli: closed terminal", () => {
         const first = await Promise.race([reportAsked.promise.then(() => "report"), run.then(() => "exit")]);
         expect(first).toBe("report");
         expect(await run).toEqual({ status: 129, stderr: "" });
-        // The fetch stopped at its first request, and nothing was cached.
-        expect(paths).toEqual(["/v1/report"]);
+        // The Token Pass request, then the fetch stopped at its first report
+        // request, and nothing was cached.
+        expect(paths).toEqual(["/coding-agent/v1/credits", "/v1/report"]);
         const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
+      } finally {
+        held.settle();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx usage whose terminal closes while the Token Pass request hangs exits 129 and asks nothing more",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-usage-pty-token-pass-hangup-")));
+      const held = settleable();
+      const creditsAsked = settleable();
+      const paths: string[] = [];
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          paths.push(path);
+          if (path === "/coding-agent/v1/credits") {
+            // The fetch's first request waits while the terminal closes.
+            creditsAsked.settle();
+            await held.promise;
+            return Response.json({ token_pass: null });
+          }
+          if (path === "/v1/report") return Response.json(usageRows);
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededKeyedFxAuth(home, "team_old", base);
+        const before = profileFilesWithoutLocks(home);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["usage"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: creditsAsked.promise,
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        const first = await Promise.race([creditsAsked.promise.then(() => "credits"), run.then(() => "exit")]);
+        expect(first).toBe("credits");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        // The cancel stopped the whole fetch: no report request, nothing cached.
+        expect(paths).toEqual(["/coding-agent/v1/credits"]);
+        expect(profileFilesWithoutLocks(home)).toEqual(before);
       } finally {
         held.settle();
         vercel.stop(true);
@@ -2241,8 +2295,8 @@ describe("cli: closed terminal", () => {
         const first = await Promise.race([budgetAsked.promise.then(() => "budget"), run.then(() => "exit")]);
         expect(first).toBe("budget");
         expect(await run).toEqual({ status: 129, stderr: "" });
-        // Today, the finished week and month, then the cancelled budget.
-        expect(paths).toEqual(["/v1/report", "/v1/report", "/v1/report", "/ai-gateway/usage-report"]);
+        // The Token Pass, today, the finished week and month, then the cancelled budget.
+        expect(paths).toEqual(["/coding-agent/v1/credits", "/v1/report", "/v1/report", "/v1/report", "/ai-gateway/usage-report"]);
         expect(existsSync(join(home, ".fx", "usage-cache"))).toBe(false);
         const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
@@ -7813,6 +7867,236 @@ describe("cli: usage", () => {
         const text = await runFx(["usage"], { env });
         expect(text.stdout).toContain("Refresh failed: usage reports aren't available for this team.");
         expect(text.stdout).not.toContain("refused this sign-in");
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage shows the Token Pass 5-hour limit and monthly credit, asking for them first",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-token-pass-", { tokenPass: tokenPassCreditsBody() });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key", TZ: "UTC" };
+      try {
+        const text = await runFx(["usage"], { env });
+        expect(text.code).toBe(0);
+        expect(text.stderr).toBe("");
+        const lines = text.stdout.split("\n");
+        expect(lines.slice(1, 3)).toEqual([
+          "Token Pass 5-hour limit: 25% used, resets 17:40 UTC",
+          "Token Pass credit:       $3.75 left of $5, resets Nov 1, 2026 00:00 UTC",
+        ]);
+        expect(text.stdout).toContain("Requests      7");
+        // The credits come first, so a refused report cannot stop them; an
+        // API key names its own team, so the request names none.
+        expect(fixture.fake.requests[0]?.path).toBe("/coding-agent/v1/credits");
+        const credits = fixture.fake.requests.filter((request) => request.path === "/coding-agent/v1/credits");
+        expect(credits).toHaveLength(1);
+        expect(credits[0]!.authorization).toBe("Bearer e2e-usage-key");
+        expect(credits[0]!.query.get("teamId")).toBeNull();
+
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(0);
+        const report = JSON.parse(json.stdout);
+        expect(report).toMatchObject({ schema_version: 2, status: "ready", totals: { request_count: 7 } });
+        expect(report.token_pass).toEqual({
+          granted: "5",
+          remaining: "3.75",
+          resets_at: "2026-11-01T00:00:00.000Z",
+          window: {
+            limit: "1",
+            used: "0.25",
+            used_percent: 25,
+            started_at: "2026-10-12T12:40:00.000Z",
+            resets_at: "2026-10-12T17:40:00.000Z",
+          },
+        });
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage with fx login asks for the team's Token Pass by teamId, before its first request in the window",
+    async () => {
+      const idle = tokenPassBase({ limit: "1", used: "0", started_at: null, resets_at: null });
+      const fixture = usageFixture("fx-e2e-usage-token-pass-member-", { tokenPass: tokenPassCreditsBody(idle) });
+      writeSeededFxAuth(fixture.home, "team_e2e", fixture.gateway.baseUrl);
+      const env = { ...fixture.env, FX_TEST_OAUTH_ISSUER_URL: fixture.gateway.baseUrl, TZ: "UTC" };
+      try {
+        const text = await runFx(["usage"], { env });
+        expect(text.code).toBe(0);
+        expect(text.stdout).toContain("Token Pass 5-hour limit: 0% used, starts with your next request\n");
+        const credits = fixture.fake.requests.find((request) => request.path === "/coding-agent/v1/credits");
+        expect(credits?.query.get("teamId")).toBe("team_e2e");
+        expect(credits?.authorization).toBe(`Bearer ${SEEDED_GATEWAY_TOKEN}`);
+        expect(text.stdout).not.toContain(SEEDED_GATEWAY_TOKEN);
+
+        const json = JSON.parse((await runFx(["usage", "--json"], { env })).stdout);
+        expect(json.token_pass.window).toEqual({ limit: "1", used: "0", used_percent: 0, started_at: null, resets_at: null });
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage shows only the Token Pass lines each plan and answer allows",
+    async () => {
+      let answer: object | Response = tokenPassCreditsBody();
+      const fixture = usageFixture("fx-e2e-usage-token-pass-cases-", { tokenPass: () => answer });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key", TZ: "UTC" };
+      const monthly = "resets Nov 1, 2026 00:00 UTC";
+      const cases: Array<{ name: string; body: object; lines: string[]; json: unknown }> = [
+        {
+          name: "window used up, and past its limit",
+          body: tokenPassCreditsBody(tokenPassBase({ limit: "1", used: "1.2", started_at: "2026-10-12T11:17:00.000Z", resets_at: "2026-10-12T16:17:00.000Z" })),
+          lines: ["Token Pass 5-hour limit: 100% used, resets 16:17 UTC", `Token Pass credit:       $3.75 left of $5, ${monthly}`],
+          json: { window: { used_percent: 100 } },
+        },
+        {
+          name: "Token Pass Plus, with no window",
+          body: tokenPassCreditsBody({ granted: "20", remaining: "18", resets_at: "2026-11-01T00:00:00.000Z", window: null }),
+          lines: [`Token Pass credit:       $18.00 left of $20, ${monthly}`],
+          json: { granted: "20", window: null },
+        },
+        {
+          name: "monthly credit used up, which hides the window",
+          body: tokenPassCreditsBody({ ...tokenPassBase(), remaining: "0" }),
+          lines: [`Token Pass credit:       used up, ${monthly}`],
+          json: { remaining: "0" },
+        },
+        {
+          name: "an older AI Gateway, with no grant or window",
+          body: tokenPassCreditsBody({ remaining: "3.75", resets_at: "2026-11-01T00:00:00.000Z" }),
+          lines: [`Token Pass credit:       $3.75 left, ${monthly}`],
+          json: { granted: null, window: null },
+        },
+        // AI Gateway's window while the limit is enforced: it could not read
+        // the window, or the pass balance; and a cap of 20% of a $4.99 grant.
+        {
+          name: "window read failed",
+          body: tokenPassCreditsBody(tokenPassBase({ limit: "1", resets_at: null, started_at: null, used: null })),
+          lines: ["Token Pass 5-hour limit: - used, reset time unknown", `Token Pass credit:       $3.75 left of $5, ${monthly}`],
+          json: { window: { limit: "1", used: null, used_percent: null } },
+        },
+        {
+          name: "balance read failed",
+          body: tokenPassCreditsBody(tokenPassBase({ limit: "1", resets_at: "2026-10-12T17:40:00.000Z", started_at: "2026-10-12T12:40:00.000Z", used: null })),
+          lines: ["Token Pass 5-hour limit: - used, resets 17:40 UTC", `Token Pass credit:       $3.75 left of $5, ${monthly}`],
+          json: { window: { used_percent: null } },
+        },
+        {
+          name: "cap of a $4.99 grant, just short of it",
+          body: tokenPassCreditsBody(tokenPassBase({ limit: "0.998", resets_at: "2026-10-12T17:40:00.000Z", started_at: "2026-10-12T12:40:00.000Z", used: "0.9979999999" })),
+          lines: ["Token Pass 5-hour limit: 99% used, resets 17:40 UTC", `Token Pass credit:       $3.75 left of $5, ${monthly}`],
+          json: { window: { used_percent: 99 } },
+        },
+        {
+          name: "unknown and unsafe values",
+          body: tokenPassCreditsBody({
+            granted: null,
+            remaining: "\u001b]52;c;aGk=\u0007",
+            resets_at: "soon\u001b[2K",
+            window: { limit: "0", used: "0.5", started_at: null, resets_at: null },
+          }),
+          lines: ["Token Pass 5-hour limit: - used, reset time unknown", "Token Pass credit:       - left, reset time unknown"],
+          json: { granted: null, remaining: null, resets_at: null, window: { limit: "0", used_percent: null } },
+        },
+      ];
+      try {
+        for (const item of cases) {
+          answer = item.body;
+          const text = await runFx(["usage"], { env });
+          expect({ name: item.name, code: text.code }).toEqual({ name: item.name, code: 0 });
+          const shown = text.stdout.split("\n").filter((line) => line.startsWith("Token Pass"));
+          expect({ name: item.name, shown }).toEqual({ name: item.name, shown: item.lines });
+          expect(text.stdout).not.toContain("\u001b");
+          const json = JSON.parse((await runFx(["usage", "--json"], { env })).stdout);
+          expect({ name: item.name, token_pass: json.token_pass }).toMatchObject({ name: item.name, token_pass: item.json });
+        }
+
+        // A team without Token Pass gets no Token Pass lines and a null field.
+        answer = tokenPassCreditsBody(null);
+        const none = await runFx(["usage"], { env });
+        expect(none.stdout).not.toContain("Token Pass");
+        expect(JSON.parse((await runFx(["usage", "--json"], { env })).stdout).token_pass).toBeNull();
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage shows the Token Pass of a team that cannot read usage reports",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-token-pass-hobby-", {
+        report: () => Response.json({ error: { message: "Custom reporting requires a paid plan" } }, { status: 403 }),
+        tokenPass: tokenPassCreditsBody(),
+      });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key", TZ: "UTC" };
+      try {
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(1);
+        const report = JSON.parse(json.stdout);
+        expect(report).toMatchObject({ status: "failed", reason: "not_available", token_pass: { remaining: "3.75" } });
+        const text = await runFx(["usage"], { env });
+        const credit = text.stdout.indexOf("Token Pass credit:       $3.75 left of $5");
+        const refused = text.stdout.indexOf("Refresh failed: usage reports aren't available for this team.");
+        expect(credit).toBeGreaterThan(0);
+        expect(refused).toBeGreaterThan(credit);
+        expect(text.stdout).toContain("Token Pass 5-hour limit: 25% used, resets 17:40 UTC");
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage still shows the spend when AI Gateway does not answer for Token Pass",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-token-pass-down-", {
+        tokenPass: new Response("unavailable", { status: 503 }),
+      });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key" };
+      try {
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(0);
+        const report = JSON.parse(json.stdout);
+        expect(report).toMatchObject({ status: "ready", reason: null, token_pass: null, totals: { request_count: 7 } });
+        expect(fixture.fake.reportRanges()).toHaveLength(3);
+        const text = await runFx(["usage"], { env });
+        expect(text.code).toBe(0);
+        expect(text.stdout).not.toContain("Token Pass");
+        expect(text.stdout).not.toContain("Refresh failed");
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage asks AI Gateway for Token Pass only for an AI Gateway sign-in",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-token-pass-codex-", {
+        codex: { usage: codexUsageBody(), profile: codexProfileBody(), breakdown: codexBreakdownBody() },
+        tokenPass: tokenPassCreditsBody(),
+      });
+      writeChatGptLogin(fixture.home, "acct_e2e");
+      const env = { ...fixture.env, FX_PROVIDER: "codex", FX_MODEL: "codex-e2e-model" };
+      try {
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(0);
+        expect(JSON.parse(json.stdout)).toMatchObject({ source: "chatgpt", token_pass: null });
+        expect(fixture.fake.requests.map((request) => request.path)).not.toContain("/coding-agent/v1/credits");
       } finally {
         fixture.stop();
       }

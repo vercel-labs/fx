@@ -33,6 +33,7 @@ const model_catalog = @import("../core/gateway/model_catalog.zig");
 const token_pass = @import("../core/gateway/token_pass.zig");
 const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const output_contracts = @import("../core/output/output_contracts.zig");
+const usage = @import("../usage/usage.zig");
 const shared_types = @import("../core/shared/types.zig");
 const web_search_contract = @import("../core/tooling/web_search_contract.zig");
 const web_search_policy = @import("../core/tooling/web_search_policy.zig");
@@ -52,7 +53,7 @@ pub const default_model = "google/gemini-4-neon";
 pub const title_model = "openai/gpt-5.6-luna";
 pub const default_chat_url = "https://ai-gateway.vercel.sh/v4/ai/language-model";
 pub const models_path = "/coding-agent/v1/models";
-const credits_path = "/coding-agent/v1/credits";
+const credits_path = usage.token_pass.credits_path;
 pub const retry_count: usize = 3;
 const chat_url_env = "FX_GATEWAY_CHAT_URL";
 pub const default_model_catalog_base_url = gateway_endpoint.public_origin;
@@ -1334,50 +1335,16 @@ fn creditsSnapshotFromJsonValue(
 /// The Token Pass credit in a credits reply, owned by the caller. AI Gateway
 /// sends the object to every team with an active Token Pass, with a
 /// `remaining` of "0" once the credit is used up and null when it cannot
-/// read the balance. The values reach the terminal, so only a plain amount
-/// and an ISO 8601 time are kept; anything else reads as unknown.
+/// read the balance. `usage.token_pass.read` keeps only values that are safe
+/// on a terminal.
 fn tokenPassCreditFromJson(alloc: Allocator, credit: std.json.ObjectMap) !output_contracts.CreditsSnapshot.TokenPassCredit {
-    const remaining = if (jsonString(credit.get("remaining"))) |value| (if (isCreditAmount(value)) value else null) else null;
-    const resets_at = if (jsonString(credit.get("resets_at"))) |value| (if (isIsoTime(value)) value else null) else null;
-
-    const owned_remaining = if (remaining) |value| try alloc.dupe(u8, value) else null;
+    const read = usage.token_pass.read(credit);
+    const owned_remaining = if (read.remaining) |value| try alloc.dupe(u8, value) else null;
     errdefer if (owned_remaining) |value| alloc.free(value);
     return .{
         .remaining = owned_remaining,
-        .resets_at = if (resets_at) |value| try alloc.dupe(u8, value) else null,
+        .resets_at = if (read.resets_at) |value| try alloc.dupe(u8, value) else null,
     };
-}
-
-fn jsonString(value: ?std.json.Value) ?[]const u8 {
-    const field = value orelse return null;
-    return if (field == .string) field.string else null;
-}
-
-/// A decimal amount such as `79.92906` or `-1`.
-fn isCreditAmount(text: []const u8) bool {
-    if (text.len == 0 or text.len > 32) return false;
-    const digits = if (text[0] == '-') text[1..] else text;
-    var seen_digit = false;
-    var seen_point = false;
-    for (digits) |byte| switch (byte) {
-        '0'...'9' => seen_digit = true,
-        '.' => {
-            if (seen_point) return false;
-            seen_point = true;
-        },
-        else => return false,
-    };
-    return seen_digit;
-}
-
-/// A time such as `2026-12-05T08:00:00.000Z`.
-fn isIsoTime(text: []const u8) bool {
-    if (text.len == 0 or text.len > 40) return false;
-    for (text) |byte| switch (byte) {
-        '0'...'9', 'T', 'Z', ':', '.', '-', '+' => {},
-        else => return false,
-    };
-    return true;
 }
 
 test "built-in credits provider reads the Token Pass credit" {

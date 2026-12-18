@@ -3449,17 +3449,7 @@ pub fn validGatewayGenerationId(id: []const u8) bool {
     return true;
 }
 
-/// Team identifiers reach the gateway as a query value, so reject anything that
-/// would need percent-encoding rather than build a malformed URL. Accepts both
-/// the `team_` id form and the slug form.
-pub fn validGatewayTeam(team: []const u8) bool {
-    if (team.len == 0 or team.len > 128) return false;
-    for (team) |char| switch (char) {
-        'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => {},
-        else => return false,
-    };
-    return true;
-}
+pub const validGatewayTeam = @import("gateway_team.zig").valid;
 
 /// The name fx shows for a Vercel team: the slug when it is a valid team
 /// name, else the id when it is, else none. A saved login's slug is not

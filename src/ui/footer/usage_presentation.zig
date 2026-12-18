@@ -12,6 +12,7 @@ const list_window = @import("../../core/shared/list_window.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const row_text = @import("row_text.zig");
 const ui_render = @import("../render.zig");
+const token_pass_offer = @import("../../core/gateway/token_pass.zig");
 
 pub const no_matching_models_text = "No matching models";
 const no_matching_products_text = "No matching products";
@@ -83,6 +84,14 @@ const Line = union(enum) {
     google_balance,
     google_model_header,
     google_model_row: usize,
+    /// The Token Pass block of an AI Gateway sign-in, above its tables.
+    token_pass_heading,
+    token_pass_window,
+    token_pass_monthly,
+    /// The window is used up: Token Pass Plus has none.
+    token_pass_plus,
+    /// No answer yet while the fetch runs.
+    token_pass_fetching,
 };
 
 const max_lines = 40;
@@ -161,15 +170,19 @@ pub fn showsTables(p: Projection) bool {
 
 /// Rows of the main view above the model rows.
 fn tableRows(p: Projection) usize {
-    // heading, blank, period header + 3 rows, blank, [budget header + row,
-    // blank], model header.
-    return 2 + 4 + 1 + (if (hasBudget(p)) @as(usize, 3) else 0) + 1;
+    // heading, blank, [Token Pass block, blank], period header + 3 rows,
+    // blank, [budget header + row, blank], model header.
+    var token_pass_buf: [max_token_pass_lines]Line = undefined;
+    return 2 + tokenPassLines(p, &token_pass_buf).len + 4 + 1 + (if (hasBudget(p)) @as(usize, 3) else 0) + 1;
 }
 
 const detail_rows: usize = 2 + 4 + 1 + 4 + 1 + 4;
 
 pub fn desiredRowCount(p: Projection) usize {
-    if (messageOnly(p)) return 3;
+    if (messageOnly(p)) {
+        var token_pass_buf: [max_token_pass_lines]Line = undefined;
+        return 3 + tokenPassLines(p, &token_pass_buf).len;
+    }
     if (isCodex(p)) return codexRows(p, codexSections(p, max_lines));
     if (isGrok(p)) return grokRows(grokSections(p, max_lines));
     if (isGoogle(p)) return googleRows(googleSections(p, max_lines));
@@ -201,6 +214,8 @@ fn layout(p: Projection, visible_rows: usize, buf: *[max_lines]Line) []const Lin
     }.f;
     push(buf, &n, .heading);
     push(buf, &n, .blank);
+    var token_pass_buf: [max_token_pass_lines]Line = undefined;
+    for (tokenPassLines(p, &token_pass_buf)) |line| push(buf, &n, line);
     if (messageOnly(p)) {
         push(buf, &n, .message);
         return buf[0..n];
@@ -369,6 +384,14 @@ pub fn composeRow(alloc: Allocator, p: Projection, row_index: u16, visible_rows:
         .google_balance => composeGoogleBalance(alloc, p, limit),
         .google_model_header => composeGoogleModelHeader(alloc, limit),
         .google_model_row => |index| composeGoogleModelRow(alloc, p, index, limit),
+        .token_pass_heading => composeCells(alloc, &.{.{ .text = "Token Pass", .width = token_pass_label_width, .left = true }}, .header, "", limit),
+        .token_pass_window => composeTokenPassWindow(alloc, p, limit),
+        .token_pass_monthly => composeTokenPassMonthly(alloc, p, limit),
+        .token_pass_plus => composeTokenPassPlus(alloc, limit),
+        .token_pass_fetching => composeCells(alloc, &.{
+            .{ .text = "Token Pass", .width = token_pass_label_width, .left = true },
+            .{ .text = "fetching", .width = 8, .left = true },
+        }, .header, "", limit),
     };
 }
 
@@ -1216,6 +1239,113 @@ fn composeCodexLimitRow(alloc: Allocator, p: Projection, index: usize, limit: us
         .{ .text = if (w.window.resets_at_ms) |at| resetsIn(&resets_buf, at - now) else "-", .width = 10, .left = true },
     };
     return composeCells(alloc, &cells, .data, "", limit);
+}
+
+// ------------------------------------------------------------ token pass
+
+const max_token_pass_lines = 5;
+const token_pass_label_width: usize = 17;
+const token_pass_value_width: usize = 23;
+/// The longest label, "Monthly credit", and its gap: the label column on a
+/// terminal too narrow for the full columns.
+const token_pass_narrow_label_width: usize = 16;
+
+/// A row of the Token Pass block: its columns line up with the other rows
+/// when the terminal is wide enough, and shrink to their text before the
+/// reset time drops.
+fn composeTokenPassRow(alloc: Allocator, label: []const u8, value: []const u8, resets: []const u8, style: []const u8, limit: usize) !std.ArrayList(u8) {
+    const value_width = @max(token_pass_value_width, value.len + 1);
+    const wide = token_pass_label_width + value_width + resets.len <= limit;
+    const cells = [_]Cell{
+        .{ .text = label, .width = if (wide) token_pass_label_width else token_pass_narrow_label_width, .left = true },
+        .{ .text = value, .width = if (wide) value_width else value.len + 2, .left = true },
+        .{ .text = resets, .width = resets.len, .left = true },
+    };
+    return composeCells(alloc, &cells, .data, style, limit);
+}
+
+/// The team's Token Pass, when AI Gateway said the sign-in shown has one.
+fn tokenPass(p: Projection) ?usage.token_pass.Usage {
+    const s = p.snapshot orelse return null;
+    const shown = s.token_pass orelse return null;
+    return shown.usage;
+}
+
+/// The window is used up, so the block names the plan without one.
+fn showsPlusHint(pass: usage.token_pass.Usage) bool {
+    if (!pass.showsWindow()) return false;
+    return (pass.window.?.usedPercent() orelse 0) >= 100;
+}
+
+/// The Token Pass block of an AI Gateway sign-in's main view, with the
+/// blank row after it: the 5-hour window while it shows, the monthly credit,
+/// and the Plus line once the window is used up. While the first answer is
+/// out, a row says so, unless the message row already says the whole view is
+/// fetching.
+fn tokenPassLines(p: Projection, out: *[max_token_pass_lines]Line) []const Line {
+    if (p.detail or isPlan(p)) return out[0..0];
+    const s = p.snapshot orelse return out[0..0];
+    if (s.scope != .member and s.scope != .api_key) return out[0..0];
+    var n: usize = 0;
+    if (s.token_pass) |shown| {
+        const pass = shown.usage orelse return out[0..0];
+        out[n] = .token_pass_heading;
+        n += 1;
+        if (pass.showsWindow()) {
+            out[n] = .token_pass_window;
+            n += 1;
+        }
+        out[n] = .token_pass_monthly;
+        n += 1;
+        if (showsPlusHint(pass)) {
+            out[n] = .token_pass_plus;
+            n += 1;
+        }
+    } else if (s.status == .fetching and !messageOnly(p)) {
+        out[n] = .token_pass_fetching;
+        n += 1;
+    } else return out[0..0];
+    out[n] = .blank;
+    n += 1;
+    return out[0..n];
+}
+
+fn composeTokenPassWindow(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(u8) {
+    const pass = tokenPass(p) orelse return .empty;
+    const window = pass.window orelse return .empty;
+    var used_buf: [16]u8 = undefined;
+    var in_buf: [24]u8 = undefined;
+    var resets_buf: [32]u8 = undefined;
+    const resets: []const u8 = if (window.resetsAtMs()) |at|
+        std.mem.print(&resets_buf, "resets {s}", .{resetsIn(&in_buf, at - p.snapshot.?.now_ms)}) catch "-"
+    else if (window.notStarted()) "starts with your next request" else "reset time unknown";
+    const used = usage.token_pass.formatUsed(&used_buf, window);
+    return composeTokenPassRow(alloc, "5-hour limit", used, resets, if (showsPlusHint(pass)) ui_render.warning_style else "", limit);
+}
+
+fn composeTokenPassMonthly(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(u8) {
+    const pass = tokenPass(p) orelse return .empty;
+    var left_buf: [96]u8 = undefined;
+    var day_buf: [16]u8 = undefined;
+    var resets_buf: [32]u8 = undefined;
+    const resets: []const u8 = if (pass.resetsAtMs()) |at|
+        std.mem.print(&resets_buf, "resets {s}", .{shortDay(&day_buf, usage.report.utcDay(at))}) catch "-"
+    else
+        "reset time unknown";
+    const left = usage.token_pass.formatLeft(&left_buf, pass);
+    return composeTokenPassRow(alloc, "Monthly credit", left, resets, if (pass.usedUp()) ui_render.warning_style else "", limit);
+}
+
+const token_pass_plus_text = "Token Pass Plus has no 5-hour limit: \x1b]8;;" ++ token_pass_offer.dashboard_url ++
+    "\x1b\\Token Pass tab\x1b]8;;\x1b\\";
+
+fn composeTokenPassPlus(alloc: Allocator, limit: usize) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row_text.appendClipped(alloc, &row, token_pass_plus_text, @intCast(@min(limit, std.math.maxInt(u16))));
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
 }
 
 // ------------------------------------------------------------------- grok
@@ -2188,6 +2318,116 @@ test "the df view stays content-sized on wide terminals and drops columns on nar
     try testing.expect(at_40.find("google/test-model-with-a-long-id-for-width") == null);
     try testing.expect(at_40.find("google") != null);
     try testing.expect(at_40.widest() <= 40);
+}
+
+test "the Token Pass block shows above an AI Gateway sign-in's tables, with only what its plan allows" {
+    var snapshot = try testSnapshot(.ready, false, &month_models);
+    defer snapshot.deinit();
+    snapshot.scope = .member;
+    const window: usage.token_pass.Window = .{ .limit = "1", .used = "0.25", .resets_at = "2026-10-11T10:26:00.000Z" };
+    const base: usage.token_pass.Usage = .{ .granted = "5", .remaining = "3.75", .resets_at = "2026-11-01T00:00:00.000Z", .window = window };
+    snapshot.token_pass = .{ .at_ms = test_now, .usage = base };
+    const p: Projection = .{ .active = true, .snapshot = &snapshot };
+    {
+        var screen = try draw(p, 80, 40);
+        defer screen.deinit();
+        try testing.expectEqualStrings("Token Pass", screen.row(2));
+        try testing.expectEqualStrings("5-hour limit     25% used               resets in 2h 10m", screen.row(3));
+        try testing.expectEqualStrings("Monthly credit   $3.75 left of $5       resets nov 1", screen.row(4));
+        try testing.expectEqualStrings("", screen.row(5));
+        try testing.expectEqualStrings("period        spent  requests  tokens", screen.row(6));
+    }
+    // Every width keeps each row inside the terminal (`draw` checks it). The
+    // columns shrink to their text before the reset time drops.
+    for (test_widths) |width| {
+        var screen = try draw(p, width, 40);
+        defer screen.deinit();
+        try testing.expectEqual(width >= 48, std.mem.find(u8, screen.row(3), "25% used  resets in 2h 10m") != null or
+            std.mem.find(u8, screen.row(3), "25% used               resets in 2h 10m") != null);
+        try testing.expectEqual(width >= 56, std.mem.find(u8, screen.row(3), "25% used               resets in 2h 10m") != null);
+    }
+
+    const cases = [_]struct { pass: ?usage.token_pass.Usage, rows: []const []const u8 }{
+        // Used up: the Plus line, which links the Token Pass tab.
+        .{ .pass = .{ .granted = "5", .remaining = "3", .resets_at = "2026-11-01T00:00:00.000Z", .window = .{ .limit = "1", .used = "1.2", .resets_at = "2026-10-11T09:03:00.000Z" } }, .rows = &.{
+            "Token Pass",
+            "5-hour limit     100% used              resets in 47m",
+            "Monthly credit   $3.00 left of $5       resets nov 1",
+            "Token Pass Plus has no 5-hour limit: Token Pass tab",
+            "",
+        } },
+        // Not opened yet.
+        .{ .pass = .{ .granted = "5", .remaining = "4", .resets_at = "2026-11-01T00:00:00.000Z", .window = .{ .limit = "1", .used = "0" } }, .rows = &.{
+            "Token Pass",
+            "5-hour limit     0% used                starts with your next request",
+            "Monthly credit   $4.00 left of $5       resets nov 1",
+            "",
+        } },
+        // Token Pass Plus and the $30 plan: no window.
+        .{ .pass = .{ .granted = "20", .remaining = "18", .resets_at = "2026-11-01T00:00:00.000Z" }, .rows = &.{
+            "Token Pass",
+            "Monthly credit   $18.00 left of $20     resets nov 1",
+            "",
+        } },
+        // The month is used up: the window hides.
+        .{ .pass = .{ .granted = "5", .remaining = "0", .resets_at = "2026-11-01T00:00:00.000Z", .window = window }, .rows = &.{
+            "Token Pass",
+            "Monthly credit   used up                resets nov 1",
+            "",
+        } },
+        // Unknown values.
+        .{ .pass = .{ .window = .{ .limit = "0", .used = "0.5" } }, .rows = &.{
+            "Token Pass",
+            "5-hour limit     - used                 reset time unknown",
+            "Monthly credit   - left                 reset time unknown",
+            "",
+        } },
+        // No Token Pass: no block.
+        .{ .pass = null, .rows = &.{"period        spent  requests  tokens"} },
+    };
+    for (cases) |case| {
+        snapshot.token_pass = .{ .at_ms = test_now, .usage = case.pass };
+        var screen = try draw(p, 80, 40);
+        defer screen.deinit();
+        for (case.rows, 2..) |want, at| try testing.expectEqualStrings(want, screen.row(at));
+    }
+
+    // The first answer is still out while the tables show what is cached.
+    snapshot.token_pass = null;
+    snapshot.status = .fetching;
+    {
+        var screen = try draw(p, 80, 40);
+        defer screen.deinit();
+        try testing.expectEqualStrings("Token Pass       fetching", screen.row(2));
+        try testing.expectEqualStrings("period        spent  requests  tokens", screen.row(4));
+    }
+    // Never on a provider's plan.
+    snapshot.scope = .codex;
+    snapshot.token_pass = .{ .at_ms = test_now, .usage = base };
+    snapshot.status = .ready;
+    var none: [max_token_pass_lines]Line = undefined;
+    try testing.expectEqual(@as(usize, 0), tokenPassLines(p, &none).len);
+}
+
+test "a team that cannot read usage reports sees its Token Pass above the message" {
+    var snapshot = try testSnapshot(.{ .failed = .not_available }, false, &.{});
+    defer snapshot.deinit();
+    snapshot.scope = .api_key;
+    for (&snapshot.views) |*v| {
+        v.fetched_at_ms = null;
+        v.today_current = false;
+        v.finished_current = false;
+    }
+    snapshot.token_pass = .{ .at_ms = test_now, .usage = .{ .granted = "5", .remaining = "3.75", .resets_at = "2026-11-01T00:00:00.000Z" } };
+    const p: Projection = .{ .active = true, .snapshot = &snapshot };
+    try testing.expect(messageOnly(p));
+    var screen = try draw(p, 80, 40);
+    defer screen.deinit();
+    try testing.expectEqual(@as(usize, 6), screen.count);
+    try testing.expect(std.mem.find(u8, screen.row(0), "usage reports aren't available for this team") != null);
+    try testing.expectEqualStrings("Token Pass", screen.row(2));
+    try testing.expectEqualStrings("Monthly credit   $3.75 left of $5       resets nov 1", screen.row(3));
+    try testing.expectEqualStrings("(press ctrl+r to retry)", std.mem.trim(u8, screen.row(5), " "));
 }
 
 test "the detail screen shows one model across today, 7d and month" {
