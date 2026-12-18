@@ -173,7 +173,7 @@ pub const Settings = struct {
     }
 };
 
-pub const ProjectMcpChoiceLoad = struct {
+const ProjectMcpChoiceLoad = struct {
     choices: project_config.ProjectMcpChoices = .{},
     diagnostics: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty,
 
@@ -237,7 +237,7 @@ pub const ConfigSources = struct {
 
 /// How the loader used one settings layer in a run, as it decided while
 /// merging (`mergeDetailedSettingsLayer`).
-pub const LayerUse = enum {
+const LayerUse = enum {
     /// Not merged: absent, unreadable, or refused with nothing salvaged.
     none,
     /// Merged whole.
@@ -285,7 +285,7 @@ pub const LayerUses = struct {
     }
 };
 
-pub const ProviderModelSources = struct {
+const ProviderModelSources = struct {
     const Entry = struct { provider: model_provider.NameKey, source: ConfigSource };
     entries: [model_preferences.max_preferences]?Entry = @splat(null),
 
@@ -1492,7 +1492,7 @@ const ParsedAdditionalDirectories = struct {
 };
 
 /// A boolean `FX_*` override.
-pub const EnvBool = union(enum) {
+const EnvBool = union(enum) {
     /// Absent or blank.
     unset,
     value: bool,
@@ -1553,7 +1553,7 @@ pub fn resolveAutoCompactPercent(configured: ?u8) u8 {
     };
 }
 
-pub const ReviewModelEnv = union(enum) {
+const ReviewModelEnv = union(enum) {
     /// Absent or blank.
     unset,
     /// Borrows process environment storage.
@@ -1968,7 +1968,7 @@ pub fn parsePermissionMode(raw: []const u8) ?types.PermissionMode {
     return types.PermissionMode.parse(raw);
 }
 
-pub const PermissionModeEnv = union(enum) {
+const PermissionModeEnv = union(enum) {
     /// Absent or blank.
     unset,
     mode: types.PermissionMode,

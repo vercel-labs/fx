@@ -65,7 +65,7 @@ pub fn markdownStyles() transcript_blocks.Styles {
 
 /// Declared, not inferred: the transcript renderer calls `compose`, and the
 /// Markdown renderer it calls renders transcript entries in turn.
-pub const ComposeError = error{ OutOfMemory, WriteFailed };
+const ComposeError = error{ OutOfMemory, WriteFailed };
 
 /// The rows of `answers` at `cols`. The answer pairs are borrowed. The caller
 /// owns the result.

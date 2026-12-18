@@ -33,7 +33,7 @@ pub const AuthMode = enum {
     host_managed,
 };
 
-pub const AuthModeError = error{InvalidAuthMode};
+const AuthModeError = error{InvalidAuthMode};
 
 pub fn parseAuthMode(value: ?[]const u8) AuthModeError!AuthMode {
     const raw = value orelse return .local;
@@ -42,7 +42,7 @@ pub fn parseAuthMode(value: ?[]const u8) AuthModeError!AuthMode {
     return error.InvalidAuthMode;
 }
 
-pub const CatalogPublicOnly = union(enum) {
+const CatalogPublicOnly = union(enum) {
     no_credential,
     fx_login_team_required,
     fx_login_refresh_required,
@@ -67,7 +67,7 @@ pub const CatalogPublicOnly = union(enum) {
 
 pub const CatalogPublicOnlyReason = std.meta.Tag(CatalogPublicOnly);
 
-pub const CatalogAuthenticatedSource = enum {
+const CatalogAuthenticatedSource = enum {
     vercel_oidc_token,
     ai_gateway_api_key,
     fx_login,
@@ -289,7 +289,7 @@ pub fn storedKeyBackendLabel() []const u8 {
     return storedKeyBackendLabelFor(native_keychain.mayUseKeychain());
 }
 
-pub fn storedKeyBackendLabelFor(uses_keychain: bool) []const u8 {
+fn storedKeyBackendLabelFor(uses_keychain: bool) []const u8 {
     return if (uses_keychain) keychain_backend_label else profile_file_backend_label;
 }
 
@@ -358,7 +358,7 @@ pub fn missingGoogleCredentialMessage(alloc: std.mem.Allocator) []const u8 {
     return missing_google_credential_message;
 }
 
-pub const missing_google_interactive_message = "Google authentication is unavailable.";
+const missing_google_interactive_message = "Google authentication is unavailable.";
 
 /// The TUI's text for a Google model with no usable credential, as
 /// `missingGoogleCredentialMessage` decides it.
@@ -944,7 +944,7 @@ test "a saved credential may exist unless each source the read tries is missing"
 }
 
 /// Shared admission for reading a saved OAuth credential.
-pub fn requireSourceStorage(source: Source) error{CredentialStorageUnavailable}!void {
+fn requireSourceStorage(source: Source) error{CredentialStorageUnavailable}!void {
     if (!sourceRefreshable(source)) return;
     if (sourcePresence(host.unavailable_secret_store, source) == .unavailable) {
         debug_trace.logf("auth", "credential storage unavailable source={t}", .{source});

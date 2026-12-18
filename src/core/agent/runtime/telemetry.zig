@@ -42,7 +42,7 @@ const ActiveTokenRequest = struct {
     }
 };
 
-pub const GatewayFailureDiagnostics = struct {
+const GatewayFailureDiagnostics = struct {
     schema: []const u8 = "",
     request_shape: []const u8 = "",
     /// The provider's own reason behind `terminal_stop_reason`.
@@ -229,7 +229,7 @@ pub const TurnSummaryAccumulator = struct {
     }
 };
 
-pub const StepLimitTrace = struct {
+const StepLimitTrace = struct {
     ctx: TraceContext,
     step_index: usize,
     step_limit: usize,

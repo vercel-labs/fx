@@ -1287,7 +1287,7 @@ pub fn setEnvironMap(m: *const std.process.Environ.Map) void {
     global_libc_environ = false;
 }
 
-pub fn setEnvironBlock(block: std.process.Environ.Block) void {
+fn setEnvironBlock(block: std.process.Environ.Block) void {
     global_environ = null;
     global_environ_block = block;
     global_raw_environ = null;
@@ -1533,7 +1533,7 @@ pub fn readFileToEndWithReaderErr(
     return content.toOwnedSlice(alloc);
 }
 
-pub fn readFileToEndZ(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: usize) ![:0]u8 {
+fn readFileToEndZ(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: usize) ![:0]u8 {
     const data = try readFileToEnd(alloc, file, max_bytes);
     errdefer alloc.free(data);
     const result = try alloc.realloc(data, data.len + 1);

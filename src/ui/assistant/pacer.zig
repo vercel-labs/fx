@@ -11,7 +11,7 @@ const io_mod = @import("../../core/shared/io.zig");
 const HistoryTurn = types.HistoryTurn;
 const FinishedPrompt = types.FinishedPrompt;
 
-pub const EmitFn = *const fn (*anyopaque, []const u8) anyerror!void;
+const EmitFn = *const fn (*anyopaque, []const u8) anyerror!void;
 pub const FinishResult = union(enum) {
     committed,
     presentation_failed: anyerror,
@@ -39,7 +39,7 @@ pub const DeferredPresentation = struct {
     }
 };
 
-pub const FinishFn = *const fn (*anyopaque, DeferredPresentation) anyerror!FinishResult;
+const FinishFn = *const fn (*anyopaque, DeferredPresentation) anyerror!FinishResult;
 
 pub const TickCallbacks = struct {
     emit_ctx: *anyopaque,

@@ -189,7 +189,7 @@ pub const ScreenColors = struct {
 /// screen proof (`src/ui/transcript/screen_proof.zig`).
 pub const FrameCut = enum { before_document_append, document_clear, document_append, after_document_append, paint };
 
-pub const TerminalMovementSegment = struct {
+const TerminalMovementSegment = struct {
     start: usize = 0,
     end: usize = 0,
     /// A document append's first document byte. The bytes before it move the
@@ -215,7 +215,7 @@ pub const TerminalMovementSegment = struct {
 
 /// Wire bytes `start..end`: the first `rows` row advances of a reset replay
 /// document that ends at `document_end` (`frame_scroll_plan.DocumentSkip`).
-pub const WireSkip = struct {
+const WireSkip = struct {
     start: usize,
     end: usize,
     document_end: usize,
@@ -286,7 +286,7 @@ fn canSkipDocumentRows(grid: vt_emulator.Grid) bool {
         grid.scroll_top == 1 and grid.scroll_bottom == grid.rows;
 }
 
-pub const TerminalMovementSegments = struct {
+const TerminalMovementSegments = struct {
     terminal_transition: TerminalMovementSegment = .{},
     document_append: TerminalMovementSegment = .{},
     alignment_scroll: TerminalMovementSegment = .{},

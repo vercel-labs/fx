@@ -101,7 +101,7 @@ pub const CredentialInUse = struct {
 /// The credential for a child's route. ACP gives its main agent's rule
 /// (`server.prepareChildCredentialForRoute`), so a libfx child sends the host
 /// marker on a route its host manages and the host's key on Gateway.
-pub const RouteCredential = struct {
+const RouteCredential = struct {
     context: *anyopaque,
     /// `copy` is the parent's credential as the child holds it, the one it
     /// sends unless its route needs another; null keeps it. A value is the

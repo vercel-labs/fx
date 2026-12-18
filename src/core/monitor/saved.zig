@@ -14,7 +14,7 @@ const schedule = @import("schedule.zig");
 const Allocator = std.mem.Allocator;
 
 const folder_name = "monitors";
-pub const current_schema_version: u32 = 2;
+const current_schema_version: u32 = 2;
 /// Hard cap for one session's monitor snapshot (2 MiB): fits all 16 max-valid
 /// entries even under worst-case 6x JSON control-character escaping across
 /// 4 KiB command/prompt, 32 KiB `start_args_json`, 1 KiB `until`, and 4 KiB
@@ -157,7 +157,7 @@ pub const Loaded = struct {
 
 /// Result of loading a session's monitor record. Distinguishes missing files
 /// from damaged, oversized, wrong-session, and newer-version files (R3.5).
-pub const LoadStatus = union(enum) {
+const LoadStatus = union(enum) {
     missing,
     loaded: Loaded,
     unreadable: anyerror,
@@ -181,7 +181,7 @@ pub const PauseKind = enum {
 /// Pure pre-admission recovery plan for one saved entry (R1.5: no I/O, no
 /// clock, no allocation). Legacy records always route to the agent; v2
 /// snapshots never invoke the agent.
-pub const PreAdmissionPlan = union(enum) {
+const PreAdmissionPlan = union(enum) {
     route_to_agent,
     needs_admission,
     keep_paused: PauseKind,
@@ -198,7 +198,7 @@ pub const AdmissionVerdict = enum {
 };
 
 /// Pure post-admission recovery action for one v2 monitor entry (R1.5).
-pub const PostAdmissionPlan = union(enum) {
+const PostAdmissionPlan = union(enum) {
     restore_active,
     keep_paused: PauseKind,
 };
@@ -321,7 +321,7 @@ fn writeStartArgs(json: *std.json.Stringify, entry: Entry) std.Io.Writer.Error!v
 
 /// Formats a 64-bit hash as a 16-character lowercase hex string so JSON
 /// round-trips without `i64` overflow or JS float precision loss.
-pub fn formatHexU64(buf: *[16]u8, value: u64) []const u8 {
+fn formatHexU64(buf: *[16]u8, value: u64) []const u8 {
     const digits = "0123456789abcdef";
     var v = value;
     var i: usize = 16;
@@ -333,7 +333,7 @@ pub fn formatHexU64(buf: *[16]u8, value: u64) []const u8 {
     return buf[0..16];
 }
 
-pub fn parseHexU64(raw: []const u8) ?u64 {
+fn parseHexU64(raw: []const u8) ?u64 {
     if (raw.len != 16) return null;
     for (raw) |byte| {
         if (!std.ascii.isHex(byte)) return null;
@@ -344,7 +344,7 @@ pub fn parseHexU64(raw: []const u8) ?u64 {
 /// Verifies that `args_json` is a reminder start call matching `entry`'s
 /// cadence and prompt (with no command), so tampered snapshot data cannot
 /// evade a saved-session permission rule (R4.2, R4.4).
-pub fn startArgsMatchesReminder(alloc: Allocator, args_json: []const u8, entry: Entry) bool {
+fn startArgsMatchesReminder(alloc: Allocator, args_json: []const u8, entry: Entry) bool {
     const expected_every = entry.every orelse return false;
     const expected_prompt = entry.prompt orelse return false;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{}) catch return false;
@@ -377,7 +377,7 @@ fn isNullPlaceholderText(raw: []const u8) bool {
         std.ascii.eqlIgnoreCase(trimmed, "undefined");
 }
 
-pub fn isValidSessionId(session_id: []const u8) bool {
+fn isValidSessionId(session_id: []const u8) bool {
     if (session_id.len == 0 or session_id.len > max_session_id_bytes) return false;
     for (session_id) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return false;
@@ -625,7 +625,7 @@ fn writeEntry(json: *std.json.Stringify, entry: Entry, is_v2: bool) std.Io.Write
 /// given, a v2 snapshot whose `session_id` differs returns `.session_mismatch`.
 /// V2 snapshots are validated strictly with no silent truncation; older
 /// unversioned records stay readable as `.legacy` (R3.5).
-pub fn decodeStatus(alloc: Allocator, bytes: []const u8, expected_session_id: ?[]const u8) LoadStatus {
+fn decodeStatus(alloc: Allocator, bytes: []const u8, expected_session_id: ?[]const u8) LoadStatus {
     var loaded: Loaded = .{ .arena = .init(alloc), .entries = &.{} };
     var unsupported_version: i64 = 0;
     decodeInto(&loaded, bytes, expected_session_id, &unsupported_version) catch |err| {

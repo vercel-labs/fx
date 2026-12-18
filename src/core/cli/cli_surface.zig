@@ -150,7 +150,7 @@ const ResumeInvocation = struct {
 const resume_id_alias_prefix = "--resume-";
 pub const upgrade_relaunch_arg = "--upgrade-relaunch";
 
-pub const UpgradeRelaunch = struct {
+const UpgradeRelaunch = struct {
     previous_revision: ?[]u8 = null,
 
     pub fn deinit(self: *UpgradeRelaunch, alloc: Allocator) void {
@@ -1082,7 +1082,7 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
     return .{ .unknown = command };
 }
 
-pub const NonInteractiveLaunch = struct {
+const NonInteractiveLaunch = struct {
     global_args: GlobalLaunchArgs,
     effective_args: []const [:0]const u8,
     command: Command,
@@ -1093,7 +1093,7 @@ pub const NonInteractiveLaunch = struct {
     }
 };
 
-pub const InteractiveLaunchParseResult = union(enum) {
+const InteractiveLaunchParseResult = union(enum) {
     interactive: InteractiveLaunch,
     noninteractive: NonInteractiveLaunch,
 };

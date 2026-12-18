@@ -22,7 +22,7 @@ pub const max_record_bytes = 16 * 1024;
 pub const max_id_bytes = 128;
 pub const max_title_bytes = 1024;
 pub const max_folder_bytes = 4096;
-pub const max_mode_bytes = 32;
+const max_mode_bytes = 32;
 /// The longest host name a record holds, as POSIX's HOST_NAME_MAX.
 pub const max_host_bytes = 255;
 

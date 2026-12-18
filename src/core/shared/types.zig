@@ -187,7 +187,7 @@ test "the session usage record's limits follow the providers and the call record
     try std.testing.expectEqual(model_call_text_max_bytes, session_usage.max_request_id_bytes);
 }
 
-pub const DirectCredentialLease = struct {
+const DirectCredentialLease = struct {
     secret_bytes: []const u8 = "",
     source: ?CredentialSource = null,
     account_id: ?[]const u8 = null,
@@ -1374,7 +1374,7 @@ pub const ToolArgumentIntegrity = enum {
     }
 };
 
-pub const SavedArguments = struct {
+const SavedArguments = struct {
     arguments_json: []const u8,
     argument_integrity: ToolArgumentIntegrity,
 };
@@ -2240,7 +2240,7 @@ fn validCallRecordText(text: []const u8, max_bytes: usize) bool {
 }
 
 /// Caller owns the copy; free it with `freeModelCallRecords`.
-pub fn dupeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallRecord) ![]ModelCallRecord {
+fn dupeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallRecord) ![]ModelCallRecord {
     const copies = try alloc.alloc(ModelCallRecord, records.len);
     var done: usize = 0;
     errdefer {
@@ -2352,7 +2352,7 @@ pub fn freeBridgeCallRecordStrings(alloc: std.mem.Allocator, record: BridgeCallR
 }
 
 /// Caller owns the copy; free it with `freeBridgeCallRecords`.
-pub fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) ![]BridgeCallRecord {
+fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) ![]BridgeCallRecord {
     const copies = try alloc.alloc(BridgeCallRecord, records.len);
     var done: usize = 0;
     errdefer {
@@ -2366,7 +2366,7 @@ pub fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCa
     return copies;
 }
 
-pub fn freeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) void {
+fn freeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) void {
     for (records) |record| freeBridgeCallRecordStrings(alloc, record);
     alloc.free(records);
 }
@@ -4556,7 +4556,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
     };
 }
 
-pub fn dupeCancelledCommandPresentation(
+fn dupeCancelledCommandPresentation(
     alloc: std.mem.Allocator,
     presentation: CancelledCommandPresentation,
 ) !CancelledCommandPresentation {
@@ -4582,7 +4582,7 @@ pub fn freeCancelledCommandPresentation(
     if (presentation.command_artifact_handle) |handle| alloc.free(@constCast(handle));
 }
 
-pub fn dupeCancelledWaitPresentation(
+fn dupeCancelledWaitPresentation(
     alloc: std.mem.Allocator,
     presentation: CancelledWaitPresentation,
 ) !CancelledWaitPresentation {
@@ -4613,7 +4613,7 @@ pub fn dupeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) !F
     };
 }
 
-pub fn dupeCompletedToolNames(alloc: std.mem.Allocator, items: []const []u8) ![][]u8 {
+fn dupeCompletedToolNames(alloc: std.mem.Allocator, items: []const []u8) ![][]u8 {
     if (items.len == 0) return &.{};
 
     const copy = try alloc.alloc([]u8, items.len);
@@ -4761,7 +4761,7 @@ pub fn freePersistedContextNote(alloc: std.mem.Allocator, note: PersistedContext
     freeNoteSources(alloc, note.sources);
 }
 
-pub fn dupePersistedSteering(
+fn dupePersistedSteering(
     alloc: std.mem.Allocator,
     steering: []const PersistedSteering,
 ) ![]PersistedSteering {
@@ -5105,7 +5105,7 @@ pub fn freeCommandOutputReplay(
     }
 }
 
-pub fn dupePermissionFeedback(
+fn dupePermissionFeedback(
     alloc: std.mem.Allocator,
     feedback: []const []const u8,
 ) ![][]u8 {
@@ -5630,7 +5630,7 @@ pub fn freePermissionGrantSlice(alloc: std.mem.Allocator, grants: []PermissionGr
     alloc.free(grants);
 }
 
-pub fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const PermissionRule) ![]PermissionRule {
+fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const PermissionRule) ![]PermissionRule {
     if (rules.len == 0) return &.{};
 
     const copy = try alloc.alloc(PermissionRule, rules.len);
@@ -5661,7 +5661,7 @@ pub fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const Permissi
     return copy;
 }
 
-pub fn freePermissionRuleSlice(alloc: std.mem.Allocator, rules: []PermissionRule) void {
+fn freePermissionRuleSlice(alloc: std.mem.Allocator, rules: []PermissionRule) void {
     if (rules.len == 0) return;
     for (rules) |rule| {
         alloc.free(rule.permission);

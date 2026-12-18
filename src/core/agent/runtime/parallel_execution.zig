@@ -134,7 +134,7 @@ fn parallelHostPrefixLen(registry: tool_dispatch.Registry, calls: []const ToolCa
     return len;
 }
 
-pub const GroupKind = enum { none, read_only, subagent, host };
+const GroupKind = enum { none, read_only, subagent, host };
 
 pub const LeadingGroup = struct {
     kind: GroupKind = .none,
@@ -155,7 +155,7 @@ pub fn leadingParallelGroup(
     return .{};
 }
 
-pub const ParallelToolResult = struct {
+const ParallelToolResult = struct {
     call_id: []const u8,
     tool_name: []const u8,
     execution: ToolExecutionResult,
@@ -204,7 +204,7 @@ pub const ParallelAttemptObserver = struct {
     notify: ParallelAttemptObserverFn,
 };
 
-pub const ParallelRunOptions = struct {
+const ParallelRunOptions = struct {
     exec_ctx: *anyopaque,
     execute: ParallelExecuteFn,
     format_ctx: *anyopaque,

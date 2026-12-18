@@ -264,7 +264,7 @@ pub fn expectReplyablePromptTail(alloc: Allocator, payload: []const u8, allow_co
 /// Admits `text` into `worker` the way the terminal admits a prompt typed
 /// while a turn runs; `image` attaches a screenshot, so the prompt cannot
 /// join the turn. The worker owns the prompt once it takes it.
-pub fn admitTypedPrompt(alloc: Allocator, worker: *worker_runtime.WorkerRuntime, text: []const u8, image: bool) !void {
+fn admitTypedPrompt(alloc: Allocator, worker: *worker_runtime.WorkerRuntime, text: []const u8, image: bool) !void {
     const prompt_text = try alloc.dupe(u8, text);
     errdefer alloc.free(prompt_text);
     const model = try alloc.dupe(u8, "provider/model");
@@ -579,7 +579,7 @@ pub const ExecuteDelegate = struct {
     set_agent_stream_provider: ?*const fn (*anyopaque, agent_stream_provider.Provider) void = null,
 };
 
-pub const PermissionRequestOverride = struct {
+const PermissionRequestOverride = struct {
     context: *anyopaque,
     request_fn: *const fn (
         *anyopaque,

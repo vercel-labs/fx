@@ -7,7 +7,7 @@ pub const ToolLifecyclePhase = enum {
     terminal,
 };
 
-pub const CancellationPresentation = enum {
+const CancellationPresentation = enum {
     none,
     pending,
     tool_status,
@@ -161,7 +161,7 @@ pub const FallbackRecord = struct {
     was_provisional: bool,
 };
 
-pub const StartAdmission = union(enum) {
+const StartAdmission = union(enum) {
     accepted,
     invalid_identity,
     finalized: u64,

@@ -49,7 +49,7 @@ pub const StepBatchState = struct {
     }
 };
 
-pub const ToolResultAccounting = struct {
+const ToolResultAccounting = struct {
     increment_total: bool = true,
     increment_error: bool = false,
     record_completion: bool = false,

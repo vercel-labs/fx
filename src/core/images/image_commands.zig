@@ -20,7 +20,7 @@ const status_note = @import("../output/status_note.zig");
 const InsertImageResult = enum { inserted, rejected, input_full };
 const ImageSourceLifetime = enum { retained, temporary };
 
-pub const no_clipboard_image_notice = "no image found on clipboard";
+const no_clipboard_image_notice = "no image found on clipboard";
 pub const terminal_clipboard_busy_notice = "terminal clipboard is busy; paste again";
 pub const terminal_clipboard_denied_notice = "clipboard access denied; allow it in the terminal and paste again";
 
@@ -29,7 +29,7 @@ pub const terminal_clipboard_denied_notice = "clipboard access denied; allow it 
 /// once. `handled` means the terminal answers later, fx's own read started
 /// off the input loop (it pastes the text itself when it finds no image), or
 /// a notice said why neither could start.
-pub const ClipboardImageResult = enum { handled, no_image };
+const ClipboardImageResult = enum { handled, no_image };
 
 fn writeInputFullNotice(app: anytype) !void {
     try status_note.showOn(app, .{

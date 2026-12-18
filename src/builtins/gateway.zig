@@ -54,7 +54,7 @@ pub const default_chat_url = "https://ai-gateway.vercel.sh/v4/ai/language-model"
 pub const models_path = "/coding-agent/v1/models";
 const credits_path = "/coding-agent/v1/credits";
 pub const retry_count: usize = 3;
-pub const chat_url_env = "FX_GATEWAY_CHAT_URL";
+const chat_url_env = "FX_GATEWAY_CHAT_URL";
 pub const default_model_catalog_base_url = gateway_endpoint.public_origin;
 const e2e_gateway_models_url_env = "FX_TEST_GATEWAY_MODELS_URL";
 const oauth_request_timeout_ms = oauth_transport.default_request_timeout_ms;
@@ -1606,7 +1606,7 @@ test "API key validator preserves Gateway status mapping" {
     try std.testing.expectEqual(api_key_validator_contract.Result{ .unavailable = null }, apiKeyValidationForStatus(.internal_server_error));
 }
 
-pub fn preferredWebSearchBackendsOverride(raw: ?[]const u8) !?[]const web_search_contract.SearchBackendId {
+fn preferredWebSearchBackendsOverride(raw: ?[]const u8) !?[]const web_search_contract.SearchBackendId {
     const value = raw orelse return null;
     if (value.len == 0) return null;
     if (std.mem.eql(u8, value, "ai_gateway_exa_search")) return &exa_search_backend;
@@ -1716,7 +1716,7 @@ pub const StreamFn = *const fn (
 
 var default_stream_ctx: u8 = 0;
 
-pub const GatewayWorkerConfig = struct {
+const GatewayWorkerConfig = struct {
     api_key: ?[]const u8,
     credential_source: ?shared_types.CredentialSource = null,
     team: ?[]const u8 = null,
@@ -1727,7 +1727,7 @@ pub const GatewayWorkerConfig = struct {
     stream_fn: StreamFn = streamGatewayWorker,
 };
 
-pub const ProviderToolInput = struct {
+const ProviderToolInput = struct {
     backend: web_search_contract.SearchBackendId,
     allowed_domains: ?[]const []const u8 = null,
     blocked_domains: ?[]const []const u8 = null,
@@ -1736,7 +1736,7 @@ pub const ProviderToolInput = struct {
     max_output_chars: usize,
 };
 
-pub fn executeGatewayWorker(
+fn executeGatewayWorker(
     alloc: Allocator,
     config: GatewayWorkerConfig,
     request: Request,
@@ -3294,7 +3294,7 @@ pub fn fetchModelIds(alloc: std.mem.Allocator, access: credentials.CatalogAccess
     return fetchModelIdsForView(alloc, access, path, null, .full);
 }
 
-pub fn fetchModelIdsCancellable(
+fn fetchModelIdsCancellable(
     alloc: std.mem.Allocator,
     access: credentials.CatalogAccess,
     path: []const u8,

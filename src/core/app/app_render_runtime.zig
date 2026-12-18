@@ -82,7 +82,7 @@ fn set_transcript_assistant_tail_writable(
     );
 }
 
-pub const VisualEpochResetTrigger = enum {
+const VisualEpochResetTrigger = enum {
     native_clear_probe,
     ctrl_l,
 };

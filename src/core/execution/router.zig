@@ -11,7 +11,7 @@ const launch = @import("../runner/runner.zig");
 
 pub const RouteKind = local_executor.RouteKind;
 pub const PreparedCommandRoute = local_executor.PreparedCommand;
-pub const RoutedCommandResult = local_executor.CommandResult;
+const RoutedCommandResult = local_executor.CommandResult;
 
 /// Upper bound for raw callback bytes that can still be represented by the
 /// route's ordinary foreground result. Above this bound the route either
@@ -149,7 +149,7 @@ pub fn executePreparedRoute(
     return local_executor.executePreparedCommand(cfg, alloc, route);
 }
 
-pub fn executePlannedCommand(
+fn executePlannedCommand(
     cfg: command_runner.Config,
     alloc: std.mem.Allocator,
     command_ctx: command_admission.CommandContext,

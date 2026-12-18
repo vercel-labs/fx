@@ -30,7 +30,7 @@ const Allocator = std.mem.Allocator;
 fn profileDisplay() []const u8 {
     return profile_paths.displayText("~/.fx/settings.json");
 }
-pub const project_display = ".fx.json";
+const project_display = ".fx.json";
 
 pub const Action = enum { list, get, set, unset, schema };
 
@@ -745,7 +745,7 @@ const files_only_keys = [_][]const u8{
 /// The value a run uses for `key`, read from a state that
 /// `startup_state.resolveSettings` filled; `provider` is the provider the run
 /// selects. Strings borrow from `state`, and `arena` holds anything built here.
-pub fn effectiveValue(
+fn effectiveValue(
     arena: Allocator,
     state: *const startup_state.StartupState,
     provider: model_provider.ProviderId,

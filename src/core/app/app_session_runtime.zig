@@ -423,13 +423,13 @@ fn writeUpgradeNoticeBody(writer: *std.Io.Writer, upgrade: UpgradeNotice) !void 
     }
 }
 
-pub const ResumeHandoffState = struct {
+const ResumeHandoffState = struct {
     intent: ResumeHandoffIntent,
     has_writable_session: bool,
     is_pristine: bool,
 };
 
-pub fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
+fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
     return state.intent != .none and
         state.has_writable_session and
         (!state.is_pristine or state.intent == .upgrade_requested);

@@ -118,7 +118,7 @@ pub const Config = struct {
 };
 
 /// A host's door to abort its open model request (`Config.host_fetch_abort`).
-pub const HostFetchAbort = struct {
+const HostFetchAbort = struct {
     context: *anyopaque,
     abort_fn: *const fn (context: *anyopaque) void,
 
@@ -135,7 +135,7 @@ fn kernelSwitch(comptime value: bool) KernelSwitch {
     return if (builtin.is_test) value else {};
 }
 
-pub const RunFn = *const fn (?*anyopaque, Allocator, Config) anyerror!void;
+const RunFn = *const fn (?*anyopaque, Allocator, Config) anyerror!void;
 
 pub const Runner = struct {
     context: ?*anyopaque = null,

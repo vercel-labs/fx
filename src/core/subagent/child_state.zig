@@ -1070,7 +1070,7 @@ fn stringifyOmittingNulls(arena: Allocator, value: anytype) Allocator.Error![]co
 }
 
 /// The longest purpose a child keeps, its ellipsis included.
-pub const purpose_max_bytes: usize = 100;
+const purpose_max_bytes: usize = 100;
 const purpose_ellipsis = "…";
 
 const PurposeCut = struct {
@@ -1290,7 +1290,7 @@ pub fn finishOwesFlag(data: ?[]const u8) ?bool {
 /// a v1 session (`v1ImportLines`), which writes data only for a failure,
 /// leave it out there; the import's spawns name no report rule, so its
 /// finishes owe nothing.
-pub const FinishOwed = struct {
+const FinishOwed = struct {
     owed: bool,
     end: EndFacts,
 };
@@ -1449,7 +1449,7 @@ fn endFactsOf(by: ?[]const u8, cause: ?[]const u8) EndFacts {
 
 /// Pure: who started the work a `child_finished` line's `data` ends, and
 /// why it was cancelled, or that the user closed a completed work.
-pub fn finishEndFacts(data: ?[]const u8) EndFacts {
+fn finishEndFacts(data: ?[]const u8) EndFacts {
     const bytes = data orelse return .{};
     var buf: ChildDataBuffer = undefined;
     const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null, unrun: ?usize = null };
@@ -2511,7 +2511,7 @@ pub const Unread = struct {
     }
 };
 
-pub fn freeUnread(alloc: Allocator, unread: []const Unread) void {
+fn freeUnread(alloc: Allocator, unread: []const Unread) void {
     for (unread) |child| child.deinit(alloc);
     alloc.free(unread);
 }

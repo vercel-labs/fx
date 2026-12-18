@@ -559,7 +559,7 @@ fn isKeycapBase(byte: u8) bool {
 
 /// The most bytes `displayUnitAt` reads for one unit: the longest RGI emoji
 /// sequence, at four bytes a codepoint.
-pub const max_unit_bytes: usize = unicode_data.max_rgi_sequence_codepoints * 4;
+const max_unit_bytes: usize = unicode_data.max_rgi_sequence_codepoints * 4;
 
 /// The end of the units of `text` that no text after it can change. A text
 /// handed over in pieces is measured in pieces: when the next piece starts
@@ -795,7 +795,7 @@ pub fn isEscapeFinal(byte: u8) bool {
     return byte >= 0x30 and byte <= 0x7e;
 }
 
-pub noinline fn previousRuneStart(text: []const u8, end: usize) usize {
+noinline fn previousRuneStart(text: []const u8, end: usize) usize {
     if (end == 0) return 0;
     var i = end - 1;
     while (i > 0 and (text[i] & 0b1100_0000) == 0b1000_0000) : (i -= 1) {}

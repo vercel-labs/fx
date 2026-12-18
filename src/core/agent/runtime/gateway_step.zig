@@ -744,7 +744,7 @@ fn clampTokenCount(value: ?u64) ?u32 {
 
 pub const VisionToolMode = agent_stream_provider.VisionMode;
 
-pub const ToolImageProjection = struct {
+const ToolImageProjection = struct {
     messages: []const types.ChatMessage,
     /// True when at least one stored tool image was withheld from the request.
     stripped: bool,

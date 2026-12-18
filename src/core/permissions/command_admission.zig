@@ -196,7 +196,7 @@ pub const PermissionRequirement = enum {
     approval_required,
 };
 
-pub const DefaultApproval = union(enum) {
+const DefaultApproval = union(enum) {
     direct_only: AdmissionFingerprint,
     approval_required: command_effect.ApprovalReason,
 };

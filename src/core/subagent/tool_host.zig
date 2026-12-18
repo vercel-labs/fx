@@ -278,7 +278,7 @@ pub const Defaults = struct {
     conversation_language: session.ConversationLanguage,
 };
 
-pub const ChildRunner = struct {
+const ChildRunner = struct {
     context: ?*anyopaque = null,
     /// Where the host runs each child turn on a child agent of its own:
     /// binds the run's turn to that agent's worker before it starts.
@@ -448,7 +448,7 @@ pub const ApprovalCheck = struct {
 /// Checks an unanswered subagent approval request against the host's
 /// permission path (`agent` is the child's name or id for the card).
 /// Null means allowed; otherwise the denial reason, owned by `arena`.
-pub const UnansweredApprovalCheck = struct {
+const UnansweredApprovalCheck = struct {
     context: *anyopaque,
     check_fn: *const fn (*anyopaque, Allocator, []const u8, types.ToolCall) anyerror!?[]const u8,
 };
@@ -497,7 +497,7 @@ pub const ExecuteOptions = struct {
     model_override_resolver: ?ModelOverrideResolver = null,
 };
 
-pub const ManagedExecutionResult = struct {
+const ManagedExecutionResult = struct {
     pending: bool = false,
     success: bool,
     body: []u8,
@@ -13288,7 +13288,7 @@ fn cloneStrings(
     return result;
 }
 
-pub const ModePolicy = union(enum) {
+const ModePolicy = union(enum) {
     full,
     active: struct {
         registry: mode_registry.Registry,
@@ -13311,7 +13311,7 @@ pub const ModePolicy = union(enum) {
     }
 };
 
-pub const CapabilityPolicy = struct {
+const CapabilityPolicy = struct {
     tool_set: tool_set_contract.ToolSet,
     mode: ModePolicy,
 };
@@ -16222,7 +16222,7 @@ const needs_user_tail = "Only the user can continue it from their view, so tell 
 
 /// The note that tells a parent its subagent waits for the person, for the
 /// fixed `reason` of the kind. It carries no question, field value or URL.
-pub fn waitingNoteText(alloc: Allocator, reason: []const u8, resend: bool) ![]u8 {
+fn waitingNoteText(alloc: Allocator, reason: []const u8, resend: bool) ![]u8 {
     if (resend) {
         return alloc.print("fx: my last request failed and waits for a follow-up ({s}). A message from you sends it again.", .{reason});
     }
@@ -16231,7 +16231,7 @@ pub fn waitingNoteText(alloc: Allocator, reason: []const u8, resend: bool) ![]u8
 
 /// The note for an item that needs the person without a failed request, such
 /// as an MCP server's question. `reason` names the kind only.
-pub fn needsUserNoteText(alloc: Allocator, reason: []const u8) ![]u8 {
+fn needsUserNoteText(alloc: Allocator, reason: []const u8) ![]u8 {
     return alloc.print("fx: I wait for you ({s}). {s}", .{ reason, needs_user_tail });
 }
 

@@ -118,7 +118,7 @@ pub fn finalTitle(alloc: Allocator, action: mcp_tool_words.Action, end: End) All
     };
 }
 
-pub const ToolCallPresentation = struct {
+const ToolCallPresentation = struct {
     title: []const u8,
     meta: acp_types.ToolCallMeta,
 };

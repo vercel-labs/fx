@@ -8,15 +8,15 @@ const terminal_hangup = @import("../../core/shared/terminal_hangup.zig");
 const contracts = @import("../../core/terminal/contracts.zig");
 
 pub const interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?5522h\x1b[?7l";
-pub const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
+const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
 const tmux_interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[?2004h\x1b[?7l";
-pub const bracketed_paste_enable_sequence = "\x1b[?2004h";
+const bracketed_paste_enable_sequence = "\x1b[?2004h";
 pub const paste_events_disable_sequence = "\x1b[?5522l";
 const bracketed_and_paste_events_enable_sequence = "\x1b[?2004h\x1b[?5522h";
 pub const theme_notification_enable_sequence = "\x1b[?2031h";
 pub const theme_notification_disable_sequence = "\x1b[?2031l";
 pub const theme_color_scheme_query = "\x1b[?996n";
-pub const theme_background_query = "\x1b]11;?\x1b\\";
+const theme_background_query = "\x1b]11;?\x1b\\";
 pub const theme_response_fence_query = "\x1b[c";
 pub const theme_background_query_with_fence = theme_background_query ++ theme_response_fence_query;
 /// Returns the terminal's default text color to its own, after a theme set
@@ -65,7 +65,7 @@ pub fn alternateScreenFrameRestoreSequence(mouse_tracking_active: bool) []const 
         alternate_screen_leave_sequence ++ "\x1b[?25l";
 }
 
-pub fn interactiveModeEnableSequence(tmux: ?[]const u8) []const u8 {
+fn interactiveModeEnableSequence(tmux: ?[]const u8) []const u8 {
     return interactiveModeEnableSequenceWithPasteEvents(tmux, true);
 }
 

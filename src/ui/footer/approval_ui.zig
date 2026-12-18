@@ -60,7 +60,7 @@ pub const FileApprovalScreenRowKind = union(enum) {
     hint,
 };
 
-pub const ComposedFileApprovalScreenRow = struct {
+const ComposedFileApprovalScreenRow = struct {
     text: std.ArrayList(u8),
     complete: bool,
 };
@@ -232,7 +232,7 @@ const InlineCommandProjection = struct {
 /// Terminal-safe command text for approval surfaces. LF is retained as a
 /// structural row boundary; every other control and invalid byte follows the
 /// shared terminal-safe encoding policy.
-pub const ProjectedCommandText = struct {
+const ProjectedCommandText = struct {
     bytes: []u8,
 
     pub fn deinit(self: *ProjectedCommandText, alloc: Allocator) void {
@@ -240,7 +240,7 @@ pub const ProjectedCommandText = struct {
     }
 };
 
-pub fn projectCommandText(
+fn projectCommandText(
     alloc: Allocator,
     command: []const u8,
 ) !ProjectedCommandText {
@@ -451,7 +451,7 @@ const file_approval_right_margin: usize = 2;
 const file_approval_choice_prefix_width: usize = 7;
 const file_approval_line_number_min_width: usize = 5;
 
-pub const FileApprovalRowKind = union(enum) {
+const FileApprovalRowKind = union(enum) {
     top_divider,
     header,
     header_preview_spacer,
@@ -479,7 +479,7 @@ const FileApprovalHeaderProjection = struct {
     action_visible: bool = false,
 };
 
-pub const FileApprovalProjection = struct {
+const FileApprovalProjection = struct {
     rows: [max_file_approval_projected_rows]FileApprovalRowKind = undefined,
     row_count: usize = 0,
     header: FileApprovalHeaderProjection,
@@ -2196,7 +2196,7 @@ fn writeApprovalActionLine(
     try writer.print("  {s}", .{target});
 }
 
-pub fn commandTarget(label: []const u8) ?[]const u8 {
+fn commandTarget(label: []const u8) ?[]const u8 {
     if (commandLabelPrefix(label) == null) return null;
     return approvalActionTarget(approvalTarget(label));
 }

@@ -96,7 +96,7 @@ pub fn isWebSearchToolName(tool_name: []const u8) bool {
     return std.mem.eql(u8, tool_name, web_search_permission);
 }
 
-pub fn isWebFetchToolName(tool_name: []const u8) bool {
+fn isWebFetchToolName(tool_name: []const u8) bool {
     return std.mem.eql(u8, tool_name, web_fetch_permission);
 }
 
@@ -562,7 +562,7 @@ pub fn prepareFileMutationTargets(
     return .{ .prepared = prepared };
 }
 
-pub fn evaluatePreparedFileMutationTargets(
+fn evaluatePreparedFileMutationTargets(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,
     kind: file_mutation_contract.Kind,
@@ -1133,7 +1133,7 @@ fn ownedPermissionCallTargets(
     return .{ .items = items };
 }
 
-pub fn resolveFileToolPath(
+fn resolveFileToolPath(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
     tool_name: []const u8,
@@ -1791,7 +1791,7 @@ pub const reminder_grant_prefix = "monitor:reminder:";
 /// Each lives in its own tool-name domain so grants never cross between single
 /// runs, streams, and schedules while all sharing exact-command + shell-epoch
 /// enforcement (`vercel-labs/fx/96`).
-pub fn isCommandGrantPermission(permission: []const u8) bool {
+fn isCommandGrantPermission(permission: []const u8) bool {
     return std.mem.eql(u8, permission, "bash") or
         std.mem.eql(u8, permission, "monitor:stream") or
         std.mem.startsWith(u8, permission, "monitor:scheduled:");
@@ -1800,7 +1800,7 @@ pub fn isCommandGrantPermission(permission: []const u8) bool {
 /// Whether a remembered grant applies in shell approval epoch `shell_epoch`.
 /// Command grants (`bash` and monitor command scopes) depend on the epoch: a
 /// shell refresh retires them. Every other grant applies in any epoch.
-pub fn grantAppliesInShellEpoch(grant: types.PermissionGrant, shell_epoch: u64) bool {
+fn grantAppliesInShellEpoch(grant: types.PermissionGrant, shell_epoch: u64) bool {
     if (!isCommandGrantPermission(permissionNameForTool(grant.tool_name))) return true;
     return grant.shell_epoch == shell_epoch;
 }
@@ -1894,7 +1894,7 @@ pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const 
     return grants.toOwnedSlice(alloc);
 }
 
-pub const FileGrantOfferError = error{
+const FileGrantOfferError = error{
     OutOfMemory,
     UnsupportedFileGrantOffer,
     ScopeProjectionTooLarge,
@@ -2060,7 +2060,7 @@ fn appendOwnedGrant(
     });
 }
 
-pub fn formatPermissionsStatus(
+fn formatPermissionsStatus(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,
     mode: types.PermissionMode,
@@ -2079,7 +2079,7 @@ pub fn formatPermissionsStatus(
 
 /// Reports whether a remembered session grant still applies. A shell refresh
 /// retires the shell command grants made before it.
-pub fn sessionGrantIsLive(grant: types.PermissionGrant) bool {
+fn sessionGrantIsLive(grant: types.PermissionGrant) bool {
     return grantAppliesInShellEpoch(grant, shell_snapshot.processOwner().approvalEpoch());
 }
 
@@ -2114,7 +2114,7 @@ pub fn permissionNameForTool(tool_name: []const u8) []const u8 {
 }
 
 /// Returns the persistent rule pattern for a session grant. Caller owns the returned slice.
-pub fn permissionRulePatternForGrant(alloc: std.mem.Allocator, workspace_root: []const u8, permission_name: []const u8, pattern: []const u8) ![]u8 {
+fn permissionRulePatternForGrant(alloc: std.mem.Allocator, workspace_root: []const u8, permission_name: []const u8, pattern: []const u8) ![]u8 {
     const permission = permissionNameForTool(permission_name);
     if (isWebSearchToolName(permission)) return alloc.dupe(u8, "*");
     if (std.mem.eql(u8, permission, web_fetch_permission)) return canonicalWebFetchDomainPattern(alloc, pattern);

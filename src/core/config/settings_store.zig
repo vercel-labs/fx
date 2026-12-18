@@ -46,7 +46,7 @@ pub const StatuslineItem = enum {
     workspace,
 };
 
-pub const StatuslineItemPatch = struct {
+const StatuslineItemPatch = struct {
     item: StatuslineItem,
     enabled: bool,
 };
@@ -59,7 +59,7 @@ pub const AllowlistResetScope = enum {
     web_fetch_domains,
 };
 
-pub const PermissionPatch = union(enum) {
+const PermissionPatch = union(enum) {
     add: struct {
         category: []const u8,
         pattern: []const u8,
@@ -83,7 +83,7 @@ pub const PermissionMutation = struct {
     patch: PermissionPatch,
 };
 
-pub const WorkspaceDirectoryPatch = union(enum) {
+const WorkspaceDirectoryPatch = union(enum) {
     add: []const u8,
     remove: []const u8,
     clear,
@@ -96,7 +96,7 @@ pub const WorkspaceDirectoryMutation = struct {
     command_line_directories: []const []const u8 = &.{},
 };
 
-pub const ProjectMcpMutation = struct {
+const ProjectMcpMutation = struct {
     workspace_root: []const u8,
     action: project_config.ProjectMcpAction,
 };
@@ -221,7 +221,7 @@ pub const UserSettingsPatch = struct {
     }
 };
 
-pub const ToolPlacementPatch = struct {
+const ToolPlacementPatch = struct {
     /// A built-in tool that can move, `tool_placement.Tool`.
     tool: []const u8,
     /// `toolbox` or `direct`.
@@ -230,7 +230,7 @@ pub const ToolPlacementPatch = struct {
 
 /// Decides whether a whole `shortcuts` object is valid after a change. The
 /// shortcut grammar lives above this module, so the caller passes it in.
-pub const ShortcutCheck = *const fn (object: std.json.Value) bool;
+const ShortcutCheck = *const fn (object: std.json.Value) bool;
 
 pub const ShortcutPatch = struct {
     /// The chord to write, spelled canonically when the store writes it. When
@@ -248,12 +248,12 @@ pub const ShortcutPatch = struct {
     check: ShortcutCheck,
 };
 
-pub const ModelPreferencePatch = struct {
+const ModelPreferencePatch = struct {
     provider: model_provider.ProviderId,
     model: []const u8,
 };
 
-pub const SettingsScope = enum {
+const SettingsScope = enum {
     user,
     local,
 };
@@ -272,7 +272,7 @@ pub const LegacyCleanup = struct {
     }
 };
 
-pub const CommittedSettings = struct {
+const CommittedSettings = struct {
     scope: SettingsScope,
     cleanup: LegacyCleanup = .{},
     permission_rules_removed: usize = 0,
@@ -426,7 +426,7 @@ const SettingsMutation = union(enum) {
 
 /// What a tightening read-only open changed: `~/.fx` or `settings.json` let
 /// group or others write, and the open took that write access away.
-pub const Tightened = struct {
+const Tightened = struct {
     home: bool = false,
     settings: bool = false,
 
@@ -1159,7 +1159,7 @@ fn removeChild(object: *std.json.ObjectMap, parent_key: []const u8, child: []con
 
 /// Longest key under `shortcuts`, in bytes. The shortcut map owns the limit;
 /// this store reads it from there.
-pub const max_shortcut_key_bytes = shortcut_rules.max_key_bytes;
+const max_shortcut_key_bytes = shortcut_rules.max_key_bytes;
 
 /// A key that names one `shortcuts` entry: printable ASCII without spaces. A
 /// dot is allowed, since a chord may be `ctrl+.`: the key is stored as one JSON
@@ -2683,7 +2683,7 @@ fn parseBackupTimestamp(name: []const u8) ?i64 {
     return std.fmt.parseInt(i64, text[0..end], 10) catch null;
 }
 
-pub fn backupNameNewerThan(lhs: []const u8, rhs: []const u8) bool {
+fn backupNameNewerThan(lhs: []const u8, rhs: []const u8) bool {
     const lhs_sequence = parseSequence(lhs);
     const rhs_sequence = parseSequence(rhs);
     if (lhs_sequence != null and rhs_sequence != null and lhs_sequence.? != rhs_sequence.?) {

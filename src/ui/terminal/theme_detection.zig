@@ -19,7 +19,7 @@ pub const Detection = struct {
     known: bool = false,
 };
 
-pub const TerminalBackground = theme_protocol.Background;
+const TerminalBackground = theme_protocol.Background;
 
 pub fn explicitThemeOverride() ?bool {
     const value = themes.parseValue(themes.envOverride() orelse return null) orelse return null;

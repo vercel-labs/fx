@@ -43,7 +43,7 @@ pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay
     return .{ .source = source.source, .parts_json = try out.toOwnedSlice() };
 }
 
-pub const ReplayLimits = struct {
+const ReplayLimits = struct {
     tool_calls: usize,
     tool_identity_bytes: usize,
     tool_arguments_bytes: usize,

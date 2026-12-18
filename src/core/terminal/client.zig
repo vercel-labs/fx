@@ -48,7 +48,7 @@ pub const AdmissionError =
         InvalidCorrelationId,
     };
 
-pub const CompletionKind = enum {
+const CompletionKind = enum {
     response,
     cancelled,
     /// The operation failed before it produced a result.

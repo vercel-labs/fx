@@ -37,7 +37,7 @@ pub const CommandOutputDisplayState = struct {
     open_command_block: ?usize = null,
 };
 
-pub const CodeHighlightTheme = code_highlight.Theme;
+const CodeHighlightTheme = code_highlight.Theme;
 
 pub const Styles = struct {
     system_notice_label_style: []const u8 = "",
@@ -238,7 +238,7 @@ pub const TranscriptBlockKind = enum {
     unknown_raw,
 };
 
-pub const TranscriptEntryClass = enum {
+const TranscriptEntryClass = enum {
     user_turn,
     assistant_turn,
     assistant_table,
@@ -325,7 +325,7 @@ pub fn isEntryVisibleInCompactPresentation(entry: TranscriptEntry) bool {
     };
 }
 
-pub fn entryClassForEntry(entry: TranscriptEntry) TranscriptEntryClass {
+fn entryClassForEntry(entry: TranscriptEntry) TranscriptEntryClass {
     return switch (entry) {
         .user_turn => .user_turn,
         .assistant_turn => .assistant_turn,
@@ -355,7 +355,7 @@ pub fn entryClassForEntry(entry: TranscriptEntry) TranscriptEntryClass {
     };
 }
 
-pub const BlockGapPolicy = struct {
+const BlockGapPolicy = struct {
     default_gap_rows: u16 = 1,
 
     pub fn gapBetween(self: BlockGapPolicy, prev: TranscriptBlockKind, next: TranscriptBlockKind) u16 {
@@ -366,7 +366,7 @@ pub const BlockGapPolicy = struct {
     }
 };
 
-pub const EntryRenderOverride = struct {
+const EntryRenderOverride = struct {
     entry_id: u32,
     kind: TranscriptBlockKind,
     bytes: []const u8,
@@ -1234,7 +1234,7 @@ fn appendDiffContinuation(
 /// the terminal engine drops it while the row count gives it a row, and the
 /// frame fails (FXC-3620). Its marks go with it, and escape sequences stay.
 /// The caller owns the result.
-pub fn markUnfitCharacters(alloc: Allocator, text: []const u8, cols: u16) Allocator.Error!?[]u8 {
+fn markUnfitCharacters(alloc: Allocator, text: []const u8, cols: u16) Allocator.Error!?[]u8 {
     return markUnfitCharactersInterruptible(alloc, text, cols, null) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         // With no checkpoint it polls for no input.
@@ -1282,7 +1282,7 @@ pub fn markUnfitCharactersInterruptible(
 }
 
 /// What a row `cols` wide draws for `unit`, the character at `text[index..]`.
-pub const UnitOnRow = struct {
+const UnitOnRow = struct {
     /// The character, or `?` in its place when it is wider than the row.
     bytes: []const u8,
     cell_width: usize,
@@ -2016,7 +2016,7 @@ fn measureTableColumns(table: assistant_presentation.TablePayload, columns: []ta
     }
 }
 
-pub fn renderCodeBlockForTranscript(
+fn renderCodeBlockForTranscript(
     alloc: Allocator,
     block: assistant_presentation.CodeBlockPayload,
     cols: u16,
@@ -3514,7 +3514,7 @@ pub fn renderSemanticNotice(
 }
 
 /// Returns an owned semantic notice block for `presentation`, without surrounding blank rows.
-pub fn renderSemanticNoticeForPresentation(
+fn renderSemanticNoticeForPresentation(
     alloc: Allocator,
     notice: types.SemanticNotice,
     styles: Styles,
@@ -4466,7 +4466,7 @@ const RenderEntriesOptions = struct {
 };
 
 /// Where one rendered entry begins in a prepared flow.
-pub const PreparationMark = struct {
+const PreparationMark = struct {
     entry_id: u32,
     start_line: usize,
     start_byte: usize,
@@ -4964,7 +4964,7 @@ pub fn renderEntriesToBytesInterruptible(
     return (try renderEntriesInterruptible(alloc, entries, cols, styles, .{}, checkpoint)).bytes;
 }
 
-pub fn renderEntriesWithOverridesToBytes(
+fn renderEntriesWithOverridesToBytes(
     alloc: Allocator,
     entries: []const TranscriptEntry,
     cols: u16,
@@ -5046,13 +5046,13 @@ pub fn renderedEntryStartLine(
     return rendered.target_entry_start_line;
 }
 
-pub const TranscriptFlowBytes = struct {
+const TranscriptFlowBytes = struct {
     bytes: []u8,
     trailing_boundary_blank_rows: u16,
     target_entry_start_line: ?usize = null,
 };
 
-pub fn renderEntriesToFlowBytes(
+fn renderEntriesToFlowBytes(
     alloc: Allocator,
     entries: []const TranscriptEntry,
     cols: u16,
@@ -5061,7 +5061,7 @@ pub fn renderEntriesToFlowBytes(
     return renderEntriesToFlowBytesForEntry(alloc, entries, cols, styles, null);
 }
 
-pub fn renderEntriesToFlowBytesForEntry(
+fn renderEntriesToFlowBytesForEntry(
     alloc: Allocator,
     entries: []const TranscriptEntry,
     cols: u16,
@@ -5510,7 +5510,7 @@ pub fn compactTailVisibleBlockKind(entries: []const TranscriptEntry) ?Transcript
     return tailVisibleBlockKindOmittingEntries(entries, null, &.{}, .compact);
 }
 
-pub fn compactTailVisibleBlockKindWithoutEntry(
+fn compactTailVisibleBlockKindWithoutEntry(
     entries: []const TranscriptEntry,
     omitted_entry_id: u32,
 ) ?TranscriptBlockKind {
@@ -5661,11 +5661,11 @@ pub fn blockSeparatorNewlineCount(prev: TranscriptBlockKind, next: TranscriptBlo
     return 1 + default_block_gap_policy.gapBetween(prev, next);
 }
 
-pub fn finalBlockTailNewlineCount(stored_tail_newlines: usize) u16 {
+fn finalBlockTailNewlineCount(stored_tail_newlines: usize) u16 {
     return if (stored_tail_newlines == 0) 0 else if (stored_tail_newlines > 1) 2 else 1;
 }
 
-pub const RenderedBlock = struct {
+const RenderedBlock = struct {
     kind: TranscriptBlockKind,
     bytes: []const u8,
     stored_tail_newlines: usize,

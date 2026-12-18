@@ -201,7 +201,7 @@ const rule_reminder_text = "The rules fx added earlier for this folder still app
 /// Body of a `<scoped-rules ... same-as="AGENTS.md">` short reference when a
 /// nested folder's `AGENTS.md` is byte-identical to the active workspace root
 /// `AGENTS.md` already in context.
-pub const reused_root_rules_text =
+const reused_root_rules_text =
     "Same rules as the active root AGENTS.md already in context; they also apply to this scope.";
 
 fn appendReusedRootRule(

@@ -16,7 +16,7 @@ pub const link_close = "\x1b]8;;\x1b\\";
 
 /// What one OSC 8 sequence does: it opens a link, and is that link's
 /// opener, or it closes the link.
-pub const LinkSequence = union(enum) { open: []const u8, close };
+const LinkSequence = union(enum) { open: []const u8, close };
 
 /// What `sequence`, one whole escape sequence, does to the link, or null
 /// when it is no OSC 8 sequence or one that the terminal reads as no link,
@@ -306,7 +306,7 @@ pub const test_link_b = "\x1b]8;;https://b.example\x1b\\";
 
 /// A text for the link sweeps: whether its links hold spaces, and whether
 /// its rows keep the rule (`expectRowsLinkTheirOwnText`).
-pub const TestText = struct { text: []const u8, linked_spaces: bool = false, row_rule: bool = true };
+const TestText = struct { text: []const u8, linked_spaces: bool = false, row_rule: bool = true };
 
 /// Texts whose link goes on over more than one row at some width. Each
 /// writer's sweep draws each one at every width from 1 to 32 columns.
@@ -436,7 +436,7 @@ test "expectRowsLinkTheirOwnText flags each empty link span and each lone close"
 }
 
 /// What `expectCellsLinkedAsTheirText` checks besides each cell's link.
-pub const CellCheck = struct {
+const CellCheck = struct {
     /// Every linked cell is underlined, and no other, as a notice draws its
     /// links.
     underlined: bool = false,

@@ -97,7 +97,7 @@ pub fn appendSingleLineMiddleEllipsized(alloc: Allocator, out: *std.ArrayList(u8
     return appendProjectedSingleLine(alloc, out, text, width, .middle);
 }
 
-pub fn appendSingleLinePrefixBiasedEllipsized(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) !void {
+fn appendSingleLinePrefixBiasedEllipsized(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) !void {
     return appendProjectedSingleLine(alloc, out, text, width, .prefix_biased);
 }
 

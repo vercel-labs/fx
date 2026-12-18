@@ -112,7 +112,7 @@ pub const Transition = struct {
 };
 
 pub const max_effects = 96;
-pub const max_transitions = 72;
+const max_transitions = 72;
 
 pub const Output = struct {
     effect_buffer: [max_effects]Effect = undefined,

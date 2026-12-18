@@ -20,7 +20,7 @@ const Control = file_mutation_contract.ControlFile;
 /// `workspaces["<root>"]`: what the agent may do, which hooks and MCP servers run, where prompts, credentials, and
 /// secrets go, where the remote runner copies the repository, and which fx build installs itself. A change to any
 /// other key is a preference of the person's and is admitted as before.
-pub const authority_keys = [_][]const u8{
+const authority_keys = [_][]const u8{
     "permission_mode",
     "permission",
     "enableAllProjectMcpServers",

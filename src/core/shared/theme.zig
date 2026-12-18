@@ -588,7 +588,7 @@ fn lastColorValueStarts(escape: []const u8, starts: *[3]usize) ?usize {
     return color_values;
 }
 
-pub const agent_style_count = 6;
+const agent_style_count = 6;
 
 /// The color that tells the agent called `name` apart, or "" when the theme
 /// leaves agents uncolored. A name keeps its color across turns and
@@ -780,10 +780,10 @@ pub fn variantPinned() bool {
 
 // --- Hex colors and terminal capability resolution ---
 
-pub const HexColor = struct { rgb: Rgb, alpha: u8 };
+const HexColor = struct { rgb: Rgb, alpha: u8 };
 
 /// Parses `#rgb`, `#rrggbb`, and `#rrggbbaa` (the forms VS Code themes use).
-pub fn parseHexColor(bytes: []const u8) ?HexColor {
+fn parseHexColor(bytes: []const u8) ?HexColor {
     if (bytes.len < 2 or bytes[0] != '#') return null;
     const hex = bytes[1..];
     const n = std.fmt.charToDigit;
@@ -810,7 +810,7 @@ pub fn parseHexColor(bytes: []const u8) ?HexColor {
 
 /// Composites a possibly translucent color over a background, the same way an
 /// editor renders theme colors with an alpha channel.
-pub fn blendOver(fg: Rgb, alpha: u8, bg: Rgb) Rgb {
+fn blendOver(fg: Rgb, alpha: u8, bg: Rgb) Rgb {
     if (alpha == 0xff) return fg;
     const a: u32 = alpha;
     const inv: u32 = 0xff - a;
@@ -845,7 +845,7 @@ fn colorDistance(r1: u8, g1: u8, b1: u8, r2: u8, g2: u8, b2: u8) u32 {
 
 /// Maps an RGB color to the nearest xterm-256 palette index, choosing between
 /// the 6x6x6 color cube (16-231) and the grayscale ramp (232-255).
-pub fn rgbToAnsi256(r: u8, g: u8, b: u8) u8 {
+fn rgbToAnsi256(r: u8, g: u8, b: u8) u8 {
     const ri = cubeLevelIndex(r);
     const gi = cubeLevelIndex(g);
     const bi = cubeLevelIndex(b);
@@ -1850,7 +1850,7 @@ fn parseVsCode(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: Pars
 /// theme file otherwise, and a file with the same name under ~/.fx/themes
 /// takes its place. WebAssembly hosts, which have no theme files, get these
 /// too.
-pub const NamedTheme = struct {
+const NamedTheme = struct {
     name: []const u8,
     description: []const u8,
     index: u8,

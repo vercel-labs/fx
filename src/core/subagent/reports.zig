@@ -164,7 +164,7 @@ pub fn pendingReports(alloc: Allocator, lines: []const session_adapter.ReportLin
 /// Where in report lines a later read may start: before line `before`, or
 /// after the last line. The fold holds nothing there, so folding the lines
 /// from there gives what folding them all gives (D115).
-pub const QuietPoint = union(enum) { before: usize, after_last };
+const QuietPoint = union(enum) { before: usize, after_last };
 
 /// The last place in `lines` where the fold holds no started work and no
 /// owed report, or null when there are no lines.

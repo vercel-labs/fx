@@ -34,7 +34,7 @@ pub const max_prompt_bytes = 256 * 1024;
 pub const max_list_entry_bytes = 256;
 
 pub const settings_file_name = "profile.json";
-pub const prompt_file_name = "prompt.md";
+const prompt_file_name = "prompt.md";
 pub const main_name = "main";
 pub const agent_name = "agent";
 
@@ -44,9 +44,9 @@ const wildcard = "*";
 pub const Source = enum { home, mod, project, builtin };
 /// Whether an agent is main or a subagent.
 pub const Role = enum { main, subagent };
-pub const PromptMode = enum { append, replace };
+const PromptMode = enum { append, replace };
 
-pub const IgnoredReason = enum {
+const IgnoredReason = enum {
     unknown_key,
     project_cannot_set_permissions,
     mod_cannot_set_permissions,
@@ -105,7 +105,7 @@ pub const ModRoot = struct {
     within: ?[]const u8 = null,
 };
 
-pub const ModClash = struct {
+const ModClash = struct {
     name: []u8,
     mods: [][]u8,
 
@@ -800,7 +800,7 @@ const max_completion_settings_bytes = 1024 * 1024;
 
 /// Profiles to offer as completions. `limited` says the scan stopped at a
 /// bound or skipped a file too large to read, so profiles may be missing.
-pub const CompletionList = struct {
+const CompletionList = struct {
     entries: []Entry,
     limited: bool,
 
@@ -957,7 +957,7 @@ fn freeEntries(alloc: Allocator, entries: []const Entry) void {
 /// Returns every profile name defined by two or more enabled mods (when not
 /// shadowed by `~/.fx/agents/`), for `fx doctor`. Caller frees each element
 /// via `ModClash.deinit` and the outer slice.
-pub fn findModClashes(alloc: Allocator, home: ?[]const u8) ![]ModClash {
+fn findModClashes(alloc: Allocator, home: ?[]const u8) ![]ModClash {
     if (comptime build_options.libfx) return &.{};
     if (!experiments.on(.mods)) return &.{};
     const root_path = if (home) |h| try profile_paths.modsDir(alloc, h) else return &.{};

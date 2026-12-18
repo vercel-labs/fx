@@ -52,7 +52,7 @@ pub const Paint = struct {
     }
 };
 
-pub const TranscriptDocumentPlan = union(enum) {
+const TranscriptDocumentPlan = union(enum) {
     none,
     progressive: bool,
     projected,

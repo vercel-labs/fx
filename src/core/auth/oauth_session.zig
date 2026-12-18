@@ -25,14 +25,14 @@ const url_authority = @import("../shared/url_authority.zig");
 const Allocator = std.mem.Allocator;
 
 pub const issuer = "https://vercel.com";
-pub const client_id_env = "FX_OAUTH_CLIENT_ID";
+const client_id_env = "FX_OAUTH_CLIENT_ID";
 pub const default_client_id = "cl_zzh5hiOZbwJ9bfqEcYqPIJv3TaPaEYL0";
 const e2e_issuer_url_env = "FX_TEST_OAUTH_ISSUER_URL";
 pub const auth_file_name = profile_paths.auth_file_name;
 /// Keeps the Vercel team of the last fx login that fx retired, so a later
 /// sign-in in any fx process starts on the person's team. It holds the team's
 /// id and slug only, never a token.
-pub const kept_team_file_name = "vercel-team.json";
+const kept_team_file_name = "vercel-team.json";
 /// The old record's field for the account fx checked (`Session.fx_account`).
 const old_account_field = "fx_account";
 const max_kept_team_file_bytes = 1024;
@@ -709,7 +709,7 @@ const OldLoginTeam = struct {
 
 /// What a chat does with the old record's login, which an older fx can
 /// change at any time: renew it, sign in again, or pick another team.
-pub const OldLoginUse = enum {
+const OldLoginUse = enum {
     /// The chat sends with it, under the chat's own team.
     use,
     /// Only a check of the account its tokens belong to decides: the record
@@ -828,7 +828,7 @@ fn boundKey(out: *login_store.KeyBuffer) bool {
 }
 
 /// Makes `key` this process's login key.
-pub fn bindKey(key: []const u8) !void {
+fn bindKey(key: []const u8) !void {
     const home = io_mod.homeDir() orelse return error.HomeNotSet;
     if (home.len > process_key.home.len) return error.NameTooLong;
     var buffer: login_store.KeyBuffer = .{};
@@ -2868,7 +2868,7 @@ pub fn parse(alloc: Allocator, bytes: []const u8) !Session {
 }
 
 /// Reads one credential of the login store: a login's tokens and account.
-pub fn parseCredential(alloc: Allocator, bytes: []const u8) !Session {
+fn parseCredential(alloc: Allocator, bytes: []const u8) !Session {
     return parseVersion(alloc, bytes, entry_schema_version);
 }
 
@@ -2931,7 +2931,7 @@ fn parseVersion(alloc: Allocator, bytes: []const u8, expected_version: i64) !Ses
 
 /// A team read back from `kept_team_file_name`: each value is a valid team
 /// name (`types.validGatewayTeam`), and at least one is set.
-pub const KeptTeam = struct {
+const KeptTeam = struct {
     id: ?[]u8 = null,
     slug: ?[]u8 = null,
 
@@ -3074,7 +3074,7 @@ pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
 }
 
 /// Writes one credential of the login store, as `parseCredential` reads it.
-pub fn stringifyCredential(alloc: Allocator, session: Session) ![]u8 {
+fn stringifyCredential(alloc: Allocator, session: Session) ![]u8 {
     return stringifyVersion(alloc, session, entry_schema_version);
 }
 

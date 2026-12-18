@@ -166,7 +166,7 @@ const ViewportCursorResult = struct {
 
 const TranscriptPreparationSource = source_preparation.TranscriptPreparationSource;
 
-pub const MeasuredHistoryEndpoint = struct {
+const MeasuredHistoryEndpoint = struct {
     span_start_flow_offset: usize,
     flow_offset: usize,
     hard_row_cols: u16,
@@ -183,7 +183,7 @@ pub const MeasuredHistoryOriginProjection = struct {
     current_cols: u16,
 };
 
-pub const MeasuredResizeTargetProvenance = enum {
+const MeasuredResizeTargetProvenance = enum {
     none,
     stable,
     recovering,
@@ -2471,7 +2471,7 @@ pub fn reprojectPreparedTranscriptForVisualOffset(
     }
 }
 
-pub const PreparedTranscriptProjection = struct {
+const PreparedTranscriptProjection = struct {
     flow_end: ?usize,
 };
 
@@ -2606,7 +2606,7 @@ const PreparedProjectionBoundary = struct {
     line_terminated: bool,
 };
 
-pub const PreparedControlBoundary = struct {
+const PreparedControlBoundary = struct {
     resume_bytes: []u8 = &.{},
     steady_bytes: []u8 = &.{},
     cursor_col: u16 = 1,
@@ -3108,7 +3108,7 @@ pub fn seedPreparedPresentationBoundary(
 
 /// Returns allocator-owned terminal-wire bytes when boundary state or LF is
 /// present. An empty slice means the raw source slice is LF-free and wire-safe.
-pub fn prepareTranscriptDocumentAppendBytes(
+fn prepareTranscriptDocumentAppendBytes(
     alloc: Allocator,
     bytes: []const u8,
     cols: u16,
@@ -3176,7 +3176,7 @@ pub const FrameProofCell = struct {
 /// `first_row` at `cols` columns, at most `max_rows` (`run`), with the
 /// presentation state at `first_row` (`state`), as the runtime measured them
 /// for one frame. Owns the state's resume bytes.
-pub const MeasuredScreenProof = struct {
+const MeasuredScreenProof = struct {
     flow: []const u8,
     first_row: u32,
     area_top: u16,
@@ -3206,7 +3206,7 @@ pub const MeasuredScreenProof = struct {
 /// `raw_start` it resumes the emulator there and feeds only the bytes after
 /// it, instead of the whole flow before the append. The caller guarantees
 /// `bytes[0..known.offset]` are the bytes `known` was computed from.
-pub fn prepareTranscriptDocumentAppendFrom(
+fn prepareTranscriptDocumentAppendFrom(
     alloc: Allocator,
     bytes: []const u8,
     cols: u16,
@@ -3448,7 +3448,7 @@ pub fn prepareResumeDocumentAppend(
     return result;
 }
 
-pub fn prepareResetReplayDocument(
+fn prepareResetReplayDocument(
     self: anytype,
     alloc: Allocator,
     transcript_bytes: []const u8,
@@ -3463,7 +3463,7 @@ pub fn prepareResetReplayDocument(
 
 /// A reset replay document and its `DocumentSkip`. `bytes` owns the
 /// document, `bytes[0..document_len]`, followed by the skip's resume bytes.
-pub const ResetReplayDocument = struct {
+const ResetReplayDocument = struct {
     bytes: []u8 = &.{},
     document_len: usize = 0,
     skip: ?render_engine.frame_scroll_plan.DocumentSkip = null,
@@ -3961,7 +3961,7 @@ pub fn paintPreparedTranscriptIntoSurface(
     return result;
 }
 
-pub fn paintTranscriptIntoSurface(
+fn paintTranscriptIntoSurface(
     self: anytype,
     alloc: Allocator,
     surface: *frame_surface.FrameSurface,

@@ -314,7 +314,7 @@ pub fn openPost(
     return .{ .handle = handle, .status = http_status, .retry_after_seconds = retry_after };
 }
 
-pub const GetResponse = struct {
+const GetResponse = struct {
     status: std.http.Status,
     /// Owned by the caller.
     body: []u8,
@@ -535,7 +535,7 @@ test "a refusal keeps the response's Retry-After" {
     try std.testing.expectEqual(@as(?std.http.Status, .too_many_requests), result.failed.http_status);
 }
 
-pub const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };
+const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };
 
 /// Names why a `HostStreamReader` stopped with `error.ReadFailed`.
 pub fn readFailure(reader: *const HostStreamReader, cancel_flag: *std.atomic.Value(bool)) ReadFailure {

@@ -11,14 +11,14 @@ pub const OperationKind = enum {
     edit,
 };
 
-pub const FileOperation = struct {
+const FileOperation = struct {
     kind: OperationKind,
     path: []u8,
     previous_content: ?[]u8,
     timestamp_ms: i64,
 };
 
-pub const UndoResult = union(enum) {
+const UndoResult = union(enum) {
     restored: []const u8,
     deleted: []const u8,
     /// The operation was consumed but could not be reversed, either because its

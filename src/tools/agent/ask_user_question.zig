@@ -22,7 +22,7 @@ const legacy_permission_request_sentinel =
 pub const cancel_sentinel = "(user cancelled the question)";
 /// What a subagent reads once its question went to its parent
 /// (`tests/tla/subagent/QuestionRoute.tla` NoChildAsksUser).
-pub const sent_to_parent_text = "fx sent your question to your parent, not to the user. Its answer arrives as a message from your parent, which starts your next turn once this one ends. End this turn now with a short status, unless other work in your task does not need the answer.";
+const sent_to_parent_text = "fx sent your question to your parent, not to the user. Its answer arrives as a message from your parent, which starts your next turn once this one ends. End this turn now with a short status, unless other work in your task does not need the answer.";
 const not_sent_lead = "fx could not send your question to your parent: ";
 const not_sent_tail = " Decide from your task, or end your turn with the question as your report.";
 /// What a call reads where no one can answer it, such as `fx ask`, which
@@ -33,7 +33,7 @@ pub const no_answer_route_text = "ask_user_question is not available in this run
 /// waits for one.
 pub const timed_out_text = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
 /// What a call reads when the host's form cannot show its questions in full.
-pub const too_long_text = std.fmt.comptimePrint(
+const too_long_text = std.fmt.comptimePrint(
     "Your questions are too long to show the user in full, so fx did not ask them. Ask again with fewer or shorter questions: each question and option label at most {d} bytes, and all questions with their option descriptions at most {d} bytes.",
     .{ question_form.max_title_bytes, question_form.max_message_bytes },
 );

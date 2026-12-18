@@ -29,13 +29,13 @@ pub const appendClipped = row_text.appendClipped;
 pub const appendAbsoluteColumn = row_text.appendAbsoluteColumn;
 
 pub const PickerKind = enum { model_stage, copy_stage, provider_stage, models, effort, file, slash, skills, help, settings, sessions, fork, agents, mcp, monitors, usage, auth };
-pub const CappedInputRows = struct {
+const CappedInputRows = struct {
     row_limit: usize,
     total_lines: u16,
     input_extra: u16,
 };
 
-pub const RawInputGeometry = struct {
+const RawInputGeometry = struct {
     summary: visual_layout.Summary,
     window: visual_layout.VisibleWindow,
     total_lines: u16,
@@ -45,7 +45,7 @@ pub const RawInputGeometry = struct {
     picker_start_col: u16,
 };
 
-pub const ComposedInputRows = struct {
+const ComposedInputRows = struct {
     rows: std.ArrayList(std.ArrayList(u8)) = .empty,
 
     pub fn deinit(self: *ComposedInputRows, alloc: Allocator) void {
@@ -323,7 +323,7 @@ fn slashCompletionPickerActive(ctx: RenderContext, modal_active: bool, show_mode
     return slashCompletionPickerPrefix(ctx, modal_active, show_model_query, show_file_query) != null;
 }
 
-pub fn slashCompletionPickerCount(ctx: RenderContext, modal_active: bool, show_model_query: bool, show_file_query: bool) usize {
+fn slashCompletionPickerCount(ctx: RenderContext, modal_active: bool, show_model_query: bool, show_file_query: bool) usize {
     const prefix = slashCompletionPickerPrefix(ctx, modal_active, show_model_query, show_file_query) orelse return 0;
     return picker_presentation.mixedSlashCompletionCount(ctx.slash_registry, prefix, ctx.skills_menu.items);
 }
@@ -356,7 +356,7 @@ pub fn measureRawInputGeometry(
     );
 }
 
-pub fn measureRawInputGeometryPrepared(
+fn measureRawInputGeometryPrepared(
     ctx: RenderContext,
     terminal_cols: u16,
     content_bottom: u16,
@@ -888,7 +888,7 @@ pub fn dangerStatusText(
 
 /// What a catalog menu can do right now, so its hint names only keys that
 /// act: moving and choosing need items, and tab needs another tab to go to.
-pub const CatalogHintState = struct {
+const CatalogHintState = struct {
     has_items: bool = true,
     can_tab: bool = true,
 };

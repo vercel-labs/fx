@@ -319,7 +319,7 @@ fn writeActivityPart(writer: *std.Io.Writer, first: *bool, part: ActivityPart) !
     try writer.print("{d} {s} {s}", .{ part.count, if (part.count == 1) part.singular else part.plural, part.verb });
 }
 
-pub fn formatTokenCountCompact(buf: []u8, tokens: u64) []const u8 {
+fn formatTokenCountCompact(buf: []u8, tokens: u64) []const u8 {
     if (tokens < 1000) return std.mem.print(buf, "{d}", .{tokens}) catch "0";
 
     const whole = tokens / 1000;

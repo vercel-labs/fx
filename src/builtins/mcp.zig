@@ -270,7 +270,7 @@ fn modsOnDisk(alloc: Allocator, home: []const u8) ?u64 {
 }
 
 /// Merges the profile's servers and the project's into `loaded`.
-pub fn mergeNativeConfigs(
+fn mergeNativeConfigs(
     alloc: Allocator,
     loaded: *NativeConfigs,
     profile: *std.ArrayList(McpServerConfig),

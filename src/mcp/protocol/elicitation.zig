@@ -224,7 +224,7 @@ pub const Options = struct {
 
 /// The form's defaults as content, `{}` when it has none: what the host
 /// pre-fills.
-pub fn writeDefaults(form: *const Form, out: *std.Io.Writer) std.Io.Writer.Error!void {
+fn writeDefaults(form: *const Form, out: *std.Io.Writer) std.Io.Writer.Error!void {
     try out.writeByte('{');
     var first = true;
     for (form.slice()) |f| if (f.default) |d| {
@@ -241,7 +241,7 @@ pub fn writeDefaults(form: *const Form, out: *std.Io.Writer) std.Io.Writer.Error
 /// accepted.
 pub const Answer = struct { action: Action, content: ?[]const u8 = null };
 
-pub const AnswerError = error{
+const AnswerError = error{
     /// Not an answer: no known action, or content where it doesn't belong
     /// or none where it does.
     InvalidAnswer,

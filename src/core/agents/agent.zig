@@ -124,7 +124,7 @@ pub const TraceRestored = struct {
     saved_at_ms: i64,
 };
 
-pub const PromptTurnNote = struct {
+const PromptTurnNote = struct {
     context: *anyopaque,
     note_fn: *const fn (*anyopaque, u64) void,
 };

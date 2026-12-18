@@ -576,7 +576,7 @@ const shell_process_only = blk: {
     break :blk spec;
 };
 
-pub fn shellProcessOnlySpec() ToolSpec {
+fn shellProcessOnlySpec() ToolSpec {
     return shell_process_only;
 }
 
@@ -933,7 +933,7 @@ pub const read_only_tool_names = [_][]const u8{
     "grep_files",
 };
 
-pub fn isReadOnlyToolName(name: []const u8) bool {
+fn isReadOnlyToolName(name: []const u8) bool {
     for (read_only_tool_names) |tool_name| {
         if (std.mem.eql(u8, tool_name, name)) return true;
     }

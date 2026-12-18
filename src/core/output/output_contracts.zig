@@ -2573,7 +2573,7 @@ pub const ModAssetsView = struct {
     mcp: []const ModMcpView = &.{},
 };
 
-pub const max_mod_preview_assets: usize = 32;
+const max_mod_preview_assets: usize = 32;
 
 pub const ModEntrySnapshot = struct {
     name: []const u8,

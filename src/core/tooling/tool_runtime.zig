@@ -150,7 +150,7 @@ pub const ToolLifecyclePublisher = struct {
 /// cleaned and empty to clear it, on the row of the shell call that
 /// `shell_call` names. It runs on a bridge task, so it only queues the
 /// change.
-pub const CommandStatusSink = struct {
+const CommandStatusSink = struct {
     context: *anyopaque,
     show_fn: *const fn (context: *anyopaque, shell_call: types.ToolLifecycleId, text: []const u8) void,
 };

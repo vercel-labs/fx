@@ -846,7 +846,7 @@ pub fn wrapTranscriptAssistantTextInterruptible(
 
 /// `bytes` is owned by the caller. `finalized_prefix_bytes` ends after the
 /// last source hard newline and excludes soft wraps from the unfinished line.
-pub const TranscriptAssistantWrap = struct {
+const TranscriptAssistantWrap = struct {
     bytes: []u8,
     finalized_prefix_bytes: usize,
 };
@@ -879,7 +879,7 @@ pub fn wrapTranscriptAssistantTextWithFinalityInterruptible(
     };
 }
 
-pub const RetentionSourceMap = struct {
+const RetentionSourceMap = struct {
     pub const Point = struct { source: usize, rendered: usize };
     rows: std.ArrayList(usize) = .empty,
     points: std.ArrayList(Point) = .empty,
@@ -940,7 +940,7 @@ pub fn retentionSourceMap(alloc: Allocator, text: []const u8, cols: u16) !Retent
     return map;
 }
 
-pub fn retentionSourceRows(alloc: Allocator, text: []const u8, cols: u16) ![]usize {
+fn retentionSourceRows(alloc: Allocator, text: []const u8, cols: u16) ![]usize {
     var map = try retentionSourceMap(alloc, text, cols);
     defer map.deinit(alloc);
     return map.rows.toOwnedSlice(alloc);
@@ -1038,7 +1038,7 @@ pub fn wrapLiteralToolOutputFromRowInterruptible(
     );
 }
 
-pub const LiteralCommandOutputPrefix = struct {
+const LiteralCommandOutputPrefix = struct {
     bytes: []u8,
     has_more: bool,
 

@@ -33,7 +33,7 @@ const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
 const max_denied_retries: u8 = 3;
 
 /// What the user's PreCompact hooks decided about one compaction.
-pub const PreCompactApplied = struct {
+const PreCompactApplied = struct {
     /// Set when a hook blocked the compaction; the caller skips it and shows this notice.
     blocked_notice: ?[]const u8 = null,
     /// Set with `blocked_notice` when the hook that stopped it changed since it was trusted. That hook did
@@ -44,7 +44,7 @@ pub const PreCompactApplied = struct {
 };
 
 /// What the user's UserPromptSubmit hooks decided about one prompt.
-pub const PromptSubmitApplied = struct {
+const PromptSubmitApplied = struct {
     /// Set when a hook blocked or stopped the prompt. Its text is the notice the person sees.
     blocked_notice: ?[]const u8 = null,
     /// A hook's replacement prompt, which the model sees in place of the person's text.
@@ -54,7 +54,7 @@ pub const PromptSubmitApplied = struct {
 };
 
 /// What the post-tool hooks changed about one tool result.
-pub const PostToolApplied = struct {
+const PostToolApplied = struct {
     /// The output the model sees: the tool's own, or a hook's replacement.
     output: []const u8,
     replaced: bool = false,
@@ -1024,7 +1024,7 @@ pub fn stopNoticeText(arena: std.mem.Allocator, reason: []const u8) std.mem.Allo
 pub const PermissionHint = permission_auto_classifier.HookPermission;
 
 /// What PreToolUse changed beyond the call itself.
-pub const PreToolUseApplied = struct { permission: PermissionHint = .none, stop_reason: ?[]const u8 = null };
+const PreToolUseApplied = struct { permission: PermissionHint = .none, stop_reason: ?[]const u8 = null };
 
 /// Puts the hook's input on the call. A toolbox run's subject executes the input,
 /// while the outer call keeps its `run` and takes the input as its arguments.

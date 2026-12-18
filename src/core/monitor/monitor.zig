@@ -55,25 +55,25 @@ pub const max_events: u32 = event_mod.max_events;
 pub const low_events_warning_remaining: u32 = 10;
 
 /// Maximum bytes of bounded, terminal-safe latest output kept in memory per monitor (R3.7, R4.6).
-pub const max_latest_output_bytes = saved.max_preview_bytes;
+const max_latest_output_bytes = saved.max_preview_bytes;
 
 /// Maximum trailing bytes inspected when building `Item.latest_output` so a
 /// multi-MiB burst never causes a full scan for a 1 KiB preview.
 const latest_output_scan_bytes: usize = max_latest_output_bytes * 4;
 
 /// Maximum trailing lines kept in `Item.latest_output`.
-pub const max_latest_output_lines: usize = 6;
+const max_latest_output_lines: usize = 6;
 
 /// Maximum unposted monitor warning notices buffered per registry (R3.7).
-pub const max_pending_notices: usize = 32;
+const max_pending_notices: usize = 32;
 /// Bounded synchronous save attempts before confirming a stop or pre-launch transition.
 pub const stop_save_max_attempts: u8 = 3;
 
 /// Bounded periodic background save retries per registry version.
-pub const periodic_save_max_retries: u8 = 5;
+const periodic_save_max_retries: u8 = 5;
 
 /// A backing execution to reconcile on pause or stop on close.
-pub const ActiveExec = struct {
+const ActiveExec = struct {
     id: []u8,
     kind: SourceKind,
     exec_id: []u8,
@@ -126,7 +126,7 @@ pub const max_unread_output_bytes: usize = 1024 * 1024;
 pub const max_pending_bytes: usize = 64 * 1024;
 
 /// The longest incomplete stream line held between reads.
-pub const max_until_line_bytes: usize = 64 * 1024;
+const max_until_line_bytes: usize = 64 * 1024;
 
 /// The least time between two events of one monitor. `FX_TEST_MONITOR_GAP_MS`
 /// shortens it, to 100 ms at least, so a test need not wait ten seconds.
@@ -139,7 +139,7 @@ pub fn gapMs() i64 {
 /// Effective schedule interval in milliseconds. `FX_TEST_MONITOR_EVERY_MS`
 /// overrides parsed valid intervals (down to 100 ms) so E2E tests validate
 /// real `30s`..`30d` inputs without waiting 30 seconds per tick.
-pub fn effectiveIntervalMs(parsed_ms: i64) i64 {
+fn effectiveIntervalMs(parsed_ms: i64) i64 {
     const text = io_mod.getenv("FX_TEST_MONITOR_EVERY_MS") orelse return parsed_ms;
     const ms = std.fmt.parseInt(i64, text, 10) catch return parsed_ms;
     return if (ms < 100) parsed_ms else ms;
@@ -155,7 +155,7 @@ pub fn runTimeoutMs() usize {
 
 /// How often the loop looks at its monitors: once a second, or faster when a
 /// test shortens the event gap, schedule interval, or run timeout.
-pub fn pollGapMs() i64 {
+fn pollGapMs() i64 {
     var poll = @min(event_mod.poll_gap_ms, gapMs());
     poll = @min(poll, effectiveIntervalMs(poll));
     const timeout_i64: i64 = @intCast(@min(runTimeoutMs(), @as(usize, @intCast(event_mod.poll_gap_ms))));
@@ -174,7 +174,7 @@ pub const QueueResumeResult = enum { queued, already_queued, not_found, not_paus
 
 /// Typed deferred control request queued on the owning monitor registry during
 /// input and executed on that owner's main-loop tick (R2.1).
-pub const DeferredAction = union(enum) {
+const DeferredAction = union(enum) {
     admission: AdmissionRequest,
     check_now: []const u8,
     confirm_stop: []const u8,
@@ -242,7 +242,7 @@ pub const AdmissionRequest = struct {
     }
 };
 
-pub const PauseOutcome = struct {
+const PauseOutcome = struct {
     id: []u8,
     err_name: ?[]u8 = null,
 
@@ -270,7 +270,7 @@ pub const PauseResult = union(enum) {
     }
 };
 
-pub const CheckNowResult = union(enum) {
+const CheckNowResult = union(enum) {
     not_found,
     not_scheduled,
     paused,
@@ -289,7 +289,7 @@ pub const CheckNowResult = union(enum) {
 
 /// Ownership-transferred batch of deferred actions drained with the registry's
 /// own allocator (no clone, no allocation on drain).
-pub const DrainedActions = struct {
+const DrainedActions = struct {
     list: collections.List(DeferredAction) = .empty,
     alloc: Allocator,
 
@@ -618,14 +618,14 @@ pub const Item = struct {
     last_notice_fingerprint: ?u64 = null,
 };
 
-pub const NoticePriority = enum(u8) {
+const NoticePriority = enum(u8) {
     low_events = 1,
     failed = 2,
     timed_out = 3,
     unexpected_stop = 4,
 };
 
-pub const UnexpectedStop = union(enum) {
+const UnexpectedStop = union(enum) {
     exit_code: i64,
     signal: u32,
     unknown,
@@ -680,7 +680,7 @@ pub const Notice = struct {
 
 /// Owned batch transferred out of `Registry.takeNotices` without cloning.
 /// Free with `deinit(registry.alloc)`.
-pub const NoticeBatch = struct {
+const NoticeBatch = struct {
     list: std.ArrayList(Notice) = .empty,
 
     pub fn items(self: NoticeBatch) []const Notice {
@@ -695,7 +695,7 @@ pub const NoticeBatch = struct {
 };
 
 /// One active streaming monitor eligible to drain before an automatic upgrade.
-pub const UpgradeCandidate = struct {
+const UpgradeCandidate = struct {
     monitor_id: []u8,
     exec_id: []u8,
 
@@ -706,7 +706,7 @@ pub const UpgradeCandidate = struct {
 };
 
 /// Why a registry's monitors cannot be drained for an automatic upgrade.
-pub const UpgradeBlockReason = enum {
+const UpgradeBlockReason = enum {
     unsaved_session,
     unsaved_changes,
     unconsumed_events,
@@ -789,7 +789,7 @@ pub const Seen = struct {
 
 /// Owned plan returned by `Registry.beginScheduledLaunch` so the app loop can
 /// verify policy and spawn a fresh 60s `managed_execution` outside the lock.
-pub const ScheduledLaunch = struct {
+const ScheduledLaunch = struct {
     command: []u8,
     until: ?[]u8,
     run_config: StoredRunConfig,
@@ -802,7 +802,7 @@ pub const ScheduledLaunch = struct {
 };
 
 /// Why a read produced no event.
-pub const SkipReason = enum { blank, repeat, queue_full, baseline_ok, unchanged };
+const SkipReason = enum { blank, repeat, queue_full, baseline_ok, unchanged };
 
 /// Why a monitor ended during `ingest`, `completeScheduledRun`, or `fireReminder`.
 pub const EndReason = enum { until, event_limit, command_ended, policy_denied };
@@ -3521,7 +3521,7 @@ fn safeEncodedTailStart(encoded: []const u8, max_bytes: usize) usize {
 /// `latest_output_scan_bytes` window so multi-MiB output never triggers a full
 /// scan. Preserves the newest bytes/lines on UTF-8 boundaries when an earlier
 /// line is oversized. Returns null when blank.
-pub fn composeLatestOutput(alloc: Allocator, output: []const u8) Allocator.Error!?[]u8 {
+fn composeLatestOutput(alloc: Allocator, output: []const u8) Allocator.Error!?[]u8 {
     if (output.len == 0) return null;
     const scan_start = if (output.len > latest_output_scan_bytes)
         utf8StartAtOrAfter(output, output.len - latest_output_scan_bytes)

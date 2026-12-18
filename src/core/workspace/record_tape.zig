@@ -111,7 +111,7 @@ fn nowMs() i64 {
 var test_clock_ms: if (builtin.is_test) ?*i64 else void = if (builtin.is_test) null else {};
 const test_clock_step_ms = 10;
 
-pub const CaptureStatus = union(enum) {
+const CaptureStatus = union(enum) {
     inactive,
     active: struct {
         path: []u8,
@@ -132,7 +132,7 @@ pub const CaptureStatus = union(enum) {
 /// person can act on keeps its own name, so the startup message can say why;
 /// any other failure is `RecordingStartFailed`. `app_entry_runtime.zig` words
 /// each one.
-pub const StartFailure = error{
+const StartFailure = error{
     RecordingStartFailed,
     RecordingDiskFull,
     RecordingFileTooBig,
@@ -400,7 +400,7 @@ pub fn recordResize(cols: u16, rows: u16) void {
     writeFrame(.resize, &payload);
 }
 
-pub fn recordSigint() void {
+fn recordSigint() void {
     writeFrame(.sigint, "");
 }
 

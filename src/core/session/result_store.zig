@@ -291,7 +291,7 @@ const diff_content_max_bytes: usize = 2 * stored_text_max_bytes;
 
 /// Restored previous/after contents of a committed file presentation.
 /// The caller owns both slices; release with deinit.
-pub const DiffContentPack = struct {
+const DiffContentPack = struct {
     previous_content: ?[]u8 = null,
     after_content: ?[]u8 = null,
 
@@ -436,12 +436,12 @@ const preview_footer = "</tool_result_handle>\n" ++
     "Full result is stored outside session JSON. Use read_tool_result with this handle to inspect a byte range or literal query.";
 
 /// Exact byte length of a v2 content-addressed blob handle (`result-<64hex>.txt`).
-pub const managed_handle_bytes: usize = "result-".len + artifact_digest.blob_hex_bytes + ".txt".len;
+const managed_handle_bytes: usize = "result-".len + artifact_digest.blob_hex_bytes + ".txt".len;
 const unsaved_preview_prefix = "<tool_result_preview stored_bytes=\"";
 const unsaved_preview_footer = "\n</tool_result_preview>\n" ++
     "Full result was not saved (--no-save); no handle is available.";
 
-pub fn storedResultWrapperBytesForHandleLen(handle_len: usize, stored_bytes: usize) usize {
+fn storedResultWrapperBytesForHandleLen(handle_len: usize, stored_bytes: usize) usize {
     return preview_prefix_head.len + handle_len + preview_prefix_mid.len +
         tool_result_limits.decimalDigitCount(stored_bytes) + preview_prefix_tail.len +
         preview_end.len + handle_len + preview_footer.len;
@@ -451,7 +451,7 @@ pub fn storedResultWrapperBytes(handle: []const u8, stored_bytes: usize) usize {
     return storedResultWrapperBytesForHandleLen(handle.len, stored_bytes);
 }
 
-pub fn previewBudgetForStoredHandleLen(handle_len: usize, stored_bytes: usize, inline_cap: usize) usize {
+fn previewBudgetForStoredHandleLen(handle_len: usize, stored_bytes: usize, inline_cap: usize) usize {
     const wrapper_bytes = storedResultWrapperBytesForHandleLen(handle_len, stored_bytes);
     return @min(inline_cap -| wrapper_bytes, stored_text_max_bytes);
 }
@@ -746,7 +746,7 @@ pub fn blobHandle(alloc: Allocator, text: []const u8) ![]u8 {
 
 /// The handle a store through `capability` gives `text`: its blob's for a
 /// v2 session (`blobHandle`), otherwise `makeHandle`'s.
-pub fn handleFor(
+fn handleFor(
     alloc: Allocator,
     capability: *const session_child_store.SessionChildCapability,
     tool_call_id: []const u8,

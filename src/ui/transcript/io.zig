@@ -628,7 +628,7 @@ pub fn oweFrameTail(shell: anytype, alloc: Allocator, bytes: []const u8) bool {
 /// True unless the last write stopped because the terminal would block and
 /// a poll that does not wait shows it still would. A terminal that hung up
 /// counts as ready, so the next write ends fx as a hang-up does.
-pub fn terminalTakesBytes(shell: anytype) bool {
+fn terminalTakesBytes(shell: anytype) bool {
     if (!shell.terminal_owed.would_block) return true;
     if (comptime builtin.target.os.tag == .wasi) return true;
     var fds = [_]std.posix.pollfd{.{ .fd = shell.stdout_file.handle, .events = std.posix.POLL.OUT, .revents = 0 }};

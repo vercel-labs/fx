@@ -35,16 +35,16 @@ pub const Options = struct {
     lock_ops: io_mod.LockOps = .{},
 };
 
-pub const SubagentControlInitError = error{
+const SubagentControlInitError = error{
     OutOfMemory,
     SessionPathUnsafe,
     PrivateStatePermissionsUnsupported,
     SessionChildStoreFailed,
 };
 
-pub const TerminalInitError = SubagentControlInitError;
+const TerminalInitError = SubagentControlInitError;
 
-pub const AdvisoryLockError = error{
+const AdvisoryLockError = error{
     OutOfMemory,
     InvalidManagedChildName,
     SessionChildReadOnly,
@@ -118,7 +118,7 @@ pub const Blobs = struct {
     };
 };
 
-pub const ManagedEntry = struct {
+const ManagedEntry = struct {
     relative_name: []u8,
     display_path: ?[]u8,
 
@@ -129,7 +129,7 @@ pub const ManagedEntry = struct {
     }
 };
 
-pub const ManagedEntryList = struct {
+const ManagedEntryList = struct {
     alloc: Allocator,
     names: [][]u8,
 

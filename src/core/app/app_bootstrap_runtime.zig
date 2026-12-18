@@ -117,7 +117,7 @@ fn writeSessionAssemblyBody(
     }
 }
 
-pub const CapabilityProviders = struct {
+const CapabilityProviders = struct {
     load_mcp_host: ?mcp_host.LoadFn = null,
     skill_root_policy: skill_contract.RootPolicy,
     terminal_title: host.TerminalTitle,

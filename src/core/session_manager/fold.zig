@@ -56,7 +56,7 @@ pub const Child = struct {
 
 /// An input the log accepted that it has neither delivered nor withdrawn:
 /// its id and its `input_accepted` line.
-pub const OpenInput = struct {
+const OpenInput = struct {
     id: u64,
     seq: u64,
     offset: u64,
@@ -64,7 +64,7 @@ pub const OpenInput = struct {
 
 /// The most open inputs the state keeps. Past it the state stops keeping
 /// them, and readers scan the log for them, as before the state kept them.
-pub const max_open_inputs = 256;
+const max_open_inputs = 256;
 
 /// Everything the log implies about a session except its identity, which
 /// is line 1. Owns every slice; free with `deinit`.
@@ -556,7 +556,7 @@ fn printOptional(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: ?u64) e
 /// `continued` reads 0 until the caller counts them (D111). Without open
 /// inputs, `inputs_unknown` says the fold that wrote it gave up on them, so
 /// counting them from the lines before it gives no more (D114).
-pub const DecodedState = struct {
+const DecodedState = struct {
     state: State,
     counts_continued: bool,
     inputs_unknown: bool = false,

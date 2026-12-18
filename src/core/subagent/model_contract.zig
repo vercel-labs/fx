@@ -16,7 +16,7 @@ const Allocator = std.mem.Allocator;
 const max_error_code_bytes: usize = 64;
 
 /// Catalog candidates surfaced for ambiguous or unknown model overrides.
-pub const max_model_match_candidates: usize = 4;
+const max_model_match_candidates: usize = 4;
 
 /// Outcome of matching a requested model override against the cached catalog.
 /// Returned slices are allocated from the allocator passed to
@@ -117,7 +117,7 @@ pub const Action = enum { message, wait, status, stop, close, approve, deny };
 pub const parent_agent = "parent";
 pub const max_message_bytes = domain.max_message_bytes;
 
-pub const MessageInput = struct {
+const MessageInput = struct {
     agent: []const u8,
     instructions: ?[]const u8 = null,
     message: []const u8,

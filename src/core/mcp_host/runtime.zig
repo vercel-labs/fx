@@ -329,7 +329,7 @@ pub const Logout = struct {
 };
 
 /// What fx already holds of a server's tool list (`Runtime.knownTools`).
-pub const KnownTools = union(enum) {
+const KnownTools = union(enum) {
     /// fx holds no list for the server.
     none,
     /// The server needs a login, so the list fx holds may be one a login it

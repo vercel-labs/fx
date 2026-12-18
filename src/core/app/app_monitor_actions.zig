@@ -30,7 +30,7 @@ pub const Admission = union(enum) {
 
 /// Maps a non-approved `PermissionOutcome` to a short, specific message pointing
 /// to `/permissions` without raw command/prompt text or bypass recommendations.
-pub fn permissionDenialMessage(outcome: command_admission.PermissionOutcome) []const u8 {
+fn permissionDenialMessage(outcome: command_admission.PermissionOutcome) []const u8 {
     if (outcome.tool_failure != null) {
         return "Monitor settings are invalid. No changes were applied.";
     }

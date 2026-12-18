@@ -112,14 +112,14 @@ test "completed tool exchange retains provider replay with its assistant" {
     try std.testing.expect(stored.parts_json.ptr != state.parts_json.ptr);
 }
 
-pub fn buildNormalMessageExecutionMemory(
+fn buildNormalMessageExecutionMemory(
     alloc: Allocator,
     messages: []const message.Message,
 ) !types.ExecutionMemory {
     return buildNormalExecutionMemory(MessageAdapter, alloc, messages);
 }
 
-pub fn dupeCompletedPersistedToolCalls(
+fn dupeCompletedPersistedToolCalls(
     alloc: Allocator,
     calls: []const ToolCall,
     results: []const types.PersistedToolResult,
@@ -217,7 +217,7 @@ fn dupeCommittedFilePresentation(
     };
 }
 
-pub fn appendFileEvidenceForTool(
+fn appendFileEvidenceForTool(
     alloc: Allocator,
     files: *std.ArrayList(types.FileEvidence),
     call: ToolCall,
@@ -261,7 +261,7 @@ pub fn appendFileEvidenceForTool(
     owns_evidence = false;
 }
 
-pub fn markStaleFileEvidence(files: []types.FileEvidence) void {
+fn markStaleFileEvidence(files: []types.FileEvidence) void {
     for (files, 0..) |file, i| {
         if (file.status != .success or !isMutationFileAction(file.action)) continue;
         var prior_index: usize = 0;
@@ -565,7 +565,7 @@ fn findResultIndexBySourceCallId(
     return null;
 }
 
-pub fn freeTransientToolExecutionStep(
+fn freeTransientToolExecutionStep(
     alloc: Allocator,
     step: types.ToolExecutionStep,
 ) void {
@@ -640,7 +640,7 @@ fn appendPersistedPermissionFeedback(
     result.permission_feedback = appended;
 }
 
-pub fn freeTransientFileEvidence(
+fn freeTransientFileEvidence(
     alloc: Allocator,
     file: types.FileEvidence,
 ) void {

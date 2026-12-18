@@ -160,13 +160,13 @@ test "command output render policy has no presentation mode" {
 
 pub const compact_output_row_limit: usize = 5;
 
-pub const CommandOutputEntryProjection = struct {
+const CommandOutputEntryProjection = struct {
     entry_id: u32,
     byte_start: usize,
     byte_end: usize,
 };
 
-pub const CommandOutputProjection = struct {
+const CommandOutputProjection = struct {
     bytes: std.ArrayList(u8) = .empty,
     entries: std.ArrayList(CommandOutputEntryProjection) = .empty,
 
@@ -555,7 +555,7 @@ const PreparedCanonicalBatch = struct {
 /// One owner-level decision for both direct and recorded command-output writes.
 /// Prepared canonical buffers remain owned by this value until apply transfers
 /// them into the transcript block.
-pub const PreparedCommandOutputMutation = union(enum) {
+const PreparedCommandOutputMutation = union(enum) {
     decode,
     overflow_fragment: usize,
     count_only: struct {
@@ -2628,7 +2628,7 @@ fn processStatusRow(
 /// Width-aware, uncapped projection for one retained logical command record.
 /// Both streams deliberately share the same neutral style; callers preserve
 /// stream order separately.
-pub fn renderFullCommandOutputRecord(
+fn renderFullCommandOutputRecord(
     alloc: Allocator,
     styles: Styles,
     text: []const u8,

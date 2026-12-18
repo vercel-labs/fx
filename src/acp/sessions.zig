@@ -1963,7 +1963,7 @@ fn sendActiveHistoryUpdates(
 
 /// Where replayed history goes: to the client as each update is made, or
 /// into a history page that is still being built.
-pub const HistoryOut = struct {
+const HistoryOut = struct {
     state: *server.ServerState,
     page: ?*history_pages.Updates = null,
     /// Where a replay of many turns builds each turn's replay frames: one
@@ -2153,7 +2153,7 @@ fn sendExecutionHistory(
     }
 }
 
-pub const ReplayToolCall = struct {
+const ReplayToolCall = struct {
     final_title: ?[]const u8 = null,
     id: []const u8,
     name: []const u8,
@@ -2200,7 +2200,7 @@ fn findToolResultIndex(results: []const types.PersistedToolResult, call_id: []co
 
 /// Calls whose saved output later replayed reads name, kept across the turns
 /// of one replay.
-pub const ReplaySources = struct {
+const ReplaySources = struct {
     alloc: Allocator,
     workspace_root: []const u8,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
@@ -2635,7 +2635,7 @@ fn formatIso8601(alloc: Allocator, timestamp_ms: i64) !?[]u8 {
 }
 
 /// What the config options show as chosen.
-pub const ConfigChoice = struct {
+const ConfigChoice = struct {
     provider: model_provider.ProviderId,
     model: []const u8,
     mode: []const u8,
@@ -2684,7 +2684,7 @@ pub fn writeConfigOptions(w: *std.Io.Writer, state: *server.ServerState, choice:
     try w.writeByte(']');
 }
 
-pub fn writeModelConfigOption(
+fn writeModelConfigOption(
     w: *std.Io.Writer,
     current: []const u8,
     catalog: ?[]const model_catalog.ModelCatalogEntry,
@@ -2716,7 +2716,7 @@ pub fn writeModelConfigOption(
     try w.writeAll("]}");
 }
 
-pub fn writeProviderConfigOption(
+fn writeProviderConfigOption(
     w: *std.Io.Writer,
     current: model_provider.ProviderId,
     definitions: []const @import("../core/config/configured_provider.zig").Definition,
@@ -2744,7 +2744,7 @@ fn writeProviderChoice(w: *std.Io.Writer, first: *bool, value: []const u8, name:
     try w.writeAll("}");
 }
 
-pub fn writeModeConfigOption(
+fn writeModeConfigOption(
     w: *std.Io.Writer,
     registry: mode_registry.Registry,
     current: []const u8,
@@ -2785,7 +2785,7 @@ fn writeModesArray(w: *std.Io.Writer, registry: mode_registry.Registry) !void {
     try w.writeAll("]");
 }
 
-pub const EffortConfigState = struct {
+const EffortConfigState = struct {
     efforts: model_capabilities.ReasoningEffortOptions,
     current: types.ReasoningEffort,
 };
@@ -2806,7 +2806,7 @@ pub fn effortConfigState(state: *server.ServerState) ?EffortConfigState {
 
 /// Active-session Fast selector state. Like the CLI's speed picker, the option
 /// is exposed only when the active model offers a Fast lane.
-pub fn fastConfigState(state: *server.ServerState) ?bool {
+fn fastConfigState(state: *server.ServerState) ?bool {
     const active = if (state.active_session) |*session| session else return null;
     const bundle = state.cfg.provider_set.select(active.provider);
     const capabilities = state.capability_resolver.available(
@@ -2817,7 +2817,7 @@ pub fn fastConfigState(state: *server.ServerState) ?bool {
     return active.turn_settings.fast_mode;
 }
 
-pub fn writeFastConfigOption(w: *std.Io.Writer, current: bool) !void {
+fn writeFastConfigOption(w: *std.Io.Writer, current: bool) !void {
     try w.writeAll("{\"id\":\"fast\",\"name\":\"Fast Mode\",\"description\":\"Uses the model's fast lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(if (current) "true" else "false", w);
     try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
@@ -2841,7 +2841,7 @@ test "writeFastConfigOption produces an off/on select with the current value" {
 
 /// Active-session ultrafast selector state. The option is exposed only where
 /// `model_capabilities.ultrafastSupported` allows Ultrafast.
-pub fn ultrafastConfigState(state: *server.ServerState) ?bool {
+fn ultrafastConfigState(state: *server.ServerState) ?bool {
     const active = if (state.active_session) |*session| session else return null;
     const bundle = state.cfg.provider_set.select(active.provider);
     const capabilities = state.capability_resolver.available(
@@ -2852,7 +2852,7 @@ pub fn ultrafastConfigState(state: *server.ServerState) ?bool {
     return active.turn_settings.ultrafast_mode;
 }
 
-pub fn writeUltrafastConfigOption(w: *std.Io.Writer, current: bool) !void {
+fn writeUltrafastConfigOption(w: *std.Io.Writer, current: bool) !void {
     try w.writeAll("{\"id\":\"ultrafast\",\"name\":\"Ultrafast Mode\",\"description\":\"Uses the model's ultrafast Gateway lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(if (current) "true" else "false", w);
     try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
@@ -2866,7 +2866,7 @@ pub fn effortSupportedBy(efforts: model_capabilities.ReasoningEffortOptions, eff
     return false;
 }
 
-pub fn writeEffortConfigOption(
+fn writeEffortConfigOption(
     w: *std.Io.Writer,
     efforts: model_capabilities.ReasoningEffortOptions,
     current: types.ReasoningEffort,

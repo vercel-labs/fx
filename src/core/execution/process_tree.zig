@@ -110,7 +110,7 @@ pub const ActivitySample = struct {
     write_bytes: u64 = 0,
 };
 
-pub const ActivityGrowth = struct {
+const ActivityGrowth = struct {
     cpu: bool = false,
     writes: bool = false,
 };

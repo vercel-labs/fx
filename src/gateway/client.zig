@@ -80,7 +80,7 @@ pub fn networkFailureCause(err: anyerror) ?agent_stream_provider.NetworkFailureC
 /// was sent and no generation exists. Distinct from
 /// connected-but-failed errors (reset mid-stream, closed connection), which
 /// carry delivery ambiguity and belong to the retry class.
-pub fn isConnectivityFailure(err: anyerror) bool {
+fn isConnectivityFailure(err: anyerror) bool {
     return err == error.UnknownHostName or
         err == error.NameServerFailure or
         err == error.NoAddressReturned or
@@ -288,8 +288,8 @@ const e2e_gateway_models_url_env = "FX_TEST_GATEWAY_MODELS_URL";
 const e2e_gateway_credits_url_env = "FX_TEST_GATEWAY_CREDITS_URL";
 const default_gateway_base_url = gateway_endpoint.public_origin;
 pub const vercel_ai_gateway_team_header = "x-vercel-ai-gateway-team";
-pub const vercel_gateway_extended_time_header = "x-vercel-gateway-extended-time";
-pub const vercel_gateway_extended_time_value = "true";
+const vercel_gateway_extended_time_header = "x-vercel-gateway-extended-time";
+const vercel_gateway_extended_time_value = "true";
 /// Identifies fx on every AI Gateway request; the zig std.http default
 /// (`zig/<version> (std.http)`) is never sent to the gateway.
 pub const user_agent = "fx/" ++ build_options.app_version;
@@ -3262,7 +3262,7 @@ const GatewayCancelWatcher = struct {
 };
 
 /// A POST that `openBoundedPost` opens. Borrowed until its request ends.
-pub const PostTarget = struct {
+const PostTarget = struct {
     uri: std.Uri,
     authorization: ?[]const u8,
     extra_headers: []const std.http.Header = &.{},
@@ -3354,7 +3354,7 @@ fn bodyReadError(response: *const std.http.Client.Response) anyerror {
     return error.ReadFailed;
 }
 
-pub const OAuthFetchResult = struct {
+const OAuthFetchResult = struct {
     status: std.http.Status,
     dpop_nonce: ?[]u8 = null,
     date_header: ?[]u8 = null,
@@ -3426,7 +3426,7 @@ pub fn fetchOnOpenJobWithResponseHeaders(
 
 /// `std.http.Client.fetch` on a client the caller owns, without its panic on
 /// a body read that fails. Redirects are not followed, as in `fetchWholeBodyOnOpenJob`.
-pub fn fetchWithClient(client: *std.http.Client, options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
+fn fetchWithClient(client: *std.http.Client, options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
     const uri = try fetchUri(options);
     try tls_roots.prepareClient(client, uri);

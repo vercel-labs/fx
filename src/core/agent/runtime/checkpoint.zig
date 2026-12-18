@@ -92,7 +92,7 @@ pub const Meta = struct {
 };
 /// The longest libfx version or tool schema hash a host may give. A model id
 /// is bounded by `durable_model.max_bytes` instead.
-pub const max_meta_field_bytes: usize = 1024;
+const max_meta_field_bytes: usize = 1024;
 
 pub const Decoded = struct {
     history: []types.HistoryTurn,

@@ -36,13 +36,13 @@ const PolicyEvaluatedFileTargets = file_mutation_contract.PolicyEvaluatedFileTar
 const max_content_bytes: usize = 16 * 1024 * 1024;
 const max_total_content_bytes: usize = 32 * 1024 * 1024;
 
-pub const ParentCleanupResidueReason = enum {
+const ParentCleanupResidueReason = enum {
     not_empty,
     identity_changed,
     remove_failed,
 };
 
-pub const CreatedParentResidue = struct {
+const CreatedParentResidue = struct {
     component_index: usize,
     path_end: usize,
     permission_target_index: usize,
@@ -50,7 +50,7 @@ pub const CreatedParentResidue = struct {
     reason: ParentCleanupResidueReason,
 };
 
-pub const ApplyRejectionReason = enum {
+const ApplyRejectionReason = enum {
     binding_mismatch,
     stale_preimage,
     cancelled,
@@ -64,14 +64,14 @@ pub const ApplyRejection = struct {
     created_parent_residue: []const CreatedParentResidue,
 };
 
-pub const ChangeTrackerHandoff = struct {
+const ChangeTrackerHandoff = struct {
     kind: file_mutation_contract.Kind,
     raw_path: []const u8,
     previous_content: ?[]const u8,
     committed_at_ms: i64,
 };
 
-pub const FullViewSnapshot = struct {
+const FullViewSnapshot = struct {
     after_content: []const u8,
     lifecycle_id: types.ToolLifecycleId,
 };

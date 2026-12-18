@@ -67,7 +67,7 @@ pub const RawEntryClass = transcript_blocks.RawEntryClass;
 pub const TranscriptEntry = transcript_blocks.TranscriptEntry;
 pub const TranscriptPreparationSource = source_preparation.TranscriptPreparationSource;
 
-pub const VisibleTranscriptSnapshot = struct {
+const VisibleTranscriptSnapshot = struct {
     text: []u8,
     terminal_rows: u16,
     terminal_cols: u16,
@@ -119,7 +119,7 @@ pub const TranscriptCommitDiagnostic = struct {
     remaining_unplanned_scroll_rows: u16 = 0,
 };
 
-pub const StableTranscriptProjection = struct {
+const StableTranscriptProjection = struct {
     selection: ViewportSelection,
     visual_offset: u32,
     history_visual_offset: u32,
@@ -133,7 +133,7 @@ pub const StableTranscriptProjection = struct {
     measured_history_origin: ?transcript_painter.MeasuredHistoryOrigin = null,
 };
 
-pub const MeasuredResizeProjection = union(enum) {
+const MeasuredResizeProjection = union(enum) {
     stable,
     recovering: struct {
         accepted_visual_offset: u32,
@@ -142,7 +142,7 @@ pub const MeasuredResizeProjection = union(enum) {
 };
 
 /// Which entry of an older cycle Ctrl+O lands on when it pages into it.
-pub const ArchiveLanding = enum { first, last };
+const ArchiveLanding = enum { first, last };
 
 /// The first entry id of an older cycle replayed for Ctrl+O, far above the
 /// live ids so a page that joins it to the held entries keeps them apart.
@@ -304,7 +304,7 @@ const JoinedPageStore = struct {
 };
 
 /// An older compaction cycle replayed from the session log for Ctrl+O.
-pub const TranscriptArchive = struct {
+const TranscriptArchive = struct {
     /// Cycles before the held entries: 1 is the newest older one.
     back: u32,
     /// Whether the session log holds a cycle before this one.
@@ -5940,19 +5940,19 @@ const proof_feed_bytes: usize = 1024 * 1024;
 /// The same, for a frame that shows input.
 const proof_feed_bytes_with_input: usize = 16 * 1024;
 /// The smallest per-frame history budget `FX_TEST_HISTORY_SLICE_BYTES` may set.
-pub const min_test_history_bytes_per_frame: usize = 256;
+const min_test_history_bytes_per_frame: usize = 256;
 const history_slice_bytes_env = "FX_TEST_HISTORY_SLICE_BYTES";
 
 /// Returns `history_bytes_per_frame`, or `value` parsed as base-10 bytes
 /// and clamped to `[min_test_history_bytes_per_frame, history_bytes_per_frame]`.
 /// Unset or non-integer values keep the default.
-pub fn historySliceBytesFromValue(value: ?[]const u8) usize {
+fn historySliceBytesFromValue(value: ?[]const u8) usize {
     const text = value orelse return history_bytes_per_frame;
     const parsed = std.fmt.parseInt(usize, text, 10) catch return history_bytes_per_frame;
     return std.math.clamp(parsed, min_test_history_bytes_per_frame, history_bytes_per_frame);
 }
 
-pub const PaintTraceState = struct {
+const PaintTraceState = struct {
     transcript_top: u16 = 0,
     transcript_bottom: u16 = 0,
     transcript_start_line: usize = 0,
@@ -6053,7 +6053,7 @@ pub fn renderEntriesToBytes(
     return transcript_blocks.renderEntriesToBytes(alloc, entries, cols, styles);
 }
 
-pub const FullTranscriptPrimaryRestore = enum {
+const FullTranscriptPrimaryRestore = enum {
     changed,
     exact,
     resized,
@@ -6434,7 +6434,7 @@ pub const TranscriptSlot = blk: {
     break :blk @Struct(.auto, null, &transcript_slot_fields, &slot_types, &slot_attrs);
 };
 
-pub const max_staged_assistant_tails: usize = 4096;
+const max_staged_assistant_tails: usize = 4096;
 
 /// Where the part of a transcript that still changes starts: at entry
 /// `entry_id`, after the first `text_offset` bytes of its text when it is an

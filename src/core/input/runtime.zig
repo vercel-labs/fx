@@ -53,7 +53,7 @@ pub const ModelPicker = enum { ctrl_p, agent_choice, google_api_key };
 pub const CompactCommandMenu = enum { statusline, info_panel, workspace };
 
 /// The person's draft a model picker set aside, and that picker.
-pub const ModelPickerDraft = struct {
+const ModelPickerDraft = struct {
     picker: ModelPicker,
     draft: composer_stash.State,
 };

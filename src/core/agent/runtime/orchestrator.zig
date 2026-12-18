@@ -11796,7 +11796,7 @@ fn markCacheBreakpoint(stable: []ChatMessage) void {
     if (stable.len > 0) stable[stable.len - 1].cache_breakpoint = true;
 }
 
-pub const ContextCompactionRequest = struct {
+const ContextCompactionRequest = struct {
     operation_id: ?compaction_activity.OperationId = null,
     activity_origin: compaction_activity.Origin,
     failure_provenance: ?*?compaction_activity.ErrorProvenance = null,
@@ -11808,7 +11808,7 @@ pub const ContextCompactionRequest = struct {
     instructions: ?[]const u8 = null,
 };
 
-pub const BeforeSummary = struct {
+const BeforeSummary = struct {
     context: *anyopaque,
     run_fn: *const fn (context: *anyopaque) anyerror!void,
 };

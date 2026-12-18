@@ -28,7 +28,7 @@ pub const Expected = struct {
 
 /// A bug a test plants in the run, so that it can show its laws catch it
 /// (`src/ui/resize_tests.zig`).
-pub const TestPlant = enum {
+const TestPlant = enum {
     none,
     /// A run one row longer than the shadow shows.
     one_row_too_many,
@@ -57,7 +57,7 @@ pub fn run(alloc: Allocator, shadow: *const vt.Grid, expected: Expected, area_to
 
 /// What a recovering frame knows when it decides whether its screen follows
 /// its progress, so that it may scroll from there.
-pub const ProgressFacts = struct {
+const ProgressFacts = struct {
     /// Rows behind the live view are owed: no scroll from the progress
     /// writes them.
     owes_rows_behind_view: bool,
@@ -77,7 +77,7 @@ pub const ProgressFacts = struct {
 };
 
 /// A bug a test plants in `screenFollowsProgress`.
-pub const TestPlantFollows = enum {
+const TestPlantFollows = enum {
     none,
     /// Without an append, a run one row short of the planned rows is enough.
     planned_short_one,

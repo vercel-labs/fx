@@ -48,7 +48,7 @@ pub const e8_text = "fx did not run this command: the person declined copying th
 const e9_prefix = "fx did not run this command: remote setup failed: ";
 pub const e10_text = "fx did not run this command: this repository is not set up for remote commands. Set it up from the main conversation first.";
 const e14_text = "fx did not run this command: ~/.fx/sandbox/config.json changed since fx started. Restart fx to use it.";
-pub const e15_text = "fx did not run this command: the remote copy question was not answered in 15 minutes. Do not retry in this turn.";
+const e15_text = "fx did not run this command: the remote copy question was not answered in 15 minutes. Do not retry in this turn.";
 
 pub const SetupIntent = setup.Intent;
 
@@ -83,7 +83,7 @@ fn debugLine(context: ?*anyopaque, text: []const u8) void {
     debug_trace.logf("remote setup", "{s}", .{text});
 }
 
-pub const UserCheck = struct {
+const UserCheck = struct {
     slot: *remote_slot.Slot,
 
     pub fn store(self: *UserCheck, alloc: std.mem.Allocator, hash: TokenHash, user_id: []const u8) std.mem.Allocator.Error!void {

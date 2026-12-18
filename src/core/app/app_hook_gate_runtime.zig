@@ -50,7 +50,7 @@ pub const ModelChange = struct {
 };
 
 /// A model change that already applied, for its PostModelSwitch hooks. The check is observe-only: nothing applies when it ends.
-pub const ModelSwitch = struct {
+const ModelSwitch = struct {
     from: []const u8,
     to: []const u8,
 };

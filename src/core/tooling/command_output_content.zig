@@ -5,7 +5,7 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const CanonicalizeError = error{OutOfMemory};
+const CanonicalizeError = error{OutOfMemory};
 
 pub const Stream = enum {
     stdout,

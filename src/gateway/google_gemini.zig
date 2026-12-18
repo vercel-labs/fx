@@ -270,7 +270,7 @@ pub const Route = enum {
     plan,
 };
 
-pub fn routeForCredential(source: ?types.CredentialSource) ?Route {
+fn routeForCredential(source: ?types.CredentialSource) ?Route {
     const kind = source orelse return null;
     return switch (kind) {
         .gemini_api_key, .host_managed => .api_key,
@@ -323,7 +323,7 @@ fn formatResetDuration(alloc: Allocator, seconds: u64) Allocator.Error![]u8 {
     return alloc.print("{d} min", .{minutes});
 }
 
-pub const HttpFailurePlan = struct {
+const HttpFailurePlan = struct {
     kind: stream_provider.FailureKind,
     daily_limit: bool = false,
     needs_account_change: bool = false,

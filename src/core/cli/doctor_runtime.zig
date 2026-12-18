@@ -51,7 +51,7 @@ pub const Area = doctor_areas.Area;
 pub const Selection = doctor_areas.Selection;
 
 /// The name each check line shows, which also places it in its area.
-pub const CheckName = enum {
+const CheckName = enum {
     workspace,
     install,
     config,

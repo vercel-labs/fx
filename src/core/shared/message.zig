@@ -136,7 +136,7 @@ pub const Request = struct {
 };
 
 /// Frees an owned tool-call slice returned by the gateway.
-pub fn freeToolCalls(alloc: std.mem.Allocator, tool_calls: []const ToolCall) void {
+fn freeToolCalls(alloc: std.mem.Allocator, tool_calls: []const ToolCall) void {
     for (tool_calls) |call| {
         alloc.free(call.id);
         alloc.free(call.name);
