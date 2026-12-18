@@ -42,6 +42,7 @@ pub const AnswerServer = struct {
             // A client that stops reading early closes the connection. That
             // is expected for an answer over a size cap.
             writer.interface.writeAll(self.answer) catch {};
+            // The same early close fails the flush.
             writer.interface.flush() catch {};
         }
     };

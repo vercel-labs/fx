@@ -3339,6 +3339,7 @@ const MergedCommandResultFixture = struct {
     }
 
     fn deinit(self: *MergedCommandResultFixture, alloc: Allocator) void {
+        // Test cleanup: tmp.cleanup below removes the whole directory anyway.
         result_store.deleteManaged(&self.capability, self.handle) catch {};
         alloc.free(self.handle);
         self.capability.deinit();
@@ -8074,8 +8075,10 @@ const CommandReaderFixture = struct {
     }
 
     fn deinit(self: *CommandReaderFixture, alloc: Allocator) void {
+        // Test cleanup: tmp.cleanup below removes the whole directory anyway.
         result_store.deleteManaged(&self.result_capability, self.result_handle) catch {};
         alloc.free(self.result_handle);
+        // Test cleanup: tmp.cleanup below removes the whole directory anyway.
         self.replay_capability.delete(.command_artifacts, self.replay.handle) catch {};
         self.capture_arena.deinit();
         self.result_capability.deinit();

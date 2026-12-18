@@ -159,6 +159,7 @@ const helper = struct {
         var buffer: [16]u8 = undefined;
         const line = std.mem.print(&buffer, "{c}{d}\n", .{ sign, group }) catch return;
         if (std.c.write(fd, line.ptr, line.len) == line.len) return;
+        // A failed kill means the helper already ended; either way it gets no more lines.
         std.posix.kill(pid, .KILL) catch {};
         stdin = null;
     }
@@ -1241,6 +1242,7 @@ const SlowSink = struct {
 
     fn line(context: *anyopaque, bytes: []const u8) void {
         const s: *SlowSink = @ptrCast(@alignCast(context));
+        // Only its one test uses this sink, and that server exits, so the next read ends at EOF.
         testing.io.sleep(.fromMilliseconds(settle_ms), .awake) catch {};
         s.mutex.lockUncancelable(testing.io);
         defer s.mutex.unlock(testing.io);
@@ -1442,6 +1444,7 @@ const settle_ms = 40;
 fn endsWithin(pid: std.posix.pid_t, ms: u32) bool {
     for (0..ms / poll_step_ms) |_| {
         if (std.c.waitpid(pid, null, std.c.W.NOHANG) == pid) return true;
+        // A failed sleep only polls sooner, and the loop still ends after its count.
         testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake) catch {};
     }
     return false;

@@ -1090,6 +1090,8 @@ pub const Server = struct {
 
     /// Answers a server's request: a POST, or a line on stdio.
     fn reply(r: *Server, body: []const u8) Error!void {
+        // It fails only for a gone process, a 2026 server, which takes no answers, or a failed
+        // trace write.
         if (r.stdio) return r.proc.send(.response, body) catch {};
         try r.sendAux(.post, body, null);
     }
@@ -2117,6 +2119,7 @@ pub const Server = struct {
             // It never went out: the gate forgets it too.
             if (r.kept(key) != null) {
                 r.unkeep(key);
+                // The gate forgets the key before anything fails, and the send has its own error.
                 _ = r.auth.ended(key, .forgotten) catch {};
             }
             return err;
@@ -2287,6 +2290,7 @@ pub const Server = struct {
                 try w.field("requestId");
                 try w.int(@intCast(id));
                 try w.end();
+                // Only a trace write or a gone process fails it; the exit ends the request.
                 r.proc.send(.notification, body.written()) catch {};
             } else try r.stepLegacy(.{ .cancel = id }),
             .deliver => |d| if (r.stdio) try r.stdioDelivered(d.id, d.outcome) else switch (d.outcome) {
@@ -2343,6 +2347,7 @@ pub const Server = struct {
                 var body: std.Io.Writer.Allocating = .init(r.gpa);
                 defer body.deinit();
                 try era.writeInitialized(&body.writer);
+                // Only a trace write or a gone process fails it; the exit comes as its own event.
                 r.proc.send(.notification, body.written()) catch {};
             },
             .arm_probe_timer => |a| try r.timers.append(r.gpa, .{ .kind = .{ .probe = a.probe }, .due_ms = r.now() + r.startLeft(a.after_ms) }),
@@ -2352,6 +2357,7 @@ pub const Server = struct {
                 const run = if (r.stdio) r.era_generation else r.era_run;
                 const first = r.catalog_generation != run;
                 r.catalog_generation = run;
+                // The era step itself has no error; only a failed trace write can fail it.
                 if (r.stdio) r.proc.setEra(if (v == .legacy) .legacy else .modern) catch {};
                 r.stray_len = 0;
                 r.emit(.{ .ready = era.versionName(r.detector.config, v).? });

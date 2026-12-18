@@ -703,6 +703,7 @@ test "gateway endpoint settings, keys and addresses decode or are refused on fuz
 fn fuzzDecoders(_: void, smith: *std.testing.Smith) anyerror!void {
     var input: [max_key_bytes + 1]u8 = undefined;
     const bytes = input[0..@intCast(smith.slice(&input))];
+    // A refused key is a valid result here; the fuzzer checks only that the check never crashes.
     _ = validateKey(bytes) catch {};
     _ = isKeyFileName(bytes);
     _ = parseOrigin(bytes);

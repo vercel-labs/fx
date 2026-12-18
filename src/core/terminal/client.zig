@@ -2762,6 +2762,7 @@ fn killRecordedLeftovers(dir: std.Io.Dir) void {
     var it = dir.iterate();
     while (it.next(io_mod.getIo()) catch null) |entry| {
         const pid = testing_pid.parse(entry.name) catch continue;
+        // Test cleanup: most recorded processes are already gone, so a refused kill is normal.
         std.posix.kill(pid, .KILL) catch {};
     }
 }

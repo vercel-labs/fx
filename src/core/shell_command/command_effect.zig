@@ -2564,6 +2564,7 @@ fn expectParity(
         .exited => |code| try arena.print("exited {d}", .{code}),
         else => try arena.print("{any}", .{run.term}),
     };
+    // This call only prints the two reports' difference; the mismatch error returns next.
     std.testing.expectEqualStrings(
         try parityReport(arena, shell_name, command, expected, "exited 0", "", &.{}),
         try parityReport(arena, shell_name, command, actual, term, run.stderr, run.created),

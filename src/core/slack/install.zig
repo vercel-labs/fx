@@ -87,6 +87,7 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
     var accepted: ?browser.Accepted(oauth.FormCallback) = null;
     var saved = false;
     defer if (accepted) |*value| {
+        // The install's own result reaches the terminal; this page only tells the browser.
         respond_completion(value.stream, origin, saved) catch {};
         value.deinit();
     };

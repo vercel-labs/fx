@@ -1180,6 +1180,7 @@ const FakeCapture = struct {
             return .{ .failed = .out_of_memory };
         };
         generation.replay = "alias ll='ls -l'\n";
+        // Test fake: only memory can fail the put, and a test that needs the name then fails.
         generation.names.put(generation.arena.allocator(), "ll", {}) catch {};
         return .{ .ready = generation };
     }
@@ -1326,6 +1327,7 @@ const TraceCapture = struct {
         generation.replay = "cd () {\n\talias ls=not-this\n\tbuiltin cd \"$@\"\n}\n" ++
             "alias gs=git\nalias ll='ls -l'\nalias ls='eza --icons'\nalias -g grep='$(rg)'\n";
         for ([_][]const u8{ "cd", "gs", "grep", "ll", "ls" }) |name| {
+            // Test fake: only memory can fail the put, and the test's name count then fails.
             generation.names.put(alloc, name, {}) catch {};
         }
         return .{ .ready = generation };
@@ -1371,6 +1373,7 @@ const SecretAliasCapture = struct {
         generation.replay = "alias ls='eza --icons'\n" ++
             "alias cat='ghp_" ++ text_utils.repeat("A", 36) ++ text_utils.repeat("B", 40) ++ "'\n";
         for ([_][]const u8{ "cat", "ls" }) |name| {
+            // Test fake: only memory can fail the put, and the test's name count then fails.
             generation.names.put(alloc, name, {}) catch {};
         }
         return .{ .ready = generation };

@@ -293,6 +293,7 @@ pub const ProcessProbe = struct {
         // `wait`'s to stop and stays listed until it is reaped. An empty group
         // fails with no such process, which leaves nothing to do.
         if (process_tree.exitedChildIsUncollected(self.pid)) {
+            // It fails only when the group is already empty.
             std.posix.kill(-self.pid, .KILL) catch {};
             process_group.release(self.slot);
         }
@@ -311,6 +312,7 @@ pub const ProcessProbe = struct {
 /// after doctor looked; then each tree is walked and killed. Their waiters
 /// then reap them.
 fn stopTrees(probes: []const *ProcessProbe) void {
+    // A failed stop only makes the wait below run longer; killTree then kills the tree.
     for (probes) |p| if (!p.done.load(.acquire) and p.pid != 0) std.posix.kill(-p.pid, .STOP) catch {};
     const limit = io_mod.milliTimestamp() + stop_land_ms;
     while (true) {
@@ -394,6 +396,7 @@ fn killTree(pid: std.posix.pid_t) void {
 }
 
 fn killGroup(pid: std.posix.pid_t) void {
+    // The check is fx's own unreaped child, so the kill can fail only when it has exited.
     std.posix.kill(-pid, .KILL) catch std.posix.kill(pid, .KILL) catch {};
 }
 

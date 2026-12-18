@@ -205,6 +205,7 @@ const LauncherControl = struct {
             const finished = self.phase == .command_started or
                 (self.phase == .shell_ready and self.command_path == null);
             if (finished) {
+                // The launcher's deferred delete tries this path once more when it ends.
                 std.Io.Dir.deleteFileAbsolute(
                     io_mod.getIo(),
                     self.control_path,
@@ -235,6 +236,7 @@ const LauncherControl = struct {
             .shell_ready => {
                 if (self.phase != .awaiting_shell) return false;
                 setEcho(std.posix.STDOUT_FILENO, true) catch {};
+                // The launcher's deferred delete tries this file once more when it ends.
                 std.Io.Dir.deleteFileAbsolute(
                     io_mod.getIo(),
                     self.bootstrap_path,
@@ -249,6 +251,7 @@ const LauncherControl = struct {
             .command_started => {
                 if (self.phase != .shell_ready or
                     self.command_path == null) return false;
+                // The launcher's deferred delete tries this file once more when it ends.
                 std.Io.Dir.deleteFileAbsolute(
                     io_mod.getIo(),
                     self.command_path.?,
@@ -368,6 +371,7 @@ fn writePrivateLauncherFile(path: []const u8, bytes: []const u8) !void {
             .permissions = private_file_permissions,
         },
     );
+    // Cleanup on a failed path: the caller gets the write error, and the file is private.
     errdefer std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), path) catch {};
     defer file.close(io_mod.getIo());
     try file.writeStreamingAll(io_mod.getIo(), bytes);
@@ -408,6 +412,7 @@ pub fn runLauncher(alloc: Allocator) !void {
 
     var bootstrap_created = false;
     defer if (bootstrap_created) {
+        // A leftover file is private to the user, and each launch picks a new random path.
         std.Io.Dir.deleteFileAbsolute(
             io_mod.getIo(),
             parsed.value.bootstrap_path,
@@ -420,6 +425,7 @@ pub fn runLauncher(alloc: Allocator) !void {
     bootstrap_created = true;
     var command_created = false;
     defer if (command_created) {
+        // A leftover file is private to the user, and each launch picks a new random path.
         std.Io.Dir.deleteFileAbsolute(
             io_mod.getIo(),
             parsed.value.command_path.?,
@@ -429,6 +435,7 @@ pub fn runLauncher(alloc: Allocator) !void {
         try writePrivateLauncherFile(parsed.value.command_path.?, command);
         command_created = true;
     }
+    // The path is usually absent, and a file that stays makes the listen below fail.
     std.Io.Dir.deleteFileAbsolute(
         io_mod.getIo(),
         parsed.value.control_path,
@@ -436,6 +443,7 @@ pub fn runLauncher(alloc: Allocator) !void {
     const address = try std.Io.net.UnixAddress.init(parsed.value.control_path);
     var server = try address.listen(io_mod.getIo(), .{});
     defer server.deinit(io_mod.getIo());
+    // A leftover socket file holds no data, and each launch picks a new random path.
     defer std.Io.Dir.deleteFileAbsolute(
         io_mod.getIo(),
         parsed.value.control_path,
@@ -1267,6 +1275,7 @@ const SupportedRegistry = struct {
             request.safety_ceiling_ms,
             cancelled,
         ) catch {
+            // The terminal is lost and the wait reports that, so no live terminal keeps the mark.
             reference.session.durable.finish_wait(
                 authorization.actor,
                 false,
@@ -6058,6 +6067,7 @@ const SecondCloser = struct {
                 waited = true;
                 return;
             }
+            // A failed yield only checks the lock once more.
             std.Thread.yield() catch {};
         }
     }

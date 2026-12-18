@@ -51,6 +51,7 @@ pub fn configureFromEnv(alloc: Allocator, workspace_root: []const u8) void {
     const options = loadOptionsFromEnv(alloc, workspace_root) catch return;
     defer if (options.file_path) |path| alloc.free(path);
     if (options.file_path == null and !options.stderr_enabled) return;
+    // Only the scope filter copy can fail, on out of memory; tracing then stays off.
     configure(options) catch {};
 }
 

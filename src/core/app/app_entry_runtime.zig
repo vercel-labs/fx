@@ -523,6 +523,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         else
             formatResumeHandoff(&message_buffer, handoff.session_id)) catch return .returned;
         debug_trace.logf("shutdown", "stage_begin name=resume_line_write", .{});
+        // The session is saved and the picker lists it, so a failed write loses only this hint.
         if (writes_last_words) deps.write_stdout(deps.stdout_ctx, message) catch {};
     }
     debug_trace.logf("shutdown", "exit_ready", .{});
@@ -985,6 +986,7 @@ fn reportUnexpectedInteractiveError(deps: RunDeps, err: anyerror) void {
     debug_trace.logf("core", "interactive error err={s}", .{@errorName(err)});
     var buffer: [1024]u8 = undefined;
     const message = deps.format_unexpected_error(&buffer, err) catch return;
+    // The trace above holds the error, and a broken stderr has no other place to show it.
     deps.write_stderr(deps.stderr_ctx, message) catch {};
 }
 
@@ -1080,6 +1082,7 @@ fn reportCrashReportSaved(deps: RunDeps, saved: trace_report.SavedCrashReport) v
 }
 
 fn writeStderr(deps: RunDeps, text: []const u8) void {
+    // A broken stderr leaves no other place to show the text.
     deps.write_stderr(deps.stderr_ctx, text) catch {};
 }
 

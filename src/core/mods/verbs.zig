@@ -935,6 +935,7 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
             // Then a closed stderr loses only the preview, and the install still runs. The check before the install
             // covers a hang-up during the preview.
             try failIfStdioHungUp(c);
+            // The result line goes to stdout, so a closed stderr loses only this preview.
             c.err.writeAll(preview_text) catch {};
             // Flush now, so a terminal shows the preview before the buffered result line.
             c.err.flush() catch {};
@@ -1083,6 +1084,7 @@ noinline fn runSingleUpdate(
                         // command"). Then a closed stderr loses only the preview, and the update still runs. The check before
                         // the update covers a hang-up during the preview.
                         try failIfStdioHungUp(c);
+                        // The result goes to stdout, so a closed stderr loses only this preview.
                         writeUpdatePreview(c.err, preview_text, diff) catch {};
                         // Flush now, so a terminal shows the preview before the buffered result line.
                         c.err.flush() catch {};

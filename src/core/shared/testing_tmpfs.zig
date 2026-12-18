@@ -22,6 +22,7 @@ pub const TmpfsDir = struct {
         errdefer alloc.free(path);
         const name = path["/dev/shm/".len..];
         shm.createDir(io, name, .default_dir) catch return error.SkipZigTest;
+        // Cleanup on a failed open: the test already fails with that error.
         errdefer shm.deleteTree(io, name) catch {};
         return .{ .dir = try shm.openDir(io, name, .{ .iterate = true }), .path = path };
     }
@@ -32,6 +33,7 @@ pub const TmpfsDir = struct {
         if (std.Io.Dir.openDirAbsolute(io, "/dev/shm", .{})) |shm| {
             var parent = shm;
             defer parent.close(io);
+            // A folder left on tmpfs goes away at the next reboot.
             parent.deleteTree(io, self.path["/dev/shm/".len..]) catch {};
         } else |_| {}
         alloc.free(self.path);

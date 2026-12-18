@@ -423,6 +423,7 @@ pub const Catalog = struct {
         // As `searchTools`: tools cancelled before they load start no server.
         if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
         const servers = c.currentServers();
+        // Only a head start: the `refresh` below asks for the same list and returns its error.
         for (servers) |s| if (s.always_loaded) c.runtime.prepare(s.name) catch {};
         for (servers) |s| if (s.always_loaded) try c.refresh(s.name, cancel);
         var loaded: selected_schema.AlwaysLoaded = .init(limits);
@@ -1940,6 +1941,7 @@ fn waitUntil(context: anytype, comptime holds: fn (@TypeOf(context)) bool) !void
     var waited_ms: u64 = 0;
     while (!holds(context)) : (waited_ms += 5) {
         try testing.expect(waited_ms < 10_000);
+        // A failed sleep only checks `holds` again; the ten-second limit still ends the loop.
         std.Io.sleep(testing.io, .fromMilliseconds(5), .awake) catch {};
     }
 }

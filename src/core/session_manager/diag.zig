@@ -114,6 +114,7 @@ pub const Recorder = struct {
         const r: *Recorder = @ptrCast(@alignCast(context.?));
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
+        // A lost kind lowers the count a test reads, so that test fails.
         r.kinds.append(r.gpa, event.kind) catch {};
     }
 

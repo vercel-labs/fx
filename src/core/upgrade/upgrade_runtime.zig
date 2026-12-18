@@ -206,6 +206,7 @@ fn upgradeWorkerInner(
     const rand_hex = std.fmt.bytesToHex(rand_buf, .lower);
     const tmp_dir = try fmt_rt.allocPrint(alloc, "{s}/fx-upgrade-{s}", .{ tmp_base, rand_hex });
     defer alloc.free(tmp_dir);
+    // A leftover download in the temp directory holds no user data, and the result does not use it.
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
 
     std.Io.Dir.createDirAbsolute(io_mod.getIo(), tmp_dir, .default_dir) catch {
@@ -350,6 +351,7 @@ fn progressWait(done: *std.atomic.Value(bool), progress: *ProgressState, worker_
         }
         io_mod.sleep(50 * std.time.ns_per_ms);
     }
+    // A stderr that fails here has no reader left to see the stale progress row.
     if (rendered_row) stderr.writeStreamingAll(zio, "\r\x1b[K") catch {};
 }
 

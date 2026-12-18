@@ -2633,6 +2633,7 @@ const TestRepos = struct {
         const alternates = try std.Io.Dir.path.join(self.arena, &.{ try self.store(repo), "objects", "info", "alternates" });
         const aside = try self.path("alternates.aside");
         try std.Io.Dir.renameAbsolute(alternates, aside, testing.io);
+        // A store left without alternates fails any later check that needs them.
         defer std.Io.Dir.renameAbsolute(aside, alternates, testing.io) catch {};
         return self.storeGit(repo, args);
     }
@@ -2647,6 +2648,7 @@ const TestRepos = struct {
         const alternates = try std.Io.Dir.path.join(self.arena, &.{ try self.store(repo), "objects", "info", "alternates" });
         const aside = try self.path("alternates.aside");
         try std.Io.Dir.renameAbsolute(alternates, aside, testing.io);
+        // A store left without alternates fails any later check that needs them.
         defer std.Io.Dir.renameAbsolute(aside, alternates, testing.io) catch {};
         return self.succeeds(self.root, &.{ "--git-dir", try self.store(repo), "cat-file", "-e", oid });
     }
@@ -5896,6 +5898,7 @@ fn blockedFolder(repos: TestRepos, store_dir: []const u8) !?[]const u8 {
 }
 
 fn unblock(path: []const u8) void {
+    // Only cleanup needs the mode back; a blocked folder stays in the test's temporary folder.
     setFolderMode(path, 0o700) catch {};
 }
 

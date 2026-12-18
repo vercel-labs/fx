@@ -1277,6 +1277,7 @@ fn expectExistingLargeResultSurvivesPreparationFailure(
         bytes[0..],
     );
     defer base.free(seeded_handle);
+    // Cleanup: tmp.cleanup removes the results folder anyway.
     defer deleteManaged(&capability, seeded_handle) catch {};
 
     var reached_success = false;

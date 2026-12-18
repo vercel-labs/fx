@@ -9016,6 +9016,7 @@ const HeldRefreshTransport = struct {
         self.token_request_seen.store(true, .seq_cst);
         while (!self.release.load(.seq_cst)) {
             if (request.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+            // A failed yield only checks the flags once more.
             std.Thread.yield() catch {};
         }
         return .{
@@ -9106,6 +9107,7 @@ test "process exit leaves a prompt's credential refresh running instead of waiti
 /// not report fails its test instead of hanging.
 fn holdUntilJoinReported(seen: u32) void {
     const until_ms = io_mod.awakeMilliTimestamp() + 5_000;
+    // A failed yield only checks the count once more.
     while (input_loop_guard.reportCountForTest() == seen and io_mod.awakeMilliTimestamp() < until_ms) std.Thread.yield() catch {};
 }
 

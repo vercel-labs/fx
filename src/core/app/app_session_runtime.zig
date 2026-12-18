@@ -5294,6 +5294,7 @@ pub fn Runtime(comptime App: type) type {
                     try agent.session.appendHistoryEntry(app.alloc, prepared);
                 }
                 if (snapshot_file_ownership) |ownership| ownership.transfer();
+                // The title is a cache: the next committed turn derives it again.
                 ensureCachedSessionTitle(app, agent) catch {};
                 commitJsHostSnapshot(app, agent, "history_turn", .clear);
                 return null;
@@ -5312,6 +5313,7 @@ pub fn Runtime(comptime App: type) type {
                     try agent.session.appendHistoryEntry(app.alloc, prepared);
                 }
                 if (snapshot_file_ownership) |ownership| ownership.transfer();
+                // The title is a cache: the next committed turn derives it again.
                 ensureCachedSessionTitle(app, agent) catch {};
                 return save_failure;
             }
@@ -5323,6 +5325,7 @@ pub fn Runtime(comptime App: type) type {
                 try agent.session.appendHistoryEntry(app.alloc, prepared);
             }
             if (snapshot_file_ownership) |ownership| ownership.transfer();
+            // The title is a cache: the next committed turn derives it again.
             ensureCachedSessionTitle(app, agent) catch {};
             commitJsHostSnapshot(app, agent, "history_turn", .clear);
             return null;
@@ -5502,12 +5505,14 @@ pub fn Runtime(comptime App: type) type {
                 if (patch.model == null and isLaterInstance(app, agent)) {
                     without_run_model = withSavedModel(app.alloc, v2, preferences) catch |err| {
                         result.session_error = err;
+                        // Every caller reports result.session_error, so the failure still shows.
                         warnDegraded(app, agent, err) catch {};
                         return result;
                     };
                 }
                 v2.setPreferences(without_run_model orelse preferences) catch |err| {
                     result.session_error = err;
+                    // Every caller reports result.session_error, so the failure still shows.
                     warnDegraded(app, agent, err) catch {};
                 };
                 return result;
@@ -16051,7 +16056,7 @@ const CaptureLabelRecorder = struct {
         _ = context.session.saveWorkspaceCapture(turn, payload, switch (phase) {
             .start => .start,
             .end => .end,
-        }) catch {};
+        }) catch {}; // A failed save leaves out the label, and the test that reads it fails.
     }
 };
 

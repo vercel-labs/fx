@@ -1344,6 +1344,7 @@ const AskContext = struct {
                 .id => |id| .{ .id = id },
             }, self.workspace_root, .ask) catch |err| {
                 if (store.conversionProblem()) |problem| {
+                    // The error below sets the exit status, and the problem line still follows.
                     self.writeStderr("fx ask: the session can't be converted: ") catch {};
                     self.writeSafeLine(problem);
                     // Said in full: the caller adds no second line for it.
@@ -5309,6 +5310,7 @@ fn onWebSearchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebSe
     defer alloc.free(line);
     ctx.web_search_progress_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.web_search_progress_mutex.unlock(io_mod.getIo());
+    // A progress line is transient, and a failed stderr write has nowhere else to go.
     ctx.writeLine(line) catch {};
 }
 
@@ -5320,6 +5322,7 @@ fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFet
     defer alloc.free(line);
     ctx.web_search_progress_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.web_search_progress_mutex.unlock(io_mod.getIo());
+    // A progress line is transient, and a failed stderr write has nowhere else to go.
     ctx.writeLine(line) catch {};
 }
 

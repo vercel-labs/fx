@@ -848,6 +848,7 @@ fn silentPeer(io: std.Io, path: []const u8) void {
     probe.close(io);
     const stream = server.accept(io) catch return;
     defer stream.close(io);
+    // Only a test's own thread runs this peer, and nothing cancels that thread.
     io.sleep(.fromMilliseconds(2_000), .awake) catch {};
 }
 

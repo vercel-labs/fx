@@ -1660,6 +1660,7 @@ pub fn writeFileAtomic(alloc: std.mem.Allocator, path: []const u8, text: []const
     defer alloc.free(temp_path);
 
     var cleanup_temp = true;
+    // Cleanup on a failed write: the caller already gets its error.
     defer if (cleanup_temp) std.Io.Dir.deleteFileAbsolute(getIo(), temp_path) catch {};
 
     {
@@ -1866,6 +1867,7 @@ fn validateReplaceTarget(dir: std.Io.Dir, name: []const u8) !void {
 fn cleanupVerifiedTemp(dir: std.Io.Dir, name: []const u8) void {
     const stat = dir.statFile(getIo(), name, .{ .follow_symlinks = false }) catch return;
     if (stat.kind != .file or stat.nlink != 1) return;
+    // Cleanup on a failed replace: the caller already gets its error.
     dir.deleteFile(getIo(), name) catch {};
 }
 
@@ -2161,6 +2163,7 @@ pub fn copyFileAtomic(alloc: std.mem.Allocator, source_path: []const u8, dest_pa
     defer alloc.free(temp_path);
 
     var cleanup_temp = true;
+    // Cleanup on a failed copy: the caller already gets its error.
     defer if (cleanup_temp) std.Io.Dir.deleteFileAbsolute(zio, temp_path) catch {};
 
     {

@@ -1136,6 +1136,7 @@ const DripProxy = struct {
     }
 
     fn stop(d: *DripProxy) void {
+        // The drip server's own end, often Canceled, is not what the tests check.
         if (d.serving) |*f| f.cancel(std.testing.io) catch {};
         d.server.deinit(std.testing.io);
     }

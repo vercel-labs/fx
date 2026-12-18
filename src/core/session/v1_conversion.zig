@@ -218,6 +218,7 @@ pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete:
             else => {
                 debug_trace.logf("convert", "action=KindUnknown session={s} err={t}", .{ id, err });
                 var problem: Problem = .{};
+                // Its only error comes after recordUnsafe wrote the problem, so the problem is set.
                 kindProblem(&store, alloc, id, err, &problem) catch {};
                 roots.appendAssumeCapacity(.{ .id = id, .unreadable = try alloc.dupe(u8, problem.text()) });
                 continue;
