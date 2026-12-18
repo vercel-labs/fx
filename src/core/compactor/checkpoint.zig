@@ -323,7 +323,7 @@ pub fn contextStart(history: []const types.HistoryTurn) ?usize {
 /// Checkpoints written by the previous compactor name a state file in the
 /// session's tool-results store that holds the user messages word for word
 /// and the summary, as `fx-compaction-state-v1 <handle> <bytes> <sha256>`.
-pub const LegacyStateRef = struct {
+const LegacyStateRef = struct {
     handle: []const u8,
     bytes: usize,
     sha256: [32]u8,

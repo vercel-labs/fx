@@ -225,7 +225,7 @@ pub fn responsesEndpoint() error{InvalidE2EXaiGrokEndpoint}![]const u8 {
 
 pub const max_extra_headers = 8;
 
-pub const HeaderOptions = struct {
+const HeaderOptions = struct {
     /// Sends the subscription proxy's token-auth headers.
     subscription: bool,
     client_version: ?[]const u8 = null,

@@ -94,7 +94,7 @@ fn writeQuotedBlockContent(
 }
 
 /// How `writeListLine` draws ordered list numbers.
-pub const OrderedMarkers = enum {
+const OrderedMarkers = enum {
     as_written,
     /// Padded by `orderedMarkerPad`. The caller moves the lines nested in
     /// the item by the same amount.

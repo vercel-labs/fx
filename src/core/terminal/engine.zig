@@ -27,9 +27,9 @@ const checkpoint_magic = "FXTE";
 pub fn supportsCheckpointRevision(revision: u16) bool {
     return revision >= checkpoint_legacy_revision and revision <= checkpoint_schema_revision;
 }
-pub const max_reply_effects: usize = 16;
-pub const max_reply_effect_bytes: usize = 256;
-pub const max_reply_effect_total_bytes: usize = 4096;
+const max_reply_effects: usize = 16;
+const max_reply_effect_bytes: usize = 256;
+const max_reply_effect_total_bytes: usize = 4096;
 const max_csi_params: usize = 16;
 const max_csi_intermediates: usize = 2;
 /// The longest OSC or DCS payload the engine reads. A longer one fails the
@@ -51,13 +51,13 @@ const hyperlink_compact_interval: usize = 256;
 const max_hyperlink_pool_bytes: usize = 4 * 1024 * 1024;
 const max_combining_pool_bytes: usize = 4 * 1024 * 1024;
 
-pub const FeedMode = enum {
+const FeedMode = enum {
     native_live,
     tmux_live,
     journal_replay,
 };
 
-pub const ProtocolReply = struct {
+const ProtocolReply = struct {
     bytes: []u8,
 };
 

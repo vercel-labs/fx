@@ -8,9 +8,9 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const relative_dir = "artifacts/web-fetch";
-pub const default_max_bytes: usize = 50 * 1024 * 1024;
-pub const default_max_files: usize = 1024;
+const relative_dir = "artifacts/web-fetch";
+const default_max_bytes: usize = 50 * 1024 * 1024;
+const default_max_files: usize = 1024;
 
 pub const Limits = struct {
     max_bytes: usize = default_max_bytes,
@@ -418,7 +418,7 @@ fn normalizedMime(alloc: Allocator, mime_type: []const u8) ![]u8 {
     return out;
 }
 
-pub fn extensionForMime(mime_type: []const u8) []const u8 {
+fn extensionForMime(mime_type: []const u8) []const u8 {
     const parameter_start = std.mem.findScalar(u8, mime_type, ';') orelse mime_type.len;
     const trimmed = std.mem.trim(u8, mime_type[0..parameter_start], " \t\r\n");
     if (std.ascii.eqlIgnoreCase(trimmed, "application/pdf")) return "pdf";

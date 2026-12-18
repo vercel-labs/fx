@@ -82,13 +82,13 @@ pub const ViewportSelection = struct {
     split_suffix_start_line: usize = 0,
 };
 
-pub const WelcomeDecision = enum {
+const WelcomeDecision = enum {
     none,
     pinned_welcome,
     dropped_partial_welcome,
 };
 
-pub const BuildInput = struct {
+const BuildInput = struct {
     top_row: u16,
     bottom_row: u16,
     line_visual_rows: []const u16,
@@ -98,7 +98,7 @@ pub const BuildInput = struct {
     tail_kind: ?TranscriptBlockKind = null,
 };
 
-pub const BuildResult = struct {
+const BuildResult = struct {
     selection: ViewportSelection,
     rows_budget_unused: u16,
     replaceable_line_index: usize,
@@ -108,7 +108,7 @@ pub const BuildResult = struct {
     original_total_lines: usize,
 };
 
-pub const TailOffsetRequest = struct {
+const TailOffsetRequest = struct {
     total_rows: u32,
     visible_rows: u16,
     policy: TailViewportPolicy,
@@ -187,7 +187,7 @@ test "tail viewport preserves an unpinned row across appended output" {
     try std.testing.expectEqual(@as(u32, 0), pinned.rows_from_bottom);
 }
 
-pub const RowForLineInput = struct {
+const RowForLineInput = struct {
     selection: ViewportSelection,
     bytes: []const u8,
     line_index: usize,
@@ -279,7 +279,7 @@ pub fn hardLineRefAt(lines: HardLineStarts, total_len: usize, index: usize) Line
     return .{ .start = @intCast(start), .len = @intCast(end - start) };
 }
 
-pub fn hardLineIndexAtWithPolicy(bytes: []const u8, offset: usize) usize {
+fn hardLineIndexAtWithPolicy(bytes: []const u8, offset: usize) usize {
     var line: usize = 0;
     var i: usize = 0;
     const end = @min(offset, bytes.len);
@@ -289,17 +289,17 @@ pub fn hardLineIndexAtWithPolicy(bytes: []const u8, offset: usize) usize {
     return line;
 }
 
-pub fn transcriptLineAt(starts: []const usize, total_len: usize, index: usize) LineRef {
+fn transcriptLineAt(starts: []const usize, total_len: usize, index: usize) LineRef {
     const start = starts[index];
     const end = if (index + 1 < starts.len) starts[index + 1] - 1 else total_len;
     return .{ .start = @intCast(start), .len = @intCast(end - start) };
 }
 
-pub fn hardLineIndexAt(bytes: []const u8, offset: usize) usize {
+fn hardLineIndexAt(bytes: []const u8, offset: usize) usize {
     return hardLineIndexAtWithPolicy(bytes, offset);
 }
 
-pub fn hardLineAt(bytes: []const u8, index: usize) []const u8 {
+fn hardLineAt(bytes: []const u8, index: usize) []const u8 {
     var line: usize = 0;
     var start: usize = 0;
     var i: usize = 0;
@@ -316,7 +316,7 @@ pub fn hardLineAt(bytes: []const u8, index: usize) []const u8 {
     return "";
 }
 
-pub fn sumVisualRows(line_visual_rows: []const u16, start_line: usize, end_line: usize) u16 {
+fn sumVisualRows(line_visual_rows: []const u16, start_line: usize, end_line: usize) u16 {
     var total: u32 = 0;
     var line = start_line;
     while (line < end_line) : (line += 1) {
@@ -325,7 +325,7 @@ pub fn sumVisualRows(line_visual_rows: []const u16, start_line: usize, end_line:
     return @intCast(@min(total, @as(u32, std.math.maxInt(u16))));
 }
 
-pub fn suffixStartForRowsBudget(line_visual_rows: []const u16, min_start: usize, total_lines: usize, rows_budget: u16) usize {
+fn suffixStartForRowsBudget(line_visual_rows: []const u16, min_start: usize, total_lines: usize, rows_budget: u16) usize {
     var remaining = rows_budget;
     var start = total_lines;
     while (start > min_start) {

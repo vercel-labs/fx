@@ -336,7 +336,7 @@ pub const prefix_len = magic.len + 2 * @sizeOf(u32);
 
 /// Pure: the header's length from the file's first bytes, so a reader knows
 /// how much more to read. Null when the bytes are too few to say.
-pub fn headerLen(head: []const u8) DecodeError!?u32 {
+fn headerLen(head: []const u8) DecodeError!?u32 {
     if (head.len < prefix_len) return if (std.mem.startsWith(u8, magic, head)) null else error.BadRecentFile;
     if (!std.mem.startsWith(u8, head, magic)) return error.BadRecentFile;
     return std.mem.readInt(u32, head[magic.len..][0..4], .little);
@@ -422,7 +422,7 @@ pub fn decodeRows(arena: std.mem.Allocator, bytes: []const u8, entry: Header.Ent
     return (try decodeFirstRows(arena, bytes, entry, rows_per_scope + 1)).rows;
 }
 
-pub const FirstRows = struct {
+const FirstRows = struct {
     rows: []const Summary,
     /// Rows past `max_rows` were left undecoded.
     more: bool,
@@ -430,7 +430,7 @@ pub const FirstRows = struct {
 
 /// Pure: as `decodeRows`, but decodes no more than `max_rows` rows, so a
 /// first page parses what it can show and not the whole scope.
-pub fn decodeFirstRows(arena: std.mem.Allocator, bytes: []const u8, entry: Header.Entry, max_rows: usize) DecodeError!FirstRows {
+fn decodeFirstRows(arena: std.mem.Allocator, bytes: []const u8, entry: Header.Entry, max_rows: usize) DecodeError!FirstRows {
     var rows: std.ArrayList(Summary) = .empty;
     var at: usize = 0;
     while (at < bytes.len) {

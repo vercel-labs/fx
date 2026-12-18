@@ -28,8 +28,8 @@ pub const default_model_notice = "Token Pass is active, so fx uses " ++ default_
 /// share. A team's pass pays for a handful of models; one ID may be as long as
 /// any saved model ID (`durable_model.max_bytes`), and a mark past either
 /// limit is dropped, and the trace says so.
-pub const max_team_models = 64;
-pub const max_team_model_bytes = 8 * 1024;
+const max_team_models = 64;
+const max_team_model_bytes = 8 * 1024;
 
 /// The models AI Gateway marks as paid by a team's Token Pass, in a fixed
 /// buffer so any thread can take a copy without allocating. The IDs share
@@ -140,7 +140,7 @@ pub fn offersFastMode(paid_by_pass: bool, supports_fast_mode: bool) bool {
 }
 
 /// How a credential names its team, for the saved answer.
-pub const IdentityKind = enum {
+const IdentityKind = enum {
     /// fx login: the account and the team it chose. Its token changes as it
     /// renews, so the token is not part of the identity.
     login,
@@ -179,27 +179,27 @@ pub fn identity(buf: *[identity_len]u8, kind: IdentityKind, subject: []const u8,
 const provider_slug = "token-pass";
 
 /// Where a team buys Token Pass.
-pub const purchase_url = "https://vercel.com/get/token-pass";
+const purchase_url = "https://vercel.com/get/token-pass";
 
 /// The dim line under the Vercel team notice for a team that AI Gateway says
 /// has no active Token Pass.
 /// "Vercel Token Pass" is an OSC 8 link to `purchase_url`, so the terminal
 /// shows the name and not the address.
-pub const offer_line = "Get $150 of tokens for $30 with \x1b]8;;" ++ purchase_url ++ "\x1b\\Vercel Token Pass\x1b]8;;\x1b\\.";
+const offer_line = "Get $150 of tokens for $30 with \x1b]8;;" ++ purchase_url ++ "\x1b\\Vercel Token Pass\x1b]8;;\x1b\\.";
 
 /// Plain-text form of `offer_line` for CLI output where OSC 8 escapes are not
 /// rendered.
-pub const plain_offer_line = "Get $150 of tokens for $30 with Vercel Token Pass (" ++ purchase_url ++ ").";
+const plain_offer_line = "Get $150 of tokens for $30 with Vercel Token Pass (" ++ purchase_url ++ ").";
 
 /// Confirmation line when a team has an active Token Pass and no balance was
 /// returned.
-pub const active_line = "Vercel Token Pass is active.";
+const active_line = "Vercel Token Pass is active.";
 
 /// How a Token Pass login or team notice formats links.
-pub const LinkStyle = enum { osc8, plain };
+const LinkStyle = enum { osc8, plain };
 
 /// What fx shows under a Vercel login or team selection notice.
-pub const TeamNotice = union(enum) {
+const TeamNotice = union(enum) {
     /// The team has an active Token Pass, with its raw remaining credit when
     /// AI Gateway returned one.
     active: ?[]const u8,
@@ -227,7 +227,7 @@ pub fn resolveTeamNotice(
 
 /// Formats a non-negative decimal credit string as `$X.XX` into `buf`, or
 /// returns null when `raw` is not a plain finite dollar amount.
-pub fn formatCreditAmount(buf: []u8, raw: []const u8) ?[]const u8 {
+fn formatCreditAmount(buf: []u8, raw: []const u8) ?[]const u8 {
     if (raw.len == 0 or raw.len > 32) return null;
     var dots: usize = 0;
     var digits: usize = 0;

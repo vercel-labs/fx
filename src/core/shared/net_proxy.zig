@@ -33,9 +33,9 @@ const Protocol = std.http.Client.Protocol;
 const Connection = std.http.Client.Connection;
 
 /// The longest proxy URL read. A longer one is ignored and traced.
-pub const max_proxy_url_bytes = 2048;
+const max_proxy_url_bytes = 2048;
 /// The longest NO_PROXY value kept. The rest is ignored and traced.
-pub const max_no_proxy_bytes = 4096;
+const max_no_proxy_bytes = 4096;
 
 /// One proxy, held in fixed buffers so its slices stay valid for the process.
 pub const Route = struct {
@@ -236,7 +236,7 @@ pub fn newClient(alloc: std.mem.Allocator) std.http.Client {
 
 /// The proxy for each scheme, for a client that another module holds.
 /// `https` is always null, for the reason `newClient` gives.
-pub const Proxies = struct {
+const Proxies = struct {
     http: ?*std.http.Client.Proxy,
     https: ?*std.http.Client.Proxy = null,
 };
@@ -248,7 +248,7 @@ pub fn proxies() Proxies {
 
 /// Whether `text` is one or more ASCII digits: what `std.fmt.parseInt` takes
 /// beyond the number itself, such as a sign or a separator, is not.
-pub fn allDigits(text: []const u8) bool {
+fn allDigits(text: []const u8) bool {
     if (text.len == 0) return false;
     for (text) |byte| if (!std.ascii.isDigit(byte)) return false;
     return true;
@@ -322,7 +322,7 @@ fn connectPlainDirect(client: *std.http.Client, host: HostName, port: u16) std.h
 }
 
 /// How a proxy answered fx's CONNECT.
-pub const TunnelError = error{
+const TunnelError = error{
     /// The proxy wants other credentials (407): those in the proxy URL are
     /// wrong or missing. Retrying cannot help.
     ProxyAuthenticationRequired,

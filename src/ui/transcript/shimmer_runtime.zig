@@ -15,7 +15,7 @@ const paint_plan = render_engine.paint_plan;
 
 const surface_shimmer_paint_trace_fmt = "shimmer_surface_paint row={d} visible={s} over_footer={s} label_bytes={d} label_hash={x}";
 
-pub const ActivityPaintInput = struct {
+const ActivityPaintInput = struct {
     label: []const u8,
     tool_label: ?[]const u8 = null,
     shimmer_pos: i16,

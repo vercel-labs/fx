@@ -68,7 +68,7 @@ pub const RawEntryClass = transcript_blocks.RawEntryClass;
 pub const TranscriptEntry = transcript_blocks.TranscriptEntry;
 pub const TranscriptPreparationSource = source_preparation.TranscriptPreparationSource;
 
-pub const VisibleTranscriptSnapshot = struct {
+const VisibleTranscriptSnapshot = struct {
     text: []u8,
     terminal_rows: u16,
     terminal_cols: u16,
@@ -120,7 +120,7 @@ pub const TranscriptCommitDiagnostic = struct {
     remaining_unplanned_scroll_rows: u16 = 0,
 };
 
-pub const StableTranscriptProjection = struct {
+const StableTranscriptProjection = struct {
     selection: ViewportSelection,
     visual_offset: u32,
     history_visual_offset: u32,
@@ -134,7 +134,7 @@ pub const StableTranscriptProjection = struct {
     measured_history_origin: ?transcript_painter.MeasuredHistoryOrigin = null,
 };
 
-pub const MeasuredResizeProjection = union(enum) {
+const MeasuredResizeProjection = union(enum) {
     stable,
     recovering: struct {
         accepted_visual_offset: u32,
@@ -143,7 +143,7 @@ pub const MeasuredResizeProjection = union(enum) {
 };
 
 /// Which entry of an older cycle Ctrl+O lands on when it pages into it.
-pub const ArchiveLanding = enum { first, last };
+const ArchiveLanding = enum { first, last };
 
 /// The first entry id of an older cycle replayed for Ctrl+O, far above the
 /// live ids so a page that joins it to the held entries keeps them apart.
@@ -296,7 +296,7 @@ const JoinedPageStore = struct {
 };
 
 /// An older compaction cycle replayed from the session log for Ctrl+O.
-pub const TranscriptArchive = struct {
+const TranscriptArchive = struct {
     /// Cycles before the held entries: 1 is the newest older one.
     back: u32,
     /// Whether the session log holds a cycle before this one.
@@ -5923,19 +5923,19 @@ const proof_feed_bytes: usize = 1024 * 1024;
 /// The same, for a frame that shows input.
 const proof_feed_bytes_with_input: usize = 16 * 1024;
 /// The smallest per-frame history budget `FX_TEST_HISTORY_SLICE_BYTES` may set.
-pub const min_test_history_bytes_per_frame: usize = 256;
+const min_test_history_bytes_per_frame: usize = 256;
 const history_slice_bytes_env = "FX_TEST_HISTORY_SLICE_BYTES";
 
 /// Returns `history_bytes_per_frame`, or `value` parsed as base-10 bytes
 /// and clamped to `[min_test_history_bytes_per_frame, history_bytes_per_frame]`.
 /// Unset or non-integer values keep the default.
-pub fn historySliceBytesFromValue(value: ?[]const u8) usize {
+fn historySliceBytesFromValue(value: ?[]const u8) usize {
     const text = value orelse return history_bytes_per_frame;
     const parsed = std.fmt.parseInt(usize, text, 10) catch return history_bytes_per_frame;
     return std.math.clamp(parsed, min_test_history_bytes_per_frame, history_bytes_per_frame);
 }
 
-pub const PaintTraceState = struct {
+const PaintTraceState = struct {
     transcript_top: u16 = 0,
     transcript_bottom: u16 = 0,
     transcript_start_line: usize = 0,
@@ -5975,15 +5975,25 @@ const PendingToolDetailStart = struct {
     step_order: ?types.ToolStepOrder = null,
     command_placement: ?types.CommandPlacement = null,
     toolbox_entry: ?types.ToolboxEntryKind = null,
+    live_target: ?[]u8 = null,
+
+    /// Takes what core says the call's arguments name, so the record gets it
+    /// in the same commit as the arguments.
+    fn takeFacts(self: *PendingToolDetailStart, alloc: Allocator, target: ?[]const u8, toolbox_entry: ?types.ToolboxEntryKind) !void {
+        if (target) |value| self.live_target = try alloc.dupe(u8, value);
+        self.toolbox_entry = toolbox_entry;
+    }
 
     fn deinit(self: *PendingToolDetailStart, alloc: Allocator) void {
         const tool_name = self.tool_name;
         const arguments_json = self.arguments_json;
         const lifecycle_id = self.lifecycle_id;
+        const live_target = self.live_target;
         self.* = .{};
         if (tool_name) |value| alloc.free(value);
         if (arguments_json) |value| alloc.free(value);
         if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
+        if (live_target) |value| alloc.free(value);
     }
 };
 
@@ -6036,7 +6046,7 @@ pub fn renderEntriesToBytes(
     return transcript_blocks.renderEntriesToBytes(alloc, entries, cols, styles);
 }
 
-pub const FullTranscriptPrimaryRestore = enum {
+const FullTranscriptPrimaryRestore = enum {
     changed,
     exact,
     resized,
@@ -6417,7 +6427,7 @@ pub const TranscriptSlot = blk: {
     break :blk @Struct(.auto, null, &transcript_slot_fields, &slot_types, &slot_attrs);
 };
 
-pub const max_staged_assistant_tails: usize = 4096;
+const max_staged_assistant_tails: usize = 4096;
 
 /// Where the part of a transcript that still changes starts: at entry
 /// `entry_id`, after the first `text_offset` bytes of its text when it is an
@@ -7398,6 +7408,8 @@ pub const TranscriptRuntime = struct {
                 provisional.mcp_tool,
                 provisional.provider_executed,
                 provisional.step_order,
+                provisional.target,
+                provisional.toolbox_entry,
             ),
             .authoritative_started => |started| self.applyAuthoritativeLifecycle(
                 alloc,
@@ -7977,6 +7989,8 @@ pub const TranscriptRuntime = struct {
         mcp_tool: ?types.McpToolName,
         provider_executed: bool,
         step_order: ?types.ToolStepOrder,
+        target: ?[]const u8,
+        toolbox_entry: ?types.ToolboxEntryKind,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
@@ -7997,6 +8011,7 @@ pub const TranscriptRuntime = struct {
             detail_start.streaming = true;
             detail_start.provider_executed = provider_executed;
             detail_start.step_order = step_order;
+            try detail_start.takeFacts(alloc, target, toolbox_entry);
             const owned_name = try alloc.dupe(u8, name);
             errdefer alloc.free(owned_name);
             const line = try self.nextLifecycleStartLine(alloc, record.*, name, mcp_tool);
@@ -8032,6 +8047,7 @@ pub const TranscriptRuntime = struct {
         detail_start.streaming = true;
         detail_start.provider_executed = provider_executed;
         detail_start.step_order = step_order;
+        try detail_start.takeFacts(alloc, target, toolbox_entry);
         const entry_id = try self.createToolActivity(
             alloc,
             id,
@@ -9324,7 +9340,14 @@ pub const TranscriptRuntime = struct {
             if (pending.step_order) |order| detail.step_order = order;
             detail.streaming = pending.streaming;
             detail.provider_executed = pending.provider_executed;
-            detail.toolbox_entry = pending.toolbox_entry;
+            // What core said a call names only grows: a later start that
+            // names nothing keeps it.
+            if (pending.toolbox_entry) |entry| detail.toolbox_entry = entry;
+            if (pending.live_target) |target| {
+                if (detail.live_target) |old| alloc.free(old);
+                detail.live_target = target;
+                pending.live_target = null;
+            }
             if (pending.arguments_json) |arguments_json| {
                 if (detail.arguments_json) |old| alloc.free(old);
                 detail.arguments_json = arguments_json;
@@ -9351,6 +9374,7 @@ pub const TranscriptRuntime = struct {
             .step_order = pending.step_order,
             .command_placement = pending.command_placement,
             .toolbox_entry = pending.toolbox_entry,
+            .live_target = pending.live_target,
         };
         derived.noteEntryId(&self.notebook, entry_id);
         if (search.index == self.notebook.tool_details.items.len) {
@@ -9361,6 +9385,7 @@ pub const TranscriptRuntime = struct {
         pending.tool_name = null;
         pending.arguments_json = null;
         pending.lifecycle_id = null;
+        pending.live_target = null;
         self.markTranscriptContentDirtyFrom(entry_id);
     }
 
@@ -22563,4 +22588,289 @@ test "a Ctrl+O page frees its copy of a command block and a tool detail when it 
 
     try testing_allocator.expectEachAllocationFailureReturned(testCopyCommandBlockIntoPage, .{runtime.notebook.command_output_blocks.items[0]});
     try testing_allocator.expectEachAllocationFailureReturned(testCopyToolDetailIntoPage, .{runtime.notebook.tool_details.items[0]});
+}
+
+/// What a fuzzed call is, and the lines core publishes for it while it
+/// streams, runs, and ends (`agent_tool_presentation.ProvisionalToolStatuses`).
+const LiveRowCall = struct {
+    tool_name: []const u8,
+    activity_kind: types.ToolActivityKind,
+    pending: []const u8,
+    /// What core names with the call once its arguments name a target
+    /// (`ToolLifecycleEvent.provisional.target`), whole or still streaming.
+    /// Null for a shell call, whose command core never names early.
+    target: ?[]const u8 = null,
+    named: []const u8,
+    arguments_json: []const u8,
+    toolbox_entry: ?types.ToolboxEntryKind = null,
+    running: []const u8,
+    done: []const u8,
+};
+
+fn liveRowCall(kind: u8, variant: u8) LiveRowCall {
+    const two = variant % 2 == 0;
+    return switch (kind % 7) {
+        0 => .{
+            .tool_name = "toolbox",
+            .activity_kind = .read,
+            .pending = tooling_presentation.pending_toolbox_label,
+            .target = if (two) "alpha" else "beta",
+            .named = if (two) "Reading skill alpha" else "Reading skill beta",
+            .arguments_json = if (two) "{\"open\":\"alpha\"}" else "{\"open\":\"beta\"}",
+            .toolbox_entry = .skill,
+            .running = if (two) "Reading skill alpha" else "Reading skill beta",
+            .done = if (two) "Loaded skill alpha" else "Loaded skill beta",
+        },
+        1 => .{
+            .tool_name = "toolbox",
+            .activity_kind = .read,
+            .pending = tooling_presentation.pending_toolbox_label,
+            .target = "monitor",
+            .named = "Preparing to open monitor tool",
+            .arguments_json = "{\"open\":\"monitor\"}",
+            .toolbox_entry = .tool,
+            .running = "Loading monitor tool",
+            .done = "Loaded monitor tool",
+        },
+        2 => .{
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .pending = tooling_presentation.pending_command_label,
+            .named = tooling_presentation.pending_command_label,
+            .arguments_json = if (two) "{\"action\":\"run\",\"command\":\"git status\"}" else "{\"action\":\"run\",\"command\":\"make test\"}",
+            .running = if (two) "Running git status" else "Running make test",
+            .done = if (two) "Ran git status" else "Ran make test",
+        },
+        3 => .{
+            .tool_name = "read_file",
+            .activity_kind = .read,
+            .pending = tooling_presentation.pending_read_label,
+            .target = if (two) "a.zig" else "b.zig",
+            .named = if (two) "Preparing to read a.zig" else "Preparing to read b.zig",
+            .arguments_json = if (two) "{\"path\":\"a.zig\"}" else "{\"path\":\"b.zig\"}",
+            .running = if (two) "Reading a.zig" else "Reading b.zig",
+            .done = if (two) "Read a.zig" else "Read b.zig",
+        },
+        4 => .{
+            .tool_name = "edit_file",
+            .activity_kind = .edit,
+            .pending = tooling_presentation.pending_edit_bare_label,
+            .target = if (two) "a.zig" else "b.zig",
+            .named = if (two) "Writing an edit for a.zig" else "Writing an edit for b.zig",
+            .arguments_json = if (two) "{\"path\":\"a.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}" else "{\"path\":\"b.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}",
+            .running = if (two) "Editing a.zig" else "Editing b.zig",
+            .done = if (two) "Edited a.zig +1/-1" else "Edited b.zig +1/-1",
+        },
+        5 => .{
+            .tool_name = "subagent",
+            .activity_kind = .subagent,
+            .pending = tooling_presentation.pending_subagent_bare_label,
+            .target = if (two) "reviewer" else "tester",
+            .named = if (two) "Preparing a request for reviewer" else "Preparing a request for tester",
+            .arguments_json = if (two) "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"go\"}" else "{\"action\":\"message\",\"agent\":\"tester\",\"message\":\"go\"}",
+            .running = if (two) "Messaging reviewer" else "Messaging tester",
+            .done = if (two) "Messaged reviewer" else "Messaged tester",
+        },
+        else => .{
+            .tool_name = "grep_files",
+            .activity_kind = .read,
+            .pending = "Preparing to search",
+            .target = if (two) "todo" else "fixme",
+            .named = if (two) "Preparing to search for todo" else "Preparing to search for fixme",
+            .arguments_json = if (two) "{\"pattern\":\"todo\",\"path\":\"src\"}" else "{\"pattern\":\"fixme\",\"path\":\"src\"}",
+            .running = if (two) "Searching for todo" else "Searching for fixme",
+            .done = if (two) "Searched for todo" else "Searched for fixme",
+        },
+    };
+}
+
+/// The lines of the live tool group a transcript shows: its header and
+/// rows, after the person's message.
+fn liveGroupLines(alloc: Allocator, transcript: []const u8) !usize {
+    var lines: usize = 0;
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(alloc);
+    var rows = std.mem.splitScalar(u8, transcript, '\n');
+    while (rows.next()) |line| {
+        // The line's text without its styles.
+        plain.clearRetainingCapacity();
+        var at: usize = 0;
+        while (at < line.len) {
+            if (line[at] == 0x1b and at + 1 < line.len and line[at + 1] == '[') {
+                at += 2;
+                while (at < line.len and !std.ascii.isAlphabetic(line[at])) at += 1;
+                at += 1;
+                continue;
+            }
+            try plain.append(alloc, line[at]);
+            at += 1;
+        }
+        for ([_][]const u8{ "● ", "├ ", "└ " }) |mark| {
+            if (std.mem.startsWith(u8, plain.items, mark)) lines += 1;
+        }
+    }
+    return lines;
+}
+
+const live_tool_rows_buffer_bytes = 64;
+
+/// Plays the calls the bytes pick through the lifecycle events core sends
+/// for them, paints after each event, and fails when the group shows fewer
+/// lines than the frame before it: on a full screen the terminal cannot take
+/// a scrolled row back, so that leaves a blank line above the activity line
+/// (`tests/tla/tool_rows/ToolRows.tla` LinesNeverShrink).
+fn checkLiveToolRows(bytes: []const u8) !void {
+    const alloc = std.testing.allocator;
+    if (bytes.len == 0) return;
+    var runtime = TranscriptRuntime{ .layout = .{
+        .rows = 40,
+        .cols = 100,
+        .content_bottom = 36,
+        .divider_top_row = 37,
+        .input_row = 38,
+        .divider_bottom_row = 39,
+        .hint_row = 40,
+    } };
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendUserTurnOwned(alloc, .{ .text = try alloc.dupe(u8, "Do the work.") });
+
+    const count = 1 + @as(usize, bytes[0] % 6);
+    var calls: [6]LiveRowCall = undefined;
+    var fails: [6]bool = @splat(false);
+    var target_first: [6]bool = @splat(false);
+    var ids: [6][2]u8 = undefined;
+    for (0..count) |i| {
+        const kind = if (1 + 2 * i < bytes.len) bytes[1 + 2 * i] else 0;
+        const variant = if (2 + 2 * i < bytes.len) bytes[2 + 2 * i] else 0;
+        calls[i] = liveRowCall(kind, variant);
+        fails[i] = variant & 0x80 != 0;
+        target_first[i] = variant & 0x40 != 0;
+        ids[i] = .{ 'c', '0' + @as(u8, @intCast(i)) };
+    }
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    // The last frame painted: its transcript and the group's lines in it.
+    const Painted = struct {
+        lines: usize = 0,
+        frame: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.frame.deinit(std.testing.allocator);
+        }
+
+        /// Paints a frame as the screen commits one: it counts the group's
+        /// lines and marks the calls its rows show (`commitCompactToolRows`).
+        /// A frame with fewer lines than the one before fails, and the
+        /// failure shows both frames.
+        fn check(self: *@This(), rt: *TranscriptRuntime) !void {
+            const gpa = std.testing.allocator;
+            var source = try rt.prepareTranscriptSource(gpa, null);
+            defer source.deinit(gpa);
+            const shown = try liveGroupLines(gpa, source.bytes);
+            if (shown < self.lines) {
+                try std.testing.expectEqualStrings(self.frame.items, source.bytes);
+                return error.TestExpectedLinesNeverShrink;
+            }
+            self.lines = shown;
+            self.frame.clearRetainingCapacity();
+            try self.frame.appendSlice(gpa, source.bytes);
+            var rows: std.ArrayList(transcript_blocks.RowProvenance) = .empty;
+            defer rows.deinit(gpa);
+            for (source.line_provenance, 0..) |line, row| try rows.append(gpa, .{ .row = @intCast(row), .source = line });
+            rt.commitCompactToolRows(rows.items);
+        }
+    };
+    var painted: Painted = .{};
+    defer painted.deinit();
+    const order_bytes = bytes[@min(bytes.len, 1 + 2 * count)..];
+
+    // The stream, as core publishes it: each call starts with its tool's
+    // name, then gets its pending label. When the stream splits its
+    // arguments after their target, core names the target and its facts
+    // first, then the label that names it; once the arguments are whole, it
+    // sends them with the facts again, then the label.
+    for (0..count) |i| {
+        const call = calls[i];
+        const id = types.ToolLifecycleId{ .turn_id = 1, .step_id = 1, .call_id = &ids[i] };
+        _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .presentation_group_id = group, .tool_name = call.tool_name, .activity_kind = call.activity_kind } });
+        try painted.check(&runtime);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.pending } });
+        try painted.check(&runtime);
+        if (call.target != null and target_first[i]) {
+            _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .presentation_group_id = group, .tool_name = call.tool_name, .activity_kind = call.activity_kind, .target = call.target, .toolbox_entry = call.toolbox_entry } });
+            try painted.check(&runtime);
+            _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.named } });
+            try painted.check(&runtime);
+        }
+        _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = id, .presentation_group_id = group, .tool_name = call.tool_name, .activity_kind = call.activity_kind, .arguments_json = call.arguments_json, .target = call.target, .toolbox_entry = call.toolbox_entry } });
+        try painted.check(&runtime);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.named } });
+        try painted.check(&runtime);
+    }
+
+    // Then the calls run and end, in the order the bytes pick.
+    var started: [6]bool = @splat(false);
+    var ended: [6]bool = @splat(false);
+    var remaining = 2 * count;
+    var pick: usize = 0;
+    while (remaining > 0) : (remaining -= 1) {
+        const choice = if (pick < order_bytes.len) order_bytes[pick] else 0;
+        pick += 1;
+        var candidates: [12]usize = undefined;
+        var candidate_count: usize = 0;
+        for (0..count) |i| {
+            if (!started[i] or !ended[i]) {
+                candidates[candidate_count] = i;
+                candidate_count += 1;
+            }
+        }
+        const i = candidates[choice % candidate_count];
+        const call = calls[i];
+        const id = types.ToolLifecycleId{ .turn_id = 1, .step_id = 1, .call_id = &ids[i] };
+        if (!started[i]) {
+            started[i] = true;
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .presentation_group_id = group,
+                .reconciles_provisional_call_id = &ids[i],
+                .tool_name = call.tool_name,
+                .activity_kind = call.activity_kind,
+                .arguments_json = call.arguments_json,
+                .toolbox_entry = call.toolbox_entry,
+            } });
+            try painted.check(&runtime);
+            _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.running } });
+        } else {
+            ended[i] = true;
+            _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{
+                .kind = if (fails[i]) .failed else .completed,
+                .summary = if (fails[i]) "failed: not found" else call.done,
+            } } });
+        }
+        try painted.check(&runtime);
+    }
+}
+
+fn fuzzLiveToolRows(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [live_tool_rows_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&buffer);
+    try checkLiveToolRows(buffer[0..len]);
+}
+
+test "a live tool group never shows fewer lines than a frame painted, for fuzzed calls and orders" {
+    try std.testing.fuzz({}, fuzzLiveToolRows, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            // Two skill reads around a command, as the reported group.
+            "\x03\x00\x00\x02\x00\x00\x01",
+            "\x04\x00\x00\x02\x00\x00\x01\x00\x00",
+            // The same, with each skill named before its arguments are whole.
+            "\x03\x00\x40\x02\x00\x00\x41\x00\x40",
+            // A read, an edit, and a message to a subagent, each twice.
+            "\x05\x03\x00\x04\x00\x05\x00\x03\x00\x05\x00",
+        }) ++ @import("fuzz_corpus").live_tool_rows.*),
+    });
+}
+
+test "every saved input of the live_tool_rows fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").live_tool_rows, live_tool_rows_buffer_bytes);
 }

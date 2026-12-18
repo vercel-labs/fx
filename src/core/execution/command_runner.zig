@@ -80,7 +80,7 @@ pub const EnvironmentVariable = struct {
     value: []const u8,
 };
 
-pub const SecretsUse = enum {
+const SecretsUse = enum {
     /// The agent's rule (`env_secrets.removeFrom`).
     agent_rule,
     /// Every variable of fx's.
@@ -148,7 +148,7 @@ test "a command loses fx's secret names but keeps its registered bridge token, a
     try std.testing.expectEqualStrings("fx-own-key", environment.get("AI_GATEWAY_API_KEY").?);
 }
 
-pub const CallbackProjection = enum {
+const CallbackProjection = enum {
     model_safe,
     raw,
 };
@@ -188,7 +188,7 @@ const foreground_session_token = "__fx_foreground_session__";
 const foreground_session_ready_byte: u8 = 0x1e;
 const foreground_session_release_byte: u8 = 0x06;
 const foreground_session_setup_timeout_ms: i64 = 5000;
-pub const TimeoutStop = enum { force, graceful };
+const TimeoutStop = enum { force, graceful };
 const foreground_target_termination_grace_ms: i64 = 700;
 const foreground_target_cleanup_wait_ms: i64 = 250;
 /// The parent waits this much longer than the supervisor's grace before it
@@ -2021,7 +2021,7 @@ pub fn spawnDetachedSession(
 
 /// A session from `spawnDetachedSession`: its supervisor, and the entry the
 /// process door lists it in until `finishDetachedSession` reaps it.
-pub const DetachedSession = struct {
+const DetachedSession = struct {
     child: std.process.Child,
     slot: process_group.Slot,
 };

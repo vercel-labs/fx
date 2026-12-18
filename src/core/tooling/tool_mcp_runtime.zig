@@ -61,7 +61,7 @@ pub const Progress = mcp_contract.Progress;
 pub const ProgressSink = mcp_contract.ProgressSink;
 
 /// The MCP servers an agent may use, by name: an instance's profile.
-pub const ServerFilter = struct {
+const ServerFilter = struct {
     context: *const anyopaque,
     allows_fn: *const fn (*const anyopaque, []const u8) bool,
 
@@ -135,7 +135,7 @@ const LegacyUrlPhase = enum {
     await_completion,
 };
 
-pub const LegacyUrlCompletionStatus = enum(u8) {
+const LegacyUrlCompletionStatus = enum(u8) {
     pending,
     completed,
     cancelled,
@@ -201,7 +201,7 @@ pub const InputResponder = struct {
     }
 };
 
-pub const InputCompletion = struct {
+const InputCompletion = struct {
     responder: InputResponder,
     origin: InputOrigin,
 
@@ -254,7 +254,7 @@ pub const LegacyUrlConsumeTransition = union(enum) {
     consumed: ?[]u8,
 };
 
-pub const LegacyUrlAcceptStatus = enum {
+const LegacyUrlAcceptStatus = enum {
     awaiting_completion,
     completed,
 };

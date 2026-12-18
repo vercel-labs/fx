@@ -56,13 +56,13 @@ pub const FrameCell = struct {
     owner: paint_plan.CellOwner,
 };
 
-pub const OwnerWritePolicy = enum {
+const OwnerWritePolicy = enum {
     same_owner,
     activity_over_transcript,
     diagnostic_overwrite,
 };
 
-pub const FrameSurfaceError = error{
+const FrameSurfaceError = error{
     OutOfMemory,
     InvalidGridSize,
     AnsiBandOverflow,
@@ -80,7 +80,7 @@ pub const FrameSurfaceError = error{
     MissingCombiningSuffixResource,
 };
 
-pub const AnsiBandWriteResult = struct {
+const AnsiBandWriteResult = struct {
     rows_touched: u16,
     first_row: u16,
     last_row: u16,

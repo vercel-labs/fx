@@ -14,13 +14,13 @@ const credentials = @import("credentials.zig");
 const transport = @import("transport.zig");
 
 /// The connect deadline of every call, from its start to a connected socket (V11).
-pub const connect_limit_ms: i64 = 10_000;
+const connect_limit_ms: i64 = 10_000;
 /// The total deadline of a call other than exec, reattach and the bring-back (V11).
-pub const call_limit_ms: i64 = 30_000;
+const call_limit_ms: i64 = 30_000;
 /// The most silence the bring-back stream may have before it is cut (V11).
-pub const bring_back_idle_limit_ms: i64 = 30_000;
+const bring_back_idle_limit_ms: i64 = 30_000;
 /// No limit. The exec and reattach streams have no total or idle deadline (V11).
-pub const no_limit_ms: i64 = std.math.maxInt(i64);
+const no_limit_ms: i64 = std.math.maxInt(i64);
 /// The most bytes one log line may hold. A longer line is an error, not a growing buffer (R3.7).
 pub const max_log_line_bytes: usize = 256 * 1024;
 /// The buffer one request-body write copies through.
@@ -49,11 +49,11 @@ pub const bring_back_limits: Limits = .{ .idle_ms = bring_back_idle_limit_ms };
 /// The reattach stream: the exec rule. Cancel ends it.
 pub const reattach_limits: Limits = exec_limits;
 /// The base of an fs/write's total limit, in milliseconds (V11).
-pub const upload_base_ms: i64 = 30_000;
+const upload_base_ms: i64 = 30_000;
 /// One unit of chunk, in bytes. The total limit grows by one `upload_ms_per_unit` per unit.
-pub const upload_unit_bytes: u64 = 128 * 1024;
+const upload_unit_bytes: u64 = 128 * 1024;
 /// The extra total limit per unit of chunk, in milliseconds: a floor of about 1 Mbit/s.
-pub const upload_ms_per_unit: i64 = 1_000;
+const upload_ms_per_unit: i64 = 1_000;
 
 /// The whole fs/write of `chunk_bytes` is held to its total limit, upload included, so a
 /// 32 MiB chunk gets 286 s and every upload stays bounded. A send timeout cannot end a
@@ -69,7 +69,7 @@ fn uploadLimits(chunk_bytes: u64, base_ms: i64, ms_per_unit: i64) Limits {
     return .{ .total_ms = base_ms + units * ms_per_unit };
 }
 
-pub const Sized = struct {
+const Sized = struct {
     len: u64,
     source: *std.Io.Reader,
 };

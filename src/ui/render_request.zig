@@ -18,7 +18,7 @@ pub const Reason = enum {
 
 pub const ReasonSet = std.EnumSet(Reason);
 
-pub const AnimationCandidate = struct {
+const AnimationCandidate = struct {
     generation: u64,
     phase: i16,
 };
@@ -29,9 +29,9 @@ pub const AttemptSnapshot = struct {
     animation_candidate: ?AnimationCandidate = null,
 };
 
-pub const BeginAttemptError = error{AttemptInProgress};
+const BeginAttemptError = error{AttemptInProgress};
 /// Owns the captured request until commit. Deinit restores unfinished work.
-pub const FrameAttempt = struct {
+const FrameAttempt = struct {
     state: *RenderRequestState,
     snapshot: AttemptSnapshot,
     active: bool = true,

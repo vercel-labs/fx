@@ -138,7 +138,7 @@ pub fn beginFinishedWait(done: bool) FinishedWait {
     return .{ .counted = true };
 }
 
-pub const FinishedWait = struct {
+const FinishedWait = struct {
     counted: bool,
 
     pub fn end(self: FinishedWait) void {

@@ -68,7 +68,7 @@ pub const Mode = enum {
     unknown,
 };
 
-pub const HostClassification = enum {
+const HostClassification = enum {
     ordinary,
     punycode,
     non_ascii,
@@ -302,7 +302,7 @@ pub const Action = enum {
     unknown,
 };
 
-pub fn parseAction(value: std.json.Value) Action {
+fn parseAction(value: std.json.Value) Action {
     if (value != .string) return .unknown;
     if (std.mem.eql(u8, value.string, "accept")) return .accept;
     if (std.mem.eql(u8, value.string, "decline")) return .decline;

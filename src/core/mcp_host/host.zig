@@ -51,7 +51,7 @@ pub const Extras = struct {
     read_stamp: ?*?u64 = null,
 };
 
-pub const BeforeChange = struct {
+const BeforeChange = struct {
     context: *anyopaque,
     wait: *const fn (context: *anyopaque) error{Canceled}!void,
 };

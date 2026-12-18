@@ -16,7 +16,7 @@ pub const Line = struct {
     synthetic: bool = false,
 };
 
-pub const CursorMove = struct {
+const CursorMove = struct {
     cursor: usize,
     preferred_column: usize,
     moved: bool,

@@ -44,7 +44,7 @@ pub const LegacyStoredSession = struct {
 /// Reads one valid schema-v3 committed prefix and converts it directly to the
 /// current conversation format. The v3 log is an import source only; none of
 /// its watermark, checkpoint, or replacement writers run.
-pub const SchemaV3Import = struct {
+const SchemaV3Import = struct {
     state: session_codec.DurableSessionState,
     source_bytes: u64,
     generation: session_event.Identifier,

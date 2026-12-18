@@ -14,7 +14,7 @@ const core_input_runtime = @import("../input/runtime.zig");
 const ui_input_runtime = @import("../../ui/input/runtime.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 
-pub const ApplyOutcome = enum {
+const ApplyOutcome = enum {
     not_ready,
     unavailable,
     relaunch_requested,
@@ -50,7 +50,7 @@ const restart_when_idle_notice = "fx restarts for the update when idle; Ctrl+G c
 
 /// Quiet time after the last key press before an idle automatic update restart
 /// starts (`collectUpgradeFacts`).
-pub const idle_restart_quiet_ms: i64 = 2000;
+const idle_restart_quiet_ms: i64 = 2000;
 const idle_quiet_env_name = "FX_TEST_UPGRADE_IDLE_QUIET_MS";
 
 fn idleRestartQuietMs() i64 {

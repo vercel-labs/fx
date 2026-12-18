@@ -22,7 +22,7 @@ pub const Override = struct {
 };
 
 /// `FX_SOUND` is a preset for the whole `sound` group.
-pub const SoundPreset = enum {
+const SoundPreset = enum {
     /// Every sound off.
     off,
     /// Turn-end and attention sounds on, `max` off.
@@ -33,7 +33,7 @@ pub const SoundPreset = enum {
 
 /// The preset `FX_SOUND` names: `max`, or `0`, `false`, or `off` for off.
 /// Any other non-blank value turns sounds on.
-pub fn soundPreset(raw: []const u8) ?SoundPreset {
+fn soundPreset(raw: []const u8) ?SoundPreset {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return null;
     if (std.ascii.eqlIgnoreCase(trimmed, "max")) return .max;
@@ -45,7 +45,7 @@ pub fn soundPreset(raw: []const u8) ?SoundPreset {
 
 /// True when `FX_AUTO_UPGRADE` turns automatic upgrades off: `0` or `false`.
 /// No value turns them on.
-pub fn autoUpgradeOff(raw: []const u8) bool {
+fn autoUpgradeOff(raw: []const u8) bool {
     return std.mem.eql(u8, raw, "0") or std.ascii.eqlIgnoreCase(raw, "false");
 }
 

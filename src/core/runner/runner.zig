@@ -16,7 +16,7 @@ pub const exit_did_not_run = runner_main.exit_did_not_run;
 pub const LastRemote = policy.LastRemote;
 pub const readLastRemote = policy.readLastRemote;
 
-pub const SetupPromptContext = struct {
+const SetupPromptContext = struct {
     fx_bin: []const u8,
     sandbox_team: ?[]const u8 = null,
     sandbox_project: ?[]const u8 = null,

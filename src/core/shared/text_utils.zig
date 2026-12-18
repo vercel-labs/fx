@@ -12,7 +12,7 @@ pub noinline fn writeJsonString(writer: *std.Io.Writer, value: []const u8) std.I
     return std.json.Stringify.encodeJsonString(value, .{}, writer);
 }
 
-pub noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) std.Io.Writer.Error!void {
+noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) std.Io.Writer.Error!void {
     if (value) |s| return writeJsonString(writer, s);
     return writer.writeAll("null");
 }
@@ -67,7 +67,7 @@ pub fn utf8ForwardBoundary(text: []const u8, index: usize) usize {
     return len;
 }
 
-pub const HeadRounding = enum { down, up };
+const HeadRounding = enum { down, up };
 
 /// Writes text truncated to max_content_bytes as head + marker + tail with
 /// rune-safe cut points. The caller chooses how the retained budget splits
@@ -167,7 +167,7 @@ pub fn normalizeLineEndingsInPlace(bytes: []u8) []u8 {
     return bytes[0..write];
 }
 
-pub const EncodedText = struct {
+const EncodedText = struct {
     bytes: []u8,
     truncated: bool,
 
@@ -2058,7 +2058,7 @@ test "joinLinesInsideSecrets stops joining past the longest secret it needs whol
 /// The part before the break is left to `maskSecrets`, and a secret whose part
 /// before the break is too short to be found is not masked here. Returns
 /// `text` when it masks nothing; otherwise the result is allocated in `arena`.
-pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return secretTails(arena, text, null);
 }
 
@@ -3034,7 +3034,7 @@ pub fn maskSecretsCutShort(arena: std.mem.Allocator, text: []const u8) std.mem.A
 
 /// `maskSecretsCutShort`, and each whole secret value it masks is put in
 /// `values`, for `maskSecretPieces` to find the pieces a wrap leaves of them.
-pub fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values: *SecretValues) std.mem.Allocator.Error![]const u8 {
+fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values: *SecretValues) std.mem.Allocator.Error![]const u8 {
     return maskCutShortMarkers(arena, try maskSecretsWith(arena, text, values));
 }
 

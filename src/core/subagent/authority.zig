@@ -176,7 +176,7 @@ pub const HostResolveError = error{
     HostAuthorityUnavailable,
 };
 
-pub const LiveAuthority = struct {
+const LiveAuthority = struct {
     generation: u64,
     root_id: []const u8,
     tools: []const []const u8,
@@ -676,7 +676,7 @@ pub const Resolver = struct {
     }
 };
 
-pub const ToolAuthorityDecision = enum { allow, ask, deny, unavailable };
+const ToolAuthorityDecision = enum { allow, ask, deny, unavailable };
 
 pub fn decideToolAuthority(
     alloc: Allocator,

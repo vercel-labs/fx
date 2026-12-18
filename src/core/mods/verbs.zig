@@ -66,9 +66,9 @@ pub const Parsed = union(enum) {
     usage: struct { verb: ?Verb, message: []const u8 },
 };
 
-pub const PromptVerb = enum { add, update };
+const PromptVerb = enum { add, update };
 
-pub const PromptOps = struct {
+const PromptOps = struct {
     ctx: ?*anyopaque = null,
     is_tty: *const fn (?*anyopaque) error{TerminalHungUp}!bool = defaultIsTty,
     confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8, *decision_line.OneShot) anyerror!bool = defaultConfirm,
@@ -1328,7 +1328,7 @@ fn mcpViewsFromRaw(arena: Allocator, raw: ?std.json.Value, name: []const u8, dir
     };
 }
 
-pub const UpdateSafetyDiff = struct {
+const UpdateSafetyDiff = struct {
     command: bool = false,
     mcp: bool = false,
     files: bool = false,
@@ -1339,7 +1339,7 @@ pub const UpdateSafetyDiff = struct {
     }
 };
 
-pub fn diffUpdateSafety(
+fn diffUpdateSafety(
     old_providers: []const output_contracts.ModProviderView,
     new_providers: []const output_contracts.ModProviderView,
     old_servers: []const mcp_config.McpServerConfig,

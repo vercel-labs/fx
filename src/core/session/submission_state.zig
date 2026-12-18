@@ -173,7 +173,7 @@ test "a prompt waits for an MCP reload only until the limit, as long as for a sk
 }
 
 /// What the launch prompt does on a loop turn after the first frame. Pure.
-pub const LaunchPromptStep = enum {
+const LaunchPromptStep = enum {
     submit,
     /// A menu holds the composer as its search box, such as the picker that
     /// asks where the launch's session works (D112), or a menu the person
@@ -199,7 +199,7 @@ test "a launch prompt waits while a menu holds the composer, and goes to the com
 }
 
 /// A session id the launch prompt is for, kept without an allocation.
-pub const LaunchSession = struct {
+const LaunchSession = struct {
     const max_bytes = 256;
     buf: [max_bytes]u8 = undefined,
     len: usize = 0,
@@ -247,7 +247,7 @@ pub const Composer = enum {
 };
 
 /// What Enter does while a prompt waits to start.
-pub const PendingEnter = enum {
+const PendingEnter = enum {
     /// A command that starts no turn runs at once, whatever the prompt waits for (R2.1).
     run_local_command,
     /// An empty Enter on a prompt held for a sign-in tries the sign-in again.

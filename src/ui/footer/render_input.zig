@@ -233,7 +233,7 @@ pub const AgentStateTone = enum {
 
 /// Whether a row in the combined agent and monitor list represents an agent or
 /// a running monitor of the originating instance.
-pub const AgentsMenuRowKind = enum {
+const AgentsMenuRowKind = enum {
     agent,
     monitor,
 };
@@ -336,7 +336,7 @@ pub const SettingsMenuProjection = struct {
     }
 };
 
-pub const StatuslineMenuProjection = struct {
+const StatuslineMenuProjection = struct {
     active: bool = false,
     selected_index: usize = 0,
     snapshot: settings_catalog.Snapshot = .{},
@@ -640,7 +640,7 @@ pub fn activeCompactCommandMenu(ctx: RenderContext) ?CompactCommandMenuProjectio
     return null;
 }
 
-pub const steering_composer_gap_rows: u16 = 1;
+const steering_composer_gap_rows: u16 = 1;
 pub const max_steering_message_rows: u16 = 2;
 /// Rows a message layout holds: steering previews show two, fork menu
 /// prompts three.
@@ -785,7 +785,7 @@ fn bannerMessages(messages: []const []const u8) BannerMessages {
 
 /// What the banner paints in its rows: the newest messages that fit and, when any message does not show, one
 /// count row above them that counts every one that does not.
-pub const BannerLayout = struct {
+const BannerLayout = struct {
     /// The number the count row shows, or null when it does not show.
     hidden_count: ?usize,
     /// The messages that show, oldest first. The oldest shows only its first `oldest_row_limit` rows.

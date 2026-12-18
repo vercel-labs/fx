@@ -186,7 +186,7 @@ pub const DeliveryCertainty = struct {
 };
 
 /// The host's say on whether a request may leave (`DeliveryCertainty.beginDelivery`).
-pub const DeliveryGate = struct {
+const DeliveryGate = struct {
     context: *anyopaque,
     may_send_fn: *const fn (context: *anyopaque) bool,
     withdraw_fn: ?*const fn (context: *anyopaque) void = null,
@@ -698,7 +698,7 @@ pub const ModelRequest = struct {
     }
 };
 
-pub const ResultOwnership = enum {
+const ResultOwnership = enum {
     borrowed,
     owned,
 };
@@ -808,7 +808,7 @@ pub fn isContextOverflow(failure: Failure) bool {
 }
 
 /// What tells whether a refusal that names no cause refused the request's length.
-pub const LengthEvidence = struct {
+const LengthEvidence = struct {
     /// The error body gives no reason (`gateway_error_format.namesNoCause`).
     names_no_cause: bool,
     /// The catalog gives the model no context window.

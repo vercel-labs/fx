@@ -41,16 +41,16 @@ pub fn agentRunsMonitors(monitor_enabled: bool, role: agents.Role, is_first_inst
 }
 
 /// How a monitor domain notice should reach an instance's transcript.
-pub const NoticeRoute = enum { visible_direct, hidden_visit, defer_handoff };
+const NoticeRoute = enum { visible_direct, hidden_visit, defer_handoff };
 
-pub fn noticeTarget(is_visible: bool, scrollback_handoff_pending: bool) NoticeRoute {
+fn noticeTarget(is_visible: bool, scrollback_handoff_pending: bool) NoticeRoute {
     if (is_visible) return .visible_direct;
     return if (scrollback_handoff_pending) .defer_handoff else .hidden_visit;
 }
 
 /// Pure cadence rule for live elapsed/countdown redraws: once per second only
 /// while the `/monitor` menu is open and displaying at least one monitor.
-pub fn menuTimeRefreshDue(active: bool, row_count: usize, now_ms: i64, last_refresh_ms: i64) bool {
+fn menuTimeRefreshDue(active: bool, row_count: usize, now_ms: i64, last_refresh_ms: i64) bool {
     if (!active or row_count == 0) return false;
     return monitor.event.pollDue(now_ms, last_refresh_ms, monitor.menu.live_refresh_interval_ms);
 }

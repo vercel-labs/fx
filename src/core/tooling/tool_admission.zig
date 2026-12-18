@@ -280,7 +280,7 @@ pub fn permissionTargetKindForCallWithRegistry(
 /// monitors use `"monitor:scheduled:<every>"`, and reminders name their cadence
 /// and prompt (`reminderGrantToolName`), keeping grant domains strictly
 /// disjoint without encoding prefixes into command text.
-pub fn sessionGrantToolNameForCall(
+fn sessionGrantToolNameForCall(
     tool_registry: tool_dispatch.Registry,
     arena: Allocator,
     call: ToolCall,
@@ -2053,7 +2053,7 @@ pub const ExpectedPlacement = struct {
 /// Borrowed inputs for noninteractive monitor start readmission. By type, this
 /// carries no transient grants, no prompter, no auto-review classifier, and no
 /// turn/hook override, so callers cannot accidentally supply them.
-pub const MonitorReadmissionInput = struct {
+const MonitorReadmissionInput = struct {
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
     permission_mode: PermissionMode,
@@ -4109,7 +4109,7 @@ pub fn commandStateKeyForContext(
     );
 }
 
-pub fn structuredToolStateKey(
+fn structuredToolStateKey(
     arena: Allocator,
     tool_name: []const u8,
     arguments_json: []const u8,

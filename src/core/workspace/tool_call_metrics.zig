@@ -24,7 +24,7 @@ const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const max_name_len: usize = 64;
 pub const max_args_len: usize = 1200;
-pub const max_result_len: usize = 2000;
+const max_result_len: usize = 2000;
 pub const ring_capacity: usize = 64;
 /// Longest provider call ID kept; longer IDs keep their first bytes and a key
 /// of the whole ID (`KeptCallId`).
@@ -34,8 +34,8 @@ pub const call_id_key_len: usize = 20;
 pub const failure_ring_capacity: usize = 32;
 /// Bytes kept of a failed call's arguments, and separately of its result,
 /// split between the first and the last bytes.
-pub const max_failure_field_len: usize = 8 * 1024;
-pub const max_dir_len: usize = 1024;
+const max_failure_field_len: usize = 8 * 1024;
+const max_dir_len: usize = 1024;
 
 pub const ToolCallOutcome = enum(u8) {
     succeeded,

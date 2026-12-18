@@ -673,7 +673,7 @@ fn credentialMatchesProvider(
     return model_provider.authorizesCredential(provider, source);
 }
 
-pub fn missingCredentialMessage(alloc: Allocator, provider: model_provider.ProviderId) []const u8 {
+fn missingCredentialMessage(alloc: Allocator, provider: model_provider.ProviderId) []const u8 {
     return switch (provider) {
         .gateway => credentials.missing_credential_message,
         .codex => credentials.missing_chatgpt_credential_message,
@@ -995,7 +995,7 @@ pub fn streamProviderFor(
     return state.cfg.provider_set.select(provider).agent_stream_or_unavailable();
 }
 
-pub fn catalogProviderFor(
+fn catalogProviderFor(
     state: *const ServerState,
     provider: model_provider.ProviderId,
 ) ?@import("../core/gateway/model_catalog.zig").Provider {
@@ -1368,7 +1368,7 @@ fn postAcpReport(
 }
 
 /// What a queued report answers. All strings are owned (`std.heap.c_allocator`).
-pub const ReportCall = struct {
+const ReportCall = struct {
     /// The subagent call that sent the work; empty for a message a child sent.
     call_id: []u8,
     child_id: []u8,
@@ -1958,7 +1958,7 @@ pub fn removeLegacyUrl(
     }
 }
 
-pub fn acceptLegacyUrl(
+fn acceptLegacyUrl(
     state: *ServerState,
     origin: tool_mcp_runtime.InputOrigin,
     acp_id: []const u8,
@@ -3920,7 +3920,7 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 /// request is checked, so a request that fails never waits, and once the
 /// session it replaces has ended its prompt. A catalog with Token Pass marks
 /// answers for the team, so the catalog comes first.
-pub fn awaitTokenPassForNewSession(state: *ServerState) !void {
+fn awaitTokenPassForNewSession(state: *ServerState) !void {
     return awaitTokenPassForSessionStart(state, launchStartModel(state), null);
 }
 
@@ -6345,7 +6345,7 @@ pub fn refreshModelCatalog(state: *ServerState) !void {
 /// The active session's catalog request: its provider's catalog and its
 /// credential. Null where no catalog lists models: the web core, the minimal
 /// kernel, no active session, or a provider without a catalog.
-pub const CatalogRequest = struct {
+const CatalogRequest = struct {
     session_id: []const u8,
     provider: model_catalog.Provider,
     input: model_catalog.FetchInput,
@@ -7000,7 +7000,7 @@ fn saveSessionPermissionMode(state: *ServerState, alloc: Allocator, mode: types.
 }
 
 /// The mode a session starts in and the permission mode it enforces.
-pub const StartingMode = struct {
+const StartingMode = struct {
     id: []const u8,
     permission_mode: types.PermissionMode,
 };

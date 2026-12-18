@@ -277,7 +277,7 @@ const LauncherControl = struct {
     }
 };
 
-pub const WorkTracker = struct {
+const WorkTracker = struct {
     context: ?*anyopaque,
     update_fn: *const fn (?*anyopaque, bool) void,
 
@@ -4752,7 +4752,7 @@ pub var test_end_before_drain: if (builtin.is_test) bool else void = if (builtin
 
 /// Test builds only: when set, a start fails to start the terminal's control
 /// thread, after it started the output thread.
-pub var test_fail_control_thread_start: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+var test_fail_control_thread_start: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 
 /// Test builds only: a test sets it to run code right before a start whose
 /// control thread did not start closes the terminal. It gets the session.

@@ -124,7 +124,7 @@ pub fn scalarList(values: []const []const u8, more: usize) ScalarList {
     return .{ .values = values, .more = more };
 }
 
-pub const ScalarList = struct {
+const ScalarList = struct {
     values: []const []const u8,
     more: usize,
 

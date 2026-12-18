@@ -17,7 +17,7 @@ var inflate_mutex: std.Io.Mutex = .init;
 var total_inflations: std.atomic.Value(u32) = .init(0);
 
 /// Number of distinct cold blobs inflated in this process so far.
-pub fn inflationCount() u32 {
+fn inflationCount() u32 {
     return total_inflations.load(.acquire);
 }
 

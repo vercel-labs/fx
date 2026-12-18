@@ -874,7 +874,7 @@ pub fn resolvedAnswers(
 }
 
 /// Terminal block rendered after a completed question batch resolves.
-pub const composeResolvedQuestionAnswers = question_resolution.compose;
+const composeResolvedQuestionAnswers = question_resolution.compose;
 
 fn writeCancelledResolution(writer: *std.Io.Writer) !void {
     try writeCancelResolution(writer, "Cancelled");

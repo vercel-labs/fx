@@ -477,7 +477,7 @@ fn writableEntry(dir: std.Io.Dir, comptime prefix: []const u8, buffer: *Writable
 }
 
 /// Which member of a family a refused folder is, for its reason.
-pub const MemberRole = enum { root, subagent };
+const MemberRole = enum { root, subagent };
 
 /// Records in `problem` that others can write `id`'s v1 folder or what is
 /// in it, and the command that makes it private (D61). The command names

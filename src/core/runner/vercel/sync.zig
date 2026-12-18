@@ -17,13 +17,13 @@ const Allocator = std.mem.Allocator;
 const flate = std.compress.flate;
 
 /// The most file bytes one push may send (N2).
-pub const max_push_bytes: u64 = 512 * 1024 * 1024;
+const max_push_bytes: u64 = 512 * 1024 * 1024;
 /// The file bytes one tar.gz body holds before the next body begins (V5: one per 32 MiB).
-pub const max_chunk_input_bytes: u64 = 32 * 1024 * 1024;
+const max_chunk_input_bytes: u64 = 32 * 1024 * 1024;
 /// The most entries one `include` walk visits (V5).
-pub const max_include_entries: usize = 10_000;
+const max_include_entries: usize = 10_000;
 /// The time one `include` walk may take, in milliseconds (V5).
-pub const include_budget_ms: i64 = 5_000;
+const include_budget_ms: i64 = 5_000;
 
 const io_buffer_bytes: usize = 64 * 1024;
 pub const lock_name = "lock";

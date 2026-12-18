@@ -296,7 +296,7 @@ pub const SkillDisplaySpan = struct {
     owns_trailing_separator: bool = false,
 };
 
-pub const BeginPromptWithSkillBindings = struct {
+const BeginPromptWithSkillBindings = struct {
     prompt: types.UserTurn,
     skill_bindings: []SkillBinding = &.{},
     skill_display_spans: []SkillDisplaySpan = &.{},
@@ -380,7 +380,7 @@ pub const SteeringBoundaryResult = union(enum) {
 
 /// What a turn takes over from a turn that stopped, set as one value for the
 /// turn that resumes it (`QueuedPrompt.resumed`).
-pub const ResumedTurn = struct {
+const ResumedTurn = struct {
     /// Present only when an explicit host action resumes a durable paused
     /// model turn. The same ownership rules as the other queued fields apply.
     checkpoint: ?session_codec.RecoveryCheckpoint = null,
@@ -779,7 +779,7 @@ pub const PendingPermissionReview = struct {
     review: *const diff_mod.FileReview,
 };
 
-pub const FinalizationFailure = struct {
+const FinalizationFailure = struct {
     turn_id: u64,
     outcome: types.TurnPresentationOutcome,
 };
@@ -889,7 +889,7 @@ const HistoryPublicationResponse = union(enum) {
 
 /// A turn that starts again after a restart, and who wrote the message that
 /// opened it: the user, or another agent, such as a subagent's report.
-pub const RestartedPrompt = struct {
+const RestartedPrompt = struct {
     turn_id: u64,
     author: MessageAuthor,
 };
@@ -1003,7 +1003,7 @@ pub const HeadSegmentScan = union(enum) {
 
 /// The longest model id a wait's pick keeps; a longer one is dropped with a
 /// trace, because a cut model id would name another model.
-pub const continue_model_max_bytes: usize = durable_model.max_bytes;
+const continue_model_max_bytes: usize = durable_model.max_bytes;
 
 /// The effort and speed the agent had when the person picked a model for its
 /// waiting request. The continued request runs with them, as the line that
@@ -1016,7 +1016,7 @@ pub const PickedSettings = struct {
 
 /// The provider and model a waiting request continues with, owned by the
 /// worker that received it.
-pub const ContinueSelection = struct {
+const ContinueSelection = struct {
     provider: model_provider.ProviderId = .gateway,
     model_len: usize = 0,
     model: [continue_model_max_bytes]u8 = undefined,
@@ -1038,7 +1038,7 @@ pub const MissingModelWaitInput = struct {
     gateway_team: ?[]const u8,
 };
 
-pub const MissingModelPick = struct {
+const MissingModelPick = struct {
     expected_generation: u64,
     provider: model_provider.ProviderId,
     credential_source: ?types.CredentialSource,
@@ -1110,7 +1110,7 @@ pub const CancelKeep = enum { kept_in_log, not_kept };
 
 /// How far a cancel of one turn reaches into what the turn waits on
 /// (`WorkerRuntime.cancelRunningTurn`).
-pub const CancelReach = enum {
+const CancelReach = enum {
     /// The turn's model call and its tools: the person's Esc.
     turn,
     /// Also declines the permission request the turn waits on.
@@ -8121,7 +8121,7 @@ test "finish ownership handoff preserves allocator and filesystem ownership" {
     );
 }
 
-pub fn dupeSkillBindings(alloc: std.mem.Allocator, bindings: []const SkillBinding) ![]SkillBinding {
+fn dupeSkillBindings(alloc: std.mem.Allocator, bindings: []const SkillBinding) ![]SkillBinding {
     if (bindings.len == 0) return &.{};
     const copy = try alloc.alloc(SkillBinding, bindings.len);
     var filled: usize = 0;
@@ -8152,7 +8152,7 @@ pub fn freeSkillBindings(alloc: std.mem.Allocator, bindings: []SkillBinding) voi
     if (bindings.len > 0) alloc.free(bindings);
 }
 
-pub fn dupeSkillDisplaySpans(alloc: std.mem.Allocator, spans: []const SkillDisplaySpan) ![]SkillDisplaySpan {
+fn dupeSkillDisplaySpans(alloc: std.mem.Allocator, spans: []const SkillDisplaySpan) ![]SkillDisplaySpan {
     if (spans.len == 0) return &.{};
     const copy = try alloc.alloc(SkillDisplaySpan, spans.len);
     var filled: usize = 0;
@@ -8465,6 +8465,8 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (arguments_json) |value| alloc.free(value);
             const cancelled_summary = if (started.cancelled_summary) |value| try alloc.dupe(u8, value) else null;
             errdefer if (cancelled_summary) |value| alloc.free(value);
+            const target = if (started.target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (target) |value| alloc.free(value);
             break :blk .{ .provisional = .{
                 .id = .{ .turn_id = started.id.turn_id, .step_id = started.id.step_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -8475,6 +8477,8 @@ pub fn dupeToolLifecycleEvent(
                 .provider_executed = started.provider_executed,
                 .step_order = started.step_order,
                 .cancelled_summary = cancelled_summary,
+                .target = target,
+                .toolbox_entry = started.toolbox_entry,
             } };
         },
         .authoritative_started => |started| blk: {
@@ -8586,6 +8590,7 @@ pub fn freeToolLifecycleEvent(
             if (started.tool_name) |name| alloc.free(@constCast(name));
             if (started.arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
             if (started.cancelled_summary) |summary| alloc.free(@constCast(summary));
+            if (started.target) |target| alloc.free(@constCast(target));
             freeMcpToolName(alloc, started.mcp_tool);
         },
         .authoritative_started => |started| {

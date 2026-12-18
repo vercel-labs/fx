@@ -2120,6 +2120,9 @@ test "skill reads share one row while streaming, on completion and beside a tool
     defer alloc.free(waiting);
     try std.testing.expectEqualStrings("● Read skill ship-gate", firstLineForTest(waiting));
     try std.testing.expectEqualStrings("", childLinesForTest(waiting));
+    // Core names the skill with the call before the label that says it.
+    details[1].toolbox_entry = .skill;
+    details[1].live_target = @constCast("ci");
     entries[1].raw_bytes.bytes = "● Reading skill ci\n";
     const reading = try groupTextForTest(alloc, entries[0..2], details[0..2]);
     defer alloc.free(reading);
@@ -3641,14 +3644,6 @@ fn ranFamily(label: []const u8) bool {
         std.mem.eql(u8, label, still_running_label ++ " ");
 }
 
-/// Whether `a` and `b` name the same file, where one may be the other's end
-/// after a "/", such as "src/main.zig" and "/w/src/main.zig".
-fn sameFilePath(a: []const u8, b: []const u8) bool {
-    if (std.mem.eql(u8, a, b)) return true;
-    const long, const short = if (a.len > b.len) .{ a, b } else .{ b, a };
-    return short.len > 0 and std.mem.endsWith(u8, long, short) and long[long.len - short.len - 1] == '/';
-}
-
 /// Whether a call of this tool joins a row by one of its arguments, such as
 /// a read by its path or a subagent call by its agent or its wait, so a call
 /// whose row is its own was still waiting for that argument.
@@ -3741,81 +3736,18 @@ test "a started call that still reads as its tool's name has no row and leaves i
     }
 }
 
-fn waitsForTarget(rows: []const StoryRow, record: *const ToolDetailRecord, identity: StoryIdentity) bool {
-    if (!record.streaming or record.outcome != null or storyHasArgs(record)) return false;
-    const name = record.tool_name;
-    if (identity.kind == .mcp) {
-        // A named alias already has its row, even before the rest of the arguments arrive.
-        if (!toolbox.isCall(name) or !std.mem.eql(u8, identity.key, name)) return false;
-        for (rows) |row| if (row.identity.kind == .mcp) return true;
-    } else if (identity.kind == .single and (toolbox.isCall(name) or std.mem.eql(u8, name, "read_tool_result") or tooling_presentation.isWebSearchName(name))) {
-        for (rows) |row| {
-            const earlier = row.detail orelse continue;
-            if (earlier.activity_kind == record.activity_kind and std.mem.eql(u8, earlier.tool_name, name)) return true;
-        }
-    }
-    return false;
-}
-
-/// The row a running call that does not have the arguments its row depends
-/// on yet will most likely join, so it waits there instead of showing on a
-/// row of its own that folds away when they arrive: the read row for a read,
-/// the row of searches with its tool for a search, the row of its file for
-/// an edit or write whose status names it, the latest row of its own tool
-/// for a read, search, edit, or write that names nothing yet or a subagent
-/// call whose status is a bare verb, the row of its agent for a subagent
-/// call whose agent has streamed in, and the row right before it for a
-/// command that follows commands. When it ends up on another row, that row
-/// is new, so the group only grows. Null when it likely gets its own row.
-fn pendingCallRow(scratch: std.mem.Allocator, rows: []StoryRow, entry: TranscriptEntry, record: *const ToolDetailRecord) !?*StoryRow {
-    const name = record.tool_name;
-    if (std.mem.eql(u8, name, "read_file")) {
-        for (rows) |*row| if (row.identity.kind == .read) return row;
-    } else if (std.mem.eql(u8, name, "grep_files") or std.mem.eql(u8, name, "glob_files")) {
-        for (rows) |*row| if (row.identity.kind == .search and std.mem.eql(u8, storySearchTool(row.identity.key), name)) return row;
-    } else if (std.mem.eql(u8, name, "subagent")) {
-        // A call whose agent has streamed in, while its message still does,
-        // waits in that agent's row. The first call to an agent shows on its
-        // own row at the end, so the group only grows.
-        if (tooling_presentation.subagentStreamedAgent(record.arguments_json orelse "")) |agent| {
-            for (rows) |*row| if (row.identity.kind == .subagent and std.mem.eql(u8, row.identity.key, agent)) return row;
-            return null;
-        }
-        // Otherwise only a bare verb, such as "Managing", says the call's
-        // action or agent has not arrived. A status that says more, such as
-        // "Subagent working · inspect auth", is its own row's.
-        const phrase = std.mem.trim(u8, try entryStatus(scratch, entry) orelse "", " ");
-        if (std.mem.findScalar(u8, phrase, ' ') != null and !std.mem.eql(u8, phrase, tooling_presentation.pending_subagent_bare_label)) return null;
-    } else if (file_mutation_contract.isToolName(name)) {
-        // A status that already names its file, such as "Editing main.zig",
-        // waits only in that file's row, so it shows which file it changes.
-        const phrase = try entryStatus(scratch, entry) orelse "";
-        if (std.mem.findScalar(u8, phrase, ' ')) |space| {
-            const target = phrase[space + 1 ..];
-            for (rows) |*row| if (row.identity.kind == .edit and sameFilePath(row.identity.key, target)) return row;
-            return null;
-        }
-    }
-    if (joinsByArgument(record)) {
-        var index = rows.len;
-        while (index > 0) {
-            index -= 1;
-            const row = &rows[index];
-            const row_record = row.detail orelse continue;
-            // A subagent call joins its agent's row even after a failed
-            // call there, such as a retry, so it waits there too.
-            if (std.mem.eql(u8, row_record.tool_name, name) and (!storyCallFailed(row.detail) or std.mem.eql(u8, name, "subagent"))) return row;
-        }
-        return null;
-    }
-    if (rows.len == 0) return null;
-    const last = &rows[rows.len - 1];
-    const last_record = last.detail orelse return null;
-    if (!std.mem.eql(u8, last_record.tool_name, name) or storyCallFailed(last.detail)) return null;
-    return switch (last.identity.kind) {
-        .command, .commands => last,
-        else => null,
-    };
+/// Whether a call's facts say which row it ends on, so it may start a row
+/// of its own: it ended, it started (its arguments no longer change), its
+/// streamed arguments are whole (core sends none before then), or core
+/// named a target that gives it the identity of its row
+/// (`liveTargetIdentity`). A toolbox open settles with its arguments too:
+/// core asks the catalog admission asks (`ToolLifecycleEvent.provisional`
+/// toolbox_entry), so one it could not name as a skill never starts as one.
+/// Never the words of its status, which can lag its facts by a frame
+/// (`tests/tla/tool_rows/ToolRows.tla`).
+fn rowSettled(record: *const ToolDetailRecord, identity: StoryIdentity) bool {
+    if (record.outcome != null or !record.streaming or storyHasArgs(record)) return true;
+    return record.live_target != null and identity.kind != .single;
 }
 
 /// The steps of a `.commands` row's calls, each once where it last ran, in
@@ -4715,6 +4647,8 @@ test "skill rows escape C1 in a folder name in compact view and Ctrl+O" {
             .activity_kind = .read,
             .arguments_json = @constCast("{\"open\":\"/skills/" ++ folder ++ "\"}"),
             .toolbox_entry = .skill,
+            // Core names a skill opened by its folder by the folder's name.
+            .live_target = @constCast(folder),
             .outcome = case[2],
         };
         const compact = try groupTextForTest(alloc, &.{entry}, &.{detail});
@@ -5634,12 +5568,14 @@ fn phraseVerb(phrase: []const u8) ?[]const u8 {
     return phrase[0..space];
 }
 
-/// A `web_fetch` call's `url`, or for a call without one, such as a toolbox
-/// run whose arguments still stream in or one that failed before it started,
-/// the URL core's row names after its verb.
+/// A `web_fetch` call's `url`. For a call without one, it is the URL core
+/// named with the call while its arguments still stream in
+/// (`ToolLifecycleEvent.provisional.target`), and for one that failed before
+/// it started, the URL core's row names after its verb.
 fn fetchedUrl(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const ToolDetailRecord) !?[]const u8 {
     if (!std.mem.eql(u8, record.tool_name, "web_fetch")) return null;
     if (storyArgString(scratch, record, "url")) |url| return std.mem.trim(u8, url, " \t\r\n");
+    if (record.outcome == null) return if (record.live_target) |url| std.mem.trim(u8, url, " \t\r\n") else null;
     const status = try entryStatus(scratch, entry) orelse return null;
     const phrase = if (splitFailedPhrase(status, record)) |split| split.row else status;
     const verb = phraseVerb(phrase) orelse return null;
@@ -5751,6 +5687,8 @@ test "a fetch row names the page and its host, the same live and after a resume,
     var streaming = fetchDetailForTest(1, url, null);
     streaming.arguments_json = null;
     streaming.streaming = true;
+    // Core names the URL with the call before its arguments are whole.
+    streaming.live_target = @constCast(url);
     var unstarted = fetchDetailForTest(1, url, .failed);
     unstarted.arguments_json = null;
     const failed_status = "● Failed " ++ url ++ ": web_fetch target returned HTTP 404\n";
@@ -5761,7 +5699,7 @@ test "a fetch row names the page and its host, the same live and after a resume,
         .{ .entries = &.{fetchEntryForTest(1, liveFetchStatusForTest(url))}, .detail = fetchDetailForTest(1, url, .completed), .row = "● Fetched prompt-turn · agentclientprotocol.com" },
         .{ .entries = &.{fetchEntryForTest(1, "● Fetched " ++ url ++ "\n")}, .detail = fetchDetailForTest(1, url, .completed), .row = "● Fetched prompt-turn · agentclientprotocol.com" },
         .{ .entries = &.{fetchEntryForTest(1, "● Fetching " ++ url ++ "\n")}, .detail = fetchDetailForTest(1, url, null), .row = "● Fetching prompt-turn · agentclientprotocol.com" },
-        // Before its arguments arrive, the row reads the URL core names.
+        // Before its arguments arrive, the row reads the URL core named.
         .{ .entries = &.{fetchEntryForTest(1, "● Fetching " ++ url ++ "\n")}, .detail = streaming, .row = "● Fetching prompt-turn · agentclientprotocol.com" },
         // A failure says why only when the turn ended on it.
         .{ .entries = &.{fetchEntryForTest(1, failed_status)}, .detail = fetchDetailForTest(1, url, .failed), .row = "● Couldn't fetch prompt-turn · agentclientprotocol.com" },
@@ -5882,6 +5820,7 @@ test "fetches from one host share a row that names each page once, and another h
     var streaming = fetchDetailForTest(2, slash, null);
     streaming.arguments_json = null;
     streaming.streaming = true;
+    streaming.live_target = @constCast(slash);
     const cases = [_]Case{
         .{
             .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(prompt_turn)), fetchEntryForTest(2, liveFetchStatusForTest(slash)) },
@@ -6536,37 +6475,11 @@ fn namedFileBefore(row: *const StoryRow, path: []const u8) bool {
 fn statusFileIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*const ToolDetailRecord, identity: StoryIdentity) !StoryIdentity {
     if (identity.kind != .single) return identity;
     const record = detail orelse return identity;
-    if (record.outcome != .completed and !isPendingRequest(record)) return identity;
+    if (record.outcome != .completed) return identity;
     const change = try fileChangeOf(scratch, detail) orelse return identity;
     if (jsonArgString(scratch, change.arguments, "path") != null) return identity;
     const path = statusFilePath(record, try entryStatus(scratch, entry) orelse return identity) orelse return identity;
     return try fileChangeIdentity(scratch, record, path);
-}
-
-/// A running toolbox call's identity by the MCP tool its status names, such
-/// as "Using Fixture to echo", while its arguments, which name the tool, have
-/// not arrived, so it joins that tool's row at once instead of showing on a
-/// row of its own that folds into it later. Its status names the tool in the
-/// words core guesses from the alias while the call streams in, so it joins
-/// the other call whose alias reads the same; words that could name more
-/// than one tool join none.
-fn streamingToolboxIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*const ToolDetailRecord, details: []const ToolDetailRecord, identity: StoryIdentity) !StoryIdentity {
-    if (identity.kind != .mcp) return identity;
-    const record = detail orelse return identity;
-    if (record.outcome != null or !toolbox.isCall(record.tool_name)) return identity;
-    if (storyArgString(scratch, record, "run") != null) return identity;
-    const phrase = try entryStatus(scratch, entry) orelse return identity;
-    const active = std.mem.trim(u8, phrase, " \t\r\n");
-    for (details) |*other| {
-        if (other == record or other.activity_kind != .mcp) continue;
-        const alias = storyArgString(scratch, other, "run") orelse other.tool_name;
-        const guessed = try mcp_tool_words.guess(scratch, alias, "") orelse continue;
-        if (std.mem.eql(u8, guessed, mcp_tool_words.unnamed)) continue;
-        const line = try tooling_presentation.mcpCallLine(scratch, .active, guessed);
-        const value = withoutPrefix(active, line.label) orelse withoutPrefix(active, tooling_presentation.pending_mcp_label) orelse continue;
-        if (value.len > 0 and value[0] == ' ' and std.mem.eql(u8, value[1..], line.value)) return .{ .kind = .mcp, .key = alias };
-    }
-    return identity;
 }
 
 /// How an MCP call's result starts: the server it ran on comes first
@@ -6949,24 +6862,6 @@ test "a monitor or shell call names the command its tool runs, read as the tool 
     try std.testing.expect(isSessionCheck(scratch, &check));
 }
 
-/// A running subagent call's identity by the agent its status names, such
-/// as "Managing reviewer", while its arguments, which name the agent, have
-/// not arrived or do not parse yet, so a second message to an agent joins
-/// that agent's row at once instead of showing on a row of its own that
-/// folds into it later. Only a status of one verb and one name counts, so
-/// "Subagent working · inspect auth" keeps its own row.
-fn streamingSubagentIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*const ToolDetailRecord, identity: StoryIdentity) !StoryIdentity {
-    if (identity.kind != .single) return identity;
-    const record = detail orelse return identity;
-    if (record.outcome != null or !std.mem.eql(u8, record.tool_name, "subagent")) return identity;
-    switch (subagentTarget(scratch, record)) {
-        .named, .many => return identity,
-        .none, .unknown => {},
-    }
-    const name = streamingStatusAgent(try entryStatus(scratch, entry) orelse return identity) orelse return identity;
-    return .{ .kind = .subagent, .key = name };
-}
-
 fn storyIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !StoryIdentity {
     const record = detail orelse return .{};
     // A deferred call waits for project instructions and has not run, so it
@@ -7211,11 +7106,19 @@ fn collectStoryRows(
         const preparing = if (detail) |record| try showsPreparingStatus(scratch, entry, record) else false;
         const identity = try liveIdentity(scratch, entry, detail, details, output_sources);
         if (detail) |record| {
-            const continued = if (preparing) try preparingRow(scratch, rows.items, entry, record, identity) else null;
+            // A call starts, joins, or waits on a row only once its facts say
+            // what it does and which row it ends on, and until then the group
+            // says nothing of it. It could end on a row that already shows,
+            // and a row that went away would leave a line the screen cannot
+            // take back (`tests/tla/tool_rows/ToolRows.tla` LinesNeverShrink).
+            if (!shown and !rowSettled(record, identity)) {
+                try unshown.put(scratch, entry_id, {});
+                continue :calls;
+            }
+            // A call the screen painted on a row of its own stays there.
+            const continued = if (preparing and !shown) preparingRow(scratch, rows.items, record, identity) else null;
             if (continued) |row| {
-                // A bare toolbox call can become another name on the skill
-                // row. Leave it alone until the call names its action.
-                if (row.identity.kind == .skill or rechecksEndedCommand(scratch, row.detail, record)) {
+                if (rechecksEndedCommand(scratch, row.detail, record)) {
                     try unshown.put(scratch, entry_id, {});
                     continue :calls;
                 }
@@ -7227,15 +7130,10 @@ fn collectStoryRows(
                 row.showPreparing(entry, record, status_index, 1);
                 continue :calls;
             }
-            if (!preparing and !shown and waitsForTarget(rows.items, record, identity)) {
-                try unshown.put(scratch, entry_id, {});
-                continue :calls;
-            }
-            if (!preparing and !shown and identity.kind == .single and record.outcome == null and (!storyHasArgs(record) or joinsByArgument(record))) {
-                if (try pendingCallRow(scratch, rows.items, entry, record) != null) continue :calls;
-            }
         }
-        // Painting a group fixes its position, not its membership.
+        // A call joins the row its identity names. One the screen painted
+        // on a row of its own keeps that row while the group can grow
+        // (`preparingRow` above, `joinRepeatedRows`).
         const candidates: []StoryRow = switch (identity.kind) {
             .single, .commands => rows.items[0..0],
             .command, .reopened => rows.items[rows.items.len -| 1..],
@@ -7346,19 +7244,28 @@ fn skillReadLabel(reading: bool, count: usize) []const u8 {
     return if (count == 1) "Read skill " else "Read skills ";
 }
 
-/// The display name, not the location or path. Like a file name, it needs
-/// terminal escaping when drawn. It can arrive before the arguments are whole.
+/// The skill a toolbox open reads. Like a file name, it needs terminal
+/// escaping when drawn. While the call runs, it is the skill core named
+/// with the call (`ToolLifecycleEvent.provisional`), which can come before
+/// the arguments are whole; a finished call's status names its skill.
 fn skillReadName(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const ToolDetailRecord) !?[]const u8 {
     if (!toolbox.isCall(record.tool_name) or record.activity_kind != .read) return null;
-    if (record.outcome) |outcome| if (outcome != .completed) return null;
+    const outcome = record.outcome orelse return liveSkillName(scratch, record);
+    if (outcome != .completed) return null;
     const phrase = try entryStatus(scratch, entry) orelse return null;
-    if (withoutPrefix(phrase, "Reading skill ")) |name| {
-        if (std.mem.startsWith(u8, name, "resource ")) return null;
-        return name;
-    }
     const name = withoutPrefix(phrase, "Loaded skill ") orelse withoutPrefix(phrase, "Loading skill ") orelse return null;
     const args = toolboxArgs(scratch, record) orelse return null;
     return if (toolboxEntry(record, args) == .skill) name else null;
+}
+
+/// The skill a running toolbox open reads, by core's facts alone: the call
+/// opens a skill, and not one of its resources. Its name is the one core
+/// named, which is the skill's name also when the model opened it by a
+/// location or path.
+fn liveSkillName(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
+    if (record.toolbox_entry != .skill) return null;
+    if (toolboxArgs(scratch, record)) |args| if (args.get("resource") != null) return null;
+    return record.live_target orelse storyArgString(scratch, record, "open");
 }
 
 fn liveIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*const ToolDetailRecord, details: []const ToolDetailRecord, sources: *const OutputSources) !StoryIdentity {
@@ -7370,10 +7277,29 @@ fn liveIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*co
     };
     const fetch = try fetchIdentity(scratch, entry, detail, base);
     const file = try statusFileIdentity(scratch, entry, detail, fetch);
-    const tool = try streamingToolboxIdentity(scratch, entry, detail, details, file);
-    const agent = try streamingSubagentIdentity(scratch, entry, detail, tool);
-    const output = try savedOutputIdentity(scratch, entry, detail, details, sources, agent);
+    const live = try liveTargetIdentity(scratch, detail, file);
+    const output = try savedOutputIdentity(scratch, entry, detail, details, sources, live);
     return reopenedRecordIdentity(scratch, detail, output);
+}
+
+/// A running call's identity by the target core named with it before its
+/// arguments are whole (`ToolLifecycleEvent.provisional.target`), never by
+/// the words of its status: an edit or write by its file, a subagent call
+/// by its agent, and a toolbox run of an MCP tool by the tool. So its row is
+/// the one it ends on as soon as it has one. Any other call keeps `identity`.
+fn liveTargetIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord, identity: StoryIdentity) !StoryIdentity {
+    const record = detail orelse return identity;
+    if (record.outcome != null or storyHasArgs(record)) return identity;
+    const target = record.live_target orelse return identity;
+    switch (identity.kind) {
+        .single => {
+            if (file_mutation_contract.isToolName(record.tool_name)) return try fileChangeIdentity(scratch, record, target);
+            if (std.mem.eql(u8, record.tool_name, "subagent")) return .{ .kind = .subagent, .key = target };
+        },
+        .mcp => if (toolbox.isCall(record.tool_name)) return .{ .kind = .mcp, .key = target },
+        else => {},
+    }
+    return identity;
 }
 
 /// Promotion can leave the writing label in place until the first progress
@@ -7388,9 +7314,11 @@ fn isCommandRequest(record: *const ToolDetailRecord) bool {
     return std.mem.eql(u8, record.tool_name, "shell") or std.mem.eql(u8, record.tool_name, "run_command");
 }
 
-/// Before the arguments identify a file, show the activity in the last
-/// compatible row. A different target earns its own row once known.
-fn preparingRow(scratch: std.mem.Allocator, rows: []StoryRow, entry: TranscriptEntry, record: *const ToolDetailRecord, identity: StoryIdentity) !?*StoryRow {
+/// The row a queued session input or command request shows on while it
+/// waits, once its arguments are whole (`rowSettled`): its session's row, or
+/// the command row right before it. A command with a different label earns
+/// its own row once it runs. Null for any other call.
+fn preparingRow(scratch: std.mem.Allocator, rows: []StoryRow, record: *const ToolDetailRecord, identity: StoryIdentity) ?*StoryRow {
     if (rows.len == 0) return null;
     if (identity.kind == .session) {
         for (rows) |*row| if (sharesStoryRow(row.identity, identity) or std.mem.eql(u8, row.session, identity.key)) return row;
@@ -7407,21 +7335,7 @@ fn preparingRow(scratch: std.mem.Allocator, rows: []StoryRow, entry: TranscriptE
         if (storyCallFailed(previous) and !sharesStoryRow(last.identity, identity)) return null;
         return last;
     }
-    if (identity.kind != .single) return null;
-    if (storyHasArgs(record) and !std.mem.eql(u8, record.tool_name, "subagent")) return null;
-    if (toolbox.isCall(record.tool_name) and std.mem.eql(u8, try entryStatus(scratch, entry) orelse "", tooling_presentation.pending_toolbox_label)) {
-        const last = &rows[rows.len - 1];
-        for (rows) |*row| if (row.identity.kind == .skill) return row;
-        if (last.identity.kind == .mcp) return last;
-    }
-    if (file_mutation_contract.isToolName(record.tool_name)) {
-        var i = rows.len;
-        while (i > 0) {
-            i -= 1;
-            if (rows[i].identity.kind == .edit) return &rows[i];
-        }
-    }
-    return pendingCallRow(scratch, rows, entry, record);
+    return null;
 }
 
 /// Match a new shell request against the same unclipped label its running
@@ -7452,8 +7366,12 @@ fn preparingCommandIndex(scratch: std.mem.Allocator, row: *const StoryRow, kept:
     return null;
 }
 
-/// Identical successful rows also fold after a paint, as they do on resume.
-fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) !void {
+/// Identical successful rows fold into the first, as they do on resume.
+/// While the group can still grow (`group_open`), a row the screen already
+/// painted keeps its place: on a full screen the line it took cannot be
+/// taken back (`tests/tla/tool_rows/ToolRows.tla` LinesNeverShrink). It
+/// folds once the group is done.
+fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow), group_open: bool) !void {
     // Where the first row with each key went among the kept rows.
     var firsts: std.StringHashMapUnmanaged(usize) = .empty;
     // Most finished rows have a key, such as each of a group of searches,
@@ -7461,7 +7379,8 @@ fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) 
     try firsts.ensureTotalCapacity(scratch, @intCast(rows.items.len));
     var kept: usize = 0;
     for (rows.items) |row| {
-        if (try preparingCommandIndex(scratch, &row, rows.items[0..kept], &firsts)) |index| {
+        const stays = group_open and row.shown;
+        if (if (stays) null else try preparingCommandIndex(scratch, &row, rows.items[0..kept], &firsts)) |index| {
             const earlier = &rows.items[index];
             // Leave running work visible. The header already counts queued calls.
             if (earlier.background == null and earlier.identity.kind != .session and earlier.detail.?.outcome == .completed) {
@@ -7471,7 +7390,7 @@ fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) 
         }
         if (try repeatKey(scratch, &row)) |key| {
             const first = try firsts.getOrPut(scratch, key);
-            if (first.found_existing) {
+            if (first.found_existing and !stays) {
                 const kept_row = &rows.items[first.value_ptr.*];
                 try kept_row.notices.appendSlice(scratch, row.notices.items);
                 if (row.detail.?.outcome == null) {
@@ -7487,7 +7406,7 @@ fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) 
                 } else kept_row.joined_calls += row.count;
                 continue;
             }
-            first.value_ptr.* = kept;
+            if (!first.found_existing) first.value_ptr.* = kept;
         }
         rows.items[kept] = row;
         kept += 1;
@@ -8701,10 +8620,10 @@ fn writeGroupBlock(
     var rows = try collectStoryRows(scratch, entries, status_indices, details, detail_indices, output_sources, focused_entry_id, &retries, &unshown);
     var search_sites: SearchSites = .{};
     try readWebSearches(scratch, rows.items, &search_sites);
-    try joinRepeatedRows(scratch, &rows);
+    const group_open = may_grow and groupStaysOpen(entries, status_indices, details, detail_indices);
+    try joinRepeatedRows(scratch, &rows, group_open);
     // A group whose only calls name nothing yet shows nothing until they do.
     if (rows.items.len == 0 and unshown.count() > 0) return "";
-    const group_open = may_grow and groupStaysOpen(entries, status_indices, details, detail_indices);
     if (group_open and rows.items.len > 0) rows.items[rows.items.len - 1].group_open = true;
     var tally: StoryTally = .{ .search_sites = &search_sites, .group_open = group_open };
     var focused_in_group = false;
@@ -10709,14 +10628,15 @@ test "a pending command shows only safe program summaries from completed argumen
     const alloc = std.testing.allocator;
     const pending_entry = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Writing a command\n", .class = .tool_status } }};
 
-    // 1. Before complete arguments arrive, shows bare Writing a command.
+    // 1. Before complete arguments arrive, the call has no row, so a group of
+    // only that call shows nothing yet.
     const no_args: ToolDetailRecord = .{
         .entry_id = 1,
         .tool_name = @constCast("shell"),
         .activity_kind = .command,
         .streaming = true,
     };
-    try expectRowsAtEveryWidthForTest(alloc, &pending_entry, &.{no_args}, "● Writing a command");
+    try expectRowsAtEveryWidthForTest(alloc, &pending_entry, &.{no_args}, "");
 
     // 2. Spaced command with cd and quoted search phrase shows only "grep".
     var spaced = try spacedCommandDetailForTest(alloc, 1, spaced_command_for_test);
@@ -11465,7 +11385,7 @@ fn materializeExpandedOverride(
     return out.toOwnedSlice();
 }
 
-pub fn buildStyledFocused(
+fn buildStyledFocused(
     alloc: std.mem.Allocator,
     entries: []const TranscriptEntry,
     details: []const ToolDetailRecord,
@@ -13651,8 +13571,8 @@ test "a call joins its row at once, without a row of its own first" {
         defer alloc.free(text);
         try std.testing.expectEqualStrings("● Running echo, sleep · 2 calls", std.mem.trim(u8, text, "\n"));
     }
-    // A read, a search, and an edit with no arguments yet wait in the row
-    // they will join, so the group keeps one line.
+    // A read, a search, and an edit still streaming with no arguments yet
+    // have no row, so the group keeps one line.
     const Pending = struct { done: TranscriptEntry, done_detail: ToolDetailRecord, pending: TranscriptEntry, pending_tool: []const u8, kind: types.ToolActivityKind, row: []const u8 };
     const cases = [_]Pending{
         .{
@@ -13682,7 +13602,7 @@ test "a call joins its row at once, without a row of its own first" {
     };
     for (cases) |case| {
         const entries = [_]TranscriptEntry{ case.done, case.pending };
-        const details = [_]ToolDetailRecord{ case.done_detail, .{ .entry_id = 2, .tool_name = @constCast(case.pending_tool), .activity_kind = case.kind } };
+        const details = [_]ToolDetailRecord{ case.done_detail, .{ .entry_id = 2, .tool_name = @constCast(case.pending_tool), .activity_kind = case.kind, .streaming = true } };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         try std.testing.expectEqualStrings(case.row, std.mem.trim(u8, text, "\n"));
@@ -16062,7 +15982,7 @@ test "input to a running session and its stop are not new commands" {
     try std.testing.expect(std.mem.endsWith(u8, follow_bytes, " · 2 calls ✓") or std.mem.endsWith(u8, follow_bytes, " · 2 calls"));
 }
 
-test "compact tool rows show pending repeats immediately as distinct pending rows" {
+test "a pending repeat with no facts yet has no row and adds nothing to its group" {
     const alloc = std.testing.allocator;
     const Case = struct { tool: []const u8, kind: types.ToolActivityKind, args: []const u8, done: []const u8, pending: []const u8, want_pending_row: []const u8 };
     for ([_]Case{
@@ -16080,14 +16000,15 @@ test "compact tool rows show pending repeats immediately as distinct pending row
         };
         const pending = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(pending);
-        try std.testing.expect(std.mem.find(u8, pending, "· preparing 1 call") != null);
-        try std.testing.expect(std.mem.find(u8, pending, case.want_pending_row) != null);
+        errdefer std.debug.print("{s}:\n{s}\n", .{ case.tool, pending });
+        try std.testing.expectEqualStrings(case.done, std.mem.trim(u8, pending, "\n"));
+        try std.testing.expect(std.mem.find(u8, pending, case.want_pending_row) == null);
     }
 }
 
 test "a running toolbox run of an MCP tool joins that tool's row before its arguments arrive" {
-    // Its status names the tool first; its arguments, which name it too,
-    // come later, so it must not show on its own row and fold away.
+    // Core names the tool's alias with the call before its arguments are
+    // whole, so it must not show on its own row and fold away.
     const alloc = std.testing.allocator;
     const run_args = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}";
     const entries = [_]TranscriptEntry{
@@ -16098,11 +16019,11 @@ test "a running toolbox run of an MCP tool joins that tool's row before its argu
     const details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("toolbox"), .activity_kind = .mcp, .outcome = .completed, .arguments_json = @constCast(run_args) },
         .{ .entry_id = 2, .tool_name = @constCast("toolbox"), .activity_kind = .mcp, .outcome = .completed, .arguments_json = @constCast(run_args) },
-        .{ .entry_id = 3, .tool_name = @constCast("toolbox"), .activity_kind = .mcp },
+        .{ .entry_id = 3, .tool_name = @constCast("toolbox"), .activity_kind = .mcp, .streaming = true, .live_target = @constCast("mcp_fixture_echo") },
     };
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
-    try std.testing.expectEqualStrings("● Using Fixture to echo ×3", std.mem.trim(u8, text, "\n"));
+    try std.testing.expectEqualStrings("● Using Fixture to echo · 2 completed", std.mem.trim(u8, text, "\n"));
 }
 
 test "a streaming toolbox search joins the same MCP action before arguments arrive" {
@@ -16112,11 +16033,11 @@ test "a streaming toolbox search joins the same MCP action before arguments arri
     };
     const details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("toolbox"), .activity_kind = .mcp, .outcome = .completed, .arguments_json = @constCast("{\"run\":\"mcp_fixture_search\"}") },
-        .{ .entry_id = 2, .tool_name = @constCast("toolbox"), .activity_kind = .mcp },
+        .{ .entry_id = 2, .tool_name = @constCast("toolbox"), .activity_kind = .mcp, .streaming = true, .live_target = @constCast("mcp_fixture_search") },
     };
     const text = try groupTextForTest(std.testing.allocator, &entries, &details);
     defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings("● Searching Fixture ×2", std.mem.trim(u8, text, "\n"));
+    try std.testing.expectEqualStrings("● Searching Fixture · 1 completed", std.mem.trim(u8, text, "\n"));
 }
 
 test "toolbox lookups and wrapped arguments name what the group did" {
@@ -16605,12 +16526,14 @@ test "a shell check before it names the session leaves the background status vis
         .{ .entry_id = 3, .tool_name = @constCast("shell"), .activity_kind = .command, .streaming = true },
     };
     details[0].command_display = @constCast("sleep 3");
+    // Before its arguments come, the group says nothing of it; once they name
+    // the session, the header counts it.
     for ([_]?[]const u8{ null, "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" }) |args| {
         details[2].arguments_json = @constCast(args);
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         try std.testing.expectEqualStrings("├ Still running sleep 3\n└ Read a.txt", childLinesForTest(text));
-        try std.testing.expect(std.mem.find(u8, text, "preparing 1 call") != null);
+        try std.testing.expectEqual(args != null, std.mem.find(u8, text, "preparing 1 call") != null);
     }
 }
 
@@ -18831,9 +18754,10 @@ test "a run that returns while its command goes on stays on the row it joined, a
     }
 }
 
-test "a running search or edit without the argument its row needs waits in its tool's row" {
+test "a search or edit without the argument its row needs has no row until it comes" {
     const alloc = std.testing.allocator;
-    // A search whose pattern has not arrived waits in its tool's row.
+    // A search whose pattern has not arrived has no row yet. Core sends no
+    // arguments before they are whole.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Searching retry\n", .class = .tool_status } },
@@ -18841,7 +18765,7 @@ test "a running search or edit without the argument its row needs waits in its t
         };
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("grep_files"), .activity_kind = .list, .arguments_json = @constCast("{\"pattern\":\"retry\"}") },
-            .{ .entry_id = 2, .tool_name = @constCast("grep_files"), .activity_kind = .list, .arguments_json = @constCast("{\"pat") },
+            .{ .entry_id = 2, .tool_name = @constCast("grep_files"), .activity_kind = .list, .streaming = true },
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
@@ -18856,15 +18780,15 @@ test "a running search or edit without the argument its row needs waits in its t
         };
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("grep_files"), .activity_kind = .list, .arguments_json = @constCast("{}") },
-            .{ .entry_id = 2, .tool_name = @constCast("grep_files"), .activity_kind = .list },
+            .{ .entry_id = 2, .tool_name = @constCast("grep_files"), .activity_kind = .list, .streaming = true },
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         errdefer std.debug.print("searches:\n{s}\n", .{text});
         try std.testing.expectEqualStrings("● Searching", std.mem.trim(u8, text, "\n"));
     }
-    // An edit whose path has not arrived waits in the latest edit row, even
-    // with another row after it.
+    // An edit whose path has not arrived has no row, even with another row
+    // after the edit row.
     {
         const edit_args = "{\"path\":\"/w/a.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}";
         const entries = [_]TranscriptEntry{
@@ -18875,7 +18799,7 @@ test "a running search or edit without the argument its row needs waits in its t
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(edit_args), .outcome = .completed },
             .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"/w/b.zig\"}"), .outcome = .completed },
-            .{ .entry_id = 3, .tool_name = @constCast("edit_file"), .activity_kind = .edit },
+            .{ .entry_id = 3, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .streaming = true },
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
@@ -18885,27 +18809,30 @@ test "a running search or edit without the argument its row needs waits in its t
         try std.testing.expect(std.mem.find(u8, text, "├ Editing") == null);
         try std.testing.expect(std.mem.find(u8, text, "└ Editing") == null);
 
-        // One whose status already names another file shows on its own
-        // row, where it stays once it completes.
+        // One that core named another file for shows on its own row, where
+        // it stays once it completes.
         var named = entries;
+        var named_details = details;
         named[2].raw_bytes.bytes = "● Editing /w/c.zig\n";
-        const named_text = try groupTextForTest(alloc, &named, &details);
+        named_details[2].live_target = @constCast("/w/c.zig");
+        const named_text = try groupTextForTest(alloc, &named, &named_details);
         defer alloc.free(named_text);
         errdefer std.debug.print("named edit:\n{s}\n", .{named_text});
         try std.testing.expect(std.mem.find(u8, named_text, "└ Editing c.zig") != null);
-        // And one that names the file of the edit row waits in that row.
+        // And one named for the file of the edit row shows in that row.
         named[2].raw_bytes.bytes = "● Editing /w/a.zig\n";
-        const same_text = try groupTextForTest(alloc, &named, &details);
+        named_details[2].live_target = @constCast("/w/a.zig");
+        const same_text = try groupTextForTest(alloc, &named, &named_details);
         defer alloc.free(same_text);
         errdefer std.debug.print("same file:\n{s}\n", .{same_text});
-        try std.testing.expect(std.mem.find(u8, same_text, "├ Editing") == null);
+        try std.testing.expect(std.mem.find(u8, same_text, "├ Editing a.zig") != null);
         try std.testing.expect(std.mem.find(u8, same_text, "└ Editing") == null);
     }
 }
 
-test "a pending call shows immediately before its target arrives and updates in place" {
+test "a pending call shows once core names its target and updates in place" {
     const alloc = std.testing.allocator;
-    // A lone pending read before its target arrives shows immediately.
+    // A lone pending read before its target arrives has no row yet.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Preparing to read\n", .class = .tool_status } },
@@ -18915,36 +18842,37 @@ test "a pending call shows immediately before its target arrives and updates in 
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Preparing to read", std.mem.trim(u8, text, "\n"));
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, text, "\n"));
     }
-    // Once its status names the file, its row updates in place.
+    // Once core names the file, the call has its row.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Preparing to read a.md\n", .class = .tool_status } },
         };
         const details = [_]ToolDetailRecord{
-            .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .streaming = true },
+            .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .streaming = true, .live_target = @constCast("a.md") },
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         errdefer std.debug.print("named:\n{s}\n", .{text});
         try std.testing.expect(std.mem.find(u8, text, "Preparing to read a.md") != null);
     }
-    // A call that has started keeps its row, even with a bare status.
+    // A call that has started with its arguments keeps its row, even with a
+    // bare status.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Writing\n", .class = .tool_status } },
         };
         const details = [_]ToolDetailRecord{
-            .{ .entry_id = 1, .tool_name = @constCast("write_file"), .activity_kind = .write },
+            .{ .entry_id = 1, .tool_name = @constCast("write_file"), .activity_kind = .write, .arguments_json = @constCast("{\"path\":\"/w/a.md\",\"content\":\"x\"}") },
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         errdefer std.debug.print("started:\n{s}\n", .{text});
         try std.testing.expect(std.mem.find(u8, text, "Writing") != null);
     }
-    // After a read, pending search and command calls show distinct pending rows
-    // and count as pending in the header without claiming they ran.
+    // After a read, pending search and command calls with no facts yet have
+    // no rows, and the group says nothing of them.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Read /w/a.zig\n", .class = .tool_status } },
@@ -18959,10 +18887,7 @@ test "a pending call shows immediately before its target arrives and updates in 
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         errdefer std.debug.print("after a read:\n{s}\n", .{text});
-        try std.testing.expectEqualStrings(
-            "● Read a file · preparing 2 calls\n├ Read a.zig\n├ Preparing to search\n└ Writing a command",
-            std.mem.trim(u8, text, "\n"),
-        );
+        try std.testing.expectEqualStrings("● Read a.zig", std.mem.trim(u8, text, "\n"));
     }
 }
 
@@ -19111,7 +19036,7 @@ test "reads of more output keep searches, failures, and folders apart" {
     }
 }
 
-test "a subagent call whose arguments are still coming waits in the latest subagent row" {
+test "a subagent call whose agent has not come has no row, and one core named joins its agent's row" {
     const alloc = std.testing.allocator;
     // After a status check, a call with no action yet shows no row of its own.
     {
@@ -19121,7 +19046,7 @@ test "a subagent call whose arguments are still coming waits in the latest subag
         };
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"status\"}"), .outcome = .completed },
-            .{ .entry_id = 2, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"act") },
+            .{ .entry_id = 2, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .streaming = true },
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
@@ -19171,7 +19096,7 @@ test "a subagent call whose arguments are still coming waits in the latest subag
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"review the change\"}"), .outcome = .completed },
             .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"/w/a.zig\"}"), .outcome = .completed },
-            .{ .entry_id = 3, .tool_name = @constCast("subagent"), .activity_kind = .subagent },
+            .{ .entry_id = 3, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .streaming = true },
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
@@ -19193,7 +19118,7 @@ test "a subagent call whose arguments are still coming waits in the latest subag
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"review the change\"}"), .outcome = .failed },
             .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"/w/a.zig\"}"), .outcome = .completed },
-            .{ .entry_id = 3, .tool_name = @constCast("subagent"), .activity_kind = .subagent },
+            .{ .entry_id = 3, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .streaming = true },
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
@@ -19201,13 +19126,11 @@ test "a subagent call whose arguments are still coming waits in the latest subag
         try std.testing.expect(std.mem.find(u8, text, "└ Read a.zig") != null);
         try std.testing.expect(std.mem.find(u8, text, "└ Managing") == null);
     }
-    // The TUI's record of a streaming call has no arguments, only the
-    // status that names the agent, so both shapes count.
-    for ([_][]const u8{ "reviewer", "tester" }) |agent| for ([_]bool{ true, false }) |with_arguments| {
+    // The record of a streaming call has no arguments until they are whole,
+    // only the agent core named with it.
+    for ([_][]const u8{ "reviewer", "tester" }) |agent| {
         const status = try std.mem.concat(alloc, u8, &.{ "● Managing ", agent, "\n" });
         defer alloc.free(status);
-        const partial: ?[]u8 = if (with_arguments) try std.mem.concat(alloc, u8, &.{ "{\"action\":\"message\",\"agent\":\"", agent, "\",\"message\":\"look at" }) else null;
-        defer if (partial) |value| alloc.free(value);
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● sent to reviewer · review the change\n", .class = .tool_status } },
             .{ .raw_bytes = .{ .id = 2, .bytes = "● Read /w/a.zig\n", .class = .tool_status } },
@@ -19216,20 +19139,20 @@ test "a subagent call whose arguments are still coming waits in the latest subag
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"review the change\"}"), .outcome = .completed },
             .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"/w/a.zig\"}"), .outcome = .completed },
-            .{ .entry_id = 3, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = partial },
+            .{ .entry_id = 3, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .streaming = true, .live_target = @constCast(agent) },
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
-        errdefer std.debug.print("message to {s} (arguments {}):\n{s}\n", .{ agent, with_arguments, text });
+        errdefer std.debug.print("message to {s}:\n{s}\n", .{ agent, text });
         if (std.mem.eql(u8, agent, "reviewer")) {
             // One row for the reviewer, which shows its latest call in place.
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "reviewer"));
-            try std.testing.expect(std.mem.find(u8, text, "├ Messaging reviewer") != null);
+            try std.testing.expect(std.mem.find(u8, text, "├ Managing reviewer") != null);
             try std.testing.expect(std.mem.find(u8, text, "└ Read a.zig") != null);
         } else {
-            try std.testing.expect(std.mem.find(u8, text, "└ Starting tester") != null);
+            try std.testing.expect(std.mem.find(u8, text, "└ Managing tester") != null);
         }
-    };
+    }
 }
 
 test "a command that ran after one still running keeps its own row and no check mark" {
@@ -20318,9 +20241,9 @@ test "a pending key stops the expanded overrides while they wrap a long row or m
     }
 }
 
-test "pending tool requests show distinct pending rows immediately without claiming execution or completion" {
+test "pending tool requests show distinct pending rows once their facts arrive, without claiming execution or completion" {
     const alloc = std.testing.allocator;
-    // A lone pending read before arguments arrive shows immediately.
+    // A lone pending read before arguments arrive has no row yet.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Preparing to read\n", .class = .tool_status } },
@@ -20330,9 +20253,9 @@ test "pending tool requests show distinct pending rows immediately without claim
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Preparing to read", std.mem.trim(u8, text, "\n"));
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, text, "\n"));
     }
-    // A bare provisional tool_name before its progress line arrives still shows a safe pending row.
+    // A bare provisional tool_name before its progress line arrives shows nothing.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● write_file\x1b[0m\n", .class = .tool_status } },
@@ -20342,7 +20265,7 @@ test "pending tool requests show distinct pending rows immediately without claim
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Writing a file", std.mem.trim(u8, text, "\n"));
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, text, "\n"));
     }
     // Both filenames appear on one row before execution.
     {
@@ -20362,7 +20285,8 @@ test "pending tool requests show distinct pending rows immediately without claim
             std.mem.trim(u8, text, "\n"),
         );
     }
-    // Three distinct pending calls (write, read, search) show pending header and rows without execution claims.
+    // Three distinct pending calls (write, read, search) show pending header and rows without execution claims;
+    // the search, whose pattern has not come, has no row yet.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Writing /w/out.txt\n", .class = .tool_status } },
@@ -20370,19 +20294,19 @@ test "pending tool requests show distinct pending rows immediately without claim
             .{ .raw_bytes = .{ .id = 3, .bytes = "● Preparing to search\n", .class = .tool_status } },
         };
         const details = [_]ToolDetailRecord{
-            .{ .entry_id = 1, .tool_name = @constCast("write_file"), .activity_kind = .write, .streaming = true },
-            .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .streaming = true },
+            .{ .entry_id = 1, .tool_name = @constCast("write_file"), .activity_kind = .write, .streaming = true, .live_target = @constCast("/w/out.txt") },
+            .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .streaming = true, .live_target = @constCast("/w/README.md") },
             .{ .entry_id = 3, .tool_name = @constCast("grep_files"), .activity_kind = .read, .streaming = true },
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         errdefer std.debug.print("three pending:\n{s}\n", .{text});
         try std.testing.expectEqualStrings(
-            "● Preparing 3 tool calls\n├ Writing out.txt\n├ Preparing to read README.md\n└ Preparing to search",
+            "● Preparing 2 tool calls\n├ Writing out.txt\n└ Preparing to read README.md",
             std.mem.trim(u8, text, "\n"),
         );
     }
-    // A completed read followed by pending search and pending command preserves completed work and shows pending rows.
+    // A completed read followed by pending search and pending command preserves completed work and says nothing of them yet.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Read /w/a.zig\n", .class = .tool_status } },
@@ -20397,16 +20321,14 @@ test "pending tool requests show distinct pending rows immediately without claim
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         errdefer std.debug.print("mixed:\n{s}\n", .{text});
-        try std.testing.expectEqualStrings(
-            "● Read a file · preparing 2 calls\n├ Read a.zig\n├ Preparing to search\n└ Writing a command",
-            std.mem.trim(u8, text, "\n"),
-        );
+        try std.testing.expectEqualStrings("● Read a.zig", std.mem.trim(u8, text, "\n"));
     }
 }
 
 test "pending request classification checks provider_executed rather than tool name alone" {
     const alloc = std.testing.allocator;
-    // A local/unexecuted web_search (provider_executed = false) stays pending.
+    // A local/unexecuted web_search (provider_executed = false) stays pending,
+    // with no row until core names it.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● web_search\x1b[0m\n", .class = .tool_status } },
@@ -20416,7 +20338,7 @@ test "pending request classification checks provider_executed rather than tool n
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Preparing a web search", std.mem.trim(u8, text, "\n"));
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, text, "\n"));
     }
     // A provider-executed web_search (provider_executed = true) is active rather than locally pending.
     {
@@ -20586,7 +20508,7 @@ test "an edit in progress uses its file row and keeps the completed counts" {
     };
     var details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{\"path\":\"src/main.ts\"}"), .outcome = .completed, .compact_row_shown = true },
-        .{ .entry_id = 2, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .streaming = true, .compact_row_shown = true },
+        .{ .entry_id = 2, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .streaming = true, .compact_row_shown = true, .live_target = @constCast("./src/main.ts") },
     };
     const writing = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(writing);
@@ -20623,6 +20545,48 @@ test "a later part of a completed read updates the same row before execution" {
     try std.testing.expectEqualStrings(joined, separate);
 }
 
+test "a streaming toolbox open of a name no catalog holds shows once its arguments are whole" {
+    // It can only fail or open a tool or MCP server, none of which shares a
+    // row, so its row names it at once.
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Preparing to open nope-skill\n", .class = .tool_status } }};
+    const details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = @constCast("toolbox"),
+        .activity_kind = .read,
+        .arguments_json = @constCast("{\"open\":\"nope-skill\"}"),
+        .live_target = @constCast("nope-skill"),
+        .streaming = true,
+    }};
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("● Preparing to open nope-skill", std.mem.trim(u8, text, "\n"));
+}
+
+test "a streaming command with no command yet leaves the command row before it as it was" {
+    // Nothing on the screen says a command is coming until its command is
+    // whole: the row before it keeps its text and the group counts nothing.
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 1, 2 }) |waiting| {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran ls\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Writing a command\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Writing a command\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"ls\"}", 0, null),
+            .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .streaming = true },
+            .{ .entry_id = 3, .tool_name = @constCast("shell"), .activity_kind = .command, .streaming = true },
+        };
+        const alone = try groupTextForTest(alloc, entries[0..1], details[0..1]);
+        defer alloc.free(alone);
+        const text = try groupTextForTest(alloc, entries[0 .. 1 + waiting], details[0 .. 1 + waiting]);
+        defer alloc.free(text);
+        errdefer std.debug.print("{d} waiting:\n{s}\n", .{ waiting, text });
+        try std.testing.expectEqualStrings(std.mem.trim(u8, alone, "\n"), std.mem.trim(u8, text, "\n"));
+    }
+}
+
 test "a command uses the same row before and after paint" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{
@@ -20641,11 +20605,13 @@ test "a command uses the same row before and after paint" {
     const promoted = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(promoted);
     try std.testing.expectEqualStrings(joined, promoted);
+    // A call the screen painted on a row of its own keeps that row, so the
+    // group never loses a line it showed.
     details[1].streaming = true;
     details[1].compact_row_shown = true;
     const separate = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(separate);
-    try std.testing.expectEqualStrings(joined, separate);
+    try std.testing.expectEqualStrings("├ Ran ls\n└ Writing a command: pwd", childLinesForTest(separate));
 
     // Repeating a failed command counts every attempt on the same row.
     details[0].command_process_presentation = .{ .exit_code = 1 };
@@ -20693,12 +20659,14 @@ test "pending session polls and stops stay in the session row without transient 
         defer alloc.free(promoted_text);
         try std.testing.expectEqualStrings("● Ran sleep, printf · 2 calls ✓", std.mem.trim(u8, promoted_text, "\n"));
 
-        // A previous paint does not force an extra row.
+        // A previous paint does not force an extra row: the call stays on
+        // its session's row.
         details[2].streaming = true;
         details[2].compact_row_shown = true;
         const painted_text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(painted_text);
-        try std.testing.expectEqualStrings(pending_text, painted_text);
+        try std.testing.expectEqualStrings("", childLinesForTest(painted_text));
+        try std.testing.expect(std.mem.startsWith(u8, std.mem.trim(u8, painted_text, "\n"), "● Ran sleep, printf · 3 calls ✓"));
     }
 
     // An intervening read must not hide the session from a pending stop.

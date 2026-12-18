@@ -61,7 +61,7 @@ pub const DocumentSkip = struct {
     resume_bytes: []const u8,
 };
 
-pub const AcceptedScrollRows = struct {
+const AcceptedScrollRows = struct {
     preserved_release_rows: u16,
     inline_advance_rows: u32,
 };
