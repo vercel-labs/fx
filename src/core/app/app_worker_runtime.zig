@@ -2196,10 +2196,17 @@ pub fn Runtime(comptime App: type) type {
                         // A request that starts waiting for a sign-in opens it,
                         // once; signing in continues the request. Only the
                         // agent on screen opens it: the sign-in shows on the
-                        // screen and continues the request of the agent there.
+                        // screen and continues the request of the agent there,
+                        // and of each hidden agent that waits for the same one
+                        // (`continueSignInWaiters`). A visit puts a hidden agent
+                        // in context, so `screenAgent` is no test of that.
+                        // `tests/e2e/tui-auth-source-selection.test.ts` "a hidden
+                        // instance whose request waits for a sign-in opens none
+                        // over the instance on screen, and the sign-in opened
+                        // there continues both" pins it.
                         if (!was_waiting_for_sign_in and app.shell.worker_status_state().waitsForSignIn()) {
                             if (comptime @hasDecl(App, "beginRecoverySignIn")) {
-                                if (agent == app.screenAgent()) try app.beginRecoverySignIn(agent);
+                                if (!offScreen(app, agent)) try app.beginRecoverySignIn(agent);
                             }
                         }
                         app.shell.render_requests.request(.footer);

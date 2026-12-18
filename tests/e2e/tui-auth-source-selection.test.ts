@@ -6554,6 +6554,94 @@ tmuxTest(
   60_000,
 );
 
+// Only the instance on screen opens the sign-in its request waits for
+// (`drainEvents` in `app_worker_runtime.zig`). The loop handles a hidden
+// instance's events in a visit, which puts that instance in context, and its
+// request that starts waiting opens no sign-in over the instance on screen.
+// The sign-in the instance on screen opens later continues both requests.
+tmuxTest(
+  "a hidden instance whose request waits for a sign-in opens none over the instance on screen, and the sign-in opened there continues both",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-hidden-sign-in-wait-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    const markers = ["HIDDEN_WAIT_FIRST", "HIDDEN_WAIT_SECOND"] as const;
+    const seen = new Map<string, number>();
+    const arrivals: Record<string, () => void> = {};
+    const releases: Record<string, () => void> = {};
+    const arrived = Object.fromEntries(markers.map((marker) => [marker, new Promise<void>((resolve) => (arrivals[marker] = resolve))]));
+    const released = Object.fromEntries(markers.map((marker) => [marker, new Promise<void>((resolve) => (releases[marker] = resolve))]));
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      for (const marker of markers) {
+        if (!body.includes(marker)) continue;
+        const count = (seen.get(marker) ?? 0) + 1;
+        seen.set(marker, count);
+        if (count === 1) {
+          arrivals[marker]!();
+          await released[marker];
+          return Response.json({ error: { message: "token expired" } }, { status: 401 });
+        }
+        return fakeGatewaySse([
+          { type: "text-delta", id: marker, delta: `${marker}_DONE` },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }
+      return fakeGatewaySse([
+        { type: "text-delta", id: "other", delta: "OTHER_DONE" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "input,auth,host,recovery",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("HIDDEN_WAIT_FIRST");
+    await arrived.HIDDEN_WAIT_FIRST;
+    await session.sendText("/launch");
+    await session.waitForText("fx 2/2", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("HIDDEN_WAIT_SECOND");
+    await arrived.HIDDEN_WAIT_SECOND;
+
+    // The first instance, hidden, starts waiting while the second
+    // instance's request is still on the wire.
+    const signInsOpened = () => readFileSync(tracePath, "utf8").match(/request waits for sign-in source=fx_login/g)?.length ?? 0;
+    releases.HIDDEN_WAIT_FIRST!();
+    const waiting = await session.waitForPane((pane) => pane.includes("fx 1 needs you"), TIMEOUT);
+    expect(waiting).not.toContain("Vercel team · Search:");
+    expect(signInsOpened()).toBe(0);
+
+    releases.HIDDEN_WAIT_SECOND!();
+    await session.waitForText("Vercel team · Search:", TIMEOUT);
+    expect(signInsOpened()).toBe(1);
+    await session.sendKeys("Enter");
+    await session.waitForText("HIDDEN_WAIT_SECOND_DONE", TIMEOUT);
+    await waitUntil(() => completionRequestsWith("HIDDEN_WAIT_FIRST").length >= 2, "the first instance's second request");
+    const first = completionRequestsWith("HIDDEN_WAIT_FIRST");
+    const second = completionRequestsWith("HIDDEN_WAIT_SECOND");
+    expect(first).toHaveLength(2);
+    expect(second).toHaveLength(2);
+    expect(first[1]!.headers.get("x-session-id")).toBe(first[0]!.headers.get("x-session-id"));
+    expect(second[1]!.headers.get("x-session-id")).toBe(second[0]!.headers.get("x-session-id"));
+    expect(second[1]!.headers.get("x-session-id")).not.toBe(first[1]!.headers.get("x-session-id"));
+    expect(signInsOpened()).toBe(1);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 tmuxTest(
   "Esc on the sign-in that a turn left waiting under /fork sends nothing",
   async () => {
