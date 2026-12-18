@@ -433,6 +433,18 @@ pub const ToolLifecycleEvent = union(enum) {
         /// null for any other call, or one neither knows. Borrowed for this
         /// push only. Only the transcript's compact rows read it.
         mcp_tool: ?McpToolName = null,
+        /// What the call's arguments name so far, as its row names it: a
+        /// path, a skill or tool, an agent, a URL, or a pattern; null until
+        /// they name one. The transcript places the call's row by this and
+        /// `toolbox_entry`, never by the words of its label, so a frame that
+        /// paints before the label changes still has the call on its row
+        /// (`tests/tla/tool_rows/ToolRows.tla` LinesNeverShrink). Borrowed for
+        /// this push only.
+        target: ?[]const u8 = null,
+        /// What a toolbox open names, a skill, a tool, or an MCP server, once
+        /// its target is whole and the catalog can tell; null for any other
+        /// call.
+        toolbox_entry: ?ToolboxEntryKind = null,
         /// True when the provider runs this call itself as it streams (e.g.
         /// provider web search), never when fx executes the tool locally.
         /// Only the transcript's compact rows read it.

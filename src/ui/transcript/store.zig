@@ -2529,6 +2529,8 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
     errdefer if (command_session_id) |value| alloc.free(value);
     const cancelled_summary = if (source.cancelled_summary) |value| try alloc.dupe(u8, value) else null;
     errdefer if (cancelled_summary) |value| alloc.free(value);
+    const live_target = if (source.live_target) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (live_target) |value| alloc.free(value);
 
     return .{
         .entry_id = source.entry_id,
@@ -2569,6 +2571,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .failure_reason = failure_reason,
         .command_session_id = command_session_id,
         .cancelled_summary = cancelled_summary,
+        .live_target = live_target,
         .stopped_question = source.stopped_question,
         .toolbox_entry = source.toolbox_entry,
         .invalid_field_count = source.invalid_field_count,

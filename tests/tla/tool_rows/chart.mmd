@@ -1,0 +1,43 @@
+stateDiagram-v2
+    %% One call's row in a live tool group, as design b builds it
+    %% (ToolRows.tla, src/ui/transcript/tool_group_projection.zig).
+    [*] --> NoRow: Provider starts call (tool name, then pending label)
+
+    NoRow --> NoRow: Label changes (words never place a row)
+    NoRow --> OnQueuedRow: Queued command or session input (preparingRow)
+    NoRow --> OnRow: Core sends target or whole arguments, or call starts (rowSettled)
+    OnQueuedRow --> OnRow: Call runs, or its facts give another row
+
+    OnRow --> Painted: Screen commits a frame with the row (commitCompactToolRow)
+    Painted --> Painted: Later calls join or repeat it (row stays while group is open)
+    OnRow --> FailedRow: Call fails (own row at its place)
+    Painted --> FailedRow: Call fails (own row at its place)
+
+    Painted --> Done: Turn moves on (repeats fold, as on resume)
+    FailedRow --> Done: Turn moves on
+    Done --> [*]
+
+    NoRow --> OwnGuessRow: Current only: row from label words or per-tool rule
+    OwnGuessRow --> GoneRow: Label or arguments name another row (row folds away)
+    GoneRow --> [*]: Breaks LinesNeverShrink (blank line above activity)
+
+    note right of NoRow
+        A call with no row adds no line and no count to the
+        header. A group whose calls all have no row shows
+        nothing (writeGroupBlock). A streaming toolbox open of a
+        name core cannot tell waits here until the call starts.
+    end note
+
+    note right of Painted
+        Painted rows never fold or move while the group
+        can grow: joinRepeatedRows and preparingRow skip
+        a call with compact_row_shown, and a retry keeps
+        a painted failure (collectStoryRetries).
+    end note
+
+    note left of GoneRow
+        Shortest broken path (current-skill-after-command.cfg):
+        skill read, command, then a toolbox call whose
+        arguments arrive before its "Reading skill" label.
+        The frame between them shows the call on its own row.
+    end note

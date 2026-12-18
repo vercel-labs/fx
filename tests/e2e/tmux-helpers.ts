@@ -502,6 +502,14 @@ export function turnSettled(pane: string): boolean {
   return !isLiveCauseStatusRow(statusRowAboveComposer(pane));
 }
 
+/** The activity row of a turn that runs tools, such as `• Running (4s)`. */
+export const RUNNING_ROW = /^[• ] ?Running \(/m;
+
+/** Each tool group's header and child rows on a pane, in pane order. */
+export function toolRowLines(pane: string): string[] {
+  return pane.split("\n").map((line) => line.trimEnd()).filter((line) => /^[●├└] /.test(line));
+}
+
 export function fakeGatewaySse(events: object[]) {
   return new Response(
     `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`,
@@ -2099,6 +2107,30 @@ export class TmuxSession {
     throw new Error(
       `Timed out waiting for stable composer in ${this.name}.\nLast pane:\n${lastPane}${this.endedNote()}`,
     );
+  }
+
+  /**
+   * The pane once `ready` holds and nothing on it but the activity row's
+   * clock, bullet, and token counts has changed for `steadyMs`, far longer
+   * than fx takes to paint an event it has. A test that checks that a row is
+   * absent reads the pane here, so a row an event already sent has had time
+   * to show; a fixed sleep proves nothing.
+   */
+  async waitForSteadyPane(
+    ready: (pane: string) => boolean,
+    timeoutMs = 15_000,
+    steadyMs = 500,
+  ): Promise<string> {
+    const still = (pane: string) => pane.replace(/^[• ] ?(Working|Running|Generating|Thinking) \(.*$/gm, "$1");
+    let last = "";
+    let since = Date.now();
+    return await this.waitForPane((pane) => {
+      if (still(pane) !== last) {
+        last = still(pane);
+        since = Date.now();
+      }
+      return ready(pane) && Date.now() - since >= steadyMs;
+    }, timeoutMs);
   }
 
   async waitForStableScrollback(
