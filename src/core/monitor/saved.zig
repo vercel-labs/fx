@@ -521,8 +521,9 @@ pub fn loadStatus(alloc: Allocator, home: []const u8, session_id: []const u8) Lo
     return status;
 }
 
-/// The monitors the session's record holds, or null when it holds none or
-/// cannot be read.
+/// The monitors the session's record holds, or null when it cannot be read.
+/// A current-format snapshot may hold no monitors; an older record with none
+/// is null.
 pub fn load(alloc: Allocator, home: []const u8, session_id: []const u8) ?Loaded {
     return switch (loadStatus(alloc, home, session_id)) {
         .loaded => |loaded| loaded,
@@ -903,8 +904,9 @@ fn parseBaseline(bval: std.json.Value) ?Baseline {
     return .{ .output_hash = parseHexU64(hval.string) orelse return null, .exit_code = cval.integer };
 }
 
-/// The monitors `bytes` holds, or null when it holds none or is not a
-/// record. An entry without a command is skipped. Older records without
+/// The monitors `bytes` holds, or null when it is not a record. A
+/// current-format snapshot may hold no monitors; an older record with none
+/// is null. An entry without a command is skipped. Older records without
 /// `next_id`, `id`, or `until` (or with `shell-N` ids) stay readable (R3.5).
 fn decode(alloc: Allocator, bytes: []const u8) ?Loaded {
     return switch (decodeStatus(alloc, bytes, null)) {
@@ -1178,6 +1180,7 @@ test "a monitor record reads on fuzzed bytes and what it saves reads back" {
             "{\"schema_version\":99,\"session_id\":\"sess_1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"reminder\",\"label\":\"x\",\"every\":\"1d\",\"prompt\":\"y\"}]}",
             "{\"monitors\":[{\"id\":\"shell-2\",\"label\":\"old\",\"command\":\"tail -f log\"}]}",
             "{\"monitors\":[{\"label\":3,\"command\":\"x\"},{\"command\":\"\"}]}",
+            "{\"schema_version\":2,\"session_id\":\"sess_1\",\"next_id\":7,\"monitors\":[]}",
             "{\"monitors\":{}}",
             "not json",
             "\xff\x00{",
@@ -1196,7 +1199,10 @@ fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
     const bytes = buffer[0..@intCast(smith.slice(buffer))];
     var loaded = decode(alloc, bytes) orelse return;
     defer loaded.deinit();
-    try std.testing.expect(loaded.entries.len >= 1 and loaded.entries.len <= max_entries);
+    try std.testing.expect(loaded.entries.len <= max_entries);
+    // Only a current-format snapshot may hold no monitors; an older record
+    // with none is not a record.
+    if (loaded.entries.len == 0) try std.testing.expectEqual(Format.snapshot, loaded.format);
     try std.testing.expect(loaded.next_id >= 1);
     const text = encodeSnapshot(alloc, loaded.session_id, loaded.next_id, loaded.entries) catch |err| switch (err) {
         error.RecordTooLarge => return,
