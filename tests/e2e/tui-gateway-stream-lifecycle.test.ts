@@ -4659,6 +4659,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       whileHeld: null,
       done: "● Searched alpha",
     },
+    {
+      // Whole arguments name the call, though no catalog holds the name.
+      name: "a streaming toolbox open of a name fx doesn't hold shows its row once its arguments are whole",
+      tool: "toolbox",
+      held: '{"open":"nope-skill"}',
+      rest: "",
+      input: { open: "nope-skill" },
+      whileHeld: "● Preparing to open nope-skill",
+      done: "● Couldn't",
+    },
   ]) {
     test(
       scenario.name,

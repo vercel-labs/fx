@@ -3738,21 +3738,16 @@ test "a started call that still reads as its tool's name has no row and leaves i
 }
 
 /// Whether a call's facts say which row it ends on, so it may start a row
-/// of its own: it ended, it started (its arguments no longer change, and
-/// admission has looked up what a toolbox open names), its streamed
-/// arguments are whole (core sends none before then), or core named a
-/// target that gives it the identity of its row (`liveTargetIdentity`). A
-/// streaming toolbox open of a name core could not tell waits until it
-/// starts, since it can still start as a skill. Never the words of its
-/// status, which can lag its facts by a frame
+/// of its own: it ended, it started (its arguments no longer change), its
+/// streamed arguments are whole (core sends none before then), or core
+/// named a target that gives it the identity of its row
+/// (`liveTargetIdentity`). A toolbox open settles with its arguments too:
+/// core asks the catalog admission asks (`ToolLifecycleEvent.provisional`
+/// toolbox_entry), so one it could not name as a skill never starts as one.
+/// Never the words of its status, which can lag its facts by a frame
 /// (`tests/tla/tool_rows/ToolRows.tla`).
-fn rowSettled(scratch: std.mem.Allocator, record: *const ToolDetailRecord, identity: StoryIdentity) bool {
-    if (record.outcome != null or !record.streaming) return true;
-    if (storyHasArgs(record)) {
-        if (!toolbox.isCall(record.tool_name)) return true;
-        const args = toolboxArgs(scratch, record) orelse return true;
-        return args.get("open") == null or toolboxEntry(record, args) != null;
-    }
+fn rowSettled(record: *const ToolDetailRecord, identity: StoryIdentity) bool {
+    if (record.outcome != null or !record.streaming or storyHasArgs(record)) return true;
     return record.live_target != null and identity.kind != .single;
 }
 
@@ -7112,6 +7107,15 @@ fn collectStoryRows(
         const preparing = if (detail) |record| try showsPreparingStatus(scratch, entry, record) else false;
         const identity = try liveIdentity(scratch, entry, detail, details, output_sources);
         if (detail) |record| {
+            // A call starts, joins, or waits on a row only once its facts say
+            // what it does and which row it ends on, and until then the group
+            // says nothing of it. It could end on a row that already shows,
+            // and a row that went away would leave a line the screen cannot
+            // take back (`tests/tla/tool_rows/ToolRows.tla` LinesNeverShrink).
+            if (!shown and !rowSettled(record, identity)) {
+                try unshown.put(scratch, entry_id, {});
+                continue :calls;
+            }
             // A call the screen painted on a row of its own stays there.
             const continued = if (preparing and !shown) preparingRow(scratch, rows.items, record, identity) else null;
             if (continued) |row| {
@@ -7125,15 +7129,6 @@ fn collectStoryRows(
                 if (row.detail) |previous| if (previous.outcome == null and !isPendingRequest(previous)) continue :calls;
                 if (row.preparing == 0 and isCommandRequest(record)) row.covered_command_key = try repeatKey(scratch, row);
                 row.showPreparing(entry, record, status_index, 1);
-                continue :calls;
-            }
-            // Any other call starts or joins a row only once its facts say
-            // what it does and which row it ends on, and until then the group
-            // says nothing of it. It could end on a row that already shows,
-            // and a row that went away would leave a line the screen cannot
-            // take back (`tests/tla/tool_rows/ToolRows.tla` LinesNeverShrink).
-            if (!shown and !rowSettled(scratch, record, identity)) {
-                try unshown.put(scratch, entry_id, {});
                 continue :calls;
             }
         }
@@ -7321,9 +7316,9 @@ fn isCommandRequest(record: *const ToolDetailRecord) bool {
 }
 
 /// The row a queued session input or command request shows on while it
-/// waits: its session's row, or the command row right before it. A command
-/// with a different label earns its own row once it runs. Any other call
-/// waits off the rows until its facts settle its row (`rowSettled`).
+/// waits, once its arguments are whole (`rowSettled`): its session's row, or
+/// the command row right before it. A command with a different label earns
+/// its own row once it runs. Null for any other call.
 fn preparingRow(scratch: std.mem.Allocator, rows: []StoryRow, record: *const ToolDetailRecord, identity: StoryIdentity) ?*StoryRow {
     if (rows.len == 0) return null;
     if (identity.kind == .session) {
@@ -20558,6 +20553,48 @@ test "a later part of a completed read updates the same row before execution" {
     const separate = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(separate);
     try std.testing.expectEqualStrings(joined, separate);
+}
+
+test "a streaming toolbox open of a name no catalog holds shows once its arguments are whole" {
+    // It can only fail or open a tool or MCP server, none of which shares a
+    // row, so its row names it at once.
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Preparing to open nope-skill\n", .class = .tool_status } }};
+    const details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = @constCast("toolbox"),
+        .activity_kind = .read,
+        .arguments_json = @constCast("{\"open\":\"nope-skill\"}"),
+        .live_target = @constCast("nope-skill"),
+        .streaming = true,
+    }};
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("● Preparing to open nope-skill", std.mem.trim(u8, text, "\n"));
+}
+
+test "a streaming command with no command yet leaves the command row before it as it was" {
+    // Nothing on the screen says a command is coming until its command is
+    // whole: the row before it keeps its text and the group counts nothing.
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 1, 2 }) |waiting| {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran ls\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Writing a command\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Writing a command\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"ls\"}", 0, null),
+            .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .streaming = true },
+            .{ .entry_id = 3, .tool_name = @constCast("shell"), .activity_kind = .command, .streaming = true },
+        };
+        const alone = try groupTextForTest(alloc, entries[0..1], details[0..1]);
+        defer alloc.free(alone);
+        const text = try groupTextForTest(alloc, entries[0 .. 1 + waiting], details[0 .. 1 + waiting]);
+        defer alloc.free(text);
+        errdefer std.debug.print("{d} waiting:\n{s}\n", .{ waiting, text });
+        try std.testing.expectEqualStrings(std.mem.trim(u8, alone, "\n"), std.mem.trim(u8, text, "\n"));
+    }
 }
 
 test "a command uses the same row before and after paint" {

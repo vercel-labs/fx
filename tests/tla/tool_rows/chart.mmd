@@ -4,7 +4,7 @@ stateDiagram-v2
     [*] --> NoRow: Provider starts call (tool name, then pending label)
 
     NoRow --> NoRow: Label changes (words never place a row)
-    NoRow --> OnQueuedRow: Queued command or session input (preparingRow)
+    NoRow --> OnQueuedRow: Whole arguments of a queued command or session input (preparingRow)
     NoRow --> OnRow: Core sends target or whole arguments, or call starts (rowSettled)
     OnQueuedRow --> OnRow: Call runs, or its facts give another row
 
@@ -23,9 +23,9 @@ stateDiagram-v2
 
     note right of NoRow
         A call with no row adds no line and no count to the
-        header. A group whose calls all have no row shows
-        nothing (writeGroupBlock). A streaming toolbox open of a
-        name core cannot tell waits here until the call starts.
+        header, and a queued command does not wait on another
+        row. A group whose calls all have no row shows nothing
+        (writeGroupBlock).
     end note
 
     note right of Painted
