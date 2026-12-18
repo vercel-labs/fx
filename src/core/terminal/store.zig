@@ -3029,6 +3029,7 @@ pub const DurableSession = struct {
         errdefer if (journal_owned) {
             journal.deinit();
             if (self.state_capability() catch null) |capability| {
+                // Cleanup on a failed path: the caller already gets the error that ended the gap.
                 capability.delete(.terminal_state, name) catch {};
             }
         };

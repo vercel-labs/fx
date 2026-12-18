@@ -842,6 +842,7 @@ const TestResponseFixture = struct {
         self.reached_stage.store(true, .seq_cst);
         while (!self.stopping.load(.seq_cst)) {
             var sleep_io: std.Io.Threaded = .init_single_threaded;
+            // Nothing cancels this private test Io, so the sleep cannot fail.
             sleep_io.io().sleep(.fromMilliseconds(5), .real) catch {};
         }
     }

@@ -218,6 +218,7 @@ fn takeThenMark(b: *Budget, n: usize, done: *std.atomic.Value(bool)) Io.Cancelab
 
 /// Long enough for a started reader to reach its wait.
 fn settle() void {
+    // Only a test's own thread calls this, and nothing cancels that thread.
     Io.sleep(testing.io, .fromMilliseconds(settle_ms), .awake) catch {};
 }
 
@@ -234,6 +235,7 @@ fn doneWithin(done: *std.atomic.Value(bool), ms: u32) bool {
     var waited: u32 = 0;
     while (!done.load(.acquire)) : (waited += poll_step_ms) {
         if (waited >= ms) return false;
+        // A failed sleep only polls sooner, and the `ms` cap still ends the wait.
         Io.sleep(testing.io, .fromMilliseconds(poll_step_ms), .awake) catch {};
     }
     return true;

@@ -208,6 +208,7 @@ const FileSizeLimitGuard = struct {
     saved_action: std.posix.Sigaction,
 
     fn restore(self: FileSizeLimitGuard) void {
+        // The saved soft limit is at most the unchanged hard limit, so raising it back cannot fail.
         std.posix.setrlimit(.FSIZE, self.saved_limit) catch {};
         std.posix.sigaction(std.posix.SIG.XFSZ, &self.saved_action, null);
     }

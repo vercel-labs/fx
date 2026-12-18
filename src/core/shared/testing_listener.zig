@@ -191,6 +191,7 @@ pub const ServerThread = struct {
         self.mutex.lockUncancelable(lock_io);
         defer self.mutex.unlock(lock_io);
         self.connection = stream;
+        // The stop already fails the test; this shutdown only ends a blocked read or write.
         if (self.shut_down) stream.shutdown(lock_io, .both) catch {};
         return stream;
     }
@@ -236,6 +237,7 @@ pub const ServerThread = struct {
             return;
         }
         self.shutDown();
+        // The join fails the test either way; this connect only wakes a wait in `accept`.
         connectOnce(server) catch {};
         thread.join();
         return error.TestThreadStillWaiting;
@@ -246,6 +248,7 @@ pub const ServerThread = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.shut_down = true;
+        // The join fails the test either way; this shutdown only ends a blocked read or write.
         if (self.connection) |stream| stream.shutdown(io, .both) catch {};
     }
 };
@@ -378,6 +381,7 @@ const Rivals = struct {
             slot.* = null;
             if (!waitFor(done, limit_ms)) {
                 still_waiting = true;
+                // The finish fails the test either way; this connect only wakes a wait.
                 connectOnce(&self.server) catch {};
             }
             thread.join();

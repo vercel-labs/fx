@@ -310,6 +310,9 @@ jobs:
       - name: Check that Zig tests sleep no more than before
         run: python3 -m scripts.check_test_sleeps
 
+      - name: Check that each catch {} says why it ignores the error
+        run: python3 -m scripts.check_catch_reason
+
       - name: Check that no new struct literal leaves an allocation on an error
         run: python3 -m scripts.check_alloc_literals
 

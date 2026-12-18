@@ -719,6 +719,7 @@ fn startLocked(io: std.Io, comptime session_commands: bool) !void {
     const socket_path = try fmt_rt.allocPrint(gpa, "{s}/" ++ sweep.socket_name, .{dir_path});
     errdefer gpa.free(socket_path);
     try std.Io.Dir.cwd().createDir(io, dir_path, .fromMode(0o700));
+    // Cleanup: the start already fails with its own error.
     errdefer std.Io.Dir.cwd().deleteDir(io, dir_path) catch {};
     var live_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const live_path = try gpa.dupe(u8, wire.livePath(&live_buffer, socket_path) orelse return error.NameTooLong);

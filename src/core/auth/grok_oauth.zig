@@ -269,6 +269,7 @@ fn pollBrowserToken(
         cancel_flag,
         deadline,
     ) catch |err| {
+        // The exchange error returns next, so the sign-in reports it without this page.
         if (accepted) |*callback| callback.respond(.failed) catch {};
         return err;
     };

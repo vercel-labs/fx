@@ -1026,6 +1026,7 @@ fn shutdownInteractiveShellWithOptions(
     uninstall_close_handlers: bool,
 ) void {
     leaveAlternateScreens(terminal, shell, metrics);
+    // The terminal may be gone at exit, and the restore steps below still run.
     _ = writeLifecycleTerminalBytes(
         shell,
         metrics,
@@ -1454,6 +1455,7 @@ fn suspendTerminalForJobControl(
     metrics: *Metrics,
 ) void {
     leaveAlternateScreens(terminal, shell, metrics);
+    // The terminal may be gone, and the resume after the stop repaints the whole screen.
     _ = writeLifecycleTerminalBytes(
         shell,
         metrics,
@@ -1491,6 +1493,7 @@ fn stopForJobControl() void {
 fn leaveAlternateScreens(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) void {
     switch (terminal.alternate_screen_owner) {
         .none => {},
+        // A failed leave keeps its owner set, so the screen state stays true to the terminal.
         .file_approval => _ = leaveApprovalScreen(terminal, shell, metrics) catch {},
         .full_transcript => _ = leaveFullTranscriptScreen(terminal, shell, metrics) catch {},
         .catalog_menu => _ = leaveCatalogMenuScreen(terminal, shell, metrics) catch {},
@@ -1498,6 +1501,7 @@ fn leaveAlternateScreens(terminal: *TerminalState, shell: *TranscriptRuntime, me
 }
 
 fn finishLeavingInteractiveMode(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) void {
+    // The cleanup below still erases from the frame's top row to the end of the screen.
     shell.footer_viewport.eraseCurrentFrame(shell, metrics) catch {};
     terminal.disableRawMode();
     emitShutdownCleanupAndResume(shell, metrics);
@@ -1722,8 +1726,10 @@ pub fn openFullTranscript(
     try setFullTranscriptProjection(alloc, shell, .full);
     errdefer {
         if (terminal.fullTranscriptScreenActive()) {
+            // Cleanup on a failed open: the caller gets the open error.
             leaveFullTranscriptScreen(terminal, shell, metrics) catch {};
         }
+        // Cleanup on a failed open: the caller gets the open error.
         setFullTranscriptProjection(alloc, shell, .inline_mode) catch {};
     }
 
@@ -1877,8 +1883,10 @@ fn setAlternateScreenMouseTracking(
 
 fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) void {
     if (shell.sync_updates_enabled) {
+        // The terminal may be gone at exit, and the writes below still run.
         _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?2026l") catch {};
     }
+    // The terminal may be gone at exit, and the cursor restore below still runs.
     _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?7h\x1b[0m") catch {};
 
     // Before a frame commits, this process has not drawn on the terminal, so
@@ -1892,6 +1900,7 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
 
     var cursor_buf: [32]u8 = undefined;
     if (ui_terminal.moveCursorSequence(&cursor_buf, shutdownCleanupRow(shell), 1)) |cursor| {
+        // The terminal may be gone at exit, and the cleanup below still runs.
         _ = writeLifecycleTerminalBytes(shell, metrics, cursor) catch {};
     } else |_| {}
     const cleanup = "\x1b[J\x1b[?25h";

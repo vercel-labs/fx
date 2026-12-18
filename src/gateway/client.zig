@@ -2553,6 +2553,7 @@ fn streamGatewayCompletionCoreWithOptions(
             err_reader.appendRemaining(err_alloc, &err_body, .limited(max_gateway_error_body_bytes + 1)) catch |err| switch (err) {
                 error.StreamTooLong => {
                     err_body.clearAndFree(err_alloc);
+                    // Out of memory leaves no body, and the status still reports the failure.
                     err_body.appendSlice(err_alloc, oversized_gateway_error_body) catch {};
                 },
                 error.ReadFailed, error.OutOfMemory => {},
@@ -3210,6 +3211,7 @@ const GatewayCancelWatcher = struct {
         while (!done.isSet()) {
             if (cancel_flag.load(.seq_cst)) {
                 if (connected_watch == null or connected_watch.?.win(.cancelled)) {
+                    // Shutdown fails only on a connection that already ended, so the read ends too.
                     stream.shutdown(io_mod.getIo(), .both) catch {};
                 }
                 return;
@@ -3217,6 +3219,7 @@ const GatewayCancelWatcher = struct {
             if (address_watch.gone(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake))) {
                 if (connected_watch == null or connected_watch.?.win(.address_gone)) {
                     debug_trace.logf("gateway", "event=local_address_gone dropped=connection reason=the network changed under it", .{});
+                    // Shutdown fails only on a connection that already ended, so the read ends too.
                     stream.shutdown(io_mod.getIo(), .both) catch {};
                 }
                 return;
@@ -3224,6 +3227,7 @@ const GatewayCancelWatcher = struct {
             if (deadline) |limit| {
                 const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
                 if (!std.Io.Clock.Timestamp.compare(now, .lt, limit)) {
+                    // Shutdown fails only on a connection that already ended, so the read ends too.
                     stream.shutdown(io_mod.getIo(), .both) catch {};
                     return;
                 }
@@ -3231,10 +3235,12 @@ const GatewayCancelWatcher = struct {
             if (connected_watch) |watch| {
                 const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
                 if (watch.response_head_expired(now) and watch.win_response_head_timeout()) {
+                    // Shutdown fails only on a connection that already ended, so the read ends too.
                     stream.shutdown(io_mod.getIo(), .both) catch {};
                     return;
                 }
                 if (watch.stream_stall_expired(now) and watch.win_stall_timeout()) {
+                    // Shutdown fails only on a connection that already ended, so the read ends too.
                     stream.shutdown(io_mod.getIo(), .both) catch {};
                     return;
                 }
@@ -3635,6 +3641,7 @@ const SilentBodyServer = struct {
 
     fn sleepMs(ms: u64) void {
         var sleep_io: std.Io.Threaded = .init_single_threaded;
+        // Nothing cancels this private test Io, so the sleep cannot fail.
         sleep_io.io().sleep(.fromMilliseconds(@intCast(ms)), .real) catch {};
     }
 
@@ -11467,6 +11474,7 @@ const LoopbackGatewayFixture = struct {
 
     fn sleepBlocking(milliseconds: u64) void {
         var sleep_io_backend: std.Io.Threaded = .init_single_threaded;
+        // Nothing cancels this private test Io, so the sleep cannot fail.
         sleep_io_backend.io().sleep(.fromMilliseconds(@intCast(milliseconds)), .real) catch {};
     }
 
@@ -11530,6 +11538,7 @@ const LoopbackGatewayFixture = struct {
             },
             .request_send_stall => {
                 const receive_buffer: c_int = 1024;
+                // The 32 MiB payloads fill the default buffer too; a small one only stalls sooner.
                 std.posix.setsockopt(
                     stream.socket.handle,
                     std.posix.SOL.SOCKET,
@@ -11633,6 +11642,7 @@ const LoopbackGatewayFixture = struct {
                 // retryable failure, and the next connection answers.
                 try readLoopbackGatewayRequest(zio, stream, self);
                 self.markStage();
+                // Shutdown fails only when the client already left, which ends the connection too.
                 stream.shutdown(zio, .both) catch {};
                 var recovered_stream = (try self.acceptNext(zio)) orelse return;
                 defer recovered_stream.close(zio);
@@ -11709,6 +11719,7 @@ const LoopbackGatewayFixture = struct {
                 // the client pools the dead connection and discovers it on
                 // the next borrow.
                 self.serveKeepAliveOnce(zio, stream);
+                // Shutdown fails only when the client already left, which ends the connection too.
                 stream.shutdown(zio, .both) catch {};
                 var recovered = (try self.acceptNext(zio)) orelse return;
                 defer recovered.close(zio);
@@ -11728,6 +11739,7 @@ const LoopbackGatewayFixture = struct {
                 try readKeepAliveRequest(&reader.interface);
                 _ = self.requests_served.fetchAdd(1, .seq_cst);
                 try writeLoopbackGatewayBytes(zio, stream, "HTTP/1.1 200 OK\r\n");
+                // Shutdown fails only when the client already left, which ends the connection too.
                 stream.shutdown(zio, .both) catch {};
                 // A wrongful resend would connect here and succeed.
                 var resent = (try self.acceptUnexpected(zio)) orelse return;
@@ -11776,6 +11788,7 @@ const LoopbackGatewayFixture = struct {
                 // head read; either way the connection must not be pooled.
                 var one: [1]u8 = undefined;
                 var reader = stream.reader(zio, &one);
+                // The reset follows whether or not a byte came; the test checks only the client.
                 _ = reader.interface.takeByte() catch {};
                 const rst: std.posix.linger = .{ .onoff = 1, .linger = 0 };
                 try std.posix.setsockopt(
@@ -15505,6 +15518,7 @@ pub fn waitForOwnClientOpenJobs() !void {
 /// leaves no job reading its stack.
 fn releaseOwnClientJob(stuck: *StuckLookupOpen) void {
     stuck.release.store(true, .seq_cst);
+    // Cleanup in a defer: the test body's own wait reports a job still running.
     waitForOwnClientOpenJobs() catch {};
 }
 

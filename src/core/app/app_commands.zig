@@ -3845,6 +3845,7 @@ const TokenPassReplyFakeApp = struct {
     fn collectReply(self: *TokenPassReplyFakeApp) !void {
         while (self.credits_lookup.task != null) {
             try Handlers(TokenPassReplyFakeApp).collectCreditsFacts(self);
+            // A failed yield only checks the lookup once more.
             std.Thread.yield() catch {};
         }
     }

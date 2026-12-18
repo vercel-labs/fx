@@ -3673,6 +3673,7 @@ const TeamPickerRawMode = struct {
 
     fn disable(self: *TeamPickerRawMode) void {
         if (!self.active) return;
+        // The same terminal took raw mode, so a restore fails only after a hang-up or orphaning.
         io_mod.setTerminalMode(std.posix.STDIN_FILENO, self.original) catch {};
         self.active = false;
     }
@@ -5054,6 +5055,7 @@ fn makeTestPreparedLogin(alloc: Allocator) !PreparedLogin {
 
 fn blockingSleep(milliseconds: u64) void {
     var threaded: std.Io.Threaded = .init_single_threaded;
+    // Nothing cancels this private test Io, so the sleep cannot fail.
     threaded.io().sleep(.fromMilliseconds(@intCast(milliseconds)), .real) catch {};
 }
 

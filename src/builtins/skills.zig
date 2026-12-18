@@ -309,6 +309,7 @@ fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, 
 
     const tmp_dir = try alloc.print("/tmp/fx-skill-install-{d}", .{io_mod.milliTimestamp()});
     defer alloc.free(tmp_dir);
+    // A leftover clone in /tmp holds no user data, and the install result does not depend on it.
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
 
     const git_url = try cloneUrlForSource(alloc, url);
@@ -850,6 +851,7 @@ fn copyFile(alloc: Allocator, src_path: []const u8, dst_path: []const u8) !void 
 }
 
 fn resetInstalledSkillFixture(tmp: *std.testing.TmpDir) !void {
+    // A failed delete leaves the old file, and the write below replaces it.
     tmp.dir.deleteTree(io_mod.getIo(), "dest/review") catch {};
     try writeTempFile(tmp, "dest/review/SKILL.md", "old skill\n");
 }

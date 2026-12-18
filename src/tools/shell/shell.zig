@@ -1251,6 +1251,7 @@ fn noteSteeringYield(
 ) Allocator.Error![]u8 {
     if (prepared.snapshot.state != .running or !steerYieldRequested(ctx)) return body;
     const updated = attachSteeringNotice(ctx.allocator, body) catch |err| {
+        // It fails only when the command or this reservation is gone, so no output stays held.
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
             prepared.reservation_id,
@@ -2752,6 +2753,7 @@ fn finishPreparedWithAccepted(
         accepted_bytes,
         ctx.max_tool_result_bytes,
     ) catch |err| {
+        // It fails only when the command or this reservation is gone, so no output stays held.
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
             prepared.reservation_id,
@@ -2762,6 +2764,7 @@ fn finishPreparedWithAccepted(
     errdefer ctx.allocator.free(body);
     body = try noteSteeringYield(ctx, runtime, prepared, body, false);
     publishSnapshotMetadata(ctx, prepared.snapshot) catch |err| {
+        // It fails only when the command or this reservation is gone, so no output stays held.
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
             prepared.reservation_id,
@@ -2881,6 +2884,7 @@ fn finishPrepared(
         null,
         ctx.max_tool_result_bytes,
     ) catch |err| {
+        // It fails only when the command or this reservation is gone, so no output stays held.
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
             prepared.reservation_id,
@@ -2896,6 +2900,7 @@ fn finishPrepared(
     // A run's host note goes with its reason line in `callRun`, so only the other actions attach it here.
     if (action != .run) body = try withHostNote(ctx.allocator, runtime, prepared.snapshot.execution_id, prepared.snapshot.state, body);
     publishSnapshotMetadata(ctx, prepared.snapshot) catch |err| {
+        // It fails only when the command or this reservation is gone, so no output stays held.
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
             prepared.reservation_id,

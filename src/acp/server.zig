@@ -1598,6 +1598,7 @@ fn serve(
         }
 
         if (!shouldRespondToMessage(&msg)) {
+            // A notification has no reply to carry an error, and its handlers return none.
             dispatchNotification(&state, alloc, &msg) catch {};
             if (state.terminate_connection) break;
             continue;
@@ -2085,6 +2086,7 @@ fn publishLegacyUrlCompletion(state: *ServerState, id: []u8) void {
     params.writer.writeAll("{\"elicitationId\":") catch return;
     text_utils.writeJsonCompact(id, &params.writer) catch return;
     params.writer.writeByte('}') catch return;
+    // The notice only lets the client close its link; the MCP call goes on without it.
     state.writer.writeNotification(
         state.alloc,
         "elicitation/complete",

@@ -7156,6 +7156,7 @@ const Conversion = struct {
         const kind = v1_conversion.kindOf(&v1, c.alloc, root_id) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
+                // Its only error comes after recordUnsafe wrote the problem, so the problem is set.
                 v1_conversion.kindProblem(&v1, c.alloc, root_id, err, &store.problem) catch {};
                 c.traceUnreadable(root_id, root_id);
                 return error.InvalidSessionFormat;
@@ -11154,6 +11155,7 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
     inline for (@typeInfo(PieceKind).@"enum".field_names) |name| {
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_state.deinit();
+        // Bad bytes give a decode error by design; the fuzz looks only for crashes and leaks.
         _ = decodePiece(arena_state.allocator(), @field(PieceKind, name), buffer[0..len], .alloc_always) catch {};
     }
     // Replay reads a model call record this way instead, and keeps one only
@@ -24882,6 +24884,7 @@ test "a prompt image the store does not save keeps its bytes inline and gets no 
 fn writesWhateverTheMode(dir: std.Io.Dir) bool {
     const io = io_mod.getIo();
     dir.writeFile(io, .{ .sub_path = ".mode-probe", .data = "" }) catch return false;
+    // Cleanup: the probe file sits in the test's own temporary folder.
     dir.deleteFile(io, ".mode-probe") catch {};
     return true;
 }

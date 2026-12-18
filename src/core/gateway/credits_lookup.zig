@@ -294,6 +294,7 @@ const HeldCredits = @import("credits_lookup_testing.zig").HeldCredits;
 fn takeWhenDone(lookup: *Lookup) Result {
     while (true) {
         if (lookup.take()) |result| return result;
+        // A failed yield only checks the lookup once more.
         std.Thread.yield() catch {};
     }
 }

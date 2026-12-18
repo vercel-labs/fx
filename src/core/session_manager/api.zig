@@ -748,6 +748,8 @@ pub const Session = struct {
     /// Frees the handle, closing it first if needed. No other thread may
     /// still use it.
     pub fn release(s: Session) void {
+        // A caller that needs the close error calls `close` first; a log with no
+        // `closed` line resumes as after a crash.
         s.close() catch {};
         s.inner.destroy();
     }
@@ -1089,6 +1091,7 @@ const api_tests = struct {
             const r: *Recorder = @ptrCast(@alignCast(context.?));
             r.mutex.lockUncancelable(io);
             defer r.mutex.unlock(io);
+            // A lost kind lowers the count a test reads, so that test fails.
             r.kinds.append(gpa, event.kind) catch {};
         }
 
@@ -1254,6 +1257,7 @@ const api_tests = struct {
         var folder = try root.openDir(io, id, .{});
         defer folder.close(io);
         try folder.setFilePermissions(io, "log.jsonl", .fromMode(0o400), .{});
+        // The folder stays writable, so the fixture's cleanup removes the file at any mode.
         defer folder.setFilePermissions(io, "log.jsonl", .fromMode(0o600), .{}) catch {};
         try testing.expectError(error.AccessDenied, f.manager.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app }));
     }

@@ -603,6 +603,7 @@ pub fn run(c: Context, args: []const []const u8) u8 {
         break :code reportFailure(c.err, c.surface, err);
     };
     c.out.flush() catch {};
+    // Stderr is the last place to report to, and the exit code still says how the verb ended.
     c.err.flush() catch {};
     return code;
 }

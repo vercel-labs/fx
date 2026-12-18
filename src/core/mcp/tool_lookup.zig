@@ -285,6 +285,7 @@ fn writeNamedType(arena: Allocator, out: *Writer, object: std.json.ObjectMap, na
 fn writeLiteral(arena: Allocator, out: *Writer, literal: std.json.Value) WriteError!void {
     var buffer: [max_literal_bytes * 2]u8 = undefined;
     var json: Writer = .fixed(&buffer);
+    // A full buffer keeps its first bytes, and `writeSafe` cuts the literal shorter than that.
     text_utils.writeJsonCompact(literal, &json) catch {};
     const text = json.buffered();
     if (text.len == 0) return out.writeAll("any");

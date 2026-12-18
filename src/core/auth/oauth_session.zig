@@ -362,6 +362,7 @@ fn signalE2ELockContention(fx_dir: std.Io.Dir) void {
         .permissions = std.Io.File.Permissions.fromMode(0o600),
     }) catch return;
     defer file.close(io_mod.getIo());
+    // Test signal only: a failed write leaves the file empty, and the waiting E2E test times out.
     file.writeStreamingAll(io_mod.getIo(), "contended\n") catch {};
 }
 

@@ -205,6 +205,7 @@ pub const Fault = struct {
     pub fn mutate(f: *Fault) bool {
         const step = f.steps.fetchAdd(1, .monotonic) + 1;
         if (f.kill_at_step) |n| if (step == n) {
+            // A process may always signal itself, so this kill has no failure to handle.
             std.posix.kill(std.c.getpid(), .KILL) catch {};
         };
         if (f.power_at_step) |n| if (step == n) {
@@ -446,6 +447,7 @@ fn cutUnsynced(io: Io, random: std.Random, tracked: Fault.Tracked) bool {
     if (keep < len and random.uintLessThan(u8, 4) == 0) {
         const zeros_len = random.intRangeAtMost(u64, 1, @min(len - keep, 64));
         const zeros: [64]u8 = @splat(0);
+        // A cut with no zeros after it is also a legal power loss.
         tracked.dup.writePositionalAll(io, zeros[0..@intCast(zeros_len)], keep) catch {};
     }
     return true;
@@ -469,6 +471,7 @@ fn lastLineEnd(io: Io, tracked: Fault.Tracked, limit: u64) u64 {
 fn undo(io: Io, op: Fault.NameOp) void {
     const cwd = Io.Dir.cwd();
     switch (op.kind) {
+        // A power loss may or may not undo each name, so a failed undo still leaves a legal disk.
         .create => cwd.deleteTree(io, op.path) catch {},
         .rename => Io.Dir.rename(cwd, op.path, cwd, op.from, io) catch {},
     }
@@ -496,6 +499,7 @@ pub fn flipBit(io: Io, dir: storage.Dir, name: []const u8, offset: u64, bit: u3)
     const before = try dir.handle.statFile(io, name, .{ .follow_symlinks = false });
     const read_only = before.permissions.toMode() & 0o200 == 0;
     if (read_only) try dir.handle.setFilePermissions(io, name, .fromMode(storage.file_mode), .{ .follow_symlinks = false });
+    // A blob left writable still holds the flipped bit the test reads.
     defer if (read_only) dir.handle.setFilePermissions(io, name, before.permissions, .{ .follow_symlinks = false }) catch {};
     var file = try dir.handle.openFile(io, name, .{ .mode = .read_write, .follow_symlinks = false });
     defer file.close(io);

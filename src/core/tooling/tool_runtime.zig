@@ -10375,6 +10375,7 @@ fn nestedBridgeStatus(rt: *TestRuntime, start_grants: []const PermissionGrant, c
     };
     const thread = try std.Thread.spawn(.{}, HeldShellCall.run, .{&held});
     defer thread.join();
+    // Without the file, the command's own 20-second timeout still ends the thread.
     defer writeTestFile(tmp.dir, "w/done", "") catch {};
 
     // No event says the command has written the file, so this is a bounded

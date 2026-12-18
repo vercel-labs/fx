@@ -1,0 +1,16 @@
+{
+  "src/acp/server.zig": 2,
+  "src/core/agent/runtime/assistant_stream.zig": 4,
+  "src/core/agent/runtime/request_recovery.zig": 1,
+  "src/core/app/app_agents_runtime.zig": 1,
+  "src/core/app/app_instances_runtime.zig": 1,
+  "src/core/mcp_host/model.zig": 1,
+  "src/core/mcp_host/runtime.zig": 1,
+  "src/core/mcp_host/verbs.zig": 1,
+  "src/core/runner/vercel/exec.zig": 1,
+  "src/core/shared/io.zig": 1,
+  "src/core/subagent/execution.zig": 1,
+  "src/core/terminal/native_session.zig": 2,
+  "src/mcp/io/http.zig": 5,
+  "src/mcp/server.zig": 1
+}

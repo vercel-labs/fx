@@ -112,6 +112,7 @@ fn await_request(
         const maybe_request = readRequest(alloc, stream, cancel_flag, allowed_cors_origin, form_origin, listener.socket.address.getPort()) catch |err| switch (err) {
             error.Cancelled => return err,
             error.InvalidOAuthCallbackRequest, error.OAuthCallbackRequestTooLarge => {
+                // This request has no callback, so the wait goes on without this reply.
                 writeResponse(stream, .unrelated, null) catch {};
                 continue;
             },
@@ -121,10 +122,12 @@ fn await_request(
         defer request.deinit(alloc);
         switch (request.kind) {
             .preflight => {
+                // The wait goes on, and the sign-in still ends at its cancel or deadline.
                 writePreflightResponse(stream, allowed_cors_origin.?) catch {};
                 continue;
             },
             .unrelated => {
+                // This request has no callback, so the wait goes on without this reply.
                 writeResponse(stream, .unrelated, null) catch {};
                 continue;
             },
@@ -142,10 +145,12 @@ fn await_request(
                 };
             },
             .unrelated => {
+                // This request has no callback, so the wait goes on without this reply.
                 writeResponse(stream, .unrelated, request.cors_origin) catch {};
                 continue;
             },
             .failed => |err| {
+                // The parse error returns next, so the sign-in reports it without this page.
                 writeResponse(stream, .failed, request.cors_origin) catch {};
                 return err;
             },
@@ -558,6 +563,7 @@ const CallbackProbe = struct {
             writer.interface.flush() catch return;
             var read_buffer: [512]u8 = undefined;
             var reader = stream.reader(io, &read_buffer);
+            // The probe only drains the reply; the test checks what the listener did.
             _ = reader.interface.discardRemaining() catch {};
         }
     }

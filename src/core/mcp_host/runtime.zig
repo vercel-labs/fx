@@ -1702,6 +1702,7 @@ pub const Runtime = struct {
             if (stopping) break;
             const event = r.engine.next(r.waitMs()) catch |err| {
                 debug_trace.logf("mcp", "MCP engine step failed err={s}", .{@errorName(err)});
+                // Nothing cancels the owner thread; a short pause only retries the step sooner.
                 std.Io.sleep(r.io, .fromMilliseconds(50), .awake) catch {};
                 continue;
             };

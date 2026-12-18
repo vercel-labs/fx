@@ -1777,6 +1777,7 @@ pub const FakeAgentRuntimeDeps = struct {
 
     fn turnEndsByExplicitCancel(raw: *anyopaque, _: u64) bool {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        // The hook returns a bool, and a missing log entry fails the test that expects it.
         self.record("hook:explicit_cancel", .{}) catch {};
         return self.steering_detached_explicit_cancel.?;
     }
@@ -2019,6 +2020,7 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.swap_link_on_permission) |link| {
             if (self.swap_link_target_on_permission) |target| {
                 var cwd = std.Io.Dir.cwd();
+                // The link may not exist yet; any other failure makes symLink below fail.
                 cwd.deleteFile(io_mod.getIo(), link) catch {};
                 try cwd.symLink(io_mod.getIo(), target, link, .{ .is_directory = true });
                 self.swap_link_on_permission = null;
@@ -2342,6 +2344,7 @@ pub const FakeAgentRuntimeDeps = struct {
         if (swap_link) |link| {
             const target = swap_target orelse return error.InvalidToolArguments;
             var cwd = std.Io.Dir.cwd();
+            // The link may not exist yet; any other failure makes symLink below fail.
             cwd.deleteFile(io_mod.getIo(), link) catch {};
             try cwd.symLink(io_mod.getIo(), target, link, .{ .is_directory = true });
         }
