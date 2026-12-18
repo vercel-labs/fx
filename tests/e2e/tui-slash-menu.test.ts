@@ -4248,57 +4248,19 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       await session.sendKeys("C-u");
 
-      await session.sendLiteralText("explain /sk");
-      await session.waitForPane(
-        (current) =>
-          composerContains(current, "explain /skills") &&
-          !current.includes("browse and manage skills") &&
-          !/^skills\s/m.test(current),
+      await session.sendLiteralText("test /mo");
+      const slashPane = await session.waitForPane(
+        (current) => composerContains(current, "test /mo"),
         5_000,
       );
-      let inlineEscapes = await session.capturePaneEscapes();
-      expect(inlineEscapes).toContain(`${DIM_SGR}ills`);
-
-      await session.sendKeys("C-[");
-      await session.waitForPane(
-        (current) =>
-          composerContains(current, "explain /sk") &&
-          !current.includes("explain /skills"),
+      expect(composerContains(slashPane, "test /model")).toBe(false);
+      await session.sendKeys("Tab Right");
+      await session.sendLiteralText("!");
+      const afterSlashKeys = await session.waitForPane(
+        (current) => composerContains(current, "!"),
         5_000,
       );
-      await session.sendKeys("C-u");
-
-      await session.sendLiteralText("explain /sk");
-      await session.waitForPane(
-        (current) => composerContains(current, "explain /skills"),
-        5_000,
-      );
-      await session.sendKeys("Tab");
-      await session.waitForPane(
-        (current) =>
-          composerContains(current, "explain /skills") &&
-          !current.includes("browse and manage skills") &&
-          !/^skills\s/m.test(current),
-        5_000,
-      );
-      inlineEscapes = await session.capturePaneEscapes();
-      expect(inlineEscapes).not.toContain(`${DIM_SGR}ills`);
-      await session.sendKeys("C-u");
-
-      await session.sendLiteralText("explain /he");
-      await session.waitForPane(
-        (current) => composerContains(current, "explain /help"),
-        5_000,
-      );
-      await session.sendKeys("Right");
-      await session.waitForPane(
-        (current) =>
-          composerContains(current, "explain /help") &&
-          !current.includes("show available slash commands"),
-        5_000,
-      );
-      inlineEscapes = await session.capturePaneEscapes();
-      expect(inlineEscapes).not.toContain(`${DIM_SGR}lp`);
+      expect(composerContains(afterSlashKeys, "test /mo!")).toBe(true);
       await session.sendKeys("C-u");
 
       await session.sendText("/skills");
@@ -4371,6 +4333,24 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
 
       await session.sendKeys("C-u");
+      const imagePath = realpathSync(join(import.meta.dirname, "fixtures/favicon.png"));
+      await session.sendText(`/image ${imagePath}`);
+      await session.waitForPane((current) => composerContains(current, "[Image 1]"), 5_000);
+      await session.sendLiteralText("/sk");
+      let inlineEscapes = await session.waitForEscapes((current) => current.includes(`${DIM_SGR}ills`), 5_000);
+      expect(inlineEscapes).toContain(`${DIM_SGR}ills`);
+      await session.sendKeys("Tab");
+      inlineEscapes = await session.waitForEscapes(
+        (current) => current.includes("/skills") && !current.includes(`${DIM_SGR}ills`),
+        5_000,
+      );
+      expect(inlineEscapes).not.toContain(`${DIM_SGR}ills`);
+      await session.sendKeys("Enter");
+      await waitForSkillsMenu(session, 4);
+      await session.sendKeys("Escape");
+      await session.waitForPane((current) => composerContains(current, "[Image 1]"), 5_000);
+      await session.sendKeys("C-u");
+
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       expect(writtenCountAfterExit(tapePath, "\x1b[?1049h")).toBe(entersBeforeSkills);

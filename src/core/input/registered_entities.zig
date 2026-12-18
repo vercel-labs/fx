@@ -7,6 +7,7 @@ const paste_blocks = @import("pasted_blocks.zig");
 const editor_state = @import("editor_state.zig");
 const text_boundaries = @import("text_boundaries.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
+const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -114,6 +115,38 @@ pub const State = struct {
         token: SkillTokenSpan,
     ) void {
         self.insertSkillTokenSortedAssumeCapacity(token);
+    }
+
+    /// Returns the offset after an image-only prefix, in raw text or in the
+    /// supplied paste expansion. A typed label without a live image is text.
+    pub fn pendingImagesPrefixEnd(
+        self: *const State,
+        raw_input: []const u8,
+        expanded_text: ?[]const u8,
+        images: []const types.ImageAttachment,
+    ) ?usize {
+        if (images.len == 0) return null;
+        const text = expanded_text orelse raw_input;
+        var index: usize = 0;
+        while (index < text.len and std.ascii.isWhitespace(text[index])) : (index += 1) {}
+        var saw_placeholder = false;
+        for (self.image_tokens.items) |token| {
+            if (!validImageToken(raw_input, token)) continue;
+            if (image_attachments.findImageIndexById(images, token.id) == null) continue;
+            const start = if (expanded_text != null)
+                paste_blocks.projectOffsetThroughExpansion(raw_input, self.pasted_blocks.items, token.span.raw_start) orelse continue
+            else
+                token.span.raw_start;
+            if (start < index) continue;
+            if (start > index) break;
+            index = if (expanded_text != null)
+                paste_blocks.projectOffsetThroughExpansion(raw_input, self.pasted_blocks.items, token.span.raw_end) orelse break
+            else
+                token.span.raw_end;
+            saw_placeholder = true;
+            while (index < text.len and std.ascii.isWhitespace(text[index])) : (index += 1) {}
+        }
+        return if (saw_placeholder) index else null;
     }
 
     pub fn isValidImageToken(

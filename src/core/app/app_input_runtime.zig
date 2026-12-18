@@ -2500,16 +2500,16 @@ pub fn Runtime(comptime App: type) type {
             }
             if (composer_menus.signInPlace(app, agent) != .hidden) return false;
             if (provider_picker_runtime.Runtime(App).hasQuery(app)) return false;
-            if (inlinePickerTakesEnter(app)) return false;
+            if (inlinePickerTakesEnter(app, agent)) return false;
             return !agentsMenuActive(app);
         }
 
         /// Whether an inline completion picker holds Enter: the `/model` list a
         /// card's "Change model" opens, the `@` file list and the `/` menu each
         /// select a row with it, so that Enter is theirs.
-        fn inlinePickerTakesEnter(app: *App) bool {
+        fn inlinePickerTakesEnter(app: *App, agent: *AppAgent) bool {
             if (completion_rt.hasModelQuery(app) or completion_rt.hasFileQuery(app)) return true;
-            return app.input_runtime.picker.activeInlineSlashQuery(&app.input_runtime.edit_state) != null;
+            return completion_rt.activeImageSlashQuery(app, agent) != null;
         }
 
         fn answerWaitCard(app: *App, choice: wait_card.Choice) !bool {
@@ -8141,17 +8141,18 @@ test "app_input_runtime Escape dismisses an idle inline skill completion" {
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
 }
 
-test "app_input_runtime Escape dismisses an idle inline slash completion" {
+test "app_input_runtime Escape dismisses an image-prefixed inline slash completion" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
-    try app.input_runtime.textReplacementState().replace(alloc, "explain /he");
+    defer app.clearPendingImages(app.agent());
+    try stageRoutingImageDraft(&app, "[Image #1] /he");
     const completion_rt = input_completion_runtime.CompletionRuntime(RoutingFakeApp);
     try std.testing.expect(completion_rt.visibleInlineSlashCompletion(&app, (&app).agent()) != null);
 
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
 
-    try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #1] /he", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expect(completion_rt.visibleInlineSlashCompletion(&app, (&app).agent()) == null);
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
@@ -9425,20 +9426,21 @@ test "app_input_runtime Tab and Right Arrow accept visible inline skill completi
     }
 }
 
-test "app_input_runtime Tab and Right Arrow accept visible inline slash completions" {
+test "app_input_runtime Tab and Right Arrow accept image-prefixed inline slash completions" {
     const alloc = std.testing.allocator;
 
     for ([_]enum { tab, right }{ .tab, .right }) |key| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
-        try feedRoutingBytes(&app, "explain /he");
+        defer app.clearPendingImages(app.agent());
+        try stageRoutingImageDraft(&app, "[Image #1]/he");
 
         const completion_rt = input_completion_runtime.CompletionRuntime(RoutingFakeApp);
         try std.testing.expectEqualStrings(
             "lp",
             completion_rt.visibleInlineSlashCompletion(&app, (&app).agent()).?.suffix,
         );
-        try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("[Image #1]/he", app.input_runtime.edit_state.input.items);
 
         switch (key) {
             .tab => try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100),
@@ -9450,7 +9452,7 @@ test "app_input_runtime Tab and Right Arrow accept visible inline slash completi
             ),
         }
 
-        try std.testing.expectEqualStrings("explain /help", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("[Image #1]/help", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(app.input_runtime.edit_state.input.items.len, app.input_runtime.edit_state.cursor);
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
     }
@@ -25631,6 +25633,19 @@ test "app_input_runtime local commands clear unrelated pending images" {
 
     try std.testing.expectEqualStrings("/help", app.last_command.?);
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
+}
+
+test "app_input_runtime submits non-leading slash text as a plain prompt" {
+    const alloc = std.testing.allocator;
+    var app = FakeSubmitApp{ .alloc = alloc };
+    defer app.deinit();
+    const text = "test /mo";
+    try app.input_runtime.textReplacementState().replace(alloc, text);
+
+    try Runtime(FakeSubmitApp).submit(&app, 100);
+
+    try std.testing.expect(app.last_command == null);
+    try std.testing.expectEqualStrings(text, app.last_prompt.?);
 }
 
 test "app_input_runtime routes pending image list locally and preserves its placeholder" {
