@@ -179,6 +179,27 @@ pub fn namesOutOfCredits(alloc: Allocator, detail: []const u8) bool {
 /// or an HTTP 404 with no conflicting code whose message names `rejected_model`
 /// directly as missing or unavailable.
 pub fn namesModelNotFound(alloc: Allocator, status: std.http.Status, detail: []const u8, rejected_model: []const u8) bool {
+    return modelNotFound(alloc, status, detail, rejected_model, .any);
+}
+
+/// Whether a refusal names `rejected_model` as missing rather than as
+/// refusing an input the request carries. `Model '<id>' is not available for
+/// image input` names the model but says it is there and refuses the image,
+/// so dropping the image, not another model, answers it. A structured
+/// `model_not_found` code or type counts either way.
+pub fn namesModelMissingNotInput(alloc: Allocator, status: std.http.Status, detail: []const u8, rejected_model: []const u8) bool {
+    return modelNotFound(alloc, status, detail, rejected_model, .no_input);
+}
+
+/// What may follow a message's "not found" or "not available".
+const MessageTail = enum {
+    any,
+    /// Words that name an input, such as `for image input`, make the message
+    /// an input refusal.
+    no_input,
+};
+
+fn modelNotFound(alloc: Allocator, status: std.http.Status, detail: []const u8, rejected_model: []const u8, tail: MessageTail) bool {
     switch (status) {
         .not_found, .bad_request, .unprocessable_entity => {},
         else => return false,
@@ -201,11 +222,11 @@ pub fn namesModelNotFound(alloc: Allocator, status: std.http.Status, detail: []c
             }
             if (status != .not_found) return false;
             const message = fields.message orelse return false;
-            return isExactModelMissingMessage(message, rejected_model);
+            return isExactModelMissingMessage(message, rejected_model, tail);
         }
     }
     if (status != .not_found) return false;
-    return isExactModelMissingMessage(detail, rejected_model);
+    return isExactModelMissingMessage(detail, rejected_model, tail);
 }
 
 fn isGenericNotFoundCode(code: []const u8) bool {
@@ -223,7 +244,7 @@ fn isGenericNotFoundType(kind: []const u8) bool {
 /// (e.g. `Model '<id>' not found` or `The model <id> does not exist`), never
 /// unrelated sentences such as `Model configuration file not found` or
 /// `Model pricing is not available`.
-fn isExactModelMissingMessage(raw: []const u8, rejected_model: []const u8) bool {
+fn isExactModelMissingMessage(raw: []const u8, rejected_model: []const u8, tail: MessageTail) bool {
     if (rejected_model.len == 0) return false;
     var rest = std.mem.trim(u8, raw, " \t\r\n");
     if (std.ascii.startsWithIgnoreCase(rest, "the ")) {
@@ -259,7 +280,7 @@ fn isExactModelMissingMessage(raw: []const u8, rejected_model: []const u8) bool 
         if (std.ascii.startsWithIgnoreCase(rest, suffix)) {
             const after = rest[suffix.len..];
             if (after.len == 0 or after[0] == '.' or after[0] == ' ' or after[0] == ',' or after[0] == ';' or after[0] == ':') {
-                return true;
+                return tail == .any or !namesInputKind(after);
             }
         }
     }
@@ -324,6 +345,46 @@ test "namesModelNotFound matches definitive model_not_found rejections only" {
     , alpha));
     try std.testing.expect(!namesModelNotFound(alloc, .service_unavailable, "Model temporarily unavailable", alpha));
     try std.testing.expect(!namesModelNotFound(alloc, .not_found, "", alpha));
+}
+
+/// Whether the rest of a refusal names a kind of input, as in
+/// `is not available for image input`.
+fn namesInputKind(rest: []const u8) bool {
+    const kinds = [_][]const u8{ "image", "input", "vision", "file", "pdf", "attachment", "media" };
+    for (kinds) |kind| {
+        if (std.ascii.findIgnoreCase(rest, kind) != null) return true;
+    }
+    return false;
+}
+
+test "a missing model is told apart from a model that refuses an input it carries" {
+    const alloc = std.testing.allocator;
+    const alpha = "alpha-provider/model-alpha";
+    const missing = [_][]const u8{
+        \\{"error":{"message":"Model 'alpha-provider/model-alpha' not found","type":"model_not_found","param":{"modelId":"alpha-provider/model-alpha"}}}
+        ,
+        \\{"error":{"code":"model_not_found","message":"Model 'alpha-provider/model-alpha' is not available for image input"}}
+        ,
+        "Model 'alpha-provider/model-alpha' not found.",
+        "The model alpha-provider/model-alpha does not exist",
+        "Model 'alpha-provider/model-alpha' is not available in this region",
+    };
+    for (missing) |detail| try std.testing.expect(namesModelMissingNotInput(alloc, .not_found, detail, alpha));
+    // A model id that names an input kind is still a missing model.
+    try std.testing.expect(namesModelMissingNotInput(alloc, .not_found, "Model 'x/vision-file-1' not found", "x/vision-file-1"));
+    const input_refusals = [_][]const u8{
+        "Model 'alpha-provider/model-alpha' is not available for image input",
+        \\{"error":{"type":"not_found_error","message":"Model 'alpha-provider/model-alpha' is not available for image input"}}
+        ,
+        \\{"error":{"message":"Model 'alpha-provider/model-alpha' is unavailable with PDF files."}}
+        ,
+        "Model 'alpha-provider/model-alpha' not found for vision requests",
+    };
+    for (input_refusals) |detail| {
+        try std.testing.expect(!namesModelMissingNotInput(alloc, .not_found, detail, alpha));
+        // The model-pick wait reads them as before.
+        try std.testing.expect(namesModelNotFound(alloc, .not_found, detail, alpha));
+    }
 }
 
 test "namesOutOfCredits reads the credits and quota codes only" {

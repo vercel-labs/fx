@@ -15105,7 +15105,7 @@ fn processQueuedPromptLoop(
                     .out_of_credits = gateway_error_format.namesOutOfCredits(overlay_arena, failure.detail orelse ""),
                     .replay_safe = attemptReplaySafe(&stream_ctx),
                     .cancelled = config.cancel_flag.load(.seq_cst),
-                    .model_missing = gateway_error_format.namesModelNotFound(overlay_arena, failureStatus(failure), failure.detail orelse "", gateway_model),
+                    .model_missing = untried.len > 0 and gateway_error_format.namesModelMissingNotInput(overlay_arena, failureStatus(failure), failure.detail orelse "", gateway_model),
                 })) {
                     images_refused_in_step = try std.mem.concat(arena, u64, &.{ images_refused_in_step, untried });
                     try image_refusal_resent_routes.append(arena, attempt_route);
