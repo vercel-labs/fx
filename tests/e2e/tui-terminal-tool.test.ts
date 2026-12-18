@@ -575,67 +575,74 @@ test.skipIf(!tmuxAvailable())(
     // files, instead of at the test's limit. The gateway's reply
     // and the test both wait on this one wait.
     const startWaitMs = 20_000;
-    const stubbornStarted = waitForPath(pidPath, startWaitMs);
+    // Aborted when the test ends, so a test that fails before the wait ends
+    // does not leave it polling a removed folder.
+    const stopStartWait = new AbortController();
+    const stubbornStarted = waitForPath(pidPath, startWaitMs, 25, stopStartWait.signal);
     stubbornStarted.catch(() => {});
-    let sessionId = "";
-    const gateway = startFakeGateway([
-      fakeGatewayToolCall("shell_stubborn_run", "shell", {
-        request: {
-          action: "run",
-          command: `trap '' TERM; printf '%s' "$$" > ${JSON.stringify(pidTempPath)} && mv ${JSON.stringify(pidTempPath)} ${JSON.stringify(pidPath)}; while :; do sleep 1; done`,
-          profile: "clean",
-          yield_time_ms: 0,
-        },
-      }),
-      async (body) => {
-        sessionId = findSessionId(JSON.parse(body)) ?? "";
-        if (!sessionId) return new Response("missing session id", { status: 500 });
-        // The run returns before its shell starts. Stop only once the shell
-        // ignores TERM, so the stop must force it; a stop before the start is
-        // "a force stop that lands before its command starts reports it
-        // stopped" in src/core/execution/managed_execution.zig.
-        await stubbornStarted;
-        return fakeGatewayToolCall("shell_stubborn_stop", "shell", {
+    try {
+      let sessionId = "";
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("shell_stubborn_run", "shell", {
           request: {
-            action: "stop",
-            session_id: sessionId,
-            force: true,
+            action: "run",
+            command: `trap '' TERM; printf '%s' "$$" > ${JSON.stringify(pidTempPath)} && mv ${JSON.stringify(pidTempPath)} ${JSON.stringify(pidPath)}; while :; do sleep 1; done`,
+            profile: "clean",
+            yield_time_ms: 0,
           },
-        });
-      },
-      fakeGatewayToolCall("shell_after_stop", "shell", {
-        request: {
-          action: "run",
-          command: "printf AFTER_STOP",
-          profile: "clean",
+        }),
+        async (body) => {
+          sessionId = findSessionId(JSON.parse(body)) ?? "";
+          if (!sessionId) return new Response("missing session id", { status: 500 });
+          // The run returns before its shell starts. Stop only once the shell
+          // ignores TERM, so the stop must force it; a stop before the start is
+          // "a force stop that lands before its command starts reports it
+          // stopped" in src/core/execution/managed_execution.zig.
+          await stubbornStarted;
+          return fakeGatewayToolCall("shell_stubborn_stop", "shell", {
+            request: {
+              action: "stop",
+              session_id: sessionId,
+              force: true,
+            },
+          });
         },
-      }),
-      fakeGatewayFinalText("SHELL_FORCE_STOP_OK"),
-    ]);
-    gateways.push(gateway);
-    const active = await launch(fixture, gateway);
-    await active.sendText("Force-stop the stubborn command, then run the follow-up command.");
-    await active.sendKeys("Enter");
-    await stubbornStarted;
-    await active.waitForText("SHELL_FORCE_STOP_OK", TIMEOUT);
+        fakeGatewayToolCall("shell_after_stop", "shell", {
+          request: {
+            action: "run",
+            command: "printf AFTER_STOP",
+            profile: "clean",
+          },
+        }),
+        fakeGatewayFinalText("SHELL_FORCE_STOP_OK"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(fixture, gateway);
+      await active.sendText("Force-stop the stubborn command, then run the follow-up command.");
+      await active.sendKeys("Enter");
+      await stubbornStarted;
+      await active.waitForText("SHELL_FORCE_STOP_OK", TIMEOUT);
 
-    expect(sessionId.length).toBeGreaterThan(0);
-    const stopResult = toolResultEnvelope(
-      gateway.requests[2]!.body,
-      "shell_stubborn_stop",
-    );
-    expect(stopResult).toContain('\\"state\\":\\"stopped\\"');
-    expect(stopResult).not.toContain("termination_indeterminate");
-    expect(toolResultEnvelope(
-      gateway.requests[3]!.body,
-      "shell_after_stop",
-    )).toContain("AFTER_STOP");
-    const pid = Number(readFileSync(pidPath, "utf8"));
-    expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
-    const deadline = Date.now() + 3_000;
-    while (Date.now() < deadline && processAlive(pid)) await Bun.sleep(25);
-    expect(processAlive(pid)).toBe(false);
-    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      expect(sessionId.length).toBeGreaterThan(0);
+      const stopResult = toolResultEnvelope(
+        gateway.requests[2]!.body,
+        "shell_stubborn_stop",
+      );
+      expect(stopResult).toContain('\\"state\\":\\"stopped\\"');
+      expect(stopResult).not.toContain("termination_indeterminate");
+      expect(toolResultEnvelope(
+        gateway.requests[3]!.body,
+        "shell_after_stop",
+      )).toContain("AFTER_STOP");
+      const pid = Number(readFileSync(pidPath, "utf8"));
+      expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && processAlive(pid)) await Bun.sleep(25);
+      expect(processAlive(pid)).toBe(false);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    } finally {
+      stopStartWait.abort();
+    }
   },
   TIMEOUT,
 );
@@ -1482,6 +1489,12 @@ test.skipIf(!tmuxAvailable())(
 test("TTY stop reaches a background job the terminal started", async () => {
   const fixture = createFixture("fx-shell-tty-signal-");
   const pidFile = join(fixture.root, "background.pid");
+  // One wait for the job's pid, well inside the test's limit, that the
+  // gateway's reply and the test share, so a pid that never comes fails with
+  // the folder's files, not at the test's limit (FXC-4412).
+  const stopPidWait = new AbortController();
+  const pidWritten = waitForPath(pidFile, 20_000, 25, stopPidWait.signal);
+  pidWritten.catch(() => {});
   let sessionId = "";
   const gateway = startFakeGateway([
     ttyRun(
@@ -1491,7 +1504,7 @@ test("TTY stop reaches a background job the terminal started", async () => {
     ),
     async (body) => {
       sessionId = findSessionId(JSON.parse(body)) ?? "";
-      await waitForPath(pidFile, TIMEOUT);
+      await pidWritten;
       return fakeGatewayToolCall("shell_tty_signal_stop", "shell", {
         request: { action: "stop", session_id: sessionId, force: true },
       });
@@ -1500,11 +1513,19 @@ test("TTY stop reaches a background job the terminal started", async () => {
   ]);
   gateways.push(gateway);
 
-  const result = await runFx(["ask", "--json", "Stop the background job."], {
-    cwd: fixture.workspace,
-    env: askEnv(fixture, gateway),
-    timeoutMs: TIMEOUT,
-  });
+  let result: Awaited<ReturnType<typeof runFx>>;
+  try {
+    [result] = await Promise.all([
+      runFx(["ask", "--json", "Stop the background job."], {
+        cwd: fixture.workspace,
+        env: askEnv(fixture, gateway),
+        timeoutMs: TIMEOUT,
+      }),
+      pidWritten,
+    ]);
+  } finally {
+    stopPidWait.abort();
+  }
   expect(result.code).toBe(0);
   const stopResult = toolResultEnvelope(gateway.requests[2]!.body, "shell_tty_signal_stop");
   expect(stopResult).toContain('\\"state\\":\\"stopped\\"');

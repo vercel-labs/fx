@@ -29873,7 +29873,9 @@ test("ACP stops a yielded command's output when its turn ends, without a crash",
     const first = await readUntilResponses(client, [4]);
     expect(first.responses.get(4)!.result.stopReason).toBe("end_turn");
     const responseAt = client.rawLines.findIndex(line => JSON.parse(line).id === 4);
-    await waitForPath(marker, TIMEOUT, 20);
+    // Well inside the test's limit, so a marker that never comes fails with
+    // the folder's files (FXC-4412).
+    await waitForPath(marker, 20_000, 20);
     expect(client.isRunning()).toBe(true);
     expect(client.stderr).toBe("");
     sendPrompt(client, 5, "Second prompt.");
