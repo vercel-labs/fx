@@ -905,10 +905,11 @@ pub fn fastAvailability(capabilities: Capabilities, provider: model_provider.Pro
     return if (capabilities.catalog_loading) .loading else .unconfirmed;
 }
 
-/// Whether the fast mark shows for the active model: when its requests run fast, as
-/// `resolveProviderOptionsForCapabilities` decides. A model that is fast by itself always shows it. While the catalog
-/// still loads, `fast_mode_model_bound` (fast mode was chosen with this model) stands in for the model's support, so
-/// the mark does not flicker at startup; once the catalog answers, only the catalog counts.
+/// Whether the fast mark shows for the active model. Once the catalog answers, it shows exactly when requests run
+/// fast, as `resolveProviderOptionsForCapabilities` decides, and a model that is fast by itself always shows it.
+/// While the catalog still loads, `fast_mode_model_bound` (fast mode was chosen with this model) stands in for the
+/// model's support so a bound choice does not flicker at startup, although a request sent before the catalog answers
+/// does not ask for fast yet.
 pub fn fastMarkShown(
     capabilities: Capabilities,
     provider: model_provider.ProviderId,
