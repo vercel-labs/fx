@@ -975,6 +975,30 @@ class UnreadablePathTests(unittest.TestCase):
             corpus.load_corpus(manifest, repo_root=self.root)
         self.assertEqual("scenario cwd does not exist: tests/e2e", str(raised.exception))
 
+    def test_a_workload_file_that_cannot_be_checked(self) -> None:
+        manifest = self.corpus_repo()
+        workloads_dir = self.root / "scripts" / "pgso" / "workloads"
+        workloads_dir.mkdir(parents=True)
+        workload_file = workloads_dir / "demo.ts"
+        workload_file.write_text("console.log('ok');\n", encoding="utf-8")
+        document = json.loads(manifest.read_text(encoding="utf-8"))
+        document["scenarios"].append(
+            {
+                "name": "workload-demo",
+                "argv": ["bun", "run", "./demo.ts", "{binary}"],
+                "cwd": "scripts/pgso/workloads",
+                "timeout_seconds": 30,
+                "requires_tmux": False,
+                "workload_file": "demo.ts",
+            }
+        )
+        manifest.write_text(json.dumps(document), encoding="utf-8")
+        for name, patch in (("is_file", denied("is_file", workload_file)), ("3.14", unsearchable_on_3_14(workload_file))):
+            with self.subTest(case=name):
+                with patch, self.assertRaises(PgsoError) as raised:
+                    corpus.load_corpus(manifest, repo_root=self.root)
+                self.assert_could_not_read(raised.exception, "could not read workload file: ", workload_file)
+
     def test_a_training_binary_that_cannot_be_checked(self) -> None:
         loaded = corpus.load_corpus(self.corpus_repo(), repo_root=self.root)
         binary = self.root / "fx"
