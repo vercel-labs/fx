@@ -15434,10 +15434,7 @@ const DraftTestLab = struct {
         const loaded = try draft_file.load(app.alloc, io_mod.getIo(), &dir, App.input_limits.composer_bytes, io_mod.milliTimestamp());
         defer if (loaded == .text) app.alloc.free(loaded.text);
         const want = expected orelse return std.testing.expect(loaded == .none);
-        if (loaded != .text) {
-            std.debug.print("draft on disk: {s}, expected text\n", .{@tagName(loaded)});
-            return error.TestExpectedDraft;
-        }
+        try std.testing.expect(loaded == .text);
         try std.testing.expectEqualStrings(want, loaded.text);
     }
 };
