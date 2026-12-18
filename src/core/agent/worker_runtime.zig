@@ -1028,6 +1028,15 @@ pub const PickedSettings = struct {
     effort: types.ReasoningEffort,
     fast_mode: bool,
     ultrafast_mode: bool,
+
+    /// Gives `settings` the picked effort and speed. The effort was checked
+    /// against the model when the person chose it, so no launch mark stays.
+    pub fn applyTo(self: PickedSettings, settings: *AgentTurnSettings) void {
+        settings.effort = self.effort;
+        settings.effort_if_unlisted = null;
+        settings.fast_mode = self.fast_mode;
+        settings.ultrafast_mode = self.ultrafast_mode;
+    }
 };
 
 /// The provider and model a waiting request continues with, owned by the
@@ -4768,7 +4777,23 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         const selection = self.continue_selection orelse return null;
         self.continue_selection = null;
+        // The subagent's request continues on the pick's provider too.
+        self.activeTurnTakesPickLocked(selection.provider, selection.settings);
         return selection;
+    }
+
+    /// The request that takes a pick runs the rest of its turn with the
+    /// pick's effort and speed, so the turn context of each later step and
+    /// every reader of the active settings name what its requests use. Null
+    /// `provider` keeps the turn's own. Between turns nothing is active.
+    fn activeTurnTakesPickLocked(self: *WorkerRuntime, provider: ?model_provider.ProviderId, settings: ?PickedSettings) void {
+        const picked = settings orelse return;
+        if (self.active_agent_turn_settings) |*active| picked.applyTo(active);
+        if (self.active_turn_selection) |*selection| {
+            var turn: AgentTurnSettings = .{};
+            picked.applyTo(&turn);
+            selection.* = ActiveTurnSelection.init(provider orelse selection.provider, turn);
+        }
     }
 
     /// Registers a verified root/instance definitive `model_not_found` wait.
@@ -4897,6 +4922,8 @@ pub const WorkerRuntime = struct {
         const selection = self.continue_selection orelse return null;
         self.continue_selection = null;
         if (selection.wait_generation != expected_generation) return null;
+        // A root pick stays on the turn's provider (`applyRootContinuedSelection`).
+        self.activeTurnTakesPickLocked(null, selection.settings);
         return selection;
     }
 
@@ -6515,6 +6542,70 @@ test "a model pick for a waiting request carries the effort and speed the agent 
     try std.testing.expectEqualStrings("high", view.effort.label());
     try std.testing.expect(view.fast_mode);
     try std.testing.expect(!view.ultrafast_mode);
+}
+
+test "the request that takes a model pick runs the rest of its turn with the pick's effort and speed" {
+    var runtime = WorkerRuntime{};
+    runtime.active_turn_id = 3;
+    // The turn started on low and fast.
+    runtime.agent_turn_settings.effort = types.ReasoningEffort.literal("low");
+    runtime.agent_turn_settings.fast_mode = true;
+    runtime.setActiveAgentTurnSettings(runtime.agent_turn_settings);
+    runtime.setActiveTurnSelection(ActiveTurnSelection.init(.gateway, runtime.agent_turn_settings));
+    const gen = runtime.beginMissingModelWait(.{
+        .turn_id = 3,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .model = "alpha",
+        .account_id = null,
+        .gateway_team = null,
+    });
+    // The person picks beta with high and normal speed.
+    runtime.agent_turn_settings.effort = types.ReasoningEffort.literal("high");
+    runtime.agent_turn_settings.fast_mode = false;
+    try std.testing.expect(runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .model = "beta",
+    }));
+    // Until the request takes the pick, the turn runs as it started.
+    try std.testing.expectEqualStrings("low", runtime.activeTurnSelection().?.effort.label());
+    try std.testing.expect(runtime.effectiveAgentTurnSettings().fast_mode);
+
+    _ = runtime.takeContinueSelectionForGeneration(gen) orelse return error.TestExpectedSelection;
+    const root = runtime.activeTurnSelection().?;
+    try std.testing.expectEqualStrings("high", root.effort.label());
+    try std.testing.expect(!root.fast_mode);
+    try std.testing.expect(!root.ultrafast_mode);
+    const root_settings = runtime.effectiveAgentTurnSettings();
+    try std.testing.expectEqualStrings("high", root_settings.effort.label());
+    try std.testing.expect(!root_settings.fast_mode);
+
+    // A subagent view's pick, which can name another provider, applies the same way.
+    runtime.agent_turn_settings.effort = types.ReasoningEffort.literal("medium");
+    runtime.agent_turn_settings.fast_mode = true;
+    runtime.setContinueSelection(.codex, "gamma");
+    try std.testing.expectEqualStrings("high", runtime.activeTurnSelection().?.effort.label());
+    _ = runtime.takeContinueSelection() orelse return error.TestExpectedSelection;
+    const view = runtime.activeTurnSelection().?;
+    try std.testing.expectEqual(model_provider.ProviderId.codex, view.provider);
+    try std.testing.expectEqualStrings("medium", view.effort.label());
+    try std.testing.expect(view.fast_mode);
+    try std.testing.expect(!view.ultrafast_mode);
+    const view_settings = runtime.effectiveAgentTurnSettings();
+    try std.testing.expectEqualStrings("medium", view_settings.effort.label());
+    try std.testing.expect(view_settings.fast_mode);
+
+    // Between turns nothing is active, and a take makes nothing active.
+    runtime.clearActiveTurnSelection();
+    runtime.clearActiveAgentTurnSettings();
+    runtime.setContinueSelection(.gateway, "delta");
+    _ = runtime.takeContinueSelection() orelse return error.TestExpectedSelection;
+    try std.testing.expect(runtime.activeTurnSelection() == null);
+    try std.testing.expect(runtime.active_agent_turn_settings == null);
 }
 
 test "tryContinueMissingModelWait validates identity, rejects same/overlong/stale/repeated picks, and claims once" {

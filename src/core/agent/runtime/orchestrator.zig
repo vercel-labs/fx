@@ -8432,15 +8432,6 @@ fn applyContinuedSelection(
     return true;
 }
 
-/// The effort and speed picked with a replacement model become the job's, so
-/// the continued request and the rest of its turn run with them.
-fn applyPickedSettings(job: *QueuedPrompt, settings: runtime_deps.PickedSettings) void {
-    job.agent_settings.effort = settings.effort;
-    job.agent_settings.effort_if_unlisted = null;
-    job.agent_settings.fast_mode = settings.fast_mode;
-    job.agent_settings.ultrafast_mode = settings.ultrafast_mode;
-}
-
 /// Tells the image route that the turn goes on with a picked model, so the
 /// next request routes images by that model's support, not the refused
 /// model's (`tests/tla/image_route/spec/ImageRoute.tla` ModelChanged).
@@ -13198,7 +13189,9 @@ fn processQueuedPromptLoop(
     var pending_image_ids: []const usize = initial_pending_image_ids;
     var configured_first_tool_choice_pending = true;
     var active_presentation_group_id: ?types.ToolPresentationGroupId = null;
-    const selected_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
+    // The person's speed for this request: every save of the turn names it,
+    // and a model picked with another speed changes it below.
+    var selected_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
     const selected_ultrafast_mode = job.agent_settings.ultrafast_mode;
     const selection_changed = if (job.resumed.checkpoint) |checkpoint|
         recoverySelectionChanged(
@@ -13294,7 +13287,7 @@ fn processQueuedPromptLoop(
             pending_context_notes.clearRetainingCapacity();
         }
         current_step_index = step + 1;
-        const resend_effort = length_resend_effort;
+        var resend_effort = length_resend_effort;
         length_resend_effort = null;
         var step_effort = resend_effort orelse job.agent_settings.effort;
         if (deps.observer) |observer| if (!joined_by_steering) observer.beginStep(current_step_index);
@@ -13650,23 +13643,60 @@ fn processQueuedPromptLoop(
             }
             if (picked_settings) |settings| {
                 // The effort and speed picked with the model apply from this
-                // request on, as the line that announced the pick says.
-                applyPickedSettings(&job, settings);
-                step_effort = resend_effort orelse job.agent_settings.effort;
+                // request on, as the line that announced the pick says, and
+                // every later save of the turn names that speed as the
+                // person's. A lower effort that a cut reply of the old model
+                // asked for was that model's, so it goes with it.
+                settings.applyTo(&job.agent_settings);
+                resend_effort = null;
+                step_effort = job.agent_settings.effort;
                 route_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
-                // A turn whose model takes effort changes as messages asks
-                // for the picked effort with its update, which can change
-                // only while no step of the turn has a reply (D106), as after
-                // a compaction.
-                if (finalization.turn_effort != null and !hasAssistantStep(within_turn_suffix.items[compacted_suffix_len..])) {
-                    const asked = job.agent_settings.effort;
-                    const history = if (active_compaction_handoff != null) compaction_history else sentHistory(initial_job);
-                    const decision = try effort_anchor_state.decide(arena, history, request_capabilities.reasoning_efforts.slice(), asked);
-                    finalization.turn_effort = asked;
-                    effort_anchor = decision.anchor;
-                    finalization.effort_update = decision.update;
-                    current_user_effective.effort_update = decision.update;
+                selected_fast_mode = route_fast_mode;
+                // The picked model's levels and Fast support decide this
+                // request, as they decide a turn's first one: a model the
+                // held catalog does not describe is read once now. Images
+                // keep their own question (`image_route`).
+                var read_cancelled = false;
+                if (job.agent_settings.ultrafast_mode or requiresResolvedRequestCapabilities(
+                    false,
+                    false,
+                    job.agent_settings.effort,
+                    job.agent_settings.fast_mode,
+                    deps.agent_stream_provider.effortUpdates(job.model),
+                    request_capabilities,
+                )) {
+                    if (deps.resolve_model_capabilities(deps.ctx, arena, job.model)) |resolved| {
+                        request_capabilities = resolved;
+                    } else |err| {
+                        if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                        read_cancelled = true;
+                    }
                 }
+                // While no step of the turn has a reply, the turn decides its
+                // effort again for the picked model, as after a compaction
+                // (D106). A model that takes effort changes as messages gets
+                // the anchor and the picked effort as an update; any other
+                // gets the picked effort itself, and the turn saves no effort
+                // state, as any turn on such a model.
+                if (!hasAssistantStep(within_turn_suffix.items[compacted_suffix_len..])) {
+                    if (deps.agent_stream_provider.effortUpdates(job.model)) {
+                        const asked = job.agent_settings.effort;
+                        const history = if (active_compaction_handoff != null) compaction_history else sentHistory(initial_job);
+                        const decision = try effort_anchor_state.decide(arena, history, request_capabilities.reasoning_efforts.slice(), asked);
+                        finalization.turn_effort = asked;
+                        effort_anchor = decision.anchor;
+                        finalization.effort_update = decision.update;
+                    } else {
+                        finalization.turn_effort = null;
+                        effort_anchor = null;
+                        finalization.effort_update = null;
+                    }
+                    current_user_effective.effort_update = finalization.effort_update;
+                }
+                // A cancel during the read ends where every attempt starts,
+                // with the turn's effort state already the picked model's, so
+                // steering that joins there keeps none of the refused one's.
+                if (read_cancelled) continue :attempt;
             }
             gateway_model = job.model;
             // A resend without Fast keeps it off for the rest of this request.

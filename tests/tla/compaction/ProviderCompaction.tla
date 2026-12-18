@@ -35,10 +35,12 @@
 (* does not keep the effort its turns set. So the turn decides against the *)
 (* anchor and the saved updates after the newest checkpoint, and a turn    *)
 (* whose first request compacts with none of its own steps after the      *)
-(* checkpoint decides again. One whose steps the block keeps keeps its     *)
-(* bytes, and its decision can be old (stale). One effort in Efforts means *)
-(* no update ever. A finished turn's saved update never changes            *)
-(* (FinishedUpdatesStay), so a kept turn keeps its bytes.                  *)
+(* checkpoint decides again, and so does one whose refused request goes on *)
+(* on a model the person picks with an effort (PickBeforeReply). One whose *)
+(* steps the block keeps keeps its bytes, and its decision can be old      *)
+(* (stale). One effort in Efforts means no update ever. A finished turn's  *)
+(* saved update never changes (FinishedUpdatesStay), so a kept turn keeps  *)
+(* its bytes.                                                              *)
 (*                                                                         *)
 (* An update message binds no reasoning: GPT-6 kept an earlier turn's      *)
 (* reasoning usable with the update before it removed, and read it at the  *)
@@ -363,6 +365,23 @@ UpdatesAfter(s, kept) ==
 
 StaleAfter(s) == IF Redecides(s) THEN FALSE ELSE stale \/ KeepsOwnSteps(s)
 
+\* The old model refused the running turn's request, and the person picks
+\* another model with an effort for it. While none of the turn's own steps
+\* is in the session, the turn decides again against what comes before its
+\* message, as after a checkpoint (Redecides; orchestrator.zig
+\* processQueuedPromptLoop). Planted defect pick_keeps_decision: the turn
+\* keeps the update it decided for the effort the pick replaced.
+PickBeforeReply ==
+  /\ Idle /\ Redecides(ctx)
+  /\ \E m \in Models \ {model}, e \in Efforts :
+       /\ model' = m
+       /\ effortOf' = [effortOf EXCEPT ![open] = e]
+       /\ updateOf' = IF Bug = "pick_keeps_decision" THEN updateOf
+                      ELSE [updateOf EXCEPT ![open] = Decide(SubSeq(ctx, 1, OpenAt(ctx) - 1), e)]
+  /\ stale' = FALSE
+  /\ last' = "PickBeforeReply"
+  /\ UNCHANGED <<ctx, bound, nextTurn, nextStep, open, steps, pending, compactions>>
+
 Commit ==
   /\ pending.state \in {"block", "failed"}
   /\ ctx' = Committed
@@ -383,7 +402,7 @@ Crash ==
   /\ UNCHANGED <<effortOf, updateOf, stale, ctx, model, bound, nextTurn, nextStep, open, steps, compactions>>
 
 Next ==
-  \/ NewTurn \/ AddStep \/ EndTurn \/ Abort \/ SwitchModel
+  \/ NewTurn \/ AddStep \/ EndTurn \/ Abort \/ SwitchModel \/ PickBeforeReply
   \/ KeepCompaction \/ WholeCompaction \/ Reply \/ Resend \/ Commit \/ Crash
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Reply) /\ WF_vars(Resend) /\ WF_vars(Commit)
