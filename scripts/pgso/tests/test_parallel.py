@@ -241,6 +241,8 @@ class PlanAndIsolationTests(unittest.TestCase):
         self.assertEqual(2, len(default_mac["measure"]))
         self.assertEqual(7, default_mac["workers"])
 
+        corpus = distributed.load_corpus(distributed.DEFAULT_CORPUS, repo_root=parallel.REPO_ROOT)
+        training = [scenario.name for scenario in corpus.scenarios]
         for count in (1, 7, 8, 9, 12, 16, 24, 32):
             with self.subTest(workers=count):
                 plan = parallel.build_plans(
@@ -250,7 +252,9 @@ class PlanAndIsolationTests(unittest.TestCase):
                     corpus_path=distributed.DEFAULT_CORPUS,
                     weights_path=distributed.DEFAULT_WEIGHTS,
                 )
-                self.assertEqual(count, len(plan["training"]))
+                self.assertEqual(min(count, len(training)), len(plan["training"]))
+                assigned = [name for row in plan["training"] for name in row["scenarios"].split(",")]
+                self.assertCountEqual(training, assigned)
                 self.assertEqual(count, len(plan["behavior"]))
                 self.assertEqual(2, len(plan["measure"]))
                 self.assertEqual(count, plan["workers"])
