@@ -4458,6 +4458,29 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
+        /// Where `main_agent`'s own draft is now (`mainDraft`).
+        pub const MainDraft = union(enum) {
+            /// The composer, or a draft an input menu set aside in it.
+            composer,
+            /// The draft the agent list set aside when it opened on main.
+            agent_list: *const composer_stash.State,
+            /// Main's screen slot, while another agent is on screen.
+            hidden_screen: *const composer_stash.State,
+            /// The first instance closed, so main keeps no draft.
+            closed,
+        };
+
+        /// Where `main_agent`'s own draft is now. The agent list's search
+        /// box and another agent's screen use the composer meanwhile, and
+        /// neither one's text is main's draft.
+        pub fn mainDraft(app: *const App) MainDraft {
+            if (comptime !@hasField(App, "instances") or !@hasField(App, "main_screen")) return .composer;
+            if (!firstOpen(app)) return .closed;
+            if (app.agent_on_screen != null) return .{ .hidden_screen = &app.main_screen.draft };
+            if (app.instances.agents_menu.draft) |*draft| return .{ .agent_list = draft };
+            return .composer;
+        }
+
         fn screenOf(app: *App, child: ?*ChildAgent) *ScreenSlot {
             return if (child) |value| &value.screen else &app.main_screen;
         }

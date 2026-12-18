@@ -62,7 +62,9 @@ pub const Loaded = union(enum) {
 
 /// The draft in `dir`. A folder others can enter, or a file that is not the
 /// owner's alone, is not a regular file, or does not read as one fx wrote, is
-/// refused and never shown.
+/// refused and never shown. A read that fails, for lack of memory too, is an
+/// error, never `.refused`: the file can hold a good draft, which the caller
+/// must not write over.
 pub fn load(alloc: Allocator, io: std.Io, dir: *io_mod.VerifiedDir, max_bytes: usize, now_ms: i64) !Loaded {
     io_mod.verifyPrivateDirectory(dir.dir) catch return .refused;
     var file = dir.dir.openFile(io, file_name, .{ .mode = .read_only, .allow_directory = false, .follow_symlinks = false, .resolve_beneath = true }) catch |err| switch (err) {
@@ -77,9 +79,15 @@ pub fn load(alloc: Allocator, io: std.Io, dir: *io_mod.VerifiedDir, max_bytes: u
     const limit = max_bytes *| 6 +| 128;
     if (stat.size > limit) return .refused;
     var reader = file.reader(io, &.{});
-    const bytes = reader.interface.allocRemaining(alloc, .limited(limit)) catch return .refused;
+    const bytes = reader.interface.allocRemaining(alloc, .limited(limit)) catch |err| switch (err) {
+        error.StreamTooLong => return .refused,
+        error.OutOfMemory, error.ReadFailed => return err,
+    };
     defer alloc.free(bytes);
-    const decoded = decode(alloc, bytes, max_bytes, now_ms) catch return .refused;
+    const decoded = decode(alloc, bytes, max_bytes, now_ms) catch |err| switch (err) {
+        error.BadDraft => return .refused,
+        error.OutOfMemory => return err,
+    };
     switch (decoded) {
         .expired => remove(io, dir.dir),
         else => {},
@@ -93,7 +101,10 @@ pub const DecodeError = error{BadDraft} || Allocator.Error;
 pub fn decode(alloc: Allocator, bytes: []const u8, max_bytes: usize, now_ms: i64) DecodeError!Loaded {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const wire = json_decode.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return error.BadDraft;
+    const wire = json_decode.parseFromSliceLeaky(Wire, arena.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadDraft,
+    };
     if (wire.v != format_version) return error.BadDraft;
     if (wire.text.len == 0 or wire.text.len > max_bytes) return error.BadDraft;
     if (!std.unicode.utf8ValidateSlice(wire.text)) return error.BadDraft;
@@ -205,6 +216,21 @@ test "a draft that holds an escape sequence is not fx's and is refused" {
     const kept = try decode(testing.allocator, "{\"v\":1,\"saved_at_ms\":0,\"text\":\"\u{a0}\u{e9}\"}", test_max_bytes, 1);
     defer testing.allocator.free(kept.text);
     try testing.expectEqualStrings("\u{a0}\u{e9}", kept.text);
+}
+
+/// Reads back the draft a test stored, as the saver's open does.
+fn loadStoredDraft(alloc: Allocator, dir: *io_mod.VerifiedDir) anyerror!void {
+    switch (try load(alloc, testing.io, dir, test_max_bytes, 2_000)) {
+        .text => |text| alloc.free(text),
+        .none, .expired, .refused => return error.TestExpectedDraft,
+    }
+}
+
+test "a draft read that runs out of memory fails, and never reads as a draft fx did not write" {
+    var tmp = try PrivateFolder.init();
+    defer tmp.deinit();
+    try tmp.storeText("kept words", test_max_bytes, 1_000);
+    try @import("../shared/testing_allocator.zig").expectEachAllocationFailureReturned(loadStoredDraft, .{&tmp.dir});
 }
 
 test "a draft past the input limit is not stored" {
