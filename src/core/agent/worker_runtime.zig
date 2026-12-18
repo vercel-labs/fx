@@ -4382,8 +4382,9 @@ pub const WorkerRuntime = struct {
         self.turn_begins = count;
     }
 
-    /// What the turn waits for now, or null.
-    pub fn turnWait(self: *WorkerRuntime) ?wait.Wait {
+    /// What the turn waits for now, or null. `/trace` reads the same wait
+    /// from the snapshot (`StateSnapshot.turn_wait`).
+    fn turnWait(self: *WorkerRuntime) ?wait.Wait {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return self.turn_wait.current();

@@ -1,6 +1,8 @@
 """Nightly fuzzing driver for `.github/workflows/fuzz.yml`.
 
-`matrix` prints the job matrix from `tests/fuzz/targets.json`.
+`matrix` prints the job matrix from `tests/fuzz/targets.json`: the targets in
+groups of at most `MAX_MATRIX_JOBS`, one for each call of
+`.github/workflows/fuzz-targets.yml`.
 
 `run` builds one target's instrumented test binary with a single iteration,
 then fuzzes it in rounds of `zig build fuzz --fuzz=<iterations>` until its
@@ -61,6 +63,12 @@ COVERAGE_HEADER = struct.Struct("<QQQ")
 INPUT_FILE_NAME = re.compile(r"in[0-9a-f]+")
 # The command `zig build --verbose` prints for the test binary it runs.
 TEST_START_COMMAND = re.compile(r"^.* --seed=0x[0-9a-f]+ --listen=-$")
+
+# GitHub refuses a matrix of more than 256 jobs and then runs none of them
+# (https://docs.github.com/en/actions/reference/limits), so `matrix` splits
+# the targets into groups of at most this many, and each group is a matrix of
+# its own in .github/workflows/fuzz-targets.yml.
+MAX_MATRIX_JOBS = 256
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
 DEFAULT_CHECK_ITERATIONS = 1000
@@ -142,6 +150,27 @@ def matrix_names(targets: Sequence[Target], only: str = "") -> list[str]:
     if only:
         return [find_target(targets, only).name]
     return [target.name for target in targets]
+
+
+def matrix_groups(names: Sequence[str], limit: int = MAX_MATRIX_JOBS) -> list[list[str]]:
+    """`names` in order, cut into the fewest groups of at most `limit` names,
+    whose sizes differ by at most one."""
+    count = math.ceil(len(names) / limit)
+    groups: list[list[str]] = []
+    start = 0
+    for index in range(count):
+        end = start + len(names) // count + (1 if index < len(names) % count else 0)
+        groups.append(list(names[start:end]))
+        start = end
+    return groups
+
+
+def matrix_output(names: Sequence[str]) -> str:
+    """The `matrix` GitHub output line for fuzz.yml: one entry for each group
+    of `matrix_groups`, with its number and its names as a JSON list in a
+    string, which fuzz-targets.yml reads back with fromJSON."""
+    include = [{"group": number, "targets": json.dumps(group)} for number, group in enumerate(matrix_groups(names), 1)]
+    return f"matrix={json.dumps({'include': include})}"
 
 
 def fuzz_command(
@@ -649,8 +678,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "matrix":
-            names = matrix_names(load_targets(), args.only)
-            print(f"targets={json.dumps(names)}")
+            print(matrix_output(matrix_names(load_targets(), args.only)))
             return 0
         if args.command == "check":
             return _run_debug_check(args.target, args.iterations)

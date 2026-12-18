@@ -1837,6 +1837,9 @@ fn setAlternateScreenOwner(
     shell: *TranscriptRuntime,
     owner: shell_runtime.AlternateScreenOwner,
 ) void {
+    if (owner != .none and terminal.alternate_screen_owner != owner) {
+        terminal.alternate_screens_opened +%= 1;
+    }
     terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
     shell.screenChanged();

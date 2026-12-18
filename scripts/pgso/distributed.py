@@ -6,6 +6,7 @@ import dataclasses
 import argparse
 import errno
 import json
+import math
 import os
 import pathlib
 import re
@@ -79,7 +80,7 @@ from scripts.pgso.qualify import (
     require_measurements_passed,
 )
 from scripts.pgso.runner import PipelineCancelled, cancellation_guard, emit_progress, entry_text, error_with_notes, json_result, run_checked, show, show_result
-from scripts.pgso import platforms
+from scripts.pgso import behavior_parts, platforms
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import display
 
@@ -419,6 +420,8 @@ def aggregate_scenario_shards(
     merged_raw_profiles = 0
     for raw_document in documents:
         document = _mapping(raw_document, f"{phase} shard evidence")
+        if document.get("phase") == behavior_parts.PART_PHASE:
+            raise PgsoError(f"{phase} shard is a part, not a whole scenario: {document.get('shard_id')}")
         if document.get("schema_version") != 1:
             raise PgsoError(f"unsupported {phase} shard schema")
         if document.get("phase") != phase:
@@ -490,6 +493,195 @@ def aggregate_scenario_shards(
         "merged_raw_profiles": merged_raw_profiles,
         "results": ordered_results,
     }
+
+
+@dataclasses.dataclass(frozen=True)
+class _BehaviorProof:
+    part: behavior_parts.Part
+    test_file: str
+    manifest_sha256: str
+    document: dict[str, object]
+    identity: BuildIdentity
+
+
+def _load_behavior_proof(
+    folder: pathlib.Path,
+    *,
+    scenario: str,
+    count: int,
+    shard_id: str,
+    source_sha: str,
+    target: str,
+    candidate_sha256: str,
+) -> _BehaviorProof:
+    manifest = folder / "manifest.json"
+    document = _read_json(manifest, "behavior part manifest")
+    if type(document.get("schema_version")) is not int or document["schema_version"] != 1:
+        raise PgsoError("unsupported behavior part schema")
+    if document.get("phase") != behavior_parts.PART_PHASE:
+        raise PgsoError(f"manifest is not a behavior part: phase is {document.get('phase')!r}")
+    part_fields = _mapping(document.get("part"), "behavior part metadata")
+    index = part_fields.get("index")
+    if type(part_fields.get("count")) is not int or part_fields["count"] != count or type(index) is not int:
+        raise PgsoError(f"behavior part metadata does not match {count} parts")
+    if not 1 <= index <= count:
+        raise PgsoError(f"unexpected behavior part {index}/{count}")
+    part = behavior_parts.Part(index=index, count=count)
+    test_file = part_fields.get("test_file")
+    if (
+        part_fields.get("selector") != part.selector
+        or part_fields.get("scenario") != scenario
+        or not isinstance(test_file, str)
+        or not test_file
+    ):
+        raise PgsoError(f"behavior part metadata does not match {part.selector}")
+    if document.get("shard_id") != shard_id:
+        raise PgsoError(f"behavior part {part.selector} belongs to another shard")
+    if document.get("status") != "passed":
+        raise PgsoError(f"behavior part {part.selector} did not pass: {document.get('status')!r}")
+    identity = identity_from_mapping(document.get("identity"))
+    if identity.update_channel != "stable":
+        raise PgsoError(f"behavior part {part.selector} update channel is not stable")
+    if identity.source_sha != source_sha:
+        raise PgsoError(f"behavior part {part.selector} source SHA does not match")
+    if identity.target != target:
+        raise PgsoError(f"behavior part {part.selector} target does not match")
+    if document.get("artifact_sha256") != candidate_sha256:
+        raise PgsoError(f"behavior part {part.selector} candidate digest does not match")
+    return _BehaviorProof(
+        part=part,
+        test_file=test_file,
+        manifest_sha256=read_sha256(manifest, "behavior part manifest"),
+        document=dict(document),
+        identity=identity,
+    )
+
+
+def _part_duration(value: object, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise PgsoError(f"{label} is invalid")
+    return float(value)
+
+
+def combine_behavior_parts(
+    part_dirs: Sequence[pathlib.Path],
+    destination: pathlib.Path,
+    *,
+    shard_id: str,
+    scenario: str,
+    count: int,
+    source_sha: str,
+    target: str,
+    candidate_sha256: str,
+) -> None:
+    """Writes one standard behavior manifest for `scenario` to `destination`,
+    but only when `part_dirs` hold every part 1..`count` exactly once, each a
+    passing behavior part of this shard, source, target and candidate digest,
+    with one full identity. Any other input fails before `destination` is
+    made. Its `combined_parts` lists each part in order, with the SHA-256 of
+    its manifest, for audit."""
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= behavior_parts.MAX_SAFE_INTEGER:
+        raise PgsoError("behavior part count must be a positive integer")
+    if not is_scenario_name(scenario):
+        raise PgsoError(f"scenario name is invalid: {scenario!r}")
+    if not isinstance(shard_id, str) or not shard_id:
+        raise PgsoError("shard ID must be a nonempty string")
+    if not isinstance(candidate_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", candidate_sha256) is None:
+        raise PgsoError("candidate digest must be a SHA-256 hex digest")
+    folders = tuple(pathlib.Path(folder) for folder in part_dirs)
+    if len(folders) != count:
+        raise PgsoError(f"{scenario}: expected {count} part folders, got {len(folders)}")
+
+    proofs: dict[int, _BehaviorProof] = {}
+    for folder in folders:
+        proof = _load_behavior_proof(
+            folder,
+            scenario=scenario,
+            count=count,
+            shard_id=shard_id,
+            source_sha=source_sha,
+            target=target,
+            candidate_sha256=candidate_sha256,
+        )
+        if proof.part.index in proofs:
+            raise PgsoError(f"duplicate behavior part {proof.part.selector}: {scenario}")
+        proofs[proof.part.index] = proof
+    missing = [f"{index}/{count}" for index in range(1, count + 1) if index not in proofs]
+    if missing:
+        raise PgsoError("missing behavior part: " + ", ".join(missing))
+
+    ordered = [proofs[index] for index in range(1, count + 1)]
+    reference = ordered[0].identity
+    test_file = ordered[0].test_file
+    evidence: list[dict[str, object]] = []
+    for proof in ordered:
+        if proof.test_file != test_file:
+            raise PgsoError(f"behavior part {proof.part.selector} test file does not match")
+        view = {**proof.document, "phase": "behavior"}
+        aggregated = aggregate_scenario_shards(
+            [view],
+            phase="behavior",
+            expected_names=(scenario,),
+            expected_identity=reference,
+            expected_artifact_sha256=candidate_sha256,
+        )
+        item = aggregated["results"][0]
+        elapsed = _part_duration(item.get("elapsed_seconds"), f"behavior part {proof.part.selector} elapsed time")
+        raw_profiles = item.get("raw_profiles")
+        if isinstance(raw_profiles, bool) or not isinstance(raw_profiles, int) or raw_profiles < 0:
+            raise PgsoError(f"behavior part {proof.part.selector} raw profile count is invalid")
+        evidence.append(
+            {
+                "index": proof.part.index,
+                "selector": proof.part.selector,
+                "shard_id": shard_id,
+                "status": "passed",
+                "manifest_sha256": proof.manifest_sha256,
+                "elapsed_seconds": elapsed,
+                "raw_profiles": raw_profiles,
+                "merged_raw_profiles": aggregated["merged_raw_profiles"],
+            }
+        )
+
+    combined = {
+        "schema_version": 1,
+        "status": "passed",
+        "phase": "behavior",
+        "shard_id": shard_id,
+        "identity": dataclasses.asdict(reference),
+        "artifact_sha256": candidate_sha256,
+        "assigned_scenarios": [scenario],
+        "result": {
+            "passed": 1,
+            "skipped": 0,
+            "failed": 0,
+            "merged_raw_profiles": sum(item["merged_raw_profiles"] for item in evidence),
+            "results": [
+                {
+                    "name": scenario,
+                    "status": "passed",
+                    "elapsed_seconds": sum(item["elapsed_seconds"] for item in evidence),
+                    "raw_profiles": sum(item["raw_profiles"] for item in evidence),
+                    "error": None,
+                }
+            ],
+        },
+        "combined_parts": {
+            "scenario": scenario,
+            "count": count,
+            "test_file": test_file,
+            "evidence": evidence,
+        },
+    }
+    aggregate_scenario_shards(
+        [combined],
+        phase="behavior",
+        expected_names=(scenario,),
+        expected_identity=reference,
+        expected_artifact_sha256=candidate_sha256,
+    )
+    folder = _fresh_directory(destination)
+    _write_json(folder / "manifest.json", combined)
 
 
 def aggregate_measurement_shards(
@@ -594,7 +786,8 @@ def _read_json(path: pathlib.Path, label: str) -> Mapping[str, object]:
         if not checked_is_file(path):
             raise PgsoError(f"{label} does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (OSError, ValueError) as error:
+        # JSONDecodeError, UnicodeDecodeError and the digit limit on long integers are ValueErrors.
         raise PgsoError(f"could not read {label}: {error}") from error
     return _mapping(payload, label)
 
@@ -1388,6 +1581,13 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
     _require_version("tmux", "", "tmux", log_dir / "tmux-version.json")
     names = _parse_names(arguments.scenarios)
     selected = select_corpus(corpus, "behavior", names)
+    part = None
+    raw_part = getattr(arguments, "part", None)
+    if raw_part is not None:
+        part = behavior_parts.select_part(corpus, selected, names, raw_part)
+        selected = part.corpus
+    phase = "behavior" if part is None else behavior_parts.PART_PHASE
+    part_fields: dict[str, object] = {} if part is None else {"part": part.metadata()}
     manifest_path = output / "manifest.json"
     weights = load_shard_weights(arguments.weights).scenarios
     try:
@@ -1406,24 +1606,26 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
         payload: dict[str, object] = {
             "schema_version": 1,
             "status": "passed",
-            "phase": "behavior",
+            "phase": phase,
             "shard_id": arguments.shard_id,
             "identity": dataclasses.asdict(identity),
             "artifact_sha256": candidate_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(result),
+            **part_fields,
         }
     except CorpusRunError as error:
         payload = {
             "schema_version": 1,
             "status": "failed",
-            "phase": "behavior",
+            "phase": phase,
             "shard_id": arguments.shard_id,
             "identity": dataclasses.asdict(identity),
             "artifact_sha256": candidate_hash,
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(error.result),
             "error": error_with_notes(error),
+            **part_fields,
         }
         if error.control_check is not None:
             payload["control_check"] = dataclasses.asdict(error.control_check)
@@ -1595,6 +1797,12 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
     return output
 
 
+def measurements_eligible(documents: Sequence[Mapping[str, object]]) -> bool:
+    # The native workflows also distribute jobs, but only a diagnostic import
+    # takes measurements from outside the workflow or the builder.
+    return bool(documents) and all("diagnostic_run_id" not in doc for doc in documents)
+
+
 def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     output = _fresh_directory(arguments.output_dir)
     corpus = load_corpus(arguments.corpus, repo_root=REPO_ROOT)
@@ -1611,8 +1819,9 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         expected_artifact_sha256=candidate_hash,
     )
     startup_names = tuple(f"startup-{name}" for name, _argv in STARTUP_COMMANDS)
+    startup_documents = _load_documents(arguments.startup_dir)
     startup = aggregate_measurement_shards(
-        _load_documents(arguments.startup_dir),
+        startup_documents,
         phase="startup",
         expected_names=startup_names,
         expected_identity=identity,
@@ -1655,8 +1864,9 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         }
         for workload in plan.workloads:
             heavy_profile_linkage[workload.name] = linkage
+    heavy_documents = _load_documents(arguments.heavy_dir)
     heavy = aggregate_measurement_shards(
-        _load_documents(arguments.heavy_dir),
+        heavy_documents,
         phase="heavy",
         expected_names=heavy_names,
         expected_identity=identity,
@@ -1676,7 +1886,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         "command": "distributed",
         "status": "passed",
         "stage": "complete",
-        "eligible": True,
+        "eligible": measurements_eligible(startup_documents) and measurements_eligible(heavy_documents),
         "error": None,
         "evidence": {
             "identity": dataclasses.asdict(identity),
@@ -1761,6 +1971,7 @@ def _parser() -> argparse.ArgumentParser:
     behavior.add_argument("--shard-id", required=True)
     behavior.add_argument("--scenarios", required=True)
     behavior.add_argument("--bun", default="bun")
+    behavior.add_argument("--part", default=None)
 
     measurement = subparsers.add_parser("measure")
     _add_common(measurement)

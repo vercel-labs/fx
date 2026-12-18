@@ -1829,7 +1829,7 @@ test "surface footer frame snapshots the thinking blink from the frame clock" {
     }
 }
 
-test "a wait's grace paints its bullet whatever animation phase the last animated row left" {
+test "a waiting prompt's first frame paints its bullet whatever animation phase the last animated row left" {
     const shimmer_runtime = @import("../transcript/shimmer_runtime.zig");
     const vt_emulator = @import("../../core/terminal/engine.zig");
     const alloc = std.testing.allocator;
@@ -1840,16 +1840,17 @@ test "a wait's grace paints its bullet whatever animation phase the last animate
     var metrics = Metrics{};
     var force_redraw = false;
     // A prompt sent while "waiting on 1 subagent" was animating, at a phase
-    // in the bullet's off half.
+    // in the bullet's off half. Its clock starts at that Enter.
     var ctx = surfaceTestContext(&input);
     ctx.pending_prompt_activity = true;
+    ctx.waiting_clock = .{ .started_ms = 20_000 };
     ctx.now_ms = 20_000;
     ctx.shimmer_pos = 4;
     try std.testing.expect(!render_request.markerBlinkVisible(ctx.shimmer_pos));
 
     var frame = try prepareSurfaceFooterFrameWithReservation(alloc, &shell, &metrics, &force_redraw, null, ctx, .{}, FrameInvalidationSet.empty());
     defer frame.deinit(alloc);
-    try std.testing.expectEqualStrings("• Working", frame.label());
+    try std.testing.expectEqualStrings("• Working (0s)", frame.label());
 
     var shadow = try vt_emulator.Grid.init(alloc, 80, 24);
     defer shadow.deinit();

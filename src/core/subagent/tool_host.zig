@@ -3462,11 +3462,12 @@ pub const Runtime = struct {
                 try a.print("Refused {s}'s request: {s}. fx cannot check it against your permissions here.", .{ agent, label });
             return self.encodeManaged(alloc, .{ .ok = true, .result = text });
         }
-        const resolution = self.approvals.resolve(
+        const resolution = self.approvals.resolveWithReason(
             pending.request_id,
             pending.child_id,
             decision,
             feedback,
+            if (decision == .deny) .parent_denied else null,
             io_mod.milliTimestamp(),
         ) catch |err| switch (err) {
             // The request ended before this answer: the child already stopped

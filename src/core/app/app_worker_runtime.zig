@@ -13,6 +13,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_render_runtime = @import("app_render_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const authoritative_start_test_controls = @import("authoritative_start_test_controls.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
@@ -1341,7 +1342,10 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
             } else if (modal_active and !agent.stream.active) {
                 agent.stream.active = true;
-                agent.stream.turn_started_ms = io_mod.milliTimestamp();
+                // An approval can show before the turn's begin reaches this
+                // thread; the turn's clock still goes on from its prompt's.
+                const turn_id = if (comptime @hasDecl(@TypeOf(agent.worker), "activeTurnId")) agent.worker.activeTurnId() else 0;
+                agent.stream.turn_started_ms = presentedTurnStartMs(agent, turn_id, io_mod.milliTimestamp());
                 app.shell.render_requests.request(.footer);
             }
             // Waiting on an approval, a question, or a compaction is not the
@@ -1414,6 +1418,21 @@ pub fn Runtime(comptime App: type) type {
             return agent != on_screen;
         }
 
+        /// Once fx exits, or its restart let the held turns go so it can exit,
+        /// only a turn's new result changes the terminal's record: a turn
+        /// that returns for the relaunch goes on after it, so its return is
+        /// not news (`tests/e2e/tui-resume.test.ts` "upgrade ctrl-g during a
+        /// running turn stops it between steps and continues it after the
+        /// relaunch" and "upgrade ctrl-g during a turn's last request reports
+        /// the turn's result before the relaunch").
+        fn exiting(app: *const App) bool {
+            if (comptime @hasField(App, "should_exit")) {
+                if (app.should_exit) return true;
+            }
+            if (comptime !@hasDecl(App, "restartReleasing")) return false;
+            return app.restartReleasing();
+        }
+
         /// Tells the terminal what the user would see: a decision prompt,
         /// running work, or the result of the last turn.
         fn reportProgramStatus(
@@ -1434,7 +1453,11 @@ pub fn Runtime(comptime App: type) type {
                 .working
             else
                 .settled;
-            if (app.program_status.update(activity)) |report| {
+            const status_report = if (exiting(app))
+                app.program_status.updateWhileExiting(activity)
+            else
+                app.program_status.update(activity);
+            if (status_report) |report| {
                 debug_trace.logf("program_status", "report activity={s} settled={s}", .{
                     @tagName(activity),
                     @tagName(app.program_status.settled),
@@ -1736,14 +1759,24 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Asks for the frames of the wait row of the agent on screen: when
-        /// its wait changes, and on its beat, so the row shows once the wait
-        /// lasts, its seconds count, and its bullet blinks, with no frame in
-        /// between (`requestWaitRowDue`). Reads the same waits as the row
-        /// (`agents.waitsOf`).
+        /// Asks for the frames of the waiting row of the agent on screen:
+        /// when its clock changes, and on its beat, so its seconds count and
+        /// its bullet blinks, with no frame in between (`requestWaitRowDue`).
+        /// Reads the same clock as the row
+        /// (`app_render_runtime.Runtime.waitingRowClock`).
         fn advanceWaitBlink(app: *App, agent: *AppAgent, now_ms: i64) bool {
             if (offScreen(app, agent)) return false;
-            return app.shell.render_requests.requestWaitRowDue(&agents.waitsOf(agent), now_ms);
+            return app.shell.render_requests.requestWaitRowDue(app_render_runtime.Runtime(App).waitingRowClock(app, agent), now_ms);
+        }
+
+        /// The start of turn `turn_id`'s clock as it begins on screen at
+        /// `now_ms`: its waiting prompt's clock from Enter when that prompt
+        /// is this turn, so the row goes on with no reset, or `now_ms` for
+        /// any other turn (`turn_clock.turnStartMs`).
+        fn presentedTurnStartMs(agent: *AppAgent, turn_id: u64, now_ms: i64) i64 {
+            if (comptime !agents.hasAgentField(App, "submission")) return now_ms;
+            const pending = agent.submission.pending orelse return now_ms;
+            return turn_clock.turnStartMs(pending.clock, turn_id, now_ms);
         }
 
         /// Keeps frames coming while the idle agent on screen shows "waiting
@@ -1783,7 +1816,7 @@ pub fn Runtime(comptime App: type) type {
                 .turn_thinking => |thinking| return if (thinking.tone.blinks()) thinking.label else null,
                 .none, .tool_slot => {},
             }
-            // Existence guard only: pass no clock so the label skips the counter.
+            // Existence guard only: no frame shows this label, so it reads no clock.
             if (!agent.stream.active and app.pacer.hasCompletedAssistantPresentationTail()) {
                 return activity_status.buildTurnLabel(buf, .{ .active = true, .phase = .generating }, 0);
             }
@@ -1945,7 +1978,8 @@ pub fn Runtime(comptime App: type) type {
                         resetStream(app, agent, true);
                         noteTurnStarted(app, agent, .user);
                         agent.stream.active = true;
-                        agent.stream.turn_started_ms = io_mod.milliTimestamp();
+                        // Read before `acceptPresentedPrompt` clears the waiting prompt.
+                        agent.stream.turn_started_ms = presentedTurnStartMs(agent, turn_id, io_mod.milliTimestamp());
                         app.shell.render_requests.request(.footer);
                         if (comptime @hasDecl(App, "acceptPresentedPrompt")) {
                             try App.acceptPresentedPrompt(app, agent, turn_id);
@@ -9269,4 +9303,72 @@ test "monitor activity: worker runtime keeps program_status working and blinks w
     try std.testing.expectEqualStrings("\x1b]7501;state=idle:app=fx\x1b\\", app.program_status_reports.items);
     app.shell.render_requests.animation_next_deadline_ms = 11_000;
     try std.testing.expect(!RT.advanceSubagentWaitBlink(&app, &app.main_agent, 11_000));
+}
+
+test "program status writes only a turn's result once a restart lets the held turns go or fx exits" {
+    const alloc = std.testing.allocator;
+    const ExitFakeApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent,
+        shell: transcript_runtime.TranscriptRuntime = .{},
+        pacer: assistant_pacer.AssistantPacer = .{},
+        program_status: program_status.Reporter = .{},
+        program_status_reports: std.ArrayList(u8) = .empty,
+        should_exit: bool = false,
+        releasing: bool = false,
+
+        fn writeProgramStatus(self: *@This(), report: []const u8) void {
+            self.program_status_reports.appendSlice(self.alloc, report) catch unreachable;
+        }
+
+        pub fn restartReleasing(self: *const @This()) bool {
+            return self.releasing;
+        }
+    };
+
+    var app: ExitFakeApp = .{
+        .alloc = alloc,
+        .main_agent = .{ .monitors = .{ .alloc = alloc } },
+    };
+    defer {
+        app.main_agent.monitors.deinit();
+        app.main_agent.approval_prompt.deinit(alloc);
+        app.shell.deinit(alloc);
+        app.pacer.deinit(alloc);
+        app.program_status_reports.deinit(alloc);
+    }
+    const RT = Runtime(ExitFakeApp);
+    const working = "\x1b]7501;state=working:app=fx\x1b\\";
+    const idle = "\x1b]7501;state=idle:app=fx\x1b\\";
+    const done = "\x1b]7501;state=done:app=fx\x1b\\";
+
+    app.program_status.noteTurnStarted();
+    RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_000);
+    try std.testing.expectEqualStrings(working, app.program_status_reports.items);
+    app.program_status_reports.clearRetainingCapacity();
+
+    // A held turn returns only to go on after the relaunch, with no result,
+    // so the record stays working and goes to the next fx as working.
+    app.releasing = true;
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_100);
+    try std.testing.expectEqualStrings("", app.program_status_reports.items);
+    try std.testing.expectEqual(@as(?program_status.Held, .working), app.program_status.heldRecord());
+
+    // A failed handoff cancels the restart, and the turn stopped in this fx.
+    app.releasing = false;
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_200);
+    try std.testing.expectEqualStrings(idle, app.program_status_reports.items);
+    app.program_status_reports.clearRetainingCapacity();
+
+    // A turn whose answer ends it as fx exits still reports its result.
+    app.program_status.noteTurnStarted();
+    RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_300);
+    app.program_status_reports.clearRetainingCapacity();
+    app.should_exit = true;
+    app.program_status.noteTurnFinished(.completed);
+    RT.reportProgramStatus(&app, &app.main_agent, false, .{}, 10_400);
+    try std.testing.expectEqualStrings(done, app.program_status_reports.items);
+    app.program_status_reports.clearRetainingCapacity();
+    RT.reportProgramStatus(&app, &app.main_agent, true, .{}, 10_500);
+    try std.testing.expectEqualStrings("", app.program_status_reports.items);
 }

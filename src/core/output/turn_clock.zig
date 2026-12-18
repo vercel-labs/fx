@@ -2,7 +2,9 @@
 //! stops while the turn waits, on an approval or a question or on a
 //! compaction, and when the wait ends it goes on from the time it showed when
 //! the wait began. A compaction shows a clock of its own that starts at zero,
-//! whatever started it. Nothing here reads a clock; callers pass the time in.
+//! whatever started it. A waiting prompt's clock runs from its Enter, and the
+//! turn of that prompt goes on from it. Nothing here reads a clock; callers
+//! pass the time in.
 //!
 //! `tests/tla/turn_clock/TurnClock.tla` models these rules, and
 //! `tests/tla/drivers/turn_clock/driver.ts` walks this file along the model.
@@ -67,6 +69,37 @@ pub fn seconds(marks: Marks, now_ms: i64) ?i64 {
 /// (`tests/tla/turn_clock/TurnClock.tla` CompactionCountsFromZero).
 pub fn compactionMarks(operation: compaction_activity.Operation) Marks {
     return .{ .started_ms = operation.started_at_ms };
+}
+
+/// A prompt's clock from its Enter until its turn begins. Setup work fx does
+/// on its own counts; only the person's sign-in holds it still, as an
+/// approval holds the turn clock. The turn of the same prompt goes on from it
+/// (`tests/tla/turn_clock/TurnRow.tla` ClockCountsFromEnter).
+pub const PromptClock = struct {
+    turn_id: u64,
+    marks: Marks,
+
+    pub fn start(turn_id: u64, now_ms: i64) PromptClock {
+        return .{ .turn_id = turn_id, .marks = .{ .started_ms = now_ms } };
+    }
+
+    /// The clock after the caller checked, at `now_ms`, whether the person
+    /// is signing in for the prompt.
+    pub fn synced(self: PromptClock, signing_in: bool, now_ms: i64) PromptClock {
+        return .{ .turn_id = self.turn_id, .marks = sync(self.marks, true, signing_in, now_ms) };
+    }
+};
+
+/// The turn clock's start mark when turn `turn_id` begins on screen at
+/// `now_ms`: the waiting prompt's own clock when that prompt is this turn, so
+/// the row goes on with no reset (`tests/tla/turn_clock/TurnRow.tla`
+/// ClockCountsFromEnter); `now_ms` for any other turn, which gets a clock of
+/// its own.
+pub fn turnStartMs(prompt: ?PromptClock, turn_id: u64, now_ms: i64) i64 {
+    const clock = prompt orelse return now_ms;
+    if (clock.turn_id != turn_id or clock.marks.started_ms <= 0) return now_ms;
+    const running = sync(clock.marks, true, false, now_ms);
+    return @min(running.started_ms, now_ms);
 }
 
 const testing = std.testing;
@@ -141,6 +174,38 @@ test "a wait starts only on a running turn" {
     try testing.expectEqual(@as(?i64, 0), seconds(marks, 9_000));
     marks = sync(marks, true, false, 9_000);
     try testing.expectEqual(@as(?i64, 1), seconds(marks, 10_000));
+}
+
+test "a prompt's turn goes on from its Enter, and any other turn gets a clock of its own" {
+    // Enter at 10 s; fx's own setup runs 4 s; the worker begins turn 7 at 14 s.
+    const prompt = PromptClock.start(7, 10_000);
+    try testing.expectEqual(@as(?i64, 4), seconds(prompt.marks, 14_000));
+    try testing.expectEqual(@as(i64, 10_000), turnStartMs(prompt, 7, 14_000));
+    try testing.expectEqual(@as(?i64, 4), seconds(.{ .started_ms = turnStartMs(prompt, 7, 14_000) }, 14_000));
+    // Another turn, such as a queued message, or no waiting prompt at all, starts at its begin.
+    try testing.expectEqual(@as(i64, 14_000), turnStartMs(prompt, 8, 14_000));
+    try testing.expectEqual(@as(i64, 14_000), turnStartMs(null, 7, 14_000));
+    try testing.expectEqual(@as(i64, 14_000), turnStartMs(.{ .turn_id = 7, .marks = .{} }, 7, 14_000));
+    // A wall clock that stepped back never puts the start after the begin.
+    try testing.expectEqual(@as(i64, 9_000), turnStartMs(prompt, 7, 9_000));
+}
+
+test "only the person's sign-in holds a prompt's clock still, and it goes on from where it stopped" {
+    var prompt = PromptClock.start(3, 1_000);
+    // fx's own work, such as a sign-in renewal or a hook check, counts.
+    prompt = prompt.synced(false, 3_000);
+    try testing.expectEqual(@as(?i64, 2), seconds(prompt.marks, 3_000));
+    // The person signs in for 10 s.
+    prompt = prompt.synced(true, 3_000);
+    prompt = prompt.synced(true, 9_000);
+    try testing.expectEqual(@as(?i64, 2), seconds(prompt.marks, 13_000));
+    prompt = prompt.synced(false, 13_000);
+    try testing.expectEqual(@as(?i64, 2), seconds(prompt.marks, 13_000));
+    try testing.expectEqual(@as(?i64, 3), seconds(prompt.marks, 14_000));
+    try testing.expectEqual(@as(u64, 3), prompt.turn_id);
+    // A turn that begins while the sign-in still holds the clock goes on from the time it showed.
+    const held = prompt.synced(true, 20_000);
+    try testing.expectEqual(@as(?i64, 9), seconds(.{ .started_ms = turnStartMs(held, 3, 25_000) }, 25_000));
 }
 
 test "the clock shows nothing before its start and never a negative time" {

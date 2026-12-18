@@ -1,0 +1,36 @@
+stateDiagram-v2
+  [*] --> Seed: run starts, seed job starts
+  Seed --> SeedAndNative: native tests start with the seed, designs A and B
+  Seed --> Training: seed done, native tests not started, current order
+  SeedAndNative --> Training: seed done, A waits for native tests, B starts shards in free slots
+  Training --> WaitingForNative: last shard done, native tests still running, design B
+  WaitingForNative --> Candidate: native tests pass, candidate starts
+  Training --> Candidate: last shard done, native tests passed, design A
+  Candidate --> Behavior: candidate built, both parts start
+  Behavior --> NativeTests: both parts pass, current order runs native tests now
+  NativeTests --> Measuring: native tests pass
+  Behavior --> Measuring: single host, both parts pass
+  Candidate --> SeparateHosts: independent hosts start groups and parts together
+  SeparateHosts --> Aggregated: all parts and groups pass, same build
+  Measuring --> Aggregated: both groups pass on one build and quiet hosts
+  Aggregated --> [*]: aggregate runs
+  Seed --> Stopped: a job fails or the run is cancelled
+  Measuring --> Stopped: a group under noise fails
+  Candidate --> BehaviorBeforeNative: current order, part starts while native tests are idle
+  Measuring --> MissingPart: aggregate counts part one only
+  Seed --> DroppedNative: native tests never run and aggregate does not need them
+  Measuring --> MixedBuild: candidate rebuilt after success, aggregate does not compare builds
+  Measuring --> NoisyCounted: group measured under noise counts as done
+  Measuring --> SharedHost: second group starts on a busy host
+  Measuring --> OffConfigured: group starts on a host outside the configured set
+  Stopped --> StartedAfterStop: a job starts while the run is stopped
+  Training --> TooManyJobs: more jobs run than there are workers
+  Behavior --> PartRerun: a finished part runs again
+  Stopped --> RetryAfterCancel: a failed job is retried after cancel
+  classDef violation fill:#ffe7e7,color:#600,stroke:#900
+  class BehaviorBeforeNative,MissingPart,DroppedNative,MixedBuild,NoisyCounted,SharedHost,OffConfigured,StartedAfterStop,TooManyJobs,PartRerun,RetryAfterCancel violation
+  %% Shortest current break, from TLC on current-early-start: seed runs, both training shards finish,
+  %% the candidate builds, then part p1 starts while native is still idle (NativeEarlyStart).
+  %% Each violation state is reached by the mutant config that names its rule in check.sh.
+  %% Events the chart leaves out: a valid retry of a failed job (only if no dependent started),
+  %% noise that clears, cancel during a running job, and the order of jobs inside one phase.

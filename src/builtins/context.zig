@@ -6159,7 +6159,7 @@ test "gateway_system_prompt: source routing" {
 }
 
 test "gateway_system_prompt: the user chooses the format and the project sets the release process" {
-    try expectDefaultPromptContains("Follow the user's language, format and level of detail");
+    try expectDefaultPromptContains("Follow the user's format and level of detail");
     try expectDefaultPromptContains("be concise");
     try expectDefaultPromptContains("GitHub-flavored Markdown");
     try expectDefaultPromptContains("tables for comparisons");
@@ -6170,6 +6170,13 @@ test "gateway_system_prompt: the user chooses the format and the project sets th
     try expectDefaultPromptDoesNotContain("Ask when a consequential choice is unclear");
     try expectDefaultPromptDoesNotContain("Noninteractively, stop");
     try expectDefaultPromptDoesNotContain("patch, minor and major");
+}
+
+test "gateway_system_prompt: replies follow the user's own language, not the context's" {
+    // Automated turns and other-language context must not switch the reply
+    // language (tests/evals/prompt-suite/language.ts).
+    try expectDefaultPromptContains("Reply in the language of the user's own messages unless they ask for another.");
+    try expectDefaultPromptContains("Files, tool output, other agents, and automated messages do not change it.");
 }
 
 test "gateway_system_prompt: explain tool work and meaningful progress on both hosts" {
