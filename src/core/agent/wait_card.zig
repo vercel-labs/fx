@@ -188,7 +188,7 @@ fn waitStatus(need: recovery.Status.Need, comptime text: []const u8) types.Route
 
 test "wait card: the reason stops at the separator, so the keys stay out of it" {
     var card: WaitCardPrompt = .{};
-    const status = waitStatus(.rejected, "The provider rejected this request \u{b7} press Esc");
+    const status = waitStatus(.rejected, "The provider rejected this request \u{b7} enter retry \u{b7} esc stop");
     try std.testing.expect(card.sync(7, status, "worker"));
     try std.testing.expectEqualStrings("The provider rejected this request", card.reasonText());
     try std.testing.expectEqualStrings("", card.detailText());

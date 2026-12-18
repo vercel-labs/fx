@@ -5194,7 +5194,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session!.sendText("Trigger restricted provider.");
       // The reason goes to the transcript; the status line says what to do.
       await session!.waitForText("! Your team has restricted access to this provider.", TIMEOUT);
-      await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+      await session!.waitForText("The provider rejected this request · enter retry · esc stop", TIMEOUT);
       await session!.sendKeys("Escape");
       await session!.waitForPane(
         (pane) => !pane.includes("The provider rejected this request"),
@@ -5531,7 +5531,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText("Send a request the provider rejects once.");
-      await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+      await session!.waitForText("The provider rejected this request · enter retry · esc stop", TIMEOUT);
       expect(queuedGateway.requests).toHaveLength(1);
       await session!.sendKeys("Enter");
       const scrollback = await waitForScrollback(

@@ -10581,7 +10581,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
           // Esc ends the wait. A resend of the refused request would answer
           // it instead, so the wait ends on whichever shows first.
           const ended = await session.waitForPane(
-            (pane) => pane.includes("WAIT_S7C_TASK_AGAIN") || (!pane.includes("rejected this request · press Esc") && pane.includes("Cancelled")),
+            (pane) => pane.includes("WAIT_S7C_TASK_AGAIN") || (!pane.includes("rejected this request · enter retry · esc stop") && pane.includes("Cancelled")),
             15_000,
           );
           const taskModels = () => context.requests

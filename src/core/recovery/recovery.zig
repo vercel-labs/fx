@@ -1100,7 +1100,12 @@ fn needStatus(need: Status.Need) Status {
             content_filter_name ++ " · press Esc and rephrase",
             "Blocked by content filter · Esc, then rephrase",
         ),
-        .rejected => needOf(need, "The provider rejected this request · press Esc", ""),
+        // Enter is a plain continue here and sends the request again.
+        .rejected => needOf(
+            need,
+            "The provider rejected this request · enter retry · esc stop",
+            "Request rejected · enter retry · esc stop",
+        ),
         .too_long => needOf(
             need,
             "Still too long after compacting · press Esc and shorten your message",
@@ -1968,6 +1973,16 @@ test "a model pick during a sign-in wait's resend outlasts a continue given with
         _ = step(&state, answers[1], 181_600);
         try testing.expect(fail(&state, .rejected, 182_000).send != null);
     }
+}
+
+test "a rejected request's line names the keys that answer it" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    const asked = fail(&state, .rejected, 1_000);
+    try testing.expectEqualStrings("The provider rejected this request · enter retry · esc stop", asked.status.?.text.slice());
+    // Enter is a plain continue, and it sends the request again.
+    try testing.expect(Status.Need.rejected.takesContinue());
+    try testing.expect(step(&state, .user_continue, 2_000).send != null);
 }
 
 test "a plain continue answers every wait but a daily limit's" {
