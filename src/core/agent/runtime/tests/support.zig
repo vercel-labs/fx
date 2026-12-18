@@ -808,6 +808,9 @@ pub const FakeAgentRuntimeDeps = struct {
     missing_model_selected: ?[]const u8 = null,
     missing_model_selected_gen: u64 = 0,
     missing_model_force_stale_gen: bool = false,
+    /// The effort and speed each missing-model pick carries; null keeps the
+    /// request's own.
+    missing_model_settings: ?runtime_deps.PickedSettings = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
     /// With `cancel_on_need_user`: only a wait whose status names this many
@@ -1681,7 +1684,7 @@ pub const FakeAgentRuntimeDeps = struct {
         self.missing_model_selected = null;
         self.missing_model_selected_gen = 0;
         if (gen != expected_generation) return null;
-        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
+        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model), .settings = self.missing_model_settings };
     }
 
     fn askOutOfCredits(raw: *anyopaque) !runtime_deps.OutOfCreditsChoice {
