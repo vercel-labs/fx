@@ -879,6 +879,35 @@ test "a user cancel overrides a libfx steer's interrupt and keeps queued inputs 
     try runtime.enqueueInput(alloc, "next", "in_3");
 }
 
+test "after the user's cancel a hand-off is no longer pending, and what the user sends next never joins the stopped turn" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    runtime.open(alloc);
+    _ = runtime.notePhase(1, .reply, &cancel_flag);
+
+    // An image asks the turn to end so that it can run next.
+    try std.testing.expect(runtime.requestHandoff(&cancel_flag));
+    try std.testing.expect(runtime.handoffPending());
+    // Esc: the turn ends as the user's cancel, not as a hand-off.
+    runtime.cancelForUser(&cancel_flag);
+    try std.testing.expect(!runtime.handoffPending());
+    try std.testing.expectEqual(@as(?Runtime.Interrupt, null), runtime.takeInterrupt(&cancel_flag));
+    // What the user types after Esc cannot join the stopped turn.
+    try std.testing.expectError(error.SteeringNotActive, runtime.enqueueInput(alloc, "after esc", "in_1"));
+    try std.testing.expect(!runtime.requestHandoff(&cancel_flag));
+    const drained = try runtime.takeAll(alloc, alloc, false);
+    defer freeDrained(alloc, drained);
+    try std.testing.expectEqual(@as(usize, 0), drained.texts.len);
+
+    // The next turn takes steering again.
+    const finished = try runtime.finishTurn(alloc, alloc, "test");
+    defer finished.deinit(alloc);
+    runtime.open(alloc);
+    try runtime.enqueueInput(alloc, "next", "in_2");
+}
+
 test "a libfx handoff ends a streaming reply at once and a tool step at its boundary" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};

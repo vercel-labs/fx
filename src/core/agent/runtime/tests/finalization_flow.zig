@@ -3220,7 +3220,7 @@ test "an empty reply with no mail in the hand-off, or no hand-off, nudges with n
     }
 }
 
-test "a second empty reply waits for nothing, because the nudge's check closed the turn to mail" {
+test "a second empty reply waits for no mail, because it ends the turn as failed" {
     const alloc = std.testing.allocator;
     var gateway = FakeGateway.init(alloc, &.{ .{ .finish_reason = .other }, .{ .finish_reason = .other } });
     defer gateway.deinit();
@@ -3233,6 +3233,27 @@ test "a second empty reply waits for nothing, because the nudge's check closed t
     // Only the first empty reply asked the hand-off; the second ended the turn.
     try std.testing.expectEqual(@as(usize, 1), deps.handoff_wait_calls);
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+}
+
+test "mail that comes after an empty reply's check joins the request that carries the nudge" {
+    // `tests/tla/subagent/MainMail.tla` PromptBoundary: the check used to
+    // close the turn to mail and then send the nudge in the same turn, so mail
+    // that came next waited for a later turn, and every message sent after it
+    // waited behind it for the rest of this one.
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{ .{ .finish_reason = .other }, .{ .content = "Done" } });
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    // The first step's start, then the empty reply's check; the report comes right after the check.
+    deps.worker_steer = .{ .text = "CHILD_REPORT", .at = .{ .after_take = 2 }, .mail = true };
+
+    try runTurnOnWorker(alloc, &gateway, &deps);
+
+    try std.testing.expect(deps.worker_steer.?.admitted);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ empty_reply_nudge_text, "CHILD_REPORT" });
+    try std.testing.expectEqual(@as(?bool, false), deps.steering_closed_at_admit[1]);
 }
 
 test "common Stop does not run for silent-tool auto-continuation" {

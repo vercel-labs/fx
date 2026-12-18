@@ -170,8 +170,21 @@
 #
 #   nudge-blind          an empty reply's check ignores the hand-off        NoNudgeWithMail
 #   unbounded-wait       the worker waits for the hand-off with no bound    WaitBounded
-#   wait-behind          the worker keeps waiting for mail that older work    NoPointlessWait
-#                        keeps out of the turn
+#   wait-behind          the worker keeps waiting for mail that a message     NoPointlessWait
+#                        ahead keeps out of the turn
+#
+# main-mail-prompts.cfg and main-mail-prompts-handoff.cfg add the user's text
+# and image prompts: each boundary takes the joining messages at the head of
+# the queue, and an image sent during the turn ends it so that it runs next.
+# Both must pass. Three planted defects are fx before that, one for each of
+# its faults:
+#
+#   older-mail-gate      a turn takes nothing while a message stamped for a     PromptBoundary
+#                        later turn waits
+#   close-then-nudge     an empty reply's check closes the turn, then the       PromptBoundary
+#                        nudge goes on in it
+#   handoff-stale        an image names itself next as it comes, and its        HandOffNext
+#                        boundary takes none of the mail ahead of it
 #
 # The WaitNudge configs:
 #
@@ -363,6 +376,11 @@ MainMail main-mail-mutation-unbounded-wait WaitBounded
 MainMail main-mail-mutation-wait-behind NoPointlessWait
 MainMail main-mail-hangup -
 MainMail main-mail-mutation-hangup-next-turn NoTurnAfterHangUp
+MainMail main-mail-prompts -
+MainMail main-mail-prompts-handoff -
+MainMail main-mail-mutation-older-mail-gate PromptBoundary
+MainMail main-mail-mutation-close-then-nudge PromptBoundary
+MainMail main-mail-mutation-handoff-stale HandOffNext
 QuietRelay quiet-relay -
 QuietRelay quiet-relay-deep -
 QuietRelay quiet-relay-mutation-relay-late-notice OnePerSpell

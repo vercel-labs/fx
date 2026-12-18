@@ -338,8 +338,8 @@ pub const State = struct {
     }
 
     /// Adds the held prompts to the worker's steering snapshot, after its own messages and in the order they
-    /// will go. They wait for the prompt in front of them, so they show as waiting `┋` rows, as steering that
-    /// waits for a tool does.
+    /// will go. They wait for the prompt in front of them, so they show as queued `┋` rows, as every message
+    /// does until a turn takes it.
     pub fn addHeldToSteering(
         self: *const State,
         alloc: std.mem.Allocator,
@@ -360,7 +360,6 @@ pub const State = struct {
         @memcpy(messages[0..first_held], snapshot.messages);
         if (first_held > 0) alloc.free(snapshot.messages);
         snapshot.messages = messages;
-        snapshot.waits_for_boundary = true;
     }
 };
 
@@ -440,7 +439,7 @@ test "a prompt that waits for a sign-in or a hook check publishes no wait, since
     try std.testing.expectEqual(@as(?Wait, null), state.wait());
 }
 
-test "held prompts show after the worker's steering, as waiting rows" {
+test "held prompts show after the worker's steering, in the order they will go" {
     const alloc = std.testing.allocator;
     var state: State = .{};
     defer state.freeHeld(alloc);
@@ -453,7 +452,6 @@ test "held prompts show after the worker's steering, as waiting rows" {
     snapshot.messages[0] = try alloc.dupe(u8, "from the worker");
     try state.addHeldToSteering(alloc, &snapshot);
 
-    try std.testing.expect(snapshot.waits_for_boundary);
     try std.testing.expectEqual(@as(usize, 3), snapshot.messages.len);
     try std.testing.expectEqualStrings("from the worker", snapshot.messages[0]);
     try std.testing.expectEqualStrings("second", snapshot.messages[1]);

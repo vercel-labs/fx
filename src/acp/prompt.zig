@@ -5872,7 +5872,7 @@ fn runReportTurns(
         job.turn_id = 0;
         job.prompt = next.prompt;
         job.author = next.author;
-        job.delivery = .continuation;
+        job.continues_work = true;
         job.images = &.{};
         job.authorized_image_catalog = image_catalog;
         // The first turn's attachments have delivered their folders' rules.
