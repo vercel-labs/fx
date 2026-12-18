@@ -2416,7 +2416,7 @@ pub fn Runtime(comptime App: type) type {
         fn snapshotOriginMonitors(app: *App, owner: AgentsMenu.MonitorOwner) Allocator.Error![]monitor.menu.Row {
             if (comptime !monitor.supported or !@hasField(AppAgent, "monitors")) return &.{};
             const agent = monitorOwnerAgent(app, owner) orelse return &.{};
-            return agent.monitors.snapshotPickerRows(app.alloc);
+            return agent.monitors.snapshotMenuRows(app.alloc, null, null);
         }
 
         fn findMonitorIndex(rows: []const monitor.menu.Row, id: []const u8) ?usize {
@@ -2476,7 +2476,7 @@ pub fn Runtime(comptime App: type) type {
             const menu = &app.instances.agents_menu;
             try filteredAgentList(app, &out.agents);
             out.monitors = try snapshotOriginMonitors(app, menu.monitor_owner);
-            out.filtered_count = monitor.menu.filterTabRows(out.monitors, .active, searchText(app), &out.filtered_buf).len;
+            out.filtered_count = monitor.menu.filterRows(out.monitors, searchText(app), &out.filtered_buf).len;
             out.selection_status = try resolveCombinedSelection(app, out.agents.items, out.filteredMonitors());
         }
 

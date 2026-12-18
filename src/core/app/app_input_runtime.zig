@@ -4961,8 +4961,7 @@ pub fn Runtime(comptime App: type) type {
                 .usage => try cycleUsageMenuPeriod(app, delta),
                 .skills => cycleSkillsMenuSource(app, delta),
                 .sessions => try toggleSessionPickerScopeIfActive(app, agent),
-                .effort, .mcp => return .ignored,
-                .monitors => return if (app_monitor_runtime.Runtime(App).cycleMenuTab(app, delta)) .changed else .ignored,
+                .effort, .mcp, .monitors => return .ignored,
             };
             return if (changed) .changed else .passed;
         }

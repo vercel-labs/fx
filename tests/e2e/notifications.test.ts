@@ -1049,6 +1049,9 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
       await session.kill();
 
+      // A reopen restarts saved monitors; this test covers only the monitor
+      // the resumed turn starts, so the crashed one's record goes.
+      rmSync(join(fixture.home, ".fx", "monitors"), { recursive: true, force: true });
       resumed = true;
       writeFileSync(stderrPath, "");
       session = await TmuxSession.create({

@@ -1462,17 +1462,6 @@ const App = struct {
         return monitor_mod.supported and AgentsAppRuntime.runMonitorsActive(self);
     }
 
-    /// Evaluates active monitor streams for idle automatic upgrade readiness
-    /// via exact noninteractive readmission without blocking the UI loop (R2.1).
-    pub fn monitorUpgradeCandidates(
-        self: *App,
-        agent: *agents.Agent,
-        alloc: Allocator,
-    ) Allocator.Error!monitor_mod.UpgradeCandidateSnapshot {
-        if (comptime !monitor_mod.supported) return .{};
-        return MonitorAppRuntime.upgradeCandidates(self, agent, alloc);
-    }
-
     /// Logs the queued work fx drops as it exits for an upgrade's restart.
     pub fn logHeldWorkForRestart(self: *App) void {
         AgentsAppRuntime.logHeldWork(self);
@@ -26876,7 +26865,7 @@ test "monitor activity: per-run routing for child view, multi-instance isolation
     try std.testing.expectEqual(app_agents_runtime.Busiest.idle, App.AgentsAppRuntime.busiest(&app));
 }
 
-test "monitor readmission native App compiles and enforces mode, session state, rules, and unrefreshed hooks" {
+test "monitor readmission native App restarts in every mode without a rule and holds for deny rules and hooks" {
     const session_permission_state = @import("core/permissions/session_permission_state.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -26925,8 +26914,8 @@ test "monitor readmission native App compiles and enforces mode, session state, 
     try std.testing.expect(missing_hooks.execution_authority == null);
     app.user_hooks = try hooks_host.Runtime.init(alloc, .{ .enabled = false, .home = home, .workspace_root = home });
 
-    // 2. Transient instance grants do not authorize readmission; auto mode fails closed without a covering rule.
-    const grant_tool = try tool_admission.sessionGrantToolNameForCall(app.toolRegistry(&app.main_agent), arena, sched_5m);
+    // 2. With no rule, ask and auto mode restart the saved monitor: the
+    // approval its start got covers it (R4.2). No prompt, no review.
     const key_input: tool_admission.Input = .{
         .workspace_root = app.workspace_root,
         .tool_registry = app.toolRegistry(&app.main_agent),
@@ -26936,23 +26925,17 @@ test "monitor readmission native App compiles and enforces mode, session state, 
         .advertised_dynamic_tool_names = &.{},
         .mcp_runtime = .{},
     };
-    const grant_target = try tool_admission.permissionTargetForCall(key_input, arena, sched_5m);
-    try permissions.allowToolForSession(alloc, &app.main_agent.session_grants, grant_tool, grant_target, 0);
-
-    app.main_agent.permission_mode = .ask;
-    const ask_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, sched_5m, null);
-    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, ask_out.decision);
-    try std.testing.expect(ask_out.execution_authority == null);
-
-    app.main_agent.permission_mode = .auto;
-    for ([_]types.ToolCall{ sched_5m, benign_stream }) |call| {
-        const auto_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, call, null);
-        try std.testing.expectEqual(types.ToolPermissionDecision.deny, auto_out.decision);
-        try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, auto_out.denial_reason.?);
-        try std.testing.expect(auto_out.execution_authority == null);
+    for ([_]PermissionMode{ .ask, .auto }) |mode| {
+        app.main_agent.permission_mode = mode;
+        for ([_]types.ToolCall{ sched_5m, sched_10m, benign_stream }) |call| {
+            const out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, call, .{ .placement = .local });
+            try std.testing.expectEqual(types.ToolPermissionDecision.once, out.decision);
+            try std.testing.expectEqual(command_admission.ShellAuthorizationSource.monitor_start, out.execution_authority.?.run_command.shell_allowed.source);
+            try std.testing.expect(out.auto_review_failure == null);
+        }
     }
 
-    // 3. Exact remembered session allow authorizes exact schedule; changed cadence holds; configured deny beats it.
+    // 3. A remembered session allow still names its source; a configured deny holds.
     app.main_agent.permission_mode = .ask;
     const exact_key = try tool_admission.permissionStateKeyForCall(key_input, arena, sched_5m);
     var empty_state: session_permission_state.State = .{};
@@ -26973,9 +26956,10 @@ test "monitor readmission native App compiles and enforces mode, session state, 
     try std.testing.expectEqualStrings(home, exact_out.execution_authority.?.run_command.shell_allowed.fingerprint.resolved_cwd);
     try std.testing.expectEqualStrings("5m", exact_out.execution_authority.?.run_command.shell_allowed.fingerprint.monitor_every.?);
 
-    const changed_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, sched_10m, .{ .placement = .local });
-    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, changed_out.decision);
-    try std.testing.expect(changed_out.execution_authority == null);
+    // A changed placement holds.
+    const moved_out = try app_agent_runtime.Runtime(App).monitorStartReadmissionOutcome(&app, &app.main_agent, arena, sched_5m, .{ .placement = .isolated });
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, moved_out.decision);
+    try std.testing.expect(moved_out.execution_authority == null);
 
     const deny_rules = try alloc.alloc(types.PermissionRule, 1);
     deny_rules[0] = .{

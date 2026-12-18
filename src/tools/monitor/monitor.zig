@@ -99,7 +99,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
                     return .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"every\" must be a whole number and s, m, h, or d between 30s and 30d, such as 5m or 1d.") };
             }
             if (has_command and command.len > monitor.saved.max_command_bytes)
-                // A restart note holds the whole command, so a longer one belongs in a script.
+                // The saved record holds the whole command, so a longer one belongs in a script.
                 return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor command is longer than {d} bytes: put it in a script and run that", .{monitor.saved.max_command_bytes}) };
             if (has_prompt and prompt.len > monitor.schedule.max_prompt_bytes)
                 return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor field \"prompt\" is longer than {d} bytes.", .{monitor.schedule.max_prompt_bytes}) };
