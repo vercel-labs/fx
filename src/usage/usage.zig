@@ -1,8 +1,9 @@
 //! `/usage`: the module's front door. fx hands in a `Host` (HTTP, clock,
 //! home directory) and a `Credential` for the provider in use; the TUI and
 //! CLI call the `Dashboard` and render its `Snapshot`. AI Gateway sign-ins
-//! read usage reports; a ChatGPT plan through Codex reads its limits, and a
-//! Grok plan its allowance and credits. All usage logic lives here.
+//! read usage reports and the team's Token Pass; a ChatGPT plan through Codex
+//! reads its limits, and a Grok plan its allowance and credits. All usage
+//! logic lives here.
 //!
 //! `Accounts` reads every connected account at once, without switching
 //! providers: one `Dashboard` for each built-in provider fx is signed in to,
@@ -26,6 +27,12 @@
 //! switch, a sign-out, or a close is cached for its own sign-in and never
 //! shown for another. `tests/tla/usage/ConnectedAccounts.tla` models these
 //! rules, and `tests/tla/usage/LeanUsage.tla` the floor, timer and days.
+//!
+//! An AI Gateway fetch first asks for the team's Token Pass
+//! (`/coding-agent/v1/credits`), so a refused report, as a Hobby team gets,
+//! cannot stop it, and its failure keeps the rest of the fetch. The answer
+//! stays in memory only, for the sign-in that asked, until a newer one
+//! replaces it (`tests/tla/usage/TokenPassUsage.tla`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -36,6 +43,7 @@ pub const view = @import("view.zig");
 pub const codex = @import("codex.zig");
 pub const grok = @import("grok.zig");
 pub const google = @import("google.zig");
+pub const token_pass = @import("token_pass.zig");
 const accounts = @import("accounts.zig");
 const secret = @import("../core/auth/secret.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -192,6 +200,9 @@ pub const Snapshot = struct {
     /// For `.google`: the Google AI Ultra plan's monthly allowance, when fetched.
     google_usage: ?google.Usage = null,
     google_at_ms: ?i64 = null,
+    /// For an AI Gateway sign-in: the last Token Pass answer, once AI Gateway
+    /// answered for this sign-in in this process.
+    token_pass: ?TokenPassShown = null,
 
     pub fn of(self: *const Snapshot, period: Period) *const View {
         return &self.views[@backingInt(period)];
@@ -278,6 +289,14 @@ pub const Snapshot = struct {
     }
 };
 
+/// What AI Gateway last said about the team's Token Pass.
+pub const TokenPassShown = struct {
+    /// When the fetch that asked started.
+    at_ms: i64,
+    /// Null when the team has no Token Pass.
+    usage: ?token_pass.Usage,
+};
+
 const Session = struct {
     identity: cache.Identity,
     scope: Scope,
@@ -310,6 +329,8 @@ pub const Dashboard = struct {
     /// In-memory partial result for the fetch in flight (or retained after a
     /// later request fails); never written to the shared cache file.
     partial: ?Partial = null,
+    /// The last Token Pass answer for this sign-in, in memory only.
+    token_pass: ?HeldTokenPass = null,
     failure: ?Failure = null,
     /// Bumps on every change the UI should redraw for. `usize` keeps it
     /// atomic on wasm32; readers only compare it, so wrapping is harmless.
@@ -346,6 +367,7 @@ pub const Dashboard = struct {
         self.session = null;
         if (self.partial) |*p| p.owned.deinit();
         self.partial = null;
+        self.dropTokenPassLocked();
         if (self.entry) |*e| e.deinit();
         self.entry = null;
         self.is_open = false;
@@ -506,6 +528,10 @@ pub const Dashboard = struct {
         const grok_usage: ?grok.Usage = if (grok_entry) |g| try g.value.clone(arena.allocator()) else null;
         const google_entry: ?cache.Google = if (entry) |e| e.google else null;
         const google_usage: ?google.Usage = if (google_entry) |g| try g.value.clone(arena.allocator()) else null;
+        const token_pass_shown: ?TokenPassShown = if (self.token_pass) |held| .{
+            .at_ms = held.at_ms,
+            .usage = if (held.owned.usage) |u| try u.clone(arena.allocator()) else null,
+        } else null;
         const scope: ?Scope = if (self.session) |s|
             s.scope
         else if (self.unavailable) |u| switch (u) {
@@ -525,6 +551,7 @@ pub const Dashboard = struct {
             .grok_at_ms = if (grok_entry) |g| g.at_ms else null,
             .google_usage = google_usage,
             .google_at_ms = if (google_entry) |g| g.at_ms else null,
+            .token_pass = token_pass_shown,
         };
     }
 
@@ -664,6 +691,7 @@ pub const Dashboard = struct {
         // Another identity's numbers never stay on screen (ShowsOwnIdentity).
         if (self.partial) |*p| p.owned.deinit();
         self.partial = null;
+        self.dropTokenPassLocked();
         if (self.entry) |*e| e.deinit();
         self.entry = null;
         self.reloadEntryLocked();
@@ -681,9 +709,15 @@ pub const Dashboard = struct {
         self.session = null;
         if (self.partial) |*p| p.owned.deinit();
         self.partial = null;
+        self.dropTokenPassLocked();
         if (self.entry) |*e| e.deinit();
         self.entry = null;
         self.unavailable = reason;
+    }
+
+    fn dropTokenPassLocked(self: *Dashboard) void {
+        if (self.token_pass) |*held| held.owned.deinit();
+        self.token_pass = null;
     }
 
     /// Re-reads this sign-in's entry from the shared cache, which other fx
@@ -861,6 +895,22 @@ pub const Dashboard = struct {
         self.bump();
     }
 
+    /// Keeps a Token Pass answer for the sign-in that asked, unless the one
+    /// held came from a later fetch (`tests/tla/usage/TokenPassUsage.tla`
+    /// StampOwnIdentity, KeepLastAnswer). Takes `owned`.
+    fn publishTokenPass(self: *Dashboard, job: *const Job, owned: token_pass.Owned) void {
+        var answer = owned;
+        self.mutex.lockUncancelable(self.io());
+        defer self.mutex.unlock(self.io());
+        const current = if (self.session) |s| std.mem.eql(u8, &s.identity, &job.identity) else false;
+        const newer = if (self.token_pass) |held| held.at_ms <= job.started_ms else true;
+        if (!current or !newer) return answer.deinit();
+        self.dropTokenPassLocked();
+        self.token_pass = .{ .identity = job.identity, .at_ms = job.started_ms, .owned = answer };
+        self.adoptRenewedBearerLocked(job);
+        self.bump();
+    }
+
     /// Later fetches send the token a refused fetch renewed to, unless the
     /// session took a fresher one from fx while the fetch ran.
     fn adoptRenewedBearerLocked(self: *Dashboard, job: *const Job) void {
@@ -877,6 +927,13 @@ const Partial = struct {
     identity: cache.Identity,
     owned: cache.Owned,
     available: view.Availability,
+};
+
+const HeldTokenPass = struct {
+    identity: cache.Identity,
+    /// When the fetch that asked started.
+    at_ms: i64,
+    owned: token_pass.Owned,
 };
 
 const Outcome = union(enum) {
@@ -1031,6 +1088,10 @@ fn collect(run: *Run) error{Stop}!cache.Entry {
     if (job.scope == .codex) return .{ .codex = .{ .at_ms = job.started_ms, .value = try fetchCodex(run) } };
     if (job.scope == .grok) return .{ .grok = .{ .at_ms = job.started_ms, .value = try fetchGrok(run) } };
     if (job.scope == .google) return .{ .google = .{ .at_ms = job.started_ms, .value = try fetchGoogle(run) } };
+    // The Token Pass is extra, and comes first so that a refused report (a
+    // Hobby team) cannot stop it: a failure here keeps the rest of the fetch
+    // (`tests/tla/usage/TokenPassUsage.tla` CreditsSurviveReportRefusal).
+    if (fetchTokenPass(run)) |answer| run.dashboard.publishTokenPass(job, answer) else |_| try run.keepGoingUnlessCancelled();
     var fetched: cache.Entry = .{
         .today = .{ .day = job.plan.day, .at_ms = job.started_ms, .models = try fetchRows(run, job.plan.todayRange()) },
     };
@@ -1205,6 +1266,19 @@ fn fetchGoogle(run: *Run) error{Stop}!google.Usage {
     return owned.usage;
 }
 
+/// The team's Token Pass from AI Gateway's credits reply. The caller owns
+/// the result.
+fn fetchTokenPass(run: *Run) error{Stop}!token_pass.Owned {
+    const job = run.job;
+    const gpa = run.dashboard.gpa;
+    var path_buf: [256]u8 = undefined;
+    // The endpoint reads an fx login's team from `teamId`, not the header.
+    const path = token_pass.creditsPath(&path_buf, if (job.scope == .member) job.team else null) catch return run.fail(.{ .failed = .bad_response });
+    const body = try get(run, .{ .service = .gateway, .path = path, .bearer = job.bearer, .team = null });
+    defer secret.zeroAndFree(gpa, body);
+    return token_pass.parse(gpa, body) catch run.fail(.{ .failed = .bad_response });
+}
+
 fn fetchBudget(run: *Run) error{Stop}!?report.Budget {
     const job = run.job;
     const team = job.team orelse return null;
@@ -1283,7 +1357,7 @@ test "a 200 usage answer that quotes the key is wiped before it is freed, by eve
     job.rejected = null;
     job.plan = .{ .day = 20737, .finished = false, .budget = true };
     job.started_ms = 20737 * std.time.ms_per_day;
-    const Fetch = enum { rows, codex, breakdown, profile, grok, grok_settings, google, budget };
+    const Fetch = enum { rows, codex, breakdown, profile, grok, grok_settings, google, budget, token_pass };
     for (std.enums.values(Fetch)) |part| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = canary };
         var dashboard = Dashboard.init(scan.allocator(), .{ .fetch_fn = Quoting.fetch, .now_fn = Quoting.now, .io_fn = Quoting.io, .home = "" });
@@ -1298,6 +1372,7 @@ test "a 200 usage answer that quotes the key is wiped before it is freed, by eve
             .grok_settings => if (fetchGrokSettings(&run)) |_| false else |_| true,
             .google => if (fetchGoogle(&run)) |_| false else |_| true,
             .budget => if (fetchBudget(&run)) |_| false else |_| true,
+            .token_pass => if (fetchTokenPass(&run)) |_| false else |_| true,
         };
         try testing.expect(stopped and run.stop == .failed and run.stop.failed == .bad_response);
         try scan.expectWiped();
@@ -1428,6 +1503,7 @@ test {
     _ = view;
     _ = grok;
     _ = google;
+    _ = token_pass;
 }
 
 // ---------------------------------------------------------------------------
@@ -1484,6 +1560,13 @@ const FakeGateway = struct {
     gateway_body_fn: ?*const fn ([]const u8) []const u8 = null,
     /// Optional override for Google allowance response bodies in tests.
     google_body_override: ?[]const u8 = null,
+    /// The Token Pass credits requests, counted apart from `count` and
+    /// `paths`, which hold every other request.
+    credits_count: usize = 0,
+    credits_path: [160]u8 = undefined,
+    credits_path_len: usize = 0,
+    credits_status: u16 = 200,
+    credits_body: []const u8 = "{\"balance\":\"0\",\"token_pass\":null}",
 
     const today_body = "{\"results\":[{\"model\":\"anthropic/claude-opus-5.5\",\"request_count\":10,\"input_tokens\":5,\"total_cost\":2.5}]}";
     const window_body = "{\"results\":[{\"model\":\"anthropic/claude-opus-5.5\",\"request_count\":90,\"total_cost\":40},{\"model\":\"openai/gpt-5.6-luna\",\"request_count\":7,\"total_cost\":0.5}]}";
@@ -1545,6 +1628,7 @@ const FakeGateway = struct {
             self.reentries += 1;
         }
         while (self.held.load(.acquire)) std.atomic.spinLoopHint();
+        if (std.mem.startsWith(u8, request.path, token_pass.credits_path)) return self.credits(alloc, request);
         if (self.slow_match) |needle| if (std.mem.find(u8, request.path, needle) != null) {
             self.slow_entered.store(true, .release);
             while (!self.slow_release.load(.acquire)) std.atomic.spinLoopHint();
@@ -1590,6 +1674,23 @@ const FakeGateway = struct {
 
     fn path(self: *FakeGateway, i: usize) []const u8 {
         return self.paths[i][0..self.path_lens[i]];
+    }
+
+    fn credits(self: *FakeGateway, alloc: Allocator, request: Request) FetchError!Response {
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        if (self.fail_with) |err| return err;
+        std.debug.assert(request.service == .gateway and request.team == null);
+        self.credits_count += 1;
+        @memcpy(self.credits_path[0..request.path.len], request.path);
+        self.credits_path_len = request.path.len;
+        if (self.refused_bearer) |refused| if (std.mem.eql(u8, request.bearer, refused))
+            return .{ .status = 401, .body = try alloc.dupe(u8, "{}") };
+        return .{ .status = self.credits_status, .body = try alloc.dupe(u8, self.credits_body) };
+    }
+
+    fn lastCreditsPath(self: *FakeGateway) []const u8 {
+        return self.credits_path[0..self.credits_path_len];
     }
 };
 
@@ -1886,10 +1987,12 @@ test "without a worker thread, tick runs the fetch open started, outside the loc
     }
 
     dashboard.tick();
-    // Today and the finished week and month, each redrawing and ticking the
-    // dashboard while it waited, without starting another fetch.
+    // The Token Pass, then today and the finished week and month, each
+    // redrawing and ticking the dashboard while it waited, without starting
+    // another fetch.
+    try testing.expectEqual(@as(usize, 1), gateway.credits_count);
     try testing.expectEqual(@as(usize, 3), gateway.count);
-    try testing.expectEqual(@as(usize, 3), gateway.reentries);
+    try testing.expectEqual(@as(usize, 4), gateway.reentries);
     var snap = try dashboard.snapshot(testing.allocator);
     defer snap.deinit();
     try testing.expect(snap.status == .ready);
@@ -3646,4 +3749,264 @@ test "2236_U1: view.buildParts drops future-day finished entry when unwritable c
     for (snap.of(.month).models) |row| {
         try testing.expect(!std.mem.eql(u8, row.model, "provider/month-cached"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Token Pass tests (`tests/tla/usage/TokenPassUsage.tla`)
+
+const base_pass_body = "{\"balance\":\"0\",\"token_pass\":{\"granted\":\"5\",\"remaining\":\"3.75\",\"resets_at\":\"2026-11-01T00:00:00.000Z\"," ++
+    "\"window\":{\"limit\":\"1\",\"used\":\"0.25\",\"started_at\":\"2026-10-11T01:00:00.000Z\",\"resets_at\":\"2026-10-11T06:00:00.000Z\"}}}";
+
+test "token pass usage: an AI Gateway fetch asks for the team's Token Pass first and shows its window" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{ .credits_body = base_pass_body };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    // Nothing is asked before /usage opens (NoFetchBeforeOpen).
+    try testing.expectEqual(@as(usize, 0), gateway.credits_count);
+    dashboard.open(member);
+    dashboard.waitForFetch();
+    try testing.expectEqual(@as(usize, 1), gateway.credits_count);
+    // An fx login names its team in the query, which the endpoint reads.
+    try testing.expectEqualStrings("/coding-agent/v1/credits?teamId=team_1", gateway.lastCreditsPath());
+    // The report and budget requests are as before.
+    try testing.expectEqual(@as(usize, 4), gateway.count);
+
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.status == .ready);
+    const shown = snap.token_pass.?;
+    try testing.expectEqual(gateway.now_ms, shown.at_ms);
+    const u = shown.usage.?;
+    try testing.expectEqualStrings("3.75", u.remaining.?);
+    try testing.expectEqual(@as(?u8, 25), u.window.?.usedPercent());
+    try testing.expect(u.showsWindow());
+
+    // An API key names its own team.
+    var key_gateway: FakeGateway = .{ .credits_body = base_pass_body };
+    var keyed = Dashboard.init(testing.allocator, key_gateway.host(home));
+    defer keyed.deinit();
+    keyed.open(api_key);
+    keyed.waitForFetch();
+    try testing.expectEqualStrings("/coding-agent/v1/credits", key_gateway.lastCreditsPath());
+}
+
+test "token pass usage: a team whose usage report is refused still sees its Token Pass" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    // AI Gateway's 403 for a team that cannot read usage reports.
+    var gateway: FakeGateway = .{ .credits_body = base_pass_body, .status = 403 };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expectEqual(Status{ .failed = .not_available }, snap.status);
+    try testing.expectEqualStrings("5", snap.token_pass.?.usage.?.granted.?);
+    // The refusal stopped the fetch at its first report request.
+    try testing.expectEqual(@as(usize, 1), gateway.count);
+}
+
+test "token pass usage: a failed Token Pass request keeps the report and the last answer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{};
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    // No answer yet, and the first request fails: the report still shows.
+    gateway.credits_status = 503;
+    dashboard.open(api_key);
+    dashboard.waitForFetch();
+    {
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.status == .ready);
+        try testing.expect(snap.token_pass == null);
+        try testing.expectApproxEqAbs(@as(f64, 2.5), snap.of(.today).totals.total_cost, 1e-9);
+    }
+
+    // An answer, then two failures of other kinds: the answer stays, with
+    // the time of the fetch that got it, and the report never fails for it.
+    gateway.credits_status = 200;
+    gateway.credits_body = base_pass_body;
+    try testing.expect(dashboard.refresh());
+    dashboard.waitForFetch();
+    const answered_at = gateway.now_ms;
+    for ([_]struct { status: u16, body: []const u8 }{
+        .{ .status = 500, .body = base_pass_body },
+        .{ .status = 200, .body = "<html>proxy</html>" },
+        .{ .status = 200, .body = "{\"token_pass\":\"active\"}" },
+    }) |case| {
+        gateway.now_ms += 5 * std.time.ms_per_min;
+        gateway.credits_status = case.status;
+        gateway.credits_body = case.body;
+        try testing.expect(dashboard.refresh());
+        dashboard.waitForFetch();
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.status == .ready);
+        try testing.expectEqual(answered_at, snap.token_pass.?.at_ms);
+        try testing.expectEqualStrings("3.75", snap.token_pass.?.usage.?.remaining.?);
+    }
+
+    // A team whose pass ended: the next answer says so.
+    gateway.credits_status = 200;
+    gateway.credits_body = "{\"token_pass\":null}";
+    try testing.expect(dashboard.refresh());
+    dashboard.waitForFetch();
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.token_pass.?.usage == null);
+}
+
+test "token pass usage: an answer never shows for another sign-in, and a sign-out drops it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{ .credits_body = base_pass_body };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    dashboard.open(member);
+    dashboard.waitForFetch();
+    {
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.token_pass != null);
+    }
+
+    // Another team's fetch is out when the sign-in changes back: its answer
+    // is not shown for the new sign-in (StampOwnIdentity).
+    const other_team: Credential = .{ .scope = .member, .bearer = "vca_token", .team = "team_2", .subject = "acct_1", .label = "team-two (fx login)" };
+    gateway.held.store(true, .release);
+    dashboard.open(other_team);
+    {
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.token_pass == null);
+    }
+    dashboard.open(member);
+    gateway.held.store(false, .release);
+    dashboard.waitForFetch();
+    {
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.token_pass == null);
+    }
+    try testing.expectEqualStrings("/coding-agent/v1/credits?teamId=team_2", gateway.lastCreditsPath());
+
+    // The owed fetch of this sign-in answers for it.
+    dashboard.tick();
+    dashboard.waitForFetch();
+    {
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.token_pass != null);
+    }
+    try testing.expectEqualStrings("/coding-agent/v1/credits?teamId=team_1", gateway.lastCreditsPath());
+
+    dashboard.forget();
+    var gone = try dashboard.snapshot(testing.allocator);
+    defer gone.deinit();
+    try testing.expect(gone.token_pass == null);
+}
+
+test "token pass usage: a cancel during the Token Pass request stops the fetch, which stores nothing" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{ .held_until_cancel = true };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    dashboard.open(api_key);
+    var stop = std.atomic.Value(bool).init(true);
+    dashboard.waitForFetchUnless(&stop);
+    try testing.expectEqual(@as(usize, 0), gateway.count);
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.token_pass == null);
+    try testing.expect(snap.status != .fetching);
+    try expectNothingStored(&tmp, &dashboard);
+}
+
+test "token pass usage: a login team that is not safe in a URL fails only the Token Pass part" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{ .credits_body = base_pass_body };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    dashboard.open(.{ .scope = .member, .bearer = "vca_token", .team = "team 1&x=y", .subject = "acct_1" });
+    dashboard.waitForFetch();
+    try testing.expectEqual(@as(usize, 0), gateway.credits_count);
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expect(snap.status == .ready);
+    try testing.expect(snap.token_pass == null);
+}
+
+test "token pass usage: a ChatGPT, Grok or Google plan never asks AI Gateway for Token Pass" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    for ([_]Credential{
+        .{ .scope = .codex, .bearer = "chatgpt_token", .team = null, .subject = "acct_9", .account_id = "acct_9" },
+        .{ .scope = .grok, .bearer = "grok_token", .team = null, .subject = "user_7", .account_id = "user_7" },
+        .{ .scope = .google, .bearer = "test", .team = null, .subject = "test" },
+    }) |plan| {
+        var gateway: FakeGateway = .{ .credits_body = base_pass_body };
+        var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+        defer dashboard.deinit();
+        dashboard.open(plan);
+        dashboard.waitForFetch();
+        try testing.expectEqual(@as(usize, 0), gateway.credits_count);
+        var snap = try dashboard.snapshot(testing.allocator);
+        defer snap.deinit();
+        try testing.expect(snap.token_pass == null);
+    }
+}
+
+test "token pass usage: an answer is kept in memory only, never in the usage cache file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{ .credits_body = base_pass_body };
+    var first = Dashboard.init(testing.allocator, gateway.host(home));
+    defer first.deinit();
+    first.open(api_key);
+    first.waitForFetch();
+
+    // A second process reads the shared cache at once, without the answer.
+    var other_gateway: FakeGateway = .{ .now_ms = gateway.now_ms + 1000, .held = .init(true) };
+    var other = Dashboard.init(testing.allocator, other_gateway.host(home));
+    defer other.deinit();
+    other.open(api_key);
+    {
+        var instant = try other.snapshot(testing.allocator);
+        defer instant.deinit();
+        try testing.expectApproxEqAbs(@as(f64, 2.5), instant.of(.today).totals.total_cost, 1e-9);
+        try testing.expect(instant.token_pass == null);
+    }
+    other_gateway.held.store(false, .release);
+    other.waitForFetch();
 }

@@ -9298,6 +9298,57 @@ test "a gateway reply naming another model shows no session notice" {
     try std.testing.expect(hooks.model_calls.items[0].served_model == null);
 }
 
+test "a reply AI Gateway credit paid for because the Token Pass is used up reaches the session notice path, naming the host's usage view" {
+    const alloc = std.testing.allocator;
+    const Case = struct { interactive: bool, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .interactive = false, .expected = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in fx usage." },
+        .{ .interactive = true, .expected = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in /usage." },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("interactive={}\n", .{case.interactive});
+        const reply = "First line of the answer.\nCredit answer ends here";
+        var gateway = FakeGateway.init(alloc, &.{.{ .content = reply, .chunks = &.{ "First line of the answer.\n", "Credit answer ends here" }, .token_pass_used_up = true }});
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_interactive_notices = case.interactive;
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
+        try std.testing.expectEqualStrings(case.expected, hooks.session_notices.items[0]);
+        try std.testing.expectEqualStrings("", hooks.session_notice_topics.items[0]);
+        // The notice is the host's to show once; it never joins the reply's text.
+        for (hooks.texts.items) |text| try std.testing.expect(std.mem.find(u8, text, "Token Pass is used up") == null);
+        try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
+        // It is about the reply, so it follows the reply's last text.
+        var notice_index: ?usize = null;
+        var last_text_index: ?usize = null;
+        for (hooks.log.items, 0..) |entry, index| {
+            if (std.mem.startsWith(u8, entry, "session_notice:")) notice_index = index;
+            if (std.mem.startsWith(u8, entry, "text:") and std.mem.find(u8, entry, "Credit answer ends here") != null) last_text_index = index;
+        }
+        try std.testing.expect(last_text_index.? < notice_index.?);
+    }
+}
+
+test "a reply the Token Pass paid for, or any reply without the used-up skip, shows no Token Pass notice" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "Plain answer" }});
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_interactive_notices = true;
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
+    for (hooks.interactive_notices.items) |notice| try std.testing.expect(std.mem.find(u8, notice.body, "Token Pass is used up") == null);
+}
+
 test "processQueuedPrompt shows and saves one call record per settled provider request" {
     const alloc = std.testing.allocator;
     var gateway = FakeGateway.init(alloc, &.{.{ .content = "Plain answer" }});

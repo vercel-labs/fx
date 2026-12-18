@@ -992,6 +992,7 @@ test {
     _ = @import("usage/grok.zig");
     _ = @import("usage/policy.zig");
     _ = @import("usage/report.zig");
+    _ = @import("usage/token_pass.zig");
     _ = @import("usage/usage.zig");
     _ = @import("usage/view.zig");
 }

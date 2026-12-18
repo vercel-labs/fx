@@ -3398,6 +3398,10 @@ pub const ModelCompletion = struct {
     /// the reply named none or the requested model.
     served_model: ?[]const u8 = null,
     routed_model: ?[]const u8 = null,
+    /// AI Gateway skipped Token Pass for this request because the team's
+    /// Token Pass is used up for now, so AI Gateway credit paid for the reply
+    /// (`token_pass.skippedAsUsedUp`).
+    token_pass_used_up: bool = false,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
     /// Gateway generation or resolved-model metadata was malformed or conflicting.
@@ -3449,17 +3453,7 @@ pub fn validGatewayGenerationId(id: []const u8) bool {
     return true;
 }
 
-/// Team identifiers reach the gateway as a query value, so reject anything that
-/// would need percent-encoding rather than build a malformed URL. Accepts both
-/// the `team_` id form and the slug form.
-pub fn validGatewayTeam(team: []const u8) bool {
-    if (team.len == 0 or team.len > 128) return false;
-    for (team) |char| switch (char) {
-        'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => {},
-        else => return false,
-    };
-    return true;
-}
+pub const validGatewayTeam = @import("gateway_team.zig").valid;
 
 /// The name fx shows for a Vercel team: the slug when it is a valid team
 /// name, else the id when it is, else none. A saved login's slug is not

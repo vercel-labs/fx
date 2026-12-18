@@ -18,6 +18,7 @@ const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const served_model = @import("../../config/served_model.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
+const token_pass = @import("../../gateway/token_pass.zig");
 const types = @import("../../shared/types.zig");
 const session_usage = @import("../../session_usage/session_usage.zig");
 const experiments = @import("../../config/experiments.zig");
@@ -7725,6 +7726,20 @@ fn noteServedModel(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord)
     };
 }
 
+/// Tells the person that AI Gateway credit paid for a reply because the
+/// team's Token Pass is used up for now, through the session notice path
+/// every host wires. Each host shows a notice once per session, so later
+/// replies on credit do not repeat it. Only the terminal app has /usage, and
+/// only it shows interactive notices; `fx ask` and ACP name `fx usage`.
+fn noteTokenPassUsedUp(deps: *const AgentRuntimeDeps) void {
+    const push = deps.push_session_notice orelse return;
+    debug_trace.logf("token_pass", "reply paid by AI Gateway credit reason=token_pass_used_up", .{});
+    const text = if (deps.push_interactive_notice != null) token_pass.used_up_notice else token_pass.plain_used_up_notice;
+    push(deps.ctx, "", text) catch |err| {
+        debug_trace.logf("agent", "Token Pass used up notice dropped err={s}", .{@errorName(err)});
+    };
+}
+
 fn publishModelCall(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord) void {
     const owned = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
         debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
@@ -13204,9 +13219,9 @@ fn processQueuedPromptLoop(
         selected_fast_mode;
     var fast_unavailable_notified = false;
     var ultrafast_unconfirmed_notified = false;
-    // The notice waits until the reply it is about has shown.
-    var ultrafast_notice_pending = false;
-    defer if (ultrafast_notice_pending) debug_trace.logf("agent", "dropped the unconfirmed Ultrafast notice: its reply never showed", .{});
+    // The notices wait until the reply they are about has shown.
+    var reply_notices: PendingReplyNotices = .{};
+    defer reply_notices.traceDropped();
     // Attachment pixel sizes probed during this turn, so each step does not
     // reread every attachment snapshot. Entries live in the turn arena.
     var attachment_dimensions: image_attachments.AttachmentDimensionCache = .empty;
@@ -14765,7 +14780,7 @@ fn processQueuedPromptLoop(
                 }
                 if (reconciliation_tool_violation) {
                     try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
-                    try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
+                    try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
                     try finishUncertainToolReview(
                         deps,
                         &request_recovery,
@@ -14787,7 +14802,7 @@ fn processQueuedPromptLoop(
                     _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
                 }
                 try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
-                try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
+                try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
                 const failed_assistant_source = stream_ctx.interruption_source_or("");
                 if (stop_state.retained_candidate != null) {
                     try copyLatestStopPartial(
@@ -14879,9 +14894,10 @@ fn processQueuedPromptLoop(
                     debug_trace.eventf("gateway", "ultrafast_served_tier", step_ctx, "requested=ultrafast served={s}", .{if (completion.service_tier) |tier| @tagName(tier) else "unconfirmed"});
                     if (completion.service_tier != .ultrafast and !ultrafast_unconfirmed_notified) {
                         ultrafast_unconfirmed_notified = true;
-                        ultrafast_notice_pending = true;
+                        reply_notices.ultrafast_unconfirmed = true;
                     }
                 }
+                if (completion.token_pass_used_up) reply_notices.token_pass_used_up = true;
                 agent.observeUsage(completion.usage);
                 recordReply(deps, &job, &completion.receipt());
                 armCacheWarming(deps, .{
@@ -14970,7 +14986,7 @@ fn processQueuedPromptLoop(
                     .keep,
                 );
                 try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
-                try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
+                try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
                 try finishUncertainToolReview(
                     deps,
                     &request_recovery,
@@ -15548,7 +15564,7 @@ fn processQueuedPromptLoop(
 
             try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
             try runtime_assistant_stream.finishAssistantTail(&stream_ctx);
-            try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
+            try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
 
             const partial_assistant = if (attempt_disposition == .completed)
                 stream_ctx.accepted_source_or(attempt_completion.content orelse "")
@@ -16334,7 +16350,7 @@ fn processQueuedPromptLoop(
             try stream_ctx.accept_staged_response_language();
             try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
             try runtime_assistant_stream.finishAssistantTail(&stream_ctx);
-            try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
+            try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
         }
         if (output_limit_action) |action| if (action != .end_turn) {
             const calls = cut_reply.?;
@@ -19864,15 +19880,35 @@ fn breakOpenStreamLine(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assis
 
 const ultrafast_unconfirmed_notice = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n";
 
-/// Shows the notice that Gateway did not confirm Ultrafast once the reply it
-/// is about has shown: after each flush of the stream, and not while the
-/// reply's text is still held for the language check. The line break before
-/// it already records the ended line, and the notice ends its own.
-fn showPendingUltrafastNotice(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assistant_stream.StreamChunkContext, pending: *bool) !void {
-    if (!pending.* or stream_ctx.holdsTextForLanguageCheck()) return;
-    pending.* = false;
-    try breakOpenStreamLine(deps, stream_ctx);
-    try deps.push_text(deps.ctx, .{ .operational = ultrafast_unconfirmed_notice });
+/// The notices about a turn's reply that wait until the reply has shown.
+const PendingReplyNotices = struct {
+    /// Gateway did not confirm Ultrafast.
+    ultrafast_unconfirmed: bool = false,
+    /// AI Gateway credit paid for the reply because the team's Token Pass is
+    /// used up for now.
+    token_pass_used_up: bool = false,
+
+    fn traceDropped(self: PendingReplyNotices) void {
+        if (self.ultrafast_unconfirmed) debug_trace.logf("agent", "dropped the unconfirmed Ultrafast notice: its reply never showed", .{});
+        if (self.token_pass_used_up) debug_trace.logf("agent", "dropped the Token Pass used up notice: its reply never showed", .{});
+    }
+};
+
+/// Shows the pending notices once the reply they are about has shown: after
+/// each flush of the stream, and not while the reply's text is still held
+/// for the language check. The line break before the Ultrafast notice
+/// already records the ended line, and the notice ends its own.
+fn showPendingReplyNotices(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assistant_stream.StreamChunkContext, pending: *PendingReplyNotices) !void {
+    if (stream_ctx.holdsTextForLanguageCheck()) return;
+    if (pending.ultrafast_unconfirmed) {
+        pending.ultrafast_unconfirmed = false;
+        try breakOpenStreamLine(deps, stream_ctx);
+        try deps.push_text(deps.ctx, .{ .operational = ultrafast_unconfirmed_notice });
+    }
+    if (pending.token_pass_used_up) {
+        pending.token_pass_used_up = false;
+        noteTokenPassUsedUp(deps);
+    }
 }
 
 fn finishFailedTurnWithNotice(

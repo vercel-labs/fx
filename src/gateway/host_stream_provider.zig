@@ -8,6 +8,7 @@ const vercel_protocol = @import("vercel_protocol.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 const vercel_failure_diagnostics = @import("vercel_failure_diagnostics.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
+const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 
 const Allocator = std.mem.Allocator;
 const max_error_body_bytes = 1024 * 1024;
@@ -212,10 +213,12 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         // body names a used-up quota is not a rate limit a wait outlives.
         const kind = gateway_client.httpFailureKind(alloc, stream_provider.FailureKind.fromHttpStatus(opened.status), body);
         const size_rejected = kind == .invalid_request and vercel_failure_diagnostics.providerRejectedRequestSize(alloc, body);
+        const detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret());
         return .{ .failed = .{
             .kind = if (size_rejected) .request_too_large else kind,
+            .daily_limit = gateway_error_format.namesTokenPassWindowLimit(alloc, opened.status, detail),
             .http_status = opened.status,
-            .detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()),
+            .detail = detail,
             .retry_after_seconds = opened.retry_after_seconds,
             .ownership = .owned,
         } };
@@ -1637,6 +1640,79 @@ test "a host's Retry-After and status reach the failure, and a host without one 
         try std.testing.expectEqual(stream_provider.FailureKind.server_error, failure.kind);
         try std.testing.expectEqual(@as(?std.http.Status, @fromBackingInt(529)), failure.http_status);
         try std.testing.expectEqual(case.expected, failure.retry_after_seconds);
+    }
+}
+
+test "a host's AI Gateway 429 for a used-up Token Pass 5-hour limit is a usage limit, and another 429 stays a rate limit" {
+    const FakeTransport = struct {
+        body: []const u8,
+        sent: bool = false,
+        cancel_flag: std.atomic.Value(bool) = .init(false),
+
+        fn build(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+            return error.UnexpectedRequest;
+        }
+        fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) !i32 {
+            return 3;
+        }
+        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            status_out.* = 429;
+            return 1;
+        }
+        fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.sent) return 0;
+            self.sent = true;
+            @memcpy(out[0..self.body.len], self.body);
+            return @intCast(self.body.len);
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+        fn retryAfter(_: ?*anyopaque, _: i32) i32 {
+            return 11_580;
+        }
+        fn emit(_: *anyopaque, _: stream_provider.Event) void {}
+        fn admit(_: *anyopaque) !void {}
+    };
+    const cases = [_]struct { body: []const u8, usage_limit: bool }{
+        .{
+            .body = "{\"error\":{\"message\":\"Your Vercel Token Pass 5-hour limit is used up. It resets in 3h 13m (2026-12-18T23:12:30Z).\",\"type\":\"rate_limit_exceeded\"}}",
+            .usage_limit = true,
+        },
+        .{ .body = "{\"error\":{\"message\":\"Rate limit exceeded\",\"type\":\"rate_limit_exceeded\"}}", .usage_limit = false },
+    };
+    for (cases) |case| {
+        var fake: FakeTransport = .{ .body = case.body };
+        var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
+            .context = &fake,
+            .open_fn = FakeTransport.open,
+            .status_fn = FakeTransport.status,
+            .next_fn = FakeTransport.next,
+            .close_fn = FakeTransport.close,
+            .retry_after_fn = FakeTransport.retryAfter,
+        });
+        var delivery: stream_provider.DeliveryCertainty = .init();
+        var attempt: stream_provider.AttemptEvidence = .{};
+        var result = try stream(&context, std.testing.allocator, .{
+            .credential = .host_managed,
+            .model = "fixture-model",
+            .retry_count = 0,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .prepared_request_body = "{}",
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &attempt,
+            .events = .{ .context = &fake, .emit_fn = FakeTransport.emit },
+            .admission = .{ .context = &fake, .admit_fn = FakeTransport.admit },
+            .cancel_flag = &fake.cancel_flag,
+        });
+        defer result.deinit(std.testing.allocator);
+        const failure = result.failed;
+        try std.testing.expectEqual(stream_provider.FailureKind.rate_limited, failure.kind);
+        try std.testing.expectEqual(case.usage_limit, failure.daily_limit);
+        try std.testing.expectEqual(@as(?u64, 11_580), failure.retry_after_seconds);
     }
 }
 
