@@ -467,7 +467,7 @@ function typedTurn(body: string): { text: string; results: number } | null {
     if (message.role !== "user") return;
     seen += 1;
     const typed = users[seen] ?? "";
-    if (/GRANT_\d+ /.test(typed)) found = { text: typed, at };
+    if (!typed.startsWith("Subagent message (") && /GRANT_\d+ /.test(typed)) found = { text: typed, at };
   });
   if (!found) return null;
   const turn = found as { text: string; at: number };
@@ -570,8 +570,9 @@ function sameTurn(base: (body: string) => Response, gates: { later?: Gate; child
     return text(`done_${turn}`, `GRANT_DONE_${turn}`);
   };
   return async (body: string): Promise<Response> => {
-    const joined = userTexts(body).join("\n");
-    const latest = userTexts(body).at(-1) ?? "";
+    const ownUsers = userTexts(body).filter((entry) => !entry.startsWith("Subagent message ("));
+    const joined = ownUsers.join("\n");
+    const latest = ownUsers.at(-1) ?? "";
     const task = joined.match(/GRANT_TASK_(\d+) /)?.[1];
     if (task) {
       if (gates.child && task === gates.childTask && resultsSince(body, /GRANT_TASK_\d+ /) === 0) await gates.child.promise;
@@ -795,29 +796,31 @@ function grantRuns(finished: Set<string>, typed_child = false) {
     // Each turn is answered by the text the person just sent, so a child with
     // several typed tasks answers the newest one.
     const latest = texts.at(-1) ?? "";
-    if (typed_child && /GRANT_READY_\d+/.test(latest)) {
-      const ready = latest.match(/GRANT_READY_(\d+)/);
-      if (ready) return text(`child_ready_${ready[1]}`, `GRANT_CHILD_READY_${ready[1]}`);
-    }
-    const task = latest.match(/GRANT_TASK_(\d+) (RUN|FILE|MCP)\[(.*?)\]/);
-    if (task) {
-      const [, turn, kind, what] = task as unknown as [string, string, string, string];
-      if (kind === "MCP") {
-        if (results === 0) return call(`open_${turn}`, "toolbox", { open: "mcp_fixture_echo" });
-        if (results < 3) return call(`mcp_${turn}_${results}`, "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } });
-      } else if (results < 2) {
-        if (kind === "RUN") return shell(`sub_${turn}_${results}`, what);
-        return call(`sub_${turn}_${results}`, "write_file", { path: `${what}-${results}.txt`, content: "GRANT\n" });
+    if (!latest.startsWith("Subagent message (")) {
+      if (typed_child && /GRANT_READY_\d+/.test(latest)) {
+        const ready = latest.match(/GRANT_READY_(\d+)/);
+        if (ready) return text(`child_ready_${ready[1]}`, `GRANT_CHILD_READY_${ready[1]}`);
       }
-      finished.add(turn);
-      return text(`sub_done_${turn}`, `GRANT_CHILD_DONE_${turn}`);
-    }
-    // A lead starts its own subagent once, and its turn ends there.
-    const nest = latest.match(/GRANT_NEST_(\d+) RUN\[(.*?)\]/);
-    if (nest) {
-      const [, turn, what] = nest as unknown as [string, string, string];
-      if (body.includes(`nest_${turn}`)) return text(`nest_done_${turn}`, `GRANT_NEST_SENT_${turn}`);
-      return call(`nest_${turn}`, "subagent", { request: { action: "message", agent: "inner", profile: "runner", message: typed_child ? `GRANT_READY_${turn}` : `GRANT_TASK_${turn} RUN[${what}]` } });
+      const task = latest.match(/GRANT_TASK_(\d+) (RUN|FILE|MCP)\[(.*?)\]/);
+      if (task) {
+        const [, turn, kind, what] = task as unknown as [string, string, string, string];
+        if (kind === "MCP") {
+          if (results === 0) return call(`open_${turn}`, "toolbox", { open: "mcp_fixture_echo" });
+          if (results < 3) return call(`mcp_${turn}_${results}`, "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } });
+        } else if (results < 2) {
+          if (kind === "RUN") return shell(`sub_${turn}_${results}`, what);
+          return call(`sub_${turn}_${results}`, "write_file", { path: `${what}-${results}.txt`, content: "GRANT\n" });
+        }
+        finished.add(turn);
+        return text(`sub_done_${turn}`, `GRANT_CHILD_DONE_${turn}`);
+      }
+      // A lead starts its own subagent once, and its turn ends there.
+      const nest = latest.match(/GRANT_NEST_(\d+) RUN\[(.*?)\]/);
+      if (nest) {
+        const [, turn, what] = nest as unknown as [string, string, string];
+        if (body.includes(`nest_${turn}`)) return text(`nest_done_${turn}`, `GRANT_NEST_SENT_${turn}`);
+        return call(`nest_${turn}`, "subagent", { request: { action: "message", agent: "inner", profile: "runner", message: typed_child ? `GRANT_READY_${turn}` : `GRANT_TASK_${turn} RUN[${what}]` } });
+      }
     }
     const typed = typedTurn(body);
     if (!typed) return text("ack", "GRANT_ACK");
@@ -2794,14 +2797,14 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 LATER[alpha] RUN[${command}]`);
-        // The child's turn is the person's; its first request waits until they
-        // are back on main, so the prompt is lent there during main's turn.
+        // The child's turn is the person's; answer its prompt on alpha's own
+        // screen (user-typed approvals route to main instead of lending there).
         await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${command}]`);
-        await showNamedAgent(session, "main");
         child.release();
         await waitShows(session, "alpha's command prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         await session.sendKeys("2");
         await waitUntil("the subagent's two runs", () => countLines(log) === 2, 30_000, session);
+        await showNamedAgent(session, "main");
         await mainGoesOn(session, gates.later, "GRANT_DONE_1");
         expect(countLines(log)).toBe(3);
       });
@@ -2821,14 +2824,13 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 LATER[alpha] RUN[${granted}] THEN[${other}]`);
-        // The child's turn is the person's; the visit happens before the
-        // subject event, and its request waits until the person is back.
+        // The child's turn is the person's; answer its prompt on alpha's own screen.
         await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${granted}]`);
-        await showNamedAgent(session, "main");
         child.release();
         await waitShows(session, "alpha's command prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         await session.sendKeys("2");
         await waitUntil("the subagent's two runs", () => countLines(log) === 2, 30_000, session);
+        await showNamedAgent(session, "main");
         const reviewed = classifierRequests.length;
         // Main's turn goes on: it runs the granted command, then another one.
         await mainGoesOn(session, gates.later, "GRANT_DONE_1");
@@ -2855,15 +2857,14 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 LATER[alpha] RUN[${command}]`)
-        // The child's turn is the person's; its first request waits until
-        // they are back on main, so the prompt is lent there.
+        // The child's turn is the person's; answer its prompt on alpha's own screen.
         await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${command}]`);
-        await showNamedAgent(session, "main");
-        child.release();;
+        child.release();
         await waitShows(session, "alpha's command prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         await session.sendKeys("2");
         await waitUntil("the subagent's two runs", () => countLines(log) === 2, 30_000, session);
         await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
+        await showNamedAgent(session, "main");
         const grants = await resetSessionGrants(session);
         expect(grants.before).toMatch(/Session grants +1$/);
         expect(grants.after).toMatch(/Session grants +none$/);
@@ -2913,14 +2914,13 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         writeProfile(home, "runner", { description: "Writes files", tools: ["write_file"], permission_mode: "ask" });
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] FILE[same-a]");
-        // The child's turn is the person's; its first request waits until
-        // they are back on main, so the prompt is lent there.
+        // The child's turn is the person's; answer its prompt on alpha's own screen.
         await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 FILE[same-a]`);
-        await showNamedAgent(session, "main");
         child.release();
         await waitShows(session, "alpha's file prompt", (pane) => pane.includes("Subagent alpha needs permission") && pane.includes("Apply this change?"));
         await session.sendKeys("2");
         await waitUntil("the subagent's two writes", () => existsSync(join(workspace, "same-a-1.txt")), 30_000, session);
+        await showNamedAgent(session, "main");
         await mainGoesOn(session, gates.later, "GRANT_DONE_1");
         expect(existsSync(join(workspace, "same-a.txt"))).toBe(true);
       });
@@ -2942,14 +2942,13 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         writeProfile(home, "runner", { description: "Uses the fixture", tools: ["read_file", "mcp_select_tool"], mcp_servers: ["fixture"], permission_mode: "ask" });
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] MCP[]");
-        // The child's turn is the person's; its first request waits until
-        // they are back on main, so the prompt is lent there.
+        // The child's turn is the person's; answer its prompt on alpha's own screen.
         await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 MCP[]`);
-        await showNamedAgent(session, "main");
         child.release();
         await session.waitForText("Subagent alpha needs permission", 45_000);
         await session.sendKeys("2");
         await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
+        await showNamedAgent(session, "main");
         await mainGoesOn(session, gates.later, "GRANT_DONE_1");
       });
     },
@@ -2969,12 +2968,12 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] MCPCALL[]");
         await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 MCP[]`);
-        await showNamedAgent(session, "main");
         child.release();
         await session.waitForText("Subagent alpha needs permission", 45_000);
         await session.sendKeys("2");
         await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
         await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
+        await showNamedAgent(session, "main");
         gates.later.release();
         // Each of main's two commands asks for itself; neither call of the tool does.
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 2, mcp: 0 });
@@ -3002,12 +3001,14 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await showNamedAgent(session, "main");
         // Main's first command asks for itself, then runs and waits for `go`.
         await allowOnce(session, await waitShows(session, "main's command prompt", (pane) => pane.includes(COMMAND_APPROVAL_PROMPT) && !pane.includes("Subagent"), 45_000));
-        // The subagent's approval comes while that command runs.
+        // The subagent's approval comes while that command runs; answer it on alpha's own screen.
+        await showNamedAgent(session, "alpha");
         gates.child.release();
         await session.waitForText("Subagent alpha needs permission", 45_000);
         await session.sendKeys("2");
         await waitUntil("the subagent's two calls", () => finished.has("2"), 45_000, session);
         await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
+        await showNamedAgent(session, "main");
         expect(existsSync(join(workspace, "mcp-exit-1.txt"))).toBe(false);
         writeFileSync(join(workspace, "go"), "");
         // Each call is checked with main's approvals when it comes, so the
@@ -3033,12 +3034,12 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] MCPCALL[]");
         await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", `GRANT_TASK_1 MCP[]`);
-        await showNamedAgent(session, "main");
         child.release();
         await session.waitForText("Subagent alpha needs permission", 45_000);
         await session.sendKeys("2");
         await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
         await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
+        await showNamedAgent(session, "main");
         gates.later.release();
         // Main's first command asks for itself, then runs and waits for `go`.
         await allowOnce(session, await waitShows(session, "main's command prompt", (pane) => pane.includes(COMMAND_APPROVAL_PROMPT) && !pane.includes("Subagent"), 45_000));
@@ -3196,10 +3197,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         const log = join(workspace, "same.log");
         await session.waitForComposer(15_000);
         await session.sendText(`GRANT_1 BOSS[boss] RUN[${command}]`);
-        // The lead's turn is the person's, typed on its own screen; its request
-        // then waits until the person is back on main.
+        // The lead's turn is the person's; answer its prompt on boss's own screen.
         await typeChildTask(session, "boss", "GRANT_CHILD_READY_1", `GRANT_BOSS_1 RUN[${command}]`);
-        await showNamedAgent(session, "main");
         backOnMain.release();
         await waitShows(session, "boss's command prompt", (pane) => pane.includes("Subagent boss needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
         await session.sendKeys("2");
@@ -3223,16 +3222,15 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           const log = join(workspace, "same.log");
           await session.waitForComposer(15_000);
           await session.sendText(`GRANT_1 TYPED RUN[${command}]`);
-        // The child's turn is the person's; the visit happens before the
-        // subject event, and its request waits until the person is back.
-        await typeChildTask(session, "giver", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${command}]`);
-        await showNamedAgent(session, "main");
-        child.release();
+          // The child's turn is the person's; answer its prompt on giver's own screen.
+          await typeChildTask(session, "giver", "GRANT_CHILD_READY_1", `GRANT_TASK_1 RUN[${command}]`);
+          child.release();
           await waitShows(session, "giver's command prompt", (pane) => pane.includes("Subagent giver needs permission") && pane.includes(COMMAND_APPROVAL_PROMPT));
           await session.sendKeys("2");
           await waitUntil("giver's two runs", () => countLines(log) === 2, 30_000, session);
-          // Main's turn is still running, held on its request. The user types the next prompt.
+          // Main's turn is still running, held on its request. Return to main and type the next prompt.
           await waitShows(session, "giver's prompt gone", (pane) => !approvalOpen(pane));
+          await showNamedAgent(session, "main");
           await session.sendText(`GRANT_2 RUN[${command}]`);
           await waitUntil("the prompt taken into the running turn", () => traceHas(trace, "steering_admission"), 30_000, session);
           await mainGoesOn(session, gates.later, "GRANT_DONE_2");
@@ -4020,44 +4018,33 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   test(
     "a launched instance's subagent asks on that instance's screen, not the first's",
     async () => {
-      // The writer's first turn answers only once fx 2 has saved the turn
-      // that sent its task, so its report starts a turn of its own.
-      let hold: ReturnType<typeof holdChildAnswer> | undefined;
+      // Only a command's `fx mcp call` stays with the person and lends to its
+      // root instance's screen; subagent tool approvals route to their parent.
+      const command = `"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"hello"}' > /dev/null 2>&1 && printf 'TREE_LENT\\n' > lent.txt`;
       await withHost(async (body) => {
-        const texts = userTexts(body).join("\n");
-        if (texts.includes("TREE_READY") && !texts.includes("TREE_LEND_TASK")) {
-          // Only the writer's turn carries tools; its title request answers at once.
-          const refused = toolNames(body).length > 0 ? await hold?.wait() : undefined;
-          return refused ?? text("lend_ready", "TREE_CHILD_READY");
+        const texts = userTexts(body);
+        if ((texts[0] ?? "").includes("TREE_LEND_TASK")) {
+          if (resultsSince(body, /TREE_LEND_TASK/) === 0) {
+            return call("lend_call", "shell", { request: { action: "run", yield_time_ms: 1000, timeout_ms: 600_000, command } });
+          }
+          return text("lend_child_done", "TREE_LEND_CHILD_DONE");
         }
         if (reportTurn(body)) return text("lend_main_reported", "TREE_LEND_MAIN_REPORTED");
-        if (texts.includes("TREE_LEND_TASK")) {
-          if (answered(body)) return text("lend_child_done", "TREE_LEND_CHILD_DONE");
-          return call("lend_write", "write_file", { path: "lent.txt", content: "TREE_LENT\n" });
-        }
-        if (texts.includes("TREE_LEND_USER")) {
+        if (texts.some((t) => t.includes("TREE_LEND_USER"))) {
           if (answered(body)) return text("lend_main_done", "TREE_LEND_MAIN_DONE");
-          return call("lend_sub", "subagent", { request: { action: "message", agent: "writer", profile: "writer", message: "TREE_READY" } });
+          return call("lend_sub", "subagent", { request: { action: "message", agent: "writer", profile: "caller", message: "TREE_LEND_TASK" } });
         }
         return answerByLetter(body);
-      }, { instances: 2 }, async ({ home, workspace, session }) => {
-        writeProfile(home, "writer", { description: "Writes one file", tools: ["read_file", "write_file"], permission_mode: "ask" });
+      }, { instances: 2, settings: { permission: { mcp_fixture_echo: "ask" } } }, async ({ home, workspace, session }) => {
+        useMcpCallFixture(home);
         await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
         await switchAgent(session, "next");
         await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
         await session.waitForComposer(15_000);
-        hold = holdChildAnswer(home);
-        hold.mark();
-        await session.sendText("TREE_LEND_USER write the file");
-        // The writer's turn is the person's, typed on its own screen; its
-        // approval is then lent to the launched instance's screen.
-        await showAgentAfter(session, "fx 2", "writer");
-        await session.waitForPane((pane) => pane.includes("TREE_CHILD_READY"), 30_000);
-        await session.sendText("TREE_LEND_TASK write the file");
-        await showNamedAgent(session, "fx 2");
+        await session.sendText("TREE_LEND_USER run the mcp call");
         // fx 2's own screen, shown by its conversation, holds its subagent's
         // approval, which replaces the footer while it waits.
-        await session.waitForPane((pane) => pane.includes("TREE_LEND_USER") && pane.includes("Subagent writer needs permission"), 30_000);
+        await session.waitForPane((pane) => pane.includes("TREE_LEND_USER") && pane.includes("Subagent writer needs permission") && pane.includes(MCP_PROMPT), 45_000);
 
         // The first instance shows only the note that it waits.
         await switchAgent(session, 1);
@@ -4070,10 +4057,10 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         await session.waitForPane((pane) => pane.includes("TREE_LEND_USER") && pane.includes("Subagent writer needs permission"), 15_000);
         await session.sendKeys("1");
         // fx 2's reply is already on screen before the approval, so the test
-        // waits for the write the approval lets through.
+        // waits for the file the command writes once the call is allowed.
         await waitUntil("the subagent's write", () => existsSync(join(workspace, "lent.txt")), 30_000, session);
         expect(readFileSync(join(workspace, "lent.txt"), "utf8")).toBe("TREE_LENT\n");
-      }).finally(() => hold?.check());
+      });
     },
     TIMEOUT,
   );

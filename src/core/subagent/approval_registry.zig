@@ -64,6 +64,88 @@ pub const WorkerRoute = struct {
     }
 };
 
+/// Bounds the lifetime of a stack- or struct-owned `WorkerRoute` handed to the
+/// registry. `pin` runs lock-free under the registry mutex before the mutex is
+/// unlocked, so `closeAndWait` (called after withdrawing any matching binding)
+/// blocks until every in-flight `submit` or `cancel` finishes and releases.
+pub const WorkerGate = struct {
+    mutex: std.Io.Mutex = .init,
+    changed: std.Io.Condition = .init,
+    worker: *worker_runtime.WorkerRuntime,
+    closed: std.atomic.Value(bool) = .init(false),
+    refs: std.atomic.Value(usize) = .init(0),
+
+    pub fn init(worker: *worker_runtime.WorkerRuntime) WorkerGate {
+        return .{ .worker = worker };
+    }
+
+    pub fn workerRoute(self: *WorkerGate) WorkerRoute {
+        return .{
+            .context = self,
+            .submit_fn = submit,
+            .cancel_fn = cancel,
+            .pin_fn = pin,
+            .release_fn = release,
+        };
+    }
+
+    /// Rejects future pins and waits for every active pinned caller to finish.
+    /// Call only after removing every binding pointing at this gate from the registry.
+    pub fn closeAndWait(self: *WorkerGate) void {
+        const io = io_mod.getIo();
+        self.closed.store(true, .seq_cst);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.refs.load(.seq_cst) > 0) {
+            self.changed.waitUncancelable(io, &self.mutex);
+        }
+    }
+
+    fn pin(raw: *anyopaque) bool {
+        const self: *WorkerGate = @ptrCast(@alignCast(raw));
+        if (self.closed.load(.seq_cst)) return false;
+        _ = self.refs.fetchAdd(1, .seq_cst);
+        return true;
+    }
+
+    fn release(raw: *anyopaque) void {
+        const self: *WorkerGate = @ptrCast(@alignCast(raw));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        const prev = self.refs.fetchSub(1, .seq_cst);
+        std.debug.assert(prev > 0);
+        if (prev == 1) self.changed.broadcast(io);
+        self.mutex.unlock(io);
+    }
+
+    fn submit(
+        raw: *anyopaque,
+        request_id: u64,
+        response: permission_request.OwnedPermissionResponse,
+        commit: ?worker_runtime.WorkerRuntime.PermissionCommit,
+    ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+        const self: *WorkerGate = @ptrCast(@alignCast(raw));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.closed.load(.seq_cst)) {
+            var owned = response;
+            owned.deinit();
+            return .no_pending;
+        }
+        return self.worker.submitPermissionResponseAfterCommit(request_id, response, commit);
+    }
+
+    fn cancel(raw: *anyopaque) void {
+        const self: *WorkerGate = @ptrCast(@alignCast(raw));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.closed.load(.seq_cst)) return;
+        _ = self.worker.cancelApprovalWait(.not_kept);
+    }
+};
+
 const Binding = struct {
     request_id: []u8,
     child_id: []u8,
@@ -487,6 +569,38 @@ pub const Registry = struct {
         return found;
     }
 
+    /// Whether `child_id` currently has an approval request waiting in this registry.
+    pub fn hasPendingForChild(self: *Registry, child_id: []const u8) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.bindings.items) |binding| {
+            if (std.mem.eql(u8, binding.child_id, child_id)) return true;
+        }
+        return false;
+    }
+
+    /// Distinct child ids that currently have a waiting approval request.
+    /// Caller owns the returned slice and each id string.
+    pub fn pendingChildIds(self: *Registry, alloc: Allocator) Allocator.Error![][]u8 {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        var ids: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (ids.items) |id| alloc.free(id);
+            ids.deinit(alloc);
+        }
+        for (self.bindings.items) |binding| {
+            const seen = for (ids.items) |id| {
+                if (std.mem.eql(u8, id, binding.child_id)) break true;
+            } else false;
+            if (seen) continue;
+            const owned = try alloc.dupe(u8, binding.child_id);
+            errdefer alloc.free(owned);
+            try ids.append(alloc, owned);
+        }
+        return ids.toOwnedSlice(alloc);
+    }
+
     /// What `refuseNoted` dropped: the requests whose worker took the refusal,
     /// and those no longer waiting, whose worker was gone or already had its
     /// answer (RULES.md R3.8: the trace must not undercount what was dropped).
@@ -642,8 +756,10 @@ pub const Registry = struct {
                 index -= 1;
                 if (!std.mem.eql(u8, self.bindings.items[index].child_id, child_id)) continue;
                 var removed = self.bindings.orderedRemove(index);
-                cancelled[cancelled_len] = removed.worker;
-                cancelled_len += 1;
+                if (removed.worker.pin()) {
+                    cancelled[cancelled_len] = removed.worker;
+                    cancelled_len += 1;
+                }
                 removed.deinit(self.alloc);
                 changed += 1;
             }
@@ -655,7 +771,10 @@ pub const Registry = struct {
         }
         // Outside the registry's mutex: `cancel` takes the owner's, and a stop
         // holds that while it waits for the child's worker.
-        for (cancelled[0..cancelled_len]) |route| route.cancel();
+        for (cancelled[0..cancelled_len]) |route| {
+            defer route.release();
+            route.cancel();
+        }
         return changed;
     }
 
@@ -998,4 +1117,52 @@ test "a wait for a pending change counts its limit from the call, not from each 
     // The waker was still waking the wait when its limit ran out.
     try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
     try std.testing.expect(!waker.gave_up.load(.seq_cst));
+}
+
+test "approval registry hasPendingForChild, pendingChildIds, and WorkerGate pin during invalidateChild" {
+    const alloc = std.testing.allocator;
+    var registry = Registry{ .alloc = alloc };
+    defer registry.deinit();
+    var worker = TestWorker{};
+
+    try std.testing.expect(!registry.hasPendingForChild("child"));
+    const empty = try registry.pendingChildIds(alloc);
+    defer alloc.free(empty);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+
+    try worker.register(&registry);
+    try std.testing.expect(registry.hasPendingForChild("child"));
+    try std.testing.expect(!registry.hasPendingForChild("other"));
+    const ids = try registry.pendingChildIds(alloc);
+    defer {
+        for (ids) |id| alloc.free(id);
+        alloc.free(ids);
+    }
+    try std.testing.expectEqual(@as(usize, 1), ids.len);
+    try std.testing.expectEqualStrings("child", ids[0]);
+
+    // invalidateChild skips cancel when pin returns false, and pins+releases when open.
+    worker.pinned = false;
+    try std.testing.expectEqual(@as(usize, 1), try registry.invalidateChild("child"));
+    try std.testing.expect(!registry.hasPendingForChild("child"));
+
+    // WorkerGate waits in closeAndWait until a pinned caller releases.
+    var live_worker = worker_runtime.WorkerRuntime{};
+    defer live_worker.deinit(alloc);
+    var gate = WorkerGate.init(&live_worker);
+    const route = gate.workerRoute();
+    try std.testing.expect(route.pin());
+    var closed_event: std.Io.Event = .unset;
+    const Closer = struct {
+        fn run(g: *WorkerGate, ev: *std.Io.Event) void {
+            g.closeAndWait();
+            ev.set(io_mod.getIo());
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Closer.run, .{ &gate, &closed_event });
+    try std.testing.expectError(error.Timeout, closed_event.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(20) } }));
+    try std.testing.expect(!route.pin());
+    route.release();
+    try closed_event.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    thread.join();
 }

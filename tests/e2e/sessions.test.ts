@@ -5840,6 +5840,81 @@ test("fx ask: a subagent's approval request goes to main, and main's approve let
   }
 }, TIMEOUT * 2);
 
+test("fx ask: subagent status returns to working after approve while the child turn is still running", async () => {
+  const fixture = createFixture("fx-v2-subagent-approval-status-midturn-");
+  const profileDir = join(fixture.home, ".fx", "agents", "asker");
+  mkdirSync(profileDir, { recursive: true });
+  writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"], permission_mode: "ask" }));
+  const hold = holdChildAnswerInOrder(fixture.home);
+  let releaseChildFinish!: () => void;
+  const childFinish = new Promise<void>((resolve) => {
+    releaseChildFinish = resolve;
+  });
+  let statusBefore = "";
+  let statusAfter = "";
+  let secondApprove = "";
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isChildRequest(body) && !body.includes("call_child_shell")) {
+      const refused = await hold.answer();
+      if (refused) return refused;
+      return fakeGatewayToolCall("call_child_shell", "shell", { request: { action: "run", command: "touch midturn.txt" } });
+    }
+    if (isChildRequest(body)) {
+      await childFinish;
+      return fakeGatewayFinalText("CHILD_RAN");
+    }
+    if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE");
+    if (body.includes("I wait for your approval to run")) {
+      if (!body.includes("call_status_before")) {
+        return fakeGatewayToolCall("call_status_before", "subagent", { request: { action: "status", agent: "asker" } });
+      }
+      if (!body.includes("call_main_approve")) {
+        statusBefore = body;
+        return fakeGatewayToolCall("call_main_approve", "subagent", { action: "approve", agent: "asker" });
+      }
+      if (!body.includes("call_status_after")) {
+        return fakeGatewayToolCall("call_status_after", "subagent", { request: { action: "status", agent: "asker" } });
+      }
+      if (!body.includes("call_approve_again")) {
+        statusAfter = body;
+        return fakeGatewayToolCall("call_approve_again", "subagent", { action: "approve", agent: "asker" });
+      }
+      secondApprove = body;
+      releaseChildFinish();
+      return fakeGatewayFinalText("MAIN_CHECKED");
+    }
+    if (body.includes("delegate-asker")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
+    return fakeGatewayToolCall("delegate-asker", "subagent", { request: { action: "message", agent: "asker", profile: "asker", message: "Touch midturn.txt." } });
+  }, { classifierDecision: "clear" });
+  try {
+    const result = await ask(fixture, gateway, ["Delegate the command."]);
+    hold.check(1);
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("panic");
+    expect(existsSync(join(fixture.workspace, "midturn.txt"))).toBe(true);
+    expect(statusBefore).toContain("asker: waiting for your approval");
+    const afterIdx = statusAfter.lastIndexOf("call_status_after");
+    expect(afterIdx).toBeGreaterThan(-1);
+    const afterEnd = statusAfter.indexOf(',"tools":', afterIdx);
+    const afterSlice = afterEnd > afterIdx ? statusAfter.slice(afterIdx, afterEnd) : statusAfter.slice(afterIdx);
+    expect(afterSlice).toContain("asker: working");
+    expect(afterSlice).not.toContain("waiting for");
+    const againIdx = secondApprove.lastIndexOf("call_approve_again");
+    expect(againIdx).toBeGreaterThan(-1);
+    expect(secondApprove.slice(againIdx)).toContain("asker has no approval request waiting.");
+    const output = JSON.parse(result.stdout);
+    expect(output.output).toContain("PARENT_DONE");
+  } finally {
+    releaseChildFinish();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test("fx ask: main's deny refuses a subagent's approval request with its reason", async () => {
   const fixture = createFixture("fx-v2-subagent-approval-deny-");
   const profileDir = join(fixture.home, ".fx", "agents", "asker");

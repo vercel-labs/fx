@@ -105,10 +105,9 @@ async function waitForSent(session: TmuxSession, ...agents: string[]) {
 }
 
 // The person opens the subagent's own screen and types a task there, so its turn
-// is one the person started. A turn main started is answered by main and its
-// request is never lent; a turn the person typed still lends its approval to
-// main's screen, which is the path these tests keep
-// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent). Main is on screen.
+// Every subagent tool approval routes to its parent (including turns the person
+// typed on the subagent's screen); only a command's `fx mcp call` stays with
+// the person and lends to main's screen (`setupMcpCallApproval`). Main is on screen.
 async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: string, task: string) {
   await waitForSent(session, agent);
   await typeTaskOnStartedSubagent(session, agent, ready, task);
@@ -541,6 +540,37 @@ function expectReportCarriesFirstTurn(body: string, answer: string, toolCalls: s
 // report waits for that turn's commit, and the prompt is answered while it
 // waits. The report's request has to carry the first turn, which the loop
 // committed after the report was posted.
+const MCP_CALL_PROMPT = "Allow this MCP tool call?";
+
+// Registers the fixture MCP server and an auto-mode subagent profile whose
+// shell commands call it with `fx mcp call` (`any_time = true`), the only
+// subagent approval that still stays with the person and lends to main's screen.
+function setupMcpCallApproval(home: string, profile: string) {
+  const fixture = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
+    sandbox: "none",
+    permission: { mcp_fixture_echo: "ask" },
+  }));
+  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({
+    mcp: { fixture: { type: "local", command: [process.execPath, fixture], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } },
+  }));
+  const folder = join(home, ".fx", "agents", profile);
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "profile.json"), JSON.stringify({
+    description: "Calls the fixture from a command",
+    tools: ["shell"],
+    mcp_servers: ["fixture"],
+    permission_mode: "auto",
+  }));
+}
+
+function mcpCallApproval(id: string, file: string, content: string): Response {
+  const command = `"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"hello"}' > /dev/null 2>&1 && printf '%s\\n' '${content}' > ${file}`;
+  return toolCall(id, "shell", { request: { action: "run", yield_time_ms: 120_000, timeout_ms: 600_000, command } });
+}
+
+// Runs the legacy "prompt holds the commit gate" checks against a lent
+// subagent prompt (`fx mcp call` approval or out-of-credits picker).
 async function reportBehindAnsweredPrompt(prompt: "approval" | "out_of_credits") {
   const promptShown = held();
   const mainTurnEnded = held();
@@ -567,24 +597,20 @@ async function reportBehindAnsweredPrompt(prompt: "approval" | "out_of_credits")
         return text("child_done", "SWITCH_WRITER_DONE");
       }
       return prompt === "approval"
-        ? toolCall("child_write", "write_file", { path: "switch-child.txt", content: "SWITCH_WROTE\n" })
+        ? mcpCallApproval("child_write", "switch-child.txt", "SWITCH_WROTE")
         : outOfCredits();
     }
     if (latest.includes("SWITCH_HELPER_TASK")) return mainTurnEnded.promise.then(() => text("helper_done", "SWITCH_HELPER_DONE"));
     if (!body.includes('"main_w"')) {
       return messageSteps([
-        { id: "main_w", agent: "writer", message: prompt === "approval" ? "SWITCH_READY_TASK" : "SWITCH_WRITE_TASK", ...(prompt === "approval" ? { profile: "writer", report: "never" } : {}) },
+        { id: "main_w", agent: "writer", message: "SWITCH_WRITE_TASK", ...(prompt === "approval" ? { profile: "writer", report: "never" } : {}) },
         { id: "main_h", agent: "helper", message: "SWITCH_HELPER_TASK" },
       ]);
     }
     return promptShown.promise.then(() => text("main_one", "SWITCH_MAIN_ONE"));
   }, async (session) => {
     await session.sendText("SWITCH_USER");
-    if (prompt === "approval") {
-      await typeTaskOnSubagent(session, "writer", "SWITCH_WRITER_READY", "SWITCH_WRITE_TASK");
-      await showAgent(session, "main");
-    }
-    await session.waitForText(promptText, 30_000);
+    await session.waitForText(promptText, 45_000);
     promptShown.release();
     await until("main's first turn to end", () => traceHas(tracePath, "event=processing_finished turn_id=1 "));
     mainTurnEnded.release();
@@ -599,15 +625,8 @@ async function reportBehindAnsweredPrompt(prompt: "approval" | "out_of_credits")
   }, (home) => {
     tracePath = join(home, "fx-trace.log");
     env.FX_TRACE_LOG = tracePath;
-    if (prompt !== "approval") return;
-    const folder = join(home, ".fx", "agents", "writer");
-    mkdirSync(folder, { recursive: true });
-    writeFileSync(join(folder, "profile.json"), JSON.stringify({
-      description: "Writes one file",
-      tools: ["read_file", "write_file", "glob_files"],
-      permission_mode: "ask",
-    }));
-  }, false, env);
+    if (prompt === "approval") setupMcpCallApproval(home, "writer");
+  }, false, env, { classifierDecision: "clear" });
 }
 
 // Main's requests carry what the test typed to main, which always starts
@@ -775,7 +794,6 @@ function expectCommittedBeforeNextTurn(traceText: string, completedTurnsBeforeRe
 // the loop committed them.
 async function reportWhilePromptStaysOpen(prompt: "approval" | "out_of_credits" | "none", reportDelayMs = 0, secondReport = false) {
   const promptShown = held();
-  const turnStarted = held();
   const writerReleased = held();
   const mainTurnEnded = held();
   const reportTurnEnded = held();
@@ -803,10 +821,7 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "out_of_credits" 
       }
       if (prompt === "none") return writerReleased.promise.then(() => text("child_done", "SWITCH_WRITER_DONE"));
       if (prompt === "approval") {
-        // The request waits for the turn under test, so the prompt is up while
-        // main's turn runs, as it was before Part 2.
-        await turnStarted.promise;
-        return toolCall("child_write", "write_file", { path: "switch-child.txt", content: "SWITCH_WROTE\n" });
+        return mcpCallApproval("child_write", "switch-child.txt", "SWITCH_WROTE");
       }
       return outOfCredits();
     }
@@ -817,51 +832,20 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "out_of_credits" 
       return reportTurnEnded.promise.then(() => Bun.sleep(reportDelayMs)).then(() => text("scout_done", "SWITCH_SCOUT_DONE"));
     }
     if (!body.includes('"main_w"')) {
-      // For an approval the first turn only starts the writer and ends with its
-      // own marker, so no screen switch happens during the turn under test.
-      if (prompt === "approval") {
-        return messageSteps([
-          { id: "main_w", agent: "writer", message: "SWITCH_READY_TASK", profile: "writer", report: "never" },
-        ]);
-      }
       return messageSteps([
-        { id: "main_w", agent: "writer", message: "SWITCH_WRITE_TASK" },
+        { id: "main_w", agent: "writer", message: "SWITCH_WRITE_TASK", ...(prompt === "approval" ? { profile: "writer", report: "never" } : {}) },
         { id: "main_h", agent: "helper", message: "SWITCH_HELPER_TASK" },
         ...(secondReport ? [{ id: "main_s", agent: "scout", message: "SWITCH_SCOUT_TASK" }] : []),
       ]);
-    }
-    if (prompt === "approval") {
-      if (!latest.includes("SWITCH_TURN")) return text("main_ready", "SWITCH_MAIN_READY");
-      if (!body.includes('"main_h"')) {
-        turnStarted.release();
-        return messageSteps([
-          { id: "main_h", agent: "helper", message: "SWITCH_HELPER_TASK" },
-          ...(secondReport ? [{ id: "main_s", agent: "scout", message: "SWITCH_SCOUT_TASK" }] : []),
-        ]);
-      }
     }
     return promptShown.promise.then(() => text("main_one", "SWITCH_MAIN_ONE"));
   }, async (session, { home, workspace }) => {
     const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
     await session.sendText("SWITCH_USER");
-    if (prompt === "approval") {
-      // The first turn ends first; the person types on the writer's screen and
-      // comes back; their second prompt starts the turn the report waits on.
-      await session.waitForText("SWITCH_MAIN_READY", 30_000);
-      // The write request waits for the turn under test, so the person can get
-      // back to main and start it before any prompt takes their keys.
-      await typeTaskOnSubagent(session, "writer", "SWITCH_WRITER_READY", "SWITCH_WRITE_TASK");
-      await showAgent(session, "main");
-      await session.waitForComposer(15_000);
-      await session.sendText("SWITCH_USER SWITCH_TURN");
-      await session.waitForText(promptText, 30_000);
-    } else if (prompt === "none") await until("the writer's first request", () => writerCalls >= 1);
-    else await session.waitForText(promptText, 30_000);
+    if (prompt === "none") await until("the writer's first request", () => writerCalls >= 1);
+    else await session.waitForText(promptText, 45_000);
     promptShown.release();
-    // For an approval the turn under test is main's second, the first having
-    // only started the writer.
-    const turnId = prompt === "approval" ? 2 : 1;
-    await until("main's turn under test to end", () => traceHas(tracePath, `event=processing_finished turn_id=${turnId} `));
+    await until("main's turn under test to end", () => traceHas(tracePath, "event=processing_finished turn_id=1 "));
     mainTurnEnded.release();
     await until("main's request for the helper's report", () => reports.length >= 1);
 
@@ -893,7 +877,7 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "out_of_credits" 
       const mainWorker = /event=processing_finished turn_id=1 worker=(\w+)/.exec(trace())?.[1];
       expect(mainWorker).toBeDefined();
       await until("the report's turn to end", () =>
-        trace().split("\n").filter((line) => line.includes("event=processing_finished") && line.includes(`worker=${mainWorker} `)).length >= (prompt === "approval" ? 3 : 2));
+        trace().split("\n").filter((line) => line.includes("event=processing_finished") && line.includes(`worker=${mainWorker} `)).length >= 2);
       reportTurnEnded.release();
       await until("main's request for the scout's report", () => reports.length >= 2);
       // The second report was posted before the loop committed the report's turn,
@@ -941,15 +925,8 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "out_of_credits" 
   }, (home) => {
     tracePath = join(home, "fx-trace.log");
     env.FX_TRACE_LOG = tracePath;
-    if (prompt !== "approval") return;
-    const folder = join(home, ".fx", "agents", "writer");
-    mkdirSync(folder, { recursive: true });
-    writeFileSync(join(folder, "profile.json"), JSON.stringify({
-      description: "Writes one file",
-      tools: ["read_file", "write_file"],
-      permission_mode: "ask",
-    }));
-  }, false, env);
+    if (prompt === "approval") setupMcpCallApproval(home, "writer");
+  }, false, env, { classifierDecision: "clear" });
 }
 
 describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
@@ -2863,33 +2840,28 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       await withFx((body) => {
         if (!isMainRequest(body)) {
           childCalls += 1;
-          if (childCalls === 1) return text("child_ready", "SWITCH_WRITER_READY");
-          if (childCalls === 2) {
-            return toolCall("child_write", "write_file", { path: "switch-child.txt", content: "SWITCH_WROTE\n" });
+          if (childCalls === 1) {
+            return mcpCallApproval("child_write", "switch-child.txt", "SWITCH_WROTE");
           }
           return text("child_done", "SWITCH_WRITER_DONE");
         }
         mainCalls += 1;
         if (mainCalls === 1) {
           return toolCall("main_sub", "subagent", {
-            request: { action: "message", agent: "writer", message: "SWITCH_READY_TASK", profile: "writer" },
+            request: { action: "message", agent: "writer", message: "SWITCH_WRITE_TASK", profile: "writer" },
           });
         }
         return text("main_done", "SWITCH_MAIN_DONE");
       }, async (session, { workspace }) => {
         await session.sendText("SWITCH_USER");
-        // The person types the task on the subagent's own screen; the approval is
-        // then lent to main's screen as it was before Part 2.
-        await typeTaskOnSubagent(session, "writer", "SWITCH_WRITER_READY", "SWITCH_WRITE_TASK");
-        // The lend moves the prompt to main's screen, so it is not on the child's.
-        await showAgent(session, "main");
-        await session.waitForText("Subagent writer needs permission", 30_000);
+        // Only `fx mcp call` stays with the person and lends to main's screen.
+        await session.waitForText("Subagent writer needs permission", 45_000);
 
         // The open list takes the footer from the prompt, which keys can't
         // answer while it is open, and Esc brings the prompt back unanswered.
         await session.sendKeys("C-x");
         const over = await session.waitForText(LIST_HINT, 10_000);
-        expect(over).not.toContain("Apply this change?");
+        expect(over).not.toContain(MCP_CALL_PROMPT);
         // Its row names the profile it runs in, and says it waits for the
         // approval main shows for it.
         expect(over).toMatch(/^ {2}\u2514 writer {2,}.* {2,}\S+ {2,}writer\s*$/m);
@@ -2901,7 +2873,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => pane.includes(LIST_HINT) && !pane.includes("esc clear"), 10_000);
         await session.sendKeys("Escape");
-        const back = await session.waitForPane((pane) => !pane.includes(LIST_HINT) && pane.includes("Apply this change?"), 10_000);
+        const back = await session.waitForPane((pane) => !pane.includes(LIST_HINT) && pane.includes(MCP_CALL_PROMPT), 10_000);
         expect(back).toContain("Subagent writer needs permission");
         expect(existsSync(join(workspace, "switch-child.txt"))).toBe(false);
 
@@ -2917,15 +2889,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await showAgent(session, "main");
         const main = await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_DONE"), 30_000);
         expect(main).not.toContain("needs permission");
-      }, (home) => {
-        const folder = join(home, ".fx", "agents", "writer");
-        mkdirSync(folder, { recursive: true });
-        writeFileSync(join(folder, "profile.json"), JSON.stringify({
-          description: "Writes one file",
-          tools: ["read_file", "write_file"],
-          permission_mode: "ask",
-        }));
-      });
+      }, (home) => setupMcpCallApproval(home, "writer"), false, {}, { classifierDecision: "clear" });
     },
     TIMEOUT,
   );
@@ -3240,7 +3204,6 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       }, async (session, { workspace }) => {
         await session.sendText("SWITCH_USER");
         await typeTaskOnSubagent(session, "writer", "SWITCH_CJ_WRITER_READY", "SWITCH_CJ_WRITE_TASK");
-        await showAgent(session, "main");
         await session.waitForText("Apply this change?", 30_000);
         // Either Ctrl+J used to allow the write once, the highlighted choice.
         await session.sendKeys("C-j");
@@ -3353,7 +3316,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         writeDone.release();
         await until("main's second status", () => statuses.length === 2, 60_000);
       }, writeSpikeWriter);
-      expect(statuses[0]).toContain("writer: waiting for an approval");
+      expect(statuses[0]).toContain("writer: waiting for your approval");
       expect(statuses[0]).not.toContain("writer: working");
       expect(statuses[1]).toContain("writer: idle");
       expect(statuses[1]).not.toContain("waiting for");
@@ -3403,7 +3366,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(pane).not.toContain("writer needs approval");
         expect(pane).not.toContain("needs permission");
       }, writeSpikeWriter);
-      expect(statuses[0]).toContain("writer: waiting for an approval");
+      expect(statuses[0]).toContain("writer: waiting for your approval");
       expect(statuses[1]).toContain("writer: idle");
       expect(statuses[1]).not.toContain("waiting for");
     },
@@ -3770,13 +3733,13 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // must be read from a later turn.
         await session.waitForText("SWITCH_MAIN_READY2", 30_000);
         await typeTaskOnSubagent(session, "writer", "SWITCH_WRITER_READY", "SWITCH_WRITE_TASK");
-        await showAgent(session, "main");
         await session.waitForText("Subagent writer needs permission", 30_000);
         // Now the helper reports: a fresh turn starts while the writer waits,
         // and its note carries the wait.
         promptShows.release();
         await until("the row of the turn the wait began in", () => rows.start !== undefined, 60_000);
         await session.sendKeys("1");
+        await showAgent(session, "main");
         // The writer's file shows fx took the answer, so main's status that
         // follows reads a writer that works, not one that still waits.
         await until("the writer's approved write", () => existsSync(join(workspace, "switch-row.txt")));
@@ -3792,7 +3755,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
       }, writeSpikeWriter);
 
       // A typed turn has no named work, so the row names the last completed one.
-      expect(rows.start).toContain("- writer: waiting for an approval when this turn started, last work completed. For: SWITCH_READY_TASK");
+      expect(rows.start).toContain("- writer: waiting for your approval when this turn started, last work completed. For: SWITCH_READY_TASK");
       expect(rows.later).toBe(rows.start);
       expect(statusDuring).toContain("writer: working");
       expect(statusDuring).not.toContain("waiting for");
@@ -3853,9 +3816,8 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(pane).not.toContain("needs permission");
         expect(writerRecords().filter((record) => record.state === "blocked")).toEqual([]);
       }, writeSpikeWriter, true);
-      // The registry still says the writer waits for the approval, since main
-      // started its turn and answers it.
-      expect(waitingRow).toContain("- writer: waiting for an approval when this turn started.");
+      // The registry says the writer waits for the parent's approval.
+      expect(waitingRow).toContain("- writer: waiting for your approval when this turn started.");
     },
     TIMEOUT,
   );
@@ -3977,44 +3939,30 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         if (!isMainRequest(body)) {
           const who: "first" | "second" = userTexts(body).some((t) => t.includes("SECOND")) ? "second" : "first";
           if (body.includes(`"write_${who}"`)) return text(`done_${who}`, `CHILD_DONE_${who.toUpperCase()}`);
-          // Main gives each subagent a task that ends at once; the write task is
-          // typed by the person on that subagent's own screen, so its approval is
-          // the person's and is lent to an instance's screen.
-          if (!latestUserText(body).includes(`SWITCH_TASK_${who.toUpperCase()}`)) {
-            return text(`ready_${who}`, `CHILD_READY_${who.toUpperCase()}`);
-          }
           seen[who] += 1;
           await gates[who].promise;
-          return toolCall(`write_${who}`, "write_file", { path: `${who}.txt`, content: `${who}\n` });
+          return mcpCallApproval(`write_${who}`, `${who}.txt`, who);
         }
-        // A turn the person typed owes no report, so their own message starts the
-        // turn that reads the writes.
         if (latestUserText(body).includes("all answered")) return text("main_saw_first", "SWITCH_MAIN_SAW_FIRST");
-        if (body.includes("CHILD_DONE_FIRST")) return text("main_saw_first", "SWITCH_MAIN_SAW_FIRST");
-        if (body.includes("CHILD_DONE_SECOND")) return text("main_saw_second", "SWITCH_MAIN_SAW_SECOND");
         if (!started.both) {
           started.both = true;
           return messageSteps([
-            { id: "main_first", agent: "first", message: "SWITCH_READY_FIRST" },
-            { id: "main_second", agent: "second", message: "SWITCH_READY_SECOND" },
+            { id: "main_first", agent: "first", profile: "caller", report: "never", message: "SWITCH_TASK_FIRST" },
+            { id: "main_second", agent: "second", profile: "caller", report: "never", message: "SWITCH_TASK_SECOND" },
           ]);
         }
         return text("main_idle", "SWITCH_MAIN_IDLE");
       }, async (session, { workspace }) => {
         await session.sendText("SWITCH_USER start them");
-        // Main's rows for both show only on its own screen, which the first
-        // task leaves.
         await waitForSent(session, "first", "second");
-        await typeTaskOnStartedSubagent(session, "first", "CHILD_READY_FIRST", "SWITCH_TASK_FIRST write first.txt");
-        await typeTaskOnStartedSubagent(session, "second", "CHILD_READY_SECOND", "SWITCH_TASK_SECOND write second.txt");
         await until("both subagents' requests", () => seen.first === 1 && seen.second === 1);
 
         // On the first subagent's screen, the second asks, then the first.
         await showAgent(session, "first");
         gates.second.release();
-        await session.waitForText("second needs approval", 30_000);
+        await session.waitForText("second needs approval", 45_000);
         gates.first.release();
-        await session.waitForText("Subagent first needs permission", 30_000);
+        await session.waitForText("Subagent first needs permission", 45_000);
 
         // Back on main, the second's prompt shows first, then the first's.
         await showAgent(session, "main");
@@ -4022,18 +3970,18 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         expect(oldest).not.toContain("Subagent first needs permission");
         await session.sendKeys("1");
         await session.waitForText("Subagent first needs permission", 15_000);
-        // The approval lets the second subagent write on its own thread, while
-        // main's screen already shows the next prompt: wait for the file.
         const secondFile = join(workspace, "second.txt");
         await until("the second subagent's file", () => existsSync(secondFile) && readFileSync(secondFile, "utf8") === "second\n");
         expect(readFileSync(secondFile, "utf8")).toBe("second\n");
         expect(existsSync(join(workspace, "first.txt"))).toBe(false);
         await session.sendKeys("1");
+        const firstFile = join(workspace, "first.txt");
+        await until("the first subagent's file", () => existsSync(firstFile) && readFileSync(firstFile, "utf8") === "first\n");
         await session.waitForComposer(15_000);
         await session.sendText("SWITCH_USER all answered");
         await session.waitForText("SWITCH_MAIN_SAW_FIRST", 30_000);
-        expect(readFileSync(join(workspace, "first.txt"), "utf8")).toBe("first\n");
-      }, () => {}, false, { FX_PERMISSION_MODE: "ask" });
+        expect(readFileSync(firstFile, "utf8")).toBe("first\n");
+      }, (home) => setupMcpCallApproval(home, "caller"), false, {}, { classifierDecision: "clear" });
     },
     TIMEOUT,
   );
@@ -7489,12 +7437,15 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
   );
 
   test(
-    "a turn the person typed on the subagent's screen keeps its approval, lent as before",
+    "a turn the person typed on the subagent's screen routes its approval to main instead of lending it",
     async () => {
       let childCalls = 0;
       let mainSawNote = false;
       await withFx((body) => {
-        if (SPIKE_MAIN(body) && body.includes(SPIKE_NOTE)) mainSawNote = true;
+        if (SPIKE_MAIN(body) && latestUserText(body).includes(SPIKE_NOTE) && !body.includes('"main_e4_approve"')) {
+          mainSawNote = true;
+          return toolCall("main_e4_approve", "subagent", { action: "approve", agent: "writer" });
+        }
         if (!SPIKE_MAIN(body)) {
           childCalls += 1;
           if (childCalls === 1) return text("child_e4_ready", "SPIKE_E4_READY");
@@ -7514,13 +7465,11 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
         await session.waitForPane((pane) => pane.includes("SPIKE_E4_FIRST"), 20_000);
         // A turn the person types on the subagent's own screen.
         await session.sendText("SPIKE_E4_TYPED");
-        await session.waitForPane((pane) => pane.includes("Apply this change?"), 30_000);
+        await until("the write", () => existsSync(join(workspace, "spike-e4.txt")), 30_000);
+        expect(mainSawNote).toBe(true);
         await showAgent(session, "main");
-        // Its approval is lent to main's screen, as it was before Part 2.
-        await session.waitForPane((pane) => pane.includes("Subagent writer needs permission"), 30_000);
-        await session.sendKeys("1");
-        await until("the write", () => existsSync(join(workspace, "spike-e4.txt")));
-        expect(mainSawNote).toBe(false);
+        const mainPane = await session.capturePane();
+        expect(mainPane).not.toContain("Subagent writer needs permission");
       }, writeSpikeWriter);
     },
     TIMEOUT,
@@ -7533,7 +7482,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
   // next request is then answered on main's screen normally, and a later
   // answer from main's model finds no request for the denied one.
   test(
-    "a failed approval screen on the lent copy denies the subagent, not main",
+    "a failed approval screen on a typed turn denies the subagent, not main",
     async () => {
       const arrival = held();
       let childCalls = 0;
@@ -7574,23 +7523,19 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
           await session.waitForText("SPIKE_E6_MAIN_DONE", 30_000);
           await showAgent(session, "writer");
           await session.waitForPane((pane) => pane.includes("SPIKE_E6_FIRST"), 20_000);
-          // A turn the person types on the subagent's own screen. Its write
-          // arrives once the person is back on main, so the only screen that
-          // could show it is main's, holding the lent copy.
+          // A turn the person types on the subagent's own screen. Its approval
+          // stays on writer's screen (and routes to main) instead of lending to main.
           await session.sendText("SPIKE_E6_TYPED");
           await session.waitForPane((pane) => pane.includes("SPIKE_E6_READY"), 20_000);
-          await showAgent(session, "main");
           arrival.release();
           // The first approval screen fails, so the subagent reads the reason
           // and asks again. Answer that second request first so the alternate
-          // screen closes back to main's normal screen before counting notices
+          // screen closes back to writer's normal screen before counting notices
           // in scrollback.
           await session.waitForPane((pane) => pane.includes("spike-e6b.txt"), 30_000);
           await session.sendKeys("1");
           await until("the second write", () => existsSync(join(workspace, "spike-e6b.txt")));
-          // The worker takes the answer before the next frame closes the
-          // approval screen, and that screen has no scrollback to count in.
-          await until("main's normal screen", () => !alternateScreenOn(session));
+          await until("writer's normal screen", () => !alternateScreenOn(session));
           // The hook fails one screen, and the notice appears once.
           await session.waitForText("The approval screen could not open", 30_000);
           const scrollback = await session.captureFullScrollback();
@@ -7598,8 +7543,9 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
           expect(readFileSync(join(workspace, "spike-e6b.txt"), "utf8")).toBe("SPIKE_WROTE\n");
           expect(childSawReason).toBe(true);
           expect(existsSync(join(workspace, "spike-e6.txt"))).toBe(false);
-          // A later answer from main's model for the denied request finds
-          // nothing, so nothing reports a request it no longer waits on.
+          // Switch back to main: a later answer from main's model finds nothing.
+          await showAgent(session, "main");
+          await session.waitForComposer(15_000);
           await session.sendText("SPIKE_USER_e6b");
           await session.waitForText("SPIKE_E6_MAIN_ANSWERED", 30_000);
           expect(mainAnswer).toBe("no_request");

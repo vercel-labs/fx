@@ -425,7 +425,7 @@ TuiParentApproval tui-approval-design-c -
 TuiParentApproval tui-approval-design-b-person -
 TuiParentApproval tui-approval-mutant-lend-routed NoPersonPromptForParentRouted
 TuiParentApproval tui-approval-mutant-free-anyway NoStalePrompt
-TuiParentApproval tui-approval-mutant-note-typed TypedStaysWithPerson
+TuiParentApproval tui-approval-mutant-note-typed PersonOnlyStaysWithPerson
 TuiParentApproval tui-approval-mutant-screen-worker NoAnswerToNonOwner
 TuiParentApproval tui-approval-mutant-flag-left-behind BlockedWhileShown
 TuiParentApproval tui-approval-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1

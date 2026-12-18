@@ -3344,7 +3344,16 @@ const App = struct {
         const from_owner = delivery == .message and delivery.message.to == .owners_parent;
         if (delivery == .message) try AgentsAppRuntime.reserveMessagePlace(self, reporting_host, from_owner);
         const started_by = if (delivery == .message) AgentsAppRuntime.messageStartedBy(self, reporting_host, from_owner, delivery.message.child_id) else null;
-        app_agents_runtime.postDelivery(&self.child_handoffs, reporting_host, delivery, started_by) catch |err| {
+        var adjusted = delivery;
+        var typed_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer typed_arena.deinit();
+        if (delivery == .message and delivery.message.user_typed.len == 0 and started_by == .user) {
+            adjusted.message.user_typed = AgentsAppRuntime.messageUserTyped(self, typed_arena.allocator(), reporting_host, from_owner, delivery.message.child_id) catch |err| blk: {
+                debug_trace.logf("mailbox", "typed lines unavailable from={s} err={s}", .{ delivery.message.child_id, @errorName(err) });
+                break :blk &.{};
+            };
+        }
+        app_agents_runtime.postDelivery(&self.child_handoffs, reporting_host, adjusted, started_by) catch |err| {
             if (delivery == .message) AgentsAppRuntime.releaseMessagePlace(self, reporting_host, from_owner);
             return err;
         };

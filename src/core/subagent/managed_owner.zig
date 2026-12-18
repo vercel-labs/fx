@@ -1146,7 +1146,7 @@ pub const Owner = struct {
         return .{ .phase = child.phase, .outcome = child.last_outcome, .failure = child.last_failure };
     }
 
-    fn phaseTransition(
+    pub fn phaseTransition(
         raw: *anyopaque,
         child_id: []const u8,
         work_id: []const u8,
@@ -2012,15 +2012,12 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     turn.begin_fn = hostedTurnBegins;
     turn.named_fn = hostedPromptNamed;
     turn.taken_fn = hostedTurnTaken;
-    // A run main started is noted, whether this host runs the turn in a session
-    // of its own (fx ask, ACP) or on the child's agent (the app). A turn the
-    // person typed on the child's screen is not: its approval stays with the
-    // person (`tests/tla/subagent/TuiParentApproval.tla` TypedStaysWithPerson).
-    if (snapshot.active.started_by == .parent) {
-        if (owner.approval_note) |hook| {
-            turn.approval_note_context = hook.context;
-            turn.approval_note_fn = hook.note_fn;
-        }
+    // Every tool approval in a subagent run is noted to its parent, regardless
+    // of who started the turn; only a command's `fx mcp call` stays with the
+    // person (`tests/tla/subagent/TuiParentApproval.tla` PersonOnlyStaysWithPerson).
+    if (owner.approval_note) |hook| {
+        turn.approval_note_context = hook.context;
+        turn.approval_note_fn = hook.note_fn;
     }
     turn.person_at_root = owner.person_at_root;
     turn.live_metrics = &slot.metrics;
