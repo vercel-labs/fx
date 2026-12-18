@@ -1798,5 +1798,90 @@ class TsanWorkflowTests(unittest.TestCase):
                 self.assertTrue(summary.endswith("```\nno build summary\n```\n"), summary)
 
 
+class NamedModuleTestsTest(unittest.TestCase):
+    """The files in a named module's folder (scripts/named_modules.py) run in
+    the module's own test build, never in fx's (FXC-5181): Zig takes a file
+    into one module only, so src/unit_test_files.zig must leave them out,
+    and the outside proof must find each one reached from the door."""
+
+    DOOR = 'pub const codec = @import("codec.zig");\n\ntest {\n    _ = @import("codec.zig");\n}\n'
+
+    def tree(self, root: pathlib.Path, door: str | None) -> pathlib.Path:
+        src = fake_src(root, {"core/one/file": 2, "protocol/codec": 3})
+        if door is not None:
+            (src / "protocol" / "protocol.zig").write_text(door, encoding="utf-8")
+        return src
+
+    def test_a_file_in_a_named_modules_folder_leaves_fx_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self.tree(pathlib.Path(tmp), self.DOOR)
+            self.assertEqual(["core/one/file"], sorted(shards.test_names(src)))
+            self.assertNotIn("protocol/", shards.imports_text(shards.test_files(src)))
+            self.assertEqual({"protocol/codec": "the protocol module's own tests in zig build test"}, shards.module_tests(src))
+
+    def test_without_its_door_the_folder_is_no_module(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self.tree(pathlib.Path(tmp), None)
+            self.assertEqual(["core/one/file", "protocol/codec"], sorted(shards.test_names(src)))
+            self.assertEqual({}, shards.module_tests(src))
+
+    def test_a_module_file_its_door_does_not_reach_fails_the_outside_proof(self) -> None:
+        for door, found in (
+            (self.DOOR, []),
+            ("test {}\n", ["OUTSIDE_FX_TESTS[src/protocol/codec.zig] is not reachable from protocol/protocol.zig in \"the protocol module's own tests in zig build test\""]),
+        ):
+            with self.subTest(door=door), tempfile.TemporaryDirectory() as tmp:
+                src = self.tree(pathlib.Path(tmp), door)
+                self.assertEqual(found, shards.outside_problems(shards.module_tests(src), src=src))
+
+    def test_a_module_file_the_doors_test_block_does_not_import_fails_check(self) -> None:
+        # From test-review-1 of #6991: an export alone reaches the file, but
+        # the module's test build then runs none of its tests.
+        missing = "src/protocol/codec.zig has named tests, but the `test {` block of src/protocol/protocol.zig does not import it"
+        for door, found in (
+            (self.DOOR, []),
+            ('pub const codec = @import("codec.zig");\n\ntest {}\n', [missing]),
+            ('pub const codec = @import("codec.zig");\n\ntest {\n    _ = codec;\n}\n', [missing]),
+            ('pub const codec = @import("codec.zig");\n', [missing]),
+            ('// _ = @import("codec.zig");\ntest {\n}\n', [missing]),
+        ):
+            with self.subTest(door=door), tempfile.TemporaryDirectory() as tmp:
+                src = self.tree(pathlib.Path(tmp), door)
+                problems = shards.module_door_problems(src)
+                self.assertEqual(len(found), len(problems), problems)
+                for needle, problem in zip(found, problems):
+                    self.assertIn(needle, problem)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = self.tree(pathlib.Path(tmp), 'test {\n    _ = @import("wire/inner.zig");\n    _ = @import("codec.zig");\n}\n')
+            (src / "protocol" / "wire").mkdir()
+            (src / "protocol" / "wire" / "inner.zig").write_text('test "inner" {}\n', encoding="utf-8")
+            self.assertEqual([], shards.module_door_problems(src))
+        self.assertEqual([], shards.module_door_problems())
+
+    def test_check_runs_the_door_proof(self) -> None:
+        with mock.patch.object(shards, "module_door_problems", return_value=["planted door problem"]), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(1, shards.run(["unit_test_shards", "check", "3"]))
+        self.assertIn("planted door problem", err.getvalue())
+
+    def test_the_outside_proof_takes_the_module_files_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(shards.OUTSIDE_FX_TESTS, clear=True):
+            src = self.tree(pathlib.Path(tmp), "test {}\n")
+            found = shards.outside_problems(src=src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("src/protocol/codec.zig] is not reachable from protocol/protocol.zig", found[0])
+
+    def test_a_module_without_a_test_build_fails_the_outside_proof(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(shards.TEST_STEP_BUILDS, clear=True):
+            src = self.tree(pathlib.Path(tmp), self.DOOR)
+            found = shards.outside_problems(shards.module_tests(src), src=src, build_zig_text=zig_text.read(REPO_ROOT / "build.zig"))
+            self.assertEqual(["OUTSIDE_FX_TESTS[src/protocol/codec.zig] names 'no build: none in TEST_STEP_BUILDS has the root protocol/protocol.zig', which is not a test_step build"], found)
+
+    def test_the_real_protocol_files_are_proved_in_the_protocol_build(self) -> None:
+        tests = shards.module_tests()
+        self.assertEqual("the protocol module's own tests in zig build test", tests.get("protocol/spec/schemas"))
+        self.assertTrue(all(namespace.startswith("protocol/") for namespace in tests), tests)
+        self.assertFalse(set(tests) & set(shards.test_names()))
+
+
 if __name__ == "__main__":
     unittest.main()
