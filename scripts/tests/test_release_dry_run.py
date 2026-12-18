@@ -282,6 +282,8 @@ class ReleaseParityTests(unittest.TestCase):
     def test_arm64_check_runs_releases_checks_before_signing(self) -> None:
         ours = workflow_job(dry_run(), "check-macos-arm64")
         theirs = workflow_job(release(), "sign-macos")
+        self.assertTrue(has_line(ours, "if: ${{ !cancelled() && needs.select.result == 'success' && "
+                                 "(needs.build-macos-arm64.result == 'success' || needs.receive-macos-arm64.result == 'success') }}", "    "))
         for name in ("Require native arm64 host", "Download eligible candidate", "Restore executable mode", "Confirm release eligibility"):
             with self.subTest(name):
                 line = f"      - name: {name}\n"

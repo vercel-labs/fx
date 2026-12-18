@@ -252,6 +252,49 @@ class DraftTests(unittest.TestCase):
         ), tempfile.TemporaryDirectory() as td, self.assertRaises(ValueError):
             self.draft.receive(77, target, pathlib.Path(td) / "in")
 
+    def test_transient_signature_failure_keeps_waiting_for_the_same_draft(self):
+        def connection(status):
+            client = mock.MagicMock()
+            response = client.getresponse.return_value.__enter__.return_value
+            response.status = status
+            response.getheader.return_value = "https://release-assets.githubusercontent.com/path" if status == 302 else "2"
+            response.read.return_value = b"ok"
+            return client
+
+        for fault in (408, 429, 503, 599, "reset", "redirect"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as td:
+                start = [connection(302), connection(503)] if fault == "redirect" else [connection(fault)]
+                if fault == "reset":
+                    start[0].request.side_effect = ConnectionResetError()
+                calls = start + [connection(200) for _ in range(5)]
+                with (mock.patch.dict(os.environ, GH_TOKEN="fixture"),
+                      mock.patch.object(self.inbox.http.client, "HTTPSConnection", side_effect=calls),
+                      mock.patch.object(self.inbox, "api", return_value=self.meta | {"assets": self.assets}) as api,
+                      mock.patch.object(self.inbox.time, "sleep") as pause):
+                    self.draft.receive(77, "aarch64-macos", pathlib.Path(td) / "in")
+                self.assertEqual(api.call_args_list, [mock.call("GET", "releases/77")] * 2)
+                pause.assert_called_once()
+                for client in calls:
+                    client.close.assert_called_once()
+
+    def test_retries_only_failed_reads_and_stops_at_the_limit(self):
+        with (mock.patch.object(self.inbox, "api", return_value=self.meta | {"assets": self.assets}),
+              mock.patch.object(self.inbox.time, "sleep"), tempfile.TemporaryDirectory() as td):
+            for index in range(1, 5):
+                sequence = [b"ok"] * index + [ConnectionResetError(), TimeoutError()] + [b"ok"] * (5 - index)
+                with self.subTest(index=index), mock.patch.object(self.inbox, "download", side_effect=sequence) as get:
+                    self.draft.receive(77, "x86_64-linux", pathlib.Path(td) / str(index))
+                    self.assertEqual(get.call_args_list[index:index + 3], [get.call_args_list[index]] * 3)
+                    self.assertEqual(get.call_count, 7)
+            with mock.patch.object(self.inbox, "download", side_effect=[b"ok"] + [TimeoutError()] * 3) as get:
+                with self.assertRaises(OSError):
+                    self.draft.receive(77, "x86_64-linux", pathlib.Path(td) / "stop")
+                self.assertEqual(get.call_count, 4)
+            with mock.patch.object(self.inbox, "download", side_effect=[b"ok", b"no"]) as get:
+                with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                    self.draft.receive(77, "x86_64-linux", pathlib.Path(td) / "reject")
+                self.assertEqual(get.call_count, 2)
+
     def test_download_redirect_never_gets_the_github_token(self):
         first, second = mock.MagicMock(), mock.MagicMock()
         redirect = first.getresponse.return_value.__enter__.return_value

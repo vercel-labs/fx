@@ -30,6 +30,7 @@ WORKFLOW = f"{REPOSITORY}/.github/workflows/release-dry-run.yml@refs/heads/main"
 WAIT_SECONDS = 3 * 60 * 60
 RECHECK_SECONDS = 30
 REQUEST_SECONDS = 30
+ASSET_ATTEMPTS = 3
 MAX_RESPONSE_BYTES = 1024 * 1024
 ASSET_HOSTS = {"release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 FILES = ("handoff.json.sig", "handoff.json", "manifest.json", "native-tests.json", "candidate/fx")
@@ -42,7 +43,13 @@ def asset_name(target: str, name: str) -> str:
 ASSET_NAMES = {asset_name(target, name) for target in EXTERNAL_TARGETS for name in FILES}
 
 
+def check_transient_read(status: int) -> None:
+    if status in (408, 429) or 500 <= status < 600:
+        raise ConnectionError(f"temporary GitHub read failure: HTTP {status}")
+
+
 def content(response: http.client.HTTPResponse, limit: int) -> bytes:
+    check_transient_read(response.status)
     if response.status != 200:
         raise ValueError(f"GitHub download returned HTTP {response.status}")
     length = response.getheader("Content-Length")
@@ -66,8 +73,8 @@ def api(method: str, endpoint: str, body: dict | None = None) -> dict | None:
         connection.request(method, f"/repos/{REPOSITORY}/{endpoint}", headers=request_headers,
                            body=json.dumps(body).encode() if body is not None else None)
         with connection.getresponse() as response:
-            if method == "GET" and response.status in (408, 429, 500, 502, 503, 504):
-                raise ConnectionError("temporary GitHub error")
+            if method == "GET":
+                check_transient_read(response.status)
             if response.status != {"GET": 200, "POST": 201, "DELETE": 204}[method]:
                 raise ValueError(f"GitHub {method} returned HTTP {response.status}")
             if method == "DELETE":
@@ -172,7 +179,18 @@ class Draft:
             row = assets.get(key)
             if not row or row["state"] != "uploaded" or not positive(row["size"]) or row["size"] > limit:
                 raise ValueError(f"invalid draft asset: {key}")
-            data = download(row["id"], row["size"])
+            # The signature uses the outer deadline. Restart later downloads at
+            # byte zero with the same asset ID, never by looking up a name again.
+            for attempt in range(ASSET_ATTEMPTS):
+                try:
+                    data = download(row["id"], row["size"])
+                    break
+                except (OSError, http.client.HTTPException):
+                    if name == "handoff.json.sig":
+                        return None
+                    if attempt + 1 == ASSET_ATTEMPTS:
+                        raise
+                    time.sleep(2**attempt)
             if len(data) != row["size"] or "sha256:" + hashlib.sha256(data).hexdigest() != row["digest"]:
                 raise ValueError(f"draft asset digest mismatch: {key}")
             return data
