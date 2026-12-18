@@ -688,7 +688,8 @@ class PlanAndIsolationTests(unittest.TestCase):
                 parallel._git_head_and_clean(shallow, root / "logs")
 
 
-def _write_unit_summary(argv, passed):
+def _write_unit_summary(command, passed):
+    argv = command.argv if isinstance(command, parallel_native.UnitTestCommand) else command
     path = pathlib.Path(argv[argv.index("--output-dir") + 1]) / "unit-summary.json"
     shard = argv[argv.index("--shard") + 1]
     _write_json(path, {"shard": shard, "tests": {"passed": passed, "skipped": 0, "failed": 0}})
@@ -798,7 +799,7 @@ class NativeTestsContractTests(unittest.TestCase):
             def fake_worker(
                 *,
                 worker_name: str,
-                commands: list[tuple[str, ...]],
+                commands: list[tuple[str, ...] | parallel_native.UnitTestCommand],
                 log_path: pathlib.Path,
                 install_e2e: bool,
             ) -> int:
@@ -851,7 +852,7 @@ class NativeTestsContractTests(unittest.TestCase):
                     def fake_worker(
                         *,
                         worker_name: str,
-                        commands: list[tuple[str, ...]],
+                        commands: list[tuple[str, ...] | parallel_native.UnitTestCommand],
                         log_path: pathlib.Path,
                         install_e2e: bool,
                     ) -> int:
@@ -869,6 +870,96 @@ class NativeTestsContractTests(unittest.TestCase):
                         peak_tracker=tracker,
                     )
                     self.assertLessEqual(tracker.peak, req_workers)
+
+
+class UnitChildLimitTests(unittest.TestCase):
+    """The Linux unit-test child gets its own 022 mask and the 120-minute CI
+    limit. The generated import, the driver, and the E2E workers keep theirs."""
+
+    def run_worker(self, commands, *, install_e2e: bool) -> list:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            runs: list = []
+
+            def fake_run_to_log(argv, *, cwd, env, log_path, timeout_s, umask=-1) -> int:
+                runs.append((tuple(argv), umask, timeout_s))
+                return 0
+
+            run = parallel._make_worker_runner(
+                workers_root=root, repo_root=root, source_sha=FAKE_SHA,
+                target="x86_64-linux", base_env={}, bun=None,
+            )
+            with (
+                mock.patch.object(parallel, "prepared_isolated_worker", return_value=contextlib.nullcontext((root, {}))),
+                mock.patch.object(parallel, "_run_to_log", side_effect=fake_run_to_log),
+            ):
+                rc = run(worker_name="unit-tests-1of5", commands=commands, log_path=root / "log", install_e2e=install_e2e)
+            self.assertEqual(0, rc)
+            return runs
+
+    def test_only_the_unit_child_preserves_fixture_file_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            run = parallel._make_worker_runner(
+                workers_root=root, repo_root=root, source_sha=FAKE_SHA,
+                target="x86_64-linux", base_env={}, bun=None,
+            )
+            def create(name, mode):
+                return (sys.executable, "-c", f"import os; os.close(os.open('{name}', os.O_CREAT, {mode}))")
+
+            commands = [
+                create("imports", 0o644),
+                parallel_native.UnitTestCommand(create("readable", 0o644)),
+                parallel_native.UnitTestCommand(create("executable", 0o755)),
+                create("driver", 0o644),
+            ]
+            previous = os.umask(0o077)
+            try:
+                with mock.patch.object(parallel, "prepared_isolated_worker", return_value=contextlib.nullcontext((root, {}))):
+                    self.assertEqual(0, run(worker_name="unit-tests-3of5", commands=commands,
+                                             log_path=root / "log", install_e2e=False))
+            finally:
+                after = os.umask(previous)
+            self.assertEqual(0o077, after)
+            for name, mode in (("imports", 0o600), ("readable", 0o644), ("executable", 0o755),
+                               ("driver", 0o600), ("log", 0o600)):
+                self.assertEqual(mode, (root / name).stat().st_mode & 0o777, name)
+
+    def test_e2e_commands_keep_the_e2e_mask_and_shard_limit(self) -> None:
+        argv = (sys.executable, "-c", "pass")
+
+        self.assertEqual([(argv, 0o027, parallel.SHARD_TIMEOUT_S)], self.run_worker([argv], install_e2e=True))
+
+    def test_a_unit_shard_sends_022_and_the_ci_limit_to_its_unit_child_only(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-parallel-test-") as tmp:
+            root = pathlib.Path(tmp)
+            ctx = parallel_native.NativeContext(
+                repo_root=root,
+                output_dir=root / "native-tests",
+                target="x86_64-linux",
+                source_sha=FAKE_SHA,
+                toolchain=_fake_toolchain("x86_64-linux"),
+                zig="zig",
+                llvm_bin=root / "llvm",
+            )
+            seen: list = []
+
+            def fake_worker(*, worker_name, commands, log_path, install_e2e) -> int:
+                seen.append(list(commands))
+                _write_unit_summary(commands[-1], 7)
+                return 0
+
+            parallel_native.run_unit_test_shard(
+                ctx, 3, worker_runner=fake_worker, python_exe=sys.executable, logs_dir=root / "logs",
+            )
+
+        [commands] = seen
+        import_command, child = commands
+        self.assertNotIsInstance(import_command, parallel_native.UnitTestCommand)
+        self.assertIsInstance(child, parallel_native.UnitTestCommand)
+        self.assertIn("unit-tests", child.argv)
+        calls = self.run_worker(commands, install_e2e=False)
+        self.assertEqual([(import_command, -1, 3600), (child.argv, 0o022, 7200)], calls)
 
 
 class OrchestrationAndCheckpointTests(unittest.TestCase):
