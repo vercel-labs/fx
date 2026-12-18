@@ -5791,9 +5791,8 @@ test "a hidden worker's own refreshed sign-in passes another provider's selectio
 }
 
 test "a hidden worker refuses a teamless fx login or a refresh for a request that named no account, with or without a selection" {
-    // The deep review of #6142: another Vercel account's fx login, saved
-    // before its team was chosen, went out on a hidden fx login request with
-    // that request's old team.
+    // Another Vercel account's fx login, saved before its team was chosen,
+    // never goes out on a hidden fx login request with that request's old team.
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
     defer runtime.deinit(alloc);

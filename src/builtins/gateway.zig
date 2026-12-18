@@ -3078,7 +3078,7 @@ fn stubFetchCreditsQuotingSecretEscaped(
     return .{ .status = .ok, .body = try alloc.dupe(u8, body) };
 }
 
-test "FXC-4107: a credits answer that quotes a secret gives back wiped every block of its parse" {
+test "a credits answer that quotes a secret gives back wiped every block of its parse" {
     var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
     var snapshot = fetchCreditsWithFetch(
         scan.allocator(),

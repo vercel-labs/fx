@@ -444,9 +444,9 @@ class ZigCacheTests(unittest.TestCase):
                 )
 
     def test_the_trigger_readers_read_only_whole_header_lines(self) -> None:
-        # The deep review of #6247: a `#` glued to `push:` read as a push,
-        # which YAML does not, so a save there counted as main's, and a quoted
-        # trigger dropped out of the macOS cache workflow's trigger list.
+        # A `#` glued to `push:` is no push, as YAML reads it, so a save there
+        # does not count as main's, and a quoted trigger stays in the macOS
+        # cache workflow's trigger list.
         saver = "jobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
         self.assertTrue(runs_on_main(f"on: # main\n  push: # every push\n    branches: [main]\n{saver}"))
         with self.assertRaisesRegex(AssertionError, "no trigger header"):
@@ -458,9 +458,9 @@ class ZigCacheTests(unittest.TestCase):
             macos_fill_problems(f"{on}  'pull_request':\njobs:\n  unit:\n{job_text}")
 
     def test_a_one_line_on_value_raises_instead_of_not_running_on_main(self) -> None:
-        # The deep review of #6760: once header_line refused a one-line
-        # value, `on: push` read as no on: line, so its workflow dropped out
-        # of the workflows main runs.
+        # header_line refuses a one-line value, so `on: push` raises instead
+        # of reading as no on: line, which would drop its workflow out of the
+        # workflows main runs.
         saver = "jobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
         for on in ("on: push", "on: [push, pull_request]", "on: push # main"):
             with self.subTest(on=on), self.assertRaisesRegex(AssertionError, "on: must be a block mapping"):
@@ -468,8 +468,8 @@ class ZigCacheTests(unittest.TestCase):
         self.assertFalse(runs_on_main(saver))
 
     def test_a_deeper_steps_line_does_not_hide_the_main_guard(self) -> None:
-        # The deep review of #6030: a `steps:` line in an env block scalar
-        # cut the job before its guard.
+        # A `steps:` line in an env block scalar does not cut the job before
+        # its guard.
         on = "on:\n  schedule:\n    - cron: '0 3 * * *'\n  workflow_dispatch:\n"
         job = f"    runs-on: macos-15\n    env:\n      DOC: |\n        steps:\n{MAIN_GUARD}    steps:\n      - run: real\n"
         self.assertEqual([], macos_fill_problems(f"{on}jobs:\n  unit:\n{job}"))

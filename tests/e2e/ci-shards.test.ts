@@ -315,7 +315,7 @@ describe("macOS platform E2E list", () => {
     });
     expect(missing).toEqual([]);
     // It reads every root test file, which on a loaded runner can pass Bun's
-    // 5 s default (FXC-4159).
+    // 5 s default.
   }, 30_000);
 
   test("plans the listed files with their checked-in weights", () => {
@@ -798,8 +798,8 @@ describe("parts of a split E2E file", () => {
   }, 60_000);
 
   // Run from a developer's tmux pane, ci-run-files.sh inherits TMUX, which
-  // makes tmux find the developer's server in place of the script's own: its
-  // kill-server stopped it (FXC-3256). A private server, under a TMUX_TMPDIR
+  // makes tmux find the developer's server in place of the script's own, and
+  // its kill-server would stop it. A private server, under a TMUX_TMPDIR
   // of its own, stands in for the developer's here.
   test.skipIf(!Bun.which("tmux"))("ci-run-files.sh never reaches the tmux server that TMUX names", () => {
     const outer = mkdtempSync(join(tmpdir(), "fx-outer-tmux-"));
@@ -829,7 +829,7 @@ describe("parts of a split E2E file", () => {
   }, 60_000);
 
   // A link among the unit's sockets could lead to a server outside the unit;
-  // ci-run-files.sh stops only real sockets (#4499 deep review).
+  // ci-run-files.sh stops only real sockets.
   test.skipIf(!Bun.which("tmux"))("ci-run-files.sh never stops a server that a link among its sockets leads to", () => {
     const outer = mkdtempSync(join("/tmp", "fx-link-tmux-"));
     const tmuxEnv: Record<string, string> = { TMUX_TMPDIR: outer };
@@ -850,8 +850,8 @@ describe("parts of a split E2E file", () => {
     }
   }, 60_000);
 
-  // A linked tmux-* folder led reset_tmux to the sockets of a server outside
-  // the unit (#4557 deep review): it stops only sockets in real folders.
+  // A linked tmux-* folder could lead reset_tmux to the sockets of a server
+  // outside the unit: it stops only sockets in real folders.
   test.skipIf(!Bun.which("tmux"))("ci-run-files.sh never stops a server in a folder that a link among its socket folders leads to", () => {
     const outer = mkdtempSync(join("/tmp", "fx-link-dir-tmux-"));
     const tmuxEnv: Record<string, string> = { TMUX_TMPDIR: outer };
@@ -948,7 +948,7 @@ describe("TLA+ driver binary", () => {
     expect(reads).toBeGreaterThan(0);
     expect(found).toEqual([]);
     // It reads every driver and checker under tests/tla, which on a loaded
-    // runner can pass Bun's 5 s default (FXC-4260).
+    // runner can pass Bun's 5 s default.
   }, 30_000);
 });
 
@@ -1956,7 +1956,7 @@ describe("fx process door", () => {
   test("no file in tests/e2e starts FX_BIN or a path to zig-out/bin/fx outside fx-spawn.ts", () => {
     expect(directFxStarts(import.meta.dir)).toEqual([]);
     // It reads every source file under tests/e2e, which on a loaded runner
-    // can pass Bun's 5 s default (FXC-4159).
+    // can pass Bun's 5 s default.
   }, 30_000);
 
   test("the scan sees each form of a direct start, and passes the door and a shell command", () => {
@@ -1992,7 +1992,7 @@ describe("fx process door", () => {
         "spawnSync(FX_BIN_DIR, []);",
       ]);
       // A file that names only one of the two words, or neither, so each
-      // branch of the scan's search of the raw bytes runs (FXC-4260).
+      // branch of the scan's search of the raw bytes runs.
       write(join(dir, "only-bin.ts"), ['execFileSync(@FX_BIN, ["--version"]);']);
       write(join(dir, "only-zig-out.ts"), ['const fx = join(@__dirname, "zig-out/bin/fx");']);
       write(join(dir, "neither.ts"), ['spawn("sh", ["-c", "exit 0"]);']);

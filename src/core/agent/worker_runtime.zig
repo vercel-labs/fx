@@ -138,7 +138,7 @@ pub const AgentTurnSettings = struct {
     };
 
     /// A child run's settings: its parent's, with what `child` brings. The
-    /// copy owns its lists, so the child frees only its own (FXC-3129); the
+    /// copy owns its lists, so the child frees only its own; the
     /// caller frees it with `deinit`.
     pub fn forChild(alloc: std.mem.Allocator, parent: AgentTurnSettings, child: Child) std.mem.Allocator.Error!AgentTurnSettings {
         var settings = try parent.clone(alloc);
@@ -188,8 +188,8 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "permission_mode", .reason = "the session's permissions; admission and the job carry them" },
     .{ .field = "yolo_acknowledged", .reason = "a one-time notice, not a setting" },
     .{ .field = "permission_rules", .reason = "the session's permissions; admission carries them" },
-    .{ .field = "agent_step_limit", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go (FXC-3069)" },
-    .{ .field = "context_limits", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go (FXC-3069)" },
+    .{ .field = "agent_step_limit", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go" },
+    .{ .field = "context_limits", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go" },
     .{ .field = "tool_placement", .reason = "which tools the host offers; its tool projection reads it" },
     .{ .field = "context_enabled", .reason = "whether the host gathers project context, a host service" },
     .{ .field = "configured_ultrafast_mode", .reason = "where ultrafast came from, for saving preferences; `ultrafast_mode` is the resolved value" },
@@ -1005,6 +1005,15 @@ pub const HeadSegmentScan = union(enum) {
 /// trace, because a cut model id would name another model.
 pub const continue_model_max_bytes: usize = durable_model.max_bytes;
 
+/// The effort and speed the agent had when the person picked a model for its
+/// waiting request. The continued request runs with them, as the line that
+/// announces the pick says.
+pub const PickedSettings = struct {
+    effort: types.ReasoningEffort,
+    fast_mode: bool,
+    ultrafast_mode: bool,
+};
+
 /// The provider and model a waiting request continues with, owned by the
 /// worker that received it.
 pub const ContinueSelection = struct {
@@ -1013,6 +1022,7 @@ pub const ContinueSelection = struct {
     model: [continue_model_max_bytes]u8 = undefined,
     /// Non-zero for a root/instance missing-model wait pick; 0 for subagents.
     wait_generation: u64 = 0,
+    settings: ?PickedSettings = null,
 
     pub fn modelText(self: *const ContinueSelection) []const u8 {
         return self.model[0..self.model_len];
@@ -4283,7 +4293,7 @@ pub const WorkerRuntime = struct {
                     // no tool call of the step runs here, whatever the step.
                     .working => self.endToolPhaseLocked(),
                     // Text after a tool call's arguments still ends in that
-                    // call, so only the next step's ends the phase (#5590).
+                    // call, so only the next step's ends the phase.
                     .thinking, .generating => if (self.tool_phase_step_id != update.step_id) self.endToolPhaseLocked(),
                 }
             },
@@ -4719,7 +4729,18 @@ pub const WorkerRuntime = struct {
         @memcpy(selection.model[0..model.len], model);
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        selection.settings = self.pickedSettingsLocked();
         self.continue_selection = selection;
+    }
+
+    /// The effort and speed a pick made now continues with: the person's
+    /// choice has already set them on this worker.
+    fn pickedSettingsLocked(self: *const WorkerRuntime) PickedSettings {
+        return .{
+            .effort = self.agent_turn_settings.effort,
+            .fast_mode = self.agent_turn_settings.fast_mode,
+            .ultrafast_mode = self.agent_turn_settings.ultrafast_mode,
+        };
     }
 
     /// Takes the selection set above, for one continue: the worker forgets it,
@@ -4840,6 +4861,7 @@ pub const WorkerRuntime = struct {
             .provider = pick.provider,
             .model_len = pick.model.len,
             .wait_generation = held.generation,
+            .settings = self.pickedSettingsLocked(),
         };
         @memcpy(selection.model[0..pick.model.len], pick.model);
         held.consumed = true;
@@ -5999,8 +6021,8 @@ fn enqueueTestCompaction(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn
 }
 
 test "the queued work test helpers free what they made when an allocation fails" {
-    // From #6035's deep review: queueTestPrompt and the compaction tasks the
-    // tests built left their earlier copies when a later allocation failed.
+    // queueTestPrompt and the compaction tasks the tests build free their
+    // earlier copies when a later allocation fails.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
             {
@@ -6089,9 +6111,8 @@ test "a stop of a running turn cancels it and keeps its cancel in the same locke
 }
 
 test "a ninth stop before its take never drops a stop that a take still reads (R2.4, D108)" {
-    // `tests/tla/turn_cancel/TurnCancel.tla` StopReachesItsTurn: the stops
-    // lived in eight places, and a ninth dropped the oldest, whose turn then
-    // began as if never stopped (#5232's review).
+    // `tests/tla/turn_cancel/TurnCancel.tla` StopReachesItsTurn: a ninth
+    // stop drops no older stop, so no turn begins as if never stopped.
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
@@ -6442,6 +6463,42 @@ fn discardQueuedPrompt(
         image_attachments.deleteUnreferencedImageSnapshots(prompt.images, retained_images);
     }
     freeQueuedPrompt(alloc, prompt);
+}
+
+test "a model pick for a waiting request carries the effort and speed the agent has then" {
+    var runtime = WorkerRuntime{};
+    runtime.active_turn_id = 3;
+    runtime.agent_turn_settings.effort = types.ReasoningEffort.literal("high");
+    runtime.agent_turn_settings.ultrafast_mode = true;
+    const gen = runtime.beginMissingModelWait(.{
+        .turn_id = 3,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .model = "alpha",
+        .account_id = null,
+        .gateway_team = null,
+    });
+    try std.testing.expect(runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .model = "beta",
+    }));
+    const root = (runtime.takeContinueSelectionForGeneration(gen) orelse return error.TestExpectedSelection).settings.?;
+    try std.testing.expectEqualStrings("high", root.effort.label());
+    try std.testing.expect(!root.fast_mode);
+    try std.testing.expect(root.ultrafast_mode);
+
+    // A subagent view's pick carries them the same way.
+    runtime.agent_turn_settings.fast_mode = true;
+    runtime.agent_turn_settings.ultrafast_mode = false;
+    runtime.setContinueSelection(.gateway, "gamma");
+    const view = (runtime.takeContinueSelection() orelse return error.TestExpectedSelection).settings.?;
+    try std.testing.expectEqualStrings("high", view.effort.label());
+    try std.testing.expect(view.fast_mode);
+    try std.testing.expect(!view.ultrafast_mode);
 }
 
 test "tryContinueMissingModelWait validates identity, rejects same/overlong/stale/repeated picks, and claims once" {
@@ -8131,7 +8188,7 @@ pub fn freeSkillDisplaySpans(alloc: std.mem.Allocator, spans: []SkillDisplaySpan
 }
 
 test "skill copies free what they copied when an allocation fails" {
-    // From #5779's deep review: a failed path copy left its name's copy.
+    // A failed path copy frees its name's copy.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
             const bindings = [_]SkillBinding{
@@ -8158,7 +8215,7 @@ test "skill copies free what they copied when an allocation fails" {
 }
 
 test "a command output event's copy frees what it copied when an allocation fails" {
-    // From #5779's deep review: a failed text copy left the call id's copy.
+    // A failed text copy frees the call id's copy.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
             const event: WorkerEvent = .{ .command_output = CommandOutputChunk.init(
@@ -9963,9 +10020,6 @@ test "steering during a tool-producing step asks the coming tool to yield" {
     try std.testing.expect(!runtime.tool_yield_requested.load(.seq_cst));
 }
 
-// From #6039's deep review (FXC-4659): a steer typed after the next step took its steering and before that step
-// left the tools phase waited for a tool that no longer ran, so it neither stopped the step's PreCompact hook nor
-// joined its request.
 test "steering that waited for a step's tools cuts the turn short once a phase ends the tools phase" {
     const alloc = std.testing.allocator;
     const Ending = struct { name: []const u8, step_id: u64, phase: types.TurnPhase };
@@ -10017,9 +10071,6 @@ test "an image steer that waited for a step's tools ends the turn to run next on
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
 }
 
-// From #6478's deep review (FXC-4720): a reply that ended the tools phase as it finished asked the turn to stop for
-// the steer that waited, and the boundary right after the reply then took nothing while that cancel stood, so the
-// steer ran as a turn of its own.
 test "a boundary after the tools phase ended takes the steer that waited and spends the cancel it asked for" {
     const alloc = std.testing.allocator;
     for ([_]SteeringBoundaryKind{ .model, .finalizing }) |kind| {
@@ -10085,8 +10136,6 @@ test "the person's cancel after a steer's own still ends the turn at a boundary 
     }
 }
 
-// From #6580's deep review (FXC-4793): on a turn's last step nothing settled the cancel the tools phase's end asked
-// for, so it stopped the finished reply's Stop hooks and turned the reply into a failure or an interruption.
 test "a release after the tools phase ended spends the cancel it asked for and keeps the prompt queued" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |image| {
@@ -10153,7 +10202,7 @@ test "a phase that ends the tools phase leaves mail and a step's own text after 
     runtime.active_turn_id = 41;
     try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
 
-    // Text the model writes after a tool call's arguments still ends in that call (#5590).
+    // Text the model writes after a tool call's arguments still ends in that call.
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer during the tool call", "model"));
     try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .generating } });
     try std.testing.expectEqual(@as(?u64, 7), runtime.tool_phase_step_id);
@@ -14921,8 +14970,8 @@ fn makePromptWithHistory(alloc: std.mem.Allocator, text: []const u8, earlier: []
 }
 
 test "the test prompt helpers free what they made when an allocation fails" {
-    // From #5973's deep review: makePrompt and makePromptWithHistory left
-    // their earlier copies when a later allocation failed.
+    // makePrompt and makePromptWithHistory free their earlier copies when a
+    // later allocation fails.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
             const plain = try makePrompt(alloc, "hello", "model");
@@ -16611,7 +16660,7 @@ test "eb03: admitPrompt OOM rolls back accepted input and popQueuedSteerForEdit 
     try std.testing.expectEqual(@as(?u64, 202), runtime.queued_prompts.items[0].input_id);
 }
 
-test "FXC-4084: a prompt recorded before the worker keeps its one record through admission, and a refusal leaves it to the caller" {
+test "a prompt recorded before the worker keeps its one record through admission, and a refusal leaves it to the caller" {
     const alloc = std.testing.allocator;
     const HookState = struct {
         next_id: u64 = 300,

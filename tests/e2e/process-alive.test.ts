@@ -1,6 +1,5 @@
 // Tests for the process helpers the E2E tests share (`process-alive.ts`): the
-// pids a test may signal, and the wait for a pid that a shell writes to a file
-// (FXC-4311).
+// pids a test may signal, and the wait for a pid that a shell writes to a file.
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -115,7 +114,7 @@ describe("pidWrittenTo", () => {
         `timed out waiting for a pid in ${path}; it holds ${JSON.stringify(text ?? "")}; its folder holds:\n`,
       );
     }
-    // The folder shows a pid file that went to another name (FXC-4302).
+    // The folder shows a pid file that went to another name.
     await expect(pidWrittenTo(join(folder, "missing"), { timeoutMs: 100 })).rejects.toThrow('\nempty (0 characters): ""\nfirst-process (2 characters): "1\\n"');
   });
 

@@ -1063,7 +1063,7 @@ describe("a command grant names its placement and project (A1, AC-13)", () => {
   }, TIMEOUT * 3);
 });
 
-// ---- FXC-2596: a hostile refusal reaches the model encoded and the person plain ----
+// ---- A hostile refusal reaches the model encoded and the person plain ----
 
 // The text as it sits inside a JSON string, without the quotes.
 function jsonText(text: string): string {
@@ -1179,7 +1179,7 @@ async function expectHostileRefusal(options: {
   );
 }
 
-describe("FXC-2596: a hostile sandbox config or provider refusal shows plain text to the person", () => {
+describe("a hostile sandbox config or provider refusal shows plain text to the person", () => {
   test("a config path with ESC, BEL, LF and a quote: the model gets it encoded, the log and ACP plain", async () => {
     await expectHostileRefusal({
       call: "call_hostile_config",
@@ -1205,7 +1205,7 @@ describe("FXC-2596: a hostile sandbox config or provider refusal shows plain tex
   }, TIMEOUT * 3);
 });
 
-describe("FXC-2621: a hostile remote cwd refusal shows plain text to the person", () => {
+describe("a hostile remote cwd refusal shows plain text to the person", () => {
   test("a workspace folder with ESC, BEL, LF and a quote: the encoded text, the log and ACP show plain text", async () => {
     await expectHostileRefusal({
       call: "call_hostile_cwd",
@@ -3549,7 +3549,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     const overlap = spawnRemote(repo, "mkdir -p zig-out/bin && echo O > zig-out/bin/fx && sleep 30", [], ["zig-out/bin"]);
     await waitFor(() => execsSince(before) >= 2);
     // The shell's > creates the file before echo writes in it, so the stop
-    // waits for the text, not only for the file (FXC-4344).
+    // waits for the text, not only for the file.
     await waitForFileState(join(sandboxRoot, "zig-out", "bin", "fx"), (state) => state === "O\n", {
       timeoutMs: TIMEOUT,
       describe: "the overlapping run's line O",
@@ -3951,7 +3951,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       expect((await runRemote(repo, "true")).code).toBe(0);
       const stopping = spawnRemote(repo, "echo made > made.txt; sleep 30");
       // The shell's > creates the file before echo writes in it, so the stop
-      // waits for the text, not only for the file (FXC-4344).
+      // waits for the text, not only for the file.
       await waitForFileState(join(runner.api.remotePath(repo), "made.txt"), (state) => state === "made\n", {
         timeoutMs: TIMEOUT,
         describe: "the stopped run's line made",

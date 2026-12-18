@@ -1280,8 +1280,8 @@ test "a frame may go out only once the tail of the last one went out, as the TUI
 }
 
 test "the shadow terminal reads past a link or a mark flood longer than the engine reads" {
-    // From #4644's deep review: the shadow reads every byte the transcript
-    // writes, and failed on such a link or flood.
+    // The shadow reads every byte the transcript writes, such a link or
+    // flood too.
     const Shell = struct {
         layout: struct { cols: u16 = 20, rows: u16 = 2 } = .{},
         shadow_vt: ?*vt_emulator.Grid = null,

@@ -760,9 +760,6 @@ test "a page build asked to stop ends at its next checkpoint with no page" {
     try std.testing.expect(task.takePreparedWindow() == null);
 }
 
-// FXC-4303: the page build made its checkpoint only after the projection
-// build, so a close, a resize, or a newer page waited for the whole
-// projection, such as the wrap of a retained command block of up to 1 MiB.
 test "a page build asked to stop ends inside its projection build" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     // More units than the checkpoint's work between two polls, and the rest

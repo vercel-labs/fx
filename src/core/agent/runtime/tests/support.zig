@@ -809,6 +809,9 @@ pub const FakeAgentRuntimeDeps = struct {
     missing_model_selected: ?[]const u8 = null,
     missing_model_selected_gen: u64 = 0,
     missing_model_force_stale_gen: bool = false,
+    /// The effort and speed each missing-model pick carries; null keeps the
+    /// request's own.
+    missing_model_settings: ?runtime_deps.PickedSettings = null,
     /// Picks the next of `missing_model_picks` for the open missing-model
     /// wait as soon as its error notice shows, as a person who picks at once
     /// does, and sets the flag: before fx reports the failure to the
@@ -1691,7 +1694,7 @@ pub const FakeAgentRuntimeDeps = struct {
         self.missing_model_selected = null;
         self.missing_model_selected_gen = 0;
         if (gen != expected_generation) return null;
-        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
+        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model), .settings = self.missing_model_settings };
     }
 
     fn askOutOfCredits(raw: *anyopaque) !runtime_deps.OutOfCreditsChoice {

@@ -51,7 +51,7 @@ pub const default_profile_name = "default";
 pub const max_profile_name_len: usize = 40;
 
 /// Whether a captured command runs once, as a background streaming monitor, or
-/// on a recurring monitor schedule (`vercel-labs/fx/92`).
+/// on a recurring monitor schedule.
 pub const MonitorKind = enum {
     none,
     stream,

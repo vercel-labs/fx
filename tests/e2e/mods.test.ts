@@ -659,7 +659,7 @@ describe("fx mod add on a live terminal", () => {
   }
 
   /// A paste's end marker may be forged, so fx reads the line after it to
-  /// its end before it gives the terminal back (vercel-labs/fx/250): waits
+  /// its end before it gives the terminal back: waits
   /// until fx says so, then presses Enter.
   async function pressEnterAtLineWait(session: PtySession) {
     expect(await session.waitForOutput((output) => output.includes("Waiting for the end of a line before fx exits. Press Enter to go on."), 30_000)).toBe(true);
@@ -668,8 +668,7 @@ describe("fx mod add on a live terminal", () => {
 
   // Input that waits before the question is no answer: a typed y, or the
   // start of a paste that began before paste mode was on and so has no
-  // markers, whose late y would otherwise count (vercel-labs/fx#6281
-  // review F1, vercel-labs/fx/201).
+  // markers, whose late y would otherwise count.
   test.each([
     ["a y typed before it shows", "y\r"],
     ["an unmarked paste's start before it shows, then a y after", "nope"],
@@ -711,7 +710,7 @@ describe("fx mod add on a live terminal", () => {
 
   // An unmarked paste's start waits before the question, and its next line
   // comes after it shows: the question answers no, reads the rest of that
-  // line first, and leaves nothing for the shell to run (vercel-labs/fx/206).
+  // line first, and leaves nothing for the shell to run.
   test("an unmarked paste's next line after the question is read with it, so nothing of it reaches the shell", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {
@@ -759,8 +758,8 @@ describe("fx mod add on a live terminal", () => {
 
   // Paste mode is on from the command's start, so a paste that begins while
   // fx fetches has markers. One still open when the question shows is read
-  // to its end marker, the answer is no, and none of it reaches the shell
-  // (vercel-labs/fx/206). The test sends markers only when paste mode is on,
+  // to its end marker, the answer is no, and none of it reaches the shell.
+  // The test sends markers only when paste mode is on,
   // as a terminal does.
   test("a paste that starts while fx mod add fetches and ends after the question shows is read to its end, so none of it reaches the shell", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
@@ -796,7 +795,7 @@ describe("fx mod add on a live terminal", () => {
 
   // A forged end marker in a paste's text closes the paste tracker while
   // the paste's line goes on; the question reads that line to its end, so
-  // nothing of it reaches the shell (vercel-labs/fx/228).
+  // nothing of it reaches the shell.
   test("a paste with a forged end marker and no newline while fx mod add fetches leaves nothing of its line for the shell", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {
@@ -832,7 +831,7 @@ describe("fx mod add on a live terminal", () => {
 
   // A command that ends before it asks reads none of the input that waited:
   // a paste that started before it keeps its start marker for the shell,
-  // which then takes it as a paste, as before (vercel-labs/fx/214).
+  // which then takes it as a paste, as before.
   test("fx mod add that ends before its question leaves a paste that started before it whole for the shell", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {
@@ -941,7 +940,7 @@ describe("fx mod add on a live terminal", () => {
       try {
         expect(await waitForInstallQuestion(session)).toBe(true);
         // The terminal sends a paste between its markers, as bracketed paste
-        // mode asks (vercel-labs/fx#6281 review F1).
+        // mode asks.
         session.write("\x1b[200~y\r\x1b[201~");
         await pressEnterAtLineWait(session);
         const exit = await session.waitForExit(45_000);
@@ -3042,7 +3041,7 @@ describe("mods change a running fx", () => {
       const sent = sentSince(f, first);
       expect(sent).toContain("second while the first waits");
       expect(sent).not.toContain("first under locked pins");
-      // FXC-4084: each prompt was recorded when it left the composer. The cancelled one's record is withdrawn, so
+      // Each prompt is recorded when it leaves the composer. The cancelled one's record is withdrawn, so
       // no resume gives it back, and the one that took its place keeps its own until its turn delivers it.
       expect(acceptedLineCounts(f.home, onlySessionId(f.home))).toMatchObject({
         "first under locked pins": { accepted: 1, delivered: 0, withdrawn: 1 },

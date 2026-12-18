@@ -33,7 +33,7 @@
 # after the return of a prompt that waits for a hook check.
 #
 # SubmitRecord models the session log's record of each prompt the person
-# sends, through the gate, the worker, and a crash (FXC-4084).
+# sends, through the gate, the worker, and a crash.
 # record-design.cfg must pass. record-current.cfg is fx before the change: the
 # gate's prompts have no record while they wait, so a crash loses them. Each
 # record-mutant-*.cfg plants one bug: the worker records a handed-over prompt

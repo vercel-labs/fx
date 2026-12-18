@@ -995,7 +995,7 @@ pub fn Runtime(comptime App: type) type {
             persistence.launch_effort_choice = choices.effort;
         }
 
-        /// A turn's check accepted the launch `--effort` (#4479): the session
+        /// A turn's check accepted the launch `--effort`: the session
         /// keeps it as the person's choice, and so does every session this
         /// launch starts or resumes later. Only the effort changes.
         pub fn saveLaunchEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) void {
@@ -1400,7 +1400,7 @@ pub fn Runtime(comptime App: type) type {
             // which its run takes from its session. The launch profile is a
             // settings source: it reaches the first agent's run through the
             // launch's process overrides while it is active, and its session
-            // keeps only what it keeps without one (ruling A of FXC-3190).
+            // keeps only what it keeps without one.
             const later_instance = if (comptime @hasField(App, "main_agent")) agent != &app.main_agent else true;
             if (comptime agents.hasAgentField(App, "profile")) {
                 if (start == .instance_start and later_instance) {
@@ -1480,7 +1480,7 @@ pub fn Runtime(comptime App: type) type {
         /// Resuming or replacing a session is a choice of conversation: a key
         /// save started before it only stores its key, so it never moves the
         /// new conversation to another provider, even one on the same
-        /// provider and credential (`vercel-labs/fx/100`).
+        /// provider and credential.
         fn noteConversationChoice(app: *App) void {
             if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
         }
@@ -13371,7 +13371,7 @@ test "upgrade notice body identifies stable notes and dev changes" {
 }
 
 test "an upgrade notice underlines its notes link and nothing after it, on every row the notice wraps to" {
-    // From #5865's deep review (FXC-4189): the notes label is the notice
+    // The notes label is the notice
     // body that fx builds with styles inside a link, its own underline on
     // and off (`update_notes.Destination.writeHyperlinkLabel`).
     const alloc = std.testing.allocator;
@@ -20543,7 +20543,7 @@ test "a /new after Esc leaves the closed session's Cancelling for it, and the ne
     try initSwitchSaveNoticeTestApp(&app);
 
     // Esc said "Cancelling…" for turn 41, and its mark is not synced yet.
-    // Turns 39 and 40's notices wait below it (#6032's deep review).
+    // Turns 39 and 40's notices wait below it.
     app.agent().cancel_notice = .{ .turn = agents.NoticeTurn.of(41).?, .shown_on = .line };
     for ([_]u64{ 39, 40 }) |turn| try std.testing.expect(app.agent().closing_cancel_notices.park(.{ .turn = agents.NoticeTurn.of(turn).?, .shown_on = .line }));
     try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
@@ -20672,7 +20672,7 @@ test "a fresh switch that fails after it dropped a prompt which had not started 
     try std.testing.expectEqual(@as(usize, 0), app.agent().session_persistence.switch_dropped_unstarted_prompts);
 }
 
-test "FXC-2245: TUI resume uses display_output when present and falls back to output" {
+test "TUI resume uses display_output when present and falls back to output" {
     const new_output = "Path not found: nowhere&quot;dir";
     const old_output = "Path not found: old&quot;dir";
     const alloc = std.testing.allocator;

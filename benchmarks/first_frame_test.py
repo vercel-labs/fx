@@ -223,8 +223,8 @@ class RunOnceStartFailureTests(unittest.TestCase):
 
 class RunOnceInterruptTests(unittest.TestCase):
     def test_an_interrupt_kills_and_reaps_an_fx_that_ignores_hangup(self) -> None:
-        # The deep review of #6802: closing the terminal only sent SIGHUP, so
-        # Ctrl+C left an fx that ignores it running in its own session.
+        # Closing the terminal sends SIGHUP, so Ctrl+C also kills and reaps an
+        # fx that ignores it and runs in its own session.
         from unittest import mock
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -270,8 +270,8 @@ SCRIPT_PATH = pathlib.Path(__file__).with_name("first_frame.py")
 
 class FirstFrameUsageTests(unittest.TestCase):
     def test_flags_out_of_range_are_usage_errors(self) -> None:
-        # The deep review of #6802: `--window inf` or `nan` never sent Ctrl+D,
-        # so run_once waited forever.
+        # `--window inf` or `nan` would never send Ctrl+D, so run_once would
+        # wait forever.
         cases = (
             ("--window", "inf"),
             ("--window", "nan"),
@@ -337,9 +337,9 @@ def first_signal_check_passes():
 
 
 class PollProcessGoneTests(unittest.TestCase):
-    # The deep review of #5000: os.kill(pid, 0) alone took a zombie for a
-    # running process, so under a subreaper that reaps late the poll waited
-    # out its deadline for a grandchild that had exited.
+    # os.kill(pid, 0) alone takes a zombie for a running process, so under a
+    # subreaper that reaps late the poll would wait out its deadline for a
+    # grandchild that has exited.
 
     def test_a_child_that_exited_and_is_not_reaped_is_gone(self) -> None:
         child = exited_unreaped_child()
@@ -360,8 +360,8 @@ class PollProcessGoneTests(unittest.TestCase):
         self.assertFalse(poll_process_gone(os.getpid(), deadline_s=0.2))
 
     def test_a_process_that_its_reaper_takes_is_gone(self) -> None:
-        # FXC-3651: /proc shows a zombie as dead ("X") while its reaper takes
-        # it, and running() took that for a process that still ran.
+        # /proc shows a zombie as dead ("X") while its reaper takes it, and
+        # running() must not take that for a process that still runs.
         from unittest import mock
 
         for state in ("X", "x"):
@@ -395,9 +395,9 @@ class ProcessStateWithoutProcTests(unittest.TestCase):
             self.assertIsNone(process_state.process_state(child.pid))
 
     def test_a_process_that_proc_hides_or_another_user_owns_is_running(self) -> None:
-        # The deep review of #5022: a /proc record that refuses to be read
-        # (hidepid=1) raised PermissionError, and so did os.kill(pid, 0) for
-        # another user's pid, which is there.
+        # A /proc record that refuses to be read (hidepid=1) raises
+        # PermissionError, and so does os.kill(pid, 0) for another user's pid,
+        # which is there.
         from unittest import mock
 
         real_exists, real_read_text = pathlib.Path.exists, pathlib.Path.read_text
@@ -419,7 +419,7 @@ class ProcessStateWithoutProcTests(unittest.TestCase):
                 self.assertTrue(process_state.running(12345))
 
     def test_a_live_process_whose_state_cannot_be_read_is_running(self) -> None:
-        # The #5017 gate: a hidden pid, or a `ps` that prints nothing for a
+        # A hidden pid, or a `ps` that prints nothing for a
         # process that runs, is not a process that stopped.
         from unittest import mock
 

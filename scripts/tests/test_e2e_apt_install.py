@@ -196,8 +196,8 @@ INSTALL_AZURE = ("install", True)
 
 
 class StepScriptTests(unittest.TestCase):
-    # The deep review of #6054: a deeper copy of the step's name line, as in a
-    # block scalar, counted as a second step.
+    # A deeper copy of the step's name line, as in a block scalar, is no
+    # second step.
     DOC_STEP = "      - name: Doc\n        run: |\n" + "    " + STEP
 
     def setUp(self) -> None:

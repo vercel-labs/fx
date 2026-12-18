@@ -41,7 +41,7 @@ fn holdsSecret(owner: Owner) bool {
 /// that carries the paste's late end marker: the bytes after the marker in
 /// that delivery came with the paste, as `Finish` says of a paste that did
 /// not stall, such as the rest of a paste that held an end marker of its
-/// own, or the terminal's next block of it (vercel-labs/fx/164). A new
+/// own, or the terminal's next block of it. A new
 /// paste, or `paste_stall_ms` with no bytes, ends the drop too, so a key
 /// after a quiet gap is the person's. The caller still lets Esc and Ctrl+C
 /// act as keys while it drops, so a person can always get out. In the
@@ -52,11 +52,11 @@ fn holdsSecret(owner: Owner) bool {
 /// A decision's paste is the exception, over an approval, its amendment, or
 /// a choice: a paste can pause in transit for any length of time, so no
 /// quiet gap tells that it ended, and a digit or an Enter it sends late
-/// would approve or choose (vercel-labs/fx/163, vercel-labs/fx/204). Its hold
+/// would approve or choose. Its hold
 /// never ends by a quiet gap, in any block, nor when its decision closes,
 /// by a cancel key or from elsewhere: the paste's rest must answer no later
-/// approval (vercel-labs/fx/177) and type no command into the composer
-/// (vercel-labs/fx/181, vercel-labs/fx/219). It ends only at the end of the
+/// approval and type no command into the composer.
+/// It ends only at the end of the
 /// delivery that carried its end marker, or with a new paste, whose text
 /// goes to its owner as a paste. Esc and Ctrl+C still cancel, deny, or arm
 /// the exit.
@@ -106,7 +106,7 @@ pub const LateRest = struct {
     /// decision's hold: that block's markers frame every byte up to its end
     /// marker as pasted, so a quiet gap in it never tells that the paste
     /// ended, and a digit it sends late would approve or choose, as the next
-    /// block of a decision's own paste would (vercel-labs/fx/224). An
+    /// block of a decision's own paste would. An
     /// unframed rest keeps its own owner's rule. Returns whether the hold
     /// became one.
     pub fn holdNextBlockForDecision(self: *LateRest, owner: Owner) bool {
@@ -123,8 +123,7 @@ pub const LateRest = struct {
 
     /// The drop ends only at its end marker's delivery, as a decision's
     /// does: for a paste over a menu, where Enter acts as on a decision,
-    /// such as `/settings` setting the permission mode
-    /// (vercel-labs/fx#6281 review B3).
+    /// such as `/settings` setting the permission mode.
     pub fn holdToEndMarker(self: *LateRest) void {
         std.debug.assert(self.active());
         self.until_end_marker = true;
@@ -220,7 +219,7 @@ pub const LateRest = struct {
 
     /// Whether no byte came for `paste_stall_ms` up to `now_ms`. A decision's
     /// hold is never quiet, in any block: a quiet gap never tells that its
-    /// paste ended (vercel-labs/fx/204). A cancel key keeps it live (R2.1).
+    /// paste ended. A cancel key keeps it live (R2.1).
     /// Nor is a drop after its late end marker: it ends with that marker's
     /// delivery, once the decoder ends the sequence the delivery cut
     /// (`sequenceTimeoutMs`), which may be a kept Esc, not a dropped byte.
@@ -1559,11 +1558,10 @@ test "a decision's late rest is never quiet, and its end marker ends it only wit
     late.begin(.decision_prompt, 0);
     late.noteByte(10);
     late.dropEvent();
-    // However long the pause (vercel-labs/fx/163).
+    // However long the pause.
     try std.testing.expect(!late.quiet(10 + 24 * 3600 * 1000));
     try std.testing.expect(!late.endsAtDelivery());
-    // The bytes after the end marker in its delivery came with the paste
-    // (vercel-labs/fx/164).
+    // The bytes after the end marker in its delivery came with the paste.
     late.noteEndMarker();
     try std.testing.expect(late.endsAtDelivery());
     try std.testing.expectEqual(@as(usize, 1), late.end(.late_end_marker));
@@ -1607,7 +1605,7 @@ test "a late rest's next block takes every key until its own end marker or a can
         late.noteByte(10 + paste_stall_ms);
         try std.testing.expect(late.cancelActs());
         late.keepEvent();
-        // A quiet gap never ends a decision's hold (vercel-labs/fx/204).
+        // A quiet gap never ends a decision's hold.
         const later = 10 + 2 * paste_stall_ms;
         try std.testing.expectEqual(!LateRest.isDecision(owner), late.quiet(later));
         // Its end marker ends the block, and the drop with its delivery.

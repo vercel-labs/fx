@@ -22,12 +22,12 @@
 \*                          its final cells, as it will commit. The open line shows only its
 \*                          decided prefix, in its final cells: fx shows whole words, so the
 \*                          last word of the open line waits, and so does everything from an
-\*                          "o" that has no "c" yet (FXC-2779). A blank comes before every
+\*                          "o" that has no "c" yet. A blank comes before every
 \*                          token except a "c" and a token right after an "o", as
 \*                          tests/tla/drivers/assistant_stream/encode.ts writes them, so a
 \*                          word is a run of tokens with no blank inside. A decided prefix
 \*                          whose tokens are only "o" and "c" shows nothing (rule A).
-\*   "current_repair"       fx before FXC-2779: the open line is repaired. An "o" opens bold
+\*   "current_repair"       earlier fx: the open line is repaired. An "o" opens bold
 \*                          to the end of the held text, and a run of adjacent "c" with no
 \*                          open "o" before it shows as marks once a token other than "c"
 \*                          follows it on the line (rule B). A word shown bold under an "o"

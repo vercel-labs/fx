@@ -710,10 +710,6 @@ fn expectPresentationSafe(text: []const u8) !void {
     }
 }
 
-// From #5723's deep review (FXC-4042): a control byte ends an unfinished
-// CSI, and the decoder wrote the bytes it held for it as they were, so a C1
-// control in UTF-8 among them reached the terminal. VTE, Konsole and
-// Alacritty act on one: an OSC can set the window title.
 test "an unfinished escape writes the C1 controls it holds as text" {
     const alloc = std.testing.allocator;
     const Case = struct { raw: []const u8, record: []const u8 };
@@ -726,12 +722,12 @@ test "an unfinished escape writes the C1 controls it holds as text" {
         // An OSC that the stream ends before its terminator.
         .{ .raw = "\x1b]\xc2\x9d0;title", .record = "\\x1b]\\u{009d}0;title" },
         // The bytes of a letter that the stream cut keep their place: at the
-        // end of the escape, and before the ASCII after them (FXC-4066).
+        // end of the escape, and before the ASCII after them.
         .{ .raw = "\x1b]\xe2\x82", .record = "\\x1b]\\xe2\\x82" },
         .{ .raw = "\x1b[\xc2?25\x01", .record = "\\x1b[\\xc2?25\\x01" },
         // A cut letter that fills the escape's last byte is written before
         // the "..." for the bytes it had no room for, so it never joins the
-        // text after them (#5742's deep review).
+        // text after them.
         .{
             .raw = "\x1b[" ++ @import("../shared/text_utils.zig").repeat("0", 61) ++ "\xc2\x9d\x01\x9d\n",
             .record = "\\x1b[" ++ @import("../shared/text_utils.zig").repeat("0", 61) ++ "\\xc2...\\x9d",

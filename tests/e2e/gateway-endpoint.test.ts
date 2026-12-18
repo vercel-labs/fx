@@ -536,7 +536,7 @@ describe("gateway endpoint setting", () => {
     const before = readFileSync(settingsPath(fixture.home), "utf8");
     // Only the names the test sets reach fx, so a name on
     // DEFAULT_UNSET_ENV_KEYS in this shell, such as FX_AUTH_MODE, cannot
-    // change the sign-in (FXC-4179).
+    // change the sign-in.
     const env = plainEnv(fxChildEnv({ ...fxEnv(fixture), AI_GATEWAY_API_KEY: undefined }));
     const login = Bun.spawnSync(["python3", "-c", PASTE_DRIVER, "vck_saved_for_later", FX_BIN, "login", "vercel", "--api-key"], { env, cwd: fixture.home });
     const out = login.stdout.toString();

@@ -399,15 +399,13 @@ class DetectCiNeedTests(unittest.TestCase):
         ), libfx=True, mcp=False, subagent=True)
 
     def test_the_agent_views_runtime_needs_the_subagent_check(self) -> None:
-        # The deep review of #6716: this file holds the view's lent cards
+        # This file holds the view's lent cards
         # (subagent/ViewWaits.tla) and the drop notice of a session change
         # or close (submit_gate/SubmitGate.tla NoSilentDrop), which the
         # subagent jobs check and drive.
         self.commit_each(("src/core/app/app_agents_runtime.zig",), libfx=False, mcp=False, subagent=True)
 
     def test_every_list_of_the_subagent_jobs_models_names_each_one(self) -> None:
-        # The deep review of #6716: the submit gate model joined the jobs,
-        # and these lists of what the jobs run went on without it.
         workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         folders = subagent_job_model_folders(workflow)
         self.assertIn("submit_gate", folders)

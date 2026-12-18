@@ -20,7 +20,7 @@
 #
 # Model-check logins kept side by side per login key (LoginPerTeam.tla, run
 # through LoginPerTeamMC.tla; gen-login-per-team-cfgs.sh writes the configs),
-# FXC-3064: two fx processes, three chats, two keys. Design B is the landed
+# with two fx processes, three chats, two keys. Design B is the landed
 # store: entries per key and an index under one lock, and the tokens once per
 # account in a credential under its own lock, with a login key per chat. The
 # current-* configs are fx before it, one record for every team, and

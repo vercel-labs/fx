@@ -144,16 +144,15 @@ class CiJobLimitTests(unittest.TestCase):
                 self.assertEqual([], unlimited_jobs(path.read_text(encoding="utf-8")))
 
     def test_a_limit_that_is_not_a_positive_whole_number_is_found(self) -> None:
-        # The deep review of #6161: `30#note`, which YAML reads as the string
-        # "30#note", read as 30.
+        # YAML reads `30#note` as the string "30#note", not as 30.
         for limit in ("0", "-5", "1.5", "ten", "²", "١٠", "30#note"):
             with self.subTest(limit=limit):
                 workflow = f"on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    timeout-minutes: {limit}\n    steps: []\n"
                 self.assertEqual(["a"], unlimited_jobs(workflow))
 
     def test_a_job_header_with_a_glued_hash_does_not_join_the_job_above(self) -> None:
-        # The gate of #6193: `  lint-scripts:#note` joined the job above, so
-        # that job's limit stood in for the one removed from lint-scripts.
+        # `  lint-scripts:#note` would join the job above, so that job's limit
+        # would stand in for the one removed from lint-scripts.
         ci = CI.read_text(encoding="utf-8")
         start, end = workflow_job_span(ci, "lint-scripts")
         job = ci[start:end]
@@ -170,8 +169,8 @@ class CiJobLimitTests(unittest.TestCase):
                 self.assertEqual([], unlimited_jobs(workflow))
 
     def test_the_job_key_reader_reads_no_comment_or_space_as_a_value(self) -> None:
-        # The deep review of #6760: `    runs-on: # note` read as the image
-        # "# note", and `    runs-on:   ` as " ". YAML reads no value there.
+        # YAML reads no value in `    runs-on: # note` or `    runs-on:   `,
+        # not the image "# note" or " ".
         for line in ("    runs-on: # note", "    runs-on:   ", "    runs-on:"):
             with self.subTest(line=line):
                 self.assertEqual("", job_key(f"{line}\n    steps: []\n", "runs-on"))

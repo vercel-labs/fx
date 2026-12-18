@@ -80,9 +80,8 @@ const tmuxTest = test.skipIf(!tmuxAvailable());
 
 /// Kills each of `sessions`, then the test's own tmux server `socketName`,
 /// and then throws the first kill's error, if one threw: a failing kill skips
-/// no later session's kill and leaves no server behind (R3.9, FXC-4338,
-/// FXC-4389). A server that is gone already fails kill-server, which leaves
-/// nothing to stop. A caller puts the rest of its cleanup in a finally around
+/// no later session's kill and leaves no server behind (R3.9). A server that
+/// is gone already fails kill-server, which leaves nothing to stop. A caller puts the rest of its cleanup in a finally around
 /// this call, so it runs too.
 async function stopSessionsAndServer(socketName: string, ...sessions: (TmuxSession | null | undefined)[]): Promise<void> {
   let failure: { error: unknown } | undefined;
@@ -178,7 +177,7 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
   }
 });
 
-// FXC-4389: a kill that throws skips no later kill, the server still goes,
+// A kill that throws skips no later kill, the server still goes,
 // and the caller gets the first kill's own error.
 tmuxTest("stopSessionsAndServer tries every kill, stops the server, and throws the first kill's error", async () => {
   const serverGone = (socketName: string) => {
@@ -196,7 +195,7 @@ tmuxTest("stopSessionsAndServer tries every kill, stops the server, and throws t
   };
   // The real kill again, for a session whose kill the test made fail, so the
   // cleanup's stopSessionsAndServer tries each kill and stops the server
-  // even when one throws (FXC-4436).
+  // even when one throws.
   const restoreKill = (session: TmuxSession | undefined) => {
     if (session) Reflect.deleteProperty(session, "kill");
   };
@@ -275,7 +274,7 @@ tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the l
 
 // A kill() that throws must not stop the end-of-run hook: it still ends that
 // session by name, and every later one, and the server exits with its last
-// session (FXC-4349).
+// session.
 tmuxTest("killLiveTmuxSessions ends every session and its server when one kill throws", async () => {
   const socketName = `fx-run-end-throw-${process.pid}-${Date.now().toString(36)}`;
   let failing: TmuxSession | undefined;
@@ -290,7 +289,7 @@ tmuxTest("killLiveTmuxSessions ends every session and its server when one kill t
     expect(existsSync(failingScript)).toBe(true);
     const stopped = await killLiveTmuxSessions().then(() => null, (error: unknown) => error);
     expect(failing.isAlive()).toBe(false);
-    // Its launch script goes too, as kill() removes it (FXC-4446).
+    // Its launch script goes too, as kill() removes it.
     expect(existsSync(failingScript)).toBe(false);
     expect(later.isAlive()).toBe(false);
     expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
@@ -302,7 +301,7 @@ tmuxTest("killLiveTmuxSessions ends every session and its server when one kill t
 });
 
 // A kill that never returns must not stop the end-of-run hook either: past its
-// time limit the hook ends that session by name and goes on (FXC-4446).
+// time limit the hook ends that session by name and goes on.
 tmuxTest("killLiveTmuxSessions goes on past a kill that never returns", async () => {
   const socketName = `fx-run-end-hang-${process.pid}-${Date.now().toString(36)}`;
   let hanging: TmuxSession | undefined;
@@ -329,7 +328,7 @@ tmuxTest("killLiveTmuxSessions goes on past a kill that never returns", async ()
 // A real kill is a run of synchronous tmux calls, which block the test process
 // and every timer in it, so the limit above cannot stop one that hangs. Each
 // call has a time limit of its own: a kill-session that blocks throws past it,
-// and the hook ends the session by name and goes on (FXC-4446). The blocking
+// and the hook ends the session by name and goes on. The blocking
 // process gets the call's own options, as tmux would.
 tmuxTest("killLiveTmuxSessions goes on past a tmux kill-session that blocks", async () => {
   const socketName = `fx-run-end-block-${process.pid}-${Date.now().toString(36)}`;
@@ -366,7 +365,7 @@ tmuxTest("killLiveTmuxSessions goes on past a tmux kill-session that blocks", as
 
 // A test's own kill() whose kill-session blocks throws past its limit without
 // ending the session, so the session stays live: the same kill() again ends
-// it, and so does the end-of-run hook, each with its launch script (FXC-4602).
+// it, and so does the end-of-run hook, each with its launch script.
 tmuxTest("a direct kill whose tmux kill-session blocks leaves the session to a later kill and the end-of-run hook", async () => {
   const socketName = `fx-direct-block-${process.pid}-${Date.now().toString(36)}`;
   let retried: TmuxSession | undefined;
@@ -409,7 +408,7 @@ tmuxTest("a direct kill whose tmux kill-session blocks leaves the session to a l
 }, 30_000);
 
 // The end-of-run hook's fallback for a kill that failed removes every file the
-// session made, its exit status too, as kill() does (FXC-4602).
+// session made, its exit status too, as kill() does.
 tmuxTest("killLiveTmuxSessions removes the exit status file of a session whose kill failed", async () => {
   const socketName = `fx-run-end-status-${process.pid}-${Date.now().toString(36)}`;
   let ended: TmuxSession | undefined;
@@ -432,7 +431,7 @@ tmuxTest("killLiveTmuxSessions removes the exit status file of a session whose k
 
 // The end-of-run hook lists each server once, and a list-sessions that blocks
 // is killed past its own limit and says nothing about the server's sessions,
-// so the hook still kills each of them, in about one limit (FXC-4602).
+// so the hook still kills each of them, in about one limit.
 tmuxTest("killLiveTmuxSessions still kills every session of a server whose list-sessions blocks", async () => {
   const socketName = `fx-run-end-list-block-${process.pid}-${Date.now().toString(36)}`;
   let first: TmuxSession | undefined;
@@ -468,7 +467,7 @@ tmuxTest("killLiveTmuxSessions still kills every session of a server whose list-
 // When TmuxSession.create fails to start the session, each tmux call of its
 // cleanup, the set-option that restores the server's history limit and both
 // kill-session calls, has the same time limit as a kill's, so a tmux that
-// blocks cannot hang the test process (FXC-4602, FXC-4680). Bun's
+// blocks cannot hang the test process. Bun's
 // execFileSync keeps the PATH it started with, so a child Bun process starts
 // with a fake tmux first on its PATH: it fails the session's start, blocks on
 // every other set-option and kill-session, and runs the rest with the real
@@ -710,10 +709,9 @@ tmuxTest("waitForCursor's timeout names an ended session, and a live session's r
   }
 });
 
-// The deep review of #5042, FOLLOW-UP 3: a process tool that its deadline's
-// SIGTERM makes exit 1 read as "nothing found", and the errors kept no
-// cause. Each fake tool is a real program; a deadline of 300 ms ends the
-// ones that do not answer.
+// A process tool that its deadline's SIGTERM makes exit 1 never reads as
+// "nothing found", and the errors keep their cause. Each fake tool is a real
+// program; a deadline of 300 ms ends the ones that do not answer.
 function withFakeProcessTools(check: (tool: (name: string) => string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "fx-process-tool-"));
   const bodies: Record<string, string> = {
@@ -808,15 +806,15 @@ test("rethrowUnlessNothingFound returns only for the tool's own exit 1 and keeps
 });
 
 test("psStateRuns counts a zombie and a process its parent is reaping as ended", () => {
-  // From #5297's deep review: Linux shows X for a moment after Z while the
-  // parent reaps the zombie, and the copies of this check took only Z.
+  // Linux shows X for a moment after Z while the parent reaps the zombie, so
+  // X counts as ended as Z does.
   for (const state of ["", " ", "Z", "Z+", "Zs", "X", "x", " X\n"]) expect(psStateRuns(state)).toBe(false);
   // Stopped by a signal or a tracer, a process can go on, so it runs.
   for (const state of ["S", "Ss", "R+", "D", "I<", "T", "t", "S+\n"]) expect(psStateRuns(state)).toBe(true);
 });
 
 test("processRuns sees a process as ended from its zombie on, also when ps shows it reaped once", () => {
-  // A planted ps answers as Linux did for #5297's builder: the process runs,
+  // A planted ps answers as Linux can: the process runs,
   // then it is a zombie, then once X while its parent reaps it, then gone.
   const dir = mkdtempSync(join(tmpdir(), "fx-ps-plant-"));
   try {
@@ -942,7 +940,7 @@ tmuxTest("the launched process PID skips the wrapper shell when the temp folder'
 tmuxTest("the launched process PID skips a child pane shell when the temp folder's name holds a single quote", async () => {
   // The child pane shell's own child gets the wrapper as an argument, so it
   // names the exit status file quoted twice, `'\''` inside `'\''`: neither the
-  // path nor its single quoting (FXC-4622).
+  // path nor its single quoting.
   const dir = mkdtempSync(join(tmpdir(), "fx-pane-it's-"));
   let session: TmuxSession | undefined;
   // The folder goes on every path after it is made, also when the write or
@@ -1364,9 +1362,9 @@ function linesHolding(text: string, needle: string): string[] {
 /// `getenvAbsolutePath`, `envOverrideText`, or `loadOptionalEnv`, or in a
 /// constant such as `strict_env` that such a call takes. It can also take
 /// its name from any other constant, such as child_env's `session_id_name`
-/// in `getenv(child_env.session_id_name)` (FXC-4099), or from a constant
+/// in `getenv(child_env.session_id_name)`, or from a constant
 /// that names such a constant, such as tool_bridge's
-/// `pub const socket_env = child_env.bridge_socket_name;` (FXC-4262).
+/// `pub const socket_env = child_env.bridge_socket_name;`.
 function fxEnvReads(src: string): Set<string> {
   const call = /\b\w*env\w*\([^)\n]*?"(FX_[A-Z0-9_]+)"/gi;
   const constant = /\b(?:const|var)\s+\w*env\w*\s*(?::\s*\[\]const u8\s*)?=\s*"(FX_[A-Z0-9_]+)"/gi;
@@ -1397,7 +1395,7 @@ function fxEnvReads(src: string): Set<string> {
   // every file for the pairs of a pub name and an FX_ name that it has not
   // searched yet, and a constant made of the name takes the pair's FX_ name.
   // A new pub pair goes to the next round, so the result is the same in any
-  // order of the files and the rounds (FXC-4291).
+  // order of the files and the rounds.
   const taken = new Map<string, Set<string>>();
   const searched = new Set<string>();
   const queue = (round: Map<string, Set<string>>, name: string, fxName: string) => {
@@ -1426,7 +1424,7 @@ function fxEnvReads(src: string): Set<string> {
   }
   // A reader's name holds env in any case, such as `getenv` or
   // `loadOptionalEnv`, and callArguments ignores case, so no file is left
-  // out for the case of its letters (FXC-4262).
+  // out for the case of its letters.
   for (const [file, text] of texts) {
     const here = constants.filter((c) => c.file === file || (c.isPub && taken.get(file)?.has(c.name)));
     if (here.length === 0) continue;
@@ -1469,10 +1467,9 @@ function takeAliases(
   }
 }
 
-// From #5696's deep review (FXC-4043): FX_SYNC_UPDATES and about 20 other
-// names fx reads were not on the list, so a developer's FX_SYNC_UPDATES=0
-// failed a test that looks for a synchronized update, and FX_TRACE_STDERR
-// would fail every test that expects an empty stderr.
+// Every name fx reads is on the list, so a developer's FX_SYNC_UPDATES=0
+// cannot fail a test that looks for a synchronized update, nor
+// FX_TRACE_STDERR every test that expects an empty stderr.
 test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except the few the harness passes on purpose", () => {
   const reads = fxEnvReads(join(REPO_ROOT, "src"));
   // A read by `getenv`, by another reader with the name after its first
@@ -1492,9 +1489,6 @@ test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS,
   // 5 s default.
 }, 30_000);
 
-// From #5934's review (FXC-4262): the scan skipped a file whose only reader
-// is camelCase, and did not follow a constant that names a constant, such as
-// tool_bridge's `pub const socket_env = child_env.bridge_socket_name;`.
 test("the FX_ read scan counts a camelCase reader and a constant that names a name constant", () => {
   const src = mkdtempSync(join(tmpdir(), "fx-env-read-scan-"));
   try {
@@ -1549,12 +1543,11 @@ test("the FX_ read scan counts a camelCase reader and a constant that names a na
   }
 });
 
-// From #6027's review (FXC-4291): the scan searched each pub name once, so a
-// name that two modules share, such as `override_env` in runner/vercel's
-// transport.zig and vercel.zig, lost the FX_ name that a later round, or a
-// later file in the same round, gave it.
+// A name that two modules share, such as `override_env` in runner/vercel's
+// transport.zig and vercel.zig, keeps the FX_ name that a later round, or a
+// later file in the same round, gives it.
 test("the FX_ read scan gives a constant every FX_ name of the shared name it is made of, whatever order the files come in", () => {
-  // The review's case: d.zig's `shared_key` gets FX_TWO only in a later
+  // The case: d.zig's `shared_key` gets FX_TWO only in a later
   // round, after `shared_key` was searched for a.zig's FX_ONE.
   const laterRound: [string, string[]][] = [
     ["a.zig", ['pub const shared_key = "FX_ONE";']],
@@ -1609,8 +1602,8 @@ test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () 
   const unset = new Set<string>(DEFAULT_UNSET_ENV_KEYS);
   expect(DEFAULT_UNSET_ENV_KEYS.filter((name, idx) => DEFAULT_UNSET_ENV_KEYS.indexOf(name) !== idx)).toEqual([]);
   expect([...switches].filter((name) => !unset.has(name)).sort()).toEqual([]);
-  // It reads every file under src/, which once passed Bun's 5 s default on a
-  // loaded runner (FXC-4097).
+  // It reads every file under src/, which can pass Bun's 5 s default on a
+  // loaded runner.
 }, 30_000);
 
 /// The phases of the `workspace_capture` items that the profile's sessions
@@ -1634,7 +1627,7 @@ tmuxFxTest("test holds in the tmux server's environment never reach fx", async (
   let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
   let session: TmuxSession | undefined;
   // Every step after the folder is made sits inside the try, whose finally
-  // removes it (FXC-4436).
+  // removes it.
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-held-env-")));
   try {
     const home = join(root, "home");
@@ -1713,9 +1706,6 @@ tmuxFxTest("test holds in the tmux server's environment never reach fx", async (
   }
 }, HELD_ENV_TEST_TIMEOUT_MS);
 
-// From #5696's deep review (FXC-4037): a developer's FX_SYNC_UPDATES=0
-// reached every test's fx, which then wrote no synchronized update, so the
-// tests that look for one failed only in that shell.
 tmuxFxTest("a shell's FX_SYNC_UPDATES never turns off a test fx's synchronized updates", async () => {
   const socketName = `fx-sync-env-${process.pid}-${Date.now().toString(36)}`;
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-sync-env-")));
@@ -1731,7 +1721,7 @@ tmuxFxTest("a shell's FX_SYNC_UPDATES never turns off a test fx's synchronized u
     // TmuxSession starts a server through fxChildEnv, which drops the name,
     // so the test starts its server first, from this shell's environment, as
     // a developer's long-lived server holds it. Then only the pane's own
-    // `-u FX_SYNC_UPDATES` keeps it from fx (FXC-4133).
+    // `-u FX_SYNC_UPDATES` keeps it from fx.
     tmux(
       [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-sync-env-seed", "sleep 60"],
       { server: socketName, env: { ...process.env }, stdio: "pipe" },
@@ -1996,7 +1986,7 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
     // TmuxSession starts a server through fxChildEnv, which drops FX_HOME,
     // so the test starts its server first, from this shell's environment, as
     // a developer's long-lived server holds it. Then only the pane's own
-    // `-u FX_HOME` keeps it from the pane (FXC-4280).
+    // `-u FX_HOME` keeps it from the pane.
     tmux(
       [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-home-seed", "sleep 60"],
       { server: socketName, env: { ...process.env }, stdio: "pipe" },
@@ -2181,7 +2171,7 @@ test.skipIf(!existsSync(FX_BIN))(
   },
 );
 
-test("FXC-1250: turnSettled is false for every live turn row and true once settled or on post-turn rows", () => {
+test("turnSettled is false for every live turn row and true once settled or on post-turn rows", () => {
   const unsettledPanes = [
     "• Running (0s) (↑6 ↓5)\n\n┃",
     "  Running (0s) (↑6 ↓5)\n\n┃",
@@ -2297,7 +2287,7 @@ function wrapStaticActivityRow(
   return rendered;
 }
 
-test("FXC-3826: wrapStaticActivityRow wraps a plain label as wrappedStaticActivityLabel does", () => {
+test("wrapStaticActivityRow wraps a plain label as wrappedStaticActivityLabel does", () => {
   for (const preserveTrailingContext of [false, true]) {
     // Wider than 3 rows only by its spaces, so its last row draws whole. The Zig test
     // "a static status label wider than its rows only by the spaces at its end draws whole"
@@ -2313,7 +2303,7 @@ test("FXC-3826: wrapStaticActivityRow wraps a plain label as wrappedStaticActivi
   }
 });
 
-test("FXC-2117: turnSettled is false for every recovery.zig live row across blink forms and narrow wraps", () => {
+test("turnSettled is false for every recovery.zig live row across blink forms and narrow wraps", () => {
   const reasons = [
     "Offline",
     "Connection lost",
@@ -2390,7 +2380,7 @@ test("FXC-2117: turnSettled is false for every recovery.zig live row across blin
   expect(failures).toEqual([]);
 });
 
-test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily-limit rows across narrow wraps", () => {
+test("turnSettled is true for recovery.zig stopped need-user and daily-limit rows across narrow wraps", () => {
   const stoppedRows: Array<{ name: string; label: string; shortLabel?: string }> = [
     { name: "dailyLimitStatus <60s", label: "⚠ Usage limit reached · resets in under a minute" },
     { name: "dailyLimitStatus h+min", label: "⚠ Usage limit reached · resets in 2 h 15 min", shortLabel: "⚠ Usage limit reached" },
@@ -2428,7 +2418,7 @@ test("FXC-2117: turnSettled is true for recovery.zig stopped need-user and daily
   expect(unexpectedUnsettled).toEqual([]);
 });
 
-test("FXC-2117: turnSettled still settles on non-live terminal failure and finished recovery notices", () => {
+test("turnSettled still settles on non-live terminal failure and finished recovery notices", () => {
   const nonLiveTexts = [
     "⚠ Network interrupted · stopped after 1 attempt\n\n┃",
     "⚠ Network interrupted · OS error, see /trace · stopped after 3 attempts\n\n┃",
@@ -2461,7 +2451,7 @@ test("FXC-2117: turnSettled still settles on non-live terminal failure and finis
   expect(unexpectedUnsettled).toEqual([]);
 });
 
-test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL line", () => {
+test("parseCompleteJsonlLines ignores a half-written trailing JSONL line", () => {
   expect(parseCompleteJsonlLines("")).toEqual([]);
   expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\n{"seq":2,"kind":"it')).toEqual([
     { seq: 1, kind: "meta" },
@@ -2569,7 +2559,7 @@ test("rootSessionIds lists only root sessions whose first complete line is in th
   }
 });
 
-test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live rows unsettled across 200/80/60/40/32 cols and blink forms while settling terminal rows", () => {
+test("turnSettled keeps without_effort_updates and cause_text live rows unsettled across 200/80/60/40/32 cols and blink forms while settling terminal rows", () => {
   const widths = [200, 80, 60, 40, 32] as const;
   const clocks = ["1s", "1m 12s", "1h 02m"] as const;
   const causeText = "local did not send a first response within 500 ms; raise timeouts.first_response_ms";
@@ -2624,7 +2614,7 @@ test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live row
 });
 
 test.skipIf(!tmuxAvailable())(
-  "FXC-2279: turnSettled stays false on a live first-response timeout row at 200 and 60 columns and settles once the turn ends",
+  "turnSettled stays false on a live first-response timeout row at 200 and 60 columns and settles once the turn ends",
   async () => {
     let calls = 0;
     const f = createConfiguredProviderFixture((body) => {
@@ -2668,7 +2658,7 @@ test.skipIf(!tmuxAvailable())(
   60_000,
 );
 
-test("FXC-2279: turnSettled stays true when a finished reply quotes live waiting or retrying suffix text", () => {
+test("turnSettled stays true when a finished reply quotes live waiting or retrying suffix text", () => {
   const c2Pane200 = [
     "𝒇x v0.0.18 · Run /help for commands",
     "",
@@ -2752,7 +2742,7 @@ function expiredWaitCause(name: string, bound: string): string {
   return `${name} did not send a first response within ${bound}; raise timeouts.first_response_ms`;
 }
 
-test("FXC-2321: turnSettled stays false on live cause_text rows for every connection name length, bound, width, blink form, and steering banner", () => {
+test("turnSettled stays false on live cause_text rows for every connection name length, bound, width, blink form, and steering banner", () => {
   const settled: Array<{ pane: string }> = [];
   let checked = 0;
   for (const name of CAUSE_ROW_CONNECTION_NAMES) {
@@ -2781,7 +2771,7 @@ test("FXC-2321: turnSettled stays false on live cause_text rows for every connec
   expect(settled).toEqual([]);
 });
 
-test("FXC-2321: turnSettled stays true on terminal cause_text rows and on a finished turn under a steering banner", () => {
+test("turnSettled stays true on terminal cause_text rows and on a finished turn under a steering banner", () => {
   const unsettled: Array<{ pane: string }> = [];
   for (const name of CAUSE_ROW_CONNECTION_NAMES) {
     for (const bound of CAUSE_ROW_BOUNDS) {
@@ -2810,7 +2800,7 @@ test("FXC-2321: turnSettled stays true on terminal cause_text rows and on a fini
 });
 
 test.skipIf(!tmuxAvailable())(
-  "FXC-2321: turnSettled stays false on live wrapped cause_text rows from the built fx and settles once the turn ends",
+  "turnSettled stays false on live wrapped cause_text rows from the built fx and settles once the turn ends",
   async () => {
     const cases = [
       // Each width breaks the cause row inside its words. A word that ends
@@ -3293,7 +3283,7 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
       // TmuxSession starts a server through fxChildEnv, which drops the name,
       // so the test starts its server first, from this shell's environment,
       // as a runner's long-lived server holds it. Then only the pane's own
-      // `-u FX_TEST_GREP_RELEASE` keeps it from the pane (FXC-4280).
+      // `-u FX_TEST_GREP_RELEASE` keeps it from the pane.
       tmux(
         [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-large-env-seed", "sleep 60"],
         { server: socketName, env: { ...process.env }, stdio: "pipe" },
@@ -3807,12 +3797,12 @@ test("every test server that holds replies through untilStopped ends them after 
   expect(problems).toEqual([]);
   expect(servers).toBeGreaterThanOrEqual(18);
   // It reads every .ts file under tests/, which on a loaded runner can pass
-  // Bun's 5 s default (FXC-4159).
+  // Bun's 5 s default.
 }, 30_000);
 
 // Every tmux command a test runs names a server of the test's own, never the
 // default server or the one TMUX names, so a test never touches the
-// developer's tmux (FXC-3256).
+// developer's tmux.
 test("a test's tmux commands name a server of its own and never tmux's default", () => {
   expect(TEST_TMUX_SERVER).toBe(`fx-e2e-${process.pid}`);
   expect(tmuxArgv(["list-sessions"])).toEqual(["tmux", "-L", TEST_TMUX_SERVER, "list-sessions"]);
@@ -3873,8 +3863,7 @@ test("the tmux call scan finds each form of a tmux command a test runs itself", 
     'run("command tmux ls");',
     'run("env TMUX_TMPDIR=/tmp/x tmux kill-ser");',
     "`tmux capturep -p -t ${name}`",
-    // The forms the #4499 deep review found missed: an option that is a
-    // digit, attached, or in a cluster, and tmux after a wrapper.
+    // An option that is a digit, attached, or in a cluster, and tmux after a wrapper.
     'execSync("tmux -2 kill-server");',
     'execSync("tmux -Ldefault kill-server");',
     'execSync("tmux -uS /tmp/tmux-1000/default kill-server");',
@@ -3938,7 +3927,7 @@ test("the helpers refuse a server that is not the caller's own, however a call n
     ["-f", "/dev/null", "-Ldefault", "list-sessions"],
     ["-uS", "/tmp/tmux-1000/default", "list-sessions"],
     // A value option at the end of a cluster takes the next word, so the
-    // option after it is still read (#4499 deep review).
+    // option after it is still read.
     ["-uf", "/dev/null", "-L", "default", "list-sessions"],
     ["-2", "-L", "default", "list-sessions"],
   ]) {
@@ -3955,8 +3944,8 @@ test("the helpers refuse a server that is not the caller's own, however a call n
 });
 
 test("a tmux shell command takes its whole command as words, and only its command's own words may be shell text", () => {
-  // tmuxShell() gave only the start of a command, so text after it could
-  // name another server (FXC-3282).
+  // A helper that gave only the start of a command would let text after it
+  // name another server.
   expect(tmuxShellCommand(["wait-for", "-S", "done"], "fx-own")).toBe("tmux -L 'fx-own' 'wait-for' '-S' 'done'");
   expect(tmuxShellCommand(["send-keys", "-t", shellWord('"$target"'), "-H", shellWord('"$@"')], "fx-own")).toBe(
     `tmux -L 'fx-own' 'send-keys' '-t' "$target" '-H' "$@"`,
@@ -4003,12 +3992,11 @@ test("no file under tests/ or benchmarks/ runs tmux except through tmux-helpers.
   walk("benchmarks");
   expect(found).toEqual([]);
   // It reads every source file under tests/ and benchmarks/, which on a
-  // loaded runner can pass Bun's 5 s default (FXC-4159).
+  // loaded runner can pass Bun's 5 s default.
 }, 30_000);
 
-// The cleanup rule of this file (R3.9, FXC-4436, FXC-4601, FXC-4675,
-// FXC-4715): once a test makes a folder with mkdtempSync, it writes no file,
-// starts no process, session, or gateway before the try whose finally removes
+// The cleanup rule of this file (R3.9): once a test makes a folder with
+// mkdtempSync, it writes no file, starts no process, session, or gateway before the try whose finally removes
 // the folder, outside a catch there; and it kills each session it makes in a
 // finally after that line, outside a catch there, with kill() or
 // stopSessionsAndServer, so the session's launch script goes with it, not only
