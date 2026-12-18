@@ -4808,11 +4808,18 @@ test "a timeout gives a runner launch a graceful stop, and kills a local command
 
         fn attempt(self: *@This(), timeout_ms: usize) !bool {
             const cfg: Config = .{ .max_command_output_bytes = 1024, .timeout_ms = timeout_ms };
-            // The timeout stops the command, so the test reads only the markers it leaves.
+            // The timeout stops the command, so the test reads only the markers
+            // it leaves. Any other error is real, and goes up (FXC-4450).
             if (self.runner) {
-                _ = executeRunnerLaunch(cfg, self.arena, self.script, self.dir) catch {};
+                if (executeRunnerLaunch(cfg, self.arena, self.script, self.dir)) |_| {} else |err| switch (err) {
+                    error.TimeoutExpired => {},
+                    else => return err,
+                }
             } else {
-                _ = executeCommand(cfg, self.arena, self.script, self.dir) catch {};
+                if (executeCommand(cfg, self.arena, self.script, self.dir)) |_| {} else |err| switch (err) {
+                    error.TimeoutExpired => {},
+                    else => return err,
+                }
             }
             return absoluteFileExists(self.ready_path);
         }
@@ -8092,7 +8099,15 @@ test "supervisor fallback force remains timeout dominant" {
                 .extra_environment = self.environment,
             }, std.testing.allocator, command, self.workspace);
             defer if (outcome) |value| std.testing.allocator.free(value.output) else |_| {};
-            if (!delay.seen) return false;
+            // A run stopped before the command printed ends by its timeout or
+            // by the cancel. Any other error is real, and goes up (FXC-4450).
+            if (!delay.seen) {
+                if (outcome) |_| {} else |err| switch (err) {
+                    error.TimeoutExpired, error.Cancelled, error.CancelledBeforeExecution => {},
+                    else => return err,
+                }
+                return false;
+            }
             if (outcome) |_| return error.TestUnexpectedResult else |err| try std.testing.expectEqual(error.TimeoutExpired, err);
             try std.testing.expect(!absoluteFileExists(self.term_path));
             return true;
