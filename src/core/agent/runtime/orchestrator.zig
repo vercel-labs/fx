@@ -8658,6 +8658,9 @@ const UntriedImagesResend = struct {
     /// The refused request reached no model.
     replay_safe: bool = true,
     cancelled: bool = false,
+    /// The refusal names the request's model as missing, so another model,
+    /// not an image, is the answer.
+    model_missing: bool = false,
 };
 
 /// Whether a refused request goes again once without the images its model
@@ -8669,6 +8672,7 @@ fn shouldResendWithoutUntriedImages(failure: agent_stream_provider.Failure, rese
     return !resend.cancelled and
         !resend.already_resent and
         !resend.out_of_credits and
+        !resend.model_missing and
         resend.replay_safe and
         resend.untried_images > 0 and
         refused and
@@ -8688,6 +8692,7 @@ test "a refused request with new images goes again once without them" {
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .cancelled = true }));
     // Refusals with their own handling.
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .out_of_credits = true }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request }, .{ .untried_images = 1, .model_missing = true }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .detail = @constCast("prompt is too long: 1077372 tokens > 1000000 maximum") }, .{ .untried_images = 1 }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .needs_account_change = true }, .{ .untried_images = 1 }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .daily_limit = true }, .{ .untried_images = 1 }));
@@ -15193,6 +15198,7 @@ fn processQueuedPromptLoop(
                     .out_of_credits = gateway_error_format.namesOutOfCredits(overlay_arena, failure.detail orelse ""),
                     .replay_safe = attemptReplaySafe(&stream_ctx),
                     .cancelled = config.cancel_flag.load(.seq_cst),
+                    .model_missing = untried.len > 0 and gateway_error_format.namesModelSurelyMissing(overlay_arena, failureStatus(failure), failure.detail orelse "", gateway_model),
                 })) {
                     images_refused_in_step = try std.mem.concat(arena, u64, &.{ images_refused_in_step, untried });
                     try image_refusal_resent_routes.append(arena, attempt_route);

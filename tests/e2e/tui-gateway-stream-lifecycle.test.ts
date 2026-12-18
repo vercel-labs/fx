@@ -14859,11 +14859,11 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
   const SYNTH_LOGIN_LABEL = "a1";
   const SYNTH_TOKEN = `tok-${SYNTH_LOGIN_LABEL}-1`;
 
-  function modelEntry(id: string): FakeGatewayModel {
+  function modelEntry(id: string, vision = false): FakeGatewayModel {
     return {
       id,
       type: "language",
-      tags: ["reasoning", "tool-use"],
+      tags: ["reasoning", "tool-use", ...(vision ? ["vision", "file-input"] : [])],
       reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
       fast_options: [{ type: "toggle" }],
     };
@@ -14898,6 +14898,8 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
       /** The saved login starts past its refresh deadline, so the first
        * prompt renews it. */
       expiredLogin?: boolean;
+      /** Every model in the catalog takes images. */
+      vision?: boolean;
     },
   ) {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-model-recovery-${name}-`)));
@@ -14936,9 +14938,9 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
           const hasAlpha = options.catalogHasAlpha();
           if (!hasAlpha) catalogResponsesWithoutAlpha += 1;
           return [
-            ...(hasAlpha ? [modelEntry(ALPHA)] : []),
-            modelEntry(BETA),
-            modelEntry(GAMMA),
+            ...(hasAlpha ? [modelEntry(ALPHA, options.vision)] : []),
+            modelEntry(BETA, options.vision),
+            modelEntry(GAMMA, options.vision),
           ];
         },
         classifierDecision: "clear",
@@ -15475,6 +15477,80 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
       }
     },
     TIMEOUT * 4,
+  );
+
+  /** The PNG images one outgoing request carries. */
+  function pngsIn(body: string): number {
+    return (JSON.parse(body).prompt as Array<{ content?: unknown }>)
+      .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+      .filter((part) => part.type === "file" && part.mediaType === "image/png").length;
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "a 404 for a missing model on a prompt with an image waits for a model pick at once, and the picked model gets the image",
+    async () => {
+      const run = await launchModelRecoveryTui("missing-model-image", {
+        denyAlpha: () => true,
+        catalogHasAlpha: () => true,
+        vision: true,
+      });
+      try {
+        writeFileSync(join(run.workspace, "pixel.png"), solidPng(4, 4));
+        await run.tmuxSession.sendText("MREC_IMAGE_PROMPT @pixel.png please");
+        const waiting = await run.tmuxSession.waitForAllText(
+          [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+          TIMEOUT,
+        );
+        // The image was not the cause, so no request goes out without it.
+        expect(waiting).not.toContain("so fx sent it again without the image");
+        expect(run.sent.map((call) => `${call.model}/${call.status}/${pngsIn(call.body)}`)).toEqual([`${ALPHA}/404/1`]);
+
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_2_${BETA}`, TIMEOUT);
+        expect(run.sent.map((call) => `${call.model}/${call.status}/${pngsIn(call.body)}`)).toEqual([
+          `${ALPHA}/404/1`,
+          `${BETA}/200/1`,
+        ]);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a 404 that says the model refuses image input still goes again once without the image",
+    async () => {
+      const run = await launchModelRecoveryTui("image-input-refusal", {
+        denyAlpha: () => false,
+        catalogHasAlpha: () => true,
+        vision: true,
+        // The model is there and refuses the image, so the image, not the model, is the cause.
+        onRequest: ({ body, model }) =>
+          model === ALPHA && pngsIn(body) > 0
+            ? new Response(
+              JSON.stringify({ error: { message: `Model '${ALPHA}' is not available for image input`, type: "not_found_error" } }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            )
+            : null,
+      });
+      try {
+        writeFileSync(join(run.workspace, "pixel.png"), solidPng(4, 4));
+        await run.tmuxSession.sendText("MREC_IMAGE_INPUT_PROMPT @pixel.png please");
+        const pane = await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_2_${ALPHA}`, TIMEOUT);
+        expect(pane).toContain("so fx sent it again without the image");
+        expect(pane).not.toContain("The provider rejected this request · press Esc");
+        expect(run.sent.map((call) => `${call.model}/${call.status}/${pngsIn(call.body)}`)).toEqual([
+          `${ALPHA}/404/1`,
+          `${ALPHA}/200/0`,
+        ]);
+        expect(readFileSync(run.stderrPath, "utf8")).toBe("");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
   );
 
   test.skipIf(!tmuxAvailable())(
