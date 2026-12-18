@@ -1696,11 +1696,6 @@ pub const SkillMenu = struct {
         self.window_start = 0;
     }
 
-    pub fn openFocused(self: *SkillMenu, items: []const Skill, text: []const u8, filter: SkillMenuSourceFilter, index: usize) void {
-        self.beginOpenFocused(filter, index);
-        self.clamp(items, text);
-    }
-
     fn beginOpenFocused(self: *SkillMenu, filter: SkillMenuSourceFilter, index: usize) void {
         self.active = true;
         self.source_filter = filter;

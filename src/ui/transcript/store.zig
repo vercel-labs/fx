@@ -2301,13 +2301,6 @@ test "entry prefix identity rejects retention and lifecycle reposition" {
     try std.testing.expect(!entryIdsPreservePrefix(&previous, &repositioned));
 }
 
-fn cloneEntries(
-    alloc: Allocator,
-    source: []const TranscriptEntry,
-) !std.ArrayList(TranscriptEntry) {
-    return cloneEntriesCompacting(alloc, source, null);
-}
-
 /// Entries `cloneEntriesCompacting` copied, in tests.
 pub threadlocal var entries_cloned_for_test: usize = 0;
 

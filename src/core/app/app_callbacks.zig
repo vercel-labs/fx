@@ -1010,10 +1010,6 @@ pub fn Bindings(comptime App: type) type {
             app_worker_runtime.Runtime(App).pushWebFetchProgress(app, agent, call_id, progress) catch {};
         }
 
-        pub fn onInnerToolUsage(ctx: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void {
-            agentReportInnerToolUsage(ctx, tool_name, usage);
-        }
-
         fn agentAppendRuntimeContext(ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -2359,10 +2355,6 @@ const FakeWorker = struct {
         _ = tool_name;
         _ = target_path;
         self.propagated_grants += 1;
-    }
-
-    pub fn transferActivePromptSnapshots(self: *FakeWorker) void {
-        self.active_snapshot_transfers += 1;
     }
 
     pub fn activeTurnId(self: *FakeWorker) u64 {
@@ -4247,7 +4239,6 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
         }
         fn publishCommittedFileHandoff(_: *@This(), _: anytype, _: types.CommittedFilePresentation) !void {}
         fn propagateHistoryTurn(_: *@This(), _: anytype, _: types.HistoryTurn) !void {}
-        fn recordHistoryOutcome(_: *@This(), _: anytype, _: agent_runtime.HistoryOutcome) void {}
         fn writeUserPromptCard(_: *@This(), _: anytype, _: types.UserTurn) !void {}
         fn writeTranscript(_: *@This(), _: []const u8, _: bool) !void {}
         pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
@@ -4376,9 +4367,6 @@ const CommitSplitTestApp = struct {
             pub fn syncRequest(_: *@This(), _: Allocator, _: anytype) !bool {
                 return false;
             }
-            pub fn syncReview(_: *@This(), _: anytype) bool {
-                return false;
-            }
         } = .{},
         question_prompt: struct {
             pub fn isActive(_: *const @This()) bool {
@@ -4423,10 +4411,6 @@ const CommitSplitTestApp = struct {
 
     pub fn toolAdvertisementSet(_: *const @This(), _: anytype) tool_set_contract.ToolSet {
         return builtin_tools.advertisement_set;
-    }
-
-    pub fn notificationPresentationFinished(self: *CommitSplitTestApp) void {
-        self.notifications_finished += 1;
     }
 
     pub fn finishPromptPresentation(self: *CommitSplitTestApp, presentation: assistant_pacer.DeferredPresentation) assistant_pacer.FinishResult {

@@ -581,9 +581,6 @@ fn maybeMasked(v: ?[]const u8) MaybeMasked {
 fn optMasked(v: []const u8) OptMasked {
     return .{ .v = v };
 }
-fn maskedToolVal(v: []const u8) MaskedTool {
-    return .{ .v = v };
-}
 fn u64Val(v: u64) u64 {
     return v;
 }
@@ -592,9 +589,6 @@ fn optU64(v: ?u64) ?u64 {
 }
 fn nzU64(v: u64) NonZeroU64 {
     return .{ .v = v };
-}
-fn i64Val(v: i64) i64 {
-    return v;
 }
 fn optI64(v: ?i64) ?i64 {
     return v;
