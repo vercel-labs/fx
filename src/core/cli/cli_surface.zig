@@ -478,6 +478,31 @@ fn selectCatalogModel(
     return if (entries.len > 0) entries[0].id else null;
 }
 
+/// Whether an AI Gateway catalog marks `token_pass.default_model` as paid by
+/// the team's Token Pass.
+fn catalogPaysForTokenPassDefault(entries: []const model_catalog.ModelCatalogEntry) bool {
+    const entry = model_catalog.findEntry(entries, token_pass.default_model) orelse return false;
+    return entry.token_pass;
+}
+
+test "only a catalog that marks the Token Pass default pays for it" {
+    const marked = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("anthropic/claude-first"), .model_type = @constCast("language") },
+        .{ .id = @constCast(token_pass.default_model), .model_type = @constCast("language"), .token_pass = true },
+    };
+    const unmarked = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("anthropic/claude-first"), .model_type = @constCast("language") },
+        .{ .id = @constCast(token_pass.default_model), .model_type = @constCast("language") },
+    };
+    const other_marked = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    try std.testing.expect(catalogPaysForTokenPassDefault(&marked));
+    try std.testing.expect(!catalogPaysForTokenPassDefault(&unmarked));
+    try std.testing.expect(!catalogPaysForTokenPassDefault(&other_marked));
+    try std.testing.expect(!catalogPaysForTokenPassDefault(&.{}));
+}
+
 const UpgradeOptions = struct {
     format: output_contracts.OutputFormat = .text,
     channel: ?update_target.Channel = null,
@@ -2324,13 +2349,22 @@ fn activateProviderSelectionFallible(
     };
     defer model_catalog.freeModelCatalog(alloc, &loaded.catalog);
     const saved_model = settings.models.get(target);
-    const selected_model = selectCatalogModel(loaded.catalog.items, saved_model) orelse {
-        try writeProviderActivationError(alloc, deps, caller, "target model catalog is empty");
-        return false;
-    };
+    // With no saved AI Gateway model, a team whose Token Pass pays for the
+    // Token Pass default saves none: each session then starts on that default,
+    // as one that nothing chose a model for does (`token_pass.startModel`),
+    // says so, and leaves it when the pass ends.
+    const token_pass_start = target == .gateway and saved_model == null and
+        catalogPaysForTokenPassDefault(loaded.catalog.items);
+    const selected_model = if (token_pass_start)
+        token_pass.default_model
+    else
+        selectCatalogModel(loaded.catalog.items, saved_model) orelse {
+            try writeProviderActivationError(alloc, deps, caller, "target model catalog is empty");
+            return false;
+        };
     var attempt = config_runtime.attemptUserPreferences(alloc, .{
         .provider = target,
-        .model_preference = .{ .provider = target, .model = selected_model },
+        .model_preference = if (token_pass_start) null else .{ .provider = target, .model = selected_model },
         .credential_source = if (exact_source == .google_subscription) null else exact_source,
         .clear_credential_source = exact_source == .google_subscription and
             (settings.credential_source == .gemini_api_key or settings.credential_source == .google_subscription),

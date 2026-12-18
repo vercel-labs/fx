@@ -16627,6 +16627,85 @@ describe("fx login Token Pass status", () => {
     }
   }, TIMEOUT);
 
+  // AI Gateway lists first a model that Token Pass does not pay for.
+  const OTHER_FIRST = { id: "anthropic/claude-fable-5.2", type: "language", tags: ["tool-use"] };
+  const TOKEN_PASS_DEFAULT = "deepseek/deepseek-v4.1-flash";
+  const ACTIVE_PASS_CREDITS = { balance: "0", token_pass: { remaining: "120.5", resets_at: "2026-12-05T08:00:00.000Z" } };
+
+  /// `fx login` against an AI Gateway whose catalog lists `models` and whose
+  /// credits reply is `credits`, after `settings` is saved, then one
+  /// `fx ask --json` with the same profile. Returns the settings the login
+  /// saved and the model of each request the ask sent.
+  async function loginThenAsk(options: {
+    models: Array<{ id: string; type: string; tags: string[]; token_pass?: boolean }>;
+    credits: Record<string, unknown>;
+    settings?: Record<string, unknown>;
+  }) {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-start-model-")));
+    if (options.settings) {
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(options.settings));
+    }
+    const issuer = startCliLoginIssuer({ id: "team_tp", slug: "tp-team", name: "Token Pass Team" });
+    const gateway = startFakeGateway([fakeGatewayFinalText("LOGIN_THEN_ASK_REPLY")], {
+      models: () => options.models,
+      usage: (url) => url.pathname === "/coding-agent/v1/credits" ? Response.json(options.credits) : null,
+    });
+    const env = {
+      ...NO_GATEWAY_AUTH,
+      HOME: home,
+      FX_MODEL: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    };
+    try {
+      const login = await runFx(["login"], { env });
+      expect(login.code, login.stderr).toBe(0);
+      const settings = JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8"));
+      const ask = await runFx(["ask", "--json", "hi"], { env, timeoutMs: TIMEOUT });
+      expect(ask.code, ask.stderr).toBe(0);
+      expect(ask.stdout).toContain("LOGIN_THEN_ASK_REPLY");
+      return { settings, sent: gateway.requests.map((request) => request.headers.get("ai-language-model-id")) };
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  test("a first fx login on a Token Pass team saves no AI Gateway model, so the first fx ask starts on the Token Pass default", async () => {
+    const { settings, sent } = await loginThenAsk({
+      models: [OTHER_FIRST, { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }, { id: TOKEN_PASS_DEFAULT, type: "language", tags: ["tool-use"], token_pass: true }],
+      credits: ACTIVE_PASS_CREDITS,
+    });
+    expect(settings.provider).toBe("gateway");
+    expect(settings.models?.gateway).toBeUndefined();
+    expect(sent).toEqual([TOKEN_PASS_DEFAULT]);
+  }, TIMEOUT);
+
+  test("fx login on a team without Token Pass still saves the catalog's first model", async () => {
+    const { settings, sent } = await loginThenAsk({
+      models: [OTHER_FIRST, { id: TOKEN_PASS_DEFAULT, type: "language", tags: ["tool-use"] }],
+      credits: { balance: "12.50", token_pass: null },
+    });
+    expect(settings.models?.gateway).toBe(OTHER_FIRST.id);
+    expect(sent).toEqual([OTHER_FIRST.id]);
+  }, TIMEOUT);
+
+  test("fx login on a Token Pass team keeps a saved AI Gateway model", async () => {
+    const { settings, sent } = await loginThenAsk({
+      models: [OTHER_FIRST, { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }, { id: TOKEN_PASS_DEFAULT, type: "language", tags: ["tool-use"], token_pass: true }],
+      credits: ACTIVE_PASS_CREDITS,
+      settings: { models: { gateway: FAKE_GATEWAY_MODEL } },
+    });
+    expect(settings.models?.gateway).toBe(FAKE_GATEWAY_MODEL);
+    expect(sent).toEqual([FAKE_GATEWAY_MODEL]);
+  }, TIMEOUT);
+
   test("fx login says the Token Pass credit is used up until it resets instead of active with $0.00", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-tp-used-up-")));
     const issuer = startCliLoginIssuer({ id: "team_tp", slug: "tp-team", name: "Token Pass Team" });
