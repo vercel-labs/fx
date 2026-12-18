@@ -8176,7 +8176,7 @@ tmuxTest(
       await session!.sendKeys("C-u");
       await session!.waitForPane((pane) => !pane.includes("keep my draft"), TIMEOUT);
       await session!.sendKeys("Down");
-      await session!.waitForPane((pane) => pane.includes("esc back") && /[├└] refuser /.test(pane), TIMEOUT);
+      await session!.waitForPane((pane) => pane.includes("esc back") && /[├└] refuser {2,}agent {2,}/.test(pane), TIMEOUT);
       await session!.sendKeys("Down");
       await session!.waitForText("enter switch", TIMEOUT);
       await session!.sendKeys("Enter");
@@ -8303,7 +8303,7 @@ tmuxTest(
     await session!.sendKeys("C-u");
     await session!.waitForPane((pane) => !pane.includes("keep my draft"), TIMEOUT);
     await session!.sendKeys("Down");
-    const rowAt = (pane: string, name: string): number => pane.split("\n").findIndex((line) => new RegExp(`[├└] ${name} `).test(line));
+    const rowAt = (pane: string, name: string): number => pane.split("\n").findIndex((line) => new RegExp(`[├└] ${name} {2,}agent {2,}`).test(line));
     await session!.waitForPane((pane) => pane.includes("esc back") && rowAt(pane, "beta") >= 0 && rowAt(pane, "beta") < rowAt(pane, "alpha"), TIMEOUT);
     await session!.sendKeys("Down");
     await session!.sendKeys("Down");

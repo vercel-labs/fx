@@ -47,7 +47,6 @@ const resume_menu_presentation = @import("../../ui/footer/resume_menu_presentati
 const effort_menu = @import("../input/effort_menu.zig");
 const effort_menu_presentation = @import("../../ui/footer/effort_menu_presentation.zig");
 const fork_menu_presentation = @import("../../ui/footer/fork_menu_presentation.zig");
-const agents_menu_presentation = @import("../../ui/footer/agents_menu_presentation.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const help_menu_presentation = @import("../../ui/footer/help_menu_presentation.zig");
 const mcp_host_menu_presentation = @import("../../ui/footer/mcp_host_menu_presentation.zig");
@@ -399,12 +398,11 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         /// ↓ in an idle composer, which history has nothing past, opens the
-        /// combined agent and monitor list when there is another agent or an
-        /// active monitor on the originating instance.
+        /// Activity list when there is work to inspect.
         fn downOpensAgentList(app: *App) bool {
             if (comptime !@hasDecl(App, "openAgentsMenu")) return false;
             const runtime = app_agents_runtime.Runtime(App);
-            return runtime.composerIdle(app) and runtime.canOpenMenu(app);
+            return runtime.composerIdle(app) and runtime.hasActivity(app);
         }
 
         /// Pulls the newest queued steering prompt the user wrote that still
@@ -670,7 +668,8 @@ pub fn CompletionRuntime(comptime App: type) type {
             if (comptime !@hasDecl(App, "openAgentsMenu")) return false;
             const runtime = app_agents_runtime.Runtime(App);
             if (!runtime.menuActive(app)) return false;
-            return try runtime.moveMenu(app, delta, try inlineMenuRowBudget(app, agent, agents_menu_presentation.max_inline_rows));
+            const budget = try footerRowBudget(app, agent);
+            return try runtime.moveMenuWithBudget(app, delta, .init(app.shell.layout.rows, budget.input_extra, budget.banner_rows));
         }
 
         fn routeForkMenuMove(app: *App, agent: *AppAgent, delta: i32) !bool {

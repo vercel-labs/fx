@@ -771,9 +771,9 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendLiteralText("op");
       await session.waitForText("┃ op", TIMEOUT);
       await session.sendHexBytes(["18"]);
-      await session.waitForText("Agents 2", 5_000);
+      await session.waitForText("Activities 2", 5_000);
       await session.sendKeys("Escape");
-      await session.waitForPane((pane) => !pane.includes("Agents 2"), 5_000);
+      await session.waitForPane((pane) => !pane.includes("Activities 2"), 5_000);
       await session.sendLiteralText("x");
       const pane = await session.waitForText("┃", 5_000);
       const composer = pane.split("\n").find((line) => line.includes("┃")) ?? "";

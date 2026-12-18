@@ -2198,6 +2198,7 @@ const App = struct {
             .gesture_armed = self.anyInputGestureArmed(),
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
             .open_ui_waiting = self.openUiWaitingForBackground(),
+            .activity_wake_ms = self.instances.agents_menu.clockWakeMs(io_mod.milliTimestamp()),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
             .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
             .draft_wake_ms = self.main_agent.session_persistence.draft.wakeMs(io_mod.milliTimestamp()),
@@ -2289,7 +2290,9 @@ const App = struct {
         const session_loading = session_picker.isLoading() or
             (session_picker.active and session_picker.loading_more) or
             self.screenAgent().session_persistence.session_picker_open.working();
+        const activity = &self.instances.agents_menu;
         return self.input_runtime.usage_menu.active or
+            (activity.open and activity.shell_stopping) or
             file_listing_in_flight or
             model_loading or
             mcp_loading or
@@ -5031,14 +5034,17 @@ const App = struct {
         try InstancesAppRuntime.closeOnScreen(self);
     }
 
-    /// ↓, Ctrl+X, and `/agents`: opens the agent list in place of any other
-    /// footer menu or panel.
+    /// Down and Ctrl+X start on the same tab as /activities.
     pub fn openAgentsMenu(self: *App) !void {
+        try self.openActivityTab(app_agents_runtime.AgentsMenu.default_tab);
+    }
+
+    pub fn openActivityTab(self: *App, tab: render_input.ActivityTab) !void {
         // The list may show another instance, and a hidden one is never
         // polled, so the session picker closes too
         // (`tests/tla/session_picker/SessionOpen.tla` SwitchAway).
         app_commands.Handlers(App).closeFooterMenus(self);
-        try AgentsAppRuntime.openMenu(self);
+        try AgentsAppRuntime.openMenuTab(self, tab);
     }
 
     /// Opens the existing inline monitor detail view for `id` on the screen
@@ -10736,6 +10742,139 @@ const NullSinkApp = struct {
     }
 };
 
+test "Activities default to All and commands select their own tabs" {
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    app.monitor_enabled = true;
+    defer app.instances.agents_menu.deinit(app.alloc);
+    for ([_]struct { command: ?[]const u8, tab: render_input.ActivityTab }{
+        .{ .command = "/shells", .tab = .shells },
+        .{ .command = null, .tab = .all },
+        .{ .command = "/monitor", .tab = .monitors },
+        .{ .command = "/monitor list", .tab = .monitors },
+        .{ .command = "/activities", .tab = .all },
+        .{ .command = "/agents", .tab = .agents },
+    }) |case| {
+        if (!monitor_mod.supported and case.tab == .monitors) continue;
+        if (case.command) |command| try app.handleCommand(command) else try app.openAgentsMenu();
+        try std.testing.expect(app.instances.agents_menu.open);
+        try std.testing.expectEqual(case.tab, app.instances.agents_menu.tab);
+        try std.testing.expect(App.AgentsAppRuntime.closeMenu(app));
+    }
+}
+
+fn expectActivityKeysOnAll(app: *App) !void {
+    for ([_][]const u8{ "\x1b[B", "\x18" }) |key| {
+        try sendTerminalBytes(app, key);
+        try std.testing.expect(app.instances.agents_menu.open);
+        const list = app.agentsMenuProjection();
+        try std.testing.expectEqual(.all, list.tab);
+        try std.testing.expectEqual(2, list.rows.len);
+        try std.testing.expect(App.AgentsAppRuntime.closeMenu(app));
+    }
+}
+
+test "Activities default to All with only a monitor" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    defer app.instances.agents_menu.deinit(app.alloc);
+    const monitors = &app.main_agent.monitors;
+    defer monitors.deinit();
+    const id = try monitors.addReminder(app.alloc, "daily", "Check status", "1d", std.time.ms_per_day, 0, null);
+    defer app.alloc.free(id);
+    app.monitor_enabled = false;
+    try std.testing.expect(!App.AgentsAppRuntime.hasActivity(app));
+    app.monitor_enabled = true;
+    try expectActivityKeysOnAll(app);
+}
+
+test "Activity hovering a shell preserves the screen and removes the card on exit" {
+    try expectShellSettlementFrame(true, false);
+    try expectShellSettlementFrame(true, true);
+}
+
+test "Activity requests a fresh footer when a stopped shell leaves the list" {
+    try expectShellSettlementFrame(false, false);
+}
+
+fn expectShellSettlementFrame(hover: bool, from_other: bool) !void {
+    const alloc = std.testing.allocator;
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const executions = &app.main_agent.managed_executions;
+    defer executions.deinit();
+    var started = try executions.registerTty(alloc, .{
+        .execution_id = "shell-1",
+        .command = "watch",
+        .cwd = "/tmp",
+        .state = .running,
+        .output = "",
+        .max_output_bytes = 4096,
+        .published_running = true,
+    });
+    defer started.deinit(alloc);
+    try executions.commitDelivery("shell-1", started.reservation_id);
+    // In the second case, fx 2 is on screen but the row above belongs to fx 1.
+    if (from_other) app.agent_on_screen = try addTestInstanceAgent(app, "second");
+    const menu = &app.instances.agents_menu;
+    if (!from_other) try expectActivityKeysOnAll(app);
+    menu.open = true;
+    menu.tab = .all;
+    defer menu.deinit(alloc);
+    _ = try app.shell.appendRawTranscriptEntry(alloc, "unchanged answer");
+    const before = try alloc.dupe(u8, app.shell.notebook.transcript.items);
+    defer alloc.free(before);
+    const screen = app.agent_on_screen;
+    const list = app.agentsMenuProjection();
+    try std.testing.expectEqual(@as(usize, if (from_other) 3 else 2), list.rows.len);
+    try std.testing.expect(list.preview == null);
+    if (hover) {
+        app.shell.render_requests = .{};
+        try std.testing.expect(try App.AgentsAppRuntime.moveMenu(app, if (from_other) -1 else 1, 18));
+        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        try std.testing.expectEqual(1, app.shell.render_requests.pending_reasons.count());
+        try std.testing.expectEqual(screen, app.agent_on_screen);
+        try std.testing.expectEqualStrings(before, app.shell.notebook.transcript.items);
+        const shown = app.agentsMenuProjection();
+        try std.testing.expect(shown.preview != null);
+        const row = shown.rows[shown.selected];
+        try std.testing.expectEqualStrings("running", row.state);
+        try std.testing.expect(std.mem.endsWith(u8, row.duration, "s"));
+        var status_buf: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.mem.print(&status_buf, "running {s}", .{row.duration}), shown.preview.?.work.status);
+        try std.testing.expectEqual(false, shown.selected_closable);
+        for (@import("ui/footer/agents_menu_presentation.zig").hintVariants(shown)) |hint| {
+            try std.testing.expect(std.mem.find(u8, hint, "delete") == null);
+            try std.testing.expect(std.mem.find(u8, hint, "enter") == null);
+        }
+        try std.testing.expect(try App.AgentsAppRuntime.submitMenu(app));
+        try std.testing.expect(menu.open);
+        try std.testing.expectEqual(screen, app.agent_on_screen);
+        try std.testing.expectEqualStrings(before, app.shell.notebook.transcript.items);
+        try std.testing.expect(app.agentsMenuProjection().preview != null);
+    }
+    App.AgentsAppRuntime.noteFinishedTurns(app);
+    app.shell.render_requests = .{};
+    executions.observeTtyState("shell-1", if (hover) .lost else .{ .stopped = null });
+    try std.testing.expectEqual(0, executions.runningShellCount());
+    App.AgentsAppRuntime.noteFinishedTurns(app);
+    const ended = app.agentsMenuProjection();
+    try std.testing.expect(ended.preview == null);
+    try std.testing.expectEqual(@as(usize, if (from_other) 2 else 1), ended.rows.len);
+    try std.testing.expectEqual(@as(usize, @intFromBool(from_other)), ended.selected);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+    app.shell.render_requests = .{};
+    App.AgentsAppRuntime.noteFinishedTurns(app);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
+}
+
 test "a close, a switch, and fx's end stop every subagent's worker before they join any agent's commands" {
     const managed_execution = @import("core/execution/managed_execution.zig");
     const Stop = enum { close_first_instance, switch_subagents, stop_children };
@@ -15827,11 +15966,15 @@ fn waitCountOwnedByMain(app: *App, children: []const *app_agents_runtime.ChildAg
     return App.AgentsAppRuntime.subagentWaitCount(app);
 }
 
-/// The state the agent list shows for the row named `name`. The list puts an
+/// The row the agent list shows for `name`. The list puts an
 /// agent that waits for the user first, so a row's place does not name it.
-fn menuRowState(projection: anytype, name: []const u8) ![]const u8 {
-    for (projection.rows) |row| if (std.mem.eql(u8, row.name, name)) return row.state;
+fn namedAgentRow(projection: render_input.AgentsMenuProjection, name: []const u8) !render_input.AgentsMenuRow {
+    for (projection.rows) |row| if (row.kind == .agent and std.mem.eql(u8, row.name, name)) return row;
     return error.RowNotListed;
+}
+
+fn menuRowState(projection: render_input.AgentsMenuProjection, name: []const u8) ![]const u8 {
+    return (try namedAgentRow(projection, name)).state;
 }
 
 test "an idle agent's waiting row counts a subagent until its finished turn is applied" {
@@ -16261,8 +16404,10 @@ test "a working subagent's row shows how long its turn has run, with no call ope
     // The turn began 2m5s ago and waits on the model, so no tool call is open.
     timed.agent.stream = .{ .active = true, .turn_started_ms = io_mod.milliTimestamp() - 125 * std.time.ms_per_s };
     try runtime.openMenu(&app);
-    const state = try menuRowState(runtime.menuProjection(&app), "timed");
-    try std.testing.expect(std.mem.startsWith(u8, state, "working 2m"));
+    const row = try namedAgentRow(runtime.menuProjection(&app), "timed");
+    try std.testing.expectEqualStrings("working", row.state);
+    try std.testing.expect(std.mem.startsWith(u8, row.duration, "2m"));
+    try std.testing.expect(std.mem.endsWith(u8, row.duration, "s"));
 }
 
 /// Sends `bytes` to `app` one at a time, as the terminal does, so each goes
@@ -16643,7 +16788,7 @@ const MonitorSwitcherTestFixture = struct {
         errdefer sink.close(std.testing.io);
         self.* = .{
             .sink = sink,
-            .app = .{ .alloc = alloc, .shell = .{ .stdout_file = sink, .layout = .{
+            .app = .{ .alloc = alloc, .monitor_enabled = true, .shell = .{ .stdout_file = sink, .layout = .{
                 .cols = 80,
                 .rows = 24,
                 .content_bottom = 20,
@@ -16669,13 +16814,21 @@ const MonitorSwitcherTestFixture = struct {
         self.sink.close(std.testing.io);
     }
 
+    fn expectMonitor(self: *MonitorSwitcherTestFixture, owner: ?*app_agents_runtime.ChildAgent, id: []const u8) !void {
+        const key = self.app.instances.agents_menu.work_highlight orelse return error.NoMonitorHighlighted;
+        try std.testing.expectEqual(.monitor, key.kind);
+        try std.testing.expect(key.agent == owner);
+        try std.testing.expectEqualStrings(id, std.mem.sliceTo(&key.id, 0));
+    }
+
     fn addMonitor(self: *MonitorSwitcherTestFixture, exec_id: []const u8, label: []const u8, cmd: []const u8) !void {
-        const id = try self.app.main_agent.monitors.add(self.app.alloc, exec_id, label, cmd, null);
+        const id = try self.app.main_agent.monitors.start(self.app.alloc, .{ .label = label, .explicit_label = true, .command = cmd }, .{ .stream = exec_id }, 0);
         self.app.alloc.free(id);
     }
 };
 
 test "monitor switcher: Down opens combined list from empty composer without other agents and preserves history" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fx: MonitorSwitcherTestFixture = undefined;
     try fx.initInPlace(alloc);
@@ -16708,13 +16861,18 @@ test "monitor switcher: Down opens combined list from empty composer without oth
     const proj = app.agentsMenuProjection();
     try std.testing.expectEqual(@as(usize, 2), proj.rows.len);
     try std.testing.expectEqualStrings("main", proj.rows[0].name);
-    try std.testing.expectEqualStrings("mon-1", proj.rows[1].name);
-    try std.testing.expectEqualStrings("ci-watch", proj.rows[1].title);
-    try std.testing.expectEqualStrings("", proj.rows[1].model);
-    try std.testing.expectEqualStrings("0/100", proj.rows[1].monitor_summary);
+    try std.testing.expectEqual(.monitor, proj.rows[1].kind);
+    try std.testing.expectEqualStrings("monitor-1", proj.rows[1].preview_name.?);
+    try std.testing.expectEqualStrings("ci-watch", proj.rows[1].name);
+    try std.testing.expectEqualStrings("echo hi", proj.rows[1].title);
+    try sendTerminalBytes(app, "\x1b[B");
+    const facts = app.agentsMenuProjection().preview.?.work.facts;
+    try std.testing.expectEqualStrings("events", facts[0].label);
+    try std.testing.expectEqualStrings("0/100", facts[0].value);
 }
 
 test "monitor switcher: Ctrl+X with draft preserves draft through monitor detail and Esc back" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fx: MonitorSwitcherTestFixture = undefined;
     try fx.initInPlace(alloc);
@@ -16730,14 +16888,12 @@ test "monitor switcher: Ctrl+X with draft preserves draft through monitor detail
     try std.testing.expect(App.AgentsAppRuntime.menuActive(app));
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    // Move Down to mon-1; Delete and Backspace do not arm or close anything.
     try sendTerminalBytes(app, "\x1b[B");
     const on_mon = app.agentsMenuProjection();
     try std.testing.expectEqual(@as(usize, 1), on_mon.selected);
-    try std.testing.expect(!on_mon.selected_closable);
-    try sendTerminalKey(app, "\x1b[3~", 2);
-    try sendTerminalKey(app, "\x7f", 2);
-    try expectArmedFor(app, null, "Delete/Backspace on monitor row");
+    try std.testing.expect(on_mon.selected_closable);
+    try sendTerminalBytes(app, "\x7f");
+    try std.testing.expect(app.instances.agents_menu.close_armed.?.kind == .monitor);
     try std.testing.expectEqual(@as(usize, 1), app.main_agent.monitors.count());
 
     // Enter opens the monitor's existing detail screen.
@@ -16745,9 +16901,9 @@ test "monitor switcher: Ctrl+X with draft preserves draft through monitor detail
     try std.testing.expect(!App.AgentsAppRuntime.menuActive(app));
     try std.testing.expect(app.monitor_menu.active);
     try std.testing.expectEqual(monitor_mod.menu.Screen.detail, app.monitor_menu.screen);
-    try std.testing.expectEqualStrings("mon-1", app.monitor_menu.open_id.?);
+    try std.testing.expectEqualStrings("monitor-1", app.monitor_menu.open_id.?);
 
-    // Esc from detail returns to the combined picker on mon-1, and Esc again restores original draft.
+    // Esc from detail returns to the combined picker on monitor-1, and Esc again restores original draft.
     try sendTerminalBytes(app, "\x1b[27u");
     try std.testing.expect(!app.monitor_menu.active);
     try std.testing.expect(App.AgentsAppRuntime.menuActive(app));
@@ -16760,6 +16916,7 @@ test "monitor switcher: Ctrl+X with draft preserves draft through monitor detail
 }
 
 test "monitor switcher: identity-stable monitor rows alongside subagents guard close and preview and restore origin" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fx: MonitorSwitcherTestFixture = undefined;
     try fx.initInPlace(alloc);
@@ -16774,34 +16931,28 @@ test "monitor switcher: identity-stable monitor rows alongside subagents guard c
     try sendTerminalBytes(app, "\x18");
     try std.testing.expect(App.AgentsAppRuntime.menuActive(app));
 
-    // Row 0: main, Row 1: reviewer (previewed), Row 2: mon-1, Row 3: mon-2.
-    try sendTerminalBytes(app, "\x1b[B");
+    // Main's monitors precede reviewer. Moving back onto work keeps the previewed agent.
+    try sendTerminalKey(app, "\x1b[B", 3);
     try std.testing.expect(app.agent_on_screen == reviewer);
-    try sendTerminalBytes(app, "\x1b[B");
-    // Highlighting mon-1 must not accidentally switch/preview any agent.
+    try sendTerminalBytes(app, "\x1b[A");
     try std.testing.expect(app.agent_on_screen == reviewer);
-    try sendTerminalBytes(app, "\x1b[B");
-    try std.testing.expectEqual(@as(usize, 3), app.agentsMenuProjection().selected);
+    try std.testing.expectEqual(@as(usize, 2), app.agentsMenuProjection().selected);
+    try fx.expectMonitor(null, "monitor-2");
 
-    // Delete twice on mon-2 must never arm or close reviewer.
-    try sendTerminalKey(app, "\x1b[3~", 2);
-    try expectArmedFor(app, null, "Delete on mon-2 beside reviewer");
-    try std.testing.expectEqual(@as(usize, 1), app.child_agents.items.len);
-
-    // Adding a subagent and stopping mon-1 keeps highlight pinned on mon-2 by stable ID.
+    // Adding a subagent and stopping monitor-1 keeps highlight pinned on monitor-2 by stable ID.
     _ = try addTestChildAgent(app, "tester");
-    if (app.main_agent.monitors.removeKeeping("mon-1")) |kept| app.main_agent.monitors.freeKept(kept);
+    if (app.main_agent.monitors.removeKeeping("monitor-1")) |kept| app.main_agent.monitors.freeKept(kept);
     const shifted = app.agentsMenuProjection();
     try std.testing.expectEqual(@as(usize, 4), shifted.rows.len);
-    try std.testing.expectEqual(@as(usize, 3), shifted.selected);
-    try std.testing.expectEqualStrings("mon-2", shifted.rows[shifted.selected].name);
+    try std.testing.expectEqual(@as(usize, 1), shifted.selected);
+    try std.testing.expectEqualStrings("monitor-2", shifted.rows[shifted.selected].preview_name.?);
 
-    // Enter on mon-2 switches to originating instance (main) and opens mon-2 detail.
+    // Enter on monitor-2 switches to originating instance (main) and opens monitor-2 detail.
     try sendTerminalBytes(app, "\r");
     try std.testing.expect(app.agent_on_screen == null);
     try std.testing.expect(app.monitor_menu.active);
     try std.testing.expectEqual(monitor_mod.menu.Screen.detail, app.monitor_menu.screen);
-    try std.testing.expectEqualStrings("mon-2", app.monitor_menu.open_id.?);
+    try std.testing.expectEqualStrings("monitor-2", app.monitor_menu.open_id.?);
 
     // Esc back to combined list, Esc again restores main and main draft.
     try sendTerminalBytes(app, "\x1b[27u");
@@ -16813,6 +16964,7 @@ test "monitor switcher: identity-stable monitor rows alongside subagents guard c
 }
 
 test "monitor switcher: filter matches monitors, Esc clears filter before back, and subagent origin restores on Esc" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fx: MonitorSwitcherTestFixture = undefined;
     try fx.initInPlace(alloc);
@@ -16831,26 +16983,26 @@ test "monitor switcher: filter matches monitors, Esc clears filter before back, 
     try sendTerminalBytes(app, "\x18");
     try std.testing.expect(App.AgentsAppRuntime.menuActive(app));
 
-    // Typing a filter that matches only mon-2 selects mon-2 without previewing main.
+    // Typing a filter that matches only monitor-2 selects monitor-2 without previewing main.
     try sendTerminalBytes(app, "beta");
     const filtered = app.agentsMenuProjection();
     try std.testing.expectEqual(@as(usize, 1), filtered.rows.len);
-    try std.testing.expectEqualStrings("mon-2", filtered.rows[0].name);
+    try std.testing.expectEqualStrings("monitor-2", filtered.rows[0].preview_name.?);
     try std.testing.expectEqual(@as(usize, 0), filtered.selected);
     try std.testing.expect(app.agent_on_screen == reviewer);
 
-    // First Esc clears the filter, keeping mon-2 selected in the full list.
+    // First Esc clears the filter, keeping monitor-2 selected in the full list.
     try sendTerminalBytes(app, "\x1b[27u");
     try std.testing.expect(App.AgentsAppRuntime.menuActive(app));
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     const cleared = app.agentsMenuProjection();
     try std.testing.expectEqual(@as(usize, 4), cleared.rows.len);
-    try std.testing.expectEqualStrings("mon-2", cleared.rows[cleared.selected].name);
+    try std.testing.expectEqualStrings("monitor-2", cleared.rows[cleared.selected].preview_name.?);
 
-    // Enter opens mon-2 detail (on main), then Esc -> combined list -> Esc restores reviewer + rev draft.
+    // Enter opens monitor-2 detail (on main), then Esc -> combined list -> Esc restores reviewer + rev draft.
     try sendTerminalBytes(app, "\r");
     try std.testing.expect(app.monitor_menu.active);
-    try std.testing.expectEqualStrings("mon-2", app.monitor_menu.open_id.?);
+    try std.testing.expectEqualStrings("monitor-2", app.monitor_menu.open_id.?);
     try sendTerminalBytes(app, "\x1b[27u");
     try std.testing.expect(App.AgentsAppRuntime.menuActive(app));
     try sendTerminalBytes(app, "\x1b[27u");
@@ -16873,7 +17025,36 @@ test "monitor switcher: filter matches monitors, Esc clears filter before back, 
     try std.testing.expectEqualStrings("main draft", app.main_screen.draft.edit.input.items);
 }
 
+test "monitor switcher: Delete twice stops only the selected monitor beside a subagent" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fx: MonitorSwitcherTestFixture = undefined;
+    try fx.initInPlace(alloc);
+    defer fx.deinit();
+    const app = &fx.app;
+    const reviewer = try addTestChildAgent(app, "reviewer");
+    const id = try app.main_agent.monitors.addReminder(alloc, "PR", "Check PR", "1d", std.time.ms_per_day, 99_000_000, null);
+    defer alloc.free(id);
+    try sendTerminalBytes(app, "\x18");
+    try sendTerminalBytes(app, "\x1b[B");
+    try fx.expectMonitor(null, id);
+    try sendTerminalBytes(app, "\x1b[3~");
+    try std.testing.expectEqual(.monitor, app.instances.agents_menu.close_armed.?.kind);
+    try std.testing.expectEqual(1, app.main_agent.monitors.totalCount());
+    try sendTerminalBytes(app, "\x1b[3~");
+    try std.testing.expectEqual(0, app.main_agent.monitors.totalCount());
+    try std.testing.expect(app.instances.agents_menu.close_armed == null);
+    try std.testing.expectEqual(1, app.child_agents.items.len);
+    try std.testing.expect(app.child_agents.items[0] == reviewer);
+    const remaining = app.agentsMenuProjection();
+    try std.testing.expectEqual(2, remaining.rows.len);
+    try std.testing.expectEqual(.agent, remaining.rows[0].kind);
+    try std.testing.expectEqualStrings("reviewer", remaining.rows[1].name);
+    try std.testing.expect(app.instances.agents_menu.work_highlight == null);
+}
+
 test "monitor switcher: stopping last monitor from detail restores draft and keeps no-monitor agent list unchanged" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fx: MonitorSwitcherTestFixture = undefined;
     try fx.initInPlace(alloc);
@@ -16881,7 +17062,7 @@ test "monitor switcher: stopping last monitor from detail restores draft and kee
     const app = &fx.app;
 
     // Without monitors or other agents, Down and Ctrl+X do not open the list.
-    try std.testing.expect(!App.AgentsAppRuntime.canOpenMenu(app));
+    try std.testing.expect(!App.AgentsAppRuntime.hasActivity(app));
     try sendTerminalBytes(app, "\x1b[B");
     try std.testing.expect(!App.AgentsAppRuntime.menuActive(app));
     try sendTerminalBytes(app, "\x18");
@@ -16901,11 +17082,34 @@ test "monitor switcher: stopping last monitor from detail restores draft and kee
     try sendTerminalBytes(app, "\r");
     try std.testing.expect(!app.monitor_menu.active);
     try std.testing.expect(!App.AgentsAppRuntime.menuActive(app));
-    try std.testing.expectEqual(@as(usize, 0), app.main_agent.monitors.count());
+    try std.testing.expectEqual(0, app.main_agent.monitors.totalCount());
+    try std.testing.expect(!App.AgentsAppRuntime.hasActivity(app));
     try std.testing.expectEqualStrings("saved draft", app.input_runtime.edit_state.input.items);
 }
 
+test "Activities Monitors returns to its empty list after the last monitor stops in detail" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fx: MonitorSwitcherTestFixture = undefined;
+    try fx.initInPlace(alloc);
+    defer fx.deinit();
+    const app = &fx.app;
+    const id = try app.main_agent.monitors.addReminder(alloc, "rem", "check CI", "1d", 86_400_000, 1_000_000, null);
+    defer alloc.free(id);
+    try app.handleCommand("/monitor");
+    try std.testing.expectEqual(.monitors, app.agentsMenuProjection().tab);
+    try sendTerminalBytes(app, "\r");
+    try std.testing.expect(app.monitor_menu.active);
+    try sendTerminalBytes(app, "\r");
+    try std.testing.expect(!app.monitor_menu.active);
+    try std.testing.expect(App.AgentsAppRuntime.menuActive(app));
+    const empty = app.agentsMenuProjection();
+    try std.testing.expectEqual(.monitors, empty.tab);
+    try std.testing.expectEqual(0, empty.rows.len);
+}
+
 test "monitor switcher: pausing the only reminder leaves it selectable and preserves the draft" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture: MonitorSwitcherTestFixture = undefined;
     try fixture.initInPlace(alloc);
@@ -16924,7 +17128,7 @@ test "monitor switcher: pausing the only reminder leaves it selectable and prese
     try std.testing.expectEqual(1, app.main_agent.monitors.totalCount());
     try sendTerminalBytes(app, "\x1b[27u");
     try std.testing.expect(App.AgentsAppRuntime.menuActive(app));
-    try std.testing.expectEqualStrings(id, app.instances.agents_menu.selected_monitor_id.?);
+    try fixture.expectMonitor(null, id);
     try sendTerminalBytes(app, "\r");
     try std.testing.expectEqual(monitor_mod.menu.Action.@"resume", app.monitor_menu.selected_action.?);
     try sendTerminalBytes(app, "\x1b[27u");
@@ -16933,7 +17137,8 @@ test "monitor switcher: pausing the only reminder leaves it selectable and prese
 }
 
 test "monitor switcher: openMonitorDetail failure restores draft and original agent without leaking" {
-    const alloc = std.testing.allocator;
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
+    const alloc = @import("core/shared/testing_allocator.zig").no_resize;
     // Sweep OOM across every allocation inside submitMenu (including after
     // setDraftAsideForQueryMenu inside openMonitorDetail): every failed attempt
     // must keep both the stashed draft and the originating agent intact.
@@ -16952,8 +17157,8 @@ test "monitor switcher: openMonitorDetail failure restores draft and original ag
         try app.input_runtime.edit_state.setText(alloc, "rev draft");
 
         try sendTerminalBytes(app, "\x18");
-        try sendTerminalBytes(app, "\x1b[B");
-        try std.testing.expectEqualStrings("mon-1", app.instances.agents_menu.selected_monitor_id.?);
+        try sendTerminalBytes(app, "\x1b[A");
+        try fx.expectMonitor(null, "monitor-1");
 
         var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
         app.alloc = failing.allocator();
@@ -16986,6 +17191,7 @@ test "monitor switcher: openMonitorDetail failure restores draft and original ag
 }
 
 test "monitor switcher: disappearing monitor before Enter or Delete consumes key without selecting or arming fallback agent" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     // Case 1: highlighted monitor disappears before Enter.
     {
@@ -16997,14 +17203,14 @@ test "monitor switcher: disappearing monitor before Enter or Delete consumes key
         const reviewer = try addTestChildAgent(app, "reviewer");
         try fx.addMonitor("exec-1", "alpha", "echo alpha");
         try sendTerminalBytes(app, "\x18");
-        // Move to reviewer (previewed), then to mon-1.
-        try sendTerminalBytes(app, "\x1b[B");
-        try sendTerminalBytes(app, "\x1b[B");
-        try std.testing.expectEqualStrings("mon-1", app.instances.agents_menu.selected_monitor_id.?);
+        // Move to reviewer (previewed), then back to monitor-1.
+        try sendTerminalKey(app, "\x1b[B", 2);
+        try sendTerminalBytes(app, "\x1b[A");
+        try fx.expectMonitor(null, "monitor-1");
 
         // Monitor vanishes between paint and Enter: Enter is consumed, list stays open,
         // no detail opens, and fallback agent is not submitted.
-        if (app.main_agent.monitors.removeKeeping("mon-1")) |kept| app.main_agent.monitors.freeKept(kept);
+        if (app.main_agent.monitors.removeKeeping("monitor-1")) |kept| app.main_agent.monitors.freeKept(kept);
         try sendTerminalBytes(app, "\r");
         try std.testing.expect(App.AgentsAppRuntime.menuActive(app));
         try std.testing.expect(!app.monitor_menu.active);
@@ -17021,13 +17227,13 @@ test "monitor switcher: disappearing monitor before Enter or Delete consumes key
         const reviewer = try addTestChildAgent(app, "reviewer");
         try fx.addMonitor("exec-1", "alpha", "echo alpha");
         try sendTerminalBytes(app, "\x18");
-        try sendTerminalBytes(app, "\x1b[B");
+        try sendTerminalKey(app, "\x1b[B", 2);
         try std.testing.expect(app.agent_on_screen == reviewer);
-        try sendTerminalBytes(app, "\x1b[B");
-        try std.testing.expectEqualStrings("mon-1", app.instances.agents_menu.selected_monitor_id.?);
+        try sendTerminalBytes(app, "\x1b[A");
+        try fx.expectMonitor(null, "monitor-1");
 
         // Monitor vanishes between paint and Delete: Delete is consumed and never arms/closes reviewer.
-        if (app.main_agent.monitors.removeKeeping("mon-1")) |kept| app.main_agent.monitors.freeKept(kept);
+        if (app.main_agent.monitors.removeKeeping("monitor-1")) |kept| app.main_agent.monitors.freeKept(kept);
         try sendTerminalKey(app, "\x1b[3~", 1);
         try expectArmedFor(app, null, "Delete after highlighted monitor vanished");
         try std.testing.expectEqual(@as(usize, 1), app.child_agents.items.len);
@@ -17035,9 +17241,10 @@ test "monitor switcher: disappearing monitor before Enter or Delete consumes key
     }
 }
 
-test "monitor switcher: closing monitor owner never reuses same-id mon-1 in another instance" {
+test "monitor switcher: closing monitor owner never reuses same-id monitor-1 in another instance" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    // Case 1: launched instance fx 2 owns mon-1 and closes while main also has mon-1.
+    // Case 1: launched instance fx 2 owns monitor-1 and closes while main also has monitor-1.
     {
         var fx: MonitorSwitcherTestFixture = undefined;
         try fx.initInPlace(alloc);
@@ -17048,34 +17255,31 @@ test "monitor switcher: closing monitor owner never reuses same-id mon-1 in anot
         const fx2 = try addTestChildAgent(app, "inst-2");
         fx2.agent.role = .instance;
         fx2.agent.monitors.alloc = alloc;
-        const fx2_mon = try fx2.agent.monitors.add(alloc, "exec-fx2", "fx2-watch", "echo fx2", null);
+        const fx2_mon = try fx2.agent.monitors.start(alloc, .{ .label = "fx2-watch", .explicit_label = true, .command = "echo fx2" }, .{ .stream = "exec-fx2" }, 0);
         alloc.free(fx2_mon);
 
         try App.AgentsAppRuntime.show(app, fx2);
         try sendTerminalBytes(app, "\x18");
-        // Row 0: main, Row 1: fx 2 (selected), Row 2: mon-1 (fx2-watch).
         try sendTerminalBytes(app, "\x1b[B");
+        try fx.expectMonitor(fx2, "monitor-1");
         const before_drop = app.agentsMenuProjection();
-        try std.testing.expectEqualStrings("mon-1", before_drop.rows[before_drop.selected].name);
-        try std.testing.expectEqualStrings("fx2-watch", before_drop.rows[before_drop.selected].title);
+        try std.testing.expectEqualStrings("fx2-watch", before_drop.rows[before_drop.selected].name);
 
-        // Switch screen to main and drop fx 2: monitor_owner must become .none,
-        // never rebinding to main's own mon-1.
         try App.AgentsAppRuntime.show(app, null);
         _ = App.AgentsAppRuntime.dropHosted(app, fx2);
-        try std.testing.expect(app.instances.agents_menu.monitor_owner == .none);
+        try std.testing.expect(app.instances.agents_menu.work_highlight == null);
 
-        // Enter must consume the key without opening main's mon-1!
+        // Enter must consume the key without opening main's monitor-1!
         try sendTerminalBytes(app, "\r");
         try std.testing.expect(!app.monitor_menu.active);
         try std.testing.expect(App.AgentsAppRuntime.menuActive(app));
         const after_drop = app.agentsMenuProjection();
-        for (after_drop.rows) |row| {
-            try std.testing.expect(row.kind != .monitor);
-        }
+        try std.testing.expectEqual(2, after_drop.rows.len);
+        try std.testing.expectEqualStrings("main-watch", after_drop.rows[1].name);
+        try std.testing.expectEqual(.agent, after_drop.rows[after_drop.selected].kind);
     }
 
-    // Case 2: first instance (main) owns mon-1 and closes while fx 2 also has mon-1.
+    // Case 2: first instance (main) owns monitor-1 and closes while fx 2 also has monitor-1.
     {
         var fx: MonitorSwitcherTestFixture = undefined;
         try fx.initInPlace(alloc);
@@ -17086,25 +17290,21 @@ test "monitor switcher: closing monitor owner never reuses same-id mon-1 in anot
         const fx2 = try addTestChildAgent(app, "inst-2");
         fx2.agent.role = .instance;
         fx2.agent.monitors.alloc = alloc;
-        const fx2_mon = try fx2.agent.monitors.add(alloc, "exec-fx2", "fx2-watch", "echo fx2", null);
+        const fx2_mon = try fx2.agent.monitors.start(alloc, .{ .label = "fx2-watch", .explicit_label = true, .command = "echo fx2" }, .{ .stream = "exec-fx2" }, 0);
         alloc.free(fx2_mon);
 
         try sendTerminalBytes(app, "\x18");
-        // Row 0: main (selected), Row 1: fx 2, Row 2: mon-1 (main-watch).
         try sendTerminalBytes(app, "\x1b[B");
-        try sendTerminalBytes(app, "\x1b[B");
-        try std.testing.expectEqualStrings("mon-1", app.instances.agents_menu.selected_monitor_id.?);
-
-        // Simulate first instance closing while fx 2 stays on screen:
-        // .first resolves to null, so fx 2's mon-1 is never reused.
+        try fx.expectMonitor(null, "monitor-1");
+        try App.AgentsAppRuntime.show(app, fx2);
         app.instances.first_open = false;
         try sendTerminalBytes(app, "\r");
         try std.testing.expect(!app.monitor_menu.active);
         try std.testing.expect(App.AgentsAppRuntime.menuActive(app));
         const proj = app.agentsMenuProjection();
-        for (proj.rows) |row| {
-            try std.testing.expect(row.kind != .monitor);
-        }
+        try std.testing.expectEqual(2, proj.rows.len);
+        try std.testing.expectEqualStrings("fx2-watch", proj.rows[1].name);
+        try std.testing.expectEqual(.agent, proj.rows[proj.selected].kind);
     }
 }
 
@@ -17292,7 +17492,7 @@ test "the footer indicator names the agent on screen and the key that opens the 
     try std.testing.expectEqualStrings("writer · done ↓", app.footerAgentLabel());
 }
 
-test "an open_agent_list key that opens no list says why in the trace" {
+test "an open_activity key that opens no list says why in the trace" {
     const alloc = std.testing.allocator;
     const agent_test_support = @import("core/agent/runtime/tests/support.zig");
     var tmp = std.testing.tmpDir(.{});
@@ -17325,8 +17525,8 @@ test "an open_agent_list key that opens no list says why in the trace" {
 
     const trace = try agent_test_support.readTraceFile(alloc, trace_path, 8192);
     defer alloc.free(trace);
-    try std.testing.expect(std.mem.find(u8, trace, "open_agent_list refused reason=no_other_agent") != null);
-    try std.testing.expect(std.mem.find(u8, trace, "open_agent_list refused reason=full_transcript") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "open_activity refused reason=no_other_agent") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "open_activity refused reason=full_transcript") != null);
 }
 
 /// What the tests of a subagent's end build: an app that writes its tab title
@@ -27254,6 +27454,7 @@ test "the init pointer check reads every word where the type cannot say which is
 }
 
 test "monitor activity: VT grid renders single and mixed wait rows, switchKey for drafts, 40-col fit, elapsed across turns, and no duplicate status line count" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -27386,6 +27587,7 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
 }
 
 test "monitor activity: per-run routing for child view, multi-instance isolation, monitoring list label, no premature finished, and untouched busy/upgrade state" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -27469,6 +27671,7 @@ test "monitor activity: per-run routing for child view, multi-instance isolation
 }
 
 test "monitor readmission native App restarts in every mode without a rule and holds for deny rules and hooks" {
+    if (comptime !monitor_mod.supported) return error.SkipZigTest;
     const session_permission_state = @import("core/permissions/session_permission_state.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

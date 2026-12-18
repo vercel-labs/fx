@@ -115,7 +115,7 @@ test "parseSlashCommand parses bare /monitor, list, ls, stop <id>, and rejects e
     try std.testing.expectEqual(SlashAction.list, parseSlashCommand("list"));
     try std.testing.expectEqual(SlashAction.list, parseSlashCommand("ls"));
     try std.testing.expectEqualStrings("mon-3", parseSlashCommand("stop mon-3").stop);
-    try std.testing.expectEqualStrings("mon-12", parseSlashCommand("  stop   mon-12  ").stop);
+    try std.testing.expectEqualStrings("monitor-12", parseSlashCommand("  stop   monitor-12  ").stop);
     try std.testing.expectEqual(SlashAction.invalid, parseSlashCommand("stop"));
     try std.testing.expectEqual(SlashAction.invalid, parseSlashCommand("stop mon-1 extra"));
     try std.testing.expectEqual(SlashAction.invalid, parseSlashCommand("list extra"));

@@ -728,7 +728,10 @@ pub fn composeFooterFrame(
 
     if (approval_active or question_active or wait_card_active or compact_command_active or input.show_picker) {
         if (input.input_visible) {
-            var picker_divider = try row_text.composeDividerRow(alloc, shell.layout.cols);
+            var picker_divider = if (input.picker_kind == .agents)
+                try agents_menu_presentation.composeTopRule(alloc, ctx.agents_menu, shell.layout.cols, input.picker_rows)
+            else
+                try row_text.composeDividerRow(alloc, shell.layout.cols);
             try pushFooterBandRow(alloc, &frame, plan, rows.picker_divider, &picker_divider);
         }
 
@@ -1069,7 +1072,7 @@ pub fn composeFooterFrame(
     else if (input.show_picker and input.picker_kind == .fork)
         try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &fork_menu_presentation.list_hint_variants)
     else if (input.show_picker and input.picker_kind == .agents)
-        try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, agents_menu_presentation.hintVariants(ctx.agents_menu))
+        try input_presentation.composeActivityHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, ctx.agents_menu)
     else if (input.show_picker and input.picker_kind == .models)
         try input_presentation.composeModelsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, .{
             .has_items = ctx.model_menu.load_state == .ready and ctx.model_menu.filteredItemCount() > 0,

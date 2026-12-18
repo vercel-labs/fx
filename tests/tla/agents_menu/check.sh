@@ -58,6 +58,8 @@ set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/spec"
 . ../../lib/tlc.sh
 tlc_verdicts "$@" <<'VERDICTS'
+MCAgentsMenu activity -
+MCAgentsMenu activity-mutation-preview-work ActivityScreen
 MCAgentsMenu agents-menu -
 MCAgentsMenu agents-menu-three -
 MCAgentsMenu agents-menu-drive -

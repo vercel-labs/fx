@@ -1,3 +1,4 @@
+import { activityAgentRows } from "./tmux-helpers";
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
@@ -2218,15 +2219,7 @@ for (const { close, draft, image: withImage } of [
 }
 
 // The agent list's rows, main first, and which one is highlighted (bold).
-function agentListRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
-  const rows: Array<{ name: string; selected: boolean }> = [];
-  for (const line of paneEscapes.split("\n")) {
-    const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
-    const row = /^ {2}(?:(main)|(?:[\u2502 ] )?[\u251c\u2514] (\S+)) {2,}\S/.exec(plain);
-    if (row) rows.push({ name: (row[1] ?? row[2])!, selected: line.includes("\x1b[1m") });
-  }
-  return rows;
-}
+const agentListRows = activityAgentRows;
 
 // Shows main again through the agent list: Ctrl+X opens it, each Up shows
 // the row above, and Enter keeps main, whose row comes first.

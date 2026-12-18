@@ -80,6 +80,7 @@ pub const Entry = struct {
     id: []const u8 = "",
     kind: ?EntryKind = null,
     label: []const u8,
+    explicit_label: bool = false,
     command: []const u8 = "",
     until: ?[]const u8 = null,
     every: ?[]const u8 = null,
@@ -307,11 +308,18 @@ fn isValidSessionId(session_id: []const u8) bool {
     return true;
 }
 
-/// Returns the positive number `N` from a stable monitor ID `mon-N`, or null
+pub const id_prefix = "monitor-";
+pub const legacy_id_prefix = "mon-";
+
+/// Returns the positive number from a current or legacy monitor ID, or null
 /// for any other string such as an older `shell-N` ID.
 pub fn parseMonitorNumber(id: []const u8) ?u64 {
-    if (!std.mem.startsWith(u8, id, "mon-")) return null;
-    const digits = id["mon-".len..];
+    const digits = if (std.mem.startsWith(u8, id, id_prefix))
+        id[id_prefix.len..]
+    else if (std.mem.startsWith(u8, id, legacy_id_prefix))
+        id[legacy_id_prefix.len..]
+    else
+        return null;
     if (digits.len == 0 or digits.len > 20) return null;
     for (digits) |byte| {
         if (!std.ascii.isDigit(byte)) return null;
@@ -626,6 +634,7 @@ fn writeEntry(json: *std.json.Stringify, entry: Entry, is_v2: bool) std.Io.Write
         .reminder;
     if (is_v2 or entry.kind != null) try writeField(json, "kind", @tagName(inferred_kind));
     try writeField(json, "label", if (is_v2) entry.label else capped(entry.label));
+    try writeField(json, "explicit_label", entry.explicit_label);
     if (entry.command.len > 0) try writeField(json, "command", if (is_v2) entry.command else capped(entry.command));
     try writeCappedOptStrField(json, "until", entry.until, is_v2, regex.max_pattern_bytes);
     try writeCappedOptStrField(json, "every", entry.every, is_v2, max_every_bytes);
@@ -841,6 +850,7 @@ fn decodeEntry(arena: Allocator, item: std.json.Value, strict: bool, next_id: *u
         .id = id,
         .kind = kind,
         .label = label,
+        .explicit_label = if (obj.get("explicit_label") != null) try readEntryBool(obj, "explicit_label", strict) else label.len != 0,
         .command = command,
         .until = until,
         .every = every,
@@ -932,15 +942,16 @@ test "a record an fx that named monitors after their label saved still reads bac
     defer loaded.deinit();
     try std.testing.expectEqual(Format.legacy, loaded.format);
     try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
-    // Such ids are no mon-N number, so the next minted id starts at mon-1.
+    try std.testing.expect(loaded.entries[0].explicit_label);
+    // Non-numeric IDs leave the counter at its starting value.
     try std.testing.expectEqual(@as(u64, 1), loaded.next_id);
     try std.testing.expectEqualStrings("gh pr checks 9 --watch", loaded.entries[0].command);
 }
 
 test "a record reads back what was saved" {
     const text = try encode(std.testing.allocator, 4, &.{
-        .{ .id = "mon-1", .label = "ci", .command = "gh pr checks 9 --watch", .until = "merged" },
-        .{ .id = "mon-2", .label = "log \"a\"", .command = "tail -f build.log" },
+        .{ .id = "mon-1", .label = "ci", .explicit_label = true, .command = "gh pr checks 9 --watch", .until = "merged" },
+        .{ .id = "monitor-2", .label = "log \"a\"", .command = "tail -f build.log" },
     });
     defer std.testing.allocator.free(text);
     var loaded = decode(std.testing.allocator, text).?;
@@ -949,8 +960,10 @@ test "a record reads back what was saved" {
     try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
     try std.testing.expectEqualStrings("mon-1", loaded.entries[0].id);
     try std.testing.expectEqualStrings("ci", loaded.entries[0].label);
+    try std.testing.expect(loaded.entries[0].explicit_label);
+    try std.testing.expect(!loaded.entries[1].explicit_label);
     try std.testing.expectEqualStrings("merged", loaded.entries[0].until.?);
-    try std.testing.expectEqualStrings("mon-2", loaded.entries[1].id);
+    try std.testing.expectEqualStrings("monitor-2", loaded.entries[1].id);
     try std.testing.expectEqualStrings("tail -f build.log", loaded.entries[1].command);
     try std.testing.expectEqualStrings("log \"a\"", loaded.entries[1].label);
     try std.testing.expect(loaded.entries[1].until == null);
@@ -985,7 +998,10 @@ test "a saved record keeps next_id, mon-N ids, and until, and reads old shell-N 
     try std.testing.expect(oldest_loaded.entries[0].until == null);
 }
 
-test "parseMonitorNumber parses only positive mon-N ids" {
+test "parseMonitorNumber parses positive monitor IDs in both formats" {
+    try std.testing.expectEqual(@as(?u64, 42), parseMonitorNumber("monitor-42"));
+    try std.testing.expectEqual(@as(?u64, null), parseMonitorNumber("monitor-0"));
+    try std.testing.expectEqual(@as(?u64, null), parseMonitorNumber("monitor-1x"));
     try std.testing.expectEqual(@as(?u64, 1), parseMonitorNumber("mon-1"));
     try std.testing.expectEqual(@as(?u64, 42), parseMonitorNumber("mon-42"));
     try std.testing.expectEqual(@as(?u64, null), parseMonitorNumber("mon-0"));

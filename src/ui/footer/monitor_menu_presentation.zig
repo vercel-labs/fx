@@ -260,18 +260,33 @@ fn buildDetail(arena: Allocator, p: *const Projection, r: *const menu.Row, width
     return out;
 }
 
+/// The most encoded bytes one line of a details body shows. Commands and
+/// prompts come from the model, and details redraw while they are open, so
+/// the work per frame stays bounded (RULES.md R3.7); a longer line ends in
+/// `…`.
+const detail_line_max_bytes = 64 * 1024;
+
+/// Encodes untrusted text (escaping ESC/control bytes while keeping explicit
+/// line breaks) and wraps each line strictly to `cols` terminal columns without
+/// splitting a grapheme or an escape sequence like `\x1b`.
 fn wrapTerminalSafeText(arena: Allocator, text: []const u8, cols: usize) Allocator.Error![]const []const u8 {
+    return wrapTerminalSafeLines(arena, text, cols, std.math.maxInt(usize));
+}
+
+pub fn wrapTerminalSafeLines(arena: Allocator, text: []const u8, cols: usize, max_lines: usize) Allocator.Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var raw_lines = std.mem.splitScalar(u8, text, '\n');
     while (raw_lines.next()) |raw_line| {
+        if (out.items.len >= max_lines) break;
         const clean_line = std.mem.trimEnd(u8, raw_line, "\r");
-        const safe = try text_utils.encodeTerminalSafeInline(arena, clean_line, 8192);
+        const safe = try text_utils.encodeTerminalSafeInline(arena, clean_line, detail_line_max_bytes);
         var rest: []const u8 = safe.bytes;
         if (rest.len == 0) continue;
-        while (rest.len > 0) {
+        while (rest.len > 0 and out.items.len < max_lines) {
             const cut = nextWrapped(&rest, cols);
             try out.append(arena, cut);
         }
+        if (safe.truncated and out.items.len < max_lines) try out.append(arena, "…");
     }
     if (out.items.len == 0) try out.append(arena, "(empty)");
     return out.items;
@@ -1179,4 +1194,26 @@ test "short monitor: 80x12 detail with feedback keeps one visible selected actio
     for (hintVariants(.{ .state = tiny_state })) |variant| {
         try std.testing.expect(std.mem.find(u8, variant, "enter") == null);
     }
+}
+
+test "details wrap a long line whole up to the cap and mark a longer one with an ellipsis" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+
+    const under = try arena.alloc(u8, detail_line_max_bytes - 1);
+    @memset(under, 'a');
+    const whole = try wrapTerminalSafeText(arena, under, 80);
+    var shown: usize = 0;
+    for (whole) |line| shown += line.len;
+    try std.testing.expectEqual(under.len, shown);
+    try std.testing.expect(!std.mem.eql(u8, whole[whole.len - 1], "…"));
+
+    const over = try arena.alloc(u8, detail_line_max_bytes * 4);
+    @memset(over, 'b');
+    const cut = try wrapTerminalSafeText(arena, over, 80);
+    shown = 0;
+    for (cut[0 .. cut.len - 1]) |line| shown += line.len;
+    try std.testing.expect(shown <= detail_line_max_bytes);
+    try std.testing.expectEqualStrings("…", cut[cut.len - 1]);
 }

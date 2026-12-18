@@ -219,34 +219,26 @@ pub fn effortMenuProjection(menu: *const effort_menu.State) EffortMenuProjection
     };
 }
 
-/// How much an agent's state asks of the user, which decides how bright the
-/// agent list draws it.
-pub const AgentStateTone = enum {
-    /// Nothing is going on.
-    idle,
-    /// It is working, or finished since the user last looked.
-    active,
-    /// It waits for the user: an approval, a question, or a request only
-    /// the user can continue.
-    needs_user,
-};
+/// Declaration order determines both the heading and keyboard traversal.
+pub const ActivityTab = enum {
+    all,
+    agents,
+    shells,
+    monitors,
 
-/// Whether a row in the combined agent and monitor list represents an agent or
-/// a running monitor of the originating instance.
-const AgentsMenuRowKind = enum {
-    agent,
-    monitor,
+    pub fn count(monitors_enabled: bool) usize {
+        const show_monitors = @import("../../core/monitor/monitor.zig").supported and monitors_enabled;
+        return std.enums.values(ActivityTab).len - @as(usize, @intFromBool(!show_monitors));
+    }
 };
+pub const ActivityKind = enum { agent, shell, monitor };
 
-/// One row of the agent list: an open instance, one of its subagents, or a
-/// running monitor of the originating instance, and how it is doing.
 pub const AgentsMenuRow = struct {
-    kind: AgentsMenuRowKind = .agent,
-    /// How fx names it: "main", "fx 3" while several instances are open, a
-    /// subagent's own name such as "reviewer", or a monitor's stable ID such
-    /// as "mon-1".
+    kind: ActivityKind = .agent,
     name: []const u8,
-    /// A subagent, drawn on its instance's branch.
+    /// Stable work ID when the list shows a label instead.
+    preview_name: ?[]const u8 = null,
+    /// A child of an agent in the All tree.
     subagent: bool = false,
     /// A subagent's own subagent, drawn on its parent's branch.
     nested: bool = false,
@@ -256,28 +248,33 @@ pub const AgentsMenuRow = struct {
     /// the row shows while it has no title; empty for an instance and for a
     /// subagent with none.
     purpose: []const u8 = "",
-    /// The agent profile it runs in, or empty for the main one, which the
-    /// list leaves unnamed.
-    profile: []const u8 = "",
-    /// What it is doing, such as "needs approval", or "working 12s" while a
-    /// subagent is in a tool call, for as long as that call has run.
     state: []const u8,
-    state_tone: AgentStateTone = .idle,
-    /// The model its turns use, as the agent's settings name it, such as
-    /// "anthropic/claude-opus-4-7"; empty when unknown or for monitor rows.
-    model: []const u8 = "",
-    /// Its reasoning effort, such as "high", when the model takes one and
-    /// it is not the default; else empty.
-    effort: []const u8 = "",
-    /// Formatted monitor summary, such as "every 5m · 4/100"; empty for agent
-    /// rows.
-    monitor_summary: []const u8 = "",
+    duration: []const u8 = "",
 };
 
-/// The agent list ↓ and Ctrl+X open: every open agent in switch order, each
-/// instance followed by its own subagents, then running monitors of the
-/// originating instance.
+/// Borrowed from the Activity snapshot. Only the highlighted work is wrapped.
+pub const ActivityWork = struct {
+    pub const Fact = struct { label: []const u8, value: []const u8 };
+    status: []const u8,
+    monitor_kind: ?[]const u8 = null,
+    facts: []const Fact,
+    command_label: []const u8 = "command",
+    command: []const u8,
+    /// Null for monitors, empty for a silent shell.
+    output: ?[]const u8 = null,
+};
+
+pub const ActivityPreview = struct {
+    work: ActivityWork,
+    command_lines: []const []const u8,
+    output_lines: []const []const u8,
+};
+
+/// Filtered rows and the selected work preview for Activities.
 pub const AgentsMenuProjection = struct {
+    tab: ActivityTab = .all,
+    monitors_enabled: bool = false,
+    preview: ?ActivityPreview = null,
     rows: []const AgentsMenuRow = &.{},
     selected: usize = 0,
     window_start: usize = 0,
@@ -286,9 +283,6 @@ pub const AgentsMenuProjection = struct {
     selected_closable: bool = false,
     /// The selected row is an instance's, not a subagent's.
     selected_instance: bool = false,
-    /// The selected row is a monitor row, so Enter opens its detail and Delete
-    /// does not arm or close an agent.
-    selected_monitor: bool = false,
     /// The first Delete armed the selected row's close.
     close_armed: bool = false,
     /// What the user typed in the composer to search the list; `rows` holds
@@ -297,7 +291,7 @@ pub const AgentsMenuProjection = struct {
 
     /// A search that matches nothing still shows the list, with no rows.
     pub fn active(self: AgentsMenuProjection) bool {
-        return self.rows.len > 0 or self.search.len > 0;
+        return self.rows.len > 0 or self.search.len > 0 or self.tab != .all;
     }
 };
 
@@ -499,9 +493,10 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime, query: []c
 pub const max_static_status_activity_rows: u16 = 3;
 
 /// The work that runs for the person while the screen shows other things:
-/// hidden subagents that work and the monitors of the agent on screen.
+/// hidden subagents, shells, monitors and reminders of the agent on screen.
 pub const BackgroundWork = struct {
     working_subagents: usize = 0,
+    shells: usize = 0,
     monitors: usize = 0,
     reminders: usize = 0,
 };

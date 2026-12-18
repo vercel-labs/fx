@@ -1,6 +1,6 @@
 //! The app's side of monitors (`src/core/monitor/`): once a second the main
 //! loop looks at each open TUI instance's monitors, passes new output through
-//! `Registry.ingest`, writes every read to `mon-N.log`, and posts each event
+//! `Registry.ingest`, writes every read to `monitor-N.log`, and posts each event
 //! directly to that instance's worker queue like a subagent message. An idle
 //! agent starts a turn; a busy one takes waiting messages together at its next
 //! step. A quiet monitor costs a read of one counter, no model call.
@@ -29,9 +29,89 @@ const monitor_menu_presentation = @import("../../ui/footer/monitor_menu_presenta
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const types = @import("../shared/types.zig");
 
+const render_input = @import("../../ui/footer/render_input.zig");
 const event = monitor.event;
 const saved = monitor.saved;
 const output_log = monitor.output_log;
+
+pub const ActivityMonitor = struct {
+    row: render_input.AgentsMenuRow,
+    work: render_input.ActivityWork,
+    ticking: bool,
+};
+
+fn activityMonitor(arena: std.mem.Allocator, item: monitor.menu.Row, clock: app_agents_runtime.ActivityClock) !ActivityMonitor {
+    const events = try arena.print("{d}/{d}", .{ item.events_emitted, monitor.max_events });
+    const executing = switch (item.kind) {
+        .stream => true,
+        .scheduled_command => item.run_active,
+        .reminder => false,
+    };
+    const state: []const u8 = switch (item.status) {
+        .running => if (executing) "running" else "waiting",
+        .paused, .stopping => @tagName(item.status),
+    };
+    const elapsed = item.kind == .stream and item.status == .running and item.started_at_ms > 0;
+    const duration = if (elapsed)
+        try app_agents_runtime.activityTime(arena, clock.elapsed(item.started_at_ms))
+    else if (item.every) |interval|
+        try arena.print("every {s}", .{interval})
+    else
+        "";
+    const remaining = if (!executing and item.status == .running) clock.remaining(item.next_run_ms orelse 0) else 0;
+    const preview_status = if (remaining > 0) try arena.print("next in {d}s", .{remaining}) else state;
+    var facts: std.ArrayList(render_input.ActivityWork.Fact) = .empty;
+    if (item.stop_detail) |detail| try facts.append(arena, .{ .label = "reason", .value = detail });
+    if (item.every) |every| try facts.append(arena, .{ .label = "every", .value = every });
+    if (item.until) |until| try facts.append(arena, .{ .label = "until", .value = until });
+    try facts.append(arena, .{ .label = "events", .value = events });
+    if (item.log_path) |path| try facts.append(arena, .{ .label = "log", .value = path });
+    return .{
+        .row = .{
+            .kind = .monitor,
+            .name = if (item.explicit_label) item.label else item.id,
+            .preview_name = item.id,
+            .title = item.body,
+            .state = state,
+            .duration = duration,
+        },
+        .work = .{
+            .status = preview_status,
+            .monitor_kind = monitor.menu.kindLabel(item.kind),
+            .facts = facts.items,
+            .command_label = if (item.kind == .reminder) "prompt" else "command",
+            .command = item.body,
+        },
+        .ticking = elapsed or remaining > 0,
+    };
+}
+
+test "activity monitor reminder rounds up and preserves prompt lines" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const result = try activityMonitor(arena, .{
+        .kind = .reminder,
+        .id = try arena.dupe(u8, "monitor-1"),
+        .label = try arena.dupe(u8, "stretch"),
+        .body = try arena.dupe(u8, "stand\nwalk"),
+        .every = try arena.dupe(u8, "1m"),
+        .next_run_ms = 2001,
+        .explicit_label = true,
+    }, .init(1000));
+    try std.testing.expectEqualStrings("stretch", result.row.name);
+    try std.testing.expectEqualStrings("monitor-1", result.row.preview_name.?);
+    try std.testing.expectEqualStrings("stand\nwalk", result.row.title);
+    try std.testing.expectEqualStrings("waiting", result.row.state);
+    try std.testing.expectEqualStrings("every 1m", result.row.duration);
+    try std.testing.expectEqualStrings("reminder", result.work.monitor_kind.?);
+    try std.testing.expectEqualStrings("next in 2s", result.work.status);
+    try std.testing.expectEqualStrings("every", result.work.facts[0].label);
+    try std.testing.expectEqualStrings("events", result.work.facts[1].label);
+    try std.testing.expectEqualStrings("prompt", result.work.command_label);
+    try std.testing.expectEqualStrings("stand\nwalk", result.work.command);
+    try std.testing.expect(result.work.output == null);
+}
 
 /// Whether `agent` may run monitors: every open top-level TUI instance does
 /// (first instance while `first_open`, and every launched `.instance`), while
@@ -261,7 +341,7 @@ pub fn Runtime(comptime App: type) type {
         /// Flushes any unsaved monitor record change for `agent`'s `session_id`
         /// right before `closeV2Session` releases its exclusive writer lock
         /// (R3.6). Synchronously stops active commands, draining final output
-        /// to `mon-N.log`; every monitor starts again on reopen.
+        /// to `monitor-N.log`. Approved, unpaused monitors restart on reopen.
         pub fn flushForClose(app: *App, agent: *AppAgent, session_id: []const u8) void {
             if (comptime !monitor.supported) return;
             const home = io_mod.homeDir() orelse return;
@@ -302,6 +382,16 @@ pub fn Runtime(comptime App: type) type {
                 output_log.removeSession(app.alloc, home, session_id);
             }
         }
+
+        /// All rows and detail lines live in the caller's Activity arena.
+        pub fn activityRows(agent: *AppAgent, arena: std.mem.Allocator, clock: app_agents_runtime.ActivityClock) ![]const ActivityMonitor {
+            const items = try agent.monitors.snapshotMenuRows(arena, io_mod.homeDir(), Session.activeSessionId(agent));
+            const rows = try arena.alloc(ActivityMonitor, items.len);
+            for (items, rows) |item, *row| row.* = try activityMonitor(arena, item, clock);
+            return rows;
+        }
+
+        pub const stopActivityMonitor = stopFromSlash;
 
         /// Detach immediately so no later tick delivers another event. The owner
         /// persists the stop before posting its confirmation, not on the input path.
@@ -485,8 +575,8 @@ pub fn Runtime(comptime App: type) type {
             return app.monitor_menu.active;
         }
 
-        /// Opens the inline `/monitor` menu for the currently visible instance.
-        pub fn openMenu(app: *App) !void {
+        /// Exercises the underlying control list in isolation in unit tests.
+        fn openMenu(app: *App) !void {
             if (comptime !has_menu) return;
             const shown = agents.screenAgentOf(app);
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return;
@@ -499,8 +589,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Opens the existing inline monitor detail view directly for `id` on
-        /// the currently visible instance. Returns false when `id` is no longer
-        /// running, leaving `monitor_menu` closed.
+        /// the currently visible instance. Returns false if it has stopped.
         pub fn openDetail(app: *App, id: []const u8) !bool {
             if (comptime !has_menu) return false;
             const shown = agents.screenAgentOf(app);
@@ -1423,7 +1512,7 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Reads new command output, logs it to `mon-N.log`, runs `Registry.ingest`,
+        /// Reads new command output, logs it to `monitor-N.log`, runs `Registry.ingest`,
         /// and posts any resulting event directly to the worker's mail queue.
         fn read(app: *App, agent: anytype, registry: *monitor.Registry, item: monitor.Seen, now_ms: i64, due: bool) void {
             const runtime = &agent.managed_executions;
@@ -1647,7 +1736,7 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
         try std.testing.expectEqual(monitor.SourceKind.scheduled_command, drained.items()[0].admission.kind);
     }
 
-    // Invisible action guard: shrink viewport to 1 row so no action fits; Enter must NOT stop mon-1.
+    // Invisible action guard: shrink viewport to 1 row so no action fits; Enter must NOT stop monitor-1.
     app.test_viewport = .{ .cols = 40, .budget = 1 };
     app.monitor_menu.detail_scroll = 0;
     app.monitor_menu.selected_action = .stop;
@@ -1655,7 +1744,7 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     try std.testing.expect(app.main_agent.monitors.contains(sched_id));
     app.test_viewport = .{ .cols = 100, .budget = monitor_menu_presentation.max_inline_rows };
 
-    // Anti-stale guard: when mon-1 ends in background while Stop is selected,
+    // Anti-stale guard: when monitor-1 ends in background while Stop is selected,
     // the menu goes back to the list and Enter only opens the next detail.
     try std.testing.expect(app.main_agent.monitors.remove(sched_id));
     Rt.refreshMenuIfOpen(&app);
@@ -1753,7 +1842,7 @@ test "short monitor: 80x12 syncs action visibility and until-end goes back to th
 
     const Rt = Runtime(App);
     try Rt.openMenu(&app);
-    // Open mon-1 detail at 80x12 (budget=2): actions are [stop, pause, check_now] only.
+    // Open monitor-1 detail at 80x12 (budget=2): actions are [stop, pause, check_now] only.
     try std.testing.expect(try Rt.submitMenu(&app));
     try std.testing.expect(app.monitor_menu.detail_action_visible);
     try std.testing.expect(Rt.moveMenu(&app, 2));
@@ -1769,7 +1858,7 @@ test "short monitor: 80x12 syncs action visibility and until-end goes back to th
     try std.testing.expect(try Rt.submitMenu(&app));
     try std.testing.expectEqual(@as(usize, 0), app.main_agent.monitors.pending_actions.items.len);
 
-    // Restoring budget=2 restores action visibility; ending mon-1 via `until` closes its detail and preserves draft.
+    // Restoring budget=2 restores action visibility; ending monitor-1 via `until` closes its detail and preserves draft.
     app.test_viewport = .{ .cols = 80, .budget = 2 };
     Rt.refreshMenuIfOpen(&app);
     try std.testing.expect(app.monitor_menu.detail_action_visible);
@@ -1835,7 +1924,7 @@ test "log eviction: logOutput evicts a stopped monitor's log instead of active, 
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p2, .{}));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p2_rolled, .{}));
 
-    // Late write for ended mon-2 when all 16 others are protected must evict mon-2 itself and keep every protected log.
+    // Late write for ended monitor-2 when all 16 others are protected must evict monitor-2 itself and keep every protected log.
     Rt.logOutput(&app, &app.main_agent, ids[1], "late-2\n");
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p2, .{}));
     for ([_][]const u8{ ids[0], ids[2], ids[3], id17 }) |id| {
@@ -1852,4 +1941,71 @@ test "log eviction: logOutput evicts a stopped monitor's log instead of active, 
         try std.testing.expect(!std.mem.eql(u8, row.id, ids[1]));
         try std.testing.expect(row.has_log_file and row.log_path != null);
     }
+}
+
+test "Activity stream elapsed and reminder countdown change on the same boundary" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var item: monitor.menu.Row = .{
+        .kind = .stream,
+        .id = try arena.dupe(u8, "monitor-1"),
+        .label = try arena.dupe(u8, "date"),
+        .body = try arena.dupe(u8, "date"),
+        .started_at_ms = 1750,
+    };
+    const before = app_agents_runtime.ActivityClock.init(2999);
+    const after = app_agents_runtime.ActivityClock.init(3000);
+    const stream = try activityMonitor(arena, item, before);
+    try std.testing.expectEqualStrings("monitor-1", stream.row.name);
+    try std.testing.expectEqualStrings("date", stream.row.title);
+    try std.testing.expectEqualStrings("running", stream.row.state);
+    try std.testing.expectEqualStrings("1s", stream.row.duration);
+    try std.testing.expect(stream.ticking);
+    try std.testing.expectEqualStrings("2s", (try activityMonitor(arena, item, after)).row.duration);
+
+    // An explicit label can be identical to the generated label.
+    item.explicit_label = true;
+    item.kind = .scheduled_command;
+    item.every = try arena.dupe(u8, "30s");
+    item.next_run_ms = 4200;
+    const waiting = try activityMonitor(arena, item, before);
+    try std.testing.expectEqualStrings("date", waiting.row.name);
+    try std.testing.expectEqualStrings("waiting", waiting.row.state);
+    try std.testing.expectEqualStrings("every 30s", waiting.row.duration);
+    try std.testing.expectEqualStrings("next in 3s", waiting.work.status);
+    item.run_active = true;
+    const running = try activityMonitor(arena, item, after);
+    try std.testing.expectEqualStrings("running", running.row.state);
+    try std.testing.expectEqualStrings("running", running.work.status);
+    try std.testing.expectEqualStrings("every 30s", running.row.duration);
+    try std.testing.expect(!running.ticking);
+    item.kind = .reminder;
+    const reminder = try activityMonitor(arena, item, after);
+    try std.testing.expectEqualStrings("waiting", reminder.row.state);
+    try std.testing.expectEqualStrings("next in 2s", reminder.work.status);
+    try std.testing.expectEqualStrings("every 30s", reminder.row.duration);
+}
+
+test "Activity keeps paused monitors visible without a running clock" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var item: monitor.menu.Row = .{ .kind = .stream, .id = "mon-4", .label = "ci", .body = "watch", .status = .paused, .started_at_ms = 1000, .stop_detail = "needs approval" };
+    const paused = try activityMonitor(arena, item, .init(5000));
+    try std.testing.expectEqualStrings("paused", paused.row.state);
+    try std.testing.expectEqualStrings("", paused.row.duration);
+    try std.testing.expectEqualStrings("needs approval", paused.work.facts[0].value);
+    try std.testing.expect(!paused.ticking);
+    item.kind = .scheduled_command;
+    item.every = "30s";
+    const schedule = try activityMonitor(arena, item, .init(5000));
+    try std.testing.expectEqualStrings("paused", schedule.work.status);
+    try std.testing.expectEqualStrings("every 30s", schedule.row.duration);
+    try std.testing.expect(!schedule.ticking);
+    item.status = .stopping;
+    item.stop_detail = null;
+    const stopping = try activityMonitor(arena, item, .init(6000));
+    try std.testing.expect(!stopping.ticking);
+    try std.testing.expectEqualStrings("stopping", stopping.row.state);
 }

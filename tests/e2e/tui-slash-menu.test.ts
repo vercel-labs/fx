@@ -3722,6 +3722,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       grid = await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       expect(grid.join("\n")).toContain("[All]");
 
+      await session.sendLiteralText("activities");
+      grid = await waitForHelpMenu(session, 1);
+      expect(grid.join("\n")).toContain("/activities");
+      expect(grid.join("\n")).toContain("open activities view to see agents, shells, and monitors");
+      await session.sendKeys("C-u");
+      await waitForHelpMenu(session, HELP_COMMAND_COUNT);
+
       await session.sendLiteralText("clipboard");
       grid = await waitForHelpMenu(session, 1);
       pane = grid.join("\n");

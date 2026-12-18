@@ -7599,7 +7599,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
           await active.sendKeys("C-x");
           await active.waitForText("delete close", TIMEOUT);
           await active.sendKeys("BSpace");
-          await active.waitForText("press delete again to close this instance", TIMEOUT);
+          await active.waitForText("press delete again to close this session", TIMEOUT);
           await active.sendKeys("BSpace");
           // With three instances, fx 2 can still be closed, so the list
           // still offers Delete.

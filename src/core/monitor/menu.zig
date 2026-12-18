@@ -45,6 +45,7 @@ const RowWarning = union(enum) {
 pub const Row = struct {
     id: []const u8,
     label: []const u8,
+    explicit_label: bool = false,
     kind: monitor.SourceKind,
     live_state: ?LiveState = null,
     /// Command text for `.stream` / `.scheduled_command`, or prompt text for `.reminder`.

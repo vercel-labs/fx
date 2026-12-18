@@ -33,7 +33,7 @@ export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, plainEnv } from "../evals/eval-help
 let sessionCounter = 0;
 
 export const buildChannel = process.env.FX_E2E_BUILD_CHANNEL ?? "stable";
-export const HELP_COMMAND_COUNT = buildChannel === "dev" ? 44 : 42;
+export const HELP_COMMAND_COUNT = buildChannel === "dev" ? 46 : 44;
 
 // Protocols use the app version. Only the CLI and terminal add a dev build label.
 export function expectedBuild() {
@@ -2384,4 +2384,33 @@ export function lastComposerLine(pane: string): string | undefined {
     .map((line) => line.trimEnd())
     .filter((line) => line.startsWith("┃"));
   return barLines.at(-1);
+}
+
+// Short panes omit the heading. Without it, only accept roots and tree branches.
+export function activityAgentRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
+  const rows: Array<{ name: string; selected: boolean }> = [];
+  let inList = false;
+  for (const line of paneEscapes.split("\n")) {
+    const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
+    if (/^ *Activities \d+\b/.test(plain)) {
+      rows.length = 0;
+      inList = true;
+      continue;
+    }
+    if (inList && plain.startsWith("─")) break;
+    if (!inList && !/^  (?:main |fx \d+ |(?:[│ ] )*[├└] )/.test(plain)) continue;
+    const row = /^ {2}(?:(?:[│ ] )*[├└] )?(fx \d+|\S+) {2,}agent {2,}\S/.exec(plain);
+    if (!row) continue;
+    const name = row[1]!;
+    const prefix = line.match(/^(?:[ │├└]|\x1b\[[0-9;]*m)*/)![0];
+    let selected = false;
+    for (const style of prefix.matchAll(/\x1b\[([0-9;]*)m/g)) {
+      for (const code of style[1]!.split(";")) {
+        if (code === "1") selected = true;
+        if (code === "" || code === "0" || code === "22") selected = false;
+      }
+    }
+    rows.push({ name, selected });
+  }
+  return rows;
 }
