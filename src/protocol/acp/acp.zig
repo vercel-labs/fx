@@ -33,6 +33,10 @@ fn messageIndex(name: []const u8) ?usize {
     return null;
 }
 
+test "every generated ACP v1 type and table compiles" {
+    std.testing.refAllDecls(types);
+}
+
 test "every message in the ACP v1 schema has a type with the schema's method and side" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

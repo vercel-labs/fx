@@ -591,8 +591,15 @@ class ZigWriter:
             return f"&shape.{name}"
         prefix = const_prefix(node.name) if isinstance(node, (Obj, Choice, Enum)) else None
         if isinstance(node, Enum):
+            # An enum's tables exist only where a field uses them.
+            names = ", ".join(json.dumps(value) for value in node.values)
+            self.table(f"{prefix}_names", f"const {prefix}_names = [_][]const u8{{ {names} }};")
             if not optional:
-                return f"&{prefix}_type"
+                return self.table(
+                    f"{prefix}_type",
+                    f"const {prefix}_type: shape.Type = .{{ .kind = .enumeration, .size = @sizeOf({node.name}), "
+                    f".alignment = @alignOf({node.name}), .zero = &{node.name}.zero, .names = &{prefix}_names }};",
+                )
             return self.table(
                 f"{prefix}_opt_type",
                 f"const {prefix}_opt_type: shape.Type = .{{ .kind = .opt_enumeration, .size = @sizeOf(?{node.name}), "
@@ -750,13 +757,6 @@ class ZigWriter:
     def node_tables(self, node: object) -> None:
         prefix = const_prefix(node.name)
         if isinstance(node, Enum):
-            names = ", ".join(json.dumps(value) for value in node.values)
-            self.table(f"{prefix}_names", f"const {prefix}_names = [_][]const u8{{ {names} }};")
-            self.table(
-                f"{prefix}_type",
-                f"const {prefix}_type: shape.Type = .{{ .kind = .enumeration, .size = @sizeOf({node.name}), "
-                f".alignment = @alignOf({node.name}), .zero = &{node.name}.zero, .names = &{prefix}_names }};",
-            )
             return
         if isinstance(node, Obj):
             rows = []

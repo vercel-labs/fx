@@ -2159,6 +2159,8 @@ const agent_capabilities_object: shape.Object = .{
     },
 };
 const agent_capabilities_type: shape.Type = .{ .kind = .object, .size = @sizeOf(AgentCapabilities), .alignment = @alignOf(AgentCapabilities), .zero = &AgentCapabilities.zero, .object = &agent_capabilities_object };
+const role_names = [_][]const u8{ "assistant", "user" };
+const role_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(Role), .alignment = @alignOf(Role), .zero = &Role.zero, .names = &role_names };
 const role_opt_list_type: shape.Type = .{ .kind = .opt_list, .size = @sizeOf(?[]const Role), .alignment = @alignOf(?[]const Role), .zero = shape.zero_opt_slice, .item = &role_type };
 const annotations_object: shape.Object = .{
     .fields = &.{
@@ -2531,6 +2533,8 @@ const elicitation_request_scope_object: shape.Object = .{
     },
 };
 const elicitation_request_scope_type: shape.Type = .{ .kind = .object, .size = @sizeOf(ElicitationRequestScope), .alignment = @alignOf(ElicitationRequestScope), .zero = &ElicitationRequestScope.zero, .object = &elicitation_request_scope_object };
+const elicitation_schema_type_names = [_][]const u8{"object"};
+const elicitation_schema_type_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(ElicitationSchemaType), .alignment = @alignOf(ElicitationSchemaType), .zero = &ElicitationSchemaType.zero, .names = &elicitation_schema_type_names };
 const elicitation_schema_properties_entry_map_type: shape.Type = .{ .kind = .map, .size = @sizeOf([]const ElicitationSchema.PropertiesEntry), .alignment = @alignOf([]const ElicitationSchema.PropertiesEntry), .zero = shape.zero_slice, .item = &elicitation_schema_properties_entry_type };
 const elicitation_schema_object: shape.Object = .{
     .fields = &.{
@@ -2550,8 +2554,6 @@ const elicitation_schema_properties_entry_object: shape.Object = .{
     },
 };
 const elicitation_schema_properties_entry_type: shape.Type = .{ .kind = .object, .size = @sizeOf(ElicitationSchema.PropertiesEntry), .alignment = @alignOf(ElicitationSchema.PropertiesEntry), .zero = &ElicitationSchema.PropertiesEntry.zero, .object = &elicitation_schema_properties_entry_object };
-const elicitation_schema_type_names = [_][]const u8{"object"};
-const elicitation_schema_type_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(ElicitationSchemaType), .alignment = @alignOf(ElicitationSchemaType), .zero = &ElicitationSchemaType.zero, .names = &elicitation_schema_type_names };
 const elicitation_session_scope_object: shape.Object = .{
     .fields = &.{
         .{ .name = "sessionId", .offset = @offsetOf(ElicitationSessionScope, "session_id"), .type = &shape.string, .required = true },
@@ -2852,6 +2854,8 @@ const number_property_schema_object: shape.Object = .{
     },
 };
 const number_property_schema_type: shape.Type = .{ .kind = .object, .size = @sizeOf(NumberPropertySchema), .alignment = @alignOf(NumberPropertySchema), .zero = &NumberPropertySchema.zero, .object = &number_property_schema_object };
+const permission_option_kind_names = [_][]const u8{ "allow_once", "allow_always", "reject_once", "reject_always" };
+const permission_option_kind_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(PermissionOptionKind), .alignment = @alignOf(PermissionOptionKind), .zero = &PermissionOptionKind.zero, .names = &permission_option_kind_names };
 const permission_option_object: shape.Object = .{
     .fields = &.{
         .{ .name = "optionId", .offset = @offsetOf(PermissionOption, "option_id"), .type = &shape.string, .required = true },
@@ -2861,8 +2865,6 @@ const permission_option_object: shape.Object = .{
     },
 };
 const permission_option_type: shape.Type = .{ .kind = .object, .size = @sizeOf(PermissionOption), .alignment = @alignOf(PermissionOption), .zero = &PermissionOption.zero, .object = &permission_option_object };
-const permission_option_kind_names = [_][]const u8{ "allow_once", "allow_always", "reject_once", "reject_always" };
-const permission_option_kind_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(PermissionOptionKind), .alignment = @alignOf(PermissionOptionKind), .zero = &PermissionOptionKind.zero, .names = &permission_option_kind_names };
 const plan_entry_list_type: shape.Type = .{ .kind = .list, .size = @sizeOf([]const PlanEntry), .alignment = @alignOf([]const PlanEntry), .zero = shape.zero_slice, .item = &plan_entry_type };
 const plan_object: shape.Object = .{
     .fields = &.{
@@ -2871,6 +2873,10 @@ const plan_object: shape.Object = .{
     },
 };
 const plan_type: shape.Type = .{ .kind = .object, .size = @sizeOf(Plan), .alignment = @alignOf(Plan), .zero = &Plan.zero, .object = &plan_object };
+const plan_entry_priority_names = [_][]const u8{ "high", "medium", "low" };
+const plan_entry_priority_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(PlanEntryPriority), .alignment = @alignOf(PlanEntryPriority), .zero = &PlanEntryPriority.zero, .names = &plan_entry_priority_names };
+const plan_entry_status_names = [_][]const u8{ "pending", "in_progress", "completed" };
+const plan_entry_status_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(PlanEntryStatus), .alignment = @alignOf(PlanEntryStatus), .zero = &PlanEntryStatus.zero, .names = &plan_entry_status_names };
 const plan_entry_object: shape.Object = .{
     .fields = &.{
         .{ .name = "content", .offset = @offsetOf(PlanEntry, "content"), .type = &shape.string, .required = true },
@@ -2880,10 +2886,6 @@ const plan_entry_object: shape.Object = .{
     },
 };
 const plan_entry_type: shape.Type = .{ .kind = .object, .size = @sizeOf(PlanEntry), .alignment = @alignOf(PlanEntry), .zero = &PlanEntry.zero, .object = &plan_entry_object };
-const plan_entry_priority_names = [_][]const u8{ "high", "medium", "low" };
-const plan_entry_priority_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(PlanEntryPriority), .alignment = @alignOf(PlanEntryPriority), .zero = &PlanEntryPriority.zero, .names = &plan_entry_priority_names };
-const plan_entry_status_names = [_][]const u8{ "pending", "in_progress", "completed" };
-const plan_entry_status_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(PlanEntryStatus), .alignment = @alignOf(PlanEntryStatus), .zero = &PlanEntryStatus.zero, .names = &plan_entry_status_names };
 const prompt_capabilities_object: shape.Object = .{
     .fields = &.{
         .{ .name = "image", .offset = @offsetOf(PromptCapabilities, "image"), .type = &shape.boolean, .lenient = true },
@@ -2902,6 +2904,8 @@ const prompt_request_object: shape.Object = .{
     },
 };
 const prompt_request_type: shape.Type = .{ .kind = .object, .size = @sizeOf(PromptRequest), .alignment = @alignOf(PromptRequest), .zero = &PromptRequest.zero, .object = &prompt_request_object };
+const stop_reason_names = [_][]const u8{ "end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled" };
+const stop_reason_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(StopReason), .alignment = @alignOf(StopReason), .zero = &StopReason.zero, .names = &stop_reason_names };
 const prompt_response_object: shape.Object = .{
     .fields = &.{
         .{ .name = "stopReason", .offset = @offsetOf(PromptResponse, "stop_reason"), .type = &stop_reason_type, .required = true },
@@ -2995,8 +2999,6 @@ const resume_session_response_object: shape.Object = .{
     },
 };
 const resume_session_response_type: shape.Type = .{ .kind = .object, .size = @sizeOf(ResumeSessionResponse), .alignment = @alignOf(ResumeSessionResponse), .zero = &ResumeSessionResponse.zero, .object = &resume_session_response_object };
-const role_names = [_][]const u8{ "assistant", "user" };
-const role_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(Role), .alignment = @alignOf(Role), .zero = &Role.zero, .names = &role_names };
 const selected_permission_outcome_object: shape.Object = .{
     .fields = &.{
         .{ .name = "optionId", .offset = @offsetOf(SelectedPermissionOutcome, "option_id"), .type = &shape.string, .required = true },
@@ -3245,10 +3247,6 @@ const set_session_mode_response_object: shape.Object = .{
     },
 };
 const set_session_mode_response_type: shape.Type = .{ .kind = .object, .size = @sizeOf(SetSessionModeResponse), .alignment = @alignOf(SetSessionModeResponse), .zero = &SetSessionModeResponse.zero, .object = &set_session_mode_response_object };
-const stop_reason_names = [_][]const u8{ "end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled" };
-const stop_reason_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(StopReason), .alignment = @alignOf(StopReason), .zero = &StopReason.zero, .names = &stop_reason_names };
-const string_format_names = [_][]const u8{ "email", "uri", "date", "date-time" };
-const string_format_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(StringFormat), .alignment = @alignOf(StringFormat), .zero = &StringFormat.zero, .names = &string_format_names };
 const string_multi_select_items_object: shape.Object = .{
     .fields = &.{
         .{ .name = "enum", .offset = @offsetOf(StringMultiSelectItems, "enum"), .type = &string_list_type, .required = true },
@@ -3256,6 +3254,7 @@ const string_multi_select_items_object: shape.Object = .{
     },
 };
 const string_multi_select_items_type: shape.Type = .{ .kind = .object, .size = @sizeOf(StringMultiSelectItems), .alignment = @alignOf(StringMultiSelectItems), .zero = &StringMultiSelectItems.zero, .object = &string_multi_select_items_object };
+const string_format_names = [_][]const u8{ "email", "uri", "date", "date-time" };
 const string_format_opt_type: shape.Type = .{ .kind = .opt_enumeration, .size = @sizeOf(?StringFormat), .alignment = @alignOf(?StringFormat), .zero = shape.zero_opt_enumeration, .names = &string_format_names };
 const enum_option_opt_list_type: shape.Type = .{ .kind = .opt_list, .size = @sizeOf(?[]const EnumOption), .alignment = @alignOf(?[]const EnumOption), .zero = shape.zero_opt_slice, .item = &enum_option_type };
 const string_property_schema_object: shape.Object = .{
@@ -3339,7 +3338,9 @@ const titled_multi_select_items_object: shape.Object = .{
     },
 };
 const titled_multi_select_items_type: shape.Type = .{ .kind = .object, .size = @sizeOf(TitledMultiSelectItems), .alignment = @alignOf(TitledMultiSelectItems), .zero = &TitledMultiSelectItems.zero, .object = &titled_multi_select_items_object };
+const tool_kind_names = [_][]const u8{ "read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other" };
 const tool_kind_opt_type: shape.Type = .{ .kind = .opt_enumeration, .size = @sizeOf(?ToolKind), .alignment = @alignOf(?ToolKind), .zero = shape.zero_opt_enumeration, .names = &tool_kind_names };
+const tool_call_status_names = [_][]const u8{ "pending", "in_progress", "completed", "failed" };
 const tool_call_status_opt_type: shape.Type = .{ .kind = .opt_enumeration, .size = @sizeOf(?ToolCallStatus), .alignment = @alignOf(?ToolCallStatus), .zero = shape.zero_opt_enumeration, .names = &tool_call_status_names };
 const tool_call_content_opt_list_type: shape.Type = .{ .kind = .opt_list, .size = @sizeOf(?[]const ToolCallContent), .alignment = @alignOf(?[]const ToolCallContent), .zero = shape.zero_opt_slice, .item = &tool_call_content_type };
 const tool_call_location_opt_list_type: shape.Type = .{ .kind = .opt_list, .size = @sizeOf(?[]const ToolCallLocation), .alignment = @alignOf(?[]const ToolCallLocation), .zero = shape.zero_opt_slice, .item = &tool_call_location_type };
@@ -3372,8 +3373,6 @@ const tool_call_location_object: shape.Object = .{
     },
 };
 const tool_call_location_type: shape.Type = .{ .kind = .object, .size = @sizeOf(ToolCallLocation), .alignment = @alignOf(ToolCallLocation), .zero = &ToolCallLocation.zero, .object = &tool_call_location_object };
-const tool_call_status_names = [_][]const u8{ "pending", "in_progress", "completed", "failed" };
-const tool_call_status_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(ToolCallStatus), .alignment = @alignOf(ToolCallStatus), .zero = &ToolCallStatus.zero, .names = &tool_call_status_names };
 const tool_call_update_object: shape.Object = .{
     .fields = &.{
         .{ .name = "toolCallId", .offset = @offsetOf(ToolCallUpdate, "tool_call_id"), .type = &shape.string, .required = true },
@@ -3389,8 +3388,6 @@ const tool_call_update_object: shape.Object = .{
     },
 };
 const tool_call_update_type: shape.Type = .{ .kind = .object, .size = @sizeOf(ToolCallUpdate), .alignment = @alignOf(ToolCallUpdate), .zero = &ToolCallUpdate.zero, .object = &tool_call_update_object };
-const tool_kind_names = [_][]const u8{ "read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other" };
-const tool_kind_type: shape.Type = .{ .kind = .enumeration, .size = @sizeOf(ToolKind), .alignment = @alignOf(ToolKind), .zero = &ToolKind.zero, .names = &tool_kind_names };
 const unstructured_command_input_object: shape.Object = .{
     .fields = &.{
         .{ .name = "hint", .offset = @offsetOf(UnstructuredCommandInput, "hint"), .type = &shape.string, .required = true },

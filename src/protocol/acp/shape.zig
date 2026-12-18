@@ -129,7 +129,7 @@ pub const Empty = struct {
     pub const zero: Empty = .{};
 };
 
-pub const empty_object: Object = .{ .fields = &.{} };
+const empty_object: Object = .{ .fields = &.{} };
 
 pub const empty: Type = .{
     .kind = .object,
