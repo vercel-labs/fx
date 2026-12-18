@@ -1022,11 +1022,11 @@ class MacosSigningWorkflowTests(unittest.TestCase):
             '"$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"',
             release,
         )
-        arm64_caller = workflow_job(release, "build-macos-arm64")
+        arm64_caller = workflow_job(release, "hosted-macos-arm64")
         assert_pgso_caller_passes_only_google_client_secret(self, arm64_caller)
         self.assertNotIn("package_release", arm64_caller)
         sign_release = workflow_job(release, "sign-macos")
-        self.assertTrue(has_line(sign_release, "needs: [check-version, build-macos-arm64, build-macos-x86_64]"))
+        self.assertTrue(has_line(sign_release, "needs: [check-version, build-macos-arm64, build-macos-x86_64, package-linux]"))
         self.assertTrue(has_line(sign_release, "environment: apple-signing"))
         self.assertIn(
             'scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-macos-x86_64/fx"',
@@ -1118,7 +1118,7 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
 
         for job, workflow_path in (
             ("build-linux-aarch64", PGSO_LINUX_WORKFLOW_PATH),
-            ("build-linux-x86_64", PGSO_LINUX_X86_64_WORKFLOW_PATH),
+            ("hosted-linux-x86_64", PGSO_LINUX_X86_64_WORKFLOW_PATH),
         ):
             with self.subTest(job=job):
                 caller = self.release_job(job)
@@ -1347,7 +1347,10 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         # release published by hand with sign-macos-arm64-from-run.yml.
         self.assertTrue(has_line(
             self.sign,
-            "if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' }}",
+            "if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && "
+            "needs.build-macos-x86_64.result == 'success' && (needs.check-version.outputs.external == 'false' || "
+            "(needs.check-version.outputs.external == 'true' && github.run_attempt == '1' && "
+            "needs.build-macos-arm64.result == 'success' && needs.package-linux.result == 'success')) }}",
             "    ",
         ))
         order = [

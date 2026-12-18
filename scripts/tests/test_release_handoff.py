@@ -26,6 +26,12 @@ OTHER_COMMIT = "b" * 40
 TEST_RUN_ID = 987654321
 TEST_RUN_ATTEMPT = 1
 TEST_SIGNER = "maintainer@example.com"
+PROD_SIGNER = "release-production@example.com"
+HANDOFF_FIELDS = {
+    "schema_version", "signer", "github_run_id", "github_run_attempt", "commit_sha",
+    "target", "mode", "manifest_sha256", "native_tests_sha256", "binary_sha256",
+}
+RECEIPT_EXTRA_FIELDS = {"signing_eligible", "binary_size_bytes", "corpus_manifest_sha256"}
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -306,6 +312,10 @@ class ReleaseHandoffTests(unittest.TestCase):
         self.allowed = self.root / "allowed_signers"
         self.allowed.write_text(f"{TEST_SIGNER} {pub}\n", encoding="utf-8")
         self.output = self.root / "out"
+        self.dry_pub = pub
+        self.production_key, self.production_pub = _generate_ed25519_keypair(self.root, "id_production")
+        self.production = self.root / "production_signers"
+        self.production.write_text(f"{PROD_SIGNER} {self.production_pub}\n", encoding="utf-8")
 
     def bundle(self, target="aarch64-macos", **overrides):
         args = dict(target=target, key_path=self.key, loaded_corpus=self.corpus)
@@ -321,6 +331,22 @@ class ReleaseHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseHandoffError, reason):
             self.stage(bundle, **overrides)
         self.assertFalse(self.output.exists())
+
+    def stage_release(self, bundle, **overrides):
+        args = dict(mode="release", allowed_signers=self.production)
+        return self.stage(bundle, **(args | overrides))
+
+    def reject_release(self, bundle, reason, **overrides):
+        with self.assertRaisesRegex(ReleaseHandoffError, reason):
+            self.stage_release(bundle, **overrides)
+        self.assertFalse(self.output.exists())
+
+    def cli_release(self, bundle, json_output=True, output=None):
+        argv = ["import-one", "--input-dir", str(bundle), "--output-dir", str(output or self.output),
+                "--run-id", str(TEST_RUN_ID), "--run-attempt", str(TEST_RUN_ATTEMPT),
+                "--commit", TEST_COMMIT, "--target", "aarch64-macos", "--mode", "release",
+                "--allowed-signers", str(self.production), "--corpus", str(DEFAULT_CORPUS)]
+        return argv + (["--json"] if json_output else [])
 
     def cli(self, bundle, mode="dry-run"):
         return ["import-one", "--input-dir", str(bundle), "--output-dir", str(self.output),
@@ -343,14 +369,78 @@ class ReleaseHandoffTests(unittest.TestCase):
                 for path in ("manifest.json", "native-tests.json", "candidate/fx", "handoff.json", "handoff.json.sig"):
                     self.assertEqual((out / path).read_bytes(), (bundle / path).read_bytes())
 
-    def test_release_mode_rejected_even_with_matching_signature(self):
-        bundle = self.bundle(mode="release")
-        self.reject(bundle, "mode", mode="release")
-        self.reject(bundle, "mode")
+    def test_fixture_production_key_is_not_the_dry_run_key(self):
+        self.assertNotEqual(self.production_pub, self.dry_pub)
+
+    def test_release_bundle_stages_only_from_the_production_signers(self):
+        bundle = self.bundle(mode="release", key_path=self.production_key, signer=PROD_SIGNER)
+        out = self.root / "release"
+        receipt = self.stage_release(bundle, output_dir=out)
+        self.assertEqual(receipt["mode"], "release")
+        self.assertIs(receipt["signing_eligible"], False)
+        self.assertEqual(set(receipt), HANDOFF_FIELDS | RECEIPT_EXTRA_FIELDS)
+        self.assertEqual(json.loads((out / "verified-handoff.json").read_bytes()), receipt)
+        for path in ("manifest.json", "native-tests.json", "candidate/fx", "handoff.json", "handoff.json.sig"):
+            self.assertEqual((out / path).read_bytes(), (bundle / path).read_bytes())
+
+    def test_a_release_signed_outside_the_production_list_is_refused(self):
+        # The production name with the dry-run key: wrong key.
+        self.reject_release(self.bundle(mode="release", signer=PROD_SIGNER), "untrusted handoff signature")
+        # The dry-run name and key: not in the production list.
+        self.reject_release(self.bundle(mode="release"), "unauthorized handoff signer")
+
+    def test_a_dry_run_bundle_never_passes_as_release(self):
+        # Signed by the production key and name, but its signed mode is dry-run.
+        bundle = self.bundle(mode="dry-run", key_path=self.production_key, signer=PROD_SIGNER)
+        self.reject_release(bundle, "handoff mode mismatch")
+
+    def test_a_release_bundle_never_passes_as_dry_run(self):
+        bundle = self.bundle(mode="release", key_path=self.production_key, signer=PROD_SIGNER)
+        self.reject(bundle, "handoff mode mismatch", allowed_signers=self.production)
+
+    def test_release_trusts_only_the_policy_file_it_is_given(self):
+        bundle = self.bundle(mode="release", key_path=self.production_key, signer=PROD_SIGNER)
+        # The dry-run policy file does not authorize the production signer.
+        self.reject_release(bundle, "unauthorized handoff signer", allowed_signers=self.allowed)
+        # A real production policy file is the trust. No environment value is read.
+        self.stage_release(bundle, output_dir=self.root / "accepted")
+        with mock.patch.dict(os.environ, {"FX_RELEASE_INBOX_SIGNERS": "/nonexistent/value"}):
+            self.stage_release(bundle, output_dir=self.root / "accepted-again")
+
+    def test_release_policy_is_the_file_contents_passed_by_the_workflow(self):
+        # The workflow writes the environment contents to a file and passes that file.
+        written = self.root / "allowed-signers"
+        written.write_text(self.production.read_text(encoding="utf-8"), encoding="utf-8")
+        bundle = self.bundle(mode="release", key_path=self.production_key, signer=PROD_SIGNER)
+        receipt = self.stage_release(bundle, allowed_signers=written, output_dir=self.root / "workflow")
+        self.assertEqual(receipt["mode"], "release")
+
+    def test_cli_release_needs_the_production_environment_and_an_explicit_mode(self):
+        bundle = self.bundle(mode="release", key_path=self.production_key, signer=PROD_SIGNER)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(0, release_handoff.main(self.cli_release(bundle)))
+        self.assertEqual("release", json.loads(out.getvalue())["mode"])
+
+        text = io.StringIO()
+        with contextlib.redirect_stdout(text):
+            self.assertEqual(0, release_handoff.main(
+                self.cli_release(bundle, json_output=False, output=self.root / "human")))
+        self.assertIn("Verified release handoff", text.getvalue())
+        self.assertNotIn("dry-run", text.getvalue())
+
+        argv = self.cli_release(bundle, output=self.root / "dry-policy")
+        argv[argv.index("--allowed-signers") + 1] = str(self.allowed)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(1, release_handoff.main(argv))
+        self.assertFalse((self.root / "dry-policy").exists())
+
+        argv = self.cli_release(bundle)
+        index = argv.index("--mode")
+        del argv[index:index + 2]
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exited:
-            release_handoff.main(self.cli(bundle, mode="release"))
+            release_handoff.main(argv)
         self.assertEqual(exited.exception.code, 2)
-        self.assertFalse(self.output.exists())
 
     def test_exact_headroom_and_regression_limits(self):
         binary = b"x" * int((macos.SIZE_CEILING_MIB - model.PREFERRED_HEADROOM_MIB) * model.MIB)
