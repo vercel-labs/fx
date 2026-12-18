@@ -8,6 +8,9 @@ export const FRAME_COMMIT = "\x1b[?2026h\x1b[?25l";
 /// The end of the synchronized update, which closes each of fx's frames.
 export const FRAME_END = "\x1b[?2026l";
 
+/// The start of any synchronized update, the frame's own or the next one's.
+const FRAME_BEGIN = "\x1b[?2026h";
+
 /// fx's stdout writes on a tape, joined. A write the terminal took only in
 /// part leaves the rest to a later write, so a sequence that two writes split
 /// reads whole here, and each byte still names the write that holds it
@@ -101,13 +104,15 @@ export type FirstPaint = {
 /// The first frame of `frames` that begins after `frames[inputIndex]`, read
 /// from the joined writes, since the terminal can take one frame in two
 /// writes. The rest of a frame begun before that input does not count. `null`
-/// when no frame begins and ends after it.
+/// when no frame begins after it, or when that frame does not end before the
+/// next one begins, so it takes no later frame's end (FXC-4429).
 export function firstPaintAfter(frames: TapeFrame[], inputIndex: number): FirstPaint | null {
   const joined = joinStdout(frames.slice(inputIndex + 1));
   const start = joined.text.indexOf(FRAME_COMMIT);
   if (start < 0) return null;
   const end = joined.text.indexOf(FRAME_END, start + FRAME_COMMIT.length);
-  if (end < 0) return null;
+  const next = joined.text.indexOf(FRAME_BEGIN, start + FRAME_COMMIT.length);
+  if (end < 0 || (next >= 0 && next < end)) return null;
   const stop = end + FRAME_END.length;
   return {
     bytes: Buffer.from(joined.text.slice(start, stop), "binary"),

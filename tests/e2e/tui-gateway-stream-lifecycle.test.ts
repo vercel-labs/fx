@@ -2042,6 +2042,10 @@ test("the first paint after Enter is read across the writes that split it", () =
 
     // A frame that has not ended is no paint yet.
     expect(firstPaintAfter(read("unfinished", [enter, { kind: 1, payload: paint.slice(0, frameEnd - 1) }]), 0)).toBeNull();
+    // Nor is one that never ends before the next frame begins: it takes no
+    // later frame's end (FXC-4429).
+    const unclosedThenValid = "\x1b[?2026h\x1b[?25lfirst_unclosed\x1b[?2026h\x1b[?25lsecond_valid\x1b[?2026l";
+    expect(firstPaintAfter(read("unclosed-then-valid", [enter, { kind: 1, payload: unclosedThenValid }]), 0)).toBeNull();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

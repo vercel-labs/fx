@@ -222,8 +222,11 @@ async function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
   const syncEnd = stdout.indexOf("\x1b[?2026l", leaveAt);
   expect(syncStart).toBeGreaterThanOrEqual(0);
   expect(syncEnd).toBeGreaterThan(leaveAt);
-  // The update is still open at the leave.
+  // The update is still open at the leave, and ends before another begins,
+  // so the end is its own (FXC-4429).
   expect(stdout.indexOf("\x1b[?2026l", syncStart)).toBe(syncEnd);
+  const beginAfterLeave = stdout.indexOf("\x1b[?2026h", leaveAt);
+  expect(beginAfterLeave < 0 || beginAfterLeave > syncEnd).toBe(true);
   // A reset after the update's end, before the next update, is outside it.
   const nextBegin = stdout.indexOf("\x1b[?2026h", syncEnd);
   const lateReset = stdout.indexOf("\x1b[0m\x1b[2J\x1b[3J\x1b[H", syncEnd);
@@ -242,6 +245,24 @@ async function expectAtomicApprovalExit(tapePath: string, frameStart: number) {
   expect(end).toBeGreaterThan(restoreIndex);
   expect(payload.length).toBeGreaterThan(restore.length);
 }
+
+// FXC-4429: the update around the leave must end before the next update
+// begins; an update that never ends took the next one's end.
+test("the atomic approval exit check takes no later update's end", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fx-approval-exit-one-update-"));
+  try {
+    const restore = "\x1b[?1000l\x1b[?1006l\x1b[?1049l\x1b[?25l";
+    const check = (name: string, payload: string) => {
+      const tapePath = join(dir, `${name}.fxtape`);
+      writeFileSync(tapePath, tapeBytes([{ kind: 1, payload }]));
+      return expectAtomicApprovalExit(tapePath, 0);
+    };
+    await check("closed", `\x1b[?2026h\x1b[?25l${restore}rows\x1b[?2026l\x1b[?2026hlater\x1b[?2026l`);
+    await expect(check("unclosed-then-valid", `\x1b[?2026h\x1b[?25l${restore}rows\x1b[?2026hlater\x1b[?2026l`)).rejects.toThrow();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 /// `text` with each CSI and every other ECMA-35 escape, such as ESC 7 or
 /// ESC ( B, left out, so no byte of one is left as text. An OSC's
