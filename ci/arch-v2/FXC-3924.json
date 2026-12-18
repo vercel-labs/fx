@@ -1,6 +1,6 @@
 {
   "ticket": "FXC-3924",
-  "state": "pending",
+  "state": "enforced",
   "checks": [
     {
       "name": "src/protocol/acp/ has a type for each message in src/protocol/spec/acp/v1/schema.json: types.zig and its samples are what scripts/gen_acp_types.py makes of the schema, each x-method type is a struct with its row in messages, protocol.zig exports and tests acp/acp.zig, and the acp files use no anytype, comptime type parameter, inline for, type reflection, or std.json parse or stringify of a type other than std.json.Value",
