@@ -1873,8 +1873,10 @@ fn writeSessionPage(
         try out.writer.writeAll(",\"cwd\":");
         try writeJsonStr(workspace_root, &out.writer);
         if (summary.title) |title| {
+            const shown = try shownTitleAlloc(alloc, title);
+            defer alloc.free(shown);
             try out.writer.writeAll(",\"title\":");
-            try writeJsonStr(title, &out.writer);
+            try writeJsonStr(shown, &out.writer);
         }
         if (try formatIso8601(alloc, summary.updated_at_ms)) |iso| {
             defer alloc.free(iso);
@@ -2563,6 +2565,16 @@ fn sendAvailableCommands(state: *server.ServerState, alloc: Allocator, session_i
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
+/// A session's title as an ACP client gets it. A title can come from the
+/// first prompt or from the title model's reply, so it loses its escapes as
+/// agent text does (`prompt_handler.stripAnsiAlloc`), and one that held
+/// nothing else reads as the fallback title. Caller owns the result.
+fn shownTitleAlloc(alloc: Allocator, title: []const u8) ![]u8 {
+    const plain = try prompt_handler.stripAnsiAlloc(alloc, title);
+    defer if (plain.ptr != title.ptr) alloc.free(plain);
+    return alloc.dupe(u8, if (plain.len > 0) plain else session_display_metadata.fallback_title);
+}
+
 pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator) !void {
     const active = if (state.active_session) |*session| session else return;
     var metadata = try session_display_metadata.deriveFromHistory(
@@ -2585,14 +2597,36 @@ pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator)
     const updated_at = (try formatIso8601(alloc, std.math.clamp(updated_at_ms, 0, local_time.max_timestamp_ms))) orelse return error.TimestampOutOfRange;
     defer alloc.free(updated_at);
 
+    const title = try shownTitleAlloc(alloc, metadata.title);
+    defer alloc.free(title);
+
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"sessionId\":");
     try writeJsonStr(active.session_id, &out.writer);
     try out.writer.writeAll(",\"update\":");
-    try acp_types.writeSessionInfoUpdate(&out.writer, metadata.title, updated_at);
+    try acp_types.writeSessionInfoUpdate(&out.writer, title, updated_at);
     try out.writer.writeAll("}");
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+}
+
+// From #6218's review (FXC-4528): a title from the first prompt or the title
+// model kept its escapes in session_info_update and session/list.
+test "an ACP session title loses its escapes, and one of escapes alone reads as the fallback title" {
+    const alloc = std.testing.allocator;
+    const Case = struct { title: []const u8, shown: []const u8 };
+    for ([_]Case{
+        .{ .title = "plain title", .shown = "plain title" },
+        .{ .title = "\x1b[31mred-title\x1b[0m", .shown = "red-title" },
+        .{ .title = "see \x1b]8;;https://a.example\x07docs\x1b]8;;\x07", .shown = "see [docs](https://a.example)" },
+        // A title capped inside an escape drops what is left of it.
+        .{ .title = "cut \x1b]8;;https://a.ex", .shown = "cut " },
+        .{ .title = "\x1b[31m\x1b[0m", .shown = session_display_metadata.fallback_title },
+    }) |case| {
+        const shown = try shownTitleAlloc(alloc, case.title);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+    }
 }
 
 pub fn sendActiveSessionUsageUpdate(state: *server.ServerState, alloc: Allocator) !void {

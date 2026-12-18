@@ -3906,6 +3906,40 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP session titles from the first prompt reach the client without escapes, in session_info_update and session/list",
+    async () => {
+      // FXC-4528 (#6218's review): a title taken from the first prompt kept
+      // the prompt's escapes.
+      const root = createIsolatedRoot("fx-acp-title-escapes-");
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_MAIN_ANSWER_OK"), {
+        titleResponses: [new Response("forbidden", { status: 403 })],
+      });
+      const titleUpdates = (messages: any[]) => messages
+        .filter((message) => message.params?.update?.sessionUpdate === "session_info_update" && "title" in message.params.update)
+        .map((message) => message.params.update.title);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine();
+        // The title model refuses, so the title is the first prompt's.
+        const first = await runPrompt(client, "\x1b[31mred-title\x1b[0m \x1b]8;;https://a.example\x07docs\x1b]8;;\x07", TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        const listed = await client.request("session/list", {}, 50) as any;
+        const listedTitles = (listed.result?.sessions ?? []).map((session: any) => session.title);
+        expect(titleUpdates(first.messages)).toEqual(["red-title [docs](https://a.example)"]);
+        expect(listedTitles).toEqual(["red-title [docs](https://a.example)"]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP /rename runs when the turn checks would refuse a prompt, and cannot steer a running turn",
     async () => {
       const root = createIsolatedRoot("fx-acp-rename-checks-");
