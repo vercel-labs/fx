@@ -1139,7 +1139,7 @@ pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) 
 
     // One bit per byte marks what pairs remove. A reply with no marks, or one
     // too long for 32-bit positions, is copied as it is.
-    var removed: std.DynamicBitSetUnmanaged = .{};
+    var removed: std.bit_set.Dynamic = .{};
     defer removed.deinit(alloc);
     if (base.len <= std.math.maxInt(u32) and std.mem.findAny(u8, base, "*`") != null) {
         removed = try .initEmpty(alloc, base.len);
@@ -1193,7 +1193,7 @@ fn markMarkdownPairs(
     text: []const u8,
     from: usize,
     to: usize,
-    removed: *std.DynamicBitSetUnmanaged,
+    removed: *std.bit_set.Dynamic,
     openers: *EmphasisOpeners,
 ) Allocator.Error!void {
     defer openers.reset();
@@ -1304,7 +1304,7 @@ fn markEmphasisPairs(
     text: []const u8,
     from: usize,
     to: usize,
-    removed: *std.DynamicBitSetUnmanaged,
+    removed: *std.bit_set.Dynamic,
     openers: *EmphasisOpeners,
 ) Allocator.Error!void {
     var i = from;
