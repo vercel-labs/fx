@@ -14825,7 +14825,7 @@ test "processQueuedPrompt marks definitive 404 model_not_found and restores step
     try std.testing.expectEqual(@as(usize, 1), hooks.missing_model_wait_sets);
     try std.testing.expectEqual(@as(u64, 0), hooks.missing_model_wait_active_gen);
     // The prompt goes back with its spaces, once, and leaves no interrupted
-    // turn behind it, so a resend holds it once (FXC-5217).
+    // turn behind it, so a resend holds it once.
     try expectPromptRestored(&hooks, job);
     try std.testing.expectEqual(@as(usize, 1), countLogEntriesWithPrefix(&hooks, "give_back_prompt:"));
     try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_history_count);
