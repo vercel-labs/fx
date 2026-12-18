@@ -1226,6 +1226,7 @@ fn joinSteeringAfter(
 /// restores the text nor delivers it as the reply, and does not send that
 /// run's request again or resume it.
 const EarlierRun = struct {
+    workspace_root: []const u8 = "",
     checkpoint: ?session_codec.RecoveryCheckpoint,
     /// The record the turn's first request resumes from.
     resumed: ?types.RecoveryResume,
@@ -1286,7 +1287,7 @@ const EarlierRun = struct {
     fn show(self: *EarlierRun, deps: *const AgentRuntimeDeps, semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink, turn_id: u64, step_id: u64) !void {
         if (self.shown) return;
         self.shown = true;
-        try showEarlierText(deps, semantic_presentation, turn_id, step_id, self.text());
+        try showEarlierText(deps, semantic_presentation, turn_id, step_id, self.text(), self.workspace_root);
     }
 
     /// Steering that set the cancel flag joins the turn after the text.
@@ -1732,10 +1733,12 @@ fn showEarlierText(
     turn_id: u64,
     step_id: u64,
     text: []const u8,
+    workspace_root: []const u8,
 ) !void {
     if (text.len == 0) return;
     var shown: runtime_assistant_stream.StreamChunkContext = .{
         .hooks = deps,
+        .workspace_root = workspace_root,
         .flush_assistant_stream_per_content_chunk = deps.flush_assistant_stream_per_content_chunk,
         .semantic_presentation = semantic_presentation,
         .turn_id = turn_id,
@@ -10950,6 +10953,7 @@ fn processQueuedPromptInner(
     var completed_tool_names: std.ArrayList([]u8) = .empty;
     var interrupted_persisted = false;
     var earlier_run = EarlierRun.init(job);
+    earlier_run.workspace_root = config.workspace_root;
     // The crash-loop guard is a resumed turn's first decision: at it the turn
     // takes no step, whatever waits, such as steering or a saved reply
     // (`tests/tla/recovery/Resume.tla` CrashLoopStops).
@@ -13328,6 +13332,7 @@ fn processQueuedPromptLoop(
         debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
 
         var stream_ctx = runtime_assistant_stream.StreamChunkContext{
+            .workspace_root = config.workspace_root,
             .hooks = deps,
             .flush_assistant_stream_per_content_chunk = deps.flush_assistant_stream_per_content_chunk,
             .semantic_presentation = semantic_presentation,
