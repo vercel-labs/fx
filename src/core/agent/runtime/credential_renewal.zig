@@ -72,21 +72,20 @@ pub fn loadBeforeRequest(
     return loaded;
 }
 
-/// Whether the host found the fx login tokens `turn_token` and `new_token`
-/// to be one account (`AgentRuntimeDeps.same_fx_login_account`). A host
-/// without the hook, or a lookup that fails, such as an issuer outage, finds
-/// nothing, and the turn keeps sending its own token.
-pub fn sameTurnAccount(
+/// What a model pick may do with `new_token` in place of `turn_token`
+/// (`AgentRuntimeDeps.same_fx_login_account`). A host without the hook, or a
+/// lookup that fails, such as an issuer outage, proves nothing.
+pub fn turnAccountProof(
     deps: *const AgentRuntimeDeps,
     alloc: Allocator,
     turn_token: []const u8,
     new_token: []const u8,
     trace_ctx: TraceContext,
-) bool {
-    const same = deps.same_fx_login_account orelse return false;
-    return same(deps.ctx, alloc, turn_token, new_token) catch |err| {
+) credentials.TurnAccountProof {
+    const prove = deps.same_fx_login_account orelse return .unproven;
+    return prove(deps.ctx, alloc, turn_token, new_token) catch |err| {
         debug_trace.eventf("gateway", "turn_account_unchecked", trace_ctx, "err={s}", .{@errorName(err)});
-        return false;
+        return .unproven;
     };
 }
 

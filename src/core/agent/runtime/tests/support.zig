@@ -7,6 +7,7 @@ const command_admission = @import("../../../permissions/command_admission.zig");
 const shell_snapshot = @import("../../../terminal/shell_snapshot.zig");
 const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
 const types = @import("../../../shared/types.zig");
+const credentials = @import("../../../auth/credentials.zig");
 const session_usage = @import("../../../session_usage/session_usage.zig");
 const cache_warmer = @import("../cache_warmer.zig");
 const permissions = @import("../../../permissions/permissions.zig");
@@ -886,7 +887,7 @@ pub const FakeAgentRuntimeDeps = struct {
     credential_refresh_teams: []const ?[]const u8 = &.{},
     credential_refresh_index: usize = 0,
     /// What `same_fx_login_account` answers; null leaves the hook unset.
-    same_fx_login_account_result: ?anyerror!bool = null,
+    same_fx_login_account_result: ?anyerror!credentials.TurnAccountProof = null,
     /// The turn and new tokens `same_fx_login_account` was asked about, as
     /// "turn>new".
     compared_turn_tokens: std.ArrayList([]u8) = .empty,
@@ -1472,7 +1473,7 @@ pub const FakeAgentRuntimeDeps = struct {
         };
     }
 
-    fn sameFxLoginAccount(raw: *anyopaque, _: Allocator, turn_token: []const u8, new_token: []const u8) !bool {
+    fn sameFxLoginAccount(raw: *anyopaque, _: Allocator, turn_token: []const u8, new_token: []const u8) !credentials.TurnAccountProof {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.compared_turn_tokens.append(self.alloc, try self.alloc.print("{s}>{s}", .{ turn_token, new_token }));
         return self.same_fx_login_account_result.?;

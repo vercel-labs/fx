@@ -173,7 +173,7 @@ pub fn classifyCredentialFailure(
         .damaged_google_session = source == .google_subscription and isGoogleSessionDamagedError(err),
         .no_active_google_account = source == .google_subscription and err == error.GoogleNoActiveAccount,
         .older_fx_changed_login = source == .fx_login and err == error.OldFxLoginChanged,
-        .account_check_unavailable = source == .fx_login and err == error.UserInfoUnavailable,
+        .account_check_unavailable = source == .fx_login and (err == error.UserInfoUnavailable or err == error.FxLoginAccountCheckUnavailable),
         .reason = switch (err) {
             error.InvalidGrant,
             error.AccessDenied,
@@ -505,6 +505,10 @@ fn loadCredentialForRefresh(
 pub const CredentialPreparationError = Allocator.Error || gateway_endpoint.LoadError || error{
     CredentialStorageUnavailable,
     CredentialTemporarilyUnavailable,
+    /// The issuer did not answer fx's check of the fx login's account; no
+    /// refresh ran. A temporary failure, named apart only for its text
+    /// (`CredentialFailure.account_check_unavailable`).
+    FxLoginAccountCheckUnavailable,
     CredentialRefreshPersistenceUncertain,
     CredentialAuthorityChanged,
     GoogleSignInRequired,
@@ -674,6 +678,7 @@ test "requested credential source follows provider authority" {
 
 pub fn preparationError(failure: CredentialFailure) ?CredentialPreparationError {
     if (failure.cause) |cause| return cause;
+    if (failure.account_check_unavailable) return error.FxLoginAccountCheckUnavailable;
     return switch (failure.reason) {
         .invalid_credential => null,
         .invalid_storage => error.CredentialStorageUnavailable,
@@ -688,6 +693,7 @@ pub fn preparationFailureNotice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.CredentialStorageUnavailable => "Saved credential storage is unavailable. Check the saved credential, then retry.",
         error.CredentialTemporarilyUnavailable => "Credential refresh is temporarily unavailable. Retry shortly.",
+        error.FxLoginAccountCheckUnavailable => credentials.account_check_unavailable_cli_message,
         error.CredentialRefreshPersistenceUncertain => "Credential could not be saved. Check authentication storage before signing in again.",
         error.CredentialAuthorityChanged => "The credential account or team changed. Review authentication before retrying.",
         error.GoogleSignInRequired => credentials.google_sign_in_required_message,
@@ -9676,4 +9682,11 @@ test "an issuer outage during an fx login account check is a failure to retry, n
     try std.testing.expect(!failure.older_fx_changed_login);
     try std.testing.expect(failure.account_check_unavailable);
     try std.testing.expect(!classifyCredentialFailure(.fx_login, error.ConnectionRefused).account_check_unavailable);
+    // `fx ask` and ACP show the check's own text, through the same error.
+    const prepared = preparationError(failure).?;
+    try std.testing.expectEqual(error.FxLoginAccountCheckUnavailable, prepared);
+    try std.testing.expectEqualStrings(credentials.account_check_unavailable_cli_message, preparationFailureNotice(prepared).?);
+    const again = classifyCredentialFailure(.fx_login, prepared);
+    try std.testing.expectEqual(CredentialFailureReason.temporary_unavailable, again.reason);
+    try std.testing.expect(again.account_check_unavailable);
 }

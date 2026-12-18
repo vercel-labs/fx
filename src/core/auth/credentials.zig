@@ -1089,6 +1089,12 @@ pub const older_fx_changed_login_interactive_message = older_fx_changed_login_me
 pub const account_check_unavailable_message = "fx login could not check the account: the sign-in service did not answer.";
 pub const account_check_unavailable_cli_message = account_check_unavailable_message ++ " Try again.";
 pub const account_check_unavailable_interactive_message = account_check_unavailable_message ++ "\npress enter to retry. Your prompt is saved.";
+/// A model pick stopped its turn: fx could not prove a login read since the
+/// turn began is the turn's account, and the turn's own token could not
+/// safely go on (`TurnAccountProof.unproven`).
+pub const turn_account_unproven_message = "fx could not confirm the login's account, so this turn stopped.";
+pub const turn_account_unproven_restored_message = turn_account_unproven_message ++ "\nYour prompt is back in the composer. Send it again to continue.";
+pub const turn_account_unproven_kept_message = turn_account_unproven_message ++ "\nIts completed work is kept. Send a message to continue.";
 
 pub fn loadFxLoginCredential(
     alloc: std.mem.Allocator,
@@ -1371,40 +1377,64 @@ pub fn readyOldLoginForPick(
     try mutation.useOldLogin(alloc, session, check);
 }
 
-/// Whether the issuer names `turn_token`, an fx login access token a turn
-/// sends, and `new_token`, a login read since, such as one an older fx
-/// renewed, the same account. Userinfo spends no refresh token, and the
+/// What a model pick may do with a login read after the turn began, as
+/// `sameFxLoginAccount` decides.
+pub const TurnAccountProof = enum {
+    /// The issuer names the new token the turn's account: send it.
+    same,
+    /// fx cannot prove the new token is the turn's account, but knows the
+    /// turn's account, and every later read of the old record is checked
+    /// against it (`oauth_session.isProcessOldAccount`): keep the turn's token.
+    turn_bound,
+    /// fx cannot name the turn's account, or later reads would not check
+    /// against it: a 401 could then take another account's login, so the
+    /// turn stops.
+    unproven,
+};
+
+/// Whether `new_token`, a login read after a turn began, such as one an older
+/// fx renewed, may replace `turn_token`, the fx login access token the turn
+/// sends (`TurnAccountProof`). Userinfo spends no refresh token, and the
 /// record is left as it is. A token the issuer will not name, or an issuer
-/// with no userinfo, is not the same; an issuer outage is
-/// `error.UserInfoUnavailable`. When the process has no old-login account
-/// to compare yet (`OldLoginCheck.learn`), the turn's account becomes it, so
-/// later reads of the old record check against it (`checkOldLoginAccount`).
+/// with no userinfo, proves nothing; an issuer outage while it names the
+/// turn's token is `error.UserInfoUnavailable`. When the process has no
+/// old-login account to compare yet (`OldLoginCheck.learn`), the turn's
+/// account becomes it, so later reads of the old record check against it
+/// (`checkOldLoginAccount`).
 pub fn sameFxLoginAccount(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
     turn_token: []const u8,
     new_token: []const u8,
-) !bool {
+) !TurnAccountProof {
     try requireSourceStorage(.fx_login);
-    var mutation = (try oauth_session.beginExistingMutation(alloc)) orelse return false;
+    var mutation = (try oauth_session.beginExistingMutation(alloc)) orelse return .unproven;
     defer mutation.deinit();
-    var session = (try mutation.load(alloc)) orelse return false;
+    var session = (try mutation.load(alloc)) orelse return .unproven;
     defer session.deinit(alloc);
     mutation.restamp();
     var metadata = try oauth.discover(alloc, transport, session.issuer);
     defer metadata.deinit(alloc);
-    const endpoint = metadata.userinfo_endpoint orelse return false;
+    const endpoint = metadata.userinfo_endpoint orelse return .unproven;
     try oauth_session.validateE2EEndpoint(session.issuer, endpoint);
     mutation.restamp();
-    const turn_account = (try namedAccount(alloc, transport, metadata, turn_token)) orelse return false;
+    const turn_account = (try namedAccount(alloc, transport, metadata, turn_token)) orelse return .unproven;
     defer alloc.free(turn_account);
     mutation.noteTurnAccount(mutation.oldLoginCheck(session), turn_account);
     mutation.restamp();
-    const new_account = (try namedAccount(alloc, transport, metadata, new_token)) orelse return false;
-    defer alloc.free(new_account);
-    const same = std.mem.eql(u8, turn_account, new_account);
-    debug_trace.logf("auth", "turn's fx login account compared same={}", .{same});
-    return same;
+    const new_account = namedAccount(alloc, transport, metadata, new_token) catch |err| switch (err) {
+        error.UserInfoUnavailable => null,
+        else => return err,
+    };
+    defer if (new_account) |account| alloc.free(account);
+    const proof: TurnAccountProof = if (new_account != null and std.mem.eql(u8, turn_account, new_account.?))
+        .same
+    else if (mutation.holdsOldRecord() and oauth_session.isProcessOldAccount(turn_account))
+        .turn_bound
+    else
+        .unproven;
+    debug_trace.logf("auth", "turn's fx login account compared proof={t}", .{proof});
+    return proof;
 }
 
 /// The account the issuer names for `token`, or null when it names none or
@@ -3780,7 +3810,7 @@ test "a model pick takes an older fx's renewal only when the issuer names it the
     defer fixture.deinit();
     var issuer: OldLoginIssuer = .{};
     try writeOldFxRecord(&fixture, "renewed-access", "renewed-refresh", "team_a");
-    try std.testing.expect(try sameFxLoginAccount(alloc, issuer.provider(), "turn-access", "renewed-access"));
+    try std.testing.expectEqual(TurnAccountProof.same, try sameFxLoginAccount(alloc, issuer.provider(), "turn-access", "renewed-access"));
     try std.testing.expectEqual(@as(usize, 2), issuer.userinfo_calls);
     try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
     // A token the turn sends proves nothing about the record's own tokens.
@@ -3796,6 +3826,19 @@ test "a model pick takes an older fx's renewal only when the issuer names it the
     try expectRecordHas(&fixture, "\"refresh_token\":\"y-refresh\"");
 }
 
+test "a model pick keeps the turn's token against another account's, once the turn's account is the process's" {
+    const alloc = std.testing.allocator;
+    var fixture = try installUnlearnedOldRecord(alloc);
+    defer fixture.deinit();
+    var issuer: OldLoginIssuer = .{ .other_token = "y-access" };
+    try writeOldFxRecord(&fixture, "y-access", "y-refresh", "team_a");
+    // The turn's account X becomes the process's, so a later read of Y's
+    // login pauses instead of sending it.
+    try std.testing.expectEqual(TurnAccountProof.turn_bound, try sameFxLoginAccount(alloc, issuer.provider(), "turn-access", "y-access"));
+    try std.testing.expectError(error.OldFxLoginChanged, loadFxLoginCredential(alloc, issuer.provider()));
+    try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
+}
+
 test "a model pick never takes another account's token, also one that matches the account the process learned" {
     const alloc = std.testing.allocator;
     var fixture = try installUnlearnedOldRecord(alloc);
@@ -3803,23 +3846,24 @@ test "a model pick never takes another account's token, also one that matches th
     var issuer: OldLoginIssuer = .{ .other_token = "y-access" };
     try writeOldFxRecord(&fixture, "y-access", "y-refresh", "team_a");
     // The process learns account Y first, as from its own renewal after an
-    // older fx signed in as Y; a turn that began on X still never takes Y's
-    // token (`tests/tla/auth/LoginPerTeam.tla` TurnPick).
-    try std.testing.expect(try sameFxLoginAccount(alloc, issuer.provider(), "y-access", "y-access"));
-    try std.testing.expect(!try sameFxLoginAccount(alloc, issuer.provider(), "turn-access", "y-access"));
+    // older fx signed in as Y; a turn that began on X never takes Y's token,
+    // and cannot keep its own either, since later reads check against Y
+    // (`tests/tla/auth/LoginPerTeam.tla` TurnPick).
+    try std.testing.expectEqual(TurnAccountProof.same, try sameFxLoginAccount(alloc, issuer.provider(), "y-access", "y-access"));
+    try std.testing.expectEqual(TurnAccountProof.unproven, try sameFxLoginAccount(alloc, issuer.provider(), "turn-access", "y-access"));
     try std.testing.expectEqual(@as(usize, 0), issuer.token_calls);
 }
 
-test "a model pick's account check finds nothing when the issuer is down or will not name the turn's token" {
+test "a model pick's account check proves nothing when the issuer is down or will not name the turn's token" {
     const alloc = std.testing.allocator;
     var fixture = try installUnlearnedOldRecord(alloc);
     defer fixture.deinit();
     var down: OldLoginIssuer = .{ .userinfo_status = 503 };
     try std.testing.expectError(error.UserInfoUnavailable, sameFxLoginAccount(alloc, down.provider(), "turn-access", "renewed-access"));
     var refusing: OldLoginIssuer = .{ .userinfo_refusals = 1 };
-    try std.testing.expect(!try sameFxLoginAccount(alloc, refusing.provider(), "turn-access", "renewed-access"));
+    try std.testing.expectEqual(TurnAccountProof.unproven, try sameFxLoginAccount(alloc, refusing.provider(), "turn-access", "renewed-access"));
     var no_userinfo: OldLoginIssuer = .{ .userinfo = false };
-    try std.testing.expect(!try sameFxLoginAccount(alloc, no_userinfo.provider(), "turn-access", "renewed-access"));
+    try std.testing.expectEqual(TurnAccountProof.unproven, try sameFxLoginAccount(alloc, no_userinfo.provider(), "turn-access", "renewed-access"));
     try std.testing.expectEqual(@as(usize, 0), down.token_calls + refusing.token_calls + no_userinfo.token_calls);
 
     // Nothing was learned: the next read of an older fx's renewal is used

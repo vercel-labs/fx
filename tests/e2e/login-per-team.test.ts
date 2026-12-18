@@ -83,7 +83,13 @@ function idToken(issuer: string, account: string): string {
 /** A Vercel issuer: discovery, device sign-ins the test approves by their
  * user code, refresh tokens that each renew once (a reused one is refused, as
  * a rotating issuer does), and the team list. */
-function startIssuer(teams: Team[], options: { userinfo?: boolean } = {}) {
+type IssuerOptions = {
+  userinfo?: boolean;
+  /** While it returns true, userinfo answers 503, as an issuer outage does. */
+  userinfoDown?: () => boolean;
+};
+
+function startIssuer(teams: Team[], options: IssuerOptions = {}) {
   const generations = new Map<string, number>();
   // The account each access token belongs to, for userinfo.
   const accessAccounts = new Map<string, string>();
@@ -123,6 +129,7 @@ function startIssuer(teams: Team[], options: { userinfo?: boolean } = {}) {
             ...(options.userinfo ? { userinfo_endpoint: `${base}/userinfo` } : {}),
           });
         case "/userinfo": {
+          if (options.userinfoDown?.()) return new Response("service unavailable", { status: 503 });
           const account = accessAccounts.get((request.headers.get("authorization") ?? "").replace(/^Bearer /, ""));
           if (!options.userinfo || !account) return Response.json({ error: "invalid_token" }, { status: 401 });
           return Response.json({ sub: account });
@@ -211,7 +218,7 @@ function startIssuer(teams: Team[], options: { userinfo?: boolean } = {}) {
 
 type World = ReturnType<typeof startWorld>;
 
-function startWorld(teams: Team[], issuerOptions: { userinfo?: boolean } = {}) {
+function startWorld(teams: Team[], issuerOptions: IssuerOptions = {}) {
   const home = createIsolatedTestHome();
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
   chmodSync(join(home, ".fx"), 0o700);
@@ -1070,6 +1077,49 @@ test(
       expect(lastSent(world, "Q-c2-1")).toBeUndefined();
       // The older fx keeps its login.
       expect(JSON.parse(readFileSync(recordPath, "utf8")).refresh_token).toBe(older.refresh);
+    });
+  },
+  TEST_TIMEOUT,
+);
+
+test(
+  "fx ask says the account check failed, not a refresh, when the issuer is down, and keeps the temporary-failure code",
+  async () => {
+    let issuerDown = true;
+    const world = startWorld([TEAM_A, TEAM_B], { userinfo: true, userinfoDown: () => issuerDown });
+    await withReport(world, async () => {
+      // Team B was picked on account X's old login; then an older fx renewed
+      // the record, which says no account, so fx checks it before sending.
+      const older = world.issuer.seed("x2", "user_x");
+      writeOldRecord(world, older, { team_id: TEAM_A.id, team_slug: TEAM_A.slug });
+      for (const dir of ["logins", "credentials"]) mkdirSync(join(world.home, ".fx", dir), { recursive: true, mode: 0o700 });
+      writeFileSync(join(world.home, ".fx", "logins", `${TEAM_B.id}.json`), JSON.stringify({
+        version: 2,
+        team_id: TEAM_B.id,
+        team_slug: TEAM_B.slug,
+        old_record_account: "user_x",
+        credential: "_auth",
+      }) + "\n", { mode: 0o600 });
+      writeFileSync(join(world.home, ".fx", "logins.json"), JSON.stringify({ version: 2, last: TEAM_B.id, keys: [TEAM_B.id] }) + "\n", { mode: 0o600 });
+      world.acceptedLogins.add("x2");
+
+      const text = await runFx(["ask", "--no-save", "Q-c3-1 answer on team B."], { env: fxEnv(world, "ask"), timeoutMs: TIMEOUT });
+      expect(text.code, `stdout: ${text.stdout}\nstderr: ${text.stderr}`).toBe(1);
+      expect(text.stderr).toContain("fx ask: fx login could not check the account: the sign-in service did not answer. Try again.");
+      expect(text.stderr).not.toContain("Credential refresh");
+      const json = await runFx(["ask", "--json", "--no-save", "Q-c3-2 answer on team B."], { env: fxEnv(world, "ask"), timeoutMs: TIMEOUT });
+      expect(JSON.parse(json.stdout).error, `stdout: ${json.stdout}\nstderr: ${json.stderr}`).toBe("CredentialTemporarilyUnavailable");
+      expect(lastSent(world, "Q-c3-1")).toBeUndefined();
+      expect(lastSent(world, "Q-c3-2")).toBeUndefined();
+      // The check spent no refresh token.
+      expect(world.issuer.refreshes).toHaveLength(0);
+
+      // Once the issuer answers, the same ask goes on.
+      issuerDown = false;
+      const after = await runFx(["ask", "--no-save", "Q-c3-3 answer on team B."], { env: fxEnv(world, "ask"), timeoutMs: TIMEOUT });
+      expect(after.code, `stdout: ${after.stdout}\nstderr: ${after.stderr}`).toBe(0);
+      expect(lastSent(world, "Q-c3-3")).toBeDefined();
+      expect(world.issuer.refreshes).toHaveLength(0);
     });
   },
   TEST_TIMEOUT,

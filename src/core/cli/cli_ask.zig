@@ -1852,6 +1852,14 @@ fn writeAskUsage(deps: RunDeps, usage: []const u8) !void {
     try deps.write_stderr(deps.stderr_ctx, "\n");
 }
 
+/// The `error` `fx ask --json` reports for `err`. An outage of the fx login's
+/// account check keeps the code of any temporary credential failure, which
+/// scripts already retry; only its text names the check.
+fn askErrorCode(err: anyerror) []const u8 {
+    if (err == error.FxLoginAccountCheckUnavailable) return @errorName(error.CredentialTemporarilyUnavailable);
+    return @errorName(err);
+}
+
 fn askErrorNotice(err: anyerror) ?[]const u8 {
     if (auth_runtime.preparationFailureNotice(err)) |notice| return notice;
     if (config_runtime.modelNotSelectedMessage(err)) |message| return message;
@@ -2122,7 +2130,7 @@ fn runWithParsedOptions(
             }
         }
         if (options.json_output or options.stream_events) {
-            try writeErrorResultOutput(alloc, deps, options.stream_events, @errorName(err), 1);
+            try writeErrorResultOutput(alloc, deps, options.stream_events, askErrorCode(err), 1);
         }
         return 1;
     };
@@ -3102,7 +3110,7 @@ fn runAskTurn(
             if (!options.output_mode.capturesJson() and !ctx.turn_failure_told) return err;
             var failed_result = try takePromptRunResult(ctx, alloc);
             failed_result.exit_code = 1;
-            failed_result.error_code = @errorName(err);
+            failed_result.error_code = askErrorCode(err);
             return failed_result;
         },
     };

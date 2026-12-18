@@ -744,6 +744,13 @@ fn processOldAccount() ?login_store.KeyBuffer {
     return process_key.old_account;
 }
 
+/// Whether `account` is the account fx checked for this process's old login,
+/// which every later read of the old record is checked against.
+pub fn isProcessOldAccount(account: []const u8) bool {
+    var known = processOldAccount() orelse return false;
+    return std.mem.eql(u8, known.slice(), account);
+}
+
 /// Notes `account` as the account of this process's old login: fx checked
 /// it, or read it from a record of the chat's own team.
 fn noteProcessOldAccount(account: []const u8) void {
@@ -2065,6 +2072,15 @@ pub const StoreMutation = union(enum) {
         session.fx_account = owned;
     }
 
+    /// Whether this mutation holds the old record, whose every read this
+    /// process checks against its old-login account (`checkOldLogin`).
+    pub fn holdsOldRecord(self: *const StoreMutation) bool {
+        return switch (self.*) {
+            .key => |*mutation| mutation.hold == .old_record,
+            .old_record => true,
+        };
+    }
+
     /// Notes `account`, the account of a token this process's chats already
     /// send, as their account, when `check` has none to compare yet
     /// (`OldLoginCheck.learn`). Unlike `saveOldAccount`, the record is not
@@ -2378,6 +2394,10 @@ const HostMutation = struct {
     pub fn saveOldAccount(_: *HostMutation, _: Allocator, _: *Session, _: []const u8) !void {}
 
     pub fn noteTurnAccount(_: *HostMutation, _: OldLoginCheck, _: []const u8) void {}
+
+    pub fn holdsOldRecord(_: *const HostMutation) bool {
+        return false;
+    }
 
     pub fn useOldLogin(_: *HostMutation, _: Allocator, _: *Session, _: OldLoginCheck) Allocator.Error!void {}
 

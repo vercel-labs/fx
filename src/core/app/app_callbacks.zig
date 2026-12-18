@@ -738,7 +738,7 @@ pub fn Bindings(comptime App: type) type {
             };
         }
 
-        fn sameFxLoginAccount(raw_ctx: *anyopaque, alloc: std.mem.Allocator, turn_token: []const u8, new_token: []const u8) !bool {
+        fn sameFxLoginAccount(raw_ctx: *anyopaque, alloc: std.mem.Allocator, turn_token: []const u8, new_token: []const u8) !credentials.TurnAccountProof {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
             return credentials.sameFxLoginAccount(alloc, appOf(agent).auth.oauthTransport(), turn_token, new_token);
         }

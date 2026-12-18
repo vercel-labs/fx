@@ -15153,6 +15153,62 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
     );
   }
 
+  // The finding behind the rule: the turn's own token expired during the
+  // wait, so the issuer will not name its account, and another account's
+  // login is saved on the same team. fx must neither send that login nor
+  // keep a token whose 401 would renew to it.
+  test.skipIf(!tmuxAvailable())(
+    "a model pick after a 404 stops and says why when the turn's own token can no longer be named and another account's login is saved",
+    async () => {
+      let denyAlpha = false;
+      let turnTokenExpired = false;
+      const userinfoTokens: string[] = [];
+      const run = await launchModelRecoveryTui("older-fx-unnamed-turn", {
+        denyAlpha: () => denyAlpha,
+        catalogHasAlpha: () => false,
+        issuer: {
+          userinfo: (token) => {
+            userinfoTokens.push(token);
+            return turnTokenExpired && token === SYNTH_TOKEN ? null : accountOf(token);
+          },
+        },
+        onRequest: ({ headers }) => (turnTokenExpired && bearer(headers) === SYNTH_TOKEN ? unauthorized() : undefined),
+      });
+      try {
+        await run.tmuxSession.sendText("MREC_UNNAMED_INIT");
+        await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_1_${ALPHA}`, TIMEOUT);
+
+        denyAlpha = true;
+        const prompt = "MREC_UNNAMED_PICK";
+        await run.tmuxSession.sendText(prompt);
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+
+        // While the turn waits, its token expires and an older fx signs in
+        // as another account on the same team.
+        turnTokenExpired = true;
+        olderFxRewritesLogin(run.home, "tok-b1-1", FX_LOGIN_TEAM_ID, run.issuer.issuerUrl);
+        const sentBefore = run.host.requests.length;
+        await run.tmuxSession.sendText(`/model ${BETA} low normal`);
+        const stopped = await run.tmuxSession.waitForPane(
+          (pane) =>
+            pane.includes("fx could not confirm the login's account, so this turn stopped.") &&
+            (lastComposerLine(pane)?.includes(prompt) ?? false),
+          TIMEOUT,
+        );
+        expect(stopped).toContain("Your prompt is back in the composer. Send it again to continue.");
+        expect(run.host.requests).toHaveLength(sentBefore);
+        expect(run.host.requests.some((request) => bearer(request.headers).startsWith("tok-b1-"))).toBe(false);
+        expect(userinfoTokens).toEqual([SYNTH_TOKEN]);
+        expect(run.issuer.refreshes).toHaveLength(0);
+        // The older fx keeps its login.
+        expect(JSON.parse(readFileSync(join(run.home, ".fx", "auth.json"), "utf8")).access_token).toBe("tok-b1-1");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 3,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "post-tool 404 via interactive picker runs tool once, plus Esc prompt/draft preservation and ordinary 400 / transient 503 / idle controls",
     async () => {
@@ -15334,7 +15390,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
   );
 
   test.skipIf(!tmuxAvailable())(
-    "refresh-due fx_login during definitive 404 wait refreshes and resumes for known account_id, and resumes on the turn's own token for an unverifiable legacy token rotation",
+    "refresh-due fx_login during definitive 404 wait refreshes and resumes for known account_id, and stops with prompt restore and its reason for an unverifiable legacy token rotation",
     async () => {
       const cases = [
         {
@@ -15350,7 +15406,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
           accountId: undefined as string | undefined,
           initialToken: "tok-initial-legacy-1",
           refreshedToken: (count: number) => `tok-unverifiable-legacy-${count}`,
-          prompt: "MREC_REFRESH_LEGACY_KEEPS_TURN_TOKEN",
+          prompt: "MREC_REFRESH_LEGACY_FAIL_CLOSED",
           sendsRefreshed: false,
         },
       ];
@@ -15446,17 +15502,18 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
             ]);
           } else {
             // The issuer names no account for either token, so fx cannot
-            // prove the rotated login is the turn's account: the pick goes on
-            // with the turn's own token, without a stop, and never sends the
-            // unproven one.
-            const resumedPane = await session.waitForReplyAndTurnEnd(`REFRESHED_RECOVERY_${BETA}`, TIMEOUT);
-            expect(resumedPane).toContain(`Continuing with ${BETA} (`);
-            expect(resumedPane).not.toContain("model error");
+            // prove the rotated login is the turn's account, nor that a 401
+            // on the turn's own token would renew to it: the turn stops,
+            // says why, and the prompt goes back to the composer.
+            const stopped = await session.waitForPane(
+              (pane) =>
+                pane.includes("fx could not confirm the login's account, so this turn stopped.") &&
+                (lastComposerLine(pane)?.includes(tc.prompt) ?? false),
+              TIMEOUT,
+            );
+            expect(stopped).toContain("Your prompt is back in the composer. Send it again to continue.");
             expect(issuer.refreshes.length).toBe(1);
-            expect(sent).toEqual([
-              { model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 },
-              { model: BETA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 200 },
-            ]);
+            expect(sent).toEqual([{ model: ALPHA, team: FX_LOGIN_TEAM_ID, token: tc.initialToken, status: 404 }]);
           }
           expect(readFileSync(stderrPath, "utf8")).toBe("");
         } finally {

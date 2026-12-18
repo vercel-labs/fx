@@ -9290,19 +9290,27 @@ fn refreshGatewayCredentialForJobPinned(
     else
         try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
     if (pin_gateway_team) {
-        if (fxLoginTokenChanged(job.*, refreshed, active_api_key.*) and
-            !credential_renewal.sameTurnAccount(deps, alloc, active_api_key.*, refreshed.token, trace_ctx))
-        {
-            // An fx login with no account_id of its own, whose token changed
-            // since the turn began, such as one an older fx renewed: only a
-            // token the issuer names the same account as the turn's own may
-            // replace it. A check the process made against an account it
-            // learned elsewhere is not enough: that account can be another
-            // than the turn's (`tests/tla/auth/LoginPerTeam.tla` TurnPick).
-            credential_renewal.free(alloc, refreshed);
-            debug_trace.eventf("recovery", "root_model_pick_kept_turn_token", trace_ctx, "reason=fx_login_account_unproved", .{});
-            return false;
-        }
+        // An fx login with no account_id of its own, whose token changed
+        // since the turn began, such as one an older fx renewed: only a token
+        // the issuer names the same account as the turn's own may replace it.
+        // A check the process made against an account it learned elsewhere
+        // is not enough: that account can be another than the turn's. The
+        // turn's own token goes on only while later reads check against its
+        // account, since a 401 on it renews from the saved login
+        // (`tests/tla/auth/LoginPerTeam.tla` TurnPick).
+        if (fxLoginTokenChanged(job.*, refreshed, active_api_key.*)) switch (credential_renewal.turnAccountProof(deps, alloc, active_api_key.*, refreshed.token, trace_ctx)) {
+            .same => {},
+            .turn_bound => {
+                credential_renewal.free(alloc, refreshed);
+                debug_trace.eventf("recovery", "root_model_pick_kept_turn_token", trace_ctx, "reason=fx_login_account_unproved", .{});
+                return false;
+            },
+            .unproven => {
+                credential_renewal.free(alloc, refreshed);
+                debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=fx_login_account_unproven", .{});
+                return error.FxLoginAccountUnproven;
+            },
+        };
         const team_changed = if (refreshed.gateway_team) |team|
             !optionalBytesEqual(job.gateway_team, team)
         else
@@ -13440,10 +13448,13 @@ fn processQueuedPromptLoop(
                     &preflight_no_active_google_account,
                     root_model_pick_retry,
                 ) catch |err| switch (err) {
-                    error.IdentityChanged => {
-                        if (step == 0 and within_turn_suffix.items.len == 0 and stream_ctx.raw_text.items.len == 0 and !stream_ctx.saw_tool_start) {
-                            restorePromptAfterTerminalFailure(deps, job, config);
-                        }
+                    error.IdentityChanged, error.FxLoginAccountUnproven => {
+                        const restores_prompt = step == 0 and within_turn_suffix.items.len == 0 and stream_ctx.raw_text.items.len == 0 and !stream_ctx.saw_tool_start;
+                        if (restores_prompt) restorePromptAfterTerminalFailure(deps, job, config);
+                        if (err == error.FxLoginAccountUnproven) try deps.pushTurnFailureNotice(if (restores_prompt)
+                            credentials.turn_account_unproven_restored_message
+                        else
+                            credentials.turn_account_unproven_kept_message);
                         return error.ModelError;
                     },
                     else => return err,

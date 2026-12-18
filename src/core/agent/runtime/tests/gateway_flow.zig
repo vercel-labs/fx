@@ -5,6 +5,7 @@ const builtin_tools = @import("../../../../builtins/tools.zig");
 const builtin_context = @import("../../../../builtins/context.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
 const types = @import("../../../shared/types.zig");
+const credentials = @import("../../../auth/credentials.zig");
 const full_transcript_metadata = @import("../../../output/full_transcript_metadata.zig");
 const token_estimate = @import("../../../shared/token_estimate.zig");
 const result_store = @import("../../../session/result_store.zig");
@@ -14875,12 +14876,13 @@ test "processQueuedPrompt fails closed when preflight refresh changes gateway_te
 
 /// A root model pick after model_not_found on an fx login with no account_id,
 /// whose token changed since the turn began (`tok-a1` then `tok-a2`), as when
-/// an older fx renewed the old one-login record. `same` is what the host's
+/// an older fx renewed the old one-login record. `proof` is what the host's
 /// check of the two tokens' accounts answers; null leaves the hook unset.
-fn runChangedFxLoginPick(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, same: ?anyerror!bool) !void {
+fn runChangedFxLoginPick(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, proof: ?anyerror!credentials.TurnAccountProof) !void {
     hooks.credential_refresh_tokens = &.{ "tok-a1", "tok-a2" };
     hooks.credential_refresh_teams = &.{ "team_a", "team_a" };
-    hooks.same_fx_login_account_result = same;
+    hooks.same_fx_login_account_result = proof;
+    hooks.record_restored_prompt = true;
     var fixture = PromptFixture{};
     var continue_flag: std.atomic.Value(bool) = .init(false);
     var pick_flag: std.atomic.Value(bool) = .init(false);
@@ -14896,14 +14898,22 @@ fn runChangedFxLoginPick(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, sa
     var team_a = "team_a".*;
     job.gateway_team = &team_a;
     try runFakePrompt(gateway, hooks, config, job);
+}
+
+fn expectPickContinued(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, sent: []const u8) !void {
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
-    try std.testing.expectEqualSlices(
-        runtime_deps.CredentialRefreshMode,
-        &.{ .if_needed, .reload },
-        hooks.credential_refresh_modes.items,
-    );
+    try std.testing.expectEqualStrings("tok-a1", gateway.request_api_keys.items[0]);
+    try std.testing.expectEqualStrings(sent, gateway.request_api_keys.items[1]);
+    try std.testing.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{ .if_needed, .reload }, hooks.credential_refresh_modes.items);
+    try std.testing.expect(logIndex(hooks, "restore_failed_prompt:user prompt") == null);
+}
+
+/// Whether a system notice the run pushed holds `text`.
+fn hasSystemNotice(hooks: *const FakeAgentRuntimeDeps, text: []const u8) bool {
+    for (hooks.system_notices.items) |notice| if (std.mem.find(u8, notice, text) != null) return true;
+    return false;
 }
 
 const model_not_found_alpha: FakeCompletion = .{
@@ -14919,37 +14929,49 @@ test "a model pick sends a changed fx login the issuer names the turn's account"
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
 
-    try runChangedFxLoginPick(&gateway, &hooks, true);
+    try runChangedFxLoginPick(&gateway, &hooks, .same);
 
-    try std.testing.expectEqualStrings("tok-a1", gateway.request_api_keys.items[0]);
-    try std.testing.expectEqualStrings("tok-a2", gateway.request_api_keys.items[1]);
+    try expectPickContinued(&gateway, &hooks, "tok-a2");
     try std.testing.expectEqual(@as(usize, 1), hooks.compared_turn_tokens.items.len);
     try std.testing.expectEqualStrings("tok-a1>tok-a2", hooks.compared_turn_tokens.items[0]);
 }
 
-test "a model pick keeps the turn's own fx login token, without a stop, when it cannot prove a changed one is the turn's account" {
+test "a model pick keeps the turn's own fx login token, without a stop, while later reads check against the turn's account" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{ model_not_found_alpha, .{ .content = "PICK_ON_TURN_TOKEN" } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+
+    try runChangedFxLoginPick(&gateway, &hooks, .turn_bound);
+
+    try expectPickContinued(&gateway, &hooks, "tok-a1");
+    try std.testing.expect(!hasSystemNotice(&hooks, credentials.turn_account_unproven_message));
+}
+
+test "a model pick stops, sends nothing, and says why when it cannot prove the turn's fx login account" {
     const alloc = std.testing.allocator;
     inline for (.{
         // A host that cannot compare accounts.
-        @as(?anyerror!bool, null),
-        // The issuer names another account, or will not name one.
-        @as(?anyerror!bool, false),
+        @as(?anyerror!credentials.TurnAccountProof, null),
+        // The issuer cannot name the turn's account, or later reads would not
+        // check against it.
+        @as(?anyerror!credentials.TurnAccountProof, .unproven),
         // The issuer did not answer.
-        @as(?anyerror!bool, error.UserInfoUnavailable),
-    }) |same| {
-        const completions = [_]FakeCompletion{ model_not_found_alpha, .{ .content = "PICK_ON_TURN_TOKEN" } };
+        @as(?anyerror!credentials.TurnAccountProof, error.UserInfoUnavailable),
+    }) |proof| {
+        const completions = [_]FakeCompletion{ model_not_found_alpha, .{ .content = "MUST_NOT_SEND_UNPROVEN_ACCOUNT" } };
         var gateway = FakeGateway.init(alloc, &completions);
         defer gateway.deinit();
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
-        hooks.record_restored_prompt = true;
 
-        try runChangedFxLoginPick(&gateway, &hooks, same);
+        try std.testing.expectError(error.ModelError, runChangedFxLoginPick(&gateway, &hooks, proof));
 
-        try std.testing.expectEqualStrings("tok-a1", gateway.request_api_keys.items[0]);
-        try std.testing.expectEqualStrings("tok-a1", gateway.request_api_keys.items[1]);
-        try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:user prompt") == null);
-        try std.testing.expectEqual(@as(usize, if (same == null) 0 else 1), hooks.compared_turn_tokens.items.len);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+        try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:user prompt") != null);
+        try std.testing.expect(hasSystemNotice(&hooks, credentials.turn_account_unproven_restored_message));
     }
 }
 

@@ -3,6 +3,7 @@ const observation = @import("observation.zig");
 const cache_warmer = @import("cache_warmer.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const auth_runtime = @import("../../auth/auth_runtime.zig");
+const credentials = @import("../../auth/credentials.zig");
 const session_codec = @import("../../session/session_codec.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
@@ -564,11 +565,11 @@ pub const AgentRuntimeDeps = struct {
     /// `rejected_token` is the access token the provider just answered 401
     /// for, with `.force`; see `auth_runtime.refreshCredentialForAccount`.
     refresh_gateway_credential: ?*const fn (ctx: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: CredentialRefreshMode, expected_account_id: ?[]const u8, rejected_token: ?[]const u8) anyerror!?RefreshedGatewayCredential = null,
-    /// Whether the issuer names the fx login tokens `turn_token`, which a
-    /// turn sends, and `new_token`, a login read since, the same account
+    /// What a model pick may do with `new_token`, an fx login read since the
+    /// turn began, in place of `turn_token`, which the turn sends
     /// (`credentials.sameFxLoginAccount`). Only the TUI, which continues a
     /// turn after a model pick, sets it.
-    same_fx_login_account: ?*const fn (ctx: *anyopaque, alloc: Allocator, turn_token: []const u8, new_token: []const u8) anyerror!bool = null,
+    same_fx_login_account: ?*const fn (ctx: *anyopaque, alloc: Allocator, turn_token: []const u8, new_token: []const u8) anyerror!credentials.TurnAccountProof = null,
     /// Asks the user what to do when the account is out of credits, and
     /// blocks until they answer. Only the TUI sets it.
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,
