@@ -410,7 +410,7 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     },
                     .busy => {
-                        try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" });
+                        try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = image_commands.clipboard_read_busy_notice });
                         return;
                     },
                     .unsupported => {},
@@ -16678,7 +16678,7 @@ test "Ctrl+V's text read that its image read went on with is dropped when a /pro
     app.clipboard_read.loader = held.loader();
     app.clipboard_text = "sk-copied-key";
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
     try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
     try startRoutingKeySave(&app);
@@ -16769,7 +16769,7 @@ test "a secret entry that opens after the loop's check and before the task reads
         var hold: clipboard_read.Runtime.TestHold = .{};
         app.clipboard_read.test_hold_before_text = &hold;
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
         try waitClipboardReadDone(&app.clipboard_read);
         // No image: the loop checks that no secret entry holds the composer
         // or opened since the press, and starts the text read.
@@ -20006,7 +20006,7 @@ test "app_input_runtime ctrl+v text lands where the cursor was at the key, befor
     try feedRoutingBytes(&app, "ab");
     app.clipboard_text = "XY";
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
     // The read runs off the loop, so the next keys show at once.
     try feedRoutingBytes(&app, "cd");
     try std.testing.expectEqualStrings("abcd", app.input_runtime.edit_state.input.items);
@@ -20032,7 +20032,7 @@ test "app_input_runtime ctrl+v image lands where the cursor was at the key, spac
     app.clipboard_read.loader = .{ .ctx = &app.clipboard_image_reads, .load = loadClipboardPng };
     try feedRoutingBytes(&app, "see ");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "typed");
     try std.testing.expectEqualStrings("see typed", app.input_runtime.edit_state.input.items);
     try waitClipboardReadDone(&app.clipboard_read);
@@ -20054,7 +20054,7 @@ test "app_input_runtime ctrl+v text follows its place through edits before it, a
 
     // An edit before the place moves it with its text.
     _ = app.input_runtime.edit_state.setCursor("one ".len);
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
     _ = app.input_runtime.edit_state.setCursor(0);
     try feedRoutingBytes(&app, ">");
     try collectRoutingClipboardRead(&app);
@@ -20066,7 +20066,7 @@ test "app_input_runtime ctrl+v text follows its place through edits before it, a
     try std.testing.expect(app.input_runtime.edit_state.beginSelection(1));
     try std.testing.expect(app.input_runtime.edit_state.extendSelection(4));
     app.clipboard_text = "1";
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
     try collectRoutingClipboardRead(&app);
     try std.testing.expectEqualStrings(">1 Xtwo", app.input_runtime.edit_state.input.items);
 }

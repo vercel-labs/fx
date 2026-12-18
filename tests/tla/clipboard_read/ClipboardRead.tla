@@ -26,9 +26,12 @@
 (* did not paste it. Where in the composer the text or image lands, at the *)
 (* place the person pressed Ctrl+V, is checked by the unit tests of        *)
 (* src/core/input/editor_state.zig and app_input_runtime.zig, not here.    *)
-(* The text read itself is the host's bounded read (a 2 second deadline);  *)
-(* like osascript, the model ends it by ChildExits, TimeOut, or            *)
-(* CancelKill.                                                             *)
+(* The text read itself is the host's bounded read (a 2 second deadline),  *)
+(* which does not see the cancel flag: the model ends it by ChildExits or  *)
+(* TimeOut, never CancelKill. Shutdown waits for no text read whose host   *)
+(* read runs: Exit leaves it, the exit's stop of every child ends its      *)
+(* child, and the trace log says the read was left                         *)
+(* (`clipboard_read.Runtime.leaveForExit`).                                *)
 (*                                                                         *)
 (* Each event the code handles is one action: Press (the terminal delivers *)
 (* a key), ReadText, Paste, Quit, ChildExits, TimeOut, CancelKill,         *)
@@ -112,6 +115,8 @@
 (*   no_task_check    the text read's task skips its own check, so a       *)
 (*                    secret entry that opens after the loop's check does  *)
 (*                    not stop the read                                    *)
+(*   await_text       fx after #5781: shutdown awaits a text read, whose   *)
+(*                    host read does not see the cancel flag               *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -121,7 +126,7 @@ Variants == {"fixed", "blocking", "no_guard", "no_timeout", "no_cancel", "screen
              "drop_hidden", "no_forget", "no_forget_first", "no_borrow_check",
              "no_handoff_check", "silent_drop", "text_to_screen", "paste_reads_text",
              "no_key_check", "inline_only", "no_open_mark", "hidden_drops", "no_press_check",
-             "blocking_text", "search_to_composer", "no_task_check"}
+             "blocking_text", "search_to_composer", "no_task_check", "await_text"}
 Slots == {"main", "sub"}
 \* "paste" is /paste or an empty paste, "ctrlv" is Ctrl+V.
 Keys == {"text", "paste", "ctrlv", "quit"}
@@ -135,7 +140,7 @@ KeyKinds == {"inline", "staged", "hidden"}
 Agents == [slot: Slots, gen: 0..MaxGen]
 NoAgent == [slot |-> "none", gen |-> 0]
 Outs == {"none", "reading", "busy", "skipped", "search", "search_closed", "inserted", "text",
-         "no_image", "failed", "timed_out", "dropped", "freed"}
+         "no_image", "failed", "timed_out", "dropped", "freed", "left"}
 
 VARIABLES
     app,       \* "running", "stopping" (shutdown started), or "exited"
@@ -291,12 +296,18 @@ ChildExits(r) ==
                    openedDuring, heldStart>>
     /\ UNCHANGED world /\ UNCHANGED marks
 
-\* The task checks the cancel flag before the deadline, so after Quit only
-\* CancelKill stops the child.
+\* The exit waits for no text read whose host read runs: that read does not
+\* see the cancel flag and could run to its deadline.
+ExitLeavesText == mode \in TextModes /\ textStep = "reading" /\ Variant # "await_text"
+
+\* osascript's task checks the cancel flag before the deadline, so after
+\* Quit only CancelKill stops it. The host's text read does not see the
+\* flag and runs to its own deadline.
 TimeOut ==
-    /\ job = "reading" /\ alive > 0 /\ ~cancel /\ Variant \notin {"no_timeout", "blocking"}
+    /\ job = "reading" /\ alive > 0 /\ (~cancel \/ mode \in TextModes)
+    /\ Variant \notin {"no_timeout", "blocking"}
     /\ alive' = alive - 1 /\ job' = "done" /\ result' = "timed_out" /\ out' = "none"
-    /\ waited' = (waited \/ app = "stopping")
+    /\ waited' = (waited \/ (app = "stopping" /\ ~ExitLeavesText))
     /\ UNCHANGED <<app, loop, cancel, req, mode, textStep, gone, key, pastes, started, settled,
                    openedDuring, heldStart>>
     /\ UNCHANGED world
@@ -304,7 +315,7 @@ TimeOut ==
                    heldText, lateText, searchLeaked>>
 
 CancelKill ==
-    /\ job = "reading" /\ alive > 0 /\ cancel
+    /\ job = "reading" /\ alive > 0 /\ cancel /\ mode \notin TextModes
     /\ alive' = alive - 1 /\ job' = "done" /\ result' = "cancelled" /\ out' = "none"
     /\ UNCHANGED <<app, loop, cancel, req, mode, textStep, gone, key, pastes, started, settled,
                    openedDuring, heldStart>>
@@ -438,16 +449,21 @@ CollectEnds ==
 
 Collect == CollectGoesOn \/ CollectEnds
 
-\* Shutdown awaits the task, which has ended its child, and frees an
-\* outcome nobody collected, logging it as dropped.
+\* Shutdown frees an outcome nobody collected, logging it as dropped, and
+\* leaves a text read whose host read still runs, logging it as left: the
+\* exit's stop of every child ends its child (`closer.finishExit`).
 Exit ==
-    /\ app = "stopping" /\ job # "reading"
+    /\ app = "stopping" /\ (job # "reading" \/ ExitLeavesText)
     /\ app' = "exited"
-    /\ settled' = IF result # "none" /\ Variant # "silent_drop" THEN settled + 1 ELSE settled
-    /\ out' = IF result # "none" THEN "freed" ELSE "none"
+    /\ settled' = IF (result # "none" \/ job = "reading") /\ Variant # "silent_drop"
+                  THEN settled + 1 ELSE settled
+    /\ out' = CASE job = "reading" -> "left"
+                 [] result # "none" -> "freed"
+                 [] OTHER -> "none"
+    /\ alive' = 0
     /\ job' = "idle" /\ result' = "none" /\ req' = NoAgent /\ mode' = "none" /\ textStep' = "none"
     /\ gone' = FALSE /\ openedDuring' = FALSE /\ heldStart' = FALSE
-    /\ UNCHANGED <<loop, alive, cancel, key, pastes, started>>
+    /\ UNCHANGED <<loop, cancel, key, pastes, started>>
     /\ UNCHANGED world /\ UNCHANGED marks
 
 \* The read's own variables, which the agents and the person leave alone.
@@ -609,8 +625,8 @@ NoSwapDuringHandoff == ~swapped
 SearchTextStaysInSearch == ~searchLeaked
 \* /paste stays image only: with no image it shows a notice and reads no text.
 PasteStaysImageOnly == ~textForPaste
-\* Shutdown stops osascript through the cancel flag, never by waiting out
-\* the deadline.
+\* Shutdown stops osascript through the cancel flag and leaves a text read
+\* to the exit's stop, never waiting out either deadline.
 ShutdownNeverWaitsForDeadline == ~waited
 \* Every read reaches the user or the trace log, and no child outlives fx.
 EveryReadSettles == app = "exited" => (settled = started /\ alive = 0)

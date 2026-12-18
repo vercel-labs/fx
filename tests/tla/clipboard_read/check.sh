@@ -36,6 +36,8 @@
 #                    does not stop the read
 #   no-task-check-image the same, with no menu search, so the read is NoTextReadAfterSecretEntryOpened
 #                    the one Ctrl+V's image read goes on with
+#   await-text       shutdown awaits a text read, which does not see   ShutdownNeverWaitsForDeadline
+#                    the cancel flag, and waits out its deadline
 #
 # The trace-*.cfg configs check TraceClipboardRead, the checker the driver
 # uses, on the sample runs in ClipboardTraces.tla: four runs of the design
@@ -78,6 +80,7 @@ ClipboardRead clipboard-read-mutation-hidden-drops DropOnlyWhenClosed
 ClipboardRead clipboard-read-mutation-no-press-check NoTextReadUnderKeyEntry
 ClipboardRead clipboard-read-mutation-no-task-check NoTextReadAfterSecretEntryOpened
 ClipboardRead clipboard-read-mutation-no-task-check-image NoTextReadAfterSecretEntryOpened
+ClipboardRead clipboard-read-mutation-await-text ShutdownNeverWaitsForDeadline
 TraceClipboardRead trace-image -
 TraceClipboardRead trace-timeout -
 TraceClipboardRead trace-quit -

@@ -21,6 +21,8 @@ const InsertImageResult = enum { inserted, rejected, input_full };
 const ImageSourceLifetime = enum { retained, temporary };
 
 pub const no_clipboard_image_notice = "no image found on clipboard";
+/// A paste key while fx's own clipboard read still runs.
+pub const clipboard_read_busy_notice = "already reading clipboard";
 pub const terminal_clipboard_busy_notice = "terminal clipboard is busy; paste again";
 pub const terminal_clipboard_denied_notice = "clipboard access denied; allow it in the terminal and paste again";
 
@@ -189,7 +191,7 @@ pub fn Commands(comptime App: type) type {
                     .notice => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "reading clipboard" }),
                     .paste_text => {},
                 },
-                .busy => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" }),
+                .busy => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = clipboard_read_busy_notice }),
                 .unsupported => return .no_image,
             }
             return .handled;
@@ -400,7 +402,6 @@ const FakeApp = struct {
     // is supported only where the real one is (macOS).
     clipboard_read: clipboard_read.Runtime = .{ .loader = .{ .load = noClipboardImage, .supported = builtin.target.os.tag == .macos } },
     terminal_clipboard_requests: usize = 0,
-    clipboard_text_reads: usize = 0,
     clipboard_over_ssh: bool = false,
     paste_events_proven: bool = false,
 
@@ -414,11 +415,6 @@ const FakeApp = struct {
 
     pub fn requestTerminalClipboardImage(self: *FakeApp) !void {
         self.terminal_clipboard_requests += 1;
-    }
-
-    pub fn readClipboardText(self: *FakeApp, _: std.mem.Allocator) !?[]u8 {
-        self.clipboard_text_reads += 1;
-        return null;
     }
 
     fn deinit(self: *FakeApp) void {
@@ -1631,6 +1627,7 @@ test "attachClipboard never reads clipboard text" {
     try std.testing.expect(finished.on_no_image == .notice);
     try Commands(FakeApp).finishClipboard(&app, &finished.outcome);
 
-    try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
+    // No text read goes on from it.
+    try std.testing.expect(!app.clipboard_read.running());
     try std.testing.expectEqualStrings("reading clipboard\nno image found on clipboard\n", app.text());
 }
