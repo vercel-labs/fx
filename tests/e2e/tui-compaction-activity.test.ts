@@ -2058,6 +2058,10 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
       page = await live.waitForPane((pane) => pane !== before, 5000);
       pages.unshift(page);
     }
+    // End goes back to the last row from the page the loop left.
+    const scrolledAway = !page.includes(last);
+    await live.sendKeys("End");
+    await live.waitForPane((pane) => pane.includes(last) && pane.includes("esc close"), 5000);
     const full = pages.join("\n").replace(/\s+/g, " ");
     await live.sendKeys("C-o");
     await live.waitForComposer(5000);
@@ -2086,7 +2090,7 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
       ? stderrPaths.map((path) => neverWritten.filter((raw) => tapeHoldsText(tapePathOf(path), raw)))
       : [];
     passed = true;
-    return { rows, full, resized, stored, tapes };
+    return { rows, full, resized, stored, tapes, scrolledAway };
   } finally {
     if (!passed) {
       if (terminal) writeFileSync(join(root, "failure.scrollback.txt"), await terminal.captureFullScrollback());
@@ -2101,7 +2105,9 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
 describe.skipIf(!tmuxAvailable())("tui: saved calls reopened after a compaction", () => {
   for (const cols of [120, 40]) {
     test(`at ${cols} columns each row says what the saved call did, live and after resume, and Ctrl+O names each call with no record ID`, async () => {
-      const { rows, full } = await reopenSavedCalls(cols);
+      const { rows, full, scrolledAway } = await reopenSavedCalls(cols);
+      // The pages above the last one did not show its row, so End moved.
+      expect(scrolledAway).toBe(true);
       for (const { turn, live, resumed } of rows) {
         console.log(`${cols} cols, ${turn.prompt}: live ${JSON.stringify(live)} resumed ${JSON.stringify(resumed)}`);
       }
