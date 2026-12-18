@@ -230,8 +230,9 @@ $LPT-mutant-b-keep-unbound-turn-token $LPT-mutant-b-keep-when-process-differs"
 LPT_COMPARED="$LPT-design-b-window $LPT-design-b-chat-renew-chat"
 # A refused renewal on "L" needs four events, so it has its own config.
 LPT_REFUSAL="$LPT-design-b-legacy-refusal"
-# The account check of chats on the old record, and its witnesses.
-LPT_ACCOUNT="$LPT-design-b-legacy-account $LPT-witness-b-account-pause $LPT-witness-b-kept-team
+# The witnesses of the account check of chats on the old record. Its design
+# config, design-b-legacy-account, runs in main-2: main-3 is the longest part.
+LPT_ACCOUNT_WITNESSES="$LPT-witness-b-account-pause $LPT-witness-b-kept-team
 $LPT-witness-b-kept-turn-token $LPT-witness-b-turn-stop"
 # The planted bugs of the login store itself, which one login key per fx
 # process already has to catch. The others need a key per chat or a resume.
@@ -250,8 +251,8 @@ if [ "${1:-}" = "--ci" ]; then
 $LPT-current-move $LPT-current-lines $LPT_STORE_MUTANTS" ;;
     main-1) configs="$LPT-design-b-legacy $LPT-current-stuck $LPT-current-lost $LPT-current-move
 $LPT-current-lines $LPT-current-hold $LPT-simulate-ideal $LPT-simulate-nonideal $LPT-design-a-limit" ;;
-    main-2) configs="$LPT-design-a-legacy $LPT-design-b-limit" ;;
-    main-3) configs="$LPT-design-a $LPT-design-b-chat $LPT_COMPARED $LPT_REFUSAL $LPT_ACCOUNT $LPT_MUTANTS" ;;
+    main-2) configs="$LPT-design-a-legacy $LPT-design-b-limit $LPT-design-b-legacy-account" ;;
+    main-3) configs="$LPT-design-a $LPT-design-b-chat $LPT_COMPARED $LPT_REFUSAL $LPT_ACCOUNT_WITNESSES $LPT_MUTANTS" ;;
     *)
         echo "usage: ./check.sh --ci pr|main-1|main-2|main-3" >&2
         exit 2

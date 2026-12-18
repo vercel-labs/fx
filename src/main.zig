@@ -1450,6 +1450,10 @@ const App = struct {
         return AgentsAppRuntime.runWorkGoing(self);
     }
 
+    pub fn restartReleasing(self: *const App) bool {
+        return UpgradeAppRuntime.restartReleasing(self);
+    }
+
     pub fn reportsRunResult(self: *App, agent: *const agents.Agent) bool {
         return AgentsAppRuntime.reportsRunResult(self, agent);
     }
@@ -10159,7 +10163,7 @@ test "the hidden pass visits each hidden agent's waiting prompt and leaves the o
     try std.testing.expect(app.main_agent.submission.pending.?.credential_admitted);
 }
 
-test "the row on screen never shows a hidden agent's wait, and shows it at once when that agent shows" {
+test "the row on screen never shows a hidden agent's waiting prompt, and shows it at once when that agent shows" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -10171,17 +10175,15 @@ test "the row on screen never shows a hidden agent's wait, and shows it at once 
     const second = try addTestInstanceAgent(&app, "second");
     defer App.InputSubmitRuntime.clearPendingSubmission(&app, &second.agent, "test_cleanup");
     try giveTestAdmittedPrompt(alloc, &second.agent, 1);
-    const now_ms = io_mod.milliTimestamp();
-    const loading: wait.Wait = .{ .name = .loading_skills, .started_ms = now_ms - 5_000 };
-    second.agent.submission.pending.?.wait = loading;
+    const entered_ms = io_mod.milliTimestamp() - 5_000;
+    second.agent.submission.pending.?.startClock(entered_ms);
 
     try std.testing.expect(app.screenAgent() == &app.main_agent);
-    try std.testing.expectEqual(agents.Waits{ null, null }, agents.waitsOf(app.screenAgent()));
+    try std.testing.expect(agents.waitingRowOf(app.screenAgent()) == .none);
 
     try App.AgentsAppRuntime.show(&app, second);
-    const shown = agents.waitsOf(app.screenAgent());
-    try std.testing.expectEqual(agents.Waits{ loading, null }, shown);
-    try std.testing.expectEqual(@as(?wait.Wait, loading), wait.shown(&shown, now_ms));
+    const shown = agents.waitingRowOf(app.screenAgent()).clockOr(null) orelse return error.TestExpectedWaitingRow;
+    try std.testing.expectEqual(entered_ms, shown.started_ms);
 }
 
 test "a switch away and back with no hidden tick between clears a waiting prompt's check that no longer holds" {
@@ -15999,6 +16001,246 @@ test "main's waiting row holds its place until the turn a subagent's message sta
         text_utils.repeat("previous answer\n", 4) ++ "\n" ++ "  6m 25s (↑14 ↓30k)\n" ++ "\n" ++ "● Message from astra\n" ++ "\n" ++ "* Working\n" ++ "\n" ++ "┃\n" ++ "\n" ++ footer,
         started,
     );
+}
+
+/// The words the activity row can start with after its bullet.
+const activity_row_words_for_test = [_][]const u8{
+    "Working",  "Thinking", "Running",    "Generating",
+    "Starting", "Reading",  "Refreshing", "Switching",
+    "Checking", "Loading",  "Compacting",
+};
+
+/// The activity row as the shadow terminal shows it, such as `• Working (0s)`,
+/// or null when none shows. A dark bullet reads as `•` too, so the text does
+/// not depend on the blink. The caller frees it.
+fn activityRowForTest(alloc: std.mem.Allocator, app: *App) !?[]u8 {
+    const grid = app.shell.shadow_vt.?;
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(alloc);
+    for (1..grid.rows + 1) |row| {
+        row_text.clearRetainingCapacity();
+        try grid.rowTextTrimmed(@intCast(row), &row_text);
+        const words = if (std.mem.startsWith(u8, row_text.items, "• "))
+            row_text.items["• ".len..]
+        else if (std.mem.startsWith(u8, row_text.items, "  "))
+            row_text.items["  ".len..]
+        else
+            continue;
+        for (activity_row_words_for_test) |word| {
+            if (std.mem.startsWith(u8, words, word)) return try alloc.print("• {s}", .{words});
+        }
+    }
+    return null;
+}
+
+/// Whole seconds in a row such as `• Working (3s)`, or null when it shows none.
+fn activityRowSecondsForTest(row: []const u8) ?i64 {
+    const open = std.mem.findScalar(u8, row, '(') orelse return null;
+    const close = std.mem.findScalarPos(u8, row, open, 's') orelse return null;
+    return std.fmt.parseInt(i64, row[open + 1 .. close], 10) catch null;
+}
+
+/// A 14-row app with a shadow terminal and an idle stdin of the test's own, as
+/// `CoordinatorTestApp` has, so a frame's input check reads no test input.
+fn rowTestApp(alloc: std.mem.Allocator, sink: std.Io.File, stdin_fd: std.posix.fd_t) App {
+    const rows = 14;
+    return .{ .alloc = alloc, .terminal = .{ .stdin_fd = stdin_fd }, .shell = .{ .stdout_file = sink, .layout = .{
+        .cols = 80,
+        .rows = rows,
+        .content_bottom = rows - 4,
+        .divider_top_row = rows - 3,
+        .input_row = rows - 2,
+        .divider_bottom_row = rows - 1,
+        .hint_row = rows,
+    } } };
+}
+
+/// Moves the waiting prompt's clock `ms` into the past, as if Enter came that long ago.
+fn backdateWaitingPromptForTest(pending: *input_submit_runtime.PendingSubmission, ms: i64) void {
+    pending.startClock(io_mod.milliTimestamp() - ms);
+}
+
+test "the first frame after Enter reads Working with its seconds from that Enter" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var app = rowTestApp(alloc, sink, idle_stdin[0]);
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.main_agent.worker.deinit(std.heap.c_allocator);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    defer App.InputSubmitRuntime.clearPendingSubmission(&app, &app.main_agent, "test_cleanup");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+    try std.testing.expect(try activityRowForTest(alloc, &app) == null);
+
+    try sendTerminalBytes(&app, "hello\r");
+    try std.testing.expect(app.main_agent.submission.pending != null);
+    try flushFrameForTest(&app);
+
+    // Never a bare bullet or a bare word, and the clock starts at Enter.
+    const row = (try activityRowForTest(alloc, &app)) orelse return error.TestExpectedActivityRow;
+    defer alloc.free(row);
+    try std.testing.expectEqualStrings("• Working (0s)", row);
+}
+
+test "a waiting prompt's row says Working with its seconds from Enter, whatever setup it waits for" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var app = rowTestApp(alloc, sink, idle_stdin[0]);
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.main_agent.worker.deinit(std.heap.c_allocator);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    defer App.InputSubmitRuntime.clearPendingSubmission(&app, &app.main_agent, "test_cleanup");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+    const entered_ms = io_mod.milliTimestamp();
+    try sendTerminalBytes(&app, "hello\r");
+    backdateWaitingPromptForTest(&app.main_agent.submission.pending.?, 2_050);
+
+    // Each setup wait began after Enter and has lasted a while; none of them
+    // has words or a clock of its own on the row.
+    for ([_]wait.Name{ .reading_keychain, .refreshing_sign_in, .switching_provider, .switching_team, .checking_token_pass, .loading_skills, .loading_mcp_config }) |name| {
+        app.main_agent.submission.pending.?.wait = .{ .name = name, .started_ms = io_mod.milliTimestamp() - 1_050 };
+        try flushFrameForTest(&app);
+        const row = (try activityRowForTest(alloc, &app)) orelse return error.TestExpectedActivityRow;
+        defer alloc.free(row);
+        errdefer std.debug.print("wait={t} row={s}\n", .{ name, row });
+        try std.testing.expect(std.mem.startsWith(u8, row, "• Working ("));
+        const shown = activityRowSecondsForTest(row) orelse return error.TestExpectedSeconds;
+        try std.testing.expect(shown >= 2);
+        try std.testing.expect(shown <= @divFloor(io_mod.milliTimestamp() - entered_ms + 2_050, std.time.ms_per_s));
+    }
+}
+
+test "a prompt's clock from Enter goes on when its turn begins, with no reset" {
+    const alloc = std.testing.allocator;
+    const gpa = std.heap.c_allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var app = rowTestApp(alloc, sink, idle_stdin[0]);
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.main_agent.worker.deinit(gpa);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    defer App.InputSubmitRuntime.clearPendingSubmission(&app, &app.main_agent, "test_cleanup");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+    try sendTerminalBytes(&app, "hello\r");
+    const pending = &app.main_agent.submission.pending.?;
+    const turn_id = pending.draft.turn_id;
+    backdateWaitingPromptForTest(pending, 3_050);
+    queueWaitingPromptForTest(&app);
+    try flushFrameForTest(&app);
+    const waiting = (try activityRowForTest(alloc, &app)) orelse return error.TestExpectedActivityRow;
+    defer alloc.free(waiting);
+    try std.testing.expectEqualStrings("• Working (3s)", waiting);
+
+    // The worker begins the turn of that same prompt, and the screen applies it.
+    app.main_agent.worker.worker_processing = true;
+    defer app.main_agent.worker.worker_processing = false;
+    try app.main_agent.worker.pushEvent(gpa, .{ .begin_presented_prompt = turn_id });
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+    try std.testing.expect(app.main_agent.submission.pending == null);
+    try std.testing.expect(app.main_agent.stream.active);
+    try flushFrameForTest(&app);
+    const begun = (try activityRowForTest(alloc, &app)) orelse return error.TestExpectedActivityRow;
+    defer alloc.free(begun);
+    try std.testing.expectEqualStrings("• Working (3s)", begun);
+
+    // The turn ends, and the next Enter starts a clock of its own at zero.
+    app.main_agent.worker.worker_processing = false;
+    app.main_agent.stream = .{};
+    try sendTerminalBytes(&app, "again\r");
+    try std.testing.expect(app.main_agent.submission.pending.?.draft.turn_id != turn_id);
+    try flushFrameForTest(&app);
+    const next = (try activityRowForTest(alloc, &app)) orelse return error.TestExpectedActivityRow;
+    defer alloc.free(next);
+    try std.testing.expectEqualStrings("• Working (0s)", next);
+}
+
+/// The waiting prompt goes to the worker, as the step after its setup does:
+/// queued, with the turn-start hold let go.
+fn queueWaitingPromptForTest(app: *App) void {
+    app.main_agent.submission.pending.?.phase = .queued;
+    app.main_agent.worker.releaseTurnStartHold();
+}
+
+test "a turn that is not the waiting prompt's gets a clock of its own, and the prompt's clock from Enter goes on under it" {
+    const alloc = std.testing.allocator;
+    const gpa = std.heap.c_allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var app = rowTestApp(alloc, sink, idle_stdin[0]);
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.main_agent.worker.deinit(gpa);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    defer App.InputSubmitRuntime.clearPendingSubmission(&app, &app.main_agent, "test_cleanup");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+    try sendTerminalBytes(&app, "hello\r");
+    const turn_id = app.main_agent.submission.pending.?.draft.turn_id;
+    backdateWaitingPromptForTest(&app.main_agent.submission.pending.?, 3_050);
+    const entered_ms = app.main_agent.submission.pending.?.clock.?.marks.started_ms;
+    queueWaitingPromptForTest(&app);
+
+    // A subagent's message starts a turn first: that turn is not the prompt's, so its row starts at zero.
+    app.main_agent.worker.worker_processing = true;
+    defer app.main_agent.worker.worker_processing = false;
+    try app.main_agent.worker.pushEvent(gpa, .{
+        .begin_prompt = &.{ .text = @constCast("a note from a subagent"), .images = &.{}, .author = .child },
+    });
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+    try std.testing.expect(app.main_agent.stream.active);
+    try flushFrameForTest(&app);
+    const other = (try activityRowForTest(alloc, &app)) orelse return error.TestExpectedActivityRow;
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("• Working (0s)", other);
+    // The waiting prompt keeps its clock from Enter, which never moved to the other turn.
+    try std.testing.expectEqual(turn_id, app.main_agent.submission.pending.?.draft.turn_id);
+    try std.testing.expectEqual(entered_ms, app.main_agent.submission.pending.?.clock.?.marks.started_ms);
+
+    // That turn ends, and the prompt's own turn begins: it goes on from the prompt's Enter.
+    app.main_agent.stream = .{};
+    try app.main_agent.worker.pushEvent(gpa, .{ .begin_presented_prompt = turn_id });
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+    try std.testing.expect(app.main_agent.submission.pending == null);
+    try std.testing.expectEqual(entered_ms, app.main_agent.stream.turn_started_ms);
 }
 
 test "a working subagent's row shows how long its turn has run, with no call open" {

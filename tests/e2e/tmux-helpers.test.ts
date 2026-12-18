@@ -2194,8 +2194,8 @@ test("turnSettled is false for every live turn row and true once settled or on p
     "  Gateway error · retrying (try 2) · 3s\n\n┃",
     "• Gateway error · retrying (try 4) · 1m 20s\n\n┃",
     "⚠ Connection lost · retrying in 4s (try 2) · 3s\n\n┃",
-    "• Loading skills (3s)\n\n┃",
-    "  Refreshing sign-in (12s)\n\n┃",
+    "• Working (0s)\n\n┃",
+    "  Working (12s)\n\n┃",
     "• Working (1m5s)\n\n┃",
   ];
   for (const pane of unsettledPanes) {

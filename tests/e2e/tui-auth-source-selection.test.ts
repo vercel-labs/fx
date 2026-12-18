@@ -56,8 +56,6 @@ if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
 const tmuxTest = test.skipIf(!HAS_TMUX);
 const profileStoredKeyTmuxTest = test.skipIf(!HAS_TMUX || process.platform === "darwin");
 const TIMEOUT = 30_000;
-// How long a wait lasts before the activity row names it (`wait_grace_ms` in src/core/wait/wait.zig).
-const WAIT_GRACE_MS = 300;
 const ENV_TOKEN = "env-api-key-token";
 const LOGIN_TOKEN = "fx-login-token";
 const STORED_TOKEN = "stored-api-key-token";
@@ -2909,9 +2907,11 @@ for (const { what, provider, notice } of [
 
 // Esc while a team pick still prepares cancels it, and the notice names what
 // the person started: on Codex the pick switches to AI Gateway, so it is a
-// provider switch; on AI Gateway it is a team change.
+// provider switch, and the notice names Codex, which fx still uses; on AI
+// Gateway it is a team change. There fx still uses the API key, which names
+// no team, so the notice says only that the team is unchanged.
 for (const { what, provider, notice, other } of [
-  { what: "a provider switch through a team pick", provider: "codex", notice: "Provider preparation cancelled. The current provider is unchanged.", other: "Team change cancelled" },
+  { what: "a provider switch through a team pick", provider: "codex", notice: "Provider preparation cancelled. Still using Codex subscription.", other: "Team change cancelled" },
   { what: "a team change", provider: "gateway", notice: "Team change cancelled. The current team is unchanged.", other: "Provider preparation cancelled" },
 ] as const) {
   tmuxTest(`Esc while ${what} still prepares says what stayed unchanged`, async () => {
@@ -9717,7 +9717,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a prompt sent while a team switch prepares says it waits for the team switch, then goes on the new team",
+  "a prompt sent while a team switch prepares says Working with its seconds while it waits, then goes on the new team",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-team-switch-wait-"));
     stderrPath = join(home, "stderr.log");
@@ -9761,8 +9761,10 @@ tmuxTest(
       await session.waitForPane(() => modelCalls >= holdFromCall, TIMEOUT);
 
       await session.sendText("send this on the new team");
-      const waiting = await session.waitForPane((pane) => /Switching team \(\d+s\)/.test(pane), TIMEOUT);
-      expect(waiting).not.toContain("Switching provider");
+      // The row says Working on the prompt's clock from Enter, whatever setup it waits for
+      // (`src/core/output/turn_clock.zig` PromptClock).
+      const waiting = await session.waitForPane((pane) => pane.includes("send this on the new team") && /Working \(\d+s\)/.test(pane), TIMEOUT);
+      expect(waiting).not.toMatch(/Switching (provider|team)/);
       expect(gateway.requests).toHaveLength(0);
 
       releaseTeamModels();
@@ -14440,10 +14442,11 @@ tmuxTest(
     await session.sendText(prompt);
     await waitForTrace(tracePath, "event=pending_prompt_frame_committed", 1_000);
     // No model runs while the prompt waits for its sign-in refresh, so the row
-    // names that wait once it lasts the grace (`src/core/wait/wait.zig`).
+    // says Working on the prompt's clock from Enter, never Thinking
+    // (`src/core/output/turn_clock.zig` PromptClock).
     await session.waitForPane(
-      (pane) => pane.includes(prompt) && /Refreshing sign-in \(\d+s\)/.test(pane) && !pane.includes("Thinking"),
-      1_000 + WAIT_GRACE_MS,
+      (pane) => pane.includes(prompt) && /Working \(\d+s\)/.test(pane) && !pane.includes("Thinking"),
+      1_000,
     );
     const responsiveDraft = "TERMINAL_RESPONSIVE_DURING_CREDENTIAL_REFRESH";
     await session.sendLiteral(responsiveDraft);
@@ -14478,13 +14481,13 @@ tmuxTest(
       .sort()
       .map((name) => readFileSync(join(replayPath, "frames", name), "utf8"));
     expect(grids.some((grid) => grid.includes("Thinking"))).toBe(false);
-    const waitGrids = grids.filter((grid) => grid.includes("Refreshing sign-in ("));
+    const waitGrids = grids.filter((grid) => grid.includes("Working ("));
     expect(waitGrids.length).toBeGreaterThan(0);
     for (const grid of waitGrids) {
       const rows = grid.split("\n");
       const promptRow = rows.findIndex((row) => row.includes(prompt));
       expect(promptRow).toBeGreaterThanOrEqual(0);
-      expect(rows.findIndex((row) => row.includes("Refreshing sign-in ("))).toBe(promptRow + 2);
+      expect(rows.findIndex((row) => row.includes("Working ("))).toBe(promptRow + 2);
     }
 
     await session.sendKeys("Enter");
@@ -15810,7 +15813,7 @@ for (const provider of ["codex", "grok"] as const) {
           } else {
             // The notice names the provider and the status it answered.
             await session.waitForPane((pane) => collapsedText(pane).includes(
-              `${provider === "codex" ? "Codex" : "Grok"} subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. The current provider is unchanged.`,
+              `${provider === "codex" ? "Codex" : "Grok"} subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. Still using Vercel AI Gateway.`,
             ), TIMEOUT);
             expect(gateway.requests).toHaveLength(0);
             expect(responses()).toHaveLength(0);
@@ -15915,7 +15918,7 @@ for (const outcome of ["cancel", "failure"] as const) {
         // A 503 is a passing failure: fx says so, and keeps the team and the
         // provider, because the switch to AI Gateway needs its model list.
         await session.waitForPane((pane) => collapsedText(pane).includes(
-          "AI Gateway did not answer for Next Team (HTTP 503), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.",
+          "AI Gateway did not answer for Next Team (HTTP 503), so fx did not switch to AI Gateway. Try again in a moment. The current team is unchanged. Still using Codex subscription.",
         ), TIMEOUT);
       }
       expect(fxLoginStoreSnapshot(home)).toEqual(beforeAuth);
@@ -15971,7 +15974,7 @@ tmuxTest("a Vercel team choice names an AI Gateway catalog fx could not connect 
   await session.waitForText("could not reach AI Gateway", TIMEOUT);
   const transcript = collapsedText(await session.captureFullScrollback());
   expect(transcript).toContain(
-    "fx could not reach AI Gateway to check Next Team, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.",
+    "fx could not reach AI Gateway to check Next Team, so it did not switch to AI Gateway. Check your network connection or firewall. The current team is unchanged. Still using Codex subscription.",
   );
   expect(transcript).not.toContain("Changed Vercel team");
   expect(fxLoginStoreSnapshot(home)).toEqual(beforeAuth);
@@ -16131,7 +16134,7 @@ tmuxTest("provider preparation resumes a held prompt after explicit provider ret
     await waitForTrace(trace, "pending_prompt_adopted", 3000);
     release();
     await session.waitForPane((pane) => collapsedText(pane).includes(
-      "Codex subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. The current provider is unchanged.",
+      "Codex subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. Still using Vercel AI Gateway.",
     ), TIMEOUT);
     await openProviderPicker(session);
     await session.sendLiteral("codex");
@@ -16182,7 +16185,7 @@ tmuxTest("a provider switch names a target catalog fx could not connect to", asy
   await session.waitForText("couldn't connect to the model provider", TIMEOUT);
   const transcript = collapsedText(await session.captureFullScrollback());
   expect(transcript).toContain(
-    "fx couldn't connect to the model provider to load the target provider catalog. Check your network connection or firewall. The current provider is unchanged.",
+    "fx couldn't connect to the model provider to load the target provider catalog. Check your network connection or firewall. Still using Vercel AI Gateway.",
   );
   expect(transcript).not.toContain("could not be validated");
   if (existsSync(settingsPath)) expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).not.toBe("codex");
@@ -16269,8 +16272,8 @@ tmuxTest("provider preparation completes existing-key recovery for a held prompt
 
 tmuxTest("a switch to AI Gateway with an API key that the model list refuses names the API key, not /login", async () => {
   for (const [status, want] of [
-    [401, "Vercel AI Gateway did not accept the API key for its model list (HTTP 401). Check the API key, then switch again. The current provider is unchanged."],
-    [403, "Vercel AI Gateway refused access to its model list (HTTP 403). Check that this account or team can use Vercel AI Gateway, then switch again. The current provider is unchanged."],
+    [401, "Vercel AI Gateway did not accept the API key for its model list (HTTP 401). Check the API key, then switch again. Still using Codex subscription."],
+    [403, "Vercel AI Gateway refused access to its model list (HTTP 403). Check that this account or team can use Vercel AI Gateway, then switch again. Still using Codex subscription."],
   ] as const) {
     home = mkdtempSync(join(tmpdir(), `fx-switch-key-refused-${status}-`));
     stderrPath = join(home, "stderr.log");
