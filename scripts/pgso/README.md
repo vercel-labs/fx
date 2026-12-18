@@ -80,6 +80,11 @@ document, as a job that measured only that one would, and it measures every
 assigned comparison before it fails for any. Each comparison measures its
 immutable control and candidate on the same machine.
 
+`PGSO_BUILD_WORKERS` limits concurrent build commands. The default is 1.
+With 2, the seed can build the control and bitcode together. The candidate
+can prepare benchmark pairs together, but it still merges profile supplements
+in plan order. This setting does not change the number of corpus shards.
+
 `SHARD_COUNTS` in `distributed.py` sets the job count of each phase for each
 build target, and `plan --target` reads it. macOS runners are few and each
 job waits for one, so macOS uses 5 training and 7 behavior jobs. Linux

@@ -1135,5 +1135,211 @@ class ErrorTextTests(unittest.TestCase):
         self.assertEqual("", stdout.getvalue())
 
 
+class BuildWorkerConcurrencyTests(unittest.TestCase):
+    def test_parse_build_workers_defaults_to_sequential_and_rejects_invalid_values(self) -> None:
+        self.assertEqual("PGSO_BUILD_WORKERS", runner.BUILD_WORKERS_ENV)
+        self.assertEqual(1, runner.DEFAULT_BUILD_WORKERS)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(1, runner.build_workers())
+        for raw, expected in (("1", 1), ("2", 2), ("4", 4)):
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, runner.parse_build_workers(raw))
+                with mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": raw}):
+                    self.assertEqual(expected, runner.build_workers())
+        for invalid in ("", "0", "-1", "abc", " 2", "2 ", "2.0", "true", "2\n", "9" * 5000):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(PgsoError, "PGSO_BUILD_WORKERS"):
+                runner.parse_build_workers(invalid)
+
+    def test_run_build_steps_concurrent_bounded_and_preserves_order(self) -> None:
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        order: list[int] = []
+        two_started = threading.Barrier(2, timeout=5)
+        second_finished = threading.Event()
+
+        def step(index: int) -> int:
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if index < 2:
+                    two_started.wait()
+                if index == 0:
+                    self.assertTrue(second_finished.wait(5))
+                with lock:
+                    order.append(index)
+                if index == 1:
+                    second_finished.set()
+                return index
+            finally:
+                with lock:
+                    active -= 1
+
+        def sequential(index: int) -> int:
+            self.assertEqual(threading.current_thread(), threading.main_thread())
+            return index
+
+        for workers, action in ((1, sequential), (2, step)):
+            steps = [lambda i=i, action=action: action(i) for i in range(4)]
+            self.assertEqual([0, 1, 2, 3], runner.run_build_steps(steps, workers=workers))
+        self.assertLess(order.index(1), order.index(0))
+        self.assertEqual(2, peak)
+
+    def test_cancellation_cannot_hide_the_failure_that_started_it(self) -> None:
+        started = threading.Event()
+
+        def first() -> None:
+            event = runner._worker_cancel_event()
+            started.set()
+            self.assertTrue(event.wait(5))
+            raise runner.PipelineCancelled("sibling stopped")
+
+        def second() -> None:
+            self.assertTrue(started.wait(5))
+            raise PgsoError("link failed")
+
+        # Both completions can be ready when the coordinator wakes up.
+        with self.assertRaisesRegex(PgsoError, "link failed"):
+            runner.run_build_steps([first, second], workers=2)
+
+    def test_run_build_steps_cancels_only_owned_workers_on_sibling_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp)
+            owned_fifo = root / "owned.pid"
+            unowned_fifo = root / "unowned.pid"
+            release_unowned = root / "release-unowned"
+            os.mkfifo(owned_fifo)
+            os.mkfifo(str(owned_fifo) + ".stop")
+            os.mkfifo(unowned_fifo)
+            os.mkfifo(release_unowned)
+
+            unowned_errors: list[BaseException] = []
+            unowned_fd = os.open(unowned_fifo, os.O_RDWR | os.O_NONBLOCK)
+            owned_fd = os.open(owned_fifo, os.O_RDWR | os.O_NONBLOCK)
+            release_fd = os.open(release_unowned, os.O_RDWR | os.O_NONBLOCK)
+            self.addCleanup(os.close, release_fd)
+            self.addCleanup(os.close, unowned_fd)
+            self.addCleanup(os.close, owned_fd)
+
+            def run_unowned() -> None:
+                try:
+                    run_checked(
+                        [
+                            "sh",
+                            "-c",
+                            'echo $$ > "$1"; read -r _ < "$2"',
+                            "sh",
+                            str(unowned_fifo),
+                            str(release_unowned),
+                        ],
+                        cwd=root,
+                        env=os.environ.copy(),
+                        timeout_s=30,
+                        log_path=root / "unowned.json",
+                    )
+                except BaseException as error:
+                    unowned_errors.append(error)
+
+            unowned_thread = threading.Thread(target=run_unowned, daemon=True)
+            unowned_thread.start()
+            ready, _, _ = select.select([unowned_fd], [], [], 10)
+            self.assertTrue(ready, "unowned child never started")
+            unowned_pid = int(os.read(unowned_fd, 64).split()[0])
+
+            queued_ran = False
+
+            def step_slow_owned() -> str:
+                run_checked(
+                    ["sh", "-c", 'echo $$ > "$1"; read -r _ < "$1.stop"', "sh", str(owned_fifo)],
+                    cwd=root,
+                    env=os.environ.copy(),
+                    timeout_s=30,
+                    log_path=root / "owned.json",
+                )
+                return "unreachable"
+
+            def step_failing() -> str:
+                ready_owned, _, _ = select.select([owned_fd], [], [], 10)
+                self.assertTrue(ready_owned, "owned child never started")
+                os.read(owned_fd, 64)
+                raise PgsoError("sibling build failed")
+
+            def step_queued() -> str:
+                nonlocal queued_ran
+                queued_ran = True
+                return "queued"
+
+            started = time.monotonic()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(PgsoError, "sibling build failed"):
+                    runner.run_build_steps([step_slow_owned, step_failing, step_queued], workers=2)
+            elapsed = time.monotonic() - started
+
+            self.assertLess(elapsed, 5.0)
+            self.assertFalse(queued_ran)
+            self.assertEqual("cancelled", json.loads((root / "owned.json").read_text())["status"])
+            # Unowned child outside run_build_steps was NOT cancelled.
+            self.assertEqual([], unowned_errors)
+            os.kill(unowned_pid, 0)
+            os.write(release_fd, b"go\n")
+            unowned_thread.join(timeout=10)
+            self.assertFalse(unowned_thread.is_alive())
+            self.assertEqual("passed", json.loads((root / "unowned.json").read_text())["status"])
+
+    def test_run_build_steps_cancellation_guard_stops_all_owned_workers_on_sigterm(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp)
+            fifo_a = root / "a.pid"
+            fifo_b = root / "b.pid"
+            os.mkfifo(fifo_a)
+            os.mkfifo(fifo_b)
+            os.mkfifo(str(fifo_a) + ".stop")
+            os.mkfifo(str(fifo_b) + ".stop")
+            fd_a = os.open(fifo_a, os.O_RDWR | os.O_NONBLOCK)
+            fd_b = os.open(fifo_b, os.O_RDWR | os.O_NONBLOCK)
+            self.addCleanup(os.close, fd_a)
+            self.addCleanup(os.close, fd_b)
+            queued_ran = False
+
+            def make_worker(fifo: pathlib.Path, log_name: str):
+                def worker() -> None:
+                    run_checked(
+                        ["sh", "-c", 'echo $$ > "$1"; read -r _ < "$1.stop"', "sh", str(fifo)],
+                        cwd=root,
+                        env=os.environ.copy(),
+                        timeout_s=30,
+                        log_path=root / log_name,
+                    )
+
+                return worker
+
+            def queued_step() -> None:
+                nonlocal queued_ran
+                queued_ran = True
+
+            def trigger_sigterm() -> None:
+                for fd in (fd_a, fd_b):
+                    ready, _, _ = select.select([fd], [], [], 10)
+                    if ready:
+                        os.read(fd, 64)
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
+
+            killer = threading.Thread(target=trigger_sigterm, daemon=True)
+            self.addCleanup(killer.join, 5)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(runner.PipelineCancelled, "SIGTERM"), cancellation_guard():
+                    killer.start()
+                    runner.run_build_steps(
+                        [make_worker(fifo_a, "a.json"), make_worker(fifo_b, "b.json"), queued_step],
+                        workers=2,
+                    )
+            killer.join(timeout=5)
+            self.assertFalse(queued_ran)
+            self.assertEqual("cancelled", json.loads((root / "a.json").read_text())["status"])
+            self.assertEqual("cancelled", json.loads((root / "b.json").read_text())["status"])
+
+
 if __name__ == "__main__":
     unittest.main()
