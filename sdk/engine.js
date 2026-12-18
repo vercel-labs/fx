@@ -63,6 +63,9 @@ const promptFrameEnvelopeBytes = 128;
 const maxSteeringMessageBytes = 64 * 1024;
 const maxSteeringMessages = 64;
 const maxSteeringQueueBytes = 1024 * 1024;
+// The most steer ids a turn takes, as the native core's
+// `max_turn_input_ids` (`src/acp/libfx_steering.zig`).
+const maxSteersPerTurn = 1024;
 // tool_start events carry a bounded preview of the tool input; larger inputs
 // are marked truncated instead of dropped or sent whole.
 const maxToolStartInputBytes = 64 * 1024;
@@ -1347,6 +1350,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // ended, so a retried prompt continues or skips its turn.
   let openTurnId = null;
   let lastTurnId = null;
+  // The ids the open turn's steers took, which its resume keeps.
+  let openTurnSteerIds = [];
   // The calls the open turn left running: `{ id, name, arguments }`, and
   // what the resume tells the model about each one it does not run again.
   let ambiguousCalls = [];
@@ -2014,6 +2019,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       compareCheckpointMeta(opened?.checkpointMeta);
       resumable = opened?.resumable === true;
       openTurnId = resumable && validTurnId(opened?.openTurnId) ? opened.openTurnId : null;
+      openTurnSteerIds = resumable && Array.isArray(opened?.openTurnSteerIds) ? opened.openTurnSteerIds.filter((id) => typeof id === "string") : [];
       lastTurnId = validTurnId(opened?.lastTurnId) ? opened.lastTurnId : null;
       ambiguousCalls = resumable && Array.isArray(opened?.runningCalls)
         ? opened.runningCalls.filter((call) => typeof call?.id === "string" && typeof call.name === "string")
@@ -2599,7 +2605,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       return turn;
     }
     activeTurn = turn;
-    runtime.openSteering?.();
+    const seededSteerIds = resuming ? openTurnSteerIds : [];
+    runtime.openSteering?.(seededSteerIds);
     const abort = () => turn.cancel();
     signal?.addEventListener("abort", abort, { once: true });
     const imagePrepCancelled = asyncImages ? new Promise((resolve, reject) => {
@@ -2669,6 +2676,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           // a later agent continues it from the journal.
           resumable = true;
           openTurnId = turn.id;
+          openTurnSteerIds = [...new Set([...seededSteerIds, ...steers.keys()])];
           ambiguousCalls = [];
         } else {
           noteTurnEnded();
@@ -2743,6 +2751,7 @@ export {
   maxSteeringMessageBytes,
   maxSteeringMessages,
   maxSteeringQueueBytes,
+  maxSteersPerTurn,
   strictDecoder,
   utf8Prefix,
 };

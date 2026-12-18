@@ -4560,6 +4560,9 @@ fn acceptHostSteering(ctx: *AcpContext, taken: []const js_host_steering.Taken) !
     if (!session.sink.keeps(.input_placement)) return;
     for (taken) |entry| {
         const id = entry.id orelse continue;
+        // The host's queue refuses an id the turn took (`openSteering`); one
+        // it let through fails the turn here, before the journal could hold
+        // the id twice (`error.RepeatedInputId`).
         _ = try session.sink.inputAccepted(entry.text, id, .steer);
         try session.sink.inputsPlaced(&.{id});
     }

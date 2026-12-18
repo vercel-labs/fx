@@ -15,6 +15,13 @@ pub const max_messages: usize = 64;
 pub const max_queued_bytes: usize = 1024 * 1024;
 
 const max_input_id_bytes: usize = 128;
+/// The most input ids one turn takes (`Runtime.turn_input_ids`), so the list
+/// stays within 128 KiB (`max_input_id_bytes` each, R3.7). A turn takes at
+/// most `max_messages` steers at a time; 1024 is sixteen full queues, more
+/// than a turn a person steers ever sends. The web host and the journal keep
+/// the same limit (`sdk/engine.js` `maxSteersPerTurn`,
+/// `src/core/session/libfx_journal.zig` `max_turn_steer_ids`).
+const max_turn_input_ids: usize = 1024;
 
 pub const EnqueueError = Allocator.Error || error{
     EmptySteeringMessage,
@@ -23,8 +30,9 @@ pub const EnqueueError = Allocator.Error || error{
     SteeringNotActive,
 };
 
-/// A libfx input id that is malformed or that the turn already queued.
-const InputError = EnqueueError || error{InvalidInputId};
+/// A libfx input id that is malformed or that the turn already queued, or
+/// one past the `max_turn_input_ids` the turn takes.
+const InputError = EnqueueError || error{ InvalidInputId, TurnInputsFull };
 
 const Entry = struct {
     text: []u8,
@@ -443,8 +451,9 @@ pub const Runtime = struct {
         v2_input_id: ?u64,
     ) EnqueueError!void {
         return self.enqueueEntry(alloc, text, request_id, null, v2_input_id) catch |err| switch (err) {
-            // Only an input id can be invalid, and none is given here.
-            error.InvalidInputId => unreachable,
+            // Only an input id can be invalid or past the turn's limit, and
+            // none is given here.
+            error.InvalidInputId, error.TurnInputsFull => unreachable,
             else => |other| other,
         };
     }
@@ -470,6 +479,7 @@ pub const Runtime = struct {
         }
         if (input_id) |id| {
             for (self.turn_input_ids.items) |used| if (std.mem.eql(u8, used, id)) return error.InvalidInputId;
+            if (self.turn_input_ids.items.len >= max_turn_input_ids) return error.TurnInputsFull;
             try self.turn_input_ids.ensureUnusedCapacity(alloc, 1);
         }
         try self.messages.ensureUnusedCapacity(alloc, 1);
@@ -982,6 +992,26 @@ test "libfx steering withdraws a queued input until the turn takes it" {
     try std.testing.expectEqualStrings("in_3", drained.input_ids[1].?);
     // Taken for a model request: too late to withdraw.
     try std.testing.expect(!runtime.withdraw(alloc, "in_1"));
+}
+
+test "libfx steering takes at most max_turn_input_ids input ids in a turn, and the next turn takes ids again" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.open(alloc);
+
+    var id_buf: [32]u8 = undefined;
+    for (0..max_turn_input_ids) |index| {
+        const id = try std.mem.print(&id_buf, "in_{d}", .{index});
+        try runtime.enqueueInput(alloc, "text", id);
+        try std.testing.expect(runtime.withdraw(alloc, id));
+    }
+    try std.testing.expectError(error.TurnInputsFull, runtime.enqueueInput(alloc, "one more", "in_more"));
+    try std.testing.expectEqual(@as(usize, 0), runtime.messages.items.len);
+
+    runtime.open(alloc);
+    try runtime.enqueueInput(alloc, "next turn", "in_0");
+    try runtime.enqueueInput(alloc, "next turn", "in_more");
 }
 
 test "libfx steering refuses an input id the turn used, taken or withdrawn, until the next turn" {
