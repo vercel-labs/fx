@@ -140,7 +140,7 @@ function gatewayEnv(
   };
 }
 
-test("short response style keeps earlier prompts stable without changing saved text", async () => {
+test("[dev-experiment:respond_style_short] short response style keeps earlier prompts stable without changing saved text", async () => {
   const { home, workspace } = createRoot();
   mkdirSync(join(home, ".fx"));
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
@@ -2339,7 +2339,7 @@ describe("fx ask presentation", () => {
       expect(lines).toContain("GET /v1/pg Describe can execute");
       expect(lines).toContain("crates/pg-gateway/src/http/pg.rs:290");
       expect(lines.filter((line) => /^─{20,}$/.test(line))).toHaveLength(1);
-      expect(Math.max(...scrollback.split("\n").map((line) => line.trimEnd().length))).toBeLessThanOrEqual(44);
+      expect(Math.max(...scrollback.split("\n").map((line) => Bun.stringWidth(line.trimEnd())))).toBeLessThanOrEqual(44);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
@@ -3028,14 +3028,14 @@ describe("fx ask presentation", () => {
   const shellTags = Array.from({ length: shellRows }, (_, n) => `SHELL${n}_ROW`);
   const rowTags = (part: string, count: number) => Array.from({ length: count }, (_, n) => `${part}${n}_ROW `);
 
-  test.skipIf(!tmuxAvailable())(
-    "a narrower window while a line is open keeps every row once and draws the open line once at the new width",
+  for (const cols of [60, 40, 25]) test.skipIf(!tmuxAvailable())(
+    `a narrower window while a line is open keeps every row once and draws the open line once at ${cols} columns`,
     async () => {
       const held = heldFakeGatewayFinalText();
       const { session, stderrPath } = await startResizeAsk(100, 20, [() => held.response]);
       held.send(`${resizeRows("A", 25)}OPEN_LINE_START ${"word ".repeat(8)}`);
       await session.waitForText("OPEN_LINE_START", TIMEOUT);
-      await session.resizeWindow(60, 16);
+      await session.resizeWindow(cols, 16);
       held.release(`${"more ".repeat(8)}OPEN_LINE_END\n\n${resizeRows("B", 25)}`);
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
       const scrollback = await session.captureFullScrollback();
@@ -4554,9 +4554,9 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     };
   }
 
-  /// Like `NONBLOCKING_TTY`, for stdout only: it opens the terminal again, so
-  /// stdin, which an outside prompt reads, keeps reads that wait.
-  const NONBLOCKING_OWN_STDOUT = "use Fcntl; open(STDOUT, '>', '/dev/tty') or die; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
+  // Reopen the pane's device so stdin stays blocking. On macOS poll reports
+  // POLLNVAL for /dev/tty even when the pane is still open.
+  const NONBLOCKING_OWN_STDOUT = `use POSIX qw(ttyname); my $tty = ttyname(fileno(STDOUT)) or die; open(STDOUT, '>', $tty) or die; ${NONBLOCKING_TTY}`;
 
   /// After fx ask exits, reads what waits in the terminal's input, as the
   /// shell's next read would get it, and shows it as hex between

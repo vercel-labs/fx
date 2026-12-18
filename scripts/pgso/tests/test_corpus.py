@@ -83,13 +83,9 @@ VERIFICATION_E2E_TESTS = (
     "sessions.test.ts",
     "review-model-override.test.ts",
     "configured-providers.test.ts",
-    "mods.test.ts",
     "oauth-keychain-migration.test.ts",
     "mcp-verbs.test.ts",
     "mcp-subagent-bridge.test.ts",
-    "hooks-cli.test.ts",
-    "hooks-ask.test.ts",
-    "tui-hooks.test.ts",
     "tui-auth-source-selection.test.ts",
     "tui-compaction-activity.test.ts",
     "tui-transcript-window.test.ts",
@@ -105,13 +101,11 @@ VERIFICATION_E2E_TESTS = (
     "poisoned-repository.test.ts",
     "tui-file-picker.test.ts",
     "tui-host-instances.test.ts",
-    "tui-intercom.test.ts",
     "tui-input-line-delete.test.ts",
     "tui-input-navigation.test.ts",
     "tui-host-switch.test.ts",
     "tui-mcp-deny-rules.test.ts",
     "tui-mcp-http-many-servers.test.ts",
-    "tui-monitor.test.ts",
     "tui-render-replay.test.ts",
     "tui-resume.test.ts",
     "tui-resume-open.test.ts",
@@ -130,8 +124,6 @@ VERIFICATION_E2E_TESTS = (
     "doctor.test.ts",
     "theme-cli.test.ts",
     "tui-custom-connection-errors.test.ts",
-    "sandbox-provider.test.ts",
-    "runner.test.ts",
     "mcp-shared.test.ts",
     "google-provider.test.ts",
     "google-sign-in.test.ts",
@@ -149,17 +141,25 @@ EXCLUDED_E2E_TESTS = (
     "ci-shards.test.ts",
     "context-limits-live.test.ts",
     "file-wait-helpers.test.ts",
+    "hooks-ask.test.ts",
+    "hooks-cli.test.ts",
+    "mods.test.ts",
     "notifications.test.ts",
     "preloaded-libraries.test.ts",
     "process-alive.test.ts",
     "pty-hangup.test.ts",
     "real-path-corpus.test.ts",
+    "runner.test.ts",
+    "sandbox-provider.test.ts",
     "tmux-helpers.test.ts",
     "trace-report.test.ts",
     "tui-agent.test.ts",
     "tui-command-permissions.test.ts",
     "tui-direct-write-audit.test.ts",
+    "tui-hooks.test.ts",
+    "tui-intercom.test.ts",
     "tui-keybindings.test.ts",
+    "tui-monitor.test.ts",
     "tui-performance.test.ts",
     "tui-render-lab.test.ts",
     "tui-render-live-stress.test.ts",
@@ -343,6 +343,33 @@ class PgsoCorpusTests(unittest.TestCase):
 
         with self.assertRaisesRegex(PgsoError, "test command mismatch"):
             load_corpus(self.write_manifest(payload), repo_root=self.root)
+
+    def test_e2e_scenario_applies_global_dev_experiment_filter_and_direct_does_not(self) -> None:
+        test_file = "mixed.test.ts"
+        (self.root / "tests" / "e2e" / test_file).write_text("test")
+        payload = self.manifest()
+        scenarios = payload["scenarios"]
+        assert isinstance(scenarios, list)
+        scenarios.append(self.e2e_scenario(test_file))
+
+        corpus = load_corpus(self.write_manifest(payload), repo_root=self.root)
+
+        self.assertEqual(
+            (str(self.root / "fx"), "help"),
+            corpus_module._scenario_argv(corpus.scenarios[0], self.root / "fx", "bun"),
+        )
+        self.assertEqual(
+            (
+                "bun",
+                "test",
+                "--max-concurrency",
+                "1",
+                "-t",
+                corpus_module.DEV_EXPERIMENT_TEST_FILTER,
+                "./mixed.test.ts",
+            ),
+            corpus_module._scenario_argv(corpus.scenarios[-1], self.root / "fx", "bun"),
+        )
 
     def test_load_rejects_an_empty_command_or_nonpositive_timeout(self) -> None:
         # JSON's NaN and Infinity are refused too.

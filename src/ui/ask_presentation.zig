@@ -42,14 +42,11 @@ const cancel_sequence: u8 = 0x18;
 /// model works or thinks, as the TUI says it (R1.4).
 const ActivityRow = enum { hidden, working, thinking };
 
-/// Where the hidden cursor rests between frames. A resize moves the rows the
-/// terminal holds, and only these two places keep their meaning when it
-/// moves them to a new width, so a resize finds the split from the cursor
-/// (`Runtime.splitAtNewSize`).
+/// Where a resize finds the split relative to the hidden cursor (`Runtime.splitAtNewSize`).
 const CursorRest = enum {
     /// No frame went out in this live area yet.
     nothing_drawn,
-    /// At the start of the first row that can still change.
+    /// On the first row that can still change, after its text for a single open row.
     first_unfinished_row,
     /// Just after the last cell of the last row, which is finished. A
     /// terminal that moves that row to a narrower width can put the cursor
@@ -1457,9 +1454,15 @@ pub const Runtime = struct {
     /// last frame (`tests/e2e/ask-presentation.test.ts` "a resize while the
     /// stopped terminal owes a cut frame keeps every row once and in order").
     fn splitAtNewSize(self: *Runtime, layout: types.Layout) !void {
+        var buf: ["\x1b[0m\r\x1b[65535A\x1b[0J".len]u8 = undefined;
         const erase: []const u8 = switch (self.split.rest) {
             .nothing_drawn => "",
-            .first_unfinished_row => "\x1b[0m\r\x1b[0J",
+            .first_unfinished_row => blk: {
+                // A narrower window can wrap the cells before the cursor onto earlier rows.
+                const wrapped = (self.shell.shadow_vt.?.cursor_col - 1) / layout.cols;
+                if (wrapped == 0) break :blk "\x1b[0m\r\x1b[0J";
+                break :blk try std.mem.print(&buf, "\x1b[0m\r\x1b[{d}A\x1b[0J", .{wrapped});
+            },
             .last_finished_row => "\x1b[0m\r\n\x1b[0J",
         };
         try self.writeTerminalBytes(erase);
@@ -1515,7 +1518,9 @@ pub const Runtime = struct {
             const visual = paint.sourceVisualRows();
             const open_rows: u16 = if (visual.len > 0) @max(visual[visual.len - 1], 1) else 1;
             return .{
-                .at = .{ .row = @max(end.row +| 1 -| open_rows, top), .col = 1 },
+                // A full terminal can refuse the cursor move at Ctrl+Z. Leave the
+                // shell after the text when the end is already on the split row.
+                .at = if (open_rows == 1) end else .{ .row = @max(end.row +| 1 -| open_rows, top), .col = 1 },
                 .split = .{ .rest = .first_unfinished_row, .kept = kept },
                 .end = end,
             };
@@ -2610,6 +2615,32 @@ fn expectZeroByteFramesReadAsFree(count: usize, zero_pushes: usize) !void {
     }
     try std.testing.expectEqual(want.items.len, got.items.len);
     for (want.items, got.items) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
+test "fx ask resumes below the visible reply when a full terminal refuses the next frame" {
+    const text_utils = @import("../core/shared/text_utils.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]u16{ 32, 80, 120 }) |cols| {
+        var output = try tmp.dir.createFile(std.testing.io, "resume.log", .{ .read = true });
+        defer output.close(io_mod.getIo());
+        var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, askTestLayout(30, cols), .{ .row = 1, .col = 1 }, true);
+        defer runtime.deinit();
+        keepRoomTasksOff(&runtime);
+        try runtime.pushText(text_utils.repeat("earlier\n", 35) ++ "shown 界e\u{301}");
+        try std.testing.expectEqual(@as(usize, 1), try askGridRowsContaining(&runtime, "shown"));
+
+        var tty = transcript_io.TestTty{ .file = output, .budget = 0 };
+        runtime.shell.test_tty = &tty;
+        try runtime.pushText("\nnext row\n");
+        try std.testing.expectEqual(@as(usize, 0), try askGridRowsContaining(&runtime, "next row"));
+        tty.budget = std.math.maxInt(usize);
+        runtime.restartAfterResume();
+        try runtime.finish();
+        try std.testing.expectEqual(@as(usize, 1), try askGridRowsContaining(&runtime, "next row"));
+        try std.testing.expectEqual(@as(usize, 0), try askGridRowsContaining(&runtime, "shown"));
+    }
 }
 
 test "a row after a frame the terminal took no byte of lands in a free row and scrolls nothing" {

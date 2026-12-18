@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const mods_included = @import("../core/config/experiment_build.zig").native;
 const io_mod = @import("../core/shared/io.zig");
 const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -1152,7 +1153,7 @@ fn appendMcpConfigs(
         for (mod_configs.items) |*config| config.deinit(alloc);
         mod_configs.deinit(alloc);
     }
-    if (comptime !build_options.libfx) {
+    if (comptime mods_included) {
         mod_configs = try builtin_mcp.loadModServersForProfile(alloc, home, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
     }
     try builtin_mcp.mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &project);
@@ -1165,7 +1166,7 @@ fn appendMcpConfigs(
     configs.setNotes(alloc, notes);
     try configs.items.appendSlice(alloc, loaded.configs.items);
     loaded.configs.clearRetainingCapacity();
-    if (comptime !build_options.libfx) {
+    if (comptime mods_included) {
         if (configs.mod_pins) |*p| p.deinit(alloc);
         configs.mod_pins = loaded.mod_pins;
         loaded.mod_pins = null;

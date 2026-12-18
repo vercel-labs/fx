@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { rootSessionIds } from "./saved-sessions";
 import {
+  buildChannel,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
@@ -1590,7 +1591,7 @@ test("a process an ended terminal left in its session ends at exit after a full 
   await waitUntilGone([leftPid], Math.max(0, 1_500 - (Date.now() - exitedAt)));
 }, 150_000);
 
-test("a tty command gets its access as FX_SOCKET and FX_TOKEN beside the older names with experimental.child_cooperation on, never an outer fx's, and with it off a person's own FX_SOCKET and FX_TOKEN, never an outer fx's", async () => {
+test("a tty command gets its access as FX_SOCKET and FX_TOKEN beside the older names only on dev with experimental.child_cooperation on, never an outer fx's, and with it off a person's own FX_SOCKET and FX_TOKEN, never an outer fx's", async () => {
   // An outer fx with the experiment on gave its command the same access under
   // both pairs, and that command started this fx.
   const outer = { FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "outer-token", FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "outer-token" };
@@ -1620,7 +1621,7 @@ test("a tty command gets its access as FX_SOCKET and FX_TOKEN beside the older n
     const values = output.match(/NAMES=(\/[^|]*|unset)\|([^|]*)\|([^|]*)\|([^|]*)\|/)?.slice(1);
     expect({ name, found: values !== undefined }).toEqual({ name, found: true });
     const [socket, token, olderSocket, olderToken] = values!;
-    if (on) {
+    if (on && buildChannel === "dev") {
       expect(olderSocket).toStartWith("/");
       expect(olderSocket).not.toBe("/tmp/fx-mcp-outer/s");
       expect(olderToken).toMatch(/^[0-9a-f]{64}$/);
@@ -1636,7 +1637,7 @@ test("a tty command gets its access as FX_SOCKET and FX_TOKEN beside the older n
   }
 }, TIMEOUT * 3);
 
-test("FX_SESSION_ID is exported in interactive terminals and cleared for unsaved runs, and the outer chat stays in FX_PARENT_SESSION_ID", async () => {
+test("[dev-experiment:child_cooperation] FX_SESSION_ID is exported in interactive terminals and cleared for unsaved runs, and the outer chat stays in FX_PARENT_SESSION_ID", async () => {
   const fixture = createFixture("fx-session-id-tty-");
   enableChildCooperation(fixture.home);
   const ttyGateway = startFakeGateway([
@@ -1710,7 +1711,7 @@ function writeStatusScript(workspace: string): void {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "a command's fx session status shows dim after its running row's own line, a newer one takes its place, and the row's end takes it away",
+  "[dev-experiment:child_cooperation] a command's fx session status shows dim after its running row's own line, a newer one takes its place, and the row's end takes it away",
   async () => {
     const fixture = createFixture("fx-shell-status-row-");
     enableChildCooperation(fixture.home);
@@ -1756,7 +1757,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "fx ask in a terminal shows a command's fx session status after its running row, as the TUI does, and the row's end takes it away",
+  "[dev-experiment:child_cooperation] fx ask in a terminal shows a command's fx session status after its running row, as the TUI does, and the row's end takes it away",
   async () => {
     const fixture = createFixture("fx-shell-status-ask-");
     enableChildCooperation(fixture.home);
@@ -1803,7 +1804,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a subagent's command's fx session status shows on that command's own row on the subagent's screen, and goes when the command ends",
+  "[dev-experiment:child_cooperation] a subagent's command's fx session status shows on that command's own row on the subagent's screen, and goes when the command ends",
   async () => {
     const fixture = createFixture("fx-shell-status-child-");
     enableChildCooperation(fixture.home);

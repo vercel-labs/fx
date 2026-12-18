@@ -2987,7 +2987,7 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("input", "ctrl_c_exit_hint_armed", .{});
 
             if (interrupt_rt.hasActiveOperation(app, agent)) {
-                try interrupt_rt.cancelActiveOperation(app, agent);
+                try interrupt_rt.cancelActiveOperation(app, agent, .{ .key = .ctrl_c });
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -3697,7 +3697,7 @@ pub fn Runtime(comptime App: type) type {
         /// Whether `/monitor` is on `.detail`, where unhandled typing is
         /// consumed rather than written to the composer.
         fn monitorMenuBlocksTyping(app: *App, agent: *AppAgent) bool {
-            if (comptime !@hasField(App, "monitor_menu")) return false;
+            if (comptime !monitor_mod.supported or !@hasField(App, "monitor_menu")) return false;
             if (composer_menus.keyMenu(app, agent) != .monitors) return false;
             return app.monitor_menu.screen == .detail;
         }
@@ -4959,8 +4959,7 @@ pub fn Runtime(comptime App: type) type {
                 .usage => try cycleUsageMenuPeriod(app, delta),
                 .skills => cycleSkillsMenuSource(app, delta),
                 .sessions => try toggleSessionPickerScopeIfActive(app, agent),
-                .effort, .mcp => return .ignored,
-                .monitors => return if (app_monitor_runtime.Runtime(App).cycleMenuTab(app, delta)) .changed else .ignored,
+                .effort, .mcp, .monitors => return .ignored,
             };
             return if (changed) .changed else .passed;
         }
@@ -5245,7 +5244,7 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime @hasField(App, "auth")) {
                         if (app.auth.pickerView().active) app.auth.closePicker(app.alloc);
                     }
-                    try interrupt_rt.cancelActiveOperation(app, agent);
+                    try interrupt_rt.cancelActiveOperation(app, agent, .{ .key = .esc });
                     _ = disarmEscapeClear(app);
                     _ = disarmEscapeInterrupt(app, "recovery_need_user");
                     app.shell.render_requests.request(.footer);
@@ -5253,13 +5252,17 @@ pub fn Runtime(comptime App: type) type {
                 }
                 // Interrupting active work requires a confirming second Esc
                 // within the gesture window. The first press only arms.
+                const first_esc_ms = app.input_runtime.gestures.escapeInterruptArmedAt();
                 const transition = gesture_state.pressEscapeInterrupt(
                     app.input_runtime.gestures,
                     now,
                 );
                 app.input_runtime.gestures = transition.next;
                 if (transition.result == .activated) {
-                    try interrupt_rt.cancelActiveOperation(app, agent);
+                    try interrupt_rt.cancelActiveOperation(app, agent, .{
+                        .key = .esc_esc,
+                        .esc_gap_ms = if (first_esc_ms) |first| std.math.cast(u32, now - first) else null,
+                    });
                 } else {
                     debug_trace.logf(
                         "input",

@@ -733,6 +733,15 @@ pub const FailureKind = enum {
             else => if (types.isRetryableServerStatus(@backingInt(status))) .server_error else .provider_error,
         };
     }
+
+    /// Whether the same request can succeed later: a rate limit or a failure
+    /// on the provider's side. Every other kind fails the same way again.
+    pub fn resendable(self: FailureKind) bool {
+        return switch (self) {
+            .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => true,
+            .invalid_request, .unauthorized, .forbidden, .request_too_large, .quota_exhausted, .provider_error => false,
+        };
+    }
 };
 
 pub const FailureDiagnostics = struct {

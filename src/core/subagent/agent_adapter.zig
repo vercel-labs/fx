@@ -1000,18 +1000,14 @@ fn optionalCredentialFieldEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left.?, right.?);
 }
 
-fn finalizeTurn(
-    raw: *anyopaque,
-    turn_id: u64,
-    outcome: types.TurnPresentationOutcome,
-    disposition: ?types.ProviderCompletionDisposition,
-) !void {
+fn finalizeTurn(raw: *anyopaque, finished: types.TurnFinished) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn_outcome = outcome;
-    // The parent hears why, such as a reply cut off at the output limit, in
-    // place of `agent_turn_failed`; a failure set earlier stays first.
+    context.turn_outcome = finished.outcome;
+    // The parent hears why, such as the provider's refusal or a reply cut off
+    // at the output limit, in place of `agent_turn_failed`; a failure set
+    // earlier stays first.
     if (context.turn.failureDiagnostic() == null) {
-        if (types.turnFailureFor(.{ .turn_id = turn_id, .outcome = outcome, .disposition = disposition })) |failure| {
+        if (types.turnFailureFor(finished)) |failure| {
             context.turn.failure_diagnostic = failure;
         }
     }

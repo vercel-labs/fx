@@ -5678,10 +5678,12 @@ describe("terminal status signals on a direct PTY", () => {
   );
 
   test(
-    "an open question box, its footer, and its status report come back after Ctrl+L and a same-size SIGWINCH",
+    "an open question box and its footer come back after Ctrl+L and a same-size SIGWINCH, and the status record stays as the terminal holds it",
     async () => {
       // A terminal attached again, as by dtach, starts blank and asks fx to
-      // draw again with Ctrl+L or a SIGWINCH at the size fx already had.
+      // draw again with Ctrl+L or a SIGWINCH at the size fx already had. A
+      // paint changes no state, so it writes no status report: a terminal
+      // stamps each report it gets, and Rex sorts sessions by that time.
       const root = createIsolatedRoot("ask");
       const gateway = startFakeGateway([
         outerToolCalls([{ id: "redraw_question", name: "ask_user_question", input: JSON.parse(VALID_QUESTION_ARGUMENTS) }]),
@@ -5704,11 +5706,12 @@ describe("terminal status signals on a direct PTY", () => {
         }),
       });
       const blocked = "\x1b]7501;state=blocked:kind=question:app=fx:msg=";
+      const statusReport = "\x1b]7501;";
       const footerHint = "enter answer";
       const paintedAgain = async (from: number) =>
         await pty.waitForOutput((out) => {
           const after = out.slice(from);
-          return after.includes(QUESTION_PROMPT) && after.includes(footerHint) && after.includes(blocked);
+          return after.includes(QUESTION_PROMPT) && after.includes(footerHint);
         }, TIMEOUT / 6);
       try {
         expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
@@ -5722,11 +5725,13 @@ describe("terminal status signals on a direct PTY", () => {
         pty.write("\x0c");
         expect(await paintedAgain(beforeCtrlL)).toBe(true);
         expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+        expect(pty.output().slice(beforeCtrlL)).not.toContain(statusReport);
 
         const beforeWinch = pty.output().length;
         process.kill(pty.pid, "SIGWINCH");
         expect(await paintedAgain(beforeWinch)).toBe(true);
         expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+        expect(pty.output().slice(beforeWinch)).not.toContain(statusReport);
 
         // The question is still open and still answers.
         pty.write("2");
@@ -5736,16 +5741,15 @@ describe("terminal status signals on a direct PTY", () => {
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.requests[1]!.body).toContain("Run tests");
 
-        // A redraw after the turn ended reports the result the user saw as
-        // idle, so a host that notifies on `done` does not notify again.
-        const idle = "\x1b]7501;state=idle:app=fx\x1b\\";
-        const done = "\x1b]7501;state=done:app=fx\x1b\\";
+        // A redraw after the turn ended writes no report either, so a host
+        // neither notifies again nor shows the session as active.
         for (const redraw of [() => pty.write("\x0c"), () => process.kill(pty.pid, "SIGWINCH")]) {
           expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
           const before = pty.output().length;
           redraw();
-          expect(await pty.waitForOutput((out) => out.slice(before).includes(idle), TIMEOUT / 6)).toBe(true);
-          expect(pty.output().slice(before)).not.toContain(done);
+          expect(await pty.waitForOutput((out) => out.length > before, TIMEOUT / 6)).toBe(true);
+          expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+          expect(pty.output().slice(before)).not.toContain(statusReport);
         }
         pty.write("/quit\r");
         expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });

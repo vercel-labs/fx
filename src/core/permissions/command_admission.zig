@@ -123,6 +123,9 @@ pub const ShellAuthorizationSource = enum {
     js_host,
     /// A user's PreToolUse hook approved the call.
     hook,
+    /// A saved monitor restarts on reopen or Resume. The approval its start
+    /// got covers the monitor until it ends (R4.2).
+    monitor_start,
 };
 
 pub const CommandExecutionAuthority = union(enum) {

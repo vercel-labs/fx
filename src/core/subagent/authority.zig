@@ -1,5 +1,6 @@
 const std = @import("std");
 const experiments = @import("../config/experiments.zig");
+const mods_included = @import("../config/experiment_build.zig").native;
 const collections = @import("../shared/collections.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
@@ -305,7 +306,9 @@ pub const ProfileCache = struct {
         switch (saved.source) {
             .builtin => {},
             .mod => {
-                if (saved.mod_name) |mod_name| {
+                if (comptime !mods_included) {
+                    prompt = if (saved.mod_name != null) "not_loaded" else "not_in_source";
+                } else if (saved.mod_name) |mod_name| {
                     const mods_dir = if (home != null and experiments.on(.mods)) try profile_paths.modsDir(arena, home.?) else null;
                     var failure: ?[]const u8 = null;
                     if (profiles.loadFromMod(arena, mods_dir, mod_name, name, &failure)) |loaded| {

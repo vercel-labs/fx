@@ -12702,6 +12702,45 @@ test "processQueuedPrompt ends an invalid request error event after one request"
     try std.testing.expect(std.mem.find(u8, hooks.system_notices.items[0], "invalid_request_error: bad input") != null);
 }
 
+test "a turn that a provider error ended reports the provider's words at its end, for a subagent's parent" {
+    const alloc = std.testing.allocator;
+    const refusal = "cyber_policy: This content was flagged for possible cybersecurity risk.";
+    // A policy refusal and an invalid request in a stream with status 200,
+    // and the same refusal as an HTTP 400, each ending the turn at once.
+    const cases = [_][]const FakeCompletion{
+        &.{.{ .finish_reason = .provider_error, .provider_failure_cause = .non_retryable, .provider_failure_detail = refusal }},
+        &.{.{ .finish_reason = .provider_error, .provider_failure_cause = .non_retryable, .provider_failure_detail = "invalid_request_error: bad input" }},
+        &.{.{ .status = .bad_request, .err_body = "{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"Invalid prompt: flagged as potentially violating our usage policy.\"}}" }},
+    };
+    const expected = [_][]const u8{ refusal, "invalid_request_error: bad input", "invalid_prompt" };
+    for (cases, expected) |completions, words| {
+        var gateway = FakeGateway.init(alloc, completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()) catch |err| switch (err) {
+            error.ModelError => {},
+            else => return err,
+        };
+        try std.testing.expectEqual(@as(?types.TurnPresentationOutcome, .failed), hooks.finalized_outcome);
+        const failure = hooks.finalized_failure orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.find(u8, failure.view(), words) != null);
+    }
+}
+
+test "a turn that answered reports no failure at its end" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+    try std.testing.expectEqual(@as(?types.ModelFailureDiagnostic, null), hooks.finalized_failure);
+}
+
 test "a provider's refusal ends the turn on its whole message, naming the model it refused" {
     const alloc = std.testing.allocator;
     // OpenAI's own refusal text, longer than a status line's diagnostic.
@@ -14657,6 +14696,77 @@ test "processQueuedPrompt marks definitive 404 model_not_found and restores step
     try std.testing.expect(logIndex(&hooks, "restore_cancelled_model_rejection_prompt:  indented rejected prompt  ") != null);
     try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:  indented rejected prompt  ") == null);
     try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+}
+
+test "processQueuedPrompt restores the step-0 prompt on a 404 cancel when the turn starts with fx's own note" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha-provider/model-alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    hooks.continue_on_need_user = config.cancel_flag;
+    var job = fixture.job();
+    job.model = @constCast("alpha-provider/model-alpha");
+    job.prompt = @constCast("prompt after a model change");
+    // fx adds a note of its own as the turn starts, as it does for a
+    // runtime context update after a model or effort change (D94).
+    job.stale_shell_handles = true;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], session_runtime.stale_shell_handles_note) != null);
+    try std.testing.expect(logIndex(&hooks, "restore_cancelled_model_rejection_prompt:prompt after a model change") != null);
+}
+
+test "processQueuedPrompt hands the prompt back when a pick's login changes identity, also after fx's own note" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "MUST_NOT_SEND_ON_TEAM_B" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    hooks.credential_refresh_tokens = &.{ "tok-team-a", "tok-team-b" };
+    hooks.credential_refresh_teams = &.{ "team_a", "team_b" };
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{"beta"};
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.prompt = @constCast("prompt on team a");
+    job.credential_source = .fx_login;
+    job.account_id = @constCast("acct_1");
+    var team_a = "team_a".*;
+    job.gateway_team = &team_a;
+    job.stale_shell_handles = true;
+
+    try std.testing.expectError(error.ModelError, runFakePrompt(&gateway, &hooks, config, job));
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:prompt on team a") != null);
 }
 
 test "processQueuedPrompt does not restore prompt on cancel for ordinary 400 non-model refusal" {

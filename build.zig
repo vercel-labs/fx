@@ -69,6 +69,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(u32, "build_number", build_number);
     build_options.addOption([]const u8, "app_version", app_version);
     build_options.addOption([]const u8, "update_channel", @tagName(update_channel));
+    build_options.addOption(bool, "include_experiments", update_channel == .dev);
     build_options.addOption(WasmSurface, "wasm_surface", .none);
     // Whether this is a libfx artifact, which leaves out what only the fx
     // binary uses, such as its E2E test controls.

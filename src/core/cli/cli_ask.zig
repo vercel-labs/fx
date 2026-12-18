@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
@@ -1110,8 +1111,10 @@ const AskContext = struct {
         self.workspace_access.deinit(self.alloc);
         self.worker.deinit(std.heap.c_allocator);
         // The subagents and the worker that could place a command have ended.
-        if (self.sandbox_policy) |loaded| loaded.destroy();
-        self.sandbox_policy = null;
+        if (comptime experiment_build.included) {
+            if (self.sandbox_policy) |loaded| loaded.destroy();
+            self.sandbox_policy = null;
+        }
         self.turn_capture.deinit();
         // `fx ask` is the whole process: retention's maintenance ends here.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
@@ -1120,7 +1123,9 @@ const AskContext = struct {
         if (self.refreshed_credential) |*credential| credential.deinit(self.alloc);
         self.capability_resolver.deinit(self.alloc);
         self.lifecycle_runtime.deinit();
-        if (self.user_hooks) |*rt| rt.deinit();
+        if (comptime experiment_build.included) {
+            if (self.user_hooks) |*rt| rt.deinit();
+        }
         self.tool_identities.deinit(self.alloc);
         if (self.v2) |v2| v2.close();
         self.v2 = null;
@@ -1482,7 +1487,7 @@ const AskContext = struct {
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
-            .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
+            .command_status = if (comptime experiment_build.included) .{ .context = @ptrCast(self), .show_fn = onCommandStatus } else null,
             .session_child_capability = self.sessionChildCapability(),
             .ephemeral_command_replay = self.managed_executions.replayStore(),
             .terminal_client = &self.terminal_client,
@@ -2511,17 +2516,19 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.mode_id = mode_id;
     ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
     ctx.context_enabled = startup.context_enabled;
-    ctx.workspace_capture = startup.workspace_capture;
-    ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
-        .enabled = startup.experimental_hooks,
-        .home = io_mod.homeDir(),
-        .workspace_root = ctx.workspace_root,
-    }) catch |err| blk: {
-        debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
-        break :blk null;
-    };
-    if (comptime !host_target.is_wasm) {
-        if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
+    if (comptime experiment_build.included) {
+        ctx.workspace_capture = startup.workspace_capture;
+        ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
+            .enabled = startup.experimental_hooks,
+            .home = io_mod.homeDir(),
+            .workspace_root = ctx.workspace_root,
+        }) catch |err| blk: {
+            debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+            break :blk null;
+        };
+        if (comptime !host_target.is_wasm) {
+            if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
+        }
     }
     ctx.session.setConversationLanguageFromUserMessage(owned_prompt);
     if (options.save_session) {
@@ -3638,14 +3645,13 @@ fn resolveModelOverride(raw_ctx: ?*anyopaque, alloc: Allocator, raw_model: []con
     return subagent_model_contract.matchCatalogModel(alloc, ids.items, raw_model);
 }
 
-fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
-    std.debug.assert(turn_id != 0);
-    _ = disposition;
+fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
+    std.debug.assert(finished.turn_id != 0);
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    if (outcome == .failed or outcome == .paused) {
+    if (finished.outcome == .failed or finished.outcome == .paused) {
         ctx.failed = true;
     }
-    if (outcome == .completed) discard_restarted_json_preview(ctx);
+    if (finished.outcome == .completed) discard_restarted_json_preview(ctx);
 }
 
 /// Takes the subagent mail that joined the running turn at a model or final
@@ -7705,7 +7711,7 @@ test "fx ask deps validate malformed registered calls" {
     defer ctx.deinit();
 
     const deps = agentRuntimeDeps(&ctx);
-    try deps.finalize_turn(deps.ctx, 8, .completed, null);
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = .completed, .disposition = null });
     try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.pending().len);
     const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
     const texts = try validate(deps.ctx, alloc, .{
@@ -8067,7 +8073,7 @@ test "fx ask finalization fails every failed turn" {
         defer ctx.deinit();
         const deps = agentRuntimeDeps(&ctx);
 
-        try deps.finalize_turn(deps.ctx, 8, case.outcome, case.disposition);
+        try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = case.outcome, .disposition = case.disposition });
 
         try std.testing.expectEqual(case.expected_failed, ctx.failed);
         try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.pending().len);
@@ -13368,7 +13374,7 @@ test "CLI keeps an unreplaced preview on failure and discards it on completion" 
         try deps.push_text(deps.ctx, .{ .assistant_source = "Retained preview." });
         try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
         try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
-        try deps.finalize_turn(deps.ctx, 1, outcome, null);
+        try deps.finalize_turn(deps.ctx, .{ .turn_id = 1, .outcome = outcome, .disposition = null });
         try std.testing.expectEqualStrings(
             if (outcome == .completed) "Completed commentary.\n\n" else "Completed commentary.\n\nRetained preview.",
             ctx.assistant_output.items,
@@ -14698,7 +14704,7 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
             try deps.push_text(deps.ctx, .assistant_started);
             try deps.push_text(deps.ctx, .{ .assistant_source = "OBSOLETE_PREVIEW " });
             try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
-            try deps.finalize_turn(deps.ctx, 1, .failed, null);
+            try deps.finalize_turn(deps.ctx, .{ .turn_id = 1, .outcome = .failed, .disposition = null });
         }
     }.f);
     defer alloc.free(kept_preview_json);

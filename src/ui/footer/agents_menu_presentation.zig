@@ -12,6 +12,7 @@
 //!   └ tester      Run the auth tests  idle            gpt-5.4-mini  tester
 
 const std = @import("std");
+const monitor_supported = @import("../../core/monitor/monitor.zig").supported;
 const display_width = @import("../../core/shared/display_width.zig");
 const picker_presentation = @import("picker_presentation.zig");
 const render_input = @import("render_input.zig");
@@ -231,7 +232,7 @@ fn composeHeadingRow(alloc: Allocator, projection: AgentsMenuProjection, width: 
         }
     }
     var buf: [48]u8 = undefined;
-    const text = if (monitor_count == 0)
+    const text = if (!monitor_supported or monitor_count == 0)
         std.mem.print(&buf, "Agents {d}", .{projection.rows.len}) catch "Agents"
     else if (agent_count == 0)
         std.mem.print(&buf, "Monitors {d}", .{monitor_count}) catch "Monitors"
@@ -358,7 +359,7 @@ const monitor_search_hint_variants = [_][]const u8{
 /// confirms it; while there is a search, it erases the search instead.
 /// Monitor rows open their detail on Enter and never offer Delete close.
 pub fn hintVariants(projection: AgentsMenuProjection) []const []const u8 {
-    if (projection.selected_monitor) {
+    if (monitor_supported and projection.selected_monitor) {
         return if (projection.search.len > 0) &monitor_search_hint_variants else &monitor_hint_variants;
     }
     if (projection.close_armed) return if (projection.selected_instance) &armed_instance_hint_variants else &armed_hint_variants;

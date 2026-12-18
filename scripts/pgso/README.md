@@ -263,9 +263,12 @@ Benchmark artifacts receive the other size passes (excluding `cold-memops`) so
 their candidates keep the production code shape. The macOS candidate link passes
 `-deduplicate` for Apple `ld` identical-code folding and `-no_compact_unwind`:
 fx builds without unwind tables, and newer Apple linkers otherwise emit about
-160 KB of compact unwind data. The Linux candidate and
-transformed unit-test links emit `-data-sections` and `--addrsig` on objects and
-link with `--icf=safe`.
+160 KB of compact unwind data. If the link map accounts for all ordered symbols
+but their addresses violate the profile order, fx links the same object once
+more with `-no_deduplicate` and checks the new map against the same order.
+`logs/candidate-layout.json` records the choice and the reason for a retry.
+The Linux candidate and transformed unit-test links emit `-data-sections`
+and `--addrsig` on objects and link with `--icf=safe`.
 
 Before arm64 code generation, `zeroext-i16` lets callers test a 16-bit return
 value without masking off the upper bits. It changes a private or internal

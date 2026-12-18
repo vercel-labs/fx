@@ -1,16 +1,19 @@
 ----------------------- MODULE MonitorRecoveryTrace -----------------------
 (***************************************************************************)
 (* Code -> Spec trace validation: replays a recorded run of the built fx   *)
-(* against MonitorRecovery.tla Design A.                                   *)
+(* against MonitorRecovery.tla (Design = "design").                        *)
 (*                                                                         *)
 (* MonitorRecoveryObserved is generated per test run by                    *)
 (* tests/tla/drivers/monitor/driver.test.ts and defines `Observed`, a      *)
 (* sequence of records:                                                    *)
-(*   [op, kind, watch, inFlight, legacyDelivered, invokedAgent]            *)
+(*   [op, kind, watch, inFlight, invokedAgent]                             *)
+(*                                                                         *)
+(* The model never sends anything to the agent, so a settled observation   *)
+(* with `invokedAgent` (a model request during the step) matches nothing.  *)
 (*                                                                         *)
 (* NotAllMatched is a sentinel invariant: TLC reports it violated only     *)
-(* when every recorded observation matched a valid Design A behavior that  *)
-(* keeps all MonitorRecovery Design A invariants and action properties.    *)
+(* when every recorded observation matched a valid behavior that keeps all *)
+(* MonitorRecovery invariants and action properties.                       *)
 (***************************************************************************)
 EXTENDS MonitorRecovery, MonitorRecoveryObserved, Sequences
 
@@ -25,7 +28,9 @@ traceVars == <<vars, k>>
 TraceInit ==
     /\ Init
     /\ env.policy = "allow"
-    /\ disk.snap = (IF InitLegacy THEN LegacyState ELSE EmptyState)
+    /\ env.mode = "full"
+    /\ env.place = "local"
+    /\ disk = (IF InitLegacy THEN LegacyState ELSE EmptyState)
     /\ k = 0
 
 Observable(o) ==
@@ -34,16 +39,13 @@ Observable(o) ==
     \/ /\ o.op = "start"
        /\ RecordPendingStart
        /\ live'.kind = o.kind
-       /\ live'.safe = TRUE
     \/ /\ o.op = "settled"
+       /\ ~o.invokedAgent
        /\ live.sess = "S1"
        /\ ~live.needsReconcile
-       /\ ~live.legacyQueued
        /\ live.watch = o.watch
        /\ live.inFlight = o.inFlight
        /\ (o.watch = "active" => live.kind = o.kind)
-       /\ obs.legacyDelivered = o.legacyDelivered
-       /\ (~o.invokedAgent \/ o.legacyDelivered > 0)
        /\ UNCHANGED vars
     \/ /\ o.op = "stop"
        /\ CommitStop
@@ -54,7 +56,6 @@ Observable(o) ==
 
 Hidden ==
     \/ ReconcileReopen
-    \/ DeliverLegacyData
     \/ LaunchPending
     \/ (live.kind = "sched" /\ CompleteCmdRun)
     \/ (k < Len(Observed) /\ Observed[k + 1].op = "stop" /\ BeginStop)

@@ -4,6 +4,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSyn
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
+import { PtySession } from "./pty-session";
 import { readTapeFrames, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import { rootSessionIds, waitForRootTurnCommitted } from "./saved-sessions";
 import { tapeHoldsText } from "./tape-writes";
@@ -505,6 +506,119 @@ test.skipIf(!tmuxAvailable())(
       gateway.stop();
       rmSync(fixture.root, { recursive: true, force: true });
     }
+  },
+  UPGRADE_TEST_TIMEOUT,
+);
+
+/** The OSC 7501 program status reports in `output`, in order, without their framing. */
+function programStatusReports(output: string): string[] {
+  return [...output.matchAll(/\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)].map((match) => match[1]!);
+}
+
+/** The full resets (RIS), as `"RIS"`, and the OSC 7501 program status reports in `output`, in order. */
+function resetsAndStatusReports(output: string): string[] {
+  return [...output.matchAll(/\x1bc|\x1b\]7501;([^\x07\x1b]*)(?:\x07|\x1b\\)/g)].map((match) => match[1] ?? "RIS");
+}
+
+/**
+ * Lets fx restart for an update while the person is away, repaints the screen with a same-size SIGWINCH, and runs
+ * one more turn. Returns the full resets and status reports from the first turn's result to the next turn's work.
+ */
+async function idleRestartStatus(label: string, terminalEnv: Record<string, string>): Promise<string[]> {
+  const fixture = createFixtureRoot(label);
+  const installDir = join(fixture.root, "install");
+  const installedFx = join(installDir, "fx");
+  const argvLogPath = join(fixture.root, "upgrade-argv.log");
+  const ptyDir = join(fixture.root, "pty");
+  mkdirSync(installDir);
+  mkdirSync(ptyDir);
+  copyFileSync(FX_BIN, installedFx);
+  chmodSync(installedFx, 0o755);
+  const gateway = startDynamicFakeGateway((body) =>
+    fakeGatewayFinalText(body.includes(SECOND_PROMPT) ? SECOND_ANSWER : FIRST_ANSWER),
+  );
+  const release = startUpgradeServer(fixture.root, argvLogPath);
+  let pty: PtySession | undefined;
+  try {
+    pty = await PtySession.launch({
+      bin: installedFx,
+      cwd: fixture.workspace,
+      dir: ptyDir,
+      cols: 120,
+      rows: 40,
+      env: {
+        HOME: fixture.home,
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        TERM: "xterm-256color",
+        AI_GATEWAY_API_KEY: "synthetic-program-status",
+        FX_AUTO_UPGRADE: "1",
+        FX_TEST_UPGRADE_BASE_URL: release.baseUrl,
+        FX_TEST_UPGRADE_IDLE_QUIET_MS: "500",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        ...terminalEnv,
+      },
+    });
+    const done = "state=done:app=fx";
+    expect(await pty.waitForOutput((out) => programStatusReports(out).includes("state=idle:app=fx"), TIMEOUT)).toBe(true);
+    expect(await pty.waitForQuietOutput(500, TIMEOUT)).toBe(true);
+    pty.write(`${FIRST_PROMPT}\r`);
+    expect(await pty.waitForOutput((out) => programStatusReports(out).at(-1) === done, TIMEOUT)).toBe(true);
+    const settledAt = pty.output().length;
+
+    // No key from here on: the person is away when the update installs, and fx restarts by itself.
+    await waitUntil("the update restart", () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("--upgrade-relaunch"), UPGRADE_TIMEOUT);
+    expect(await pty.waitForOutput((out) => out.slice(settledAt).includes("fx has been updated to"), UPGRADE_TIMEOUT)).toBe(true);
+    expect(await pty.waitForQuietOutput(500, TIMEOUT)).toBe(true);
+    // A terminal that answers fx's queries gets a full repaint after the restart; a same-size SIGWINCH starts the
+    // same reset on this one, which does not answer.
+    const beforeRepaint = pty.output().length;
+    process.kill(pty.pid, "SIGWINCH");
+    expect(await pty.waitForOutput((out) => out.slice(beforeRepaint).includes(FIRST_ANSWER), TIMEOUT)).toBe(true);
+    expect(await pty.waitForQuietOutput(500, TIMEOUT)).toBe(true);
+
+    // The restarted fx still reports what changes: the next turn's work and result.
+    pty.write(`${SECOND_PROMPT}\r`);
+    expect(await pty.waitForOutput((out) => programStatusReports(out.slice(settledAt)).at(-1) === done, TIMEOUT)).toBe(true);
+    const afterSettle = resetsAndStatusReports(pty.output().slice(settledAt));
+    const firstWork = afterSettle.indexOf("state=working:app=fx");
+    expect(firstWork).toBeGreaterThanOrEqual(0);
+    expect(pty.stderr()).not.toContain("relaunch failed");
+    return afterSettle.slice(0, firstWork);
+  } finally {
+    await pty?.dispose();
+    release.stop();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}
+
+test(
+  "an idle update restart leaves the terminal's status record as the last fx left it",
+  async () => {
+    // Across the restart the root record is neither cleared nor sent again, so a terminal keeps its time.
+    // Only the subagent records go, which the restarted fx does not hold.
+    expect(await idleRestartStatus("idle-restart-status", {})).toEqual(["state=clear:id=subagent"]);
+  },
+  UPGRADE_TEST_TIMEOUT,
+);
+
+test(
+  "an idle update restart on Apple Terminal sends the status record again after each full reset",
+  async () => {
+    // Apple Terminal repaints with a full reset (RIS), which removes fx's records: the restarted fx's first frame
+    // and the SIGWINCH repaint each do one, and each must send the record again. The result was seen, so it is idle.
+    const events = await idleRestartStatus("idle-restart-status-ris", { TERM_PROGRAM: "Apple_Terminal" });
+    expect(events[0]).toBe("state=clear:id=subagent");
+    expect(events).not.toContain("state=clear");
+    const resets = events.flatMap((event, index) => (event === "RIS" ? [index] : []));
+    expect(resets.length).toBeGreaterThanOrEqual(2);
+    expect(resets.map((index) => events[index + 1])).toEqual(resets.map(() => "state=idle:app=fx"));
   },
   UPGRADE_TEST_TIMEOUT,
 );
