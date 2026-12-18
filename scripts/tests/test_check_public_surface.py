@@ -29,6 +29,7 @@ FINDING_ID = "vercel-labs/fx/" + "89"
 LOWER_TICKET_ID = "fx" + "c2158"
 BARE_TICKET_ID = "FX" + "C2245"
 PR_REF = "#" + "4922"
+SPACE = " "
 
 
 def utf8_locale() -> str:
@@ -182,6 +183,18 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         for shown in ("tests/tla/a.cfg:1:", "tests/tla/A.tla:1:", "scripts/a.py:2:"):
             self.assertIn(shown, output)
 
+    def test_upper_case_notes_and_every_comment_form_fail(self) -> None:
+        self.write("src/a.zig", f"// From the DEEP{SPACE}REVIEW and the SHIP{SPACE}GATE.\n".encode())
+        self.write("src/b.zig", f"const a = 1;// keeps it {PR_REF}\n".encode())
+        self.write("src/c.c", f"/* keeps it {PR_REF} */\n".encode())
+        self.write("tests/d.ts", f"/**\n * keeps it {PR_REF}\n */\n// see FX{PR_REF}\n".encode())
+        self.write("tests/e.html", f"<!-- keeps it {PR_REF} -->\n".encode())
+        self.write("tests/f/CONTEXT.md", f"The matcher from {PR_REF}.\n".encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        for shown in ("src/a.zig:1:", "src/b.zig:1:", "src/c.c:1:", "tests/d.ts:2:", "tests/d.ts:4:", "tests/e.html:1:", "tests/f/CONTEXT.md:1:"):
+            self.assertIn(shown, output)
+
     def test_colors_upstream_issues_written_ordinals_and_numbers_in_strings_pass(self) -> None:
         self.write(
             "src/a.zig",
@@ -190,6 +203,7 @@ class CheckPublicSurfaceTests(unittest.TestCase):
             b"// A deep reviewer and a ship gated release are words, not stages.\n"
             b'.{ .input = "Opened PR #536 end", .shown = "PR #536" },\n',
         )
+        self.write("tests/f/NOTES.md", b"# Colors\n\nThe theme uses #445566 and https://example.com/#1234.\n")
         code, output = self.check()
         self.assertEqual(0, code, output)
 
@@ -207,8 +221,8 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         )
         fake.chmod(0o755)
         code, output = self.check(PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
-        self.assertEqual(128, code, output)
-        self.assertIn("The scan for ticket IDs and review notes failed (git grep exit 128)", output)
+        self.assertEqual(2, code, output)
+        self.assertIn("The scan for ticket IDs and review notes failed (scan exit 128 and 1)", output)
 
     def test_a_ticket_named_file_outside_the_code_folders_and_a_longer_word_pass(self) -> None:
         self.write(f"ci/arch-v2/{TICKET_ID}.json", f'{{"ticket": "{TICKET_ID}"}}\n'.encode())
