@@ -16001,7 +16001,7 @@ test "subagent approval status says working after answer even while persisted ph
     try expectHas(waiting, "reviewer: waiting for your approval");
     try std.testing.expect(t.runtime.onlyApprovalWaits());
 
-    try std.testing.expectEqual(approval_registry.ResolveResult.accepted, try t.runtime.approvals.resolve("approval-1", "child-1", .once, null, 2));
+    try std.testing.expect((try t.runtime.approvals.resolve("approval-1", "child-1", .once, null, 2)) == .accepted);
     const after = try callTool(t.runtime, t.arena(), .{ .status = .{ .agent = "reviewer" } }, "call-2", null);
     try expectHas(after, "reviewer: working");
     try expectNotWaiting(after);
