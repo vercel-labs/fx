@@ -31,7 +31,7 @@ import { endedLogLines, logLines, parseCompleteJsonlLines, rootSessionIds } from
 import { bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
 import { showsStatusPanel } from "./info-panel";
-import { writtenBytesHolding } from "./tape-writes";
+import { writtenBytesHolding, writtenBytesThroughEcho } from "./tape-writes";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -2454,13 +2454,13 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await showAgent(session, "main");
         await session.waitForComposer(15_000);
         // fx never wrote the sequences themselves to the terminal. fx records a
-        // write after the terminal takes it, so the check waits for the task's
-        // row on the subagent's screen.
-        const written = (await writtenBytesHolding(tape, "the task's row", (bytes) => {
-          const text = bytes.toString("latin1");
-          const task = text.lastIndexOf("SWITCH_TASK");
-          return task >= 0 && text.indexOf("2J tail", task) > task;
-        }, TIMEOUT)).toString("latin1");
+        // write after the terminal takes it, so the check reads the tape
+        // through an echo typed on main's screen, after every write of the
+        // subagent's. The agents menu's row for the subagent holds the task
+        // too, so a wait for the task's text alone could end before the
+        // subagent's screen is on the tape (FXC-4464).
+        const written = (await writtenBytesThroughEcho(session, tape, "tapebarrier", TIMEOUT)).toString("latin1");
+        expect(written).toContain("SWITCH_TASK \\x1b]2;pwned\\x07");
         expect(written).not.toContain("\u001b]2;pwned");
         expect(written).not.toContain("\u001b[31mred");
         expect(written).not.toContain("\u00c2\u009b2J");
