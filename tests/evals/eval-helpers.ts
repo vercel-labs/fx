@@ -704,6 +704,11 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_FAST",
   "FX_CONFIGURED_PROVIDERS",
   "FX_GOOGLE_PLAN",
+  // A developer's endpoint from the environment would carry every test's fx
+  // to their own server instead of the one the test set up.
+  "FX_BASE_URL",
+  "FX_PROTOCOL",
+  "FX_API_KEY",
   // fx reads its test holds, fault injections, and timing overrides in release
   // builds, so a switch left in the outer shell would change every test's fx.
   // A test that sets one passes it explicitly.

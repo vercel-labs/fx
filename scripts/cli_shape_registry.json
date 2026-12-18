@@ -5,6 +5,10 @@
       "job": "integration",
       "stability": "experimental"
     },
+    "FX_API_KEY": {
+      "job": "credentials",
+      "stability": "stable"
+    },
     "FX_AUTH_MODE": {
       "job": "internal",
       "stability": "internal"
@@ -22,6 +26,10 @@
     "FX_BENCH": {
       "job": "diagnostics",
       "stability": "internal"
+    },
+    "FX_BASE_URL": {
+      "job": "integration",
+      "stability": "stable"
     },
     "FX_CONFIGURED_PROVIDERS": {
       "job": "setting-override",
@@ -104,6 +112,10 @@
       "job": "setting-override",
       "stability": "stable",
       "reader": "src/core/config/config_runtime.zig"
+    },
+    "FX_PROTOCOL": {
+      "job": "integration",
+      "stability": "stable"
     },
     "FX_PROVIDER": {
       "job": "setting-override",
