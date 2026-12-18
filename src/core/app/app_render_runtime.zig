@@ -2388,7 +2388,10 @@ pub fn Runtime(comptime App: type) type {
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
-                    if (comptime @hasDecl(App, "noteScreenRepainted")) app.noteScreenRepainted();
+                    // A paint keeps the terminal's status records; only a full reset (RIS) removes them.
+                    if (app.shell.history_reset_uses_ris) {
+                        if (comptime @hasDecl(App, "noteStatusRecordsReset")) app.noteStatusRecordsReset();
+                    }
                 }
                 if (transcript_transition == null) {
                     presentation_shell.committed_frame_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(committed_layout);
