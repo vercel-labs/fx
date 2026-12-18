@@ -133,7 +133,18 @@ pub const Shared = struct {
     /// `config.resolve` built, so the owner runs exactly what this session
     /// would have run.
     pub fn add(s: *Shared, name: []const u8, config: engine.Config) Allocator.Error!void {
-        try s.slots.append(s.gpa, .{ .name = name, .key = share_key.of(config), .config = config });
+        try s.reserve(1);
+        s.addAssumeCapacity(name, config);
+    }
+
+    /// Room for `n` more slots, so that many `addAssumeCapacity` calls cannot
+    /// fail: a reload adds its slots only once nothing after can fail.
+    pub fn reserve(s: *Shared, n: usize) Allocator.Error!void {
+        try s.slots.ensureUnusedCapacity(s.gpa, n);
+    }
+
+    pub fn addAssumeCapacity(s: *Shared, name: []const u8, config: engine.Config) void {
+        s.slots.appendAssumeCapacity(.{ .name = name, .key = share_key.of(config), .config = config });
     }
 
     pub fn has(s: *const Shared, name: []const u8) bool {

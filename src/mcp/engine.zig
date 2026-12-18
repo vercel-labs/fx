@@ -240,10 +240,16 @@ pub const Engine = struct {
     /// its server is down.
     fn retire(e: *Engine, slot: *Slot) void {
         // The gate's own step cannot fail, so the drop fails only at its trace
-        // or in the server's teardown, before it ends the calls the gate let go:
-        // they end here, each once.
+        // or in the server's teardown, before it carries out the rest of what
+        // the gate decided: the calls it let go end here, each once, and the
+        // host hears the refused tool list need and the phase as a drop that
+        // worked says them (`stepFor`, `tests/tla/mcp/Engine.tla` AskedHasNeed).
+        const phase_before = slot.gate.phase;
+        const needed = slot.gate.need;
         e.step(slot, .{ .drop = .{ .keep = false } }) catch {
             for (slot.calls.items) |x| e.emit(slot, .{ .called = .{ .call = x.handle, .outcome = .cancelled, .maybe_ran = false, .timed_out = false, .answer = null } });
+            if (needed) e.emit(slot, .{ .server = .{ .tools = .{ .ok = false, .fresh = false } } });
+            if (slot.gate.phase != phase_before) e.emit(slot, .{ .phase = slot.gate.phase });
         };
         // A server that does not stop here is killed when `sweep` frees its slot, 3.5 s on at most.
         if (slot.server) |s| s.close() catch {};
@@ -338,7 +344,13 @@ pub const Engine = struct {
             errdefer if (arguments_copy) |a| e.gpa.free(a);
             try slot.calls.append(e.gpa, .{ .handle = handle, .name = name_copy, .arguments = arguments_copy });
         }
+        // The gate takes the call before the step's one effect, starting the
+        // server or sending the call, can fail. Its state goes back with the
+        // call, so the slot holds no call that never went out and is not left
+        // connecting with no server for the next call.
+        const gate_before = slot.gate;
         e.step(slot, .{ .asked = .{ .call = handle, .allowed = allowed } }) catch |err| {
+            slot.gate = gate_before;
             if (allowed) free(e.gpa, slot.calls.pop().?);
             return err;
         };
@@ -1296,6 +1308,98 @@ test "a call that runs out of memory before it reaches its server frees its copi
         failing.fail_index = std.math.maxInt(usize);
         e.deinit();
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+}
+
+/// A 2025 MCP server in sh for the tests below: discovery gets an error, so the
+/// engine falls back to `initialize`, and every call is answered "hi".
+const test_server_script =
+    \\while IFS= read -r line; do
+    \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    \\  case "$line" in
+    \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+    \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" ;;
+    \\    *'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"hi"}]}}\n' "$id" ;;
+    \\  esac
+    \\done
+;
+
+test "a call that runs out of memory after its gate took it leaves the server to the next call, which connects and is answered" {
+    const argv = [_][]const u8{ "/bin/sh", "-c", test_server_script };
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var e: Engine = undefined;
+    try e.init(std.testing.io, failing.allocator(), oom_test_host, oom_test_options, &.{.{ .name = "s", .transport = .{ .stdio = .{ .argv = &argv } } }});
+    defer e.deinit();
+    // The call copies its tool, then its arguments, then grows the slot's call
+    // list; then the gate takes it, and its step makes the slot's server.
+    failing.fail_index = failing.alloc_index + 3;
+    try std.testing.expectError(error.OutOfMemory, e.call("s", "tool", "{}"));
+    try std.testing.expect(failing.has_induced_failure);
+    failing.fail_index = std.math.maxInt(usize);
+    const slot = e.slots.items[0];
+    try std.testing.expectEqual(core.Phase.idle, slot.gate.phase);
+    for (slot.gate.calls) |c| try std.testing.expect(!c.used);
+    // The server's own tasks allocate from here on, on other threads, so the
+    // engine takes the thread-safe testing allocator the failing one wraps.
+    e.gpa = std.testing.allocator;
+
+    const handle = try e.call("s", "tool", "{}");
+    const deadline = e.now() + 10_000;
+    const called = while (e.now() < deadline) {
+        const event = (try e.next(100)) orelse continue;
+        if (event.kind == .called and event.kind.called.call == handle) break event.kind.called;
+    } else return error.Timeout;
+    try std.testing.expectEqual(Outcome.result, called.outcome);
+}
+
+test "a reload whose drop fails refuses a tool list need waiting on the dropped server, and the host hears it go idle, as a drop that works says" {
+    const argv = [_][]const u8{"x"};
+    const before = [_]Config{
+        .{ .name = "a", .transport = .{ .stdio = .{ .argv = &argv } } },
+        .{ .name = "b", .transport = .{ .stdio = .{ .argv = &argv } } },
+    };
+    // The reload drops "a" while a direct caller waits on its tool list. A
+    // trace with `room` bytes left fails the drop at the first line that does
+    // not fit, the gate's or the server's teardown's; the sweep grows `room`
+    // until every line fits, so the last run is a drop that works.
+    var room: usize = 0;
+    while (true) : (room += 1) {
+        errdefer std.debug.print("room: {d}\n", .{room});
+        var buffer: [8192]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        var tracer: trace.Writer = .init(&out);
+        var options = oom_test_options;
+        options.trace = &tracer;
+        var e: Engine = undefined;
+        try e.init(std.testing.io, std.testing.allocator, oom_test_host, options, &before);
+        defer e.deinit();
+        const slot = e.slots.items[0];
+        _ = try e.ensureServer(slot);
+        slot.gate.phase = .connecting;
+        slot.gate.need = true;
+        const start = out.end;
+        out.buffer = buffer[0 .. start + room];
+        try e.reload(before[1..]);
+        const wrote = out.end - start;
+        out.buffer = &buffer;
+
+        var refused: usize = 0;
+        var idle: usize = 0;
+        for (e.events[0..e.event_count]) |event| {
+            if (!std.mem.eql(u8, event.server, "a")) continue;
+            switch (event.kind) {
+                .server => |s| if (s == .tools and !s.tools.ok) {
+                    refused += 1;
+                },
+                .phase => |p| if (p == .idle) {
+                    idle += 1;
+                },
+                else => {},
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), refused);
+        try std.testing.expectEqual(@as(usize, 1), idle);
+        if (wrote < room) break;
     }
 }
 
