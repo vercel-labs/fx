@@ -235,13 +235,28 @@ fn maskJsonSecrets(arena: Allocator, scratch: *std.heap.ArenaAllocator, value: *
         .object => |*fields| {
             var masked: std.json.ObjectMap = .empty;
             for (fields.keys(), fields.values()) |key, *field| {
-                try maskJsonSecrets(arena, scratch, field, forms);
+                if (isSecretField(key, field.*)) {
+                    field.* = .{ .string = text_utils.redaction_marker };
+                } else try maskJsonSecrets(arena, scratch, field, forms);
                 try masked.put(arena, try maskSecretText(arena, scratch, key, forms), field.*);
             }
             value.* = .{ .object = masked };
         },
         else => {},
     }
+}
+
+/// Whether `value` is a secret by the name of its field alone: a string or a
+/// number under a decoded `key` that the one key rule names
+/// (`text_utils.isSecretKey`), other than a count such as `max_tokens`. Each
+/// string is masked apart from its key, so an opaque password of no known
+/// shape is found only here.
+fn isSecretField(key: []const u8, value: std.json.Value) bool {
+    switch (value) {
+        .string, .number_string, .integer, .float => {},
+        else => return false,
+    }
+    return text_utils.isSecretKey(key) and !text_utils.isCountKey(key);
 }
 
 /// `text` with each held secret, given by its `forms`, masked first, with
@@ -437,6 +452,16 @@ test "redact_error_detail masks every known token shape, in JSON strings and key
     const plain = try redact_error_detail(alloc, "rejected AIzaSyD-fake0fake1fake2fake3fake4fake56 here", &.{"credential-not-quoted"});
     defer alloc.free(plain);
     try std.testing.expectEqualStrings("rejected [redacted] here", plain);
+}
+
+test "redact_error_detail masks the value of a secret-named JSON field" {
+    const alloc = std.testing.allocator;
+    const raw = "{\"error\":{\"type\":\"upstream_auth\",\"password\":\"opaque-pass-value-7Qm2\",\"max_tokens\":4096}}";
+    const detail = try redact_error_detail(alloc, raw, &.{"fixture-secret-key"});
+    defer alloc.free(detail);
+    try std.testing.expect(std.mem.find(u8, detail, "opaque-pass-value-7Qm2") == null);
+    try std.testing.expect(std.mem.find(u8, detail, "upstream_auth") != null);
+    try std.testing.expect(std.mem.find(u8, detail, "4096") != null);
 }
 
 test "redact_error_detail masks a key that a cut marker ends, in JSON strings and in plain text" {
