@@ -4,6 +4,7 @@ const text_utils = @import("text_utils.zig");
 const url_reader = @import("url_reader.zig");
 const types = @import("types.zig");
 const token_pass = @import("../gateway/token_pass.zig");
+const token_pass_team = @import("../gateway/token_pass_team.zig");
 
 const Allocator = std.mem.Allocator;
 const max_published_error_bytes: usize = 1024;
@@ -103,14 +104,12 @@ pub fn formatHttpErrorNotice(alloc: Allocator, status: std.http.Status, detail: 
     var body = try sanitizeExternalText(alloc, body_source, max_published_error_bytes);
     errdefer alloc.free(body);
     var denied: ?token_pass.DeniedCause = null;
-    if (status_code == 403) {
-        if (message) |text| {
-            if (token_pass.deniedCause(text)) |cause| {
-                denied = cause;
-                const with_rows = try fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ body, token_pass.deniedActionRows(cause) });
-                alloc.free(body);
-                body = with_rows;
-            }
+    if (message) |text| {
+        if (refusalCause(status_code, text)) |cause| {
+            denied = cause;
+            const with_rows = try fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ body, token_pass.deniedActionRows(cause) });
+            alloc.free(body);
+            body = with_rows;
         }
     }
 
@@ -878,23 +877,31 @@ fn formatParsedHttpMessage(
     } else if (message) |message_text| {
         try out.writer.print(" · {s}", .{message_text});
     }
-    if (status_code == 403) {
-        if (message) |message_text| {
-            if (token_pass.deniedCause(message_text)) |cause| {
-                try out.writer.print(" · {s}", .{token_pass.deniedHint(cause)});
-            }
+    if (message) |message_text| {
+        if (refusalCause(status_code, message_text)) |cause| {
+            try out.writer.print(" · {s}", .{token_pass.deniedHint(cause)});
         }
     }
     return out.toOwnedSlice();
 }
 
+/// The Token Pass cause of a refusal, for the team of the process's AI
+/// Gateway credential (`token_pass.refusalCause`). Only AI Gateway sends the
+/// words the causes match.
+fn refusalCause(status_code: u16, message: []const u8) ?token_pass.DeniedCause {
+    if (status_code != 402 and status_code != 403) return null;
+    return token_pass.refusalCause(status_code, message, status_code == 402 and token_pass_team.hasPass());
+}
+
 test "a Token Pass 403 names what to do next" {
     const alloc = std.testing.allocator;
+    // AI Gateway's words for a used-up pass on a request that cannot fall back.
     const used_up = try formatHttpErrorMessage(alloc, .forbidden,
-        \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
+        \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle. Token Pass requests fail rather than falling back to AI Gateway credits.","type":"no_providers_available"}}
     );
     defer alloc.free(used_up);
-    try std.testing.expect(std.mem.startsWith(u8, used_up, "API access denied · HTTP 403 · no_providers_available: Your Vercel Token Pass credits are used up until your next billing cycle. · This API key spends only Token Pass credit"));
+    try std.testing.expectEqualStrings("API access denied · HTTP 403 · no_providers_available: Your Vercel Token Pass credits are used up until your next billing cycle. " ++
+        "Token Pass requests fail rather than falling back to AI Gateway credits. · See when Token Pass credit resets in the Token Pass tab at " ++ token_pass.dashboard_url ++ ".", used_up);
 
     const no_pass = try formatHttpErrorMessage(alloc, .forbidden,
         \\{"error":{"message":"This model requires an active Vercel Token Pass.","type":"no_providers_available"}}
@@ -908,7 +915,31 @@ test "a Token Pass 403 names what to do next" {
         \\{"error":{"message":"Your Vercel Token Pass credits are used up until your next billing cycle.","type":"no_providers_available"}}
     );
     defer alloc.free(other_status);
-    try std.testing.expect(std.mem.find(u8, other_status, "spends only Token Pass") == null);
+    try std.testing.expect(std.mem.find(u8, other_status, "See when Token Pass credit resets") == null);
+}
+
+test "AI Gateway's balance 402 tells a team with Token Pass that its pass credit is used up" {
+    const alloc = std.testing.allocator;
+    defer token_pass_team.clear();
+    const balance =
+        \\{"error":{"message":"AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at https://vercel.com/acme/~/ai-gateway?modal=top-up.","type":"insufficient_funds"}}
+    ;
+    const hint = " · See when Token Pass credit resets in the Token Pass tab at " ++ token_pass.dashboard_url ++ ".";
+
+    // A team without Token Pass gets AI Gateway's words alone.
+    token_pass_team.clear();
+    const plain = try formatHttpErrorMessage(alloc, .payment_required, balance);
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "Token Pass") == null);
+
+    token_pass_team.publishAnswer(.has_pass, true);
+    const used_up = try formatHttpErrorMessage(alloc, .payment_required, balance);
+    defer alloc.free(used_up);
+    try std.testing.expect(std.mem.endsWith(u8, used_up, hint));
+    const notice = try formatHttpErrorNotice(alloc, .payment_required, balance);
+    defer notice.deinit(alloc);
+    try std.testing.expectEqual(token_pass.DeniedCause.credit_used_up, notice.denied.?);
+    try std.testing.expect(std.mem.find(u8, notice.body, "See when Token Pass credit resets") != null);
 }
 
 test "formatHttpErrorNotice falls back to the param when the message is empty" {

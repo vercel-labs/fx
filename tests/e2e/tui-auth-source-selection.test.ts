@@ -4177,7 +4177,7 @@ tmuxTest(
     const signedIn = await session.captureFullScrollback();
     expect(signedIn).toContain("Using Vercel team Vercel Labs (vercel-labs).");
     expect(signedIn).not.toContain("auth: Using Vercel team");
-    expect(signedIn).toContain("Get $150 of tokens for $30 with Vercel Token Pass.");
+    expect(signedIn).toContain("Get Vercel Token Pass for $5 a month, or Token Pass Plus for $20 a month.");
     // The link sits behind the name, so the address never shows.
     expect(signedIn).not.toContain("vercel.com/get/token-pass");
     expect(signedIn).not.toContain("Preparing Vercel AI Gateway");
@@ -16416,7 +16416,7 @@ tmuxTest(
 
     const scrollback = await session.captureFullScrollback();
     expect(scrollback).toContain("Vercel Token Pass is active ($79.93 remaining).");
-    expect(scrollback).not.toContain("Get $150 of tokens");
+    expect(scrollback).not.toContain("Get Vercel Token Pass");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
@@ -16733,7 +16733,7 @@ tmuxTest(
 
     const scrollback = await session.captureFullScrollback();
     expect(scrollback).toContain("Vercel Token Pass is active.");
-    expect(scrollback).not.toContain("Get $150 of tokens");
+    expect(scrollback).not.toContain("Get Vercel Token Pass");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
@@ -16776,7 +16776,7 @@ tmuxTest(
     await session.waitForText("Changed Vercel team to Team B (team-b).", TIMEOUT);
 
     const scrollback = await session.captureFullScrollback();
-    expect(scrollback).not.toContain("Get $150 of tokens");
+    expect(scrollback).not.toContain("Get Vercel Token Pass");
     expect(scrollback).not.toContain("Vercel Token Pass is active");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -16828,7 +16828,7 @@ tmuxTest(
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toContain("Vercel Token Pass is active ($79.93 remaining).");
-      expect(scrollback).not.toContain("Get $150 of tokens");
+      expect(scrollback).not.toContain("Get Vercel Token Pass");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
       chatgptOauth.stop();
@@ -16993,7 +16993,7 @@ tmuxTest(
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toContain("Vercel Token Pass is active.");
-      expect(scrollback).not.toContain("Get $150 of tokens");
+      expect(scrollback).not.toContain("Get Vercel Token Pass");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
       releaseCredits();

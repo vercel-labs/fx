@@ -11041,6 +11041,58 @@ describe("cli: credits", () => {
   );
 
   test(
+    "fx ask points a team whose Token Pass credit is used up at the Token Pass tab when AI Gateway's balance 402 arrives",
+    async () => {
+      const home = createIsolatedTestHome();
+      let hasPass = true;
+      // AI Gateway checks the balance before it routes, and passes a request
+      // on pass credit while any is left; with the pass spent and no AI
+      // Gateway credit, every credential gets this 402.
+      const balanceRefusal = () => Response.json({
+        error: {
+          message: "AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at https://vercel.com/acme/~/ai-gateway?modal=top-up.",
+          type: "insufficient_funds",
+        },
+      }, { status: 402 });
+      const gateway = startFakeGateway([balanceRefusal, balanceRefusal], {
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({ balance: "0", token_pass: hasPass ? { remaining: "0", resets_at: "2027-01-14T08:00:00.000Z" } : null })
+          : null,
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-spent-pass-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        const hint = "See when Token Pass credit resets in the Token Pass tab at https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Ftoken-pass.";
+        const spent = await runFx(["ask", "--no-save", "Reply with OK."], { env });
+        expect(spent.code).toBe(1);
+        expect(spent.stderr).toContain("AI Gateway requires a positive credit balance");
+        expect(spent.stderr).toContain(hint);
+
+        // The same 402 to a team without Token Pass says nothing of it.
+        hasPass = false;
+        const plain = await runFx(["ask", "--no-save", "Reply with OK."], { env });
+        expect(plain.code).toBe(1);
+        expect(plain.stderr).toContain("AI Gateway requires a positive credit balance");
+        expect(plain.stderr).not.toContain("Token Pass");
+        expect(gateway.requests).toHaveLength(2);
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
+  );
+
+  test(
     "fx ask starts a team with Token Pass on the Token Pass default, keeps a chosen model, and saves the answer",
     async () => {
       const home = createIsolatedTestHome();
@@ -16168,7 +16220,7 @@ describe("fx login Token Pass status", () => {
       expect(r.code).toBe(0);
       expect(r.stdout).toContain("Signed in to Vercel.\nVercel Token Pass is active ($120.50 remaining).\n");
       expect(r.stdout).not.toContain("may still require billing");
-      expect(r.stdout).not.toContain("Get $150 of tokens");
+      expect(r.stdout).not.toContain("Get Vercel Token Pass");
     } finally {
       gateway.stop();
       issuer.stop();
@@ -16200,7 +16252,7 @@ describe("fx login Token Pass status", () => {
       });
       expect(r.code).toBe(0);
       expect(r.stdout).toContain("Signed in to Vercel.\n");
-      expect(r.stdout).toContain("Get $150 of tokens for $30 with Vercel Token Pass (https://vercel.com/get/token-pass).\n");
+      expect(r.stdout).toContain("Get Vercel Token Pass for $5 a month, or Token Pass Plus for $20 a month (https://vercel.com/get/token-pass).\n");
       expect(r.stdout).not.toContain("Vercel Token Pass is active");
     } finally {
       gateway.stop();
@@ -16233,7 +16285,7 @@ describe("fx login Token Pass status", () => {
       });
       expect(r.code).toBe(0);
       expect(r.stdout).toContain("Signed in to Vercel.\nAI Gateway access may still require billing or API setup for the selected account.\n");
-      expect(r.stdout).not.toContain("Get $150 of tokens");
+      expect(r.stdout).not.toContain("Get Vercel Token Pass");
       expect(r.stdout).not.toContain("Vercel Token Pass is active");
     } finally {
       gateway.stop();
@@ -16838,7 +16890,7 @@ describe("fx login Token Pass status", () => {
       const teams = await runFx(["teams"], { env });
       expect(teams.code).toBe(0);
       expect(teams.stdout).toContain("Vercel Token Pass is active ($79.93 remaining).\n");
-      expect(teams.stdout).not.toContain("Get $150 of tokens");
+      expect(teams.stdout).not.toContain("Get Vercel Token Pass");
     } finally {
       gateway.stop();
       issuer.stop();

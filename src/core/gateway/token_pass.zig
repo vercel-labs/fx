@@ -185,11 +185,15 @@ const purchase_url = "https://vercel.com/get/token-pass";
 /// has no active Token Pass.
 /// "Vercel Token Pass" is an OSC 8 link to `purchase_url`, so the terminal
 /// shows the name and not the address.
-const offer_line = "Get $150 of tokens for $30 with \x1b]8;;" ++ purchase_url ++ "\x1b\\Vercel Token Pass\x1b]8;;\x1b\\.";
+const offer_line = "Get \x1b]8;;" ++ purchase_url ++ "\x1b\\Vercel Token Pass\x1b]8;;\x1b\\" ++ offer_plans ++ ".";
 
 /// Plain-text form of `offer_line` for CLI output where OSC 8 escapes are not
 /// rendered.
-const plain_offer_line = "Get $150 of tokens for $30 with Vercel Token Pass (" ++ purchase_url ++ ").";
+const plain_offer_line = "Get Vercel Token Pass" ++ offer_plans ++ " (" ++ purchase_url ++ ").";
+
+/// The plans and their monthly prices, as the offer names them after
+/// "Vercel Token Pass".
+const offer_plans = " for $5 a month, or Token Pass Plus for $20 a month";
 
 /// Confirmation line when a team has an active Token Pass and no balance was
 /// returned.
@@ -370,7 +374,8 @@ pub const Tracker = struct {
 /// The Token Pass reasons AI Gateway gives for a `403`
 /// `no_providers_available` error.
 pub const DeniedCause = enum {
-    /// A Token Pass key's credit is used up for this billing period.
+    /// The team's Token Pass credit is used up for this billing period, and
+    /// the request could not fall back to AI Gateway credits.
     credit_used_up,
     /// A Token Pass key called a model that is not featured, or Fast mode.
     scoped_key_model,
@@ -395,11 +400,27 @@ pub fn deniedCause(message: []const u8) ?DeniedCause {
     return null;
 }
 
+/// The words of AI Gateway's 402 for a request that no pass covers while the
+/// team's AI Gateway balance is not positive.
+const balance_refusal_marker = "requires a positive credit balance for all requests";
+
+/// The Token Pass cause of an AI Gateway refusal with HTTP `status`. A 403
+/// names its cause in its words. AI Gateway checks the balance before it
+/// routes, and lets a request through on the team's pass credit while any is
+/// left, so its balance 402 to a team with Token Pass means the pass credit
+/// is used up; the same 402 to a team without one says nothing of Token Pass.
+pub fn refusalCause(status: u16, message: []const u8, team_has_pass: bool) ?DeniedCause {
+    return switch (status) {
+        403 => deniedCause(message),
+        402 => if (team_has_pass and std.ascii.findIgnoreCase(message, balance_refusal_marker) != null) .credit_used_up else null,
+        else => null,
+    };
+}
+
 /// What the user can do about `cause`, as one line.
 pub fn deniedHint(cause: DeniedCause) []const u8 {
     return switch (cause) {
-        .credit_used_up => "This API key spends only Token Pass credit, so it does not fall back to AI Gateway credits. " ++
-            "Wait for the next billing period, or use a standard API key or fx login.",
+        .credit_used_up => "See when Token Pass credit resets in the Token Pass tab at " ++ dashboard_url ++ ".",
         .scoped_key_model => "This API key works only with Token Pass models at standard speed. " ++
             "Choose one under Token Pass in /models, or use a standard API key.",
         .no_active_pass => "Subscribe in the Token Pass tab at " ++ dashboard_url ++
@@ -410,7 +431,7 @@ pub fn deniedHint(cause: DeniedCause) []const u8 {
 /// What the user can do about `cause`, as notice tree rows; the TUI notice shows these, the CLI keeps `deniedHint`.
 pub fn deniedActionRows(cause: DeniedCause) []const u8 {
     return switch (cause) {
-        .credit_used_up => "└ This API key spends only Token Pass credit. Wait for the next billing period, or use a standard API key or /login.",
+        .credit_used_up => "└ \x1b]8;;" ++ dashboard_url ++ "\x1b\\See when Token Pass credit resets\x1b]8;;\x1b\\",
         .scoped_key_model => "└ This API key works only with Token Pass models at standard speed. Choose one under Token Pass in /models, or use a standard API key.",
         .no_active_pass => "├ \x1b]8;;" ++ dashboard_url ++ "\x1b\\Subscribe to Token Pass\x1b]8;;\x1b\\\n└ Or switch to the team that has Token Pass: /login",
     };
@@ -645,6 +666,39 @@ test "token pass: team notice formats active credit, active fallback, and offers
     try std.testing.expectEqualStrings(plain_offer_line, plain_offer);
 
     try std.testing.expect((try formatTeamNotice(alloc, .none, .osc8)) == null);
+}
+
+test "token pass: the offer names both plans at their prices and links the purchase page" {
+    try std.testing.expectEqualStrings(
+        "Get Vercel Token Pass for $5 a month, or Token Pass Plus for $20 a month (https://vercel.com/get/token-pass).",
+        plain_offer_line,
+    );
+    try std.testing.expectEqualStrings(
+        "Get \x1b]8;;https://vercel.com/get/token-pass\x1b\\Vercel Token Pass\x1b]8;;\x1b\\ for $5 a month, or Token Pass Plus for $20 a month.",
+        offer_line,
+    );
+}
+
+test "token pass: the balance 402 means a used-up pass only for a team with Token Pass" {
+    const balance = "AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at https://vercel.com/acme/~/ai-gateway?modal=top-up.";
+    try std.testing.expectEqual(DeniedCause.credit_used_up, refusalCause(402, balance, true).?);
+    try std.testing.expect(refusalCause(402, balance, false) == null);
+    // The 402 for a model the pass does not pay for names its own remedy.
+    try std.testing.expect(refusalCause(402, "Your Token Pass only covers requests served by the token-pass provider. Other models and providers require a positive AI Gateway credit balance.", true) == null);
+    try std.testing.expect(refusalCause(403, balance, true) == null);
+    try std.testing.expect(refusalCause(429, balance, true) == null);
+    try std.testing.expectEqual(DeniedCause.credit_used_up, refusalCause(403, "Your Vercel Token Pass credits are used up until your next billing cycle.", false).?);
+    try std.testing.expect(refusalCause(402, "Your Vercel Token Pass credits are used up until your next billing cycle.", true) == null);
+}
+
+test "token pass: a used-up pass points at its reset date and names no kind of credential" {
+    // AI Gateway sends this refusal to every credential that cannot fall
+    // back, and its own message names what each one can do.
+    for ([_][]const u8{ deniedHint(.credit_used_up), deniedActionRows(.credit_used_up) }) |text| {
+        try std.testing.expect(std.mem.find(u8, text, dashboard_url) != null);
+        try std.testing.expect(std.mem.find(u8, text, "API key") == null);
+        try std.testing.expect(std.mem.find(u8, text, "login") == null);
+    }
 }
 
 const test_fast: Speeds = .{ .fast_mode = true, .ultrafast_mode = false };
