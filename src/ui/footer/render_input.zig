@@ -219,18 +219,7 @@ pub fn effortMenuProjection(menu: *const effort_menu.State) EffortMenuProjection
     };
 }
 
-/// How much an agent's state asks of the user, which decides how bright the
-/// agent list draws it.
-pub const AgentStateTone = enum {
-    /// Nothing is going on.
-    idle,
-    /// It is working, or finished since the user last looked.
-    active,
-    /// It waits for the user: an approval, a question, or a request only
-    /// the user can continue.
-    needs_user,
-};
-
+/// Declaration order determines both the heading and keyboard traversal.
 pub const ActivityTab = enum {
     all,
     agents,
@@ -245,9 +234,9 @@ pub const ActivityKind = enum { agent, shell, monitor };
 
 pub const AgentsMenuRow = struct {
     kind: ActivityKind = .agent,
-    /// Elapsed time for a shell, or timing and events for a monitor.
-    last: []const u8 = "",
     name: []const u8,
+    /// Stable work ID when the list shows a label instead.
+    preview_name: ?[]const u8 = null,
     /// A child of an agent in the All tree.
     subagent: bool = false,
     /// A subagent's own subagent, drawn on its parent's branch.
@@ -258,19 +247,8 @@ pub const AgentsMenuRow = struct {
     /// the row shows while it has no title; empty for an instance and for a
     /// subagent with none.
     purpose: []const u8 = "",
-    /// The agent profile it runs in, or empty for the main one, which the
-    /// list leaves unnamed.
-    profile: []const u8 = "",
-    /// What it is doing, such as "needs approval", or "working 12s" while a
-    /// subagent is in a tool call, for as long as that call has run.
     state: []const u8,
-    state_tone: AgentStateTone = .idle,
-    /// The model its turns use, as the agent's settings name it, such as
-    /// "anthropic/claude-opus-4-7"; empty when unknown.
-    model: []const u8 = "",
-    /// Its reasoning effort, such as "high", when the model takes one and
-    /// it is not the default; else empty.
-    effort: []const u8 = "",
+    duration: []const u8 = "",
 };
 
 /// Borrowed from the Activity snapshot. Only the highlighted work is wrapped.

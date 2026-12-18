@@ -456,7 +456,7 @@ pub fn Handlers(comptime App: type) type {
                 .new_session = commandNewSession,
                 .launch_instance = commandLaunchInstance,
                 .close_instance = commandCloseInstance,
-                .show_activity = commandShowActivity,
+                .show_activities = commandShowActivities,
                 .show_agents = commandShowAgents,
                 .show_shells = commandShowShells,
                 .reset_session = commandResetSession,
@@ -720,8 +720,8 @@ pub fn Handlers(comptime App: type) type {
             try app.closeInstanceOnScreen();
         }
 
-        fn commandShowActivity(ctx: *anyopaque) !void {
-            try showActivityTab(ctx, .all);
+        fn commandShowActivities(ctx: *anyopaque) !void {
+            try showActivityTab(ctx, app_agents_runtime.AgentsMenu.default_tab);
         }
 
         fn commandShowAgents(ctx: *anyopaque) !void {
@@ -732,7 +732,7 @@ pub fn Handlers(comptime App: type) type {
             try showActivityTab(ctx, .shells);
         }
 
-        fn showActivityTab(ctx: *anyopaque, comptime tab: @TypeOf(.enum_literal)) !void {
+        fn showActivityTab(ctx: *anyopaque, comptime tab: @TypeOf(app_agents_runtime.AgentsMenu.default_tab)) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime @hasDecl(App, "openActivityTab")) try app.openActivityTab(tab);
         }

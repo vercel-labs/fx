@@ -1787,7 +1787,7 @@ test.skipIf(!tmuxAvailable())(
     // The subagent's screen, opened from the agent list: Down opens it on
     // main's row, the next Down selects the subagent, and Enter switches.
     await active.sendKeys("Down");
-    await active.waitForPane((pane) => pane.includes("esc back") && /[├└] ∴ builder /.test(pane), TIMEOUT);
+    await active.waitForPane((pane) => pane.includes("esc back") && /[├└] builder {2,}agent {2,}/.test(pane), TIMEOUT);
     await active.sendKeys("Down");
     await active.waitForText("enter switch", TIMEOUT);
     await active.sendKeys("Enter");

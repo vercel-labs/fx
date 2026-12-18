@@ -13,6 +13,10 @@ pub const Screen = enum { list, detail };
 pub const Row = struct {
     id: []u8,
     label: []u8,
+    explicit_label: bool = false,
+    started_ms: i64 = 0,
+    exec_active: bool = false,
+    next_run_ms: i64 = 0,
     kind: monitor.SourceKind,
     /// Command text for `.stream` / `.scheduled_command`, or prompt text for `.reminder`.
     body: []u8,

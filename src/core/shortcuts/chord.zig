@@ -143,7 +143,7 @@ pub const reserved = [_]Reserved{
     .{ .chord = .{ .key = .{ .char = 'o' }, .ctrl = true }, .why = "opens the full transcript" },
     .{ .chord = .{ .key = .{ .char = 'p' }, .ctrl = true }, .why = "opens the model catalog" },
     .{ .chord = .{ .key = .{ .char = 't' }, .ctrl = true }, .why = "cycles the reasoning effort" },
-    .{ .chord = .{ .key = .{ .char = 'x' }, .ctrl = true }, .why = "opens the activity list" },
+    .{ .chord = .{ .key = .{ .char = 'x' }, .ctrl = true }, .why = "opens Activities" },
     .{ .chord = .{ .key = .{ .named = .enter }, .ctrl = true }, .why = "submits the prompt" },
     .{ .chord = .{ .key = .{ .named = .enter }, .alt = true }, .why = "inserts a newline" },
 };

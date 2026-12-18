@@ -5008,9 +5008,9 @@ const App = struct {
         try InstancesAppRuntime.closeOnScreen(self);
     }
 
-    /// Down and Ctrl+X always start on All.
+    /// Down and Ctrl+X start on the same tab as /activities.
     pub fn openAgentsMenu(self: *App) !void {
-        try self.openActivityTab(.all);
+        try self.openActivityTab(app_agents_runtime.AgentsMenu.default_tab);
     }
 
     pub fn openActivityTab(self: *App, tab: render_input.ActivityTab) !void {
@@ -10702,6 +10702,54 @@ const NullSinkApp = struct {
     }
 };
 
+test "Activities default to All and commands select their own tabs" {
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    app.monitor_enabled = true;
+    defer app.instances.agents_menu.deinit(app.alloc);
+    for ([_]struct { command: ?[]const u8, tab: render_input.ActivityTab }{
+        .{ .command = "/shells", .tab = .shells },
+        .{ .command = null, .tab = .all },
+        .{ .command = "/monitor", .tab = .monitors },
+        .{ .command = "/activities", .tab = .all },
+        .{ .command = "/agents", .tab = .agents },
+    }) |case| {
+        if (case.command) |command| try app.handleCommand(command) else try app.openAgentsMenu();
+        try std.testing.expect(app.instances.agents_menu.open);
+        try std.testing.expectEqual(case.tab, app.instances.agents_menu.tab);
+        try std.testing.expect(App.AgentsAppRuntime.closeMenu(app));
+    }
+}
+
+fn expectActivityKeysOnAll(app: *App) !void {
+    for ([_][]const u8{ "\x1b[B", "\x18" }) |key| {
+        try sendTerminalBytes(app, key);
+        try std.testing.expect(app.instances.agents_menu.open);
+        const list = app.agentsMenuProjection();
+        try std.testing.expectEqual(.all, list.tab);
+        try std.testing.expectEqual(2, list.rows.len);
+        try std.testing.expect(App.AgentsAppRuntime.closeMenu(app));
+    }
+}
+
+test "Activities default to All with only a monitor" {
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    defer app.instances.agents_menu.deinit(app.alloc);
+    const monitors = &app.main_agent.monitors;
+    defer monitors.deinit();
+    const id = try monitors.addReminder(app.alloc, "daily", "Check status", "1d", std.time.ms_per_day, 0, null);
+    defer app.alloc.free(id);
+    app.monitor_enabled = false;
+    try std.testing.expect(!App.AgentsAppRuntime.hasActivity(app));
+    app.monitor_enabled = true;
+    try expectActivityKeysOnAll(app);
+}
+
 test "Activity hovering a shell preserves the screen and removes the card on exit" {
     try expectShellSettlementFrame(true, false);
     try expectShellSettlementFrame(true, true);
@@ -10733,7 +10781,9 @@ fn expectShellSettlementFrame(hover: bool, from_other: bool) !void {
     // In the second case, fx 2 is on screen but the row above belongs to fx 1.
     if (from_other) app.agent_on_screen = try addTestInstanceAgent(app, "second");
     const menu = &app.instances.agents_menu;
+    if (!from_other) try expectActivityKeysOnAll(app);
     menu.open = true;
+    menu.tab = .all;
     defer menu.deinit(alloc);
     _ = try app.shell.appendRawTranscriptEntry(alloc, "unchanged answer");
     const before = try alloc.dupe(u8, app.shell.notebook.transcript.items);
@@ -10751,8 +10801,11 @@ fn expectShellSettlementFrame(hover: bool, from_other: bool) !void {
         try std.testing.expectEqualStrings(before, app.shell.notebook.transcript.items);
         const shown = app.agentsMenuProjection();
         try std.testing.expect(shown.preview != null);
-        try std.testing.expectEqualStrings(shown.preview.?.work.status, shown.rows[shown.selected].state);
-        try std.testing.expectEqualStrings("", shown.rows[shown.selected].last);
+        const row = shown.rows[shown.selected];
+        try std.testing.expectEqualStrings("running", row.state);
+        try std.testing.expect(std.mem.endsWith(u8, row.duration, "s"));
+        var status_buf: [64]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.mem.print(&status_buf, "running {s}", .{row.duration}), shown.preview.?.work.status);
         try std.testing.expectEqual(false, shown.selected_closable);
         for (@import("ui/footer/agents_menu_presentation.zig").hintVariants(shown)) |hint| {
             try std.testing.expect(std.mem.find(u8, hint, "delete") == null);

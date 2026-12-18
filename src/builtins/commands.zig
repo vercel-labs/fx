@@ -840,7 +840,7 @@ const top_level_flags_src = [_]TopLevelFlag{
     },
     .{
         .usage = "--instances <n>",
-        .description = "Start n fx instances in one interactive session, each with its own conversation; Down on an empty composer, Ctrl+X, or /activity lists them to switch",
+        .description = "Start n fx instances in one interactive session, each with its own conversation; Down on an empty composer, Ctrl+X, or /activities opens Activities on All. Tab moves to Agents, Shells, then Monitors if enabled. Shift+Tab goes back",
     },
     .{
         .usage = "--control-dir <path>",
@@ -1023,7 +1023,7 @@ const slash_specs_src = [_]SlashSpec{
 
     .{ .kind = .launch_instance, .command = "/launch", .help_entry = "/launch [profile]", .completion_description = "start another fx instance on this host", .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .close_instance, .command = "/close", .help_entry = "/close", .completion_description = "close the fx instance on screen", .presentation_category = .session },
-    .{ .kind = .show_activity, .command = "/activity", .help_entry = "/activity", .completion_description = "list agents with their subagents, shells, and monitors", .presentation_category = .session },
+    .{ .kind = .show_activities, .command = "/activities", .help_entry = "/activities", .completion_description = "open activities view to see agents, shells, and monitors", .presentation_category = .session },
     .{ .kind = .show_agents, .command = "/agents", .help_entry = "/agents", .completion_description = "list the open agents and switch to one", .presentation_category = .session },
     .{ .kind = .rename_session, .command = "/rename", .help_entry = "/rename [title]", .completion_description = command_specs.rename_description, .presentation_category = .session, .has_args = true, .accepts_payload = true },
     .{ .kind = .fork_session, .command = "/fork", .help_entry = "/fork", .completion_description = "fork the session as it is, or before a prompt", .presentation_category = .session },
@@ -1082,8 +1082,8 @@ pub fn shortcutMayBind(command: []const u8) bool {
     return command_router.chordCommandRoute(command_router.parse(slash_registry, command)) != .refuse;
 }
 
-test "activity commands can be bound to personal shortcuts" {
-    try std.testing.expect(shortcutMayBind("/activity"));
+test "Activities commands can be bound to personal shortcuts" {
+    try std.testing.expect(shortcutMayBind("/activities"));
     try std.testing.expect(shortcutMayBind("/agents"));
     try std.testing.expect(shortcutMayBind("/shells"));
     try std.testing.expect(!shortcutMayBind("/shell reload"));
@@ -1166,7 +1166,7 @@ test "built-in slash commands register exact active order" {
         "/resume",
         "/launch",
         "/close",
-        "/activity",
+        "/activities",
         "/agents",
         "/rename",
         "/fork",

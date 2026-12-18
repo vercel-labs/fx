@@ -2331,15 +2331,23 @@ export function lastComposerLine(pane: string): string | undefined {
   return barLines.at(-1);
 }
 
-// The icon is always bold. Check the style at the name, after any icon reset.
+// Short panes omit the heading. Without it, only accept roots and tree branches.
 export function activityAgentRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
   const rows: Array<{ name: string; selected: boolean }> = [];
+  let inList = false;
   for (const line of paneEscapes.split("\n")) {
     const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
-    const row = /^ {2}(?:(?:[│ ] )*[├└] )?∴ (fx \d+|\S+) {2,}\S/.exec(plain);
+    if (/^ *Activities \d+\b/.test(plain)) {
+      rows.length = 0;
+      inList = true;
+      continue;
+    }
+    if (inList && plain.startsWith("─")) break;
+    if (!inList && !/^  (?:main |fx \d+ |(?:[│ ] )*[├└] )/.test(plain)) continue;
+    const row = /^ {2}(?:(?:[│ ] )*[├└] )?(fx \d+|\S+) {2,}agent {2,}\S/.exec(plain);
     if (!row) continue;
     const name = row[1]!;
-    const prefix = line.slice(0, line.indexOf(name, line.indexOf("∴")));
+    const prefix = line.match(/^(?:[ │├└]|\x1b\[[0-9;]*m)*/)![0];
     let selected = false;
     for (const style of prefix.matchAll(/\x1b\[([0-9;]*)m/g)) {
       for (const code of style[1]!.split(";")) {

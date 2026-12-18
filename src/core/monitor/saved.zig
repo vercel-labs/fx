@@ -50,11 +50,18 @@ pub const Loaded = struct {
     }
 };
 
-/// Returns the positive number `N` from a stable monitor ID `mon-N`, or null
+pub const id_prefix = "monitor-";
+pub const legacy_id_prefix = "mon-";
+
+/// Returns the positive number from a current or legacy monitor ID, or null
 /// for any other string such as an older `shell-N` ID.
 pub fn parseMonitorNumber(id: []const u8) ?u64 {
-    if (!std.mem.startsWith(u8, id, "mon-")) return null;
-    const digits = id["mon-".len..];
+    const digits = if (std.mem.startsWith(u8, id, id_prefix))
+        id[id_prefix.len..]
+    else if (std.mem.startsWith(u8, id, legacy_id_prefix))
+        id[legacy_id_prefix.len..]
+    else
+        return null;
     if (digits.len == 0 or digits.len > 20) return null;
     for (digits) |byte| {
         if (!std.ascii.isDigit(byte)) return null;
@@ -294,7 +301,7 @@ test "a record an fx that named monitors after their label saved still reads int
     var loaded = decode(alloc, text).?;
     defer loaded.deinit();
     try std.testing.expectEqual(@as(usize, 2), loaded.entries.len);
-    // Such ids are no mon-N number, so the next minted id starts at mon-1.
+    // Non-numeric IDs leave the counter at its starting value.
     try std.testing.expectEqual(@as(u64, 1), loaded.next_id);
     const restart = try note(alloc, loaded.entries);
     defer alloc.free(restart);
@@ -304,7 +311,7 @@ test "a record an fx that named monitors after their label saved still reads int
 test "a record reads back what was saved" {
     const text = try encode(std.testing.allocator, 4, &.{
         .{ .id = "mon-1", .label = "ci", .command = "gh pr checks 9 --watch", .until = "merged" },
-        .{ .id = "mon-2", .label = "log \"a\"", .command = "tail -f build.log" },
+        .{ .id = "monitor-2", .label = "log \"a\"", .command = "tail -f build.log" },
     });
     defer std.testing.allocator.free(text);
     var loaded = decode(std.testing.allocator, text).?;
@@ -314,7 +321,7 @@ test "a record reads back what was saved" {
     try std.testing.expectEqualStrings("mon-1", loaded.entries[0].id);
     try std.testing.expectEqualStrings("ci", loaded.entries[0].label);
     try std.testing.expectEqualStrings("merged", loaded.entries[0].until.?);
-    try std.testing.expectEqualStrings("mon-2", loaded.entries[1].id);
+    try std.testing.expectEqualStrings("monitor-2", loaded.entries[1].id);
     try std.testing.expectEqualStrings("tail -f build.log", loaded.entries[1].command);
     try std.testing.expectEqualStrings("log \"a\"", loaded.entries[1].label);
     try std.testing.expect(loaded.entries[1].until == null);
@@ -349,7 +356,10 @@ test "a saved record keeps next_id, mon-N ids, and until, and reads old shell-N 
     try std.testing.expect(oldest_loaded.entries[0].until == null);
 }
 
-test "parseMonitorNumber parses only positive mon-N ids" {
+test "parseMonitorNumber parses positive monitor IDs in both formats" {
+    try std.testing.expectEqual(@as(?u64, 42), parseMonitorNumber("monitor-42"));
+    try std.testing.expectEqual(@as(?u64, null), parseMonitorNumber("monitor-0"));
+    try std.testing.expectEqual(@as(?u64, null), parseMonitorNumber("monitor-1x"));
     try std.testing.expectEqual(@as(?u64, 1), parseMonitorNumber("mon-1"));
     try std.testing.expectEqual(@as(?u64, 42), parseMonitorNumber("mon-42"));
     try std.testing.expectEqual(@as(?u64, null), parseMonitorNumber("mon-0"));

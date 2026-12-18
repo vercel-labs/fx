@@ -6973,14 +6973,18 @@ test "Activity owns both tab keys on work rows without changing permissions" {
     const menu = &app.instances.agents_menu;
     menu.open = true;
     const mode = app.permission_engine.mode;
+    try std.testing.expectEqual(.all, menu.tab);
     try feedRoutingBytes(&app, "\x1b[Z");
     try std.testing.expectEqual(.shells, menu.tab);
     try std.testing.expectEqual(mode, app.permission_engine.mode);
     try feedRoutingBytes(&app, "\x1b[Z");
     try std.testing.expectEqual(.agents, menu.tab);
     try std.testing.expectEqual(mode, app.permission_engine.mode);
+    try feedRoutingBytes(&app, "\x1b[Z");
+    try std.testing.expectEqual(.all, menu.tab);
+    try std.testing.expectEqual(mode, app.permission_engine.mode);
     try feedRoutingBytes(&app, "\t");
-    try std.testing.expectEqual(.shells, menu.tab);
+    try std.testing.expectEqual(.agents, menu.tab);
     try std.testing.expectEqual(mode, app.permission_engine.mode);
 }
 

@@ -183,11 +183,16 @@ const ActivityKey = struct {
 
     fn work(agent: ?*ChildAgent, row: render_input.AgentsMenuRow) !ActivityKey {
         var key: ActivityKey = .{ .agent = agent, .kind = row.kind };
-        if (row.name.len > key.id.len) return error.ActivityIdTooLong;
-        @memcpy(key.id[0..row.name.len], row.name);
+        const id = workId(row);
+        if (id.len > key.id.len) return error.ActivityIdTooLong;
+        @memcpy(key.id[0..id.len], id);
         return key;
     }
 };
+
+fn workId(row: render_input.AgentsMenuRow) []const u8 {
+    return row.preview_name orelse row.name;
+}
 
 const ActivityItem = struct {
     key: ActivityKey,
@@ -276,6 +281,19 @@ pub const ActivityClock = struct {
         return @max(0, @divCeil(next_ms, std.time.ms_per_s) - self.now_s);
     }
 
+    /// Freeze a paused turn at the same whole-second boundary as the other rows.
+    fn turnElapsed(self: ActivityClock, state: InstanceState, started_ms: i64, waiting_since_ms: i64) ?i64 {
+        switch (state) {
+            .working, .waiting, .needs_approval, .has_question, .needs_you => {},
+            .idle, .finished, .stopped, .failed => return null,
+        }
+        const elapsed_ms = @import("../output/turn_clock.zig").elapsedMs(.{
+            .started_ms = started_ms,
+            .waiting_since_ms = waiting_since_ms,
+        }, self.now_ms) orelse return null;
+        return ActivityClock.init(started_ms + elapsed_ms).elapsed(started_ms);
+    }
+
     fn nextTick(self: ActivityClock) i64 {
         return (self.now_s + 1) *| std.time.ms_per_s;
     }
@@ -288,6 +306,8 @@ pub const ActivityClock = struct {
 /// and Esc or Ctrl+X go back to `origin`. Up on the first row closes it with
 /// the agent shown kept (`tests/tla/agents_menu/spec/AgentsMenu.tla`).
 pub const AgentsMenu = struct {
+    pub const default_tab: render_input.ActivityTab = .all;
+
     open: bool = false,
     /// The highlighted agent's place in the switch list, from 0, as
     /// `switchList` last found `highlight` there.
@@ -305,7 +325,7 @@ pub const AgentsMenu = struct {
     /// The agent whose close the first Delete armed, until the second
     /// closes it or another key disarms it. Compared by address only.
     close_armed: ?ActivityKey = null,
-    tab: render_input.ActivityTab = .all,
+    tab: render_input.ActivityTab = default_tab,
     work_highlight: ?ActivityKey = null,
     clock_refresh_ms: ?i64 = null,
     shell_stopping: bool = false,
@@ -324,9 +344,6 @@ pub const AgentsMenu = struct {
     rows: std.ArrayList(render_input.AgentsMenuRow) = .empty,
     /// Backs the instance names in `rows`, such as "fx 12". Owned.
     names: std.ArrayList(u8) = .empty,
-    /// Backs each subagent row's state with the time its turn has run, such
-    /// as "working 12s". Owned.
-    activities: std.ArrayList(u8) = .empty,
 
     fn cycleTab(self: *AgentsMenu, delta: i32, monitors_enabled: bool) bool {
         if (!self.open) return false;
@@ -353,7 +370,6 @@ pub const AgentsMenu = struct {
         self.items.deinit(alloc);
         self.rows.deinit(alloc);
         self.names.deinit(alloc);
-        self.activities.deinit(alloc);
         if (self.draft) |*draft| draft.deinit(alloc);
         self.* = .{};
     }
@@ -371,15 +387,12 @@ pub const AgentsMenu = struct {
 
 /// Room for an instance's name in the agent list, such as "fx 12".
 const instance_name_bytes = 24;
-/// Room for a subagent row's state with the time its turn has run, such
-/// as "working 59m59s".
-const activity_bytes = 32;
-
-fn timedState(buf: *[activity_bytes]u8, label: []const u8, seconds: i64) ![]const u8 {
-    var writer = std.Io.Writer.fixed(buf);
-    try writer.print("{s} ", .{label});
+/// The Activity snapshot arena owns the formatted duration.
+pub fn activityTime(arena: Allocator, seconds: i64) ![]const u8 {
+    var buf: [32]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
     try activity_status.writeElapsed(&writer, seconds);
-    return writer.buffered();
+    return arena.dupe(u8, writer.buffered());
 }
 
 /// What an instance is doing, as the instance list shows it, most urgent
@@ -424,15 +437,6 @@ const InstanceState = enum {
             .needs_approval, .has_question, .needs_you, .waiting => .attention,
             .working => .working,
             .finished, .idle, .failed, .stopped => .idle,
-        };
-    }
-
-    /// How bright the agent list draws it.
-    fn tone(self: InstanceState) render_input.AgentStateTone {
-        return switch (self) {
-            .needs_approval, .has_question, .needs_you => .needs_user,
-            .waiting, .working, .finished => .active,
-            .idle, .failed, .stopped => .idle,
         };
     }
 };
@@ -698,7 +702,6 @@ test "a failed or stopped row asks no more of the user than an idle one and sort
     try std.testing.expectEqualStrings("stopped", InstanceState.stopped.label());
     for ([_]InstanceState{ .failed, .stopped }) |state| {
         try std.testing.expectEqual(InstanceState.idle.urgency(), state.urgency());
-        try std.testing.expectEqual(InstanceState.idle.tone(), state.tone());
         try std.testing.expect(busyAs(state) == null);
         // Never more urgent than another state that is not busy, so it never
         // stands for the busiest agent.
@@ -3115,7 +3118,7 @@ pub fn Runtime(comptime App: type) type {
         /// Opens the agent list on the agent on screen, which Esc and Ctrl+X
         /// go back to.
         pub fn openMenu(app: *App) !void {
-            try openMenuTab(app, .all);
+            try openMenuTab(app, AgentsMenu.default_tab);
         }
 
         pub fn openMenuTab(app: *App, tab: render_input.ActivityTab) !void {
@@ -3343,7 +3346,7 @@ pub fn Runtime(comptime App: type) type {
         fn appendWork(app: *App, owner: ?*ChildAgent, row: render_input.AgentsMenuRow, work: render_input.ActivityWork, can_stop: bool) !void {
             const menu = &app.instances.agents_menu;
             const search = searchText(app);
-            if (search.len != 0 and !matchesSearchText(row.name, row.title, work.command, search)) return;
+            if (search.len != 0 and !matchesSearchText(row.name, row.title, row.preview_name orelse "", search)) return;
             var child = row;
             child.subagent = true;
             child.nested = !isInstance(owner);
@@ -3351,24 +3354,15 @@ pub fn Runtime(comptime App: type) type {
             try menu.rows.append(app.alloc, child);
         }
 
-        fn activityTime(arena: Allocator, seconds: i64) ![]const u8 {
-            var buf: [activity_bytes]u8 = undefined;
-            var writer = std.Io.Writer.fixed(&buf);
-            try activity_status.writeElapsed(&writer, seconds);
-            return arena.dupe(u8, writer.buffered());
-        }
-
         fn appendShells(app: *App, owner: ?*ChildAgent, agent: *AppAgent, arena: Allocator, clock: ActivityClock) !void {
             const menu = &app.instances.agents_menu;
             for (try agent.managed_executions.runningShells(arena)) |shell| {
-                var state_buf: [activity_bytes]u8 = undefined;
-                const state = try timedState(&state_buf, if (shell.stopping) "stopping" else "running", clock.elapsed(shell.started_ms));
                 const row: render_input.AgentsMenuRow = .{
                     .kind = .shell,
                     .name = shell.execution_id,
                     .title = shell.command,
-                    .state = try arena.dupe(u8, state),
-                    .state_tone = .active,
+                    .state = if (shell.stopping) "stopping" else "running",
+                    .duration = try activityTime(arena, clock.elapsed(shell.started_ms)),
                 };
                 // A tty stop also needs the terminal host's bridge revocation and settlement.
                 const can_stop = shell.backend == .captured and !shell.stopping;
@@ -3380,7 +3374,7 @@ pub fn Runtime(comptime App: type) type {
                 }
                 const previous_len = menu.items.items.len;
                 try appendWork(app, owner, row, .{
-                    .status = row.state,
+                    .status = try arena.print("{s} {s}", .{ row.state, row.duration }),
                     .facts = facts.items,
                     .command = shell.command,
                     .output = shell.output,
@@ -3407,18 +3401,15 @@ pub fn Runtime(comptime App: type) type {
             try menu.rows.ensureTotalCapacity(app.alloc, order.items.len);
             menu.names.clearRetainingCapacity();
             try menu.names.ensureTotalCapacity(app.alloc, order.items.len * instance_name_bytes);
-            menu.activities.clearRetainingCapacity();
-            try menu.activities.ensureTotalCapacity(app.alloc, order.items.len * activity_bytes);
             const clock = ActivityClock.init(io_mod.milliTimestamp());
             for (order.items) |target| {
                 const agent = targetAgent(app, target);
                 if ((menu.tab == .all or menu.tab == .agents) and (searchText(app).len == 0 or matchesSearch(app, target, searchText(app)))) {
                     const subagent: ?*ChildAgent = if (target) |child| (if (child.agent.role == .subagent) child else null) else null;
-                    const model = provider_runtime.modelOf(app, agent);
                     const state = stateOf(app, target);
                     const name = noteName(app, target, menu.names.addManyAsArrayAssumeCapacity(instance_name_bytes));
-                    const activity_state = rowActivityState(subagent, state, clock, menu.activities.addManyAsArrayAssumeCapacity(activity_bytes));
-                    if (activity_state != null and subagent.?.agent.stream.waiting_since_ms <= 0) menu.clock_refresh_ms = clock.nextTick();
+                    const elapsed = clock.turnElapsed(state, agent.stream.turn_started_ms, agent.stream.waiting_since_ms);
+                    if (elapsed != null and agent.stream.waiting_since_ms <= 0) menu.clock_refresh_ms = clock.nextTick();
                     try menu.items.append(app.alloc, .{ .key = .{ .agent = target } });
                     try menu.rows.append(app.alloc, .{
                         .name = name,
@@ -3427,13 +3418,8 @@ pub fn Runtime(comptime App: type) type {
                         .nested = if (subagent) |child| searchText(app).len == 0 and parentSubagent(app, child) != null else false,
                         .title = agent.session_title.items,
                         .purpose = purposeOf(target),
-                        // A subagent's own agent never loads its profile; its
-                        // host's list says which one it runs in.
-                        .profile = listedProfile(if (subagent) |child| child.profile else agent.profile.profile.name),
-                        .state = activity_state orelse state.label(),
-                        .state_tone = state.tone(),
-                        .model = model,
-                        .effort = effortLabel(app, agent, model),
+                        .state = state.label(),
+                        .duration = if (elapsed) |seconds| try activityTime(arena, seconds) else "",
                     });
                 }
                 if (comptime background_tools and agents.hasAgentField(App, "managed_executions")) {
@@ -3446,7 +3432,7 @@ pub fn Runtime(comptime App: type) type {
                         for (try @import("app_monitor_runtime.zig").Runtime(App).activityRows(agent, arena, clock)) |entry| {
                             const previous_len = menu.items.items.len;
                             try appendWork(app, target, entry.row, entry.work, true);
-                            if (entry.counting_down and menu.items.items.len != previous_len) menu.clock_refresh_ms = clock.nextTick();
+                            if (entry.ticking and menu.items.items.len != previous_len) menu.clock_refresh_ms = clock.nextTick();
                         }
                     }
                 }
@@ -3477,7 +3463,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !background_tools) return;
             const menu = &app.instances.agents_menu;
             if (!menu.items.items[menu.selected].can_stop) return;
-            const id = menu.rows.items[menu.selected].name;
+            const id = workId(menu.rows.items[menu.selected]);
             const agent = targetAgent(app, key.agent);
             switch (key.kind) {
                 .shell => if (comptime agents.hasAgentField(App, "managed_executions")) try agent.managed_executions.requestStop(id, false),
@@ -3485,11 +3471,6 @@ pub fn Runtime(comptime App: type) type {
                 .agent => return,
             }
             app.shell.render_requests.request(.footer);
-        }
-
-        /// The profile the agent list names: none for the main one.
-        fn listedProfile(name: []const u8) []const u8 {
-            return if (std.mem.eql(u8, name, profiles.main_name)) "" else name;
         }
 
         /// A key was pressed in the open list. A run of close key presses
@@ -4226,22 +4207,6 @@ pub fn Runtime(comptime App: type) type {
 
         fn screenOf(app: *App, child: ?*ChildAgent) *ScreenSlot {
             return if (child) |value| &value.screen else &app.main_screen;
-        }
-
-        /// A working subagent's state with the time its turn has run, such as
-        /// "working 12m3s", written into `buf`. Keep the turn's wait pause
-        /// but align the displayed seconds with the other Activity rows.
-        fn rowActivityState(subagent: ?*ChildAgent, state: InstanceState, clock: ActivityClock, buf: *[activity_bytes]u8) ?[]const u8 {
-            if (state != .working) return null;
-            const child = subagent orelse return null;
-            const stream = &child.agent.stream;
-            const duration = @import("../output/turn_clock.zig").elapsedMs(.{
-                .started_ms = stream.turn_started_ms,
-                .waiting_since_ms = stream.waiting_since_ms,
-            }, clock.now_ms) orelse return null;
-            const reading = if (stream.waiting_since_ms > 0) ActivityClock.init(stream.turn_started_ms + duration) else clock;
-            const seconds = reading.elapsed(stream.turn_started_ms);
-            return timedState(buf, state.label(), seconds) catch null;
         }
 
         /// Whether the turn `child`'s worker has finished is still being
@@ -6621,12 +6586,26 @@ test "Activity elapsed times 300ms apart tick together on the next whole second"
     try std.testing.expect(menu.clockDue(3000));
 }
 
-test "Activity timed shell states tick with working agents" {
-    var buf: [activity_bytes]u8 = undefined;
+test "Activity shell and turn durations tick together and pause for waits" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
     const before = ActivityClock.init(46999);
     const after = ActivityClock.init(47000);
-    try std.testing.expectEqualStrings("running 45s", try timedState(&buf, "running", before.elapsed(1750)));
-    try std.testing.expectEqualStrings("running 46s", try timedState(&buf, "running", after.elapsed(1750)));
-    try std.testing.expectEqualStrings("working 46s", try timedState(&buf, "working", after.elapsed(1450)));
-    try std.testing.expectEqualStrings("stopping 6m2s", try timedState(&buf, "stopping", 362));
+    try std.testing.expectEqualStrings("45s", try activityTime(arena, before.elapsed(1750)));
+    try std.testing.expectEqualStrings("46s", try activityTime(arena, after.elapsed(1750)));
+    try std.testing.expectEqualStrings("46s", try activityTime(arena, after.turnElapsed(.working, 1450, 0).?));
+    try std.testing.expectEqualStrings("6m2s", try activityTime(arena, 362));
+    for ([_]InstanceState{ .working, .waiting, .needs_approval, .has_question, .needs_you }) |state| {
+        try std.testing.expectEqual(45, after.turnElapsed(state, 1450, 46999).?);
+    }
+    try std.testing.expect(after.turnElapsed(.idle, 1450, 0) == null);
+    try std.testing.expect(after.turnElapsed(.working, 0, 0) == null);
+}
+
+test "Activity monitor identity follows the preview ID rather than the label" {
+    const row: render_input.AgentsMenuRow = .{ .kind = .monitor, .name = "daily", .preview_name = "monitor-2", .title = "check status", .state = "running" };
+    const key = try ActivityKey.work(null, row);
+    try std.testing.expectEqualStrings("monitor-2", std.mem.sliceTo(&key.id, 0));
+    try std.testing.expectEqualStrings("monitor-2", workId(row));
 }
