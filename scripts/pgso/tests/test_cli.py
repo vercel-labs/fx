@@ -4,11 +4,13 @@ import contextlib
 import dataclasses
 import io
 import json
+import os
 import pathlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -19,7 +21,7 @@ from scripts.pgso.__main__ import (
     parse_args,
     run_command,
 )
-from scripts.pgso import macos
+from scripts.pgso import macos, runner
 from scripts.pgso.model import PgsoError
 from scripts.pgso.pipeline import PipelinePaths
 from scripts.pgso.runner import CommandResult
@@ -500,6 +502,116 @@ class PgsoCliTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(PgsoError, "requires Hyperfine 1.20.0"):
                 _runtime_versions(arguments, paths)
+
+    def run_seed(self, output, build_control, emit_bitcode) -> None:
+        @dataclasses.dataclass(frozen=True)
+        class ToolchainInfo:
+            host_arch: str = "arm64"
+            target: str = "aarch64-macos"
+            zig_version: str = "0.17.1"
+            llvm_version: str = "22.1.8"
+            platform: object = macos
+
+        @dataclasses.dataclass(frozen=True)
+        class CorpusInfo:
+            manifest_path: pathlib.Path
+            manifest_sha256: str
+            intentional_exclusions: tuple[str, ...] = ()
+
+        arguments = parse_args([*self.required_arguments("build")[:-1], str(output)])
+        with (
+            mock.patch.multiple(
+                "scripts.pgso.__main__",
+                Toolchain=mock.DEFAULT,
+                _runtime_versions=mock.Mock(return_value=(self.root / "bun", self.root / "hyperfine", {"runtime": "ok"})),
+                load_corpus=mock.Mock(return_value=CorpusInfo(self.root / "corpus.json", "c" * 64)),
+                _git_output=mock.Mock(side_effect=["a" * 40, ""]),
+                build_control=mock.Mock(side_effect=build_control),
+                emit_bitcode=mock.Mock(side_effect=emit_bitcode),
+                build_instrumented=mock.Mock(return_value=()),
+                merge_profile_batch=mock.Mock(side_effect=lambda _tc, _p, out, _log: out.write_bytes(b"prof") and 0),
+                read_sha256=mock.Mock(return_value="s" * 64),
+                profile_evidence=mock.Mock(return_value={}),
+            ) as mocks,
+            mock.patch.object(macos, "read_control_identity", return_value={"minimum_macos": "15.0"}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            mocks["Toolchain"].discover.return_value = ToolchainInfo()
+            run_command(arguments)
+
+    def test_build_command_runs_control_and_bitcode_concurrently_when_opted_in(self) -> None:
+        control = self.root / "control"
+        control.write_bytes(b"control")
+        for workers in (1, 2):
+            with self.subTest(workers=workers), mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": str(workers)}):
+                output = self.root / f"build-{workers}"
+                barrier = threading.Barrier(workers, timeout=5)
+                events: list[str] = []
+
+                def build(*args):
+                    events.append("control:start")
+                    barrier.wait()
+                    events.append("control:done")
+                    return control
+
+                def emit(*args):
+                    events.append("bitcode:start")
+                    barrier.wait()
+                    events.append("bitcode:done")
+                    return "b" * 64
+
+                self.run_seed(output, build, emit)
+                payload = json.loads((output / "manifest.json").read_text())
+                self.assertEqual("passed", payload["status"])
+                self.assertEqual("build-complete", payload["stage"])
+                self.assertEqual(
+                    ["validate", "validate", "control", "control", "bitcode", "bitcode", "instrumented", "instrumented", "build-complete"],
+                    [entry["name"] for entry in payload["stages"]],
+                )
+                if workers == 1:
+                    self.assertEqual(["control:start", "control:done", "bitcode:start", "bitcode:done"], events)
+                else:
+                    self.assertEqual({"control:start", "bitcode:start"}, set(events[:2]))
+
+    def test_build_command_records_the_stage_of_the_reported_error(self) -> None:
+        for failing in ("bitcode", "control", "both"):
+            with self.subTest(failing=failing), mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "2"}):
+                output = self.root / f"fail-{failing}"
+                started = threading.Barrier(2, timeout=5)
+                cancelled = threading.Event()
+
+                def attempt(stage, *args):
+                    started.wait()
+                    if failing == stage or (failing == "both" and stage == "bitcode"):
+                        raise PgsoError(f"{stage} failed")
+                    self.assertTrue(runner._worker_cancel_event().wait(5))
+                    if failing == "both":
+                        raise PgsoError("control failed")
+                    cancelled.set()
+                    raise runner.PipelineCancelled("cancelled")
+
+                with self.assertRaises(PgsoError) as raised:
+                    self.run_seed(output, lambda *a: attempt("control"), lambda *a: attempt("bitcode"))
+                payload = json.loads((output / "manifest.json").read_text())
+                self.assertEqual("failed", payload["status"])
+                self.assertEqual(f"{payload['stage']} failed", str(raised.exception))
+                if failing != "both":
+                    self.assertTrue(cancelled.is_set())
+                    self.assertEqual(failing, payload["stage"])
+                self.assertFalse(payload["eligible"])
+
+    def test_help_documents_pgso_build_workers_and_invalid_value_fails_validation(self) -> None:
+        from scripts.pgso.__main__ import _parser
+
+        self.assertIn("PGSO_BUILD_WORKERS", _parser().format_help())
+        arguments = parse_args(self.required_arguments("build"))
+        with mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "0"}), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(PgsoError, "PGSO_BUILD_WORKERS"):
+                run_command(arguments)
+        payload = json.loads((arguments.output_dir / "manifest.json").read_text())
+        self.assertEqual("failed", payload["status"])
+        self.assertEqual("validate", payload["stage"])
+        self.assertFalse(payload["eligible"])
 
 
 if __name__ == "__main__":
