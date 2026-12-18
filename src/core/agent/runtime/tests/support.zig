@@ -875,6 +875,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// The window closes while the out-of-credits picker is up: every
     /// request in flight is closed, as SIGHUP does, before the answer.
     close_window_at_out_of_credits: bool = false,
+    /// Set as the out-of-credits card answers, as a message the person sends
+    /// right then does.
+    cancel_at_out_of_credits: ?*std.atomic.Value(bool) = null,
     /// The Gateway model a subagent's waiting request continues on, as the
     /// view's picker chose it; taken once. Null: the request keeps its model.
     continue_model: ?[]const u8 = null,
@@ -1012,6 +1015,13 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Records each prompt the runtime hands back to the composer.
     capture_restored_prompts: bool = false,
     restored_prompts: std.ArrayList([]u8) = .empty,
+    /// The host fails each give-back, so the turn keeps its prompt.
+    give_back_fails: bool = false,
+    /// The input the last give-back said the turn took its prompt from.
+    given_back_input_id: ?u64 = null,
+    /// Each copy of a prompt the runtime puts in the composer while its
+    /// turn keeps the prompt, captured with `capture_restored_prompts`.
+    copied_prompts: std.ArrayList([]u8) = .empty,
     cancel_on_recovery_reservation: ?*std.atomic.Value(bool) = null,
     cancel_on_settled_checkpoint: ?*std.atomic.Value(bool) = null,
     route_recovery_status_error_attempt: ?usize = null,
@@ -1152,6 +1162,7 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.session_notices);
         freeStringList(self.alloc, &self.session_notice_topics);
         freeStringList(self.alloc, &self.restored_prompts);
+        freeStringList(self.alloc, &self.copied_prompts);
         for (self.interactive_notices.items) |notice| types.freeSemanticNotice(self.alloc, notice);
         self.interactive_notices.deinit(self.alloc);
         self.settled_launch_efforts.deinit(self.alloc);
@@ -1264,8 +1275,8 @@ pub const FakeAgentRuntimeDeps = struct {
                 .set = setRecoveryCheckpoint,
                 .clear = clearRecoveryCheckpoint,
             } else null,
-            .restore_failed_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreFailedPrompt else null,
-            .restore_cancelled_model_rejection_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreCancelledModelRejectionPrompt else null,
+            .give_back_prompt = if (self.capture_restored_prompts or self.record_restored_prompt or self.give_back_fails) giveBackPrompt else null,
+            .copy_prompt_back = if (self.capture_restored_prompts or self.record_restored_prompt or self.give_back_fails) copyPromptBack else null,
             .confirm_session_writer = confirmSessionWriter,
             .propagate_grant = @This().propagateGrant,
             .push_event = pushEvent,
@@ -1346,22 +1357,24 @@ pub const FakeAgentRuntimeDeps = struct {
         self.recovery_checkpoint_clears += 1;
     }
 
-    fn restoreFailedPrompt(raw: *anyopaque, prompt: []const u8) !void {
+    fn giveBackPrompt(raw: *anyopaque, prompt: []const u8, taken: ?u64) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        if (self.record_restored_prompt) try self.record("restore_failed_prompt:{s}", .{prompt});
+        if (self.give_back_fails) return error.TestGiveBackFailed;
+        if (self.record_restored_prompt) try self.record("give_back_prompt:{s}", .{prompt});
+        self.given_back_input_id = taken;
         if (!self.capture_restored_prompts) return;
         const owned = try self.alloc.dupe(u8, prompt);
         errdefer self.alloc.free(owned);
         try self.restored_prompts.append(self.alloc, owned);
     }
 
-    fn restoreCancelledModelRejectionPrompt(raw: *anyopaque, prompt: []const u8) !void {
+    fn copyPromptBack(raw: *anyopaque, prompt: []const u8, copy: worker_runtime.PromptCopy, _: ?u64) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        if (self.record_restored_prompt) try self.record("restore_cancelled_model_rejection_prompt:{s}", .{prompt});
+        if (self.record_restored_prompt) try self.record("copy_prompt_back:{s}:{s}", .{ @tagName(copy), prompt });
         if (!self.capture_restored_prompts) return;
         const owned = try self.alloc.dupe(u8, prompt);
         errdefer self.alloc.free(owned);
-        try self.restored_prompts.append(self.alloc, owned);
+        try self.copied_prompts.append(self.alloc, owned);
     }
 
     fn setRecoveryCheckpoint(
@@ -1716,6 +1729,7 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.out_of_credits_count += 1;
         if (self.close_window_at_out_of_credits) _ = runtime_request_recovery.RequestRecovery.closeActive();
+        if (self.cancel_at_out_of_credits) |flag| flag.store(true, .seq_cst);
         if (self.out_of_credits_index < self.out_of_credits_choices.len) {
             const choice = self.out_of_credits_choices[self.out_of_credits_index];
             self.out_of_credits_index += 1;

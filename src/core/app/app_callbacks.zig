@@ -561,12 +561,8 @@ pub fn Bindings(comptime App: type) type {
                 .push_session_notice = agentPushSessionNotice,
                 .push_route_recovery_status = agentPushRouteRecoveryStatus,
                 .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
-                .restore_failed_prompt = agentRestoreFailedPrompt,
-                .restore_cancelled_model_rejection_prompt = agentRestoreCancelledModelRejectionPrompt,
-                .withdraw_accepted_input = if (comptime runtime_profile.allows(App, .durable_sessions) and agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null) agentWithdrawAcceptedInput else null
-                else
-                    null,
+                .give_back_prompt = agentGiveBackPrompt,
+                .copy_prompt_back = agentCopyPromptBack,
                 .push_command_output_complete = agentPushCommandOutputComplete,
                 .push_http_error = agentPushHttpError,
                 .refresh_gateway_credential = if (comptime @hasField(App, "auth"))
@@ -1810,22 +1806,38 @@ pub fn Bindings(comptime App: type) type {
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .route_recovery_status = &status });
         }
 
-        fn agentRestoreFailedPrompt(ctx: *anyopaque, prompt: []const u8) !void {
+        /// `give_back_prompt`: the session leaves the turn out and keeps the
+        /// prompt as an unsent input in one write, then the prompt goes to
+        /// this agent's composer. Once the write landed the prompt is safe in
+        /// the log, so an event the queue cannot take leaves it there for the
+        /// next open of the session, and the turn still counts as given back.
+        fn agentGiveBackPrompt(ctx: *anyopaque, prompt: []const u8, taken: ?u64) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            var kept = try app_session_runtime.Runtime(App).giveBackOpenTurn(agent, prompt, taken);
+            defer kept.deinit();
+            // pushEvent copies the payload into the queue's ownership.
+            app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .prompt_given_back = .{
+                .text = @constCast(prompt),
+                .input_id = kept.input_id,
+                .session_id = kept.session_id,
+            } }) catch |err| {
+                debug_trace.logf("session", "event=given_back_prompt_left_in_log bytes={d} input={?d} err={s}", .{ prompt.len, kept.input_id, @errorName(err) });
+                if (kept.input_id == null) return err;
+            };
+        }
+
+        /// `copy_prompt_back`: the turn keeps its prompt, and a copy goes to
+        /// this agent's composer.
+        fn agentCopyPromptBack(ctx: *anyopaque, prompt: []const u8, copy: worker_runtime.PromptCopy, taken: ?u64) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             // pushEvent copies the payload into the queue's ownership.
-            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .restore_failed_prompt = @constCast(prompt) });
-        }
-
-        fn agentRestoreCancelledModelRejectionPrompt(ctx: *anyopaque, prompt: []const u8) !void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            const app = appOf(agent);
-            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .restore_cancelled_model_rejection_prompt = @constCast(prompt) });
-        }
-
-        fn agentWithdrawAcceptedInput(ctx: *anyopaque, input_id: u64) !void {
-            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            try app_session_runtime.Runtime(App).withdrawAcceptedInput(agent, input_id);
+            try app_worker_runtime.Runtime(App).pushEvent(app, agent, .{ .prompt_given_back = .{
+                .text = @constCast(prompt),
+                .copy = copy,
+            } });
+            if (taken) |input_id| try app_session_runtime.Runtime(App).withdrawAcceptedInput(agent, input_id);
         }
 
         fn agentPushCommandOutputComplete(ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) !void {
@@ -4197,7 +4209,7 @@ test "eb03: copyOwnedSteering preserves input_id across arena copy" {
     try std.testing.expectEqual(@as(?u64, null), copied[1].input_id);
 }
 
-test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session is active" {
+test "eb03: a given-back prompt moves from the turn's input to one unsent input in the session log" {
     const alloc = std.testing.allocator;
     const session_adapter = @import("../session/session_adapter.zig");
     const session_codec = @import("../session/session_codec.zig");
@@ -4279,8 +4291,9 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
         app.selected_model.deinit(alloc);
     }
 
+    // With no session log, the prompt only goes to the composer.
     const without_session = Bindings(CallbackSessionApp).agentRuntimeDeps(&app, app.agent());
-    try std.testing.expect(without_session.withdraw_accepted_input == null);
+    try without_session.give_back_prompt.?(without_session.ctx, "no log prompt", null);
 
     const prefs = session_codec.DurableSessionPreferences{
         .provider = model_provider.ProviderId.gateway,
@@ -4296,13 +4309,16 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
     app.agent().session_persistence.v2 = v2;
 
     const with_session = Bindings(CallbackSessionApp).agentRuntimeDeps(&app, app.agent());
-    try std.testing.expect(with_session.withdraw_accepted_input != null);
-    const input_id = try v2.recordInputAccepted("restored prompt");
-    try with_session.withdraw_accepted_input.?(with_session.ctx, input_id);
+    // The turn took the prompt from its accepted input and reached the disk.
+    const taken = try v2.recordInputAccepted(" restored prompt\n");
+    try v2.appendProgress(.{ .text = @constCast(" restored prompt\n"), .input_id = taken }, .{}, .{});
+    try with_session.give_back_prompt.?(with_session.ctx, " restored prompt\n", taken);
 
     var pending = try v2.pendingAcceptedInputs(alloc);
     defer pending.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), pending.ids.len);
+    try std.testing.expectEqual(@as(usize, 1), pending.ids.len);
+    try std.testing.expect(pending.ids[0] > taken);
+    try std.testing.expectEqualStrings(" restored prompt\n", pending.texts[0]);
 }
 
 const PacerKeyEntryApp = struct {
