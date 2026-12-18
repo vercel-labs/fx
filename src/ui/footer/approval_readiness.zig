@@ -10,7 +10,7 @@ const ApprovalProjection = approval_prompt.Projection;
 /// frame must have shown selected; `choice_index` is the choice the key picks,
 /// whose label a frame must have shown whole. A digit picks another choice in
 /// the same key; Enter picks the shown one.
-pub const SettledApproval = struct {
+const SettledApproval = struct {
     request_id: u64,
     file: bool,
     rows: u16,

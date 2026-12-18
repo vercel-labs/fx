@@ -18,8 +18,8 @@ const debug_trace = @import("../shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const per_session_payload_limit: u64 = 64 * 1024 * 1024;
-pub const profile_payload_limit: u64 = 512 * 1024 * 1024;
+const per_session_payload_limit: u64 = 64 * 1024 * 1024;
+const profile_payload_limit: u64 = 512 * 1024 * 1024;
 const default_segment_bytes: u64 = 1024 * 1024;
 const max_record_bytes: usize = 1024 * 1024;
 const max_event_bytes: usize = 64 * 1024;
@@ -33,7 +33,7 @@ const checkpoint_schema_version: u16 = 1;
 const checkpoint_magic = "FXCP";
 const checkpoint_header_bytes: usize = 4 + 2 + 2 + 8 + 8 + 4 + 32;
 
-pub const FailurePoint = enum {
+const FailurePoint = enum {
     grant,
     start,
     append,
@@ -90,7 +90,7 @@ pub const PersistedTermination = union(enum) {
     }
 };
 
-pub const DurableEvent = struct {
+const DurableEvent = struct {
     id: u64,
     kind: contracts.HostEvent,
     lifecycle: contracts.Lifecycle,
@@ -103,7 +103,7 @@ pub const DurableEvent = struct {
     }
 };
 
-pub const JournalFile = struct {
+const JournalFile = struct {
     file_id: u64,
     range: contracts.RawRange,
     payload_bytes: u64,
@@ -1317,7 +1317,7 @@ pub const ProfileStore = struct {
     }
 };
 
-pub const CatalogEntry = struct {
+const CatalogEntry = struct {
     facts: contracts.SessionFacts,
     cwd: []u8,
     workspace_root: []u8,
@@ -1331,7 +1331,7 @@ pub const CatalogEntry = struct {
     }
 };
 
-pub const CatalogList = struct {
+const CatalogList = struct {
     alloc: Allocator,
     entries: std.ArrayList(CatalogEntry) = .empty,
 
@@ -1342,7 +1342,7 @@ pub const CatalogList = struct {
     }
 };
 
-pub const RecoveryDiagnostic = struct {
+const RecoveryDiagnostic = struct {
     owner_session_id: []u8,
     terminal_session_id: []u8,
     reason: []u8,
@@ -1355,7 +1355,7 @@ pub const RecoveryDiagnostic = struct {
     }
 };
 
-pub const RecoveredList = struct {
+const RecoveredList = struct {
     profile: ?*ProfileStore = null,
     sessions: std.ArrayList(DurableSession) = .empty,
     diagnostics: std.ArrayList(RecoveryDiagnostic) = .empty,
@@ -1597,13 +1597,13 @@ const CandidateList = struct {
     }
 };
 
-pub const EvictionClass = enum {
+const EvictionClass = enum {
     completed_output,
     completed_checkpoint,
     live_covered_journal,
 };
 
-pub const EvictionSelection = struct {
+const EvictionSelection = struct {
     index: usize,
     class: EvictionClass,
 };
@@ -2280,7 +2280,7 @@ fn hash_u64(hash: *std.crypto.hash.sha2.Sha256, value: u64) void {
     hash.update(&bytes);
 }
 
-pub const CreateInput = struct {
+const CreateInput = struct {
     session_id: []const u8,
     host_identity: []const u8,
     shell: []const u8,
@@ -2293,7 +2293,7 @@ pub const CreateInput = struct {
     now_ms: i64,
 };
 
-pub const ReadPage = struct {
+const ReadPage = struct {
     output: []u8,
     range: ?contracts.RawRange,
     gap: ?contracts.RawGap,
@@ -2310,7 +2310,7 @@ pub const CloseCommitOutcome = union(enum) {
     indeterminate: anyerror,
 };
 
-pub const EventReplay = struct {
+const EventReplay = struct {
     events: []DurableEvent,
     next_event_id: u64,
 
@@ -2325,14 +2325,14 @@ pub const Authorization = struct {
     controls: contracts.AllowedControls,
 };
 
-pub const AuthorityReload = struct {
+const AuthorityReload = struct {
     terminal_session_id: []const u8,
     principal: contracts.Principal,
     actor: contracts.ActorRole,
     generation: contracts.AuthorityGeneration,
 };
 
-pub const OwnerAuthorityReload = struct {
+const OwnerAuthorityReload = struct {
     terminal_session_id: []const u8,
     profile_user: []const u8,
     durable_session_id: []const u8,
@@ -2341,7 +2341,7 @@ pub const OwnerAuthorityReload = struct {
     actor: contracts.ActorRole,
 };
 
-pub const OwnerCatalogAuthorityReload = struct {
+const OwnerCatalogAuthorityReload = struct {
     profile_user: []const u8,
     durable_session_id: []const u8,
     workspace_root: []const u8,
@@ -2465,7 +2465,7 @@ pub fn reloadOwnerAuthorityClaim(
 /// Mints the session-shaped claim used only for an interactive human
 /// takeover. The proof remains an owner-catalog proof; the host recognizes
 /// and verifies that proof separately from the terminal's agent grant.
-pub fn reloadHumanTakeoverAuthorityClaim(
+fn reloadHumanTakeoverAuthorityClaim(
     alloc: Allocator,
     owner: *session_child_store.SessionChildCapability,
     input: OwnerAuthorityReload,
@@ -2520,7 +2520,7 @@ pub fn reloadHumanTakeoverAuthorityClaim(
 
 /// Reloads a proof only through the managed-child capability of the durable fx
 /// session that owns it. A terminal id alone cannot select proof storage.
-pub fn reloadAuthorityClaim(
+fn reloadAuthorityClaim(
     alloc: Allocator,
     owner: *session_child_store.SessionChildCapability,
     input: AuthorityReload,
@@ -5409,7 +5409,7 @@ pub const Checkpoint = struct {
     }
 };
 
-pub fn checkpoint_reserve_bytes(
+fn checkpoint_reserve_bytes(
     dimensions: contracts.Dimensions,
 ) error{ InvalidDimensions, CapacityExceeded }!u64 {
     try dimensions.validate();

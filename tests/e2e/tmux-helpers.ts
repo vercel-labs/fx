@@ -415,9 +415,9 @@ export function hasEmptyComposer(pane: string): boolean {
 
 const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Working|Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
-// The row of a prompt or a turn that waits to start, with its seconds (`Name.words` in src/core/wait/wait.zig).
-const LIVE_WAIT_ROW =
-  /^(?:•\s+|\s*)(?:Working|Reading saved sign-in|Refreshing sign-in|Switching provider|Switching team|Checking Token Pass|Loading skills) \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
+// The row of a prompt or a turn that waits to start: Working with its seconds from Enter, whatever fx waits for
+// (`waitingProjection` in src/core/output/activity_status.zig).
+const LIVE_WAIT_ROW = /^(?:•\s+|\s*)Working \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
@@ -500,6 +500,14 @@ export function turnSettled(pane: string): boolean {
     return false;
   }
   return !isLiveCauseStatusRow(statusRowAboveComposer(pane));
+}
+
+/** The activity row of a turn that runs tools, such as `• Running (4s)`. */
+export const RUNNING_ROW = /^[• ] ?Running \(/m;
+
+/** Each tool group's header and child rows on a pane, in pane order. */
+export function toolRowLines(pane: string): string[] {
+  return pane.split("\n").map((line) => line.trimEnd()).filter((line) => /^[●├└] /.test(line));
 }
 
 export function fakeGatewaySse(events: object[]) {
@@ -2099,6 +2107,30 @@ export class TmuxSession {
     throw new Error(
       `Timed out waiting for stable composer in ${this.name}.\nLast pane:\n${lastPane}${this.endedNote()}`,
     );
+  }
+
+  /**
+   * The pane once `ready` holds and nothing on it but the activity row's
+   * clock, bullet, and token counts has changed for `steadyMs`, far longer
+   * than fx takes to paint an event it has. A test that checks that a row is
+   * absent reads the pane here, so a row an event already sent has had time
+   * to show; a fixed sleep proves nothing.
+   */
+  async waitForSteadyPane(
+    ready: (pane: string) => boolean,
+    timeoutMs = 15_000,
+    steadyMs = 500,
+  ): Promise<string> {
+    const still = (pane: string) => pane.replace(/^[• ] ?(Working|Running|Generating|Thinking) \(.*$/gm, "$1");
+    let last = "";
+    let since = Date.now();
+    return await this.waitForPane((pane) => {
+      if (still(pane) !== last) {
+        last = still(pane);
+        since = Date.now();
+      }
+      return ready(pane) && Date.now() - since >= steadyMs;
+    }, timeoutMs);
   }
 
   async waitForStableScrollback(

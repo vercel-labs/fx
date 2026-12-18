@@ -566,6 +566,8 @@ fn expectPermissionDeniedToolResultAs(gateway: *const FakeGateway, index: usize,
 fn expectedPermissionDeniedMessage(reason: types.ToolPermissionDenialReason) ?[]const u8 {
     return switch (reason) {
         .user_denied => "Permission denied by user",
+        .parent_denied => "Permission denied by parent agent",
+        .parent_unanswered => "Permission denied because the parent agent did not answer",
         .auto_denied => "Blocked by automatic safety policy",
         .review_caution => "Action held after safety review",
         .review_evidence_incomplete => "Safety review evidence incomplete; action held",

@@ -7,7 +7,7 @@ const url_authority = @import("../shared/url_authority.zig");
 
 /// Why `validateEndpoint` refuses a URL. Every caller refuses on any of them;
 /// the config reader names the reason in its skip note (`project_config.zig`).
-pub const EndpointError = error{
+const EndpointError = error{
     /// It can't be parsed, or its host can't be read.
     InvalidEndpoint,
     /// Plain http to a host other than localhost, 127.0.0.1 and [::1].

@@ -48,7 +48,7 @@ fn writeEscaped(w: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
 }
 
 /// One `name=value` pair of a form or query, with `&` before all but the first.
-pub fn writeParam(w: *std.Io.Writer, first: *bool, name: []const u8, value: []const u8) std.Io.Writer.Error!void {
+fn writeParam(w: *std.Io.Writer, first: *bool, name: []const u8, value: []const u8) std.Io.Writer.Error!void {
     if (!first.*) try w.writeByte('&');
     first.* = false;
     try writeEscaped(w, name);
@@ -80,7 +80,7 @@ fn unescape(a: Allocator, value: []const u8) error{ OutOfMemory, Malformed }![]c
 
 // ---- The authorization request ----
 
-pub const AuthorizationRequest = struct {
+const AuthorizationRequest = struct {
     endpoint: []const u8,
     client_id: []const u8,
     redirect_uri: []const u8,

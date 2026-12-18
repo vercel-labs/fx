@@ -57,7 +57,7 @@ pub const Resolver = struct {
     resolve: *const fn (*anyopaque, Allocator, []const u8, u16, FetchOptions) anyerror![]IpAddress,
 };
 
-pub const Connector = struct {
+const Connector = struct {
     ctx: *anyopaque,
     get: *const fn (*anyopaque, Allocator, PinnedTarget, FetchOptions) anyerror!ConnectorResponse,
 };

@@ -320,7 +320,7 @@ fn internLineSlice(buf: []u8, len: *usize, lines: []const []const u8) PackedSpan
     return internBytes(buf, len, tmp[0..total]);
 }
 
-pub const PackedOption = struct {
+const PackedOption = struct {
     flag: PackedSpan,
     description: PackedSpan,
     replacement: PackedSpan,
@@ -426,7 +426,7 @@ pub const PackedSubcommand = struct {
     }
 };
 
-pub const PackedTopLevelSpec = struct {
+const PackedTopLevelSpec = struct {
     token: PackedSpan,
     aliases: PackedSpan,
     usage: PackedSpan,
@@ -441,13 +441,13 @@ pub const PackedTopLevelSpec = struct {
     hidden_from_top_level_help: bool,
 };
 
-pub const PackedHelpEntry = struct {
+const PackedHelpEntry = struct {
     usage: PackedSpan,
     summary: PackedSpan,
     kind: ?TopLevelKind,
 };
 
-pub const PackedHelpGroup = struct {
+const PackedHelpGroup = struct {
     entries_start: u16,
     entries_len: u8,
 };
@@ -457,18 +457,18 @@ pub const PackedFlag = struct {
     description: PackedSpan,
 };
 
-pub const PackedExample = struct {
+const PackedExample = struct {
     command: PackedSpan,
     description: PackedSpan,
 };
 
-pub const PackedResource = struct {
+const PackedResource = struct {
     label: PackedSpan,
     value: PackedSpan,
     link: bool,
 };
 
-pub const TopLevelRegistrySpec = struct {
+const TopLevelRegistrySpec = struct {
     specs: []const TopLevelSpec = &.{},
     description: []const u8,
     interactive_hint: []const u8,
@@ -1050,9 +1050,9 @@ pub const SlashRegistry = struct {
     }
 };
 
-pub const child_chat_slash_command_count: usize = 3;
+const child_chat_slash_command_count: usize = 3;
 
-pub fn childChatSlashRegistry(
+fn childChatSlashRegistry(
     registry: SlashRegistry,
     storage: *[child_chat_slash_command_count]PackedSlashSpec,
 ) SlashRegistry {
@@ -1315,7 +1315,7 @@ pub fn renderSlashHelp(alloc: Allocator, registry: SlashRegistry) ![]u8 {
     return renderSlashEntries(alloc, registry, false);
 }
 
-pub fn renderSlashWelcome(alloc: Allocator, registry: SlashRegistry) ![]u8 {
+fn renderSlashWelcome(alloc: Allocator, registry: SlashRegistry) ![]u8 {
     return renderSlashEntries(alloc, registry, true);
 }
 
@@ -1331,11 +1331,11 @@ pub fn helpCatalogCountForCategory(
     return helpCatalogFilter(registry, category, query).count();
 }
 
-pub fn helpCatalogCategoryCount(registry: SlashRegistry, query: []const u8, category: SlashPresentationCategory) usize {
+fn helpCatalogCategoryCount(registry: SlashRegistry, query: []const u8, category: SlashPresentationCategory) usize {
     return helpCatalogCountForCategory(registry, category, query);
 }
 
-pub fn helpCatalogSpecAt(registry: SlashRegistry, query: []const u8, display_index: usize) ?*const PackedSlashSpec {
+fn helpCatalogSpecAt(registry: SlashRegistry, query: []const u8, display_index: usize) ?*const PackedSlashSpec {
     return helpCatalogSpecAtForCategory(registry, null, query, display_index);
 }
 
@@ -1475,7 +1475,7 @@ fn slashCommandRanking(registry: SlashRegistry, prefix: []const u8) fuzzy_match.
 
 /// The command or alias the `/` menu shows for `spec`, or null when it
 /// does not match.
-pub fn matchedCompletionCommand(registry: SlashRegistry, spec: PackedSlashSpec, prefix: []const u8) ?[]const u8 {
+fn matchedCompletionCommand(registry: SlashRegistry, spec: PackedSlashSpec, prefix: []const u8) ?[]const u8 {
     var buf: [completion_field_limit]fuzzy_match.Field = undefined;
     const fields = completionFields(registry, spec, &buf);
     const found = fuzzy_match.match(prefix, fields) orelse return null;
@@ -1900,15 +1900,15 @@ fn rawArgCompletionPrefix(prefix: []const u8, command: []const u8) ?[]const u8 {
     return std.mem.trimStart(u8, prefix[command.len..], " \t");
 }
 
-pub fn allowlistArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
+fn allowlistArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return rawArgCompletionPrefix(prefix, "/allowlist");
 }
 
-pub fn statuslineArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
+fn statuslineArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/statusline");
 }
 
-pub fn notificationsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
+fn notificationsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/sound");
 }
 
@@ -1916,11 +1916,11 @@ pub fn themeArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/theme");
 }
 
-pub fn permissionsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
+fn permissionsArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/permissions");
 }
 
-pub fn workspaceArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
+fn workspaceArgCompletionPrefix(prefix: []const u8) ?[]const u8 {
     return argCompletionPrefix(prefix, "/workspace");
 }
 
@@ -3291,7 +3291,7 @@ test "top-level help lines fit representative terminal widths" {
     }
 }
 
-pub const slack_options = [_]OptionDoc{.{ .flag = "--json", .description = "Emit installation metadata without credentials" }};
+const slack_options = [_]OptionDoc{.{ .flag = "--json", .description = "Emit installation metadata without credentials" }};
 pub const packed_slack_options = packOptions(&slack_options);
 
 pub const slack_install_spec: TopLevelSpec = .{

@@ -56,8 +56,6 @@ if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
 const tmuxTest = test.skipIf(!HAS_TMUX);
 const profileStoredKeyTmuxTest = test.skipIf(!HAS_TMUX || process.platform === "darwin");
 const TIMEOUT = 30_000;
-// How long a wait lasts before the activity row names it (`wait_grace_ms` in src/core/wait/wait.zig).
-const WAIT_GRACE_MS = 300;
 const ENV_TOKEN = "env-api-key-token";
 const LOGIN_TOKEN = "fx-login-token";
 const STORED_TOKEN = "stored-api-key-token";
@@ -593,8 +591,9 @@ function startFakeOAuth(
      * request already on the wire. */
     tokenGate?: Promise<void>;
     /** Serves userinfo, as Vercel does: the account a bearer token belongs
-     * to, or null for a 401. Discovery advertises it only when set. */
-    userinfo?: (authorization: string | null) => string | null;
+     * to, null for a 401, or a Response to send instead, such as a 503.
+     * Discovery advertises it only when set. */
+    userinfo?: (authorization: string | null) => string | null | Response;
   } = {},
 ) {
   const providerDetail = `provider rejected ${LOGIN_TOKEN}, ${ENV_TOKEN}, and seeded-refresh-token`;
@@ -633,6 +632,7 @@ function startFakeOAuth(
           });
         case "/userinfo": {
           const account = options.userinfo?.(request.headers.get("authorization")) ?? null;
+          if (account instanceof Response) return account;
           if (account === null) return Response.json({ error: "invalid_token" }, { status: 401 });
           return Response.json({ sub: account });
         }
@@ -2907,9 +2907,11 @@ for (const { what, provider, notice } of [
 
 // Esc while a team pick still prepares cancels it, and the notice names what
 // the person started: on Codex the pick switches to AI Gateway, so it is a
-// provider switch; on AI Gateway it is a team change.
+// provider switch, and the notice names Codex, which fx still uses; on AI
+// Gateway it is a team change. There fx still uses the API key, which names
+// no team, so the notice says only that the team is unchanged.
 for (const { what, provider, notice, other } of [
-  { what: "a provider switch through a team pick", provider: "codex", notice: "Provider preparation cancelled. The current provider is unchanged.", other: "Team change cancelled" },
+  { what: "a provider switch through a team pick", provider: "codex", notice: "Provider preparation cancelled. Still using Codex subscription.", other: "Team change cancelled" },
   { what: "a team change", provider: "gateway", notice: "Team change cancelled. The current team is unchanged.", other: "Provider preparation cancelled" },
 ] as const) {
   tmuxTest(`Esc while ${what} still prepares says what stayed unchanged`, async () => {
@@ -6552,6 +6554,135 @@ tmuxTest(
   60_000,
 );
 
+// Two instances whose first requests the gateway holds until the test lets
+// each be refused, for the sign-in their requests then wait for. `approve`
+// approves the sign-in's device code; until then it waits for the person.
+async function startTwoInstancesHeldForSignIn(prefix: string) {
+  home = mkdtempSync(join(tmpdir(), prefix));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const tracePath = join(home, "trace.log");
+  const markers = ["HELD_FIRST", "HELD_SECOND"] as const;
+  const seen = new Map<string, number>();
+  const arrivals: Record<string, () => void> = {};
+  const releases: Record<string, () => void> = {};
+  const arrived = Object.fromEntries(markers.map((marker) => [marker, new Promise<void>((resolve) => (arrivals[marker] = resolve))]));
+  const released = Object.fromEntries(markers.map((marker) => [marker, new Promise<void>((resolve) => (releases[marker] = resolve))]));
+  gateway = startDynamicFakeGateway(async (body) => {
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+    for (const marker of markers) {
+      if (!body.includes(marker)) continue;
+      const count = (seen.get(marker) ?? 0) + 1;
+      seen.set(marker, count);
+      if (count === 1) {
+        arrivals[marker]!();
+        await released[marker];
+        return Response.json({ error: { message: "token expired" } }, { status: 401 });
+      }
+      return fakeGatewaySse([
+        { type: "text-delta", id: marker, delta: `${marker}_DONE` },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }
+    return fakeGatewaySse([
+      { type: "text-delta", id: "other", delta: "OTHER_DONE" },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ]);
+  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+  let approved = false;
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+    rejectRefreshGrant: true,
+    approveDeviceCode: () => approved,
+    teams: [
+      { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+      { id: "team_456", slug: "other-team", name: "Other Team" },
+    ],
+  });
+  writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+    AI_GATEWAY_API_KEY: undefined,
+    FX_TRACE_SCOPES: "input,auth,host,recovery",
+  });
+  await session.waitForComposer(TIMEOUT);
+  await session.sendText("HELD_FIRST");
+  await arrived.HELD_FIRST;
+  await session.sendText("/launch");
+  await session.waitForText("fx 2/2", TIMEOUT);
+  await session.waitForComposer(TIMEOUT);
+  const deviceCodesIssued = () => oauth!.requests.filter((request) => request.path === "/oauth/device").length;
+  return {
+    arrived,
+    release: (marker: (typeof markers)[number]) => releases[marker]!(),
+    approve: () => {
+      approved = true;
+    },
+    deviceCodesIssued,
+  };
+}
+
+// One sign-in serves every request that waits for it (`continueSignInWaiters`
+// in `app_auth_runtime.zig`). A hidden instance's request that starts waiting
+// while the sign-in on screen still waits for its code starts no second one,
+// which would drop that code, or replace the team list once the sign-in
+// reached it.
+tmuxTest(
+  "a hidden instance that starts waiting for the sign-in already open on screen starts no second one, and that sign-in continues both",
+  async () => {
+    const held = await startTwoInstancesHeldForSignIn("fx-tui-hidden-wait-open-sign-in-");
+    await session.sendText("HELD_SECOND");
+    await held.arrived.HELD_SECOND;
+    held.release("HELD_SECOND");
+    await session.waitForText("TEST-CODE", TIMEOUT);
+    expect(held.deviceCodesIssued()).toBe(1);
+
+    held.release("HELD_FIRST");
+    const waiting = await session.waitForPane((pane) => pane.includes("fx 1 needs you"), TIMEOUT);
+    expect(waiting).toContain("TEST-CODE");
+    expect(held.deviceCodesIssued()).toBe(1);
+
+    held.approve();
+    await session.waitForText("Vercel team · Search:", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("HELD_SECOND_DONE", TIMEOUT);
+    await waitUntil(() => completionRequestsWith("HELD_FIRST").length >= 2, "the first instance's second request");
+    const first = completionRequestsWith("HELD_FIRST");
+    const second = completionRequestsWith("HELD_SECOND");
+    expect(first).toHaveLength(2);
+    expect(second).toHaveLength(2);
+    expect(first[1]!.headers.get("x-session-id")).toBe(first[0]!.headers.get("x-session-id"));
+    expect(second[1]!.headers.get("x-session-id")).toBe(second[0]!.headers.get("x-session-id"));
+    expect(second[1]!.headers.get("x-session-id")).not.toBe(first[1]!.headers.get("x-session-id"));
+    expect(held.deviceCodesIssued()).toBe(1);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// With no sign-in open, a hidden instance's request that starts waiting opens
+// one on the screen of the instance on show, and the team chosen there
+// continues it.
+tmuxTest(
+  "a hidden instance that starts waiting for a sign-in opens it over the idle instance on screen, and the team chosen there continues it",
+  async () => {
+    const held = await startTwoInstancesHeldForSignIn("fx-tui-hidden-wait-idle-screen-");
+    held.approve();
+    held.release("HELD_FIRST");
+    const picker = await session.waitForPane((pane) => pane.includes("Vercel team · Search:") && pane.includes("fx 1 needs you"), TIMEOUT);
+    expect(picker).toContain("fx 2/2");
+    expect(held.deviceCodesIssued()).toBe(1);
+    await session.sendKeys("Enter");
+    await waitUntil(() => completionRequestsWith("HELD_FIRST").length >= 2, "the first instance's second request");
+    const first = completionRequestsWith("HELD_FIRST");
+    expect(first).toHaveLength(2);
+    expect(first[1]!.headers.get("x-session-id")).toBe(first[0]!.headers.get("x-session-id"));
+    expect(held.deviceCodesIssued()).toBe(1);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 tmuxTest(
   "Esc on the sign-in that a turn left waiting under /fork sends nothing",
   async () => {
@@ -9715,7 +9846,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a prompt sent while a team switch prepares says it waits for the team switch, then goes on the new team",
+  "a prompt sent while a team switch prepares says Working with its seconds while it waits, then goes on the new team",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-team-switch-wait-"));
     stderrPath = join(home, "stderr.log");
@@ -9759,8 +9890,10 @@ tmuxTest(
       await session.waitForPane(() => modelCalls >= holdFromCall, TIMEOUT);
 
       await session.sendText("send this on the new team");
-      const waiting = await session.waitForPane((pane) => /Switching team \(\d+s\)/.test(pane), TIMEOUT);
-      expect(waiting).not.toContain("Switching provider");
+      // The row says Working on the prompt's clock from Enter, whatever setup it waits for
+      // (`src/core/output/turn_clock.zig` PromptClock).
+      const waiting = await session.waitForPane((pane) => pane.includes("send this on the new team") && /Working \(\d+s\)/.test(pane), TIMEOUT);
+      expect(waiting).not.toMatch(/Switching (provider|team)/);
       expect(gateway.requests).toHaveLength(0);
 
       releaseTeamModels();
@@ -14344,6 +14477,72 @@ tmuxTest(
 );
 
 tmuxTest(
+  "an issuer outage during the account check of a login an older fx renewed says the check failed, not a refresh, and Enter retries",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-older-fx-check-outage-"));
+    stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
+    writeFileSync(stderrPath, "");
+    let issuerDown = false;
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+      teams: [{ id: "team_123", slug: "team-harness", name: "Team Harness" }],
+      userinfo: (authorization) =>
+        issuerDown ? new Response("service unavailable", { status: 503 }) : authorization ? "user_x" : null,
+    });
+    const issuerUrl = oauth.issuerUrl;
+    gateway = startFakeGateway([fakeGatewayFinalText("CHECK_OUTAGE_FIRST"), fakeGatewayFinalText("CHECK_OUTAGE_RETRIED")]);
+    // Past its refresh deadline: the first prompt renews it, which learns its account.
+    writeSeededFxLogin(home, Date.now() - 60_000, issuerUrl, "team_123");
+
+    session = await startFx(home, stderrPath, gateway, issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "auth,prompt",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("FIRST_PROMPT_LEARNS_ACCOUNT");
+    await session.waitForReplyAndTurnEnd("CHECK_OUTAGE_FIRST", TIMEOUT);
+    expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).fx_account).toBe("user_x");
+    const refreshesBefore = oauth.requests.filter((request) => request.path === "/oauth/token").length;
+
+    // An older fx renews the login, and the issuer stops answering userinfo.
+    writeFileSync(join(home, ".fx", "auth.json"), JSON.stringify({
+      version: 1,
+      issuer: issuerUrl,
+      client_id: "test-client",
+      access_token: "older-fx-same-access",
+      refresh_token: "older-fx-same-refresh",
+      expires_at_ms: Date.now() + 60 * 60 * 1000,
+      scope: "openid",
+      token_type: "Bearer",
+      team_id: "team_123",
+    }) + "\n", { mode: 0o600 });
+    issuerDown = true;
+    const prompt = "SECOND_PROMPT_DURING_OUTAGE";
+    await session.sendText(prompt);
+    const failed = await session.waitForPane(
+      (pane) =>
+        pane.includes("fx login could not check the account: the sign-in service did not answer.") &&
+        pane.includes("press enter to retry. Your prompt is saved."),
+      TIMEOUT,
+    );
+    expect(failed).not.toContain("credential refresh failed");
+    expect(failed).not.toContain("An older fx changed the login");
+    expect(gateway.requests).toHaveLength(1);
+    expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(refreshesBefore);
+
+    issuerDown = false;
+    await session.sendKeys("Enter");
+    await session.waitForReplyAndTurnEnd("CHECK_OUTAGE_RETRIED", TIMEOUT);
+    expect(gateway.requests).toHaveLength(2);
+    expect(gateway.requests[1]!.headers.get("authorization")).toBe("Bearer older-fx-same-access");
+    expect(gateway.requests[1]!.body).toContain(prompt);
+    expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(refreshesBefore);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "permanent fx login failure enters repair without retrying or losing the prompt",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-auth-repair-"));
@@ -14372,10 +14571,11 @@ tmuxTest(
     await session.sendText(prompt);
     await waitForTrace(tracePath, "event=pending_prompt_frame_committed", 1_000);
     // No model runs while the prompt waits for its sign-in refresh, so the row
-    // names that wait once it lasts the grace (`src/core/wait/wait.zig`).
+    // says Working on the prompt's clock from Enter, never Thinking
+    // (`src/core/output/turn_clock.zig` PromptClock).
     await session.waitForPane(
-      (pane) => pane.includes(prompt) && /Refreshing sign-in \(\d+s\)/.test(pane) && !pane.includes("Thinking"),
-      1_000 + WAIT_GRACE_MS,
+      (pane) => pane.includes(prompt) && /Working \(\d+s\)/.test(pane) && !pane.includes("Thinking"),
+      1_000,
     );
     const responsiveDraft = "TERMINAL_RESPONSIVE_DURING_CREDENTIAL_REFRESH";
     await session.sendLiteral(responsiveDraft);
@@ -14410,13 +14610,13 @@ tmuxTest(
       .sort()
       .map((name) => readFileSync(join(replayPath, "frames", name), "utf8"));
     expect(grids.some((grid) => grid.includes("Thinking"))).toBe(false);
-    const waitGrids = grids.filter((grid) => grid.includes("Refreshing sign-in ("));
+    const waitGrids = grids.filter((grid) => grid.includes("Working ("));
     expect(waitGrids.length).toBeGreaterThan(0);
     for (const grid of waitGrids) {
       const rows = grid.split("\n");
       const promptRow = rows.findIndex((row) => row.includes(prompt));
       expect(promptRow).toBeGreaterThanOrEqual(0);
-      expect(rows.findIndex((row) => row.includes("Refreshing sign-in ("))).toBe(promptRow + 2);
+      expect(rows.findIndex((row) => row.includes("Working ("))).toBe(promptRow + 2);
     }
 
     await session.sendKeys("Enter");
@@ -15742,7 +15942,7 @@ for (const provider of ["codex", "grok"] as const) {
           } else {
             // The notice names the provider and the status it answered.
             await session.waitForPane((pane) => collapsedText(pane).includes(
-              `${provider === "codex" ? "Codex" : "Grok"} subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. The current provider is unchanged.`,
+              `${provider === "codex" ? "Codex" : "Grok"} subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. Still using Vercel AI Gateway.`,
             ), TIMEOUT);
             expect(gateway.requests).toHaveLength(0);
             expect(responses()).toHaveLength(0);
@@ -15847,7 +16047,7 @@ for (const outcome of ["cancel", "failure"] as const) {
         // A 503 is a passing failure: fx says so, and keeps the team and the
         // provider, because the switch to AI Gateway needs its model list.
         await session.waitForPane((pane) => collapsedText(pane).includes(
-          "AI Gateway did not answer for Next Team (HTTP 503), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.",
+          "AI Gateway did not answer for Next Team (HTTP 503), so fx did not switch to AI Gateway. Try again in a moment. The current team is unchanged. Still using Codex subscription.",
         ), TIMEOUT);
       }
       expect(fxLoginStoreSnapshot(home)).toEqual(beforeAuth);
@@ -15903,7 +16103,7 @@ tmuxTest("a Vercel team choice names an AI Gateway catalog fx could not connect 
   await session.waitForText("could not reach AI Gateway", TIMEOUT);
   const transcript = collapsedText(await session.captureFullScrollback());
   expect(transcript).toContain(
-    "fx could not reach AI Gateway to check Next Team, so it did not switch to AI Gateway. Check your network connection or firewall. The current team and provider are unchanged.",
+    "fx could not reach AI Gateway to check Next Team, so it did not switch to AI Gateway. Check your network connection or firewall. The current team is unchanged. Still using Codex subscription.",
   );
   expect(transcript).not.toContain("Changed Vercel team");
   expect(fxLoginStoreSnapshot(home)).toEqual(beforeAuth);
@@ -16063,7 +16263,7 @@ tmuxTest("provider preparation resumes a held prompt after explicit provider ret
     await waitForTrace(trace, "pending_prompt_adopted", 3000);
     release();
     await session.waitForPane((pane) => collapsedText(pane).includes(
-      "Codex subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. The current provider is unchanged.",
+      "Codex subscription did not answer (HTTP 503), so fx could not load its model list. Try again in a moment. Still using Vercel AI Gateway.",
     ), TIMEOUT);
     await openProviderPicker(session);
     await session.sendLiteral("codex");
@@ -16114,7 +16314,7 @@ tmuxTest("a provider switch names a target catalog fx could not connect to", asy
   await session.waitForText("couldn't connect to the model provider", TIMEOUT);
   const transcript = collapsedText(await session.captureFullScrollback());
   expect(transcript).toContain(
-    "fx couldn't connect to the model provider to load the target provider catalog. Check your network connection or firewall. The current provider is unchanged.",
+    "fx couldn't connect to the model provider to load the target provider catalog. Check your network connection or firewall. Still using Vercel AI Gateway.",
   );
   expect(transcript).not.toContain("could not be validated");
   if (existsSync(settingsPath)) expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).not.toBe("codex");
@@ -16201,8 +16401,8 @@ tmuxTest("provider preparation completes existing-key recovery for a held prompt
 
 tmuxTest("a switch to AI Gateway with an API key that the model list refuses names the API key, not /login", async () => {
   for (const [status, want] of [
-    [401, "Vercel AI Gateway did not accept the API key for its model list (HTTP 401). Check the API key, then switch again. The current provider is unchanged."],
-    [403, "Vercel AI Gateway refused access to its model list (HTTP 403). Check that this account or team can use Vercel AI Gateway, then switch again. The current provider is unchanged."],
+    [401, "Vercel AI Gateway did not accept the API key for its model list (HTTP 401). Check the API key, then switch again. Still using Codex subscription."],
+    [403, "Vercel AI Gateway refused access to its model list (HTTP 403). Check that this account or team can use Vercel AI Gateway, then switch again. Still using Codex subscription."],
   ] as const) {
     home = mkdtempSync(join(tmpdir(), `fx-switch-key-refused-${status}-`));
     stderrPath = join(home, "stderr.log");

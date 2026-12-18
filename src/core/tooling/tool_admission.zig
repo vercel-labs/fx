@@ -280,7 +280,7 @@ pub fn permissionTargetKindForCallWithRegistry(
 /// monitors use `"monitor:scheduled:<every>"`, and reminders name their cadence
 /// and prompt (`reminderGrantToolName`), keeping grant domains strictly
 /// disjoint without encoding prefixes into command text.
-pub fn sessionGrantToolNameForCall(
+fn sessionGrantToolNameForCall(
     tool_registry: tool_dispatch.Registry,
     arena: Allocator,
     call: ToolCall,
@@ -2053,7 +2053,7 @@ pub const ExpectedPlacement = struct {
 /// Borrowed inputs for noninteractive monitor start readmission. By type, this
 /// carries no transient grants, no prompter, no auto-review classifier, and no
 /// turn/hook override, so callers cannot accidentally supply them.
-pub const MonitorReadmissionInput = struct {
+const MonitorReadmissionInput = struct {
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
     permission_mode: PermissionMode,
@@ -2908,7 +2908,7 @@ pub fn revalidateLiveActionPermissionOutcome(
                 local_grants,
             );
             if (strict_outcome.human_approval.kind != .none or
-                strict_outcome.denial_reason == .user_denied or
+                isPromptDenial(strict_outcome.denial_reason) or
                 strict_outcome.decision == .permission_required)
             {
                 debug_trace.logf(
@@ -2922,7 +2922,7 @@ pub fn revalidateLiveActionPermissionOutcome(
     }
     if (human_approval.kind != .none and
         (outcome.human_approval.kind != .none or
-            outcome.denial_reason == .user_denied or
+            isPromptDenial(outcome.denial_reason) or
             outcome.decision == .permission_required))
     {
         const missing_file_grants = authority == .file_mutation and
@@ -3251,7 +3251,7 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                 .human_approval = humanApprovalProvenance(response.decision, shell_epoch),
             };
             if (response.decision == .deny) {
-                outcome.denial_reason = .user_denied;
+                outcome.denial_reason = response.denial_reason orelse .user_denied;
             }
             outcome.feedback = try copyPermissionFeedback(arena, &response);
             break :blk outcome;
@@ -3497,9 +3497,16 @@ fn permissionOutcomeForResponse(
         source,
     );
     outcome.human_approval = humanApprovalProvenance(response.decision, shell_epoch);
-    if (response.decision == .deny) outcome.denial_reason = .user_denied;
+    if (response.decision == .deny) outcome.denial_reason = response.denial_reason orelse .user_denied;
     outcome.feedback = try copyPermissionFeedback(arena, response);
     return outcome;
+}
+
+fn isPromptDenial(reason: ?types.ToolPermissionDenialReason) bool {
+    return switch (reason orelse return false) {
+        .user_denied, .parent_denied, .parent_unanswered => true,
+        else => false,
+    };
 }
 
 fn humanApprovalProvenance(
@@ -4109,7 +4116,7 @@ pub fn commandStateKeyForContext(
     );
 }
 
-pub fn structuredToolStateKey(
+fn structuredToolStateKey(
     arena: Allocator,
     tool_name: []const u8,
     arguments_json: []const u8,

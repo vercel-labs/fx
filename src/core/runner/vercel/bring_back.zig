@@ -57,9 +57,9 @@ const Baselines = struct {
 };
 
 /// The most files one run writes. The script applies the same limit before it streams (V9).
-pub const max_files_per_run: usize = sandbox.max_back_files;
+const max_files_per_run: usize = sandbox.max_back_files;
 /// The most bytes one run writes (V9).
-pub const max_bytes_per_run: u64 = sandbox.max_back_bytes;
+const max_bytes_per_run: u64 = sandbox.max_back_bytes;
 /// A file over this size is never brought back (V9, the script's size test).
 pub const max_file_bytes: u64 = sandbox.max_back_file_bytes;
 /// The tar reader's name buffers. A longer name is refused by the reader.
@@ -710,7 +710,7 @@ pub const Note = union(enum) {
 };
 
 /// Parses one stderr line of the script. A line that is not one of its notes is `other`.
-pub fn parseNote(line: []const u8) Note {
+fn parseNote(line: []const u8) Note {
     if (wordOf(line, word_root)) |name| return if (sandbox.validStampName(name)) .{ .root = name } else .other;
     if (wordOf(line, word_missing)) |name| return if (sandbox.validStampName(name)) .{ .missing = name } else .other;
     if (wordOf(line, word_covered)) |name| return if (sandbox.validStampName(name)) .{ .covered = name } else .other;
@@ -826,7 +826,7 @@ fn deferredBack(arena: Allocator, notes: *const Notes, counts: *Counts) Allocato
 /// The pending names of a run (V9): `names` is `manifest.pending_back`, this run's over-cap names
 /// then the deferred ones, without repeats, at most `sandbox.max_pending_names`. `untracked` counts
 /// the unique names past that limit: their files are only counted (N8).
-pub const PendingBack = struct {
+const PendingBack = struct {
     names: []const []const u8,
     untracked: usize,
 };

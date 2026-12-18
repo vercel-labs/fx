@@ -61,7 +61,7 @@ pub fn collect(alloc: Allocator, files: Files, scope: Scope) !Entries {
     return collectFor(alloc, files, scope, experiment_build.included);
 }
 
-pub fn collectFor(alloc: Allocator, files: Files, scope: Scope, comptime include_experiments: bool) !Entries {
+fn collectFor(alloc: Allocator, files: Files, scope: Scope, comptime include_experiments: bool) !Entries {
     var list: std.ArrayList(Entry) = .empty;
     errdefer {
         for (list.items) |entry| alloc.free(entry.key);

@@ -22,7 +22,7 @@ const types = @import("../shared/types.zig");
 /// How long one review tries again after its first failure.
 pub const default_budget_ms: u64 = 2 * 60 * 1_000;
 /// The shortest budget `FX_TEST_REVIEW_RETRY_BUDGET_MS` may set.
-pub const min_test_budget_ms: u64 = 100;
+const min_test_budget_ms: u64 = 100;
 
 /// Returns `default_budget_ms`, or `value` when it is a whole number of
 /// milliseconds from `min_test_budget_ms` to the default.

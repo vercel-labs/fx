@@ -51,7 +51,7 @@ const Arm = struct {
     }
 };
 
-pub const NormalFrameInput = struct {
+const NormalFrameInput = struct {
     surface: *const frame_surface.FrameSurface,
     plan: *const paint_plan.PaintPlan,
     row_provenance: []const transcript_blocks.RowProvenance,
@@ -60,7 +60,7 @@ pub const NormalFrameInput = struct {
     completed_assistant_presentation_tail: bool,
 };
 
-pub const AlternateScreenInput = struct {
+const AlternateScreenInput = struct {
     request_id: u64,
     rows: u16,
     cols: u16,

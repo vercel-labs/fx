@@ -95,7 +95,7 @@ fn protocolFailure(alloc: Allocator, tool_name: []const u8, err: anyerror, max_t
 }
 
 /// A call's answer, as `commandData` reads it.
-pub const CommandDataOptions = struct {
+const CommandDataOptions = struct {
     tool_name: []const u8,
     /// The answer's `content` array, as the server wrote it.
     content_json: []const u8,

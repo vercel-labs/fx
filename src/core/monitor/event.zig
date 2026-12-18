@@ -39,7 +39,7 @@ pub fn pollDue(now_ms: i64, last_poll_ms: i64, gap_ms: i64) bool {
     return now_ms < last_poll_ms or now_ms - last_poll_ms >= gap_ms;
 }
 
-pub const Composed = struct {
+const Composed = struct {
     /// The shown lines, terminal-safe, then `+k more lines` when some were
     /// left out. Owned.
     text: []u8,

@@ -76,12 +76,12 @@ pub const ValidatedUrl = struct {
     }
 };
 
-pub const RedirectKind = enum {
+const RedirectKind = enum {
     follow,
     cross_host,
 };
 
-pub const RedirectDecision = struct {
+const RedirectDecision = struct {
     kind: RedirectKind,
     target: ?ValidatedUrl = null,
     cross_host_url: ?[]u8 = null,

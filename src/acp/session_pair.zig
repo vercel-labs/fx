@@ -34,7 +34,7 @@ pub const ProviderId = model_provider.ProviderId;
 /// session saves, or the environment, which no session saves.
 pub const Origin = enum { flag, env };
 
-pub const RunProvider = struct { id: ProviderId, origin: Origin };
+const RunProvider = struct { id: ProviderId, origin: Origin };
 
 /// What a new session in the launch workspace keeps from `initialize`
 /// (row D, open): the model it picked, whether nothing chose it, the model a

@@ -550,7 +550,7 @@ const Slot = struct {
 /// 200 + n, question 300 + n, answer 400 + n, and request 500 + n; attempts
 /// count from 1 in the order of their consults.
 pub const Fixture = struct { name: []const u8, steps: []const FixtureStep };
-pub const FixtureStep = struct { event: Event, @"error": ?Error = null, effects: []const Effect = &.{} };
+const FixtureStep = struct { event: Event, @"error": ?Error = null, effects: []const Effect = &.{} };
 
 pub const fixtures = [_]Fixture{
     .{ .name = "a second input gets its receipt while the first waits for its reply", .steps = &.{

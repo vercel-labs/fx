@@ -635,7 +635,7 @@ pub fn queryContainsCompleteIdentity(query: []const u8, identity: []const u8) bo
     return false;
 }
 
-pub const AuthenticationRequired = union(enum) {
+const AuthenticationRequired = union(enum) {
     /// What the user runs to sign in.
     oauth: []const u8,
     /// The variable to set before starting fx.

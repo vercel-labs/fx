@@ -8658,6 +8658,9 @@ const UntriedImagesResend = struct {
     /// The refused request reached no model.
     replay_safe: bool = true,
     cancelled: bool = false,
+    /// The refusal names the request's model as missing, so another model,
+    /// not an image, is the answer.
+    model_missing: bool = false,
 };
 
 /// Whether a refused request goes again once without the images its model
@@ -8669,6 +8672,7 @@ fn shouldResendWithoutUntriedImages(failure: agent_stream_provider.Failure, rese
     return !resend.cancelled and
         !resend.already_resent and
         !resend.out_of_credits and
+        !resend.model_missing and
         resend.replay_safe and
         resend.untried_images > 0 and
         refused and
@@ -8688,6 +8692,7 @@ test "a refused request with new images goes again once without them" {
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .cancelled = true }));
     // Refusals with their own handling.
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .out_of_credits = true }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request }, .{ .untried_images = 1, .model_missing = true }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .detail = @constCast("prompt is too long: 1077372 tokens > 1000000 maximum") }, .{ .untried_images = 1 }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .needs_account_change = true }, .{ .untried_images = 1 }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .daily_limit = true }, .{ .untried_images = 1 }));
@@ -9388,17 +9393,27 @@ fn refreshGatewayCredentialForJobPinned(
     else
         try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
     if (pin_gateway_team) {
-        if (job.credential_source == .fx_login and job.account_id == null and !refreshed.account_checked and
-            !std.mem.eql(u8, refreshed.token, active_api_key.*))
-        {
-            // Without an account_id on fx_login we cannot verify a different
-            // refreshed token belongs to the original account; fail closed.
-            // An old record's login whose account fx had checked and found
-            // again is that account (`credentials.Credential.account_checked`).
-            credential_renewal.free(alloc, refreshed);
-            debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=fx_login_account_unverifiable", .{});
-            return error.IdentityChanged;
-        }
+        // An fx login with no account_id of its own, whose token changed
+        // since the turn began, such as one an older fx renewed: only a token
+        // the issuer names the same account as the turn's own may replace it.
+        // A check the process made against an account it learned elsewhere
+        // is not enough: that account can be another than the turn's. The
+        // turn's own token goes on only while later reads check against its
+        // account, since a 401 on it renews from the saved login
+        // (`tests/tla/auth/LoginPerTeam.tla` TurnPick).
+        if (fxLoginTokenChanged(job.*, refreshed, active_api_key.*)) switch (credential_renewal.turnAccountProof(deps, alloc, active_api_key.*, refreshed.token, trace_ctx)) {
+            .same => {},
+            .turn_bound => {
+                credential_renewal.free(alloc, refreshed);
+                debug_trace.eventf("recovery", "root_model_pick_kept_turn_token", trace_ctx, "reason=fx_login_account_unproved", .{});
+                return false;
+            },
+            .unproven => {
+                credential_renewal.free(alloc, refreshed);
+                debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=fx_login_account_unproven", .{});
+                return error.FxLoginAccountUnproven;
+            },
+        };
         const team_changed = if (refreshed.gateway_team) |team|
             !optionalBytesEqual(job.gateway_team, team)
         else
@@ -9411,6 +9426,13 @@ fn refreshGatewayCredentialForJobPinned(
     }
     try adoptJobCredential(alloc, job, job_arena, mode, refreshed, active_api_key, owned_api_key, trace_ctx);
     return true;
+}
+
+/// Whether `refreshed`, an fx login with no account_id of its own, is a token
+/// other than the turn's `active_token`.
+fn fxLoginTokenChanged(job: QueuedPrompt, refreshed: RefreshedGatewayCredential, active_token: []const u8) bool {
+    return job.credential_source == .fx_login and job.account_id == null and
+        !std.mem.eql(u8, refreshed.token, active_token);
 }
 
 fn loadJobCredential(
@@ -11410,7 +11432,7 @@ fn permissionDeniedModelOutput(
             if (outcome.auto_review_result) |result| result.rationale else null,
             outcome.auto_review_failure,
         ),
-        .user_denied, .auto_denied, .policy_denied, .permission_required => tool_result_errors.toolPermissionDeniedJson(
+        .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => tool_result_errors.toolPermissionDeniedJson(
             alloc,
             tool_name,
             reason,
@@ -11434,7 +11456,7 @@ fn activeCredentialLease(
 fn reviewFeedbackMemory(reason: types.ToolPermissionDenialReason) ?types.ToolResultMemory {
     return switch (reason) {
         .review_caution, .review_evidence_incomplete, .review_unavailable => .{ .review_feedback = true },
-        .user_denied, .auto_denied, .policy_denied, .permission_required => null,
+        .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => null,
     };
 }
 
@@ -11868,7 +11890,7 @@ fn markCacheBreakpoint(stable: []ChatMessage) void {
     if (stable.len > 0) stable[stable.len - 1].cache_breakpoint = true;
 }
 
-pub const ContextCompactionRequest = struct {
+const ContextCompactionRequest = struct {
     operation_id: ?compaction_activity.OperationId = null,
     activity_origin: compaction_activity.Origin,
     failure_provenance: ?*?compaction_activity.ErrorProvenance = null,
@@ -11880,7 +11902,7 @@ pub const ContextCompactionRequest = struct {
     instructions: ?[]const u8 = null,
 };
 
-pub const BeforeSummary = struct {
+const BeforeSummary = struct {
     context: *anyopaque,
     run_fn: *const fn (context: *anyopaque) anyerror!void,
 };
@@ -13582,10 +13604,13 @@ fn processQueuedPromptLoop(
                     &preflight_no_active_google_account,
                     root_model_pick_retry,
                 ) catch |err| switch (err) {
-                    error.IdentityChanged => {
-                        if (nothingAnsweredYet(step, within_turn_suffix.items, stream_ctx.raw_text.items.len > 0, stream_ctx.saw_tool_start)) {
-                            restorePromptAfterTerminalFailure(deps, job, config);
-                        }
+                    error.IdentityChanged, error.FxLoginAccountUnproven => {
+                        const restores_prompt = nothingAnsweredYet(step, within_turn_suffix.items, stream_ctx.raw_text.items.len > 0, stream_ctx.saw_tool_start);
+                        if (restores_prompt) restorePromptAfterTerminalFailure(deps, job, config);
+                        if (err == error.FxLoginAccountUnproven) try deps.pushTurnFailureNotice(if (restores_prompt)
+                            credentials.turn_account_unproven_restored_message
+                        else
+                            credentials.turn_account_unproven_kept_message);
                         return error.ModelError;
                     },
                     else => return err,
@@ -15193,6 +15218,7 @@ fn processQueuedPromptLoop(
                     .out_of_credits = gateway_error_format.namesOutOfCredits(overlay_arena, failure.detail orelse ""),
                     .replay_safe = attemptReplaySafe(&stream_ctx),
                     .cancelled = config.cancel_flag.load(.seq_cst),
+                    .model_missing = untried.len > 0 and gateway_error_format.namesModelSurelyMissing(overlay_arena, failureStatus(failure), failure.detail orelse "", gateway_model),
                 })) {
                     images_refused_in_step = try std.mem.concat(arena, u64, &.{ images_refused_in_step, untried });
                     try image_refusal_resent_routes.append(arena, attempt_route);

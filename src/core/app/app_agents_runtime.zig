@@ -817,7 +817,7 @@ pub const Handoffs = struct {
 /// agent that owns `host`, or a subagent's message to its parent. It owns
 /// copies of what it carries, so the poster never waits: a slot thread that
 /// waited on the loop could deadlock with a `/close` that joins it.
-pub const ReportPost = struct {
+const ReportPost = struct {
     host: *subagent_tool_host.Runtime,
     kind: enum { report, message },
     /// For a message: whether the host's owner sent it, so it goes to the
@@ -984,7 +984,7 @@ pub const Post = struct {
     }
 };
 
-pub const PostError = error{ OutOfMemory, Cancelled, Failed, ReceiverRestarting };
+const PostError = error{ OutOfMemory, Cancelled, Failed, ReceiverRestarting };
 
 /// Posts `post` and waits until the main loop takes it. Fails with
 /// `Cancelled` when `cancel` is set first or the app shuts down, and with
@@ -1261,7 +1261,7 @@ fn matchesSearchText(name: []const u8, title: []const u8, purpose: []const u8, s
 /// credits or a daily limit, whose wait already told main with its own reason
 /// (`noteChildWaiting`). The reason names the kind only: never the question, a
 /// field value or a URL (`R4.8`).
-pub fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: bool) ?[]const u8 {
+fn questionNoteReason(source: worker_runtime.QuestionPromptSource, sign_in: bool) ?[]const u8 {
     return switch (source) {
         .agent_question, .route_recovery => null,
         .mcp_elicitation => if (sign_in) "an MCP server asks to sign in" else "an MCP server asks for input",

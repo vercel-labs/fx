@@ -424,13 +424,13 @@ fn writeUpgradeNoticeBody(writer: *std.Io.Writer, upgrade: UpgradeNotice) !void 
     }
 }
 
-pub const ResumeHandoffState = struct {
+const ResumeHandoffState = struct {
     intent: ResumeHandoffIntent,
     has_writable_session: bool,
     is_pristine: bool,
 };
 
-pub fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
+fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
     return state.intent != .none and
         state.has_writable_session and
         (!state.is_pristine or state.intent == .upgrade_requested);
@@ -12824,6 +12824,8 @@ test "execution replay preserves permission denial reasons" {
 
     const reasons = [_]types.ToolPermissionDenialReason{
         .user_denied,
+        .parent_denied,
+        .parent_unanswered,
         .auto_denied,
         .policy_denied,
         .permission_required,
@@ -12833,6 +12835,8 @@ test "execution replay preserves permission denial reasons" {
     };
     const call_ids = [_][]const u8{
         "call_user_denied",
+        "call_parent_denied",
+        "call_parent_unanswered",
         "call_auto_denied",
         "call_policy_denied",
         "call_permission_required",
@@ -12854,7 +12858,7 @@ test "execution replay preserves permission denial reasons" {
                 null,
                 null,
             ),
-            .user_denied, .auto_denied, .policy_denied, .permission_required => try tool_result_errors.toolPermissionDeniedJson(
+            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => try tool_result_errors.toolPermissionDeniedJson(
                 alloc,
                 "run_command",
                 reason,
@@ -12884,17 +12888,19 @@ test "execution replay preserves permission denial reasons" {
 
     try std.testing.expectEqualSlices(
         types.ToolOutcomeKind,
-        &.{ .denied, .denied, .denied, .denied, .denied, .denied, .denied },
+        &.{ .denied, .denied, .denied, .denied, .denied, .denied, .denied, .denied, .denied },
         app.completed_tool_outcomes.items,
     );
-    try std.testing.expectEqual(@as(usize, 7), app.completed_tool_statuses.items.len);
+    try std.testing.expectEqual(@as(usize, 9), app.completed_tool_statuses.items.len);
     try std.testing.expectEqualStrings("● Denied run_command\n", app.completed_tool_statuses.items[0]);
-    try std.testing.expectEqualStrings("● Denied by auto agent run_command\n", app.completed_tool_statuses.items[1]);
-    try std.testing.expectEqualStrings("● Denied run_command\n", app.completed_tool_statuses.items[2]);
-    try std.testing.expectEqualStrings("● Permission required run_command\n", app.completed_tool_statuses.items[3]);
-    try std.testing.expectEqualStrings("● Safety caution run_command\n", app.completed_tool_statuses.items[4]);
-    try std.testing.expectEqualStrings("● Review evidence incomplete run_command\n", app.completed_tool_statuses.items[5]);
-    try std.testing.expectEqualStrings("● Review unavailable run_command\n", app.completed_tool_statuses.items[6]);
+    try std.testing.expectEqualStrings("● Denied by parent run_command\n", app.completed_tool_statuses.items[1]);
+    try std.testing.expectEqualStrings("● Parent did not answer run_command\n", app.completed_tool_statuses.items[2]);
+    try std.testing.expectEqualStrings("● Denied by auto agent run_command\n", app.completed_tool_statuses.items[3]);
+    try std.testing.expectEqualStrings("● Denied run_command\n", app.completed_tool_statuses.items[4]);
+    try std.testing.expectEqualStrings("● Permission required run_command\n", app.completed_tool_statuses.items[5]);
+    try std.testing.expectEqualStrings("● Safety caution run_command\n", app.completed_tool_statuses.items[6]);
+    try std.testing.expectEqualStrings("● Review evidence incomplete run_command\n", app.completed_tool_statuses.items[7]);
+    try std.testing.expectEqualStrings("● Review unavailable run_command\n", app.completed_tool_statuses.items[8]);
     try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
 }
 

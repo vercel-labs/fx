@@ -239,7 +239,7 @@ pub fn closeOnHangup(turn_running: bool) void {
 /// here comes from outside. Called before raw mode turns on, with the tty
 /// mode fx found at startup. A signal that fx's parent ignored stays ignored
 /// (`signal_disposition.zig`).
-pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
+fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
     installAbnormalExitHandlersWithProgress(tmux, false, found);
 }
 
@@ -827,7 +827,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     return state;
 }
 
-pub const LaunchViewportConfig = struct {
+const LaunchViewportConfig = struct {
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
@@ -1584,7 +1584,7 @@ const FullTranscriptLifecycleState = enum {
     projection_only,
 };
 
-pub const FullTranscriptApprovalTransition = enum {
+const FullTranscriptApprovalTransition = enum {
     inactive,
     closed,
     handed_off,
@@ -1701,7 +1701,7 @@ pub fn setApprovalScreenMouseTracking(
     try setAlternateScreenMouseTracking(terminal, shell, metrics, .file_approval, enabled);
 }
 
-pub fn enterCatalogMenuScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
+fn enterCatalogMenuScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
     try enterAlternateScreen(terminal, shell, metrics, .catalog_menu);
 }
 
@@ -1753,7 +1753,7 @@ pub fn closeFullTranscript(
     }
 }
 
-pub fn handoffFullTranscriptToApproval(
+fn handoffFullTranscriptToApproval(
     alloc: Allocator,
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
@@ -1837,6 +1837,9 @@ fn setAlternateScreenOwner(
     shell: *TranscriptRuntime,
     owner: shell_runtime.AlternateScreenOwner,
 ) void {
+    if (owner != .none and terminal.alternate_screen_owner != owner) {
+        terminal.alternate_screens_opened +%= 1;
+    }
     terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
     shell.screenChanged();

@@ -16,11 +16,11 @@ const manifest = @import("manifest.zig");
 pub const pins = @import("pins.zig");
 
 pub const default_lock_deadline_ms: u64 = 2_000;
-pub const max_copy_files: usize = 4096;
-pub const max_copy_bytes: u64 = 64 * 1024 * 1024;
+const max_copy_files: usize = 4096;
+const max_copy_bytes: u64 = 64 * 1024 * 1024;
 pub const token_hex_bytes: usize = pins.token_hex_bytes;
 pub const max_record_bytes: usize = 16 * 1024;
-pub const record_file_name = ".fx-mod-source.json";
+const record_file_name = ".fx-mod-source.json";
 
 const store_dir_name = pins.store_dir_name;
 const isVersionFolderForMod = pins.isVersionFolderForMod;
@@ -75,7 +75,7 @@ pub const Mod = struct {
     path: []const u8,
 };
 
-pub const BadMod = struct {
+const BadMod = struct {
     on: bool,
     problem: ModProblem,
 };
@@ -97,7 +97,7 @@ pub const Loaded = union(enum) {
     }
 };
 
-pub const ScannedEntry = struct {
+const ScannedEntry = struct {
     base: []const u8,
     has_on: bool = false,
     has_off: bool = false,
@@ -122,7 +122,7 @@ pub const ManifestProblem = union(enum) {
     name_mismatch,
 };
 
-pub const ManifestRead = union(enum) {
+const ManifestRead = union(enum) {
     ok: manifest.Manifest,
     problem: ManifestProblem,
 };

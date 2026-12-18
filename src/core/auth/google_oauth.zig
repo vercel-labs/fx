@@ -28,7 +28,7 @@ const isLoopbackHttpUrl = oauth.isLoopbackHttpUrl;
 const pkceChallengeAlloc = oauth.pkceChallengeAlloc;
 const randomUrlSafeSecret = oauth.randomUrlSafeSecret;
 
-pub const authorize_url = "https://accounts.google.com/o/oauth2/v2/auth";
+const authorize_url = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const token_url = "https://oauth2.googleapis.com/token";
 pub const revoke_url = "https://oauth2.googleapis.com/revoke";
 pub const connections_url = "https://myaccount.google.com/connections";
@@ -37,16 +37,16 @@ pub const plan_help_url = "https://ai.dev/connect";
 
 pub const required_scope = "https://www.googleapis.com/auth/generative-language.peruserquota";
 pub const browser_scope = "openid email profile " ++ required_scope;
-pub const redirect_path = "/oauth2callback";
+const redirect_path = "/oauth2callback";
 pub const browser_login_timeout_seconds: i64 = 10 * 60;
-pub const accepted_issuer_https = "https://accounts.google.com";
-pub const accepted_issuer_host = "accounts.google.com";
-pub const id_token_clock_skew_s: i64 = 60;
+const accepted_issuer_https = "https://accounts.google.com";
+const accepted_issuer_host = "accounts.google.com";
+const id_token_clock_skew_s: i64 = 60;
 
 const default_access_token_ttl_s: i64 = 3599;
 const default_refresh_token_ttl_s: i64 = 7 * std.time.s_per_day;
 const max_granted_scopes: usize = 32;
-pub const http_date_len: usize = 29;
+const http_date_len: usize = 29;
 
 const placeholder_client_id = "GOOGLE_DESKTOP_CLIENT_ID_PLACEHOLDER";
 const placeholder_client_secret = "GOOGLE_DESKTOP_CLIENT_SECRET_PLACEHOLDER";
@@ -65,7 +65,7 @@ const e2e_revoke_url_env = "FX_TEST_GOOGLE_REVOKE_URL";
 const e2e_client_id_env = "FX_TEST_GOOGLE_CLIENT_ID";
 const e2e_client_secret_env = "FX_TEST_GOOGLE_CLIENT_SECRET";
 
-pub const SignInOptions = struct {
+const SignInOptions = struct {
     force_consent: bool = false,
     login_hint: ?[]const u8 = null,
 };
@@ -89,14 +89,14 @@ pub const Access = struct {
     }
 };
 
-pub const DisconnectResult = struct {
+const DisconnectResult = struct {
     local_deleted: bool,
     remote_revoked: bool,
     refresh_token_found: bool,
     retry_kept: bool = false,
 };
 
-pub const LocalDisconnect = struct {
+const LocalDisconnect = struct {
     local_deleted: bool,
     /// Owned by caller; release with `secret.zeroAndFree`.
     refresh_token: ?[]u8 = null,
@@ -224,7 +224,7 @@ pub fn startSignIn(
     return startSignInWithOptions(runtime, alloc, transport, .{});
 }
 
-pub fn startSignInWithOptions(
+fn startSignInWithOptions(
     runtime: *login_flow.SignInRuntime,
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -1503,7 +1503,7 @@ fn buildBrowserAuthorizationUrl(
     return out.toOwnedSlice();
 }
 
-pub fn parseManualCallbackTargetAlloc(
+fn parseManualCallbackTargetAlloc(
     alloc: Allocator,
     input: []const u8,
     expected_redirect_uri: []const u8,
@@ -1643,7 +1643,7 @@ const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Ju
 
 /// Parses an RFC 9110 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix
 /// seconds, or null if malformed or before 1970-01-01.
-pub fn parseHttpDate(raw: []const u8) ?i64 {
+fn parseHttpDate(raw: []const u8) ?i64 {
     const s = std.mem.trim(u8, raw, " \t");
     if (s.len != http_date_len) return null;
     if (s[3] != ',' or s[4] != ' ' or s[7] != ' ' or s[11] != ' ' or s[16] != ' ' or

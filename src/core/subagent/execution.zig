@@ -235,7 +235,7 @@ pub const Services = struct {
     }
 };
 
-pub const CommitError = error{
+const CommitError = error{
     OutOfMemory,
     InvalidWorkId,
     TurnAlreadyCommitted,

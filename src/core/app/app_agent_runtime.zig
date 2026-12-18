@@ -194,7 +194,7 @@ pub fn gatedTarget(app: anytype, taken: *const app_hook_gate_runtime.Taken) Gate
 
 /// The instruction filter state for a context gather on this agent: the lifecycle that the user's
 /// InstructionsLoaded hooks run with. An App without user hooks gets no filter.
-pub fn instructionFilterState(app: anytype, agent: anytype) runtime_user_hooks.InstructionFilterState {
+fn instructionFilterState(app: anytype, agent: anytype) runtime_user_hooks.InstructionFilterState {
     if (comptime !@hasField(@TypeOf(app.*), "user_hooks")) return .{};
     return .{ .lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent) };
 }

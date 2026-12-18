@@ -170,7 +170,7 @@ const Binding = struct {
     }
 };
 
-pub const PendingRequest = struct {
+const PendingRequest = struct {
     request_id: []u8,
     child_id: []u8,
     request: permission_request.OwnedPermissionRequest,
@@ -424,6 +424,20 @@ pub const Registry = struct {
         child_id: []const u8,
         decision: types.ToolPermissionDecision,
         feedback: ?[]const u8,
+        now_ms: i64,
+    ) Error!ResolveResult {
+        return self.resolveWithReason(request_id, child_id, decision, feedback, null, now_ms);
+    }
+
+    /// Resolves `request_id` for `child_id` with an optional explicit
+    /// `denial_reason` when `decision == .deny` (for example `.parent_denied`).
+    pub fn resolveWithReason(
+        self: *Registry,
+        request_id: []const u8,
+        child_id: []const u8,
+        decision: types.ToolPermissionDecision,
+        feedback: ?[]const u8,
+        denial_reason: ?types.ToolPermissionDenialReason,
         _: i64,
     ) Error!ResolveResult {
         const owned_feedback = if (feedback) |value|
@@ -447,7 +461,7 @@ pub const Registry = struct {
             self.mutex.unlock(io_mod.getIo());
             return error.WrongChild;
         }
-        return self.resolveIndexLocked(index, decision, owned_feedback, &feedback_owned);
+        return self.resolveIndexLocked(index, decision, owned_feedback, &feedback_owned, denial_reason);
     }
 
     /// Removes binding `index` and submits `decision` to its worker. The
@@ -459,6 +473,7 @@ pub const Registry = struct {
         decision: types.ToolPermissionDecision,
         owned_feedback: ?[]u8,
         feedback_owned: *bool,
+        denial_reason: ?types.ToolPermissionDenialReason,
     ) Error!ResolveResult {
         const binding = &self.bindings.items[index];
         if (!binding.worker.pin()) {
@@ -480,10 +495,11 @@ pub const Registry = struct {
 
         const submission = removed.worker.submit(
             removed.worker_request_id,
-            permission_request.OwnedPermissionResponse.init(
+            permission_request.OwnedPermissionResponse.initWithReason(
                 self.alloc,
                 decision,
                 owned_feedback,
+                denial_reason,
             ),
             .{ .context = self, .commit_fn = commitNoop },
         ) catch |err| {
@@ -613,7 +629,7 @@ pub const Registry = struct {
                 break;
             };
             var feedback_owned = true;
-            const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned) catch |err| {
+            const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned, .parent_unanswered) catch |err| {
                 // R3.8: the refusal stopped after `counts`; name the rest.
                 debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} err={s}", .{ root_id, counts.accepted, counts.gone, @errorName(err) });
                 break;
@@ -664,7 +680,7 @@ pub const Registry = struct {
                 break;
             };
             var feedback_owned = true;
-            const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned) catch |err| {
+            const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned, .parent_denied) catch |err| {
                 debug_trace.logf("subagent", "approval refusals stopped child={s} refused={d} gone={d} err={s}", .{ child_id, counts.accepted, counts.gone, @errorName(err) });
                 break;
             };

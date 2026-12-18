@@ -48,7 +48,7 @@ pub fn answer(recorded: Recorded) Answer {
 pub const Asker = enum { person, parent };
 
 /// What a turn that goes on does with a question the stop left open.
-pub const OpenQuestion = enum {
+const OpenQuestion = enum {
     /// Ask it again before the turn's first request, and its answer is the
     /// call's result. Asking has no effect outside fx (D118).
     ask_again,

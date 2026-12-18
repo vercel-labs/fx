@@ -3,20 +3,20 @@ const domain = @import("../subagent/domain.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const header_magic = "FXRELH01";
-pub const page_magic = "FXRELP01";
+const header_magic = "FXRELH01";
+const page_magic = "FXRELP01";
 const legacy_schema_version: u32 = 1;
 const epoch_schema_version: u32 = 2;
 const header_schema_version: u32 = 3;
 
 pub const page_slots: usize = 64;
-pub const no_slot: u64 = std.math.maxInt(u64);
+const no_slot: u64 = std.math.maxInt(u64);
 pub const max_header_bytes: usize = 1024;
 pub const max_page_bytes: usize = 32 * 1024;
 
 pub const Error = Allocator.Error || error{InvalidIndex};
 
-pub const PendingKind = enum(u8) {
+const PendingKind = enum(u8) {
     none = 0,
     allocate = 1,
     free = 2,
@@ -83,7 +83,7 @@ pub const Slot = struct {
     }
 };
 
-pub const PageData = struct {
+const PageData = struct {
     number: u64,
     storage_epoch: u64,
     slots: [page_slots]Slot = @splat(.{}),
@@ -203,7 +203,7 @@ pub fn decodePage(
 // noinline keeps the comptime-known error returns behind a call boundary;
 // inlined into an `Error!PageData` result location they each materialize a
 // page-sized error-union constant.
-pub noinline fn decodePageInto(
+noinline fn decodePageInto(
     page: *PageData,
     bytes: []const u8,
     expected_number: u64,

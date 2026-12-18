@@ -16,7 +16,7 @@ const replay_magic = "FXRPLY01";
 const frame_header_bytes: usize = 9;
 const max_frame_payload_bytes: usize = 1024 * 1024;
 const max_agent_line_bytes: usize = max_frame_payload_bytes;
-pub const max_public_handle_bytes: usize = 128;
+const max_public_handle_bytes: usize = 128;
 pub const CapturePolicy = enum {
     best_effort,
     required,

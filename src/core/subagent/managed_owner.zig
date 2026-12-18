@@ -26,7 +26,7 @@ const Allocator = std.mem.Allocator;
 pub const StartResult = enum { started, already_running };
 pub const StartError = error{ OutOfMemory, OwnerClosed, ChildUnavailable, ThreadSpawnFailed };
 pub const WaitError = error{ OutOfMemory, ChildUnavailable, StateUnavailable };
-pub const CancelError = error{ChildUnavailable};
+const CancelError = error{ChildUnavailable};
 
 pub const Observation = struct {
     phase: child_state.Phase,
@@ -144,7 +144,7 @@ const Slot = struct {
 /// RefusedOnlyWhenFull).
 pub const max_unread_feedback = 64;
 
-pub const FeedbackResult = union(enum) {
+const FeedbackResult = union(enum) {
     receipt: types.SteeringDelivery,
     waiting,
     /// A stop has ended the child's turn, which is still ending: the message
@@ -256,7 +256,7 @@ pub const EndHook = struct {
 };
 
 /// A running child's current tool call, for status.
-pub const ChildCall = struct {
+const ChildCall = struct {
     child_id: []const u8,
     call: live_metrics.Call,
 };

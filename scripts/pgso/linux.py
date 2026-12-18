@@ -197,8 +197,9 @@ def record_control_build(toolchain: Toolchain, result: CommandResult, paths: Pip
     write_text(paths.logs / "control-link.json", json.dumps(record, indent=2, sort_keys=True) + "\n", "control link record")
 
 
-def _control_link(paths: PipelinePaths) -> tuple[list[str], str]:
-    path = paths.logs / "control-link.json"
+def read_control_link(logs: pathlib.Path) -> tuple[list[str], str]:
+    """Read the recorded link and verify every cached runtime input before reuse."""
+    path = logs / "control-link.json"
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
         argv, zig_object, inputs = record["argv"], record["zig_object"], record["inputs"]
@@ -227,7 +228,7 @@ def relink_argv(
     inputs: Sequence[pathlib.Path] = (),
 ) -> list[str]:
     """The control's link with `obj` and `inputs` in place of its Zig object."""
-    argv, zig_object = _control_link(paths)
+    argv, zig_object = read_control_link(paths.logs)
     argv = [str(toolchain.tools.ld_lld), *argv[1:]]
     at = argv.index(zig_object)
     argv[at:at + 1] = [str(obj), *map(str, inputs)]

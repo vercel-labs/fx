@@ -252,7 +252,7 @@ pub const Unavailable = struct {
 
 /// A config file read or looked for. System and user config follow a final
 /// symlink, as git does; repository config never does.
-pub const ReadPath = struct {
+const ReadPath = struct {
     path: []const u8,
     follow_symlinks: bool,
 };

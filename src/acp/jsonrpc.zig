@@ -8,7 +8,7 @@ const protocol = @import("protocol");
 
 const Allocator = std.mem.Allocator;
 
-const codec = @import("jsonrpc_codec.zig");
+const codec = @import("protocol").jsonrpc_codec;
 
 pub const writeJsonStr = codec.writeJsonStr;
 pub const ErrorCode = codec.ErrorCode;

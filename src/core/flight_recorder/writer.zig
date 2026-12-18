@@ -17,7 +17,7 @@ pub const segment_bytes: usize = format.segment_bytes;
 const min_session_segments: u64 = 3;
 pub const max_session_bytes: u64 = 1024 * 1024 * 1024;
 pub const sync_interval_ms: u32 = 1000;
-pub const startup_buffer_bytes: usize = 256 * 1024;
+const startup_buffer_bytes: usize = 256 * 1024;
 
 pub const GapHook = *const fn (ctx: ?*anyopaque, gap_name: []const u8, seg_name: []const u8) void;
 

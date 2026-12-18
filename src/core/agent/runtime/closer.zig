@@ -153,7 +153,7 @@ fn endsElsewhere(claim: i32) bool {
 
 /// Only a deadline may finish a requested restart. A signal always ends fx by that signal.
 pub const ExitCut = enum(u8) { deadline, signal };
-pub const ExitFinish = *const fn (ExitCut) u8;
+const ExitFinish = *const fn (ExitCut) u8;
 var exit_finish: std.atomic.Value(?ExitFinish) = .init(null);
 /// Set by `beginExit` before it claims the exit, so the closer runs the
 /// exit's finish on every cut: also on a close signal that claimed the end
@@ -386,7 +386,7 @@ pub fn saveAndStop() usize {
 /// as the tool images its terminal draws from
 /// (`tool_image_display.removeFolderForClose`). Every close and the exit's
 /// own end run it, after the stop. Safe from any thread.
-pub const RemoveFiles = *const fn () void;
+const RemoveFiles = *const fn () void;
 var remove_files: std.atomic.Value(?RemoveFiles) = .init(null);
 
 /// Sets the host's `RemoveFiles`, once, before a close can run.
@@ -413,10 +413,10 @@ fn stopEveryProcess() void {
 /// The step a host sets that asks the children it owns to end, before the
 /// stop kills what is left: the MCP host's SIGTERM to its servers
 /// (`mcp_host.signalServersForExit`). Safe from any thread.
-pub const SignalChildren = *const fn () void;
+const SignalChildren = *const fn () void;
 /// How many of the children `SignalChildren` signalled still run
 /// (`mcp_host.serversLeftForExit`). Safe from any thread.
-pub const SignalledLeft = *const fn () usize;
+const SignalledLeft = *const fn () usize;
 var signal_children: std.atomic.Value(?SignalChildren) = .init(null);
 var signalled_left: std.atomic.Value(?SignalledLeft) = .init(null);
 

@@ -38,7 +38,7 @@ pub const Lease = struct {
     }
 };
 
-pub const TokenError = error{
+const TokenError = error{
     OutOfMemory,
     Cancelled,
     Timeout,

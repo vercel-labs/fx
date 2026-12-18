@@ -13,7 +13,7 @@ const max_explanation_bytes: usize = 256;
 const max_subagent_origin_bytes: usize = 128;
 /// The longest MCP server or tool name a request carries. MCP tool names are
 /// at most 128 characters, and fx's own server names are short config keys.
-pub const max_mcp_name_bytes: usize = 256;
+const max_mcp_name_bytes: usize = 256;
 pub const FileApprovalIntent = file_mutation_contract.FileApprovalIntent;
 pub const FileApprovalScope = file_mutation_contract.FileApprovalScope;
 
@@ -201,7 +201,7 @@ test "permission request bounds the subagent origin" {
     );
 }
 
-pub const PreviewCloneError = diff_mod.PreviewValidationError || error{
+const PreviewCloneError = diff_mod.PreviewValidationError || error{
     OutOfMemory,
     RequestProjectionTooLarge,
 };
@@ -357,16 +357,29 @@ pub const OwnedPermissionResponse = struct {
     allocator: Allocator,
     decision: types.ToolPermissionDecision,
     feedback: ?[]u8 = null,
+    /// Optional explicit denial reason when `decision == .deny` (for example,
+    /// `.parent_denied` or `.parent_unanswered`). Null defaults to `.user_denied`.
+    denial_reason: ?types.ToolPermissionDenialReason = null,
 
     pub fn init(
         alloc: Allocator,
         decision: types.ToolPermissionDecision,
         feedback: ?[]u8,
     ) OwnedPermissionResponse {
+        return initWithReason(alloc, decision, feedback, null);
+    }
+
+    pub fn initWithReason(
+        alloc: Allocator,
+        decision: types.ToolPermissionDecision,
+        feedback: ?[]u8,
+        denial_reason: ?types.ToolPermissionDenialReason,
+    ) OwnedPermissionResponse {
         return .{
             .allocator = alloc,
             .decision = decision,
             .feedback = feedback,
+            .denial_reason = denial_reason,
         };
     }
 
@@ -386,7 +399,7 @@ fn checkedConstMul(comptime a: usize, comptime b: usize) usize {
         @compileError("file permission request capacity overflows usize");
 }
 
-pub const max_file_request_footprint_bytes = checkedConstAdd(
+const max_file_request_footprint_bytes = checkedConstAdd(
     checkedConstAdd(
         checkedConstAdd(
             checkedConstAdd(
@@ -497,7 +510,7 @@ fn requestOriginLen(origin: RequestOrigin) RequestCloneError!usize {
     };
 }
 
-pub fn dupeFileApprovalRequest(
+fn dupeFileApprovalRequest(
     alloc: Allocator,
     request: FileApprovalRequest,
 ) RequestCloneError!FileApprovalRequest {
@@ -517,7 +530,7 @@ pub fn dupeFileApprovalRequest(
     };
 }
 
-pub fn deinitFileApprovalRequest(
+fn deinitFileApprovalRequest(
     alloc: Allocator,
     request: FileApprovalRequest,
 ) void {

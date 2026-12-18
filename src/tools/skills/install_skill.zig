@@ -103,7 +103,7 @@ pub fn executeRunCommand(
     return .{ .success = output };
 }
 
-pub fn executeFromSource(alloc: Allocator, skills_dir: []const u8, source: []const u8, filter: ?[]const u8) ![]u8 {
+fn executeFromSource(alloc: Allocator, skills_dir: []const u8, source: []const u8, filter: ?[]const u8) ![]u8 {
     if (skills_dir.len == 0) return fmt_rt.allocPrint(alloc, "Skill installation is unavailable in this runtime.", .{});
 
     var result = try builtin_skills.installFromSource(alloc, skills_dir, source, filter);

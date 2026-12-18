@@ -284,7 +284,7 @@ pub const FullDiffResolver = struct {
     has_full_for_lifecycle: *const fn (context: *anyopaque, lifecycle_id: types.ToolLifecycleId) bool,
 };
 
-pub const ViewportOffsetSelector = struct {
+const ViewportOffsetSelector = struct {
     context: *anyopaque,
     select_offset: *const fn (context: *anyopaque, measurement: ProjectionMeasurement, visible_rows: u16) u32,
     priority_bookmark: ?transcript_presentation.CommandLineBookmark = null,

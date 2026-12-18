@@ -48,7 +48,7 @@ var test_termination_grace_ms: ?i64 = null;
 
 /// Test-only: runs in `stopAllAndJoin` after it listed the live commands and before it joins them, the window in
 /// which another call can drop its last hold on one of them.
-pub const StopWindowHook = struct { context: *anyopaque, run: *const fn (*anyopaque) void };
+const StopWindowHook = struct { context: *anyopaque, run: *const fn (*anyopaque) void };
 pub var test_stop_window_hook: ?StopWindowHook = null;
 /// Test-only: set once a call of `joinEntry` holds the entry's join lock and
 /// joins its worker, so a test can start a second join while the first runs.
@@ -172,7 +172,7 @@ pub const TtyCursor = struct {
     }
 };
 
-pub const TtyUpdate = struct {
+const TtyUpdate = struct {
     execution_id: []const u8,
     command: []const u8,
     cwd: ?[]const u8 = null,
@@ -422,7 +422,7 @@ pub fn modelOutputDelta(
     return try alloc.dupe(u8, output_delta);
 }
 
-pub const ListItem = struct {
+const ListItem = struct {
     execution_id: []u8,
     command: []u8,
     state: SnapshotState,

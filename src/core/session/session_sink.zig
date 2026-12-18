@@ -42,7 +42,7 @@ const Session = session_adapter.Session;
 /// (`src/acp/prompt.zig` `journalWire`).
 pub const JournalWire = libfx_journal.Wire;
 /// What a journal's open found (`SessionSink.openJournal`).
-pub const JournalOpened = libfx_journal.Opened;
+const JournalOpened = libfx_journal.Opened;
 /// The most bytes of events a journal opens from.
 pub const max_journal_load_bytes = libfx_journal.max_load_bytes;
 /// A snapshot of a session for its host to store (`SessionSink.snapshot`).
@@ -117,7 +117,7 @@ const JournalHandle = opaque {
 
 /// An input's id in its store: the session log numbers the inputs it keeps,
 /// and a libfx host names its own.
-pub const InputId = union(enum) {
+const InputId = union(enum) {
     numbered: u64,
     named: []const u8,
 };
@@ -194,7 +194,7 @@ pub fn snapshotDoor(wire: *const js_host_session_store.Wire) *const SnapshotDoor
 }
 
 /// What a test's snapshot store does with a save (`snapshotDoorForTest`).
-pub const TestCommit = *const fn (alloc: Allocator, state: session_codec.DurableSessionState, expected_revision: ?[]const u8) anyerror![]u8;
+const TestCommit = *const fn (alloc: Allocator, state: session_codec.DurableSessionState, expected_revision: ?[]const u8) anyerror![]u8;
 
 var test_snapshot_wire: js_host_session_store.Wire = undefined;
 
@@ -267,7 +267,7 @@ pub const LiveSession = struct {
 };
 
 /// A preference the client chose for the session (`preferenceChosen`).
-pub const PreferenceChange = union(enum) {
+const PreferenceChange = union(enum) {
     /// A provider, with the model the session runs on it.
     provider: struct { id: model_provider.ProviderId, model: []const u8 },
     model: []const u8,
@@ -277,7 +277,7 @@ pub const PreferenceChange = union(enum) {
 };
 
 /// A session a wasm host's snapshot store keeps, as its list gives it.
-pub const SnapshotListed = js_host_session_store.Metadata;
+const SnapshotListed = js_host_session_store.Metadata;
 
 pub const SessionSink = union(enum) {
     /// No store keeps the session: a libfx session before its journal

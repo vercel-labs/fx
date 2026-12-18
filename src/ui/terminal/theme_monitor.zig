@@ -18,19 +18,19 @@ pub const response_idle_timeout_ms: i64 = 75;
 /// (`tests/tla/theme/ThemeReads.tla` Deadline). A terminal that ignores the
 /// query waits it out, as the report its scheme request asks for comes
 /// after the fence.
-pub const background_response_timeout_ms: i64 = 1_000;
+const background_response_timeout_ms: i64 = 1_000;
 /// How long a guess waits for a color-scheme report while fx asks nothing,
 /// as the terminal shows fx's background. Only a terminal with DEC mode
 /// 2031 sends one, so most terminals never answer, and this wait delays
 /// the guess.
-pub const report_timeout_ms: i64 = 200;
+const report_timeout_ms: i64 = 200;
 /// The WebAssembly hosts never ask the terminal for the clipboard, so their
 /// monitor does not look for its replies.
 const clipboard_replies = builtin.target.os.tag != .wasi;
 
 const max_candidate_bytes = 64;
 
-pub const ThemeUpdate = struct {
+const ThemeUpdate = struct {
     light: bool,
     rgb: ?theme_protocol.Rgb = null,
 };
@@ -79,7 +79,7 @@ const QueryState = union(enum) {
 };
 
 /// What `startBackgroundRead` asks of the caller.
-pub const BackgroundRead = enum {
+const BackgroundRead = enum {
     /// The monitor is not started: nothing reads the terminal.
     not_started,
     /// Write the background query now (`theme_background_query_with_fence`).
