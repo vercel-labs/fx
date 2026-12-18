@@ -41,7 +41,6 @@ const hold_marker = @import("../../shared/hold_marker.zig");
 const test_markers = @import("../../shared/test_markers.zig");
 const quiesce = @import("../../quiesce/quiesce.zig");
 const host_target = @import("../../hosts/target.zig");
-const runtime_profile = @import("../../hosts/runtime_profile.zig");
 const secret = @import("../../auth/secret.zig");
 const auth_transition = @import("../../auth/auth_transition.zig");
 const credentials = @import("../../auth/credentials.zig");
@@ -1037,8 +1036,12 @@ const StepCancel = struct {
         // still wait show first, before steering that takes the request's
         // place or the turn's end, as a resume shows them.
         self.finalization.showWaitingRows();
-        if (steering_allowed and try self.joinSteering(partial_assistant)) return .steered;
-        if (give_back and self.prompt_return.giveBackUnanswered(self.job.*, true)) {
+        // A turn whose prompt went back ends here: steering sent after that
+        // waits for the next turn (RULES.md R3.8), so the turn never goes on
+        // without the prompt it gave back.
+        const given_back = self.prompt_return.finalization.given_back;
+        if (steering_allowed and !given_back and try self.joinSteering(partial_assistant)) return .steered;
+        if ((give_back or given_back) and self.prompt_return.giveBackUnanswered(self.job.*, true)) {
             try self.finalization.finish(.interrupted, null, null);
             self.finish_trace.finish("given_back");
             return .interrupted;
@@ -9720,9 +9723,6 @@ test "a reason too long for the status line is cut at a whole character, with a 
 /// NoDoubleInstruction). A turn whose prompt cannot go back keeps it, as before.
 const PromptReturn = struct {
     deps: *const AgentRuntimeDeps,
-    agent: *runtime_agent.Agent,
-    /// The allocator of `agent`'s toolbox menu.
-    agent_alloc: Allocator,
     finalization: *TurnFinalizationGuard,
     origin: runtime_config.TurnOrigin,
     /// The turn's end flags that its later saves check: once the prompt went
@@ -9743,7 +9743,6 @@ const PromptReturn = struct {
         self.finalization.given_back = true;
         self.persisted.* = true;
         self.materializing.* = true;
-        forgetConversationRecords(self.agent, self.agent_alloc, self.finalization);
         debug_trace.logf("agent", "prompt given back turn_id={d} prompt_bytes={d}", .{ self.finalization.turn_id, job.prompt.len });
         return true;
     }
@@ -11252,6 +11251,10 @@ fn processQueuedPromptInner(
     };
 
     var stop_state = CommonStopState{};
+    // A turn whose prompt went back takes the records it saved for the
+    // conversation with it, but its requests borrow the toolbox menu, so they
+    // are forgotten only once nothing of the turn reads them.
+    defer if (finalization.given_back) forgetConversationRecords(agent, lifecycle.outcome_allocator, finalization);
     processQueuedPromptLoop(
         deps,
         semantic_presentation,
@@ -13107,8 +13110,6 @@ fn processQueuedPromptLoop(
     defer result_scope.release();
     const prompt_return: PromptReturn = .{
         .deps = deps,
-        .agent = agent,
-        .agent_alloc = lifecycle.outcome_allocator,
         .finalization = finalization,
         .origin = config.origin,
         .persisted = &interrupted_persisted,
@@ -20211,13 +20212,10 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     try std.testing.expectEqual(@as(usize, 2), capture.checkpoint_count);
     for (0..2) |i| try std.testing.expectEqual(@as(?u64, 64), capture.checkpoint_ids[i]);
 
-    var agent: runtime_agent.Agent = .{};
     var persisted = false;
     var materializing = false;
     const prompt_return: PromptReturn = .{
         .deps = &test_deps,
-        .agent = &agent,
-        .agent_alloc = alloc,
         .finalization = &guard,
         .origin = .root,
         .persisted = &persisted,

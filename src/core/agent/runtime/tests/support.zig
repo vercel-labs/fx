@@ -875,6 +875,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// The window closes while the out-of-credits picker is up: every
     /// request in flight is closed, as SIGHUP does, before the answer.
     close_window_at_out_of_credits: bool = false,
+    /// Set as the out-of-credits card answers, as a message the person sends
+    /// right then does.
+    cancel_at_out_of_credits: ?*std.atomic.Value(bool) = null,
     /// The Gateway model a subagent's waiting request continues on, as the
     /// view's picker chose it; taken once. Null: the request keeps its model.
     continue_model: ?[]const u8 = null,
@@ -1712,6 +1715,7 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.out_of_credits_count += 1;
         if (self.close_window_at_out_of_credits) _ = runtime_request_recovery.RequestRecovery.closeActive();
+        if (self.cancel_at_out_of_credits) |flag| flag.store(true, .seq_cst);
         if (self.out_of_credits_index < self.out_of_credits_choices.len) {
             const choice = self.out_of_credits_choices[self.out_of_credits_index];
             self.out_of_credits_index += 1;

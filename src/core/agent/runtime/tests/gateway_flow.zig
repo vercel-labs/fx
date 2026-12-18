@@ -15986,6 +15986,36 @@ test "processQueuedPrompt hands the prompt back and leaves the turn out of the h
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
+test "processQueuedPrompt ends a turn that gave its prompt back, and a message sent right then waits for the next turn" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+    const choices = [_]runtime_deps.OutOfCreditsChoice{.switch_model};
+    hooks.out_of_credits_choices = &choices;
+    hooks.record_restored_prompt = true;
+    hooks.enable_session_log = true;
+    var fixture = PromptFixture{};
+    // The person sends a message as the card's choice gives the prompt back.
+    hooks.cancel_at_out_of_credits = &fixture.cancel_flag;
+    hooks.immediate_steering_messages = &.{"follow-up"};
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var gateway = FakeGateway.init(hooks.alloc, &.{
+        .{ .status = .forbidden, .err_body = out_of_credits_body },
+        .{ .content = "MUST_NOT_RUN" },
+    });
+    defer gateway.deinit();
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    // The turn never goes on without its prompt: no second request, and the
+    // message stays queued for a turn of its own.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqual(@as(usize, 0), hooks.immediate_steering_take_count);
+    try expectPromptRestored(&hooks, fixture.job());
+}
+
 test "processQueuedPrompt keeps the prompt in a failed turn when the user switches models and the host cannot take it back" {
     var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer hooks.deinit();
