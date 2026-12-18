@@ -7,14 +7,23 @@ and writes two files:
   message (a `$defs` entry with `x-method`) reaches, the `shape.Type` table
   that `codec.zig` walks for each, and `messages`, one row per message.
 * src/protocol/acp/round_trip_samples.txt: lines `<message> <json>`, JSON
-  built from the schema alone, in the member order `codec.encode` writes.
-  The round-trip test in acp.zig decodes each and must encode the same bytes,
-  so a type that names a member, a tag or a variant unlike the schema fails.
+  that this generator builds from its own reading of the schema, in the
+  member order `codec.encode` writes. The round-trip test in acp.zig decodes
+  each and must encode the same bytes, so a hand edit to types.zig that names
+  a member, a tag or a variant unlike the samples fails. The samples share
+  the generator's reading, so they cannot catch a mistake in it;
+  ci/arch-v2/test_acp_messages.py compares each object's member names with
+  the schema itself. They are
+  not all valid against the schema: an `other` variant's sample holds only an
+  unknown tag and one more member, and a member decoded as any JSON value
+  (`_meta`, `rawInput`, `ElicitationContentValue`) gets an object.
 
 `--check` writes nothing and exits 1 when either file differs from what the
-schema gives. Every property of a type becomes a field, and a property or
-variant shape the generator does not know stops it, so a newer ACP schema
-cannot drop a member silently.
+schema gives. Every property of a type becomes a field. A keyword outside
+the ones this file names (KNOWN_DEF_KEYS, KNOWN_PROPERTY_KEYS,
+KNOWN_VARIANT_KEYS) stops it, and so does a property or variant shape it
+cannot map to a Zig type. The validation keywords in IGNORED_KEYS, such as
+`minLength`, are read past: the codec does not enforce them.
 """
 
 from __future__ import annotations
@@ -47,6 +56,18 @@ RESERVED_MEMBERS = frozenset({"zero", "table", "variant"})
 INTEGER_FORMATS = {"uint16": "uint16", "uint32": "uint32", "uint64": "uint64", "int64": "int64"}
 # Annotations that change neither the Zig type nor the JSON.
 IGNORED_KEYS = frozenset({"description", "title", "format", "minimum", "maximum", "minLength", "x-docs-ignore"})
+DECODE_RULE_KEYS = frozenset({"x-deserialize-default-on-error", "x-deserialize-skip-invalid-items", "x-deserialize-default-on-null"})
+# Every keyword this file reads, for a $defs entry, a property, and a variant
+# of a choice other than `other` (whose members are kept as JSON).
+KNOWN_DEF_KEYS = IGNORED_KEYS | {"type", "properties", "required", "anyOf", "oneOf", "discriminator", "x-side", "x-method"}
+KNOWN_PROPERTY_KEYS = IGNORED_KEYS | DECODE_RULE_KEYS | {"type", "items", "additionalProperties", "$ref", "allOf", "anyOf", "const", "default"}
+KNOWN_VARIANT_KEYS = IGNORED_KEYS | {"type", "properties", "required", "allOf", "items", "const"}
+
+
+def check_keys(where: str, schema: dict, known: frozenset[str]) -> None:
+    unknown = sorted(set(schema) - known)
+    if unknown:
+        raise SchemaError(f"{where}: unknown schema keywords {unknown}")
 
 
 class SchemaError(Exception):
@@ -181,6 +202,7 @@ class Model:
         if name not in self.defs:
             raise SchemaError(f"{name}: no such $defs entry")
         body = self.defs[name]
+        check_keys(name, body, KNOWN_DEF_KEYS)
         doc = first_sentence(body.get("description"))
         if name == "RequestId":
             node: object = Scalar("request_id", "RequestId")
@@ -292,12 +314,8 @@ class Model:
             raise SchemaError(f"{obj.name}.{json_name}: default {default!r} is not the zero value {zero!r}")
 
     def resolve_property(self, owner: Obj, json_name: str, prop: dict) -> tuple[object, bool]:
-        keys = set(prop) - IGNORED_KEYS - {
-            "x-deserialize-default-on-error",
-            "x-deserialize-skip-invalid-items",
-            "x-deserialize-default-on-null",
-            "default",
-        }
+        check_keys(f"{owner.name}.{json_name}", prop, KNOWN_PROPERTY_KEYS)
+        keys = set(prop) - IGNORED_KEYS - DECODE_RULE_KEYS - {"default"}
         if not keys:
             return Scalar("json", "?std.json.Value"), False
         named = ref_name(prop)
@@ -376,6 +394,9 @@ class Model:
                     has_other = True
                     continue
                 tag = tag_prop["const"]
+            check_keys(f"{name} variant", alt, KNOWN_VARIANT_KEYS)
+            for prop_name, prop in properties.items():
+                check_keys(f"{name}.{prop_name}", prop, KNOWN_PROPERTY_KEYS)
             named = ref_name(alt)
             variant_name = snake(tag or alt.get("title") or named or "")
             if not variant_name:

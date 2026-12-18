@@ -6,13 +6,17 @@ table-driven codec:
 
 * TYPES and SAMPLES are what scripts/gen_acp_types.py makes of SCHEMA;
 * TYPES declares each message as a struct and lists it in `messages` with the
-  schema's method and side, read from SCHEMA here, not from the generator;
+  schema's method and side, and the table of each schema object type that a
+  message reaches lists the schema's member names in order, with `required`
+  on the required ones: both read from SCHEMA here, not from the generator,
+  so a mistake in the generator fails too;
 * src/protocol/protocol.zig exports and tests acp/acp.zig, and acp.zig holds
   the two tests the second check of FXC-3924.json runs: every message has a
   type, and every sample encodes and decodes the same;
 * no file in src/protocol/acp/ uses `anytype`, a comptime type parameter,
-  `inline for`, `inline while` or `inline else`, type reflection, or a
-  std.json parse or stringify of a type other than std.json.Value
+  `inline for`, `inline while` or `inline else`, type reflection, a std.json
+  parse of a type other than std.json.Value, or std.json's stringify outside
+  codec.zig's `writeJson`, which writes only a std.json.Value
   (fx-architect v2 rules, section 3: one table and one walker, no copy of the
   code for each type).
 
@@ -49,16 +53,49 @@ BANNED = (
     (re.compile(r"\banytype\b"), "anytype: use one concrete type"),
     (re.compile(r"\bcomptime\s+[A-Za-z_]\w*\s*:\s*type\b"), "a comptime type parameter: use one concrete type"),
     (re.compile(r"\binline\s+(for|while|else)\b"), "inline for, while or else: one copy of the code for each item"),
-    (re.compile(r"@typeInfo\b|\bstd\.meta\.|@field\s*\("), "type reflection: describe the type in its table"),
     (
-        re.compile(r"\b(parseFrom\w*|innerParse\w*)\s*\(\s*(?!std\.json\.Value\b)"),
+        re.compile(r"@typeInfo\b|@typeName\b|@hasField\b|@hasDecl\b|\bstd\.meta\b|@field\s*\("),
+        "type reflection: describe the type in its table",
+    ),
+    (
+        re.compile(r"\b(parseFrom\w*|innerParse\w*)\b(?!\s*\(\s*std\.json\.Value\b)"),
         "a std.json parse of a type: parse std.json.Value and decode it with the table",
     ),
-    (
-        re.compile(r"\bStringify\.(?!value\(value, \.\{\}, w\))\w+"),
-        "a std.json stringify of a type: encode with the table",
-    ),
+    (re.compile(r"\bstringify\w*"), "std.json's stringify: encode with the table"),
 )
+# The only place std.json's writer may appear: it writes one std.json.Value.
+WRITE_JSON = "fn writeJson(value: std.json.Value, w: *std.Io.Writer) EncodeError!void {"
+STRINGIFY = re.compile(r"\bStringify\b")
+# One row of an object table in TYPES: its JSON name, its Zig type, whether
+# it is required.
+TABLE_ROW = re.compile(r'\.\{ \.name = "([^"]+)", \.offset = @offsetOf\(([\w.]+), "\w+"\), \.type = [^,}]+((?:, \.\w+ = true)*) \}')
+
+
+def schema_object_types(root: pathlib.Path) -> dict[str, tuple[list[str], set[str]]]:
+    """Each object type with members that a message reaches, with its member
+    names in order and its required ones, read from SCHEMA by following
+    every `$ref` from the messages."""
+    defs = json.loads((root / SCHEMA).read_text())["$defs"]
+    found: dict[str, tuple[list[str], set[str]]] = {}
+    queue = [name for name, body in defs.items() if "x-method" in body]
+    seen: set[str] = set()
+    while queue:
+        name = queue.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        body = defs[name]
+        queue.extend(re.findall(r'"#/\$defs/(\w+)"', json.dumps(body)))
+        if body.get("properties"):
+            found[name] = (list(body["properties"]), set(body.get("required", [])))
+    return found
+
+
+def table_rows(types_text: str) -> dict[str, list[tuple[str, bool]]]:
+    rows: dict[str, list[tuple[str, bool]]] = {}
+    for name, owner, flags in TABLE_ROW.findall(types_text):
+        rows.setdefault(owner, []).append((name, ".required = true" in flags))
+    return rows
 
 
 def schema_messages(root: pathlib.Path) -> list[tuple[str, str, str]]:
@@ -97,6 +134,13 @@ def problems(root: pathlib.Path) -> list[str]:
     door = (root / DOOR).read_text()
     exported = re.search(r'^pub const acp = @import\("acp/acp\.zig"\);$', door, re.MULTILINE)
     tested = re.search(r'^    _ = @import\("acp/acp\.zig"\);$', door, re.MULTILINE)
+    rows = table_rows(types_text)
+    for name, (members, required) in schema_object_types(root).items():
+        listed = rows.get(name, [])
+        if [member for member, _ in listed] != members:
+            found.append(f"{TYPES}: the table of {name} lists {[m for m, _ in listed]}; the schema has {members}")
+        elif {member for member, is_required in listed if is_required} != required:
+            found.append(f"{TYPES}: the table of {name} marks other members required than the schema's {sorted(required)}")
     if "acp/acp.zig" not in {target for _, target in facts[DOOR].imports} or not exported or not tested:
         found.append(f'{DOOR}: export and test @import("acp/acp.zig")')
     front = (root / FRONT).read_text() if (root / FRONT).is_file() else ""
@@ -108,6 +152,11 @@ def problems(root: pathlib.Path) -> list[str]:
         for pattern, why in BANNED:
             for match in pattern.finditer(code):
                 found.append(f"{path}:{line_of(code, match.start())}: {why}")
+        start = code.find(WRITE_JSON) if path.endswith("/codec.zig") else -1
+        end = code.find("\n}\n", start) if start >= 0 else -1
+        for match in STRINGIFY.finditer(code):
+            if not start <= match.start() < end:
+                found.append(f"{path}:{line_of(code, match.start())}: std.json's Stringify outside writeJson: encode with the table")
     return found
 
 
@@ -196,7 +245,13 @@ class PlantedTreeTests(unittest.TestCase):
             "fn f() void { inline for (.{ 1, 2 }) |x| _ = x; }": "inline for",
             "fn f() void { _ = @typeInfo(u8); }": "type reflection",
             "fn f(a: std.mem.Allocator) void { _ = std.json.parseFromSliceLeaky(types.PromptRequest, a, \"{}\", .{}); }": "std.json parse",
-            "fn f(w: *std.Io.Writer) void { std.json.Stringify.value(types.PromptRequest.zero, .{}, w) catch {}; }": "std.json stringify",
+            "fn f(w: *std.Io.Writer) void { std.json.Stringify.value(types.PromptRequest.zero, .{}, w) catch {}; }": "Stringify outside writeJson",
+            # A typed call whose argument is named like writeJson's.
+            "fn f(value: types.Cost, w: *std.Io.Writer) !void { try std.json.Stringify.value(value, .{}, w); }": "Stringify outside writeJson",
+            "const Writer = std.json.Stringify;": "Stringify outside writeJson",
+            "fn f(a: std.mem.Allocator) void { _ = std.json.stringifyAlloc(a, types.Cost.zero, .{}); }": "std.json's stringify",
+            "fn f() bool { return @hasField(types.Cost, \"amount\"); }": "type reflection",
+            "const parse = std.json.parseFromSliceLeaky;": "std.json parse",
         }
         for plant, needle in plants.items():
             with self.subTest(plant=plant):
@@ -204,6 +259,33 @@ class PlantedTreeTests(unittest.TestCase):
                 path = self.root / ACP_DIR / "codec.zig"
                 path.write_text(path.read_text() + "\n" + plant + "\n")
                 self.assert_found(f"{ACP_DIR}/codec.zig:", needle)
+
+    def test_writejson_that_writes_a_typed_value_fails(self) -> None:
+        self.edit(
+            f"{ACP_DIR}/codec.zig",
+            "fn writeJson(value: std.json.Value, w: *std.Io.Writer) EncodeError!void {",
+            "fn writeJson(value: types.Cost, w: *std.Io.Writer) EncodeError!void {",
+        )
+        self.assert_found("Stringify outside writeJson")
+
+    def test_a_generator_mistake_in_a_member_name_fails(self) -> None:
+        # The generator and the samples agree on the wrong name; the schema
+        # does not.
+        for path in (TYPES, SAMPLES):
+            target = self.root / path
+            target.write_text(target.read_text().replace('"mimeType"', '"mime_type"'))
+        self.assert_found("the table of ImageContent lists", "the table of AudioContent lists")
+
+    def test_a_generator_mistake_in_required_fails(self) -> None:
+        self.edit(TYPES, '.name = "methodId", .offset = @offsetOf(AuthenticateRequest, "method_id"), .type = &shape.string, .required = true', '.name = "methodId", .offset = @offsetOf(AuthenticateRequest, "method_id"), .type = &shape.string')
+        self.assert_found("the table of AuthenticateRequest marks other members required")
+
+    def test_a_schema_keyword_the_generator_does_not_read_fails(self) -> None:
+        schema = self.root / SCHEMA
+        data = json.loads(schema.read_text())
+        data["$defs"]["NewSessionRequest"]["properties"]["cwd"]["pattern"] = "^/"
+        schema.write_text(json.dumps(data, indent=2))
+        self.assert_found("scripts/gen_acp_types.py cannot read", "unknown schema keywords ['pattern']")
 
     def test_a_banned_word_in_a_comment_or_string_passes(self) -> None:
         path = self.root / ACP_DIR / "codec.zig"

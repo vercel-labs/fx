@@ -29,12 +29,17 @@ pub const DecodeError = error{
     NoVariant,
     /// A number does not fit its field.
     OutOfRange,
+    /// A JSON value nests past `jsonrpc_codec.max_value_depth`, which
+    /// std.json cannot write back.
+    TooDeep,
     OutOfMemory,
 };
 
 pub const EncodeError = std.Io.Writer.Error || error{
     /// A NaN or infinite number, which JSON cannot hold.
     InvalidNumber,
+    /// A JSON value nests past `jsonrpc_codec.max_value_depth`.
+    TooDeep,
 };
 
 /// Fills `out`, a value of the Zig type that `t` describes, from `value`.
@@ -82,7 +87,10 @@ fn decodeValue(arena: Allocator, t: *const Type, dest: [*]u8, value: std.json.Va
         .opt_int64 => @as(*?i64, @ptrCast(@alignCast(dest))).* = if (value == .null) null else std.math.cast(i64, try readInteger(value)) orelse return error.OutOfRange,
         .float64 => @as(*f64, @ptrCast(@alignCast(dest))).* = try readFloat(value),
         .opt_float64 => @as(*?f64, @ptrCast(@alignCast(dest))).* = if (value == .null) null else try readFloat(value),
-        .json => @as(*?std.json.Value, @ptrCast(@alignCast(dest))).* = value,
+        .json => {
+            if (jsonrpc_codec.exceedsValueDepth(value)) return error.TooDeep;
+            @as(*?std.json.Value, @ptrCast(@alignCast(dest))).* = value;
+        },
         .request_id => @as(*RequestId, @ptrCast(@alignCast(dest))).* = RequestId.fromJson(value) orelse return error.WrongType,
         .enumeration => @as(*u8, @ptrCast(@alignCast(dest))).* = try readName(t.names, value),
         .opt_enumeration => @as(*?u8, @ptrCast(@alignCast(dest))).* = if (value == .null) null else try readName(t.names, value),
@@ -237,6 +245,7 @@ fn storeOther(arena: Allocator, choice: *const Choice, dest: [*]u8, members: std
     }
     const bytes = try arena.create(std.json.Value);
     bytes.* = .{ .object = kept };
+    if (jsonrpc_codec.exceedsValueDepth(bytes.*)) return error.TooDeep;
     storeVariant(choice, dest, choice.variants.len, @ptrCast(bytes));
 }
 
@@ -425,7 +434,10 @@ fn writeFloat(number: f64, w: *std.Io.Writer) EncodeError!void {
     try w.print("{d}", .{number});
 }
 
+/// std.json's writer holds `jsonrpc_codec.max_value_depth` levels and stops
+/// the program past them, so a deeper value is refused first.
 fn writeJson(value: std.json.Value, w: *std.Io.Writer) EncodeError!void {
+    if (jsonrpc_codec.exceedsValueDepth(value)) return error.TooDeep;
     try std.json.Stringify.value(value, .{}, w);
 }
 
@@ -515,6 +527,35 @@ test "a choice picks its variant by tag, falls back to its untagged variant, and
         "{\"_meta\":{\"a\":1},\"action\":\"later\",\"until\":5}",
         try encodeAlloc(arena, types.CreateElicitationResponse.table, &answer),
     );
+}
+
+test "a JSON member nested past the depth limit is refused on decode and on encode, and one at the limit round-trips" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const limit = jsonrpc_codec.max_value_depth;
+    for ([_]usize{ limit, limit + 1 }) |levels| {
+        const nested = try arena.alloc(u8, 2 * levels);
+        @memset(nested[0..levels], '[');
+        @memset(nested[levels..], ']');
+        const deep = try std.json.parseFromSliceLeaky(std.json.Value, arena, nested, .{});
+        // `_meta` is lenient, so a member past the limit is dropped.
+        const text = try std.fmt.allocPrint(arena, "{{\"stopReason\":\"end_turn\",\"_meta\":{s}}}", .{nested});
+        var response: types.PromptResponse = undefined;
+        try decodeText(arena, types.PromptResponse.table, &response, text);
+        try std.testing.expectEqual(levels == limit, response.meta != null);
+        if (levels == limit) try std.testing.expectEqualStrings(text, try encodeAlloc(arena, types.PromptResponse.table, &response));
+        // A value built in Zig is refused, never written.
+        const built: types.PromptResponse = .{ .meta = deep };
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const written = encode(types.PromptResponse.table, &built, &out.writer);
+        if (levels == limit) try written else try std.testing.expectError(error.TooDeep, written);
+        // An unknown variant keeps its members in one more object.
+        const other_text = try std.fmt.allocPrint(arena, "{{\"action\":\"later\",\"x\":{s}}}", .{nested[1 .. nested.len - 1]});
+        var answer: types.CreateElicitationResponse = undefined;
+        const decoded = decodeText(arena, types.CreateElicitationResponse.table, &answer, other_text);
+        if (levels == limit) try decoded else try std.testing.expectError(error.TooDeep, decoded);
+    }
 }
 
 test "encode refuses a number JSON cannot hold" {
