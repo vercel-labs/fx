@@ -1,11 +1,10 @@
-//! The model tool projection for a surface that advertises `shell`. Every
-//! surface builds its projection through this file, so the choice between the
-//! four `shell` schemas is made in one place.
+//! The model tool projection for every surface that advertises tools. Choice
+//! between the four `shell` schemas and the `FX_WEB_SEARCH_BACKEND=none`
+//! override live here so CLI, TUI, ACP, libfx, and subagents share one path.
 
 const std = @import("std");
 const build_options = @import("build_options");
-const host_target = @import("../core/hosts/target.zig");
-const builtin_gateway = if (build_options.builtin_tools and !host_target.is_wasm) @import("gateway.zig") else struct {};
+const builtin_gateway = @import("gateway.zig");
 const builtin_tools = @import("tools.zig");
 const modes = @import("modes.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
@@ -56,7 +55,6 @@ fn withWebSearchDisabled(options: tool_projection.Options, disabled: bool) tool_
 }
 
 fn applyWebSearchAvailability(options: tool_projection.Options) tool_projection.Options {
-    if (comptime !build_options.builtin_tools or host_target.is_wasm) return options;
     return withWebSearchDisabled(options, builtin_gateway.webSearchDisabled());
 }
 
@@ -136,6 +134,16 @@ test "the default variant is the plain projection, and each runner variant adds 
 test "withWebSearchDisabled removes web_search from both mode and set projections" {
     const alloc = std.testing.allocator;
     const tool_set = builtin_tools.advertisement_set;
+
+    const enabled_opts = withWebSearchDisabled(.{ .permission_mode = .yolo }, false);
+    try std.testing.expect(enabled_opts.web_search_available);
+    var enabled_mode = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", enabled_opts, .{});
+    defer enabled_mode.deinit(alloc);
+    try std.testing.expect(tool_projection.containsName(enabled_mode.advertised_names, "web_search"));
+    var enabled_set = try buildModelToolProjectionForSet(alloc, tool_set, enabled_opts, .{});
+    defer enabled_set.deinit(alloc);
+    try std.testing.expect(tool_projection.containsName(enabled_set.advertised_names, "web_search"));
+
     const opts = withWebSearchDisabled(.{ .permission_mode = .yolo }, true);
     try std.testing.expect(!opts.web_search_available);
 
