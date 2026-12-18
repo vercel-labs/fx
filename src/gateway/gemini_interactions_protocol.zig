@@ -999,7 +999,7 @@ fn failure_kind(code: []const u8) stream_provider.FailureKind {
 
 test "a Gemini error code reads as the same failure as other providers' codes" {
     try std.testing.expectEqual(stream_provider.FailureKind.unavailable, failure_kind("unavailable"));
-    try std.testing.expectEqual(stream_provider.FailureKind.unavailable, failure_kind("overloaded_error"));
+    try std.testing.expectEqual(stream_provider.FailureKind.server_error, failure_kind("overloaded_error"));
     try std.testing.expectEqual(stream_provider.FailureKind.gateway_timeout, failure_kind("timeout_error"));
     try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, failure_kind("authentication_error"));
     try std.testing.expectEqual(stream_provider.FailureKind.provider_error, failure_kind("something_new"));

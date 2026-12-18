@@ -42,8 +42,9 @@ const kinds = std.StaticStringMap(FailureKind).initComptime(.{
     .{ "resource_exhausted", .rate_limited },
     // The provider failed; a resend can outlive it. AI Gateway pairs
     // `provider_error` and `no_available_providers` with HTTP 503 and names an
-    // upstream stream that ended early `gateway_stream_terminated`; Anthropic
-    // documents `timeout_error` as a 504.
+    // upstream stream that ended early `gateway_stream_terminated`. Anthropic
+    // sends `overloaded_error` with its 529, a server error, and documents
+    // `timeout_error` as a 504.
     .{ "server_error", .server_error },
     .{ "internal_server_error", .server_error },
     .{ "internal_error", .server_error },
@@ -51,6 +52,7 @@ const kinds = std.StaticStringMap(FailureKind).initComptime(.{
     .{ "api_error", .server_error },
     .{ "provider_error", .server_error },
     .{ "gateway_stream_terminated", .server_error },
+    .{ "overloaded_error", .server_error },
     .{ "bad_gateway", .bad_gateway },
     .{ "service_unavailable", .unavailable },
     .{ "unavailable", .unavailable },
@@ -58,7 +60,6 @@ const kinds = std.StaticStringMap(FailureKind).initComptime(.{
     .{ "provider_down", .unavailable },
     .{ "no_available_providers", .unavailable },
     .{ "overloaded", .unavailable },
-    .{ "overloaded_error", .unavailable },
     .{ "gateway_timeout", .gateway_timeout },
     .{ "timeout_error", .gateway_timeout },
     .{ "deadline_exceeded", .gateway_timeout },
@@ -79,7 +80,8 @@ test "each provider's name for a failure reads as the same kind" {
         .{ "insufficient_quota", .quota_exhausted },
         .{ "rate_limit_exceeded", .rate_limited },
         .{ "resource_exhausted", .rate_limited },
-        .{ "overloaded_error", .unavailable },
+        .{ "overloaded_error", .server_error },
+        .{ "overloaded", .unavailable },
         .{ "internal", .server_error },
         .{ "deadline_exceeded", .gateway_timeout },
     };
