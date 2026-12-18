@@ -17,7 +17,7 @@ stateDiagram-v2
     Reopening: Reopening same session under exclusive lock
     Idle: Open session with no monitor
     Untouched: Record fx cannot use kept untouched, starts nothing
-    Unapproved: Saved monitor fx never approved (forged), held, Resume refused, files kept byte-identical
+    Unapproved: Saved monitor fx never approved (forged or older fx), held, files kept byte-identical
     Legacy: Older record kept untouched, starts nothing
     Pending: Start recorded pending on disk before launch
     ActiveIdle: Active and quiet between runs
@@ -34,6 +34,8 @@ stateDiagram-v2
     Reopening --> Untouched : unreadable, newer, or another session's record
     Reopening --> Legacy : older unversioned record (holds no approval)
     Reopening --> Unapproved : no approval fx saved covers the exact entry
+    Unapproved --> ActiveRunning : person's Resume approves it (unless a deny or changed placement holds it)
+    Unapproved --> Pending : fx starts the same definition (label may differ); the held copy is removed
     Legacy --> Pending : fx starts a monitor; its record replaces the older one
 
     Reopening --> ActiveIdle : approved schedule or reminder restarts quietly, in every mode (also pending, held, or interrupted)

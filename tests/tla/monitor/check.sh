@@ -76,6 +76,8 @@ MonitorRecovery recovery-mutant-unreadable-rewritten UnreadableKeptUntouched
 MonitorRecovery recovery-mutant-restore-unapproved OnlyApprovedRuns
 MonitorRecovery recovery-mutant-unapproved-rewritten UnreadableKeptUntouched
 MonitorRecovery recovery-mutant-legacy-restores LegacyNeverStarts
+MonitorRecovery recovery-mutant-agent-resume-approves ApprovedOnlyByStartOrPerson
+MonitorRecovery recovery-mutant-replace-approved ReplaceOnlyHeldCopy
 MonitorRecovery recovery-mutant-reminder-fires-on-restore RemindersAreQuiet
 MonitorRecovery recovery-mutant-reopen-resumes-off PausedStoppedRemainOff
 MonitorRecovery recovery-mutant-accept-stale-delivery NoDuplicateCheckOrEvent
