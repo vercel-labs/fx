@@ -12623,6 +12623,28 @@ test "a compaction held behind a finished turn is saved once the pulse reveals t
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "Words that flush at once before the boundary") != null);
 }
 
+test "a test App that sets no layout has no screen, whatever its memory held, so the pacer still paces its text" {
+    // A test App took its layout from the bytes it was built over, which the
+    // tests before it left. Bytes that read as a tiny screen made the pacer
+    // show all its text at once, and the test above failed when the tests
+    // before it changed (FXC-2886).
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    const app = try alloc.create(App);
+    defer alloc.destroy(app);
+    // Each aligned u16 reads 1, so a layout left in these bytes is a 1x1 screen.
+    @memset(std.mem.bytesAsSlice(u16, std.mem.asBytes(app)), 1);
+    app.* = .{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+
+    try std.testing.expectEqual(@as(u16, 0), app.shell.layout.rows);
+    try app.pacer.enqueue(alloc, "Words that the pacer reveals one frame at a time");
+    try app.pacer.tick(alloc, io_mod.nanoTimestamp(), app.pacerCallbacks());
+    try std.testing.expect(app.pacer.hasPendingText());
+}
+
 test "the shown tail stays until the committed text replaces it in the same tick" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
