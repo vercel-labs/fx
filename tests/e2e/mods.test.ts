@@ -2324,8 +2324,22 @@ describe("mods change a running fx", () => {
   }
 
   async function sendAndWaitForAdoption(session: TmuxSession, tracePath: string, prompt: string) {
+    const offset = readFileSync(tracePath, "utf8").length;
     await sendInOneRead(session, prompt);
-    expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=pending_prompt_adopted turn_id="), TIMEOUT_MS)).toBe(true);
+    let turnId = "";
+    expect(await waitForCondition(() => {
+      const trace = readFileSync(tracePath, "utf8").slice(offset);
+      turnId = /event=pending_prompt_adopted turn_id=(\d+)\s/.exec(trace)?.[1] ?? "";
+      return turnId !== "";
+    }, TIMEOUT_MS)).toBe(true);
+    return turnId;
+  }
+
+  // Working is visible during setup, before the worker can accept Esc.
+  async function waitForWorkingTurn(session: TmuxSession, tracePath: string, turnId: string) {
+    const started = `event=pending_prompt_cleared turn_id=${turnId} reason=worker_begin_presented phase=queued`;
+    expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes(started), TIMEOUT_MS)).toBe(true);
+    return waitForPane(session, pane => WAITING_ROW.test(pane));
   }
 
   test.skipIf(!tmuxAvailable())("/trace runs while a prompt waits for a skill refresh that mod pin locks hold back", async () => {
@@ -2403,7 +2417,7 @@ describe("mods change a running fx", () => {
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const first = f.requests.length;
-      await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
+      const turnId = await sendAndWaitForAdoption(held.session, tracePath, "first under locked pins");
       const waiting = await waitForPane(held.session, p => WAITING_ROW.test(p));
       expect(waiting).toMatch(WAITING_ROW);
       expect(waiting).not.toMatch(/Loading skills|Thinking/);
@@ -2416,8 +2430,7 @@ describe("mods change a running fx", () => {
       // Past the refresh limit (5 s) the prompt goes and its turn starts. The turn lists the profiles, which the
       // same locks hold, so no request goes out yet: the row says Working, its seconds going on from Enter, never
       // back to zero, and never Thinking.
-      expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("event=pending_prompt_queued"), TIMEOUT_MS)).toBe(true);
-      const starting = await waitForPane(held.session, p => WAITING_ROW.test(p));
+      const starting = await waitForWorkingTurn(held.session, tracePath, turnId);
       expect(Number(/Working \((\d+)s\)/.exec(starting)?.[1])).toBeGreaterThanOrEqual(4);
       expect(starting).not.toMatch(/Loading skills|Starting|Thinking/);
       expect(chatMessagesSince(f, first).length).toBe(0);
@@ -2532,8 +2545,8 @@ describe("mods change a running fx", () => {
     try {
       held = await launchWithHeldSkillRefresh(f, tracePath);
       const first = f.requests.length;
-      await sendAndWaitForAdoption(held.session, tracePath, "cancel me while starting");
-      await waitForPane(held.session, p => /Working \(\d+s\)/.test(p));
+      const turnId = await sendAndWaitForAdoption(held.session, tracePath, "cancel me while starting");
+      await waitForWorkingTurn(held.session, tracePath, turnId);
       await held.session.sendInterruptEscapePair();
       expect(await waitForCondition(() => readFileSync(tracePath, "utf8").includes("cancel requested processing=true"), TIMEOUT_MS)).toBe(true);
       // The bullet blinks, so a row without it counts too.
