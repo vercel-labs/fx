@@ -34,6 +34,12 @@ pub const Options = struct {
     /// the collection limit (`collect_factor`) bounds them.
     candidate_cap: usize = 100_000,
     max_path_bytes: usize = 2048,
+    /// Maximum 1-based entry depth relative to `root` (`null` means unbounded).
+    /// Direct children of `root` are depth 1, entries in a direct subdirectory
+    /// are depth 2, and `0` returns an empty tree without traversing `root`.
+    /// Subdirectories at depth `max_depth` are neither entered nor emitted. A
+    /// depth-bounded tree is partial and must not be saved with `saveSnapshot`.
+    max_depth: ?usize = null,
     /// Folder and file names skipped outside repositories and below an
     /// ignored root. Never applied inside a repository.
     skipped_names: []const []const u8 = &default_skipped_names,
@@ -132,6 +138,8 @@ const Job = struct {
     /// Path the ignore rules see: worktree-relative in a repository,
     /// root-relative otherwise.
     rule_path: []const u8,
+    /// Directory depth relative to the scan root (`0` for the root itself).
+    depth: usize,
     lists: []const *const ignore.PatternList,
     excluded: bool,
     tracked: bool,
@@ -173,6 +181,7 @@ const Shared = struct {
     rules: *const Rules,
     stop: ?*const std.atomic.Value(bool),
     stop_at_ns: ?i64 = null,
+    max_depth: ?usize = null,
     collect_limit: usize,
     scan_started_ns: i64,
 
@@ -271,6 +280,30 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
     defer root_dir.close(io);
     const root_stat = root_dir.stat(io) catch return error.RootUnavailable;
 
+    if (options.max_depth == 0) {
+        if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
+        if (options.stop_at_ns) |at| if (scan_started_ns >= at) return error.Canceled;
+        const skipped_names = try dupeStrings(arena, options.skipped_names);
+        const root_copy = try arena.dupe(u8, root);
+        return .{
+            .arena = result_arena,
+            .tree = .{
+                .root = root_copy,
+                .root_inode = @intCast(root_stat.inode),
+                .scan_started_ns = scan_started_ns,
+                .repository = false,
+                .incomplete = false,
+                .cap_reached = false,
+                .skipped_overlong = 0,
+                .skipped_names = skipped_names,
+                .skipped = &.{},
+                .entries = &.{},
+                .folders = &.{},
+                .sources = &.{},
+            },
+        };
+    }
+
     var rules: Rules = .{
         .repository = false,
         .fold_case = false,
@@ -290,6 +323,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
         .rules = &rules,
         .stop = stop,
         .stop_at_ns = options.stop_at_ns,
+        .max_depth = options.max_depth,
         .collect_limit = std.math.mul(usize, options.candidate_cap, collect_factor) catch std.math.maxInt(usize),
         .scan_started_ns = scan_started_ns,
     };
@@ -297,6 +331,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
     try shared.queue.append(alloc, .{
         .rel = "",
         .rule_path = rules.prefix,
+        .depth = 0,
         .lists = root_lists,
         .excluded = false,
         .tracked = true,
@@ -351,8 +386,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
     }
     const stamps = try arena.alloc(tree_mod.SourceStamp, rules.sources.items.len);
     for (rules.sources.items, stamps) |request, *stamp| stamp.* = tree_mod.sourceStamp(try arena.dupe(u8, request.path), request.identity_only, request.follow_symlinks, scan_started_ns);
-    const skipped_names = try arena.alloc([]const u8, options.skipped_names.len);
-    for (options.skipped_names, skipped_names) |name, *copy| copy.* = try arena.dupe(u8, name);
+    const skipped_names = try dupeStrings(arena, options.skipped_names);
     // Each worker kept the skips of the folders it read; sorting makes the
     // list independent of which worker read which folder.
     var skipped_count: usize = 0;
@@ -519,6 +553,15 @@ fn runHelper(shared: *Shared, worker: *Worker) void {
     while (shared.take()) |job| process(shared, worker, job);
 }
 
+/// Returns the entry's kind, falling back to a non-following `statFile` when
+/// the directory iterator leaves it `.unknown`. Returns `null` if the entry
+/// vanished or cannot be statted so the caller skips it, matching existing
+/// directory-walk behavior without aborting the scan.
+fn resolveEntryKind(dir: std.Io.Dir, io: std.Io, name: []const u8, kind: std.Io.File.Kind) ?std.Io.File.Kind {
+    if (kind != .unknown) return kind;
+    return (dir.statFile(io, name, .{ .follow_symlinks = false }) catch return null).kind;
+}
+
 fn process(shared: *Shared, worker: *Worker, job: Job) void {
     var children: std.ArrayList(Job) = .empty;
     listDirectory(shared, worker, job, &children) catch |err| switch (err) {
@@ -570,6 +613,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
 
     // At and below the repository root the rule path is the same string.
     const shares_rule_path = !rules.repository or std.mem.eql(u8, job.rule_path, job.rel);
+    const can_descend = if (shared.max_depth) |limit| limit > 0 and job.depth < limit - 1 else true;
     var files: std.ArrayList([]const u8) = .empty;
     var child_entries: std.ArrayList(Child) = .empty;
     var skipped: std.ArrayList([]const u8) = .empty;
@@ -587,6 +631,14 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
             continue;
         }
         listing.has_entries = true;
+        var kind = entry.kind;
+        if (!can_descend) {
+            kind = resolveEntryKind(dir, io, entry.name, kind) orelse continue;
+            // Skip directories at the depth boundary before allocating,
+            // recording `skipped_names` (none of their descendants could be
+            // listed at `max_depth`), or counting toward `collect_limit`.
+            if (kind == .directory) continue;
+        }
         if (!rules.repository and rules.skipped(entry.name)) {
             // Kept so a listing can name what it left out
             // (`tests/tla/indexer/SkipNote.tla` NoteHonest). A path over the
@@ -600,15 +652,12 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
             continue;
         }
 
+        kind = resolveEntryKind(dir, io, entry.name, kind) orelse continue;
         const rel = try joinPath(arena, job.rel, entry.name);
         const rule_path = if (shares_rule_path) rel else try joinPath(arena, job.rule_path, entry.name);
         // A path over the limit is not listed, but it still exists and is not
         // ignored, so its folder stays visible.
         const overlong = rel.len > rules.max_path_bytes;
-        var kind = entry.kind;
-        if (kind == .unknown) {
-            kind = (dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue).kind;
-        }
         switch (kind) {
             .file, .sym_link => {
                 const tracked = rules.repository and rules.tracked_files.contains(rule_path);
@@ -634,7 +683,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
                     try child_entries.append(arena, .{ .rel = rel, .state = .boundary });
                     continue;
                 }
-                try children.append(arena, .{ .rel = rel, .rule_path = rule_path, .lists = lists, .excluded = excluded, .tracked = tracked });
+                try children.append(arena, .{ .rel = rel, .rule_path = rule_path, .depth = job.depth + 1, .lists = lists, .excluded = excluded, .tracked = tracked });
                 try child_entries.append(arena, .{ .rel = rel, .state = .entered });
             },
             // FIFOs, sockets and devices are never listed or opened.
@@ -670,6 +719,12 @@ fn excludedPath(lists: []const *const ignore.PatternList, path: []const u8, is_d
 fn joinPath(arena: Allocator, parent: []const u8, name: []const u8) Allocator.Error![]const u8 {
     if (parent.len == 0) return arena.dupe(u8, name);
     return std.mem.concat(arena, u8, &.{ parent, "/", name });
+}
+
+fn dupeStrings(arena: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
+    const copies = try arena.alloc([]const u8, items.len);
+    for (items, copies) |item, *copy| copy.* = try arena.dupe(u8, item);
+    return copies;
 }
 
 fn validRelativeDirectory(parent_rel: []const u8) bool {
@@ -1500,4 +1555,234 @@ test "listImmediateFiles bounds work, skips symlinks and hidden or ignored files
     const scratch_capped = try listImmediateFiles(arena, std.testing.allocator, repo_root, "src", .{ .max_scratch_bytes = 64 });
     try std.testing.expect(scratch_capped.incomplete);
     try std.testing.expectEqual(@as(usize, 0), scratch_capped.names.len);
+}
+
+/// Single-threaded test allocator counting bytes requested; pass `max_workers = 1`.
+const CountingAllocator = struct {
+    child: Allocator,
+    total_bytes: usize = 0,
+
+    fn allocator(self: *CountingAllocator) Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            },
+        };
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.total_bytes += len;
+        return ptr;
+    }
+
+    fn resizeFn(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        // Refuse in-place growth so allocation totals do not vary with heap layout.
+        return false;
+    }
+
+    fn remapFn(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "scan max_depth bounds traversal without marking pruned results incomplete" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+
+    try tree.file("plain/top.txt", "1");
+    try tree.file("plain/a/mid.txt", "2");
+    try tree.file("plain/dev/fx/build.zig", "3");
+    try tree.file("plain/aaa/b/c/d/deep.txt", "5");
+    try tree.tmp.dir.symLink(std.testing.io, "a", "plain/dirlink", .{ .is_directory = true });
+    const root = try std.Io.Dir.path.join(arena, &.{ tree.root, "plain" });
+
+    // Depth 0 returns an empty tree immediately without traversing `root`.
+    {
+        var depth0 = try scan(std.testing.allocator, root, .{ .max_depth = 0, .candidate_cap = 0 }, null);
+        defer depth0.deinit();
+        try std.testing.expect(!depth0.tree.incomplete);
+        try std.testing.expect(!depth0.tree.cap_reached);
+        try std.testing.expectEqual(@as(usize, 0), depth0.tree.entries.len);
+        try std.testing.expectEqual(@as(usize, 0), depth0.tree.folders.len);
+        try std.testing.expectEqual(@as(usize, 0), depth0.tree.skipped.len);
+        var stop: std.atomic.Value(bool) = .init(true);
+        try std.testing.expectError(error.Canceled, scan(std.testing.allocator, root, .{ .max_depth = 0 }, &stop));
+        try std.testing.expectError(error.RootUnavailable, scan(std.testing.allocator, try std.Io.Dir.path.join(arena, &.{ root, "missing" }), .{ .max_depth = 0 }, null));
+    }
+
+    // Depth 1 keeps direct files and directory symlinks (unfollowed), never subdirectories.
+    {
+        var depth1 = try scan(std.testing.allocator, root, .{ .max_depth = 1 }, null);
+        defer depth1.deinit();
+        try std.testing.expect(!depth1.tree.incomplete);
+        try std.testing.expect(!depth1.tree.cap_reached);
+        try expectEntries(depth1, &.{
+            .{ .path = "dirlink", .kind = .file },
+            .{ .path = "top.txt", .kind = .file },
+        });
+    }
+
+    // Depth 2 includes depth-2 files and traversed depth-1 directories, excluding depth 3+.
+    {
+        var depth2 = try scan(std.testing.allocator, root, .{ .max_depth = 2 }, null);
+        defer depth2.deinit();
+        try std.testing.expect(!depth2.tree.incomplete);
+        try std.testing.expect(!depth2.tree.cap_reached);
+        try expectEntries(depth2, &.{
+            .{ .path = "a", .kind = .directory },
+            .{ .path = "a/mid.txt", .kind = .file },
+            .{ .path = "aaa", .kind = .directory },
+            .{ .path = "dev", .kind = .directory },
+            .{ .path = "dirlink", .kind = .file },
+            .{ .path = "top.txt", .kind = .file },
+        });
+    }
+
+    // Depth 3 reaches `dev/fx/build.zig` and excludes depth-4+ entries.
+    {
+        var depth3 = try scan(std.testing.allocator, root, .{ .max_depth = 3 }, null);
+        defer depth3.deinit();
+        try std.testing.expect(!depth3.tree.incomplete);
+        try std.testing.expect(!depth3.tree.cap_reached);
+        try expectEntries(depth3, &.{
+            .{ .path = "a", .kind = .directory },
+            .{ .path = "a/mid.txt", .kind = .file },
+            .{ .path = "aaa", .kind = .directory },
+            .{ .path = "aaa/b", .kind = .directory },
+            .{ .path = "dev", .kind = .directory },
+            .{ .path = "dev/fx", .kind = .directory },
+            .{ .path = "dev/fx/build.zig", .kind = .file },
+            .{ .path = "dirlink", .kind = .file },
+            .{ .path = "top.txt", .kind = .file },
+        });
+    }
+
+    // Nested git repository at depth 1 remains a boundary at depth 2.
+    try tree.repo(arena, "repo", &.{});
+    try tree.file("repo/nested/.git/HEAD", "ref: refs/heads/main\n");
+    try tree.dir("repo/nested/.git/objects");
+    try tree.dir("repo/nested/.git/refs");
+    try tree.file("repo/nested/secret.txt", "s");
+    try tree.file("repo/ok/keep.txt", "k");
+    {
+        var repo_depth2 = try scan(std.testing.allocator, try std.Io.Dir.path.join(arena, &.{ tree.root, "repo" }), .{ .max_depth = 2 }, null);
+        defer repo_depth2.deinit();
+        try std.testing.expect(!repo_depth2.tree.incomplete);
+        try std.testing.expect(!repo_depth2.tree.cap_reached);
+        try expectEntries(repo_depth2, &.{
+            .{ .path = "nested", .kind = .directory },
+            .{ .path = "ok", .kind = .directory },
+            .{ .path = "ok/keep.txt", .kind = .file },
+        });
+    }
+}
+
+test "scan max_depth does not open unreadable directory at the depth boundary" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+
+    try tree.dir("blocked");
+    try tree.file("top.txt", "ok");
+    tree.tmp.dir.setFilePermissions(std.testing.io, "blocked", .fromMode(0), .{}) catch return error.SkipZigTest;
+    // Restore inside defer so tmpDir cleanup can remove the directory; if chmod fails,
+    // no error can be returned from defer and the test assertions are already done.
+    defer tree.tmp.dir.setFilePermissions(std.testing.io, "blocked", .fromMode(0o700), .{}) catch {};
+
+    var shallow_perm = try scan(std.testing.allocator, tree.root, .{ .max_depth = 1 }, null);
+    defer shallow_perm.deinit();
+    try std.testing.expect(!shallow_perm.tree.incomplete);
+    try std.testing.expectEqual(@as(usize, 1), testFileCount(shallow_perm.tree.entries));
+}
+
+test "scan max_depth omits skipped directories at the boundary but keeps skipped files" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+
+    try tree.file("node_modules/pkg/index.js", "x");
+    try tree.file("build", "regular file");
+    try tree.file("top.zig", "ok");
+    const names = [_][]const u8{ "node_modules", "build" };
+
+    var depth1 = try scan(std.testing.allocator, tree.root, .{ .max_depth = 1, .skipped_names = &names }, null);
+    defer depth1.deinit();
+    try std.testing.expectEqual(@as(usize, 1), depth1.tree.skipped.len);
+    try std.testing.expectEqualStrings("build", depth1.tree.skipped[0]);
+    try std.testing.expectEqual(@as(usize, 1), testFileCount(depth1.tree.entries));
+
+    var depth2 = try scan(std.testing.allocator, tree.root, .{ .max_depth = 2, .skipped_names = &names }, null);
+    defer depth2.deinit();
+    try std.testing.expectEqual(@as(usize, 2), depth2.tree.skipped.len);
+    try std.testing.expectEqualStrings("build", depth2.tree.skipped[0]);
+    try std.testing.expectEqualStrings("node_modules", depth2.tree.skipped[1]);
+}
+
+test "scan max_depth skips deep files and pruned directories for cap and allocation" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+
+    // 20 deep files plus 20 pruned depth-3 subdirs exceed collect_limit (2 * 4 = 8)
+    // if they were retained, while only 2 files exist at depth <= 3.
+    for (0..20) |i| {
+        try tree.file(try arena.print("cap/aaa/b/c/d/f{d:0>2}.txt", .{i}), "d");
+        try tree.dir(try arena.print("cap/aaa/b/p{d:0>2}", .{i}));
+    }
+    try tree.file("cap/top.txt", "1");
+    try tree.file("cap/dev/fx/build.zig", "3");
+    const cap_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "cap" });
+
+    var result = try scan(std.testing.allocator, cap_root, .{ .max_depth = 3, .candidate_cap = 2, .max_workers = 1 }, null);
+    defer result.deinit();
+    try std.testing.expect(!result.tree.incomplete);
+    try std.testing.expect(!result.tree.cap_reached);
+    try std.testing.expectEqual(@as(usize, 2), testFileCount(result.tree.entries));
+
+    // Adding a third shallow file exceeds candidate_cap = 2.
+    try tree.file("cap/dev/fx/extra.zig", "3");
+    var capped = try scan(std.testing.allocator, cap_root, .{ .max_depth = 3, .candidate_cap = 2, .max_workers = 1 }, null);
+    defer capped.deinit();
+    try std.testing.expect(!capped.tree.incomplete);
+    try std.testing.expect(capped.tree.cap_reached);
+    try std.testing.expectEqual(@as(usize, 2), testFileCount(capped.tree.entries));
+
+    // Pruned subdirectories at depth 1 allocate no extra worker bytes.
+    const pad: [180]u8 = @splat('d');
+    try tree.file("alloc/top.txt", "1");
+    for (0..10) |i| try tree.dir(try arena.print("alloc/x{d:0>3}-{s}", .{ i, pad }));
+    const alloc_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "alloc" });
+
+    var before_counter: CountingAllocator = .{ .child = std.testing.allocator };
+    var before_scan = try scan(before_counter.allocator(), alloc_root, .{ .max_depth = 1, .candidate_cap = 2, .max_workers = 1 }, null);
+    before_scan.deinit();
+
+    for (10..200) |i| try tree.dir(try arena.print("alloc/x{d:0>3}-{s}", .{ i, pad }));
+    var after_counter: CountingAllocator = .{ .child = std.testing.allocator };
+    var after_scan = try scan(after_counter.allocator(), alloc_root, .{ .max_depth = 1, .candidate_cap = 2, .max_workers = 1 }, null);
+    defer after_scan.deinit();
+    try std.testing.expect(!after_scan.tree.incomplete);
+    try std.testing.expect(!after_scan.tree.cap_reached);
+    try std.testing.expectEqual(@as(usize, 1), testFileCount(after_scan.tree.entries));
+    try std.testing.expectEqual(before_counter.total_bytes, after_counter.total_bytes);
 }

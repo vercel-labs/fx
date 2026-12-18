@@ -149,6 +149,7 @@ fn callWithList(
     var options = list_options;
     options.skipped_names = ctx.ignored_list_entries;
     options.include_hidden = options.include_hidden or shouldIncludeHidden(root_relative, input.pattern);
+    options.max_depth = compiled_pattern.maxDepth();
 
     if (root.is_directory) {
         const listing = list_files(ctx.scratch_allocator, arena, ctx.workspace_root, root.absolute, options) catch |err| switch (err) {
@@ -938,6 +939,84 @@ test "glob_files extracts static base before candidate cap" {
         .rich => return error.TestUnexpectedRichResult,
         .success => |body| try std.testing.expectEqualStrings("[glob] 1 matches for src/tools/**/*.zig\n - src/tools/target.zig\n", body),
         .failure => try std.testing.expect(false),
+    }
+}
+
+test "glob_files prunes recursion by pattern depth before candidate cap" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    for ([_][]const u8{
+        "aaa/b/c/d/e/f0.zig",
+        "aaa/b/c/d/e/f1.zig",
+        "aaa/b/c/d/e/f2.zig",
+        "aaa/b/c/d/e/f3.zig",
+        "aaa/b/c/d/e/f4.zig",
+        "dev/fx/build.zig",
+    }) |sub_path| {
+        alloc.free(try writeTempFile(alloc, &tmp, sub_path, "x\n"));
+    }
+
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .workspace_root = workspace,
+        .max_list_entries = 10,
+    };
+
+    for ([_]struct { pattern: []const u8, mode: OutputMode, want: []const u8 }{
+        .{ .pattern = "*/fx*/build.zig", .mode = .matches, .want = "[glob] 1 matches for */fx*/build.zig\n - dev/fx/build.zig\n" },
+        .{ .pattern = "./*/fx*/build.zig", .mode = .matches, .want = "[glob] 1 matches for ./*/fx*/build.zig\n - dev/fx/build.zig\n" },
+        .{ .pattern = "*/fx*/build.zig", .mode = .count, .want = "[glob] count 1 matches for */fx*/build.zig\n" },
+    }) |case| {
+        const owned_pattern = try alloc.dupe(u8, case.pattern);
+        const owned_path = alloc.dupe(u8, ".") catch |err| {
+            alloc.free(owned_pattern);
+            return err;
+        };
+        var input: Input = .{ .pattern = owned_pattern, .path = owned_path, .mode = case.mode };
+        defer input.deinit(alloc);
+        const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+        var result = try callWithWorkspaceOptions(ctx, erased, .{ .candidate_cap = 2 });
+        defer result.deinit(alloc);
+        switch (result) {
+            .success => |body| try std.testing.expectEqualStrings(case.want, body),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // Static-base narrowing computes max_depth relative to the narrowed root.
+    for ([_][]const u8{ "dev/aaa/b/c/d0.zig", "dev/aaa/b/c/d1.zig", "dev/aaa/b/c/d2.zig" }) |sub_path| {
+        alloc.free(try writeTempFile(alloc, &tmp, sub_path, "x\n"));
+    }
+    {
+        const owned_pattern = try alloc.dupe(u8, "dev/*/build.zig");
+        const owned_path = alloc.dupe(u8, ".") catch |err| {
+            alloc.free(owned_pattern);
+            return err;
+        };
+        var input: Input = .{ .pattern = owned_pattern, .path = owned_path };
+        defer input.deinit(alloc);
+        const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+        var result = try callWithWorkspaceOptions(ctx, erased, .{ .candidate_cap = 2 });
+        defer result.deinit(alloc);
+        switch (result) {
+            .success => |body| try std.testing.expectEqualStrings("[glob] 1 matches for dev/*/build.zig\n - dev/fx/build.zig\n", body),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // Recursive `**` and slash-free patterns remain unbounded.
+    for ([_][]const u8{ "**/*.zig", "*.zig" }) |pattern| {
+        var result = try dispatchGlobFiles(alloc, workspace, pattern, ".");
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(.success, result.status);
+        try std.testing.expect(std.mem.find(u8, result.body, "aaa/b/c/d/e/f0.zig") != null);
+        try std.testing.expect(std.mem.find(u8, result.body, "dev/fx/build.zig") != null);
     }
 }
 
