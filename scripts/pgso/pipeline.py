@@ -399,7 +399,7 @@ class PipelinePaths:
 
     @property
     def startup_exempt(self) -> pathlib.Path:
-        """The exempted cold startup functions, marked `optsize` before profile use."""
+        """The exempted cold startup functions, marked `optsize` after profile use."""
         return self.logs / "startup-exempt.txt"
 
     @property
@@ -2844,9 +2844,12 @@ def apply_profile(
 ) -> pathlib.Path:
     """Apply the profile, then outline and clean up the result.
 
-    The functions listed in `opt_size_functions`, one per line, are marked
-    `optsize` (never `minsize`) before profile use so exempted cold startup
-    functions compile for size at `-Os` without `minsize` or `cold-memops`.
+    Profile use always runs on the unmodified seed bitcode so its pre-PGO
+    passes match instrumentation bit-for-bit. The functions listed in
+    `opt_size_functions`, one per line, are marked `optsize` (never `minsize`)
+    after profile use and cold pre-minsize refinement so exempted cold startup
+    functions compile for size at `-Os` without `minsize` or `cold-memops`
+    while never perturbing pre-PGO analysis on kept records.
     The functions listed in `no_outline_functions`, one per line, are marked
     `nooutline` before outlining, so neither outliner moves their code into
     shared helpers placed elsewhere. `production_flags` gives a benchmark the
@@ -2858,8 +2861,6 @@ def apply_profile(
     validate_bitcode_hash(paths.bitcode, expected_bitcode_sha256)
     profile = profile_path or paths.merged_profile
     _require_nonempty_file(profile, "merged profile")
-    profile_use_input: pathlib.Path | None = None
-    staged_opt_size: pathlib.Path | None = None
     listed = ""
     if opt_size_functions is not None:
         try:
@@ -2880,17 +2881,52 @@ def apply_profile(
             raise PgsoError(
                 f"could not read opt-size function list: {display(str(opt_size_functions))}: {error.strerror or error}"
             ) from error
-    # The opt-size run that writes the staged module is inside the cleanup
-    # too, so a failed run, a bad header, or Ctrl+C there leaves no module.
-    opt_size_made = False
-    try:
-        if listed.strip():
-            staged_opt_size = paths.candidate / f"{paths.binary_name}.opt-size.bc"
+    profile_use = run_checked(
+        profile_use_argv(
+            toolchain,
+            paths,
+            profile,
+            production_flags=production_flags,
+        ),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=900,
+        log_path=paths.logs / "profile-use.json",
+    )
+    (stderr_check or check_profile_use_stderr)(profile_use.stderr)
+    _require_nonempty_file(
+        paths.profile_use_base_bitcode,
+        "whole-program profile-use bitcode",
+    )
+    if no_outline_functions is not None:
+        _require_nonempty_file(no_outline_functions, "no-outline function list")
+    hot_no_outline: tuple[str, ...] = ()
+    if production_flags or paths.selector == "fx":
+        if enable_cold_pre_minsize:
+            hot_no_outline = _refine_cold_pre_minsize(
+                toolchain,
+                paths,
+                seed_input=paths.bitcode,
+                profile=profile,
+                opt_size_functions=opt_size_functions if listed.strip() else None,
+                no_outline_functions=no_outline_functions,
+                no_merge_functions=no_merge_functions,
+                baseline_return_path_warnings=extract_return_path_warning_functions(
+                    profile_use.stderr
+                ),
+            )
+        else:
+            hot_no_outline = _inspect_hot_functions(toolchain, paths)
+    if listed.strip():
+        assert opt_size_functions is not None
+        staged_opt_size = paths.candidate / f"{paths.binary_name}.opt-size.bc"
+        opt_size_made = False
+        try:
             run_checked(
                 ir_size_argv(
                     toolchain,
                     "opt-size",
-                    paths.bitcode,
+                    paths.profile_use_base_bitcode,
                     staged_opt_size,
                     ("--functions", str(opt_size_functions)),
                 ),
@@ -2904,54 +2940,25 @@ def apply_profile(
             # folder can no longer be searched.
             opt_size_made = True
             _require_bitcode_header(staged_opt_size)
-            profile_use_input = staged_opt_size
-        profile_use = run_checked(
-            profile_use_argv(
-                toolchain,
-                paths,
-                profile,
-                input_bitcode=profile_use_input,
-                production_flags=production_flags,
-            ),
-            cwd=paths.root,
-            env=os.environ.copy(),
-            timeout_s=900,
-            log_path=paths.logs / "profile-use.json",
+            move_file(
+                staged_opt_size,
+                paths.profile_use_base_bitcode,
+                "profile-use base bitcode",
+            )
+        except BaseException as error:
+            # The first error stays the one raised; a staged module left behind
+            # is noted on it, when ir_size made it or it is still to be seen. A
+            # module never made gets no note: in a folder that cannot be
+            # searched its removal fails too.
+            if not _removed(staged_opt_size) and (opt_size_made or os.path.lexists(staged_opt_size)):
+                error.add_note(f"the staged opt-size bitcode {display(str(staged_opt_size))} could not be removed")
+            raise
+        opt_size_names = {
+            line.strip() for line in listed.splitlines() if line.strip()
+        }
+        hot_no_outline = tuple(
+            name for name in hot_no_outline if name not in opt_size_names
         )
-        (stderr_check or check_profile_use_stderr)(profile_use.stderr)
-        _require_nonempty_file(
-            paths.profile_use_base_bitcode,
-            "whole-program profile-use bitcode",
-        )
-        if no_outline_functions is not None:
-            _require_nonempty_file(no_outline_functions, "no-outline function list")
-        hot_no_outline: tuple[str, ...] = ()
-        if production_flags or paths.selector == "fx":
-            if enable_cold_pre_minsize:
-                hot_no_outline = _refine_cold_pre_minsize(
-                    toolchain,
-                    paths,
-                    seed_input=profile_use_input or paths.bitcode,
-                    profile=profile,
-                    opt_size_functions=opt_size_functions if listed.strip() else None,
-                    no_outline_functions=no_outline_functions,
-                    no_merge_functions=no_merge_functions,
-                    baseline_return_path_warnings=extract_return_path_warning_functions(
-                        profile_use.stderr
-                    ),
-                )
-            else:
-                hot_no_outline = _inspect_hot_functions(toolchain, paths)
-    except BaseException as error:
-        # The first error stays the one raised; a staged module left behind
-        # is noted on it, when ir_size made it or it is still to be seen. A
-        # module never made gets no note: in a folder that cannot be
-        # searched its removal fails too.
-        if staged_opt_size is not None and not _removed(staged_opt_size) and (opt_size_made or os.path.lexists(staged_opt_size)):
-            error.add_note(f"the staged opt-size bitcode {display(str(staged_opt_size))} could not be removed")
-        raise
-    if staged_opt_size is not None:
-        remove_file(staged_opt_size, "staged opt-size bitcode", missing_ok=True)
     effective_no_outline = no_outline_functions
     staged_no_outline_list: pathlib.Path | None = None
     if hot_no_outline:
