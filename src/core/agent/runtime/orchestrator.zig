@@ -9636,6 +9636,34 @@ fn restorePromptAfterSwitch(deps: *const AgentRuntimeDeps, job: QueuedPrompt, or
     handPromptBack(deps, job, origin);
 }
 
+/// Whether the turn is still at its first request with nothing from the
+/// model: no finished step, no streamed text, no started tool, and only
+/// notes fx wrote itself in the turn so far, such as the runtime context
+/// update after a model or effort change (D94) or hook context. Only then
+/// is the prompt still the person's to send again.
+fn nothingAnsweredYet(step: usize, within_turn_suffix: []const ChatMessage, streamed_text: bool, tool_started: bool) bool {
+    if (step != 0 or streamed_text or tool_started) return false;
+    for (within_turn_suffix) |message| {
+        if (!message.context_note and !message.recovery_prompt) return false;
+    }
+    return true;
+}
+
+test "only fx's own notes leave a first request unanswered" {
+    const runtime_update: ChatMessage = .{ .role = .system, .content = "model changed", .context_note = true };
+    const hook_context: ChatMessage = .{ .role = .user, .content = "fx hook context", .recovery_prompt = true };
+    const steering: ChatMessage = .{ .role = .user, .content = "also check the tests" };
+    const tool_call: ChatMessage = .{ .role = .assistant, .content = "reading" };
+
+    try std.testing.expect(nothingAnsweredYet(0, &.{}, false, false));
+    try std.testing.expect(nothingAnsweredYet(0, &.{ runtime_update, hook_context }, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{ runtime_update, steering }, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{tool_call}, false, false));
+    try std.testing.expect(!nothingAnsweredYet(1, &.{}, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{runtime_update}, true, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{runtime_update}, false, true));
+}
+
 /// Puts a rejected main-chat prompt back in the composer after the person
 /// cancels a step-0 definitive model-unavailable wait with Esc, without
 /// withdrawing `job.input_id` (the cancelled turn commits as interrupted) and
@@ -13488,7 +13516,7 @@ fn processQueuedPromptLoop(
                     root_model_pick_retry,
                 ) catch |err| switch (err) {
                     error.IdentityChanged => {
-                        if (step == 0 and within_turn_suffix.items.len == 0 and stream_ctx.raw_text.items.len == 0 and !stream_ctx.saw_tool_start) {
+                        if (nothingAnsweredYet(step, within_turn_suffix.items, stream_ctx.raw_text.items.len > 0, stream_ctx.saw_tool_start)) {
                             restorePromptAfterTerminalFailure(deps, job, config);
                         }
                         return error.ModelError;
@@ -15235,11 +15263,8 @@ fn processQueuedPromptLoop(
                         .provider_switched => restorePromptAfterSwitch(deps, job, config.origin),
                         .cancelled => {
                             cancelled_model_rejection = model_rejected and
-                                step == 0 and
-                                within_turn_suffix.items.len == 0 and
-                                stream_ctx.raw_text.items.len == 0 and
-                                !stream_ctx.saw_tool_start and
-                                job.resumed.checkpoint == null;
+                                job.resumed.checkpoint == null and
+                                nothingAnsweredYet(step, within_turn_suffix.items, stream_ctx.raw_text.items.len > 0, stream_ctx.saw_tool_start);
                         },
                     }
                 }
