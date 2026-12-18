@@ -219,6 +219,14 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_FULL_TRANSCRIPT_PAGE_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_FULL_TRANSCRIPT_PAGE_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_CANCEL_MARK_DEFERRED": {
       "job": "test",
       "stability": "internal"

@@ -40,6 +40,7 @@ const BURST_NAVIGATION_EVENTS = 2_048;
 // frame writes leaves hundreds.
 const MAX_HISTORY_BLANK_ROWS = 12;
 const FULL_FOOTER = "esc close · pgup/pgdn scroll";
+const COMMAND_APPROVAL_PROMPT = "Would you like to run the following command?";
 const HISTORY_DONE = "CTRL_O_BRUTAL_HISTORY_DONE";
 const LIVE_START = "CTRL_O_BRUTAL_LIVE_0001";
 const LIVE_DONE = "CTRL_O_BRUTAL_LIVE_DONE";
@@ -1818,6 +1819,123 @@ test.skipIf(!tmuxAvailable())(
       gateway.stop();
       if (passed) rmSync(paths.root, { recursive: true, force: true });
       else console.error(`retained resumed Ctrl-O artifacts at ${paths.root}`);
+    }
+  },
+  240_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a Ctrl-O open that waits for its page ends when an approval prompt takes the screen",
+  async () => {
+    // The page build waits for a release file, so the approval prompt comes
+    // while Ctrl+O still waits. A Ctrl+O pressed during the prompt would not
+    // open, so the waiting one ends, and the resumed fill, which writes no
+    // rows while an open waits, goes on with the prompt still up.
+    const config: StressConfig = {
+      label: "resume-open-approval",
+      batches: 8,
+      toolsPerBatch: 12,
+      chatLinesPerBatch: 500,
+      fileLines: 400,
+      liveLines: 0,
+      cycles: 0,
+      resumeCycles: 0,
+    };
+    const { paths, gateway } = prepareFixture(config);
+    const pageHeld = join(paths.root, "page-held");
+    const pageRelease = join(paths.root, "page-release");
+    let resumedGateway: ReturnType<typeof startFakeGateway> | null = null;
+    let session: TmuxSession | null = null;
+    let passed = false;
+    try {
+      const seed = bunSpawnFx(["ask", "--json", "Build the prepared mixed history."], {
+        cwd: realpathSync(paths.workspace),
+        env: gatewayEnv(paths.home, gateway),
+        keepCredentials: true,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [seedCode, seedStderr] = await Promise.all([seed.exited, new Response(seed.stderr).text()]);
+      expect(seedCode, seedStderr).toBe(0);
+      let sendCommand = () => {};
+      const commandHeld = new Promise<void>((resolve) => {
+        sendCommand = resolve;
+      });
+      resumedGateway = startFakeGateway([
+        async () => {
+          await commandHeld;
+          return fakeShellRun("call-ctrl-o-approval", "touch ctrl-o-approval.txt");
+        },
+        fakeGatewayFinalText("CTRL_O_APPROVAL_TURN_DONE"),
+      ]);
+      writeFileSync(paths.resumedTracePath, "");
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: realpathSync(paths.workspace),
+        env: {
+          ...gatewayEnv(paths.home, resumedGateway),
+          FX_PERMISSION_MODE: "ask",
+          FX_TRACE_LOG: paths.resumedTracePath,
+          FX_TRACE_SCOPES:
+            "full_transcript_cache,full_transcript,scroll,frame_render,terminal_diff,frame_schedule,frame_plan,resize,session",
+          FX_TEST_FULL_TRANSCRIPT_PAGE_HELD: pageHeld,
+          FX_TEST_FULL_TRANSCRIPT_PAGE_RELEASE: pageRelease,
+        },
+        stderrPath: paths.resumedStderrPath,
+        width: 96,
+        height: 28,
+        minimumHistoryLines: 50_000,
+        startupWaitMs: 0,
+      });
+      await waitForTraceAfter(paths.resumedTracePath, 0, ["unwritten flow owed rows="]);
+      // The turn starts before Ctrl+O: any other key ends a waiting open.
+      await session.sendText("Run the Ctrl-O approval fixture.");
+      const requestDeadline = Date.now() + TIMEOUT;
+      while (resumedGateway.requests.length === 0 && Date.now() < requestDeadline) await sleep(25);
+      expect(resumedGateway.requests).toHaveLength(1);
+      const keyAt = traceSize(paths.resumedTracePath);
+      session.sendKeysImmediate(["C-o"]);
+      await waitForTraceAfter(paths.resumedTracePath, keyAt, ["open_request state=pending"]);
+      const heldDeadline = Date.now() + TIMEOUT;
+      while (!existsSync(pageHeld) && Date.now() < heldDeadline) await sleep(25);
+      expect(existsSync(pageHeld)).toBe(true);
+
+      sendCommand();
+      await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+      await waitForTraceAfter(paths.resumedTracePath, keyAt, ["open_request ends reason=screen_held"]);
+      // The fill writes its last owed row while the prompt is up and the page
+      // is still held, and the screen never opened.
+      await waitForResumedFillDone(paths.resumedTracePath, keyAt);
+      const whilePrompted = readFileSync(paths.resumedTracePath).subarray(keyAt).toString("utf8");
+      expect(whilePrompted).not.toContain("depth_transition from=inline to=full");
+
+      // After the prompt is answered, Ctrl+O opens the full transcript.
+      writeFileSync(pageRelease, "");
+      await session.sendKeys("1");
+      await session.waitForReplyAndTurnEnd("CTRL_O_APPROVAL_TURN_DONE", TIMEOUT);
+      const reopenAt = traceSize(paths.resumedTracePath);
+      session.sendKeysImmediate(["C-o"]);
+      await waitForTraceAfter(paths.resumedTracePath, reopenAt, [
+        "depth_transition from=inline to=full route=root trigger=ctrl_o",
+      ]);
+      await session.waitForPane((pane) => pane.includes(FULL_FOOTER), TIMEOUT);
+      await session.sendKeys("Escape");
+      await session.waitForComposer(TIMEOUT);
+      expect(existsSync(join(paths.workspace, "ctrl-o-approval.txt"))).toBe(true);
+      expect(readFileSync(paths.resumedStderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await session.kill();
+      session = null;
+      expect(resumedGateway.requests).toHaveLength(2);
+      passed = true;
+    } finally {
+      await session?.kill();
+      resumedGateway?.stop();
+      gateway.stop();
+      if (passed) rmSync(paths.root, { recursive: true, force: true });
+      else console.error(`retained Ctrl-O approval artifacts at ${paths.root}`);
     }
   },
   240_000,

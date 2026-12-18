@@ -15980,7 +15980,27 @@ fn runAskedFillFrames(h: *Harness, screen: *FillScrollback, input: *const InputR
 }
 
 /// How a pending Ctrl+O open ends without opening the screen.
-const PendingOpenEnd = enum { cancelled, second_ctrl_o, failed };
+const PendingOpenEnd = enum {
+    cancelled,
+    second_ctrl_o,
+    failed,
+    /// An approval prompt takes the screen while the open waits.
+    screen_held,
+    /// The page of an open that fx restored fails.
+    restored_failed,
+};
+
+/// Builds the page a waiting Ctrl+O open needs, as the event loop's prewarm
+/// and poll do, and waits for its worker.
+fn buildPendingOpenPage(h: *Harness) !void {
+    try h.shell.prewarmFullTranscriptPage(null, null);
+    const task = h.shell.full_transcript_page_load.task orelse return error.TestExpectedPageBuild;
+    if (task.future) |*future| {
+        future.await(io_mod.getIo());
+        task.future = null;
+    }
+    _ = try h.shell.pollFullTranscriptPageLoad();
+}
 
 test "a pending Ctrl+O open pauses a resumed fill after the frame it waits for, and an open that ends unopened resumes it" {
     // After fx reads Ctrl+O, at most one fill frame commits before the open:
@@ -15988,7 +16008,7 @@ test "a pending Ctrl+O open pauses a resumed fill after the frame it waits for, 
     // the screen needs builds on its own, so more fill frames would only hold
     // the screen back (RULES.md R2.1).
     const alloc = std.testing.allocator;
-    for ([_]PendingOpenEnd{ .cancelled, .second_ctrl_o, .failed }) |end| {
+    for ([_]PendingOpenEnd{ .cancelled, .second_ctrl_o, .failed, .screen_held, .restored_failed }) |end| {
         var h = try Harness.init(alloc, 40, 12, 4);
         defer h.deinit();
         h.shell.history_slice_bytes = 1024;
@@ -16010,7 +16030,14 @@ test "a pending Ctrl+O open pauses a resumed fill after the frame it waits for, 
         // No page for the screen is built yet, so the open waits for one.
         // The frame already asked for commits, and writes no history rows.
         const history_at_key = h.shell.transcriptCommitDiagnostic().history_visual_offset;
-        try std.testing.expect(!h.shell.requestFullTranscriptOpen());
+        if (end == .restored_failed) {
+            // The full transcript was open when fx stopped; it opens again
+            // once its page is ready.
+            h.shell.full_transcript.depth = .full;
+            h.shell.deferRestoredFullTranscriptOpen();
+        } else {
+            try std.testing.expect(!h.shell.requestFullTranscriptOpen());
+        }
         try std.testing.expect(h.shell.full_transcript_open_request != null);
         try std.testing.expectEqual(@as(usize, 1), try runAskedFillFrames(&h, &screen, &input, &approval, 8));
         try std.testing.expect(h.shell.historyCatchupPending());
@@ -16025,17 +16052,28 @@ test "a pending Ctrl+O open pauses a resumed fill after the frame it waits for, 
             // Esc before the screen opens.
             .cancelled => try std.testing.expect(h.shell.cancelPendingFullTranscriptOpen()),
             .second_ctrl_o => try std.testing.expect(!h.shell.requestFullTranscriptOpen()),
-            .failed => {
+            .failed, .restored_failed => {
                 h.shell.full_transcript_failure_pending = true;
                 try std.testing.expect(h.shell.takeFullTranscriptPreparationFailure());
             },
+            // The page becomes ready behind the prompt. A Ctrl+O pressed now
+            // would not open, so the waiting one ends.
+            .screen_held => {
+                try std.testing.expect(try approval.syncRequest(alloc, .{ .label = "shell.run npm test" }));
+                try buildPendingOpenPage(&h);
+                try std.testing.expect(h.shell.fullTranscriptPreparedForOpen());
+                try std.testing.expect(!h.shell.takeReadyFullTranscriptOpen(.held));
+            },
         }
         try std.testing.expect(h.shell.full_transcript_open_request == null);
+        try std.testing.expect(!h.shell.fullTranscriptOpenOrOpening());
         // The fill goes on by itself until every row is written once, in order.
         _ = try runAskedFillFrames(&h, &screen, &input, &approval, 200);
         try std.testing.expect(try fillWritten(&h));
         try std.testing.expectEqual(.stable, h.shell.transcriptCommitDiagnostic().state);
         try expectFillScrollbackIsStore(&h, &screen, &.{});
+        // The page stays, so a Ctrl+O after the prompt opens at once.
+        if (end == .screen_held) try std.testing.expect(h.shell.fullTranscriptPreparedForOpen());
     }
 }
 

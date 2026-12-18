@@ -4847,10 +4847,10 @@ const App = struct {
         if (page_loaded) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);
         }
+        const screen_free = self.terminal.alternate_screen_owner == .none and
+            !self.screenAgent().approval_prompt.isActive();
         if (!self.shell.fullTranscriptActive() and
-            self.shell.takeReadyFullTranscriptOpen() and
-            self.terminal.alternate_screen_owner == .none and
-            !self.screenAgent().approval_prompt.isActive())
+            self.shell.takeReadyFullTranscriptOpen(if (screen_free) .free else .held))
         {
             try app_lifecycle.openFullTranscript(
                 self.alloc,
