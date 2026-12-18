@@ -7523,8 +7523,9 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const root = bridgeRoot("bridge-live-kill");
     // The child detaches with setsid, as in the test above, so it outlives fx.
     // It writes its pid only once it has its own session: a kill of fx before
-    // that would take it too.
-    const command = `printf %s "$FX_MCP_CALL_SOCKET" > socket.txt; printf %s "$FX_MCP_CALL_TOKEN" > token.txt; echo $$ > command.pid; perl -MPOSIX -e 'setsid; open(my $f, ">", "child.pid") or die; print $f "$$\\n"; close $f; exec @ARGV' sleep 60 > /dev/null 2>&1 & while true; do sleep 0.2; done`;
+    // that would take it too. The command also writes its parent's pid, the
+    // supervisor that fx runs each command under.
+    const command = `printf %s "$FX_MCP_CALL_SOCKET" > socket.txt; printf %s "$FX_MCP_CALL_TOKEN" > token.txt; echo $$ > command.pid; echo $PPID > supervisor.pid; perl -MPOSIX -e 'setsid; open(my $f, ">", "child.pid") or die; print $f "$$\\n"; close $f; exec @ARGV' sleep 60 > /dev/null 2>&1 & while true; do sleep 0.2; done`;
     let release: () => void = () => {};
     const held = new Promise<void>((resolve) => { release = resolve; });
     gateway = startFakeGateway([
@@ -7549,14 +7550,26 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       pids.push(await pidWrittenTo(join(root.workspace, "command.pid"), { timeoutMs: 5_000 }));
       const childPid = await pidWrittenTo(join(root.workspace, "child.pid"), { timeoutMs: 5_000 });
       pids.push(childPid);
+      const supervisorPid = await pidWrittenTo(join(root.workspace, "supervisor.pid"), { timeoutMs: 5_000 });
+      expect(supervisorPid).not.toBe(fx.pid);
+      pids.push(supervisorPid);
       const livePath = join(dirname(socketPath), "live");
       expect(statSync(livePath).mode & 0o777).toBe(0o600);
       expect(sharedLockFree(livePath)).toBe(false);
 
+      // Once fx is gone, the supervisor stops every process of the command,
+      // the detached child too (`src/core/execution/command_runner.zig`
+      // waitForForegroundTarget, owner liveness), so the child outlived fx
+      // only until the supervisor's next look, and the check below lost that
+      // race now and then (FXC-4319). The supervisor is held still, so the
+      // child and the supervisor both outlive fx while the checks run.
+      signalProcess(supervisorPid, "SIGSTOP");
       fx.kill("SIGKILL");
       await fx.exited;
       expect(isProcessAlive(childPid)).toBe(true);
-      // No process of the command holds the file open, so its lock went with fx.
+      expect(isProcessAlive(supervisorPid)).toBe(true);
+      // No process of the command, nor its supervisor, holds the file open,
+      // so its lock went with fx.
       expect(sharedLockFree(livePath)).toBe(true);
       const startedAt = Date.now();
       const late = bunSpawnFx(["mcp", "call", TOOL_NAME, '{"text":"late"}'], {
