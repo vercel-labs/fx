@@ -703,6 +703,7 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // builds, so a switch left in the outer shell would change every test's fx.
   // A test that sets one passes it explicitly.
   "FX_TEST_ACP_COMMIT_FAIL",
+  "FX_TEST_APPROVAL_REMINDER_MS",
   "FX_TEST_APPROVAL_SCREEN_FAIL",
   "FX_TEST_AUTHORITATIVE_START_RELEASE",
   "FX_TEST_AUTH_LOCK_CONTENTION",

@@ -4037,29 +4037,41 @@ pub const Runtime = struct {
         return self.approvals.waitsNoted(child_id, request_id);
     }
 
+    /// Denies `child_id`'s single noted approval `request_id` after the parent
+    /// ignored automatic reminders. Returns true when the worker accepted it.
+    pub fn refuseUnansweredChildApproval(self: *Runtime, child_id: []const u8, request_id: u64) bool {
+        const refused = self.approvals.refuseChildNoted(child_id, request_id, unanswered_approval_feedback);
+        debug_trace.eventf("mailbox", "approval_refused_unanswered", .{}, "child={s} refused={}", .{ child_id, refused });
+        return refused;
+    }
+
+    const ApprovalNoteKind = enum { initial, reminder, final_reminder };
+
     /// Tells the owner, as child `child_id`'s own message, that it waits on
     /// the owner's approval for `label`, so a parent that would otherwise
     /// wait hears of it. A note for a child that is closing or gone, or one
     /// the parent's queue refuses, is dropped with a trace line.
     /// Returns whether the note was posted: false means the parent was not
     /// told, and the request is refused at once by its observer.
-    const ApprovalNoteKind = enum { initial, reminder };
-
     pub fn noteChildApproval(self: *Runtime, child_id: []const u8, name: []const u8, label: []const u8) bool {
         return self.postApprovalNote(.initial, child_id, name, label);
     }
 
     /// Sends a follow-up reminder to the owner after the owner finished a turn
-    /// without answering `child_id`'s pending approval. Returns whether the
-    /// reminder was posted.
-    pub fn remindChildApproval(self: *Runtime, child_id: []const u8, name: []const u8, label: []const u8) bool {
-        return self.postApprovalNote(.reminder, child_id, name, label);
+    /// without answering `child_id`'s pending approval. When `final` is true,
+    /// warns that ending the turn without answering denies the request
+    /// automatically. Returns whether the reminder was posted.
+    pub fn remindChildApproval(self: *Runtime, child_id: []const u8, name: []const u8, label: []const u8, final: bool) bool {
+        return if (final)
+            self.postApprovalNote(.final_reminder, child_id, name, label)
+        else
+            self.postApprovalNote(.reminder, child_id, name, label);
     }
 
     fn postApprovalNote(self: *Runtime, comptime kind: ApprovalNoteKind, child_id: []const u8, name: []const u8, label: []const u8) bool {
         const dropped_event = if (kind == .initial) "approval_note_dropped" else "approval_reminder_dropped";
         const posted_event = if (kind == .initial) "approval_note_posted" else "approval_reminder_posted";
-        if (!self.childListed(child_id) or (kind == .reminder and self.managed.treeClosed())) {
+        if (!self.childListed(child_id) or (kind != .initial and self.managed.treeClosed())) {
             debug_trace.eventf("mailbox", dropped_event, .{}, "child={s} reason=closed", .{child_id});
             return false;
         }
@@ -4069,11 +4081,12 @@ pub const Runtime = struct {
         };
         var stored: [live_metrics.max_label_bytes]u8 = undefined;
         const action = stored[0..live_metrics.storeLabel(&stored, label)];
-        var buffer: [live_metrics.max_label_bytes + 384]u8 = undefined;
+        var buffer: [live_metrics.max_label_bytes + 448]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         const write_res = switch (kind) {
             .initial => writer.print("fx: I wait for your approval to run: {s}. Answer with the subagent tool, action \"approve\" or \"deny\" and agent \"{s}\"; deny's message tells me why. Ask the user first only when the action is risky or you cannot judge it.", .{ action, name }),
             .reminder => writer.print("fx: I still wait for your approval to run: {s}. You ended your turn without answering. Answer with the subagent tool, action \"approve\", \"deny\", or \"stop\" and agent \"{s}\", or call ask_user_question if you need the user to decide.", .{ action, name }),
+            .final_reminder => writer.print("fx: I still wait for your approval to run: {s}. You ended your turn without answering. Answer with the subagent tool, action \"approve\", \"deny\", or \"stop\" and agent \"{s}\", or call ask_user_question if you need the user to decide. If you end your turn without answering, fx will deny this request automatically.", .{ action, name }),
         };
         write_res catch {
             debug_trace.eventf("mailbox", dropped_event, .{}, "child={s} reason=too_long", .{child_id});
@@ -15715,15 +15728,21 @@ test "a note tells the parent that a subagent waits on its approval" {
     try expectAnswerHas(capture.text.?, "I wait for your approval to run: run touch marker");
     try expectAnswerHas(capture.text.?, "agent \"reviewer\"");
 
-    try std.testing.expect(t.runtime.remindChildApproval("child-1", "reviewer", "run touch marker"));
+    try std.testing.expect(t.runtime.remindChildApproval("child-1", "reviewer", "run touch marker", false));
     try std.testing.expectEqual(@as(usize, 2), capture.posts);
     try expectAnswerHas(capture.text.?, "I still wait for your approval to run: run touch marker");
     try expectAnswerHas(capture.text.?, "ask_user_question");
+    try std.testing.expect(std.mem.find(u8, capture.text.?, "deny this request automatically") == null);
+
+    try std.testing.expect(t.runtime.remindChildApproval("child-1", "reviewer", "write_file: out.txt", true));
+    try std.testing.expectEqual(@as(usize, 3), capture.posts);
+    try expectAnswerHas(capture.text.?, "write_file: out.txt");
+    try expectAnswerHas(capture.text.?, "deny this request automatically");
 
     // Once the tree is closed, reminders are dropped.
     t.runtime.managed.closeTree();
-    try std.testing.expect(!t.runtime.remindChildApproval("child-1", "reviewer", "run touch marker"));
-    try std.testing.expectEqual(@as(usize, 2), capture.posts);
+    try std.testing.expect(!t.runtime.remindChildApproval("child-1", "reviewer", "run touch marker", false));
+    try std.testing.expectEqual(@as(usize, 3), capture.posts);
 }
 
 test "a note with no parent to post to reports false" {
