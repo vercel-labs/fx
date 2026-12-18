@@ -80,7 +80,7 @@
   { "file": "tui-resume.test.ts", "weight": 1127, "parts": 3 },
   { "file": "tui-resume-open.test.ts", "weight": 58 },
   { "file": "tui-resume-history-fill.test.ts", "weight": 117 },
-  { "file": "tui-program-resume.test.ts", "weight": 22 },
+  { "file": "tui-program-resume.test.ts", "weight": 48 },
   { "file": "tui-rex-resume-rule.test.ts", "weight": 25 },
   { "file": "tui-rex-session-rename.test.ts", "weight": 17 },
   { "file": "tui-slash-commands.test.ts", "weight": 25 },

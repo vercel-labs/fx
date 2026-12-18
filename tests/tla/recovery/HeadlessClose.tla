@@ -261,8 +261,7 @@ SendHeld(kind) ==
 \* of a chain. hook_skips_hold plants fx before the hooks held, where the
 \* hooks before a send and before the tools ran after the save;
 \* chain_skips_hold plants fx where only a step's first hook held, so the
-\* next hook of a chain whose first one ended after the save ran (#4263's
-\* deep review, bug 1).
+\* next hook of a chain whose first one ended after the save ran.
 HookHeld ==
     /\ Held
     /\ Bug # "hook_skips_hold"
@@ -573,13 +572,13 @@ CloseMark ==
 \* hooks, servers, and helper groups by signal, and terminals by their own
 \* stop; and it waits for them to be gone (`process_group.stopEvery`). It
 \* first waits for the starts that took a slot to list their child.
-\* close_skips_stop plants fx before #4350, where the stop reached only the
+\* close_skips_stop plants fx where the stop reached only the
 \* helper groups fx lists, and a running shell command ran on.
-\* close_kills_launcher plants #4350's head, where the pass killed a
-\* terminal's launcher by its pid before the terminal's own stop, which then
-\* found the terminal lost or not, as the two raced (#4350's deep review,
-\* bug 1). wait_skips_reserved plants the wait that counted only listed
-\* children, so a start that took its slot was not waited for (bug 3).
+\* close_kills_launcher plants the pass that killed a terminal's launcher
+\* by its pid before the terminal's own stop, which then found the terminal
+\* lost or not, as the two raced. wait_skips_reserved plants the wait that
+\* counted only listed children, so a start that took its slot was not
+\* waited for.
 CloseStop ==
     /\ ended = "no"
     /\ Closing
@@ -619,9 +618,9 @@ UnclaimedEofEnd ==
 \* The person cancels: Esc, `session/cancel`, or `fx ask`'s Ctrl+C. fx has
 \* it in memory only. No new step starts from here. The cancel stops what
 \* the cancelled turn owns, its hooks, and leaves fx's own children to fx's
-\* exit. cancel_stops_process_entry plants #4350's head, where `fx ask`'s
+\* exit. cancel_stops_process_entry plants fx where `fx ask`'s
 \* SIGINT killed every listed child, a terminal's launcher included, so the
-\* terminal was lost (#4350's deep review, bug 2).
+\* terminal was lost.
 CancelAsk ==
     /\ ended = "no"
     /\ Policy = "design_a"
@@ -798,8 +797,8 @@ TermEnd ==
 \* A start takes its slot in the door's list in one step with its checks:
 \* it holds from the close's save, and is refused once a stop began, so
 \* nothing spawns after either (`process_group.spawn`). reserve_then_check
-\* plants #4350's head, where the start checked first (HelperCheck) and
-\* took its slot later without a second look (bug 3).
+\* plants fx where the start checked first (HelperCheck) and
+\* took its slot later without a second look.
 HelperCheck ==
     /\ ended = "no"
     /\ Bug = "reserve_then_check"

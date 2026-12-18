@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const builtin = @import("builtin");
 const host_target = @import("../hosts/target.zig");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -11,7 +12,7 @@ const launch = @import("../runner/runner.zig");
 
 pub const RouteKind = local_executor.RouteKind;
 pub const PreparedCommandRoute = local_executor.PreparedCommand;
-pub const RoutedCommandResult = local_executor.CommandResult;
+const RoutedCommandResult = local_executor.CommandResult;
 
 /// Upper bound for raw callback bytes that can still be represented by the
 /// route's ordinary foreground result. Above this bound the route either
@@ -115,7 +116,7 @@ fn placedRoute(
     grant_epoch: ?u64,
 ) !PreparedCommandRoute {
     // WASM hosts never place a command (A4), so no launch exists there.
-    if (comptime host_target.is_wasm) return error.SandboxUnavailable;
+    if (comptime !experiment_build.included or host_target.is_wasm) return error.SandboxUnavailable;
     const sandbox = command_ctx.sandbox orelse return error.SandboxUnavailable;
     const run_command = try launch.invocation(
         alloc,
@@ -149,7 +150,7 @@ pub fn executePreparedRoute(
     return local_executor.executePreparedCommand(cfg, alloc, route);
 }
 
-pub fn executePlannedCommand(
+fn executePlannedCommand(
     cfg: command_runner.Config,
     alloc: std.mem.Allocator,
     command_ctx: command_admission.CommandContext,

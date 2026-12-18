@@ -467,8 +467,6 @@ test "help menu packs more filters while preserving a far active filter in the V
 }
 
 test "a help menu with no columns needs no rows" {
-    // From #4683's review: the menu measured and reserved its rows at 0
-    // columns, though it draws none.
     const projection: render_input.HelpMenuProjection = .{ .active = true, .registry = help_menu_test_registry, .selected_index = 0 };
     try std.testing.expect(menuRowCount(projection, 40, 20) > 0);
     try std.testing.expectEqual(@as(u16, 0), menuRowCount(projection, 0, 20));
@@ -476,8 +474,8 @@ test "a help menu with no columns needs no rows" {
 }
 
 test "a help menu header cut at the row's edge leaves no style open" {
-    // From #4803's review: the header was cut inside a tab's style with no
-    // reset after it, so on a narrow row the next row drew in that style.
+    // A header cut inside a tab's style ends with a reset, so on a narrow row
+    // the next row never draws in that style.
     const alloc = std.testing.allocator;
     const categories = [_]?command_specs.SlashPresentationCategory{ null, .general, .session };
     for (categories) |category| {

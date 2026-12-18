@@ -30,7 +30,7 @@ const max_run_command_activity_bytes = 120;
 const max_run_command_activity_source_bytes = max_run_command_activity_bytes * max_run_command_activity_bytes;
 pub const max_run_command_reflow_bytes = max_run_command_activity_source_bytes;
 
-pub const ToolActionInput = struct {
+const ToolActionInput = struct {
     tool_registry: tool_dispatch.Registry,
     call: ToolCall,
     workspace_root: []const u8 = "",
@@ -51,7 +51,7 @@ pub fn formatCommandPlacementLabel(
     return fmt_rt.allocPrint(alloc, "{s} {s}", .{ base_label, suffix });
 }
 
-pub const SubagentActionState = union(enum) {
+const SubagentActionState = union(enum) {
     identity,
     active,
     pending,
@@ -60,7 +60,7 @@ pub const SubagentActionState = union(enum) {
     stopped: []const u8,
 };
 
-pub const SubagentAction = struct {
+const SubagentAction = struct {
     label: []u8,
     detail: []u8,
 
@@ -163,7 +163,7 @@ const action_words = std.StaticStringMap(ActionWords).initComptime(.{
 /// concerns them all, so its row can name them: those working for a `wait`,
 /// whose reports it waits for, and every open one for a `status` that names
 /// none. Null for any other call.
-pub const SubagentRoster = enum { working, open };
+const SubagentRoster = enum { working, open };
 
 pub fn subagentRoster(call: ToolCall) Allocator.Error!?SubagentRoster {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
@@ -1532,7 +1532,7 @@ pub fn formatSubagentPlainAction(alloc: Allocator, call: ToolCall, state: Subage
     return try alloc.print("{s}{s}{s}", .{ action.label, if (action.detail.len == 0) "" else " ", action.detail });
 }
 
-pub const RunCommandActivity = struct {
+const RunCommandActivity = struct {
     detail: []const u8,
     compatibility_tool: ?*const tool_dispatch.Tool,
 };
@@ -1684,7 +1684,7 @@ pub fn formatRunCommandPermissionLabel(
 /// that draws rows reads it here (R1.4): the TUI and `fx ask` while a call
 /// runs, and a resumed session from the saved call (`attachCommandDisplay`
 /// in src/core/app/app_session_runtime.zig).
-pub const StartedCommandRow = union(enum) {
+const StartedCommandRow = union(enum) {
     /// The call neither runs a command nor acts on a terminal session.
     none,
     /// The call acts on a terminal session, such as an interact or a stop,
@@ -2002,7 +2002,7 @@ fn resolveTerminalDisplayTargetBounded(
 /// Returns the completed-action label a terminal-session call (interact,
 /// stop) will use on its settled status line, or null when the call does not
 /// present a session target. Borrows registry storage; no free needed.
-pub fn terminalSessionCompletedActionLabel(
+fn terminalSessionCompletedActionLabel(
     registry: tool_dispatch.Registry,
     call: ToolCall,
 ) !?[]const u8 {
@@ -2059,7 +2059,7 @@ pub const McpCallState = union(enum) {
 };
 
 /// An MCP tool call's line as a verb and the value after it.
-pub const McpCallLine = struct { label: []const u8, value: []const u8 };
+const McpCallLine = struct { label: []const u8, value: []const u8 };
 
 /// The line of a call of the MCP tool that `words` names, as every surface
 /// shows it: "Using Fixture to echo", "Used ...", "Couldn't use ...",
@@ -2157,7 +2157,7 @@ pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresen
     return try shownLabelValue(alloc, presentation.label_arg_kind, value);
 }
 
-pub const ShownAction = struct {
+const ShownAction = struct {
     presentation: tool_dispatch.CallPresentation,
     value: ?[]const u8,
 };
@@ -2886,8 +2886,6 @@ test "run command activity projects line boundaries without changing other bytes
     }
 }
 
-// FXC-4463: the query's 160-byte label buffer holds fewer than 117 columns of
-// wide characters, and the label was cut inside a character with no "...".
 test "fx ask's web search line ends a wide query on a whole character with an ellipsis" {
     const alloc = std.testing.allocator;
     const wide = "\u{754c}";
@@ -3617,7 +3615,7 @@ fn formatWebSearchActionDetailForSweep(alloc: Allocator, args: std.json.ObjectMa
     alloc.free(detail);
 }
 
-test "FXC-2427: formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
+test "formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"query\":\"current Zig release\",\"blocked_domains\":[\"spam.example\"]}", .{});
     defer parsed.deinit();
     // Every allocation fails in turn, and nothing leaks.

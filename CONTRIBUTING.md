@@ -73,12 +73,16 @@ Run the tests that cover your change, build fx, and then use `./zig-out/bin/fx` 
 
 ```bash
 zig fmt src/
-zig build
+zig build -Doptimize=ReleaseSafe
+python3 -m scripts.check_stable --run zig-out/bin/fx
 zig build test
+zig build -Dupdate-channel=dev
 cd tests/e2e
 bun install
-bun test cli.test.ts
+FX_E2E_BUILD_CHANNEL=dev bun test cli.test.ts
 ```
+
+`zig build` builds stable fx by default. Use `zig build -Dupdate-channel=dev` to test `experimental.*` settings. The channel you select in your profile affects upgrades only. When you add an experiment, guard its implementation and registration with `src/core/config/experiment_build.zig`'s `included` constant and add a check to `scripts/check_stable.py`. PGSO trains and verifies the stable build. In a mixed test file, prefix a dev-only test name with `[dev-experiment:<name>]` so PGSO excludes that test. The dev CI jobs run the whole file.
 
 Zig unit tests sit in `test` blocks inside the source file they cover, and `zig build test` runs all of them. CI checks formatting with `zig fmt --check src/`. The end-to-end tests run the binary at `zig-out/bin/fx`, so build before you run them. Run only the end-to-end files that cover your change, because CI runs the whole suite on every push. The `tui-*` files drive fx inside tmux.
 
@@ -95,7 +99,7 @@ Every root `tests/e2e/*.test.ts` file needs an entry in the first three files be
 | `tests/e2e/macos-platform-tests.json` | Needed only when the file branches on `process.platform` or `platform()` being `darwin` or `linux` |
 | `tests/e2e/macos-shard-weights.json` | Needed for every root file: the file's macOS run time on CI in seconds, which balances the three pull request macOS shards, for the files in `macos-platform-tests.json`, and the six shards of the scheduled full macOS run (`.github/workflows/macos-e2e.yml`), for every file; `tests/e2e/ci-shards.test.ts` checks that each shard fits its time limit with one retry of its biggest file. A file too long for that sets `"parts"` and imports `describe`, `expect`, and `test` from `./e2e-part` |
 
-The corpus drives the macOS arm64 PGSO build, which profiles fx on the training files, optimizes the code they exercise for speed, and compiles the functions they show to be cold for size. Classify a file as training when it covers common or performance-sensitive behavior. Use verification-only for correctness, recovery, security, or rare behavior that the build must pass without treating it as hot. Use an intentional exclusion only for coverage that is nondeterministic, needs the network or credentials, involves sound, or tests the harness itself, and record the reason. A test added to an existing file inherits that file's classification, and removing a file means removing its entries.
+The corpus drives the macOS arm64 PGSO build, which profiles fx on the training files, optimizes the code they exercise for speed, and compiles the functions they show to be cold for size. Classify a file as training when it covers common or performance-sensitive behavior. Use verification-only for correctness, recovery, security, or rare behavior that the build must pass without treating it as hot. Use an intentional exclusion only for coverage that requires a dev build, is nondeterministic, needs the network or credentials, involves sound, or tests the harness itself, and record the reason. A test added to an existing file inherits that file's classification, and removing a file means removing its entries.
 
 ### Reproduce a rendering bug
 
@@ -373,6 +377,22 @@ For example:
 ## Releases
 
 Maintainers prepare each release in a pull request that bumps `pub const version` in `src/version.zig` and adds the new entry to `CHANGELOG.md`. When that pull request merges, the release workflow finds no tag for the new version, builds the binaries for every platform, creates the tag, and publishes the GitHub Release along with the binaries that the install script and `fx upgrade` download. Later pushes to `main` under the same version don't start a release. If a release fails and needs a fix, merge the fix, then run **Actions > Release** on `main` with `validate_only` off. Never create a version tag by hand. The [Releasing](AGENTS.md#releasing) section of AGENTS.md describes the changelog format and release markers.
+
+By default GitHub builds all four release targets. To use dedicated builders for version pushes, first restrict the `release-inbox` environment to `main`. Set its `FX_RELEASE_INBOX_SIGNERS` variable to the production principals and Ed25519 public keys in OpenSSH allowed signers format. Use different keys and principals from the dry run. Each dedicated builder needs the approved release build inputs. Check both builders and the coordinator before setting the repository variable `FX_EXTERNAL_BUILDS` to `true`. Manual runs, including validation, still use GitHub builders.
+
+For an external release, join the **Release** run that the version push started. Do not dispatch another run. GitHub builds Linux arm64 and macOS Intel. The coordinator uploads the qualified Linux x86_64 and macOS arm64 binaries and their evidence to the unpublished `fx-staging-release-<run-id>-1` draft. GitHub waits up to five hours for each signed receipt. The signature binds the release mode, run, attempt, commit, target, and file digests. Neither a rehearsal receipt nor an artifact from a previous attempt can replace it.
+
+GitHub packages the verified Linux binary and checks the macOS binary again before signing. The Apple and publication approvals still apply. The publish job removes the complete staging draft before creating the version tag. If a transfer fails, inspect the original run and its draft. Never publish the staging draft. Reconnect to the original coordinator job if it is still active. Rerunning failed jobs cannot recover an external upload. A manual release rebuilds on GitHub.
+
+To rehearse without signing or publishing, use **Actions > Release dry run**. Leave `external_builds` off to build all four targets on GitHub. The nightly run also uses GitHub runners.
+
+For a coordinated rehearsal on `main`, the maintainer's coordinator dispatches **Release dry run** with `external_builds` enabled. The run uses its own commit, not the latest green commit. GitHub builds Linux arm64 and macOS Intel. The other two jobs wait up to three hours for the Linux x86_64 and macOS arm64 builds. Each must have a signed receipt for this run, attempt, commit, and target. GitHub verifies each external build before a separate read-only job runs that binary on its native platform. The Intel smoke test runs independently. Start a fresh run instead of rerunning jobs. An external rehearsal doesn't change the nightly issue or qualify a binary for signing.
+
+The workflow creates a temporary, unpublished GitHub release named `fx-staging-dry-run-<run-id>-1`. The coordinator uploads each binary, manifest, and native test report, then the receipt and its signature. GitHub checks the draft ID, commit, run, attempt, and file digests. Only the verified candidate and PGSO manifest become Actions artifacts. Keep private information out of both. After all four targets pass, the workflow removes its staging draft. If a run fails, inspect its draft and remove it without publishing it.
+
+Restrict the `dry-run-inbox` environment to `main`. Set `FX_INBOX_SIGNERS` to the allowed dry-run principals and Ed25519 public keys. The staging jobs need `Contents: write` to access the unpublished draft. They never run the uploaded binaries.
+
+Run the coordinator on a trusted maintainer machine. It uses the local GitHub CLI account to dispatch the workflow and upload files. GitHub can't restrict `Contents: write` to a single draft. That permission also allows changes to other releases and tags. Keep the GitHub login and the private receipt key off both builders. For automation, use short-lived credentials scoped to this repository and the permissions needed for dispatch and uploads.
 
 To check release artifacts without publishing anything, run **Actions > Release** on `main` with `validate_only` enabled. The run builds every target, runs the PGSO qualification, and notarizes the macOS binaries. It creates no tag or GitHub Release, uploads nothing to the CDN, and changes no update channel.
 

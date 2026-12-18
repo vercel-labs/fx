@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const experiment_build = @import("../core/config/experiment_build.zig");
 const host_target = @import("../core/hosts/target.zig");
 const builtin_gateway = @import("gateway.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
@@ -206,31 +207,31 @@ const packed_schemas = model_tool_schema.packMany(.{
         .additional_properties = false,
     },
     // Pack the runner supersets first so the plain variants deduplicate into their prefix.
-    .shell_runner = model_tool_schema.ObjectSchemaSpec{
+    .shell_runner = if (experiment_build.included and !host_target.is_wasm) model_tool_schema.ObjectSchemaSpec{
         .properties = &shell_runner_properties,
         .required = &.{"action"},
         .additional_properties = false,
-    },
+    } else model_tool_schema.ObjectSchemaSpec{},
     .shell = model_tool_schema.ObjectSchemaSpec{
-        .properties = shell_runner_properties[0..shell_properties.len],
+        .properties = &shell_properties,
         .required = &.{"action"},
         .additional_properties = false,
     },
-    .shell_process_only_runner = model_tool_schema.ObjectSchemaSpec{
+    .shell_process_only_runner = if (experiment_build.included and !host_target.is_wasm) model_tool_schema.ObjectSchemaSpec{
         .properties = &shell_process_runner_properties,
         .required = &.{"action"},
         .additional_properties = false,
-    },
+    } else model_tool_schema.ObjectSchemaSpec{},
     .shell_process_only = model_tool_schema.ObjectSchemaSpec{
-        .properties = shell_process_runner_properties[0..shell_process_properties.len],
+        .properties = &shell_process_properties,
         .required = &.{"action"},
         .additional_properties = false,
     },
-    .monitor = model_tool_schema.ObjectSchemaSpec{
+    .monitor = if (experiment_build.included and !host_target.is_wasm) model_tool_schema.ObjectSchemaSpec{
         .properties = &monitor_properties,
         .required = &.{"action"},
         .additional_properties = false,
-    },
+    } else model_tool_schema.ObjectSchemaSpec{},
     .install_skill = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
             .{ .name = "source", .json_type = .string, .description = "GitHub repo, local path, skills.sh URL, owner/repo@skill, or an `npx skills add` command." },
@@ -576,12 +577,12 @@ const shell_process_only = blk: {
     break :blk spec;
 };
 
-pub fn shellProcessOnlySpec() ToolSpec {
+fn shellProcessOnlySpec() ToolSpec {
     return shell_process_only;
 }
 
 const monitor_description =
-    "Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder. You never poll it with shell or a subagent. Start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. For start, pass command (stream), every + command (runs on a schedule, waking only when output or exit code changes; 60s per run), or every + prompt (reminder). Pass until on commands to stop on the first matching line; every monitor ends after at most 100 events. One-off commands belong to shell. Monitors end when fx closes; start them again on resume.";
+    "Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder. You never poll it with shell or a subagent. Start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. For start, pass command (stream), every + command (runs on a schedule, waking only when output or exit code changes; 60s per run), or every + prompt (reminder). Pass until on commands to stop on the first matching line; every monitor ends after at most 100 events. One-off commands belong to shell. Stream events wait for a complete line or command exit. After resuming, list monitors before starting one to avoid duplicates.";
 
 const monitor_properties = [_]model_tool_schema.Property{
     .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "start", "list", "stop" } } },
@@ -661,14 +662,14 @@ const shell_process_only_runner = blk: {
 
 /// The `shell` spec for `variant`. Each of the four is built at compile time.
 pub fn shellSpecFor(variant: ShellVariant) ToolSpec {
-    // WASM never offers the runner field (A4), so only native builds reach the runner schemas.
+    // WASM and native stable builds never offer the runner field (A4).
     if (variant.process_only) {
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             if (variant.runner) return shell_process_only_runner;
         }
         return shell_process_only;
     }
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (variant.runner) return shell_runner;
     }
     return shell;
@@ -824,7 +825,8 @@ pub const all = [_]tool_dispatch.Tool{
     web_search,
     shell,
     // A browser has no process to watch: its shell is a host bridge.
-    if (host_target.is_wasm) nameOnly(monitor) else monitor,
+    // Native stable builds exclude the monitor tool, schema, and handlers.
+    if (host_target.is_wasm or !experiment_build.included) nameOnlyNamed("monitor") else monitor,
     install_skill,
     subagent,
     ask_user_question,
@@ -846,10 +848,14 @@ const names_only = blk: {
 };
 
 fn nameOnly(real: tool_dispatch.Tool) tool_dispatch.Tool {
+    return nameOnlyNamed(real.name);
+}
+
+fn nameOnlyNamed(name: []const u8) tool_dispatch.Tool {
     return .{
-        .name = real.name,
+        .name = name,
         .description = "",
-        .model_schema = .{ .name = real.name, .description = "" },
+        .model_schema = .{ .name = name, .description = "" },
         .model_visible = false,
         .decode = unavailableDecode,
         .call = unavailableCall,
@@ -933,7 +939,7 @@ pub const read_only_tool_names = [_][]const u8{
     "grep_files",
 };
 
-pub fn isReadOnlyToolName(name: []const u8) bool {
+fn isReadOnlyToolName(name: []const u8) bool {
     for (read_only_tool_names) |tool_name| {
         if (std.mem.eql(u8, tool_name, name)) return true;
     }
@@ -996,9 +1002,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "dfcd1df7221d5970027b869c69568ef1aa48217a1435032f736c12cd5ae8e5e4"
+            "1d59373e8de994cd6bae4297ec2c4a8fa6174d4278f9a1d2640039f0ecf78429"
         else
-            "808c5faff8187fcf06fb2dd75e1f045649a592ea853d69b5eaff5d105b73eaf7",
+            "5539b39c918c35e7096e76526d610e87f5e07b760197977f495938e35d081f6b",
         &actual_hex,
     );
 }

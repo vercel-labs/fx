@@ -451,6 +451,7 @@ pub const Session = struct {
             // An import's batches keep their own times; a host's append
             // after the publish, and the lines after it, take the clock.
             session.import_ts = ts_ms;
+            diag.CloseTrace.begin("log_write");
             const last = try session.appendLocked(events, &sync_through);
             session.observe(.mutex_releasing);
             const live = session.phase == .live;
@@ -1116,6 +1117,7 @@ pub const Session = struct {
     /// `mutex`, so appends from other threads continue during the fsync;
     /// one fsync covers every line written before it started.
     fn syncThrough(session: *Session, seq: u64) AppendError!void {
+        diag.CloseTrace.begin("log_sync");
         const io = session.env.s.io;
         session.sync_mutex.lockUncancelable(io);
         defer session.sync_mutex.unlock(io);
@@ -1198,6 +1200,7 @@ pub const Session = struct {
     /// `close`, returning whether the session exists on disk (it was
     /// published) and this call closed it.
     pub fn closeReport(session: *Session) AppendError!bool {
+        diag.CloseTrace.begin("session_lock");
         const io = session.env.s.io;
         session.mutex.lockUncancelable(io);
         defer session.mutex.unlock(io);
@@ -1213,6 +1216,7 @@ pub const Session = struct {
     }
 
     fn closeLocked(session: *Session) AppendError!void {
+        if (session.phase != .live) diag.CloseTrace.begin("log_release");
         switch (session.phase) {
             .closed => return,
             .held => {
@@ -1247,10 +1251,12 @@ pub const Session = struct {
                 }
                 bodies_buffer[n] = .closed;
                 n += 1;
+                diag.CloseTrace.begin("log_write");
                 if (session.writeBodies(live, bodies_buffer[0..n], session.timestamp(), .close)) {
                     session.observe(.closed);
                     result = session.syncThrough(session.state.last_seq);
                 } else |err| result = err;
+                diag.CloseTrace.begin("log_release");
                 const resources = switch (session.phase) {
                     .live => |*l| l,
                     .failed => |*l| &l.*.?,
@@ -4951,7 +4957,7 @@ const session_tests = struct {
         try closeAndDestroy(fr);
     }
 
-    test "a kept place for the report lines in a shape this fx can't read is dropped and reported, and the open goes on (D115, FXC-3593)" {
+    test "a kept place for the report lines in a shape this fx can't read is dropped and reported, and the open goes on (D115)" {
         for ([_][]const u8{ "[1,0]", "[2]", "[-1,0]", "[18446744073709551616,0]", "\"bad\"", "null", "{}" }) |shape| {
             var t: TestEnv = undefined;
             t.init(.{ .snapshot_every_bytes = 1 << 30 });

@@ -692,11 +692,6 @@ pub const Server = struct {
         if (!r.stdio and r.legacy == null and l.used) try r.stepExchange(l, .cancel);
     }
 
-    /// Stops listening for tool list changes: the listen's stream closes.
-    pub fn stopListening(r: *Server) Error!void {
-        try r.stepSubs(.{ .cancel = 0 });
-    }
-
     /// Answers a call's input requests: one raw JSON value per request,
     /// in the order of the `input` event, all at once. They go out
     /// under the server's own keys.

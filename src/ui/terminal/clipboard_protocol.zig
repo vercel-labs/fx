@@ -39,9 +39,9 @@ const packet_prefix = "\x1b]5522;";
 const mode_report_prefix = "\x1b[?5522;";
 
 /// Maximum decoded password bytes accepted on a paste-event listing.
-pub const max_paste_password_bytes: usize = 128;
+const max_paste_password_bytes: usize = 128;
 /// Maximum decoded MIME-list bytes accepted on a paste-event listing.
-pub const max_paste_mime_list_bytes: usize = 4096;
+const max_paste_mime_list_bytes: usize = 4096;
 
 /// The bytes fx writes to ask the terminal for the clipboard image.
 pub const image_read_request = mode_query ++ packet_prefix ++ "type=read;" ++ png_mime_base64 ++ "\x1b\\";
@@ -49,12 +49,12 @@ pub const image_read_request = mode_query ++ packet_prefix ++ "type=read;" ++ pn
 /// How long fx waits for the answer to its mode query: one round trip, which
 /// over SSH can take a while. A terminal that ignores DECRQM, such as tmux,
 /// is reported unsupported when it ends.
-pub const mode_report_timeout_ms: i64 = 2_000;
+const mode_report_timeout_ms: i64 = 2_000;
 /// How long fx waits for the reply once the terminal reports the protocol.
 /// The terminal may first ask the user to allow the read.
-pub const reply_timeout_ms: i64 = 60_000;
+const reply_timeout_ms: i64 = 60_000;
 /// The longest pause between two packets of one transfer.
-pub const transfer_idle_timeout_ms: i64 = 5_000;
+const transfer_idle_timeout_ms: i64 = 5_000;
 /// The longest pause inside one packet. The reader owns all input until the
 /// packet ends, so this bounds how long a broken reply can hold the keyboard.
 pub const packet_idle_timeout_ms: i64 = 1_000;
@@ -127,12 +127,12 @@ pub fn holdsReplyStart(candidate: []const u8, request_open: bool) bool {
     return request_open and candidate.len >= 2 and !std.mem.eql(u8, candidate, "\x1b[");
 }
 
-pub const PasteLocation = enum {
+const PasteLocation = enum {
     clipboard,
     primary,
 };
 
-pub const PasteMime = enum {
+const PasteMime = enum {
     png,
     text_utf8,
     text,
@@ -251,7 +251,7 @@ pub const PasteEvent = struct {
     }
 };
 
-pub const PasteEventOutcome = union(enum) {
+const PasteEventOutcome = union(enum) {
     paste_event: PasteEvent,
     busy,
     timed_out,
@@ -266,7 +266,7 @@ pub const PasteEventOutcome = union(enum) {
     }
 };
 
-pub const TextOutcome = union(enum) {
+const TextOutcome = union(enum) {
     /// The decoded text bytes the terminal sent.
     text: std.ArrayList(u8),
     /// The clipboard holds no text for the requested MIME type.

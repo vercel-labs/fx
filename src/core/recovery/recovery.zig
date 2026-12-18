@@ -236,6 +236,10 @@ pub const State = struct {
     cause: ?Failure.Kind = null,
     /// Its `Failure.cause_text`, empty when it had none. Never saved.
     cause_text: Text = .{},
+    /// fx's own words for why the current sign-in wait started, such as an
+    /// older fx that changed the shared login, which its status names in
+    /// place of "Sign-in expired" through the wait's own resends. Never saved.
+    sign_in_text: Text = .{},
     /// Consecutive failures of `streak_kind`; offline never counts. A
     /// content filter's blocks count here too.
     streak: u8 = 0,
@@ -304,7 +308,7 @@ const jitter_floor_percent: u32 = 80;
 /// Consecutive same-kind failures before trying another way. Public so a
 /// host that asks a copy of `State` how it would send next can look this far
 /// ahead.
-pub const escalate_after: u8 = 3;
+const escalate_after: u8 = 3;
 /// Abrupt deaths of one turn, at any point in it, after which fx stops the
 /// turn. A close or a yield is not one (`tests/tla/recovery/Recovery.tla`
 /// CrashLoopStops).
@@ -360,7 +364,7 @@ const short_columns = 46;
 pub const max_cause_text_bytes = 160;
 /// Default retry budget for `fx ask`: 5 minutes from the request's first
 /// failure (`tests/tla/recovery/Recovery.tla` BudgetEnds).
-pub const default_retry_budget_ms: u64 = 5 * 60 * 1_000;
+const default_retry_budget_ms: u64 = 5 * 60 * 1_000;
 /// Shortest budget `FX_TEST_RECOVERY_RETRY_BUDGET_MS` may set.
 pub const min_test_retry_budget_ms: u64 = 100;
 
@@ -482,7 +486,7 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
         else if (polled)
             waitForSignInAgain(state, now_ms)
         else
-            askSignIn(state, now_ms),
+            askSignIn(state, failure.cause_text, now_ms),
         .quota => askUser(state, .quota, now_ms),
         .daily_limit => askDailyLimit(state, failure.retry_after_ms, now_ms),
         .content_filter => resendAfterContentFilter(state, now_ms),
@@ -789,7 +793,7 @@ fn askDailyLimit(state: *State, reset_after_ms: ?u32, now_ms: u64) Plan {
 }
 
 fn askUser(state: *State, need: Status.Need, now_ms: u64) Plan {
-    if (need == .sign_in) return askSignIn(state, now_ms);
+    if (need == .sign_in) return askSignIn(state, null, now_ms);
     noteCause(state, needCause(need), null);
     state.phase = .need_user;
     state.need = need;
@@ -815,10 +819,16 @@ fn askNotSent(state: *State, cause_text: ?[]const u8, now_ms: u64) Plan {
     };
 }
 
-/// Starts a wait for a sign-in: the status counts from now, and `poll`
-/// resends once `sign_in_poll_ms` passes.
-fn askSignIn(state: *State, now_ms: u64) Plan {
+/// Starts a wait for a sign-in: the status counts from now, names fx's own
+/// words for why when it has them (`State.sign_in_text`), and `poll` resends
+/// once `sign_in_poll_ms` passes.
+fn askSignIn(state: *State, cause_text: ?[]const u8, now_ms: u64) Plan {
     state.asked_ms = now_ms;
+    state.sign_in_text = .{};
+    if (cause_text) |text| if (text.len <= max_cause_text_bytes) {
+        @memcpy(state.sign_in_text.bytes[0..text.len], text);
+        state.sign_in_text.len = @intCast(text.len);
+    };
     return waitForSignInAgain(state, now_ms);
 }
 
@@ -1037,10 +1047,12 @@ fn retryingStatus(state: *const State) Status {
 /// The wait for a sign-in, with how long it has lasted and when it resends.
 fn signInStatus(state: *const State, now_ms: u64) Status {
     const waited = Clock.of(@min((now_ms -| state.asked_ms) / 1000, max_sign_in_wait_seconds));
+    const reason = if (state.sign_in_text.len > 0) state.sign_in_text.slice() else "Sign-in expired";
     const text = if (state.polling)
-        textOf("Sign-in expired · waiting {s} · trying again", .{waited.slice()})
+        textOf("{s} · waiting {s} · trying again", .{ reason, waited.slice() })
     else
-        textOf("Sign-in expired · waiting {s} · next try in {s}", .{
+        textOf("{s} · waiting {s} · next try in {s}", .{
+            reason,
             waited.slice(),
             Clock.of(@max(1, (state.wait_until_ms -| now_ms +| 999) / 1000)).slice(),
         });
@@ -1048,7 +1060,7 @@ fn signInStatus(state: *const State, now_ms: u64) Status {
         .kind = .need_user,
         .need = .sign_in,
         .text = text,
-        .short = textOf("Sign-in expired · waiting {s}", .{waited.slice()}),
+        .short = textOf("{s} · waiting {s}", .{ reason, waited.slice() }),
     };
 }
 
@@ -3018,4 +3030,21 @@ test "without a retry budget, transient failures never end on time" {
         try testing.expect(resend.plan.send != null);
         now_ms = resend.at_ms;
     }
+}
+
+test "a sign-in wait names fx's own words for why, through its resends, in place of sign-in expired" {
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{} }, 0);
+    const plan = step(&state, .{ .failed = .{ .kind = .sign_in, .cause_text = "An older fx changed the login" } }, 1_000);
+    try std.testing.expect(std.mem.startsWith(u8, plan.status.?.text.slice(), "An older fx changed the login · waiting 0s · next try in "));
+    try std.testing.expectEqualStrings("An older fx changed the login · waiting 0s", plan.status.?.short.slice());
+    // The wait's own resend that fails on the way keeps its words.
+    _ = step(&state, .{ .tick = {} }, 1_000 + sign_in_poll_ms);
+    const again = step(&state, .{ .failed = .{ .kind = .offline } }, 2_000 + sign_in_poll_ms);
+    if (again.status) |status| try std.testing.expect(std.mem.startsWith(u8, status.text.slice(), "An older fx changed the login · waiting"));
+    // A plain sign-in wait still says sign-in expired.
+    var plain: State = .{};
+    _ = step(&plain, .{ .start = .{} }, 0);
+    const plain_plan = step(&plain, .{ .failed = .{ .kind = .sign_in } }, 1_000);
+    try std.testing.expect(std.mem.startsWith(u8, plain_plan.status.?.text.slice(), "Sign-in expired · waiting"));
 }

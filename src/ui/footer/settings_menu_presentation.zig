@@ -646,9 +646,8 @@ test "settings menu renders category tabs and a flat full list through the VT" {
 }
 
 test "a settings row's options never pass the row's edge" {
-    // From #4720's review: the gap before an option took no account of the
-    // row's edge, so a row whose first option ended one column before it
-    // was a column too wide.
+    // The gap before an option counts against the row's edge, so a row whose
+    // first option ends one column before the edge is never a column too wide.
     const alloc = std.testing.allocator;
     const projection: render_input.SettingsMenuProjection = .{ .active = true, .snapshot = test_snapshot };
     var width: u16 = 1;
@@ -665,8 +664,6 @@ test "a settings row's options never pass the row's edge" {
 }
 
 test "a settings menu with no columns needs no rows" {
-    // From #4683's review: the menu measured and reserved its rows at 0
-    // columns, though it draws none.
     const projection: render_input.SettingsMenuProjection = .{ .active = true, .snapshot = test_snapshot };
     try std.testing.expect(menuRowCount(projection, 40, 40) > 0);
     try std.testing.expectEqual(@as(u16, 0), menuRowCount(projection, 0, 40));
@@ -674,8 +671,8 @@ test "a settings menu with no columns needs no rows" {
 }
 
 test "a settings menu header cut at the row's edge leaves no style open" {
-    // From #4803's review: the header was cut inside a tab's style with no
-    // reset after it, so on a narrow row the next row drew in that style.
+    // A header cut inside a tab's style ends with a reset, so on a narrow row
+    // the next row never draws in that style.
     const alloc = std.testing.allocator;
     for (std.enums.values(settings_catalog.Category)) |category| {
         const projection: render_input.SettingsMenuProjection = .{ .active = true, .category = category, .snapshot = test_snapshot };

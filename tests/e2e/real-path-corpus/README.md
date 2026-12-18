@@ -1,6 +1,6 @@
 # Real-path regression corpus
 
-Fixed cases from real rendering, terminal, ACP, and session bugs that came back after a ship gate passed. Each case runs the built fx the way a person or an editor does, with its input cut at chosen boundaries, and checks two things:
+Fixed cases from real rendering, terminal, ACP, and session bugs that came back after their tests passed. Each case runs the built fx the way a person or an editor does, with its input cut at chosen boundaries, and checks two things:
 
 1. **The screen.** For the TUI and `fx ask`, the bytes fx wrote are replayed through fx's own VT engine with `fx replay --cells`, which prints each row's text with the runs of cells that carry a style or a link, the cursor, and the terminal modes. For ACP, the screen is the text the client gets in `session/update`.
 2. **The saved session.** The session's `log.jsonl` (no torn or superseded lines), and the session as the next fx reads it (`fx session --id <id> --json`, or `session/load` for ACP).

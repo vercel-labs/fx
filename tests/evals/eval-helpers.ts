@@ -72,6 +72,7 @@ for (const [k, v] of Object.entries(dotEnvVars)) {
 
 export interface HeadlessResult {
   output: string;
+  final_output?: string;
   exit_code: number;
   model: string;
   session_id: string;
@@ -79,6 +80,7 @@ export interface HeadlessResult {
   tool_calls: Array<{
     name: string;
     status: string;
+    arguments?: Record<string, unknown> | null;
     command_result?: {
       kind?: string;
       command?: string;
@@ -276,6 +278,7 @@ export async function runEval(
     }
 
     const args = buildEvalArgs(prompt, timeoutSec, system);
+    const env = buildEvalProcessEnv(home, model);
 
     const result = await new Promise<{
       stdout: string;
@@ -283,7 +286,6 @@ export async function runEval(
       code: number | null;
       timedOut: boolean;
     }>((resolvePromise) => {
-      const env = buildEvalProcessEnv(home, model);
       const child = nodeSpawn(FX_BIN, args, {
         env: plainEnv(env),
         cwd: workDir,
@@ -672,6 +674,9 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // A terminal that supports program resume, such as Rex, gives each shell a
   // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",
+  // An update restart hands the next fx the status record the terminal holds,
+  // and a test's fx that got one would skip its first status report.
+  "FX_RELAUNCH_PROGRAM_STATUS",
   // A Rex tab gives each shell these, and a test's fx must never reach the
   // developer's Rex through them.
   "REX_BIN_DIR",
@@ -934,6 +939,8 @@ export async function runFx(
     // Take the process snapshot on any nonzero exit, for a caller that
     // prints it when fx fails.
     processSnapshot?: boolean;
+    // Another fx binary, such as a release build an eval compares with this one.
+    bin?: string;
   } = {},
 ): Promise<FxRunResult> {
   refuseFxChildEnv(
@@ -943,8 +950,9 @@ export async function runFx(
       "Pass only the names the test sets; runFx builds the rest.",
   );
   refuseCopiedEnv("runFx", opts.env ?? {}, process.env, "Pass only the names the test sets; runFx builds the rest.");
-  if (!existsSync(FX_BIN)) {
-    throw new Error(`fx binary not found at ${FX_BIN}. Run 'zig build' first.`);
+  const bin = opts.bin ?? FX_BIN;
+  if (!existsSync(bin)) {
+    throw new Error(`fx binary not found at ${bin}. Run 'zig build' first.`);
   }
 
   const { cwd, timeoutMs = 15_000 } = opts;
@@ -963,7 +971,7 @@ export async function runFx(
         env[key] = value;
       }
     }
-    const child = nodeSpawn(FX_BIN, args, {
+    const child = nodeSpawn(bin, args, {
       env: plainEnv(env),
       cwd: cwd ?? REPO_ROOT,
       stdio: ["pipe", "pipe", "pipe"],

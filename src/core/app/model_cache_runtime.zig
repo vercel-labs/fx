@@ -87,7 +87,7 @@ const CatalogSource = enum {
 };
 
 /// What the list readers see can say of a model (`Runtime.copyAnswerFor`).
-pub const CopyAnswer = enum {
+const CopyAnswer = enum {
     /// Readers see a list this launch fetched, or a saved copy that lists the
     /// model: that list answers.
     list_answers,
@@ -313,7 +313,7 @@ pub const ModelMenuItem = struct {
 
 /// The `/model` catalog menu. Its search is the composer text, which every
 /// reader passes in as `query`; the menu keeps no copy of it.
-pub const ModelMenu = struct {
+const ModelMenu = struct {
     active: bool = false,
     load_state: ModelMenuLoadState = .loading,
     catalog_state: ModelMenuCatalogState = .{},
@@ -605,6 +605,9 @@ pub const Runtime = struct {
     /// the query was held: the list it waits for is not the one it named a
     /// model of, so the query is dropped, never applied.
     held_model_query_stale: bool = false,
+    /// Active missing-model wait generation captured when `held_model_query`
+    /// was submitted (0 means no wait existed at submission).
+    held_model_query_wait_gen: u64 = 0,
 
     pub fn init(alloc: Allocator, models_path: []const u8) Self {
         return .{
@@ -1022,10 +1025,15 @@ pub const Runtime = struct {
     /// Keeps `query` until the catalog load ends, in place of any query held
     /// before it: the newest `/model <name>` wins.
     pub fn holdModelQuery(self: *Self, query: []const u8) !void {
+        return self.holdModelQueryWithWaitGen(query, 0);
+    }
+
+    pub fn holdModelQueryWithWaitGen(self: *Self, query: []const u8, wait_gen: u64) !void {
         const copy = try self.alloc.dupe(u8, query);
         self.dropHeldModelQuery("replaced");
         self.held_model_query = copy;
         self.held_model_query_stale = false;
+        self.held_model_query_wait_gen = wait_gen;
     }
 
     /// Frees a held query, if any, and says why in the trace.
@@ -1035,6 +1043,7 @@ pub const Runtime = struct {
         self.alloc.free(query);
         self.held_model_query = null;
         self.held_model_query_stale = false;
+        self.held_model_query_wait_gen = 0;
     }
 
     /// Marks a held query as one to drop: its catalog was reset or replaced,
@@ -1051,11 +1060,16 @@ pub const Runtime = struct {
         return self.held_model_query != null;
     }
 
+    pub fn heldModelQueryWaitGen(self: *const Self) u64 {
+        return if (self.held_model_query != null) self.held_model_query_wait_gen else 0;
+    }
+
     /// The held query, which the caller then owns, or null.
     pub fn takeHeldModelQuery(self: *Self) ?[]u8 {
         const query = self.held_model_query orelse return null;
         self.held_model_query = null;
         self.held_model_query_stale = false;
+        self.held_model_query_wait_gen = 0;
         return query;
     }
 

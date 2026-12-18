@@ -57,7 +57,7 @@ pub const presentation_scratch_allocator: Allocator = if (@import("builtin").is_
 else
     std.heap.c_allocator;
 
-pub const default_ignored_list_entries = [_][]const u8{
+const default_ignored_list_entries = [_][]const u8{
     ".git",
     ".zig-cache",
     "zig-out",
@@ -68,12 +68,12 @@ pub const default_ignored_list_entries = [_][]const u8{
     "coverage",
 };
 pub const default_max_list_entries: usize = 100;
-pub const default_max_read_file_bytes: usize = 50 * 1024;
+const default_max_read_file_bytes: usize = 50 * 1024;
 pub const default_max_read_file_lines: usize = 400;
 pub const default_max_read_file_line_len: usize = 2000;
 
 pub const web_search_unavailable_message = "web_search is unavailable: no local runtime with a configured Gateway transport policy is installed";
-pub const terminal_unavailable_message =
+const terminal_unavailable_message =
     "{\"error\":{\"tool\":\"shell\",\"code\":\"unsupported_host\",\"retryable\":false}}";
 const terminal_saved_session_required_message =
     "TTY shell actions require a saved fx session.";
@@ -107,7 +107,7 @@ pub const WebFetchProgressSink = struct {
     on_progress: *const fn (context: *anyopaque, tool_call_id: []const u8, progress: core_types.WebFetchProgress) void,
 };
 
-pub const WebSearchBackendFn = *const fn (
+const WebSearchBackendFn = *const fn (
     *anyopaque,
     DispatchContext,
     web_search_contract.Request,
@@ -126,13 +126,13 @@ pub const WebSearchBackend = struct {
     }
 };
 
-pub const VisionProviderFn = *const fn (
+const VisionProviderFn = *const fn (
     ?*anyopaque,
     DispatchContext,
     ToolInput,
 ) DispatchError!ToolResult;
 
-pub const VisionProvider = struct {
+const VisionProvider = struct {
     ctx: ?*anyopaque = null,
     execute_fn: VisionProviderFn,
 
@@ -145,7 +145,7 @@ pub const VisionProvider = struct {
     }
 };
 
-pub const ContextNoticeSinkFn = *const fn (?*anyopaque, []const u8) error{OutOfMemory}!void;
+const ContextNoticeSinkFn = *const fn (?*anyopaque, []const u8) error{OutOfMemory}!void;
 
 /// Erased, owned typed input decoded by a concrete tool.
 pub const ToolInput = struct {
@@ -194,7 +194,7 @@ pub const ModelContentKind = enum { ordinary, complete_skill };
 
 /// Arguments: context, allocator, tool name, the model's call id, arguments
 /// JSON, result limit, and cancel flag.
-pub const HostToolProviderFn = *const fn (
+const HostToolProviderFn = *const fn (
     *anyopaque,
     Allocator,
     []const u8,
@@ -257,13 +257,13 @@ pub const RunCommandRequest = struct {
     timeout_ms: u64,
 };
 
-pub const RunCommandBackendFn = *const fn (
+const RunCommandBackendFn = *const fn (
     ?*anyopaque,
     DispatchContext,
     RunCommandRequest,
 ) DispatchError!ToolResult;
 
-pub const RunCommandBackend = struct {
+const RunCommandBackend = struct {
     ctx: ?*anyopaque = null,
     execute_fn: RunCommandBackendFn,
 
@@ -321,6 +321,7 @@ pub const DispatchContext = struct {
     /// The agent's monitors. Set only where monitors run, the terminal UI's
     /// main agent; a `monitor` call without it says so.
     monitors: ?*monitor.Registry = null,
+    monitor_output: ?monitor.CaptureConfig = null,
     tool_result_dir: ?[]const u8 = null,
     session_child_capability: ?*session_child_store.SessionChildCapability = null,
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
@@ -428,18 +429,18 @@ pub const QuestionAsker = struct {
 };
 
 /// Function pointer used to override permission decisions in tests and callers.
-pub const PermissionDecider = *const fn (*const Tool, ToolInput, DispatchContext) permission_gate.Decision;
+const PermissionDecider = *const fn (*const Tool, ToolInput, DispatchContext) permission_gate.Decision;
 
 /// Function pointer that decodes JSON arguments into a concrete input.
-pub const DecodeFn = *const fn (DispatchContext, []const u8) DispatchError!DecodeResult;
+const DecodeFn = *const fn (DispatchContext, []const u8) DispatchError!DecodeResult;
 
 /// Optional pure validation step run before the permission gate.
 pub const ValidateFn = *const fn (DispatchContext, ToolInput) DispatchError!?[]u8;
 
 /// Function pointer that executes a validated and allowed tool input.
-pub const CallFn = *const fn (DispatchContext, ToolInput) DispatchError!ToolResult;
+const CallFn = *const fn (DispatchContext, ToolInput) DispatchError!ToolResult;
 
-pub const RunCommandCompatibility = struct {
+const RunCommandCompatibility = struct {
     matches: *const fn ([]const u8) bool,
     /// Returns success or failure text owned by `ctx.allocator`.
     execute: *const fn (DispatchContext, []const u8) DispatchError!ToolResult,
@@ -448,16 +449,16 @@ pub const RunCommandCompatibility = struct {
 /// Consumes a decoded tool input and transfers its owned fields into Core's
 /// canonical file-mutation contract. The caller owns the returned input and
 /// must not deinitialize the consumed ToolInput.
-pub const TakeFileMutationInputFn = *const fn (
+const TakeFileMutationInputFn = *const fn (
     ToolInput,
     Allocator,
 ) file_mutation_contract.FileMutationInput;
 
 /// Function pointer classifying whether an input is read-only.
-pub const ReadsOnlyFn = *const fn (ToolInput) bool;
+const ReadsOnlyFn = *const fn (ToolInput) bool;
 
 /// Function pointer classifying whether an input is irreversible.
-pub const IrreversibleFn = *const fn (ToolInput) bool;
+const IrreversibleFn = *const fn (ToolInput) bool;
 
 pub const ProviderAdvertisementError = std.mem.Allocator.Error || std.Io.Writer.Error || error{
     InvalidWebSearchBackend,
@@ -465,7 +466,7 @@ pub const ProviderAdvertisementError = std.mem.Allocator.Error || std.Io.Writer.
     InvalidGatewayAdvertisement,
 };
 
-pub const WriteProviderAdvertisementFn = *const fn (
+const WriteProviderAdvertisementFn = *const fn (
     std.mem.Allocator,
     *std.Io.Writer,
 ) ProviderAdvertisementError!void;
@@ -521,18 +522,18 @@ pub const ApprovalPolicy = enum {
     auto_deny_on_ask,
 };
 
-pub const RuntimeProviderKind = enum {
+const RuntimeProviderKind = enum {
     none,
     run_command,
     subagent,
     vision,
 };
 
-pub const CapturedCommandFn = *const fn (ToolInput) bool;
+const CapturedCommandFn = *const fn (ToolInput) bool;
 /// Names the action a model call without one means, or null when it is not
 /// exactly one. See `Tool.infer_action_fn`.
 pub const InferActionFn = *const fn (std.json.ObjectMap) ?[]const u8;
-pub const ProcessLocalFn = *const fn (ToolInput) bool;
+const ProcessLocalFn = *const fn (ToolInput) bool;
 
 pub const ToolboxDescription = union(enum) {
     definition: Definition,
@@ -609,7 +610,7 @@ pub const CallPresentation = struct {
 
 /// Optional call-aware presentation override. Returned strings must outlive the
 /// parsed arguments supplied to the callback.
-pub const PresentationFn = *const fn (std.json.ObjectMap) ?CallPresentation;
+const PresentationFn = *const fn (std.json.ObjectMap) ?CallPresentation;
 
 /// Descriptor for a core tool's model-facing metadata and runtime callbacks.
 pub const Tool = struct {
@@ -858,12 +859,12 @@ fn startsWithProgressLabel(text: []const u8, label: []const u8) bool {
     return text[label.len] == ' ';
 }
 
-pub const RunCommandCompatibilityMatch = struct {
+const RunCommandCompatibilityMatch = struct {
     tool: *const Tool,
     compatibility: RunCommandCompatibility,
 };
 
-pub const RunCommandCompatibilityMatchError = error{AmbiguousRunCommandCompatibility};
+const RunCommandCompatibilityMatchError = error{AmbiguousRunCommandCompatibility};
 
 pub fn matchRunCommandCompatibility(
     registry: Registry,
@@ -1078,7 +1079,7 @@ fn decodeAndValidateToolCall(
 }
 
 /// A registered call that passed local availability and permission admission.
-pub const AdmittedToolCall = struct {
+const AdmittedToolCall = struct {
     tool: *const Tool,
     input: ToolInput,
     context: DispatchContext,
@@ -1099,7 +1100,7 @@ pub const AdmissionResult = union(enum) {
 };
 
 /// Admits one model-requested registered call without executing it.
-pub fn admitToolCall(ctx: DispatchContext, registry: Registry, call: message.ToolCall) DispatchError!AdmissionResult {
+fn admitToolCall(ctx: DispatchContext, registry: Registry, call: message.ToolCall) DispatchError!AdmissionResult {
     var call_ctx = ctx;
     const validated = try decodeAndValidateRegisteredToolCall(call_ctx, registry, call);
     switch (validated) {
@@ -1382,7 +1383,7 @@ pub fn reportContextNotice(ctx: DispatchContext, notice: []const u8) error{OutOf
     try sink(ctx.context_notice_ctx, notice);
 }
 
-pub fn localToolAvailabilityFailure(
+fn localToolAvailabilityFailure(
     ctx: DispatchContext,
     tool: *const Tool,
     input: ToolInput,
@@ -1976,7 +1977,7 @@ test "the denied web_search trace masks a whole Google API key that more token b
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
 
     // A real key is `AIza` and 35 bytes; a key that runs into more token
-    // bytes is still a key (vercel-labs/fx/236).
+    // bytes is still a key.
     const call: message.ToolCall = .{ .id = "c1", .name = "web_search", .arguments_json = "{\"query\":\"why AIzaSyD-fake0fake1fake2fake3fake4fake56Suffix7Tail rejected\"}" };
     traceDeniedWebSearch(.{}, call, .user_denied);
     debug_trace.shutdown();
@@ -2119,7 +2120,7 @@ test "unsupportedToolOutputTexts hints only bash using the visible shell tool na
     try std.testing.expectEqualStrings("Unsupported tool: bash", no_shell);
 }
 
-test "FXC-4153: an unknown tool name gets the one offered tool closest to it" {
+test "an unknown tool name gets the one offered tool closest to it" {
     const offered: OfferedTools = .{
         .builtin = &.{ "read_file", "glob_files", "grep_files", "edit_file", "write_file", "shell", "read_tool_result", "web_fetch", "web_search", "toolbox" },
         .dynamic = &.{ "mcp__tracker__create_issue", "mcp__tracker__close_issue" },
@@ -2159,7 +2160,7 @@ test "FXC-4153: an unknown tool name gets the one offered tool closest to it" {
     try std.testing.expectEqual(@as(?[]const u8, null), closestOfferedTool(.{ .builtin = &.{long} }, long[0..max_suggested_name_bytes]));
 }
 
-test "FXC-4153: an unknown tool's text names the closest offered tool, encoded for the model" {
+test "an unknown tool's text names the closest offered tool, encoded for the model" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

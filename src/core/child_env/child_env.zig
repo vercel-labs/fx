@@ -92,7 +92,7 @@ pub const Tell = struct {
 /// inherited one, so an outer fx's value never passes through. With
 /// `keep_inherited`, fx has no value of its own and leaves the inherited
 /// one, whatever it is.
-pub const Variable = struct {
+const Variable = struct {
     name: []const u8,
     value: ?[]const u8,
     keep_inherited: bool = false,
@@ -103,12 +103,12 @@ pub const session_id_name = "FX_SESSION_ID";
 /// The variable that holds `Identity.agent`.
 pub const agent_name = "FX_AGENT";
 /// The variable that holds `Identity.parent_session_id`. fx never reads it.
-pub const parent_session_id_name = "FX_PARENT_SESSION_ID";
+const parent_session_id_name = "FX_PARENT_SESSION_ID";
 /// The variable that holds `Identity.executable`. fx never reads it.
-pub const executable_name = "FX_BIN";
+const executable_name = "FX_BIN";
 /// The two variables that hold a command's access to its chat through the
 /// bridge (`tool_bridge`): the socket's path and the command's own token.
-pub const BridgeNames = struct {
+const BridgeNames = struct {
     socket: []const u8,
     token: []const u8,
 };
@@ -157,13 +157,13 @@ pub fn givenBridgeNames(tell: Tell) []const BridgeNames {
 /// through. While the experiment is off, fx owns only the older names, and
 /// removes `FX_SOCKET` and `FX_TOKEN` only when they hold an outer fx's
 /// access (`holdsAccess`).
-pub fn ownedBridgeNames(tell: Tell) []const []const u8 {
+fn ownedBridgeNames(tell: Tell) []const []const u8 {
     return bridge_variable_names[bridge_variable_names.len - 2 * givenBridgeNames(tell).len ..];
 }
 
 /// The variable that holds `Identity.terminal_light`, as "foreground;
 /// background" palette numbers, the form vim, bat, delta, and fx read.
-pub const colorfgbg_name = "COLORFGBG";
+const colorfgbg_name = "COLORFGBG";
 
 /// Every variable a program of fx's agent gets, in the order a shell sets them.
 /// The values borrow from `identity`.
@@ -291,7 +291,7 @@ pub const Verdict = enum {
 };
 
 /// The words that mark a secret's name, found anywhere in it, in any ASCII case.
-pub const secret_name_words = [_][]const u8{ "KEY", "SECRET", "TOKEN", "PASSWORD" };
+const secret_name_words = [_][]const u8{ "KEY", "SECRET", "TOKEN", "PASSWORD" };
 
 /// git reads `GIT_CONFIG_KEY_<n>`, with `<n>` a number, beside
 /// `GIT_CONFIG_COUNT` and fails when one it counts is gone, so these names are
@@ -318,7 +318,7 @@ pub fn isSecretName(name: []const u8) bool {
 }
 
 /// The longest name `Secrets.keep` may hold.
-pub const max_kept_name_bytes = 128;
+const max_kept_name_bytes = 128;
 
 /// Whether `name` is a name `Secrets.keep` may hold: 1 to
 /// `max_kept_name_bytes` ASCII letters, digits, and `_`, not starting with a

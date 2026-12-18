@@ -91,7 +91,7 @@ pub const ProtocolError = struct {
     }
 };
 
-pub const CompleteResult = struct {
+const CompleteResult = struct {
     result_json: []u8,
     is_error: bool,
 

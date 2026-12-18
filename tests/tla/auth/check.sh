@@ -20,7 +20,7 @@
 #
 # Model-check logins kept side by side per login key (LoginPerTeam.tla, run
 # through LoginPerTeamMC.tla; gen-login-per-team-cfgs.sh writes the configs),
-# FXC-3064: two fx processes, three chats, two keys. Design B is the landed
+# with two fx processes, three chats, two keys. Design B is the landed
 # store: entries per key and an index under one lock, and the tokens once per
 # account in a credential under its own lock, with a login key per chat. The
 # current-* configs are fx before it, one record for every team, and
@@ -29,7 +29,14 @@
 # item with every login, not built) and the design-b-* configs must pass:
 # design-b-chat is fx's design (a pick moves its own chat, one renewal per
 # key; a team on each account), with design-b-limit (both teams on one
-# account, with team picks and limits) and design-b-legacy (an old fx);
+# account, with team picks and limits), design-b-legacy (an old fx), and
+# design-b-legacy-refusal (the same with four events, so a refused renewal on
+# the old record runs; on main only), design-b-legacy-account (new fx starts
+# on the old record in place beside an old fx that signs in again to either
+# account and switches teams; chats check the account before they send,
+# NoSilentAccountSwitch), whose witnesses witness-b-account-pause and
+# witness-b-kept-team must fail (a chat is paused; a chat sends under its own
+# team after the record moved);
 # design-b-window (a pick moves its window) and design-b-chat-renew-chat
 # (each chat renews its own copy) are the compared designs. Each mutant plants
 # one defect:
@@ -42,6 +49,11 @@
 #   b-watch-one-key       a process watches only its first chat's key        NoStuckChat
 #   b-watch-one-key-live  the same, as the liveness rule sees it             SignInReachesAll
 #   b-copy-legacy         migration copies the old record and keeps it       NoSpentRefresh
+#   b-move-legacy         a new fx moves the old record into the store, so
+#                         an old fx that still runs reads "signed out"       OldLoginKept
+#   b-pick-rewrites-legacy  a team pick in a chat on the old record rewrites
+#                         the record's team, so the record's other chats
+#                         lose their login                                   NoLostLogin
 #   b-unreadable-ended    a Keychain timeout marks the login ended           NoFalseEnded
 #   b-switch-all-every-chat  switch-all also moves chats that do not wait    NoSilentMove
 #   b-team-pick-copies-token  a team pick copies the token into a credential
@@ -58,6 +70,38 @@
 #                         the process's chats on another key                 EndedOnlyOwnKey
 #   b-chat-renew-no-reread  a chat renews its own copy without re-reading
 #                         the credential under its lock                      NoSpentRefresh
+#   b-skip-account-check  a chat sends with whatever the old record holds    NoSilentAccountSwitch
+#   b-trust-missing-account  a record with no checked account counts as the
+#                         chat's account                                     NoSilentAccountSwitch
+#   b-mismatch-drops-record  a check that finds another account drops the
+#                         old record, so old fx is signed out                OldLoginKept
+#   b-send-record-team    a chat sends under the record's team after an old
+#                         fx moved it                                        NoSilentMove
+#   b-pick-skips-learn    a team pick on the old record files its entries
+#                         without the account it could learn, so a chat on
+#                         them follows an old fx's sign-in to another
+#                         account                                            NoSilentAccountSwitch
+#   b-process-account-first  the process's account outranks a differing entry
+#                         account, so with a key per chat a chat on an entry
+#                         picked for one account sends another's tokens
+#                         (three events)                                     NoSilentAccountSwitch
+#   b-learn-from-record-token  a turn's model pick notes the record token's
+#                         account in the process, not the turn's, so the
+#                         chat's next send follows another account           NoSilentAccountSwitch
+#   b-adopt-on-no-answer  a turn's model pick takes the new token when
+#                         userinfo does not name both accounts               NoSilentAccountSwitch
+#   b-trust-process-check  a turn's model pick takes a token the read matched
+#                         with the process's account, which can be another
+#                         than the turn's (the removed account_checked)      NoSilentAccountSwitch
+#   b-keep-unbound-turn-token  a turn's model pick keeps the turn's token when
+#                         it cannot name its account, so a later 401 renewal
+#                         takes the saved login of another account
+#                         (vercel-labs/fx security finding 286)              NoSilentAccountSwitch
+#   b-keep-when-process-differs  a turn's model pick keeps the turn's token
+#                         when the process's account is another, so a later
+#                         401 renewal takes that account's login             NoSilentAccountSwitch
+#   b-mark-record-from-turn  a turn's model pick saves the turn token's
+#                         account as the record's fx_account                 NoSilentAccountSwitch
 #
 #
 # Model-check a Grok or Codex subscription login (src/core/auth/) and an MCP
@@ -156,7 +200,8 @@
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # With --ci <set> it checks the LoginPerTeam configs CI checks: "pr" is the
-# login store's configs (design-b-legacy, design-b-limit, and the current-*
+# login store's configs (design-b-legacy, design-b-legacy-account,
+# design-b-limit, and the current-*
 # configs but current-hold) and its planted bugs, on each pull request;
 # "main-1", "main-2", and "main-3" together are every LoginPerTeam config, on
 # each push to main. The other auth configs stay local.
@@ -172,26 +217,42 @@ set -eu
 LPT=LoginPerTeam
 LPT_MUTANTS="$LPT-mutant-a-replace-store $LPT-mutant-a-key-lock $LPT-mutant-a-keyed-in-old-item
 $LPT-mutant-b-stale-index $LPT-mutant-b-watch-one-key $LPT-mutant-b-watch-one-key-live
-$LPT-mutant-b-copy-legacy $LPT-mutant-b-unreadable-ended $LPT-mutant-b-switch-all-every-chat
-$LPT-mutant-b-team-pick-copies-token $LPT-mutant-b-sign-in-writes-other-account
+$LPT-mutant-b-copy-legacy $LPT-mutant-b-move-legacy $LPT-mutant-b-pick-rewrites-legacy $LPT-mutant-b-unreadable-ended
+$LPT-mutant-b-switch-all-every-chat $LPT-mutant-b-team-pick-copies-token $LPT-mutant-b-sign-in-writes-other-account
 $LPT-mutant-b-legacy-fallback-any-key $LPT-mutant-b-resume-moves-process
 $LPT-mutant-b-renewal-moves-other-chat $LPT-mutant-b-pick-moves-window
-$LPT-mutant-b-ended-reaches-other-key $LPT-mutant-b-chat-renew-no-reread"
+$LPT-mutant-b-ended-reaches-other-key $LPT-mutant-b-chat-renew-no-reread
+$LPT-mutant-b-skip-account-check $LPT-mutant-b-trust-missing-account
+$LPT-mutant-b-mismatch-drops-record $LPT-mutant-b-send-record-team $LPT-mutant-b-pick-skips-learn
+$LPT-mutant-b-process-account-first $LPT-mutant-b-learn-from-record-token $LPT-mutant-b-adopt-on-no-answer
+$LPT-mutant-b-trust-process-check $LPT-mutant-b-mark-record-from-turn
+$LPT-mutant-b-keep-unbound-turn-token $LPT-mutant-b-keep-when-process-differs"
 LPT_COMPARED="$LPT-design-b-window $LPT-design-b-chat-renew-chat"
+# A refused renewal on "L" needs four events, so it has its own config.
+LPT_REFUSAL="$LPT-design-b-legacy-refusal"
+# The witnesses of the account check of chats on the old record. Its design
+# config, design-b-legacy-account, runs in main-2: main-3 is the longest part.
+LPT_ACCOUNT_WITNESSES="$LPT-witness-b-account-pause $LPT-witness-b-kept-team
+$LPT-witness-b-kept-turn-token $LPT-witness-b-turn-stop"
 # The planted bugs of the login store itself, which one login key per fx
 # process already has to catch. The others need a key per chat or a resume.
 LPT_STORE_MUTANTS="$LPT-mutant-a-replace-store $LPT-mutant-a-key-lock $LPT-mutant-a-keyed-in-old-item
 $LPT-mutant-b-stale-index $LPT-mutant-b-sign-in-writes-other-account $LPT-mutant-b-copy-legacy
-$LPT-mutant-b-legacy-fallback-any-key $LPT-mutant-b-unreadable-ended
-$LPT-mutant-b-team-pick-copies-token $LPT-mutant-b-switch-all-every-chat"
+$LPT-mutant-b-move-legacy $LPT-mutant-b-pick-rewrites-legacy $LPT-mutant-b-legacy-fallback-any-key
+$LPT-mutant-b-unreadable-ended $LPT-mutant-b-team-pick-copies-token $LPT-mutant-b-switch-all-every-chat
+$LPT-mutant-b-skip-account-check $LPT-mutant-b-trust-missing-account
+$LPT-mutant-b-mismatch-drops-record $LPT-mutant-b-send-record-team $LPT-mutant-b-pick-skips-learn
+$LPT-mutant-b-process-account-first $LPT-mutant-b-learn-from-record-token $LPT-mutant-b-adopt-on-no-answer
+$LPT-mutant-b-trust-process-check $LPT-mutant-b-mark-record-from-turn
+$LPT-mutant-b-keep-unbound-turn-token $LPT-mutant-b-keep-when-process-differs"
 if [ "${1:-}" = "--ci" ]; then
     case "${2:-}" in
-    pr) configs="$LPT-design-b-legacy $LPT-design-b-limit $LPT-current-stuck $LPT-current-lost
+    pr) configs="$LPT-design-b-legacy $LPT-design-b-legacy-account $LPT-design-b-limit $LPT-current-stuck $LPT-current-lost
 $LPT-current-move $LPT-current-lines $LPT_STORE_MUTANTS" ;;
     main-1) configs="$LPT-design-b-legacy $LPT-current-stuck $LPT-current-lost $LPT-current-move
-$LPT-current-lines $LPT-current-hold $LPT-simulate-ideal $LPT-simulate-nonideal" ;;
-    main-2) configs="$LPT-design-a-legacy $LPT-design-b-limit" ;;
-    main-3) configs="$LPT-design-a $LPT-design-a-limit $LPT-design-b-chat $LPT_COMPARED $LPT_MUTANTS" ;;
+$LPT-current-lines $LPT-current-hold $LPT-simulate-ideal $LPT-simulate-nonideal $LPT-design-a-limit" ;;
+    main-2) configs="$LPT-design-a-legacy $LPT-design-b-limit $LPT-design-b-legacy-account" ;;
+    main-3) configs="$LPT-design-a $LPT-design-b-chat $LPT_COMPARED $LPT_REFUSAL $LPT_ACCOUNT_WITNESSES $LPT_MUTANTS" ;;
     *)
         echo "usage: ./check.sh --ci pr|main-1|main-2|main-3" >&2
         exit 2
@@ -266,6 +327,12 @@ LoginPerTeamMC LoginPerTeam-design-b-window -
 LoginPerTeamMC LoginPerTeam-design-b-chat-renew-chat -
 LoginPerTeamMC LoginPerTeam-design-b-limit -
 LoginPerTeamMC LoginPerTeam-design-b-legacy -
+LoginPerTeamMC LoginPerTeam-design-b-legacy-refusal -
+LoginPerTeamMC LoginPerTeam-design-b-legacy-account -
+LoginPerTeamMC LoginPerTeam-witness-b-account-pause NoAccountPause
+LoginPerTeamMC LoginPerTeam-witness-b-kept-team NoKeptTeamSend
+LoginPerTeamMC LoginPerTeam-witness-b-kept-turn-token NoKeptTurnToken
+LoginPerTeamMC LoginPerTeam-witness-b-turn-stop NoTurnStop
 LoginPerTeamMC LoginPerTeam-mutant-a-replace-store NoLostLogin
 LoginPerTeamMC LoginPerTeam-mutant-a-key-lock NoLostLogin
 LoginPerTeamMC LoginPerTeam-mutant-a-keyed-in-old-item NoLostLogin
@@ -273,6 +340,8 @@ LoginPerTeamMC LoginPerTeam-mutant-b-stale-index NoLostLogin
 LoginPerTeamMC LoginPerTeam-mutant-b-watch-one-key NoStuckChat
 LoginPerTeamMC LoginPerTeam-mutant-b-watch-one-key-live temporal
 LoginPerTeamMC LoginPerTeam-mutant-b-copy-legacy NoSpentRefresh
+LoginPerTeamMC LoginPerTeam-mutant-b-move-legacy OldLoginKept
+LoginPerTeamMC LoginPerTeam-mutant-b-pick-rewrites-legacy NoLostLogin
 LoginPerTeamMC LoginPerTeam-mutant-b-unreadable-ended NoFalseEnded
 LoginPerTeamMC LoginPerTeam-mutant-b-switch-all-every-chat NoSilentMove
 LoginPerTeamMC LoginPerTeam-mutant-b-team-pick-copies-token NoSpentRefresh
@@ -283,6 +352,18 @@ LoginPerTeamMC LoginPerTeam-mutant-b-renewal-moves-other-chat NoSilentMove
 LoginPerTeamMC LoginPerTeam-mutant-b-pick-moves-window NoSilentMove
 LoginPerTeamMC LoginPerTeam-mutant-b-ended-reaches-other-key EndedOnlyOwnKey
 LoginPerTeamMC LoginPerTeam-mutant-b-chat-renew-no-reread NoSpentRefresh
+LoginPerTeamMC LoginPerTeam-mutant-b-skip-account-check NoSilentAccountSwitch
+LoginPerTeamMC LoginPerTeam-mutant-b-trust-missing-account NoSilentAccountSwitch
+LoginPerTeamMC LoginPerTeam-mutant-b-mismatch-drops-record OldLoginKept
+LoginPerTeamMC LoginPerTeam-mutant-b-send-record-team NoSilentMove
+LoginPerTeamMC LoginPerTeam-mutant-b-pick-skips-learn NoSilentAccountSwitch
+LoginPerTeamMC LoginPerTeam-mutant-b-process-account-first NoSilentAccountSwitch
+LoginPerTeamMC LoginPerTeam-mutant-b-learn-from-record-token NoSilentAccountSwitch
+LoginPerTeamMC LoginPerTeam-mutant-b-adopt-on-no-answer NoSilentAccountSwitch
+LoginPerTeamMC LoginPerTeam-mutant-b-trust-process-check NoSilentAccountSwitch
+LoginPerTeamMC LoginPerTeam-mutant-b-mark-record-from-turn NoSilentAccountSwitch
+LoginPerTeamMC LoginPerTeam-mutant-b-keep-unbound-turn-token NoSilentAccountSwitch
+LoginPerTeamMC LoginPerTeam-mutant-b-keep-when-process-differs NoSilentAccountSwitch
 LoginPerTeamMC LoginPerTeam-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 LoginPerTeamMC LoginPerTeam-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 SubscriptionRefresh refresh -

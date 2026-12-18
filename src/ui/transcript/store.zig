@@ -2301,13 +2301,6 @@ test "entry prefix identity rejects retention and lifecycle reposition" {
     try std.testing.expect(!entryIdsPreservePrefix(&previous, &repositioned));
 }
 
-fn cloneEntries(
-    alloc: Allocator,
-    source: []const TranscriptEntry,
-) !std.ArrayList(TranscriptEntry) {
-    return cloneEntriesCompacting(alloc, source, null);
-}
-
 /// Entries `cloneEntriesCompacting` copied, in tests.
 pub threadlocal var entries_cloned_for_test: usize = 0;
 
@@ -2511,6 +2504,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
     };
     const lifecycle_id: ?types.ToolLifecycleId = if (source.lifecycle_id) |id| .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
@@ -2528,6 +2522,8 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
     errdefer if (command_session_id) |value| alloc.free(value);
     const cancelled_summary = if (source.cancelled_summary) |value| try alloc.dupe(u8, value) else null;
     errdefer if (cancelled_summary) |value| alloc.free(value);
+    const live_target = if (source.live_target) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (live_target) |value| alloc.free(value);
 
     return .{
         .entry_id = source.entry_id,
@@ -2557,6 +2553,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .presentation_group_id = source.presentation_group_id,
         .command_output_entry_id = source.command_output_entry_id,
         .subagent_report = source.subagent_report,
+        .from_monitor = source.from_monitor,
         .check_found_command_ended = source.check_found_command_ended,
         .resolved_path = resolved_path,
         .subagent_started = source.subagent_started,
@@ -2567,24 +2564,29 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .failure_reason = failure_reason,
         .command_session_id = command_session_id,
         .cancelled_summary = cancelled_summary,
+        .live_target = live_target,
         .stopped_question = source.stopped_question,
         .toolbox_entry = source.toolbox_entry,
         .invalid_field_count = source.invalid_field_count,
     };
 }
 
-test "a snapshot copy of a tool detail keeps its subagent report mark" {
+test "a snapshot copy of a tool detail keeps its subagent report mark and whether a monitor sent it" {
     const alloc = std.testing.allocator;
     for ([_]bool{ true, false }) |marked| {
-        var copy = try cloneToolDetailForSnapshot(alloc, .{
-            .entry_id = 3,
-            .tool_name = @constCast("subagent"),
-            .activity_kind = .subagent,
-            .arguments_json = @constCast("{}"),
-            .subagent_report = marked,
-        });
-        defer copy.deinit(alloc);
-        try std.testing.expectEqual(marked, copy.subagent_report);
+        for ([_]bool{ true, false }) |from_monitor| {
+            var copy = try cloneToolDetailForSnapshot(alloc, .{
+                .entry_id = 3,
+                .tool_name = @constCast("subagent"),
+                .activity_kind = .subagent,
+                .arguments_json = @constCast("{}"),
+                .subagent_report = marked,
+                .from_monitor = marked and from_monitor,
+            });
+            defer copy.deinit(alloc);
+            try std.testing.expectEqual(marked, copy.subagent_report);
+            try std.testing.expectEqual(marked and from_monitor, copy.from_monitor);
+        }
     }
 }
 
@@ -2744,6 +2746,7 @@ fn cloneCommandOutputBlocks(
     for (source) |block| {
         const lifecycle_id: ?types.ToolLifecycleId = if (block.lifecycle_id) |id| .{
             .turn_id = id.turn_id,
+            .step_id = id.step_id,
             .call_id = try alloc.dupe(u8, id.call_id),
         } else null;
         errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
@@ -4033,8 +4036,8 @@ fn checkRewritePublicationContinuation(command: bool, retire: bool) !void {
 }
 
 test "a rebase leaves a live group open when the reply that closes it was never painted" {
-    // #6838's deep review: the retained copy kept the source's shown-tail
-    // count, so it projected the reply it does not hold and closed the group.
+    // The retained copy does not keep the source's shown-tail count, so it
+    // never projects the reply it does not hold or closes the group.
     const alloc = std.testing.allocator;
     var runtime = try liveGroupRuntimeForRebase(alloc);
     defer runtime.deinit(alloc);
@@ -4148,9 +4151,8 @@ pub fn settleTranscriptPublication(self: anytype, alloc: Allocator, checkpoint: 
 }
 
 test "a turn's summary after a question's resolution line is a finalized publication entry" {
-    // #6215's deep review: the resolution line's replaceable state stayed on
-    // after the summary, so the summary counted as the replace's own line
-    // and was never a finalized publication entry.
+    // The resolution line's replaceable state ends before the summary, so the
+    // summary never counts as the replace's own line.
     const Runtime = @import("runtime.zig").TranscriptRuntime;
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
@@ -5051,8 +5053,8 @@ fn expectFailedCappedAppendKeepsState(before: []const u8, text: []const u8, cap:
 }
 
 test "appendCappedWithinCapacity that fails an allocation leaves the list and the replaceable line as they were" {
-    // #6343's deep review: both of its trimming branches changed the list
-    // and the replaceable line before the append that can fail.
+    // Both of its trimming branches change the list and the replaceable line
+    // only after the append that can fail.
     // The trim branch: the cut would take the first line, before the line's start.
     try expectFailedCappedAppendKeepsState("one\ntwo\n", "three\n", 12, 4);
     // The oversized branch: the text alone is over the cap, and its kept
@@ -5124,8 +5126,7 @@ fn appendRowInPlace(runtime: *FloorTestRuntime, owner: Allocator, alloc: Allocat
 }
 
 test "an in-place write that fails an allocation leaves the dirty floor as it was" {
-    // #6369's deep review: these writes noted their change before the steps
-    // that can fail, and their rollback did not take the note back.
+    // These writes note their change only after the steps that can fail.
     try expectFailedWriteKeepsFloor(updateFirstRow);
     try expectFailedWriteKeepsFloor(replaceFirstStatus);
     try expectFailedWriteKeepsFloor(appendRowInPlace);
@@ -5144,8 +5145,8 @@ fn initReplyWithNoSpareRoom(runtime: *FloorTestRuntime, alloc: Allocator) !*Assi
 }
 
 test "a streamed chunk that fails an allocation leaves the reply and the dirty floor as they were" {
-    // #6413's deep review: the chunk noted its reply as changed before the
-    // reservations that can fail.
+    // The chunk notes its reply as changed only after the reservations that
+    // can fail.
     const alloc = testing_allocator.no_resize;
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
@@ -5167,8 +5168,8 @@ test "a streamed chunk that fails an allocation leaves the reply and the dirty f
 }
 
 test "a frozen tail's text that fails an allocation leaves the reply, the dirty floor, and the byte count as they were" {
-    // #6413's deep review: the freeze counted the text and noted the reply
-    // as changed before the append that can fail.
+    // The freeze counts the text and notes the reply as changed only after
+    // the append that can fail.
     const alloc = testing_allocator.no_resize;
     var runtime = FloorTestRuntime{ .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
     defer runtime.deinit(alloc);
@@ -5187,8 +5188,8 @@ test "a frozen tail's text that fails an allocation leaves the reply, the dirty 
 }
 
 test "a frozen tail's text never joins a reply hidden from the inline transcript" {
-    // #6571's deep review: the freeze added the text to any trailing reply,
-    // also one a display clear hid, so the text never showed.
+    // The freeze never adds the text to a trailing reply that a display clear
+    // hid, where the text would never show.
     const alloc = std.testing.allocator;
     var runtime = FloorTestRuntime{ .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
     defer runtime.deinit(alloc);

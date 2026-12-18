@@ -25,14 +25,14 @@ const ExtraHeader = if (build_options.libfx) struct { name: []const u8, value: [
 const Allocator = std.mem.Allocator;
 
 /// fx's own bounds, for a connection whose settings name none.
-pub const default_connect_ms: u32 = 30_000;
-pub const default_first_response_ms: u32 = 120_000;
+const default_connect_ms: u32 = 30_000;
+const default_first_response_ms: u32 = 120_000;
 /// How long an error body or a model list may take to arrive.
 const short_reply_ms: u32 = 30_000;
 const max_error_bytes = 64 * 1024;
 const max_secret_bytes = 16 * 1024;
 /// The largest model list fx reads. A router lists thousands of models.
-pub const max_models_bytes = 4 * 1024 * 1024;
+const max_models_bytes = 4 * 1024 * 1024;
 
 /// Reads a successful streamed reply. `progress` is told about each event.
 /// `secrets` are the token and header values the request sent, borrowed for
@@ -413,7 +413,7 @@ pub const ModelsFailure = enum {
     }
 };
 
-pub const ModelsResult = union(enum) {
+const ModelsResult = union(enum) {
     /// Owned ids, in the server's order, without duplicates. Free with `freeIds`.
     ids: std.ArrayList([]u8),
     failure: ModelsFailure,
@@ -577,7 +577,7 @@ fn fetchModelsWithAuth(
 /// The ids in a model list body: `{"data":[{"id":...}]}`, as OpenAI-style
 /// servers send it, or a bare array of the same entries. An entry with no
 /// usable id is skipped; a body of another shape is malformed.
-pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsResult {
+fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsResult {
     // The list can quote the key the request sent, and the parse copies its
     // strings, so its blocks go back wiped.
     var wiping: secret.Wiping = .init(alloc);
@@ -656,7 +656,7 @@ fn testParseAllocations(alloc: Allocator) !void {
     }
 }
 
-test "FXC-4281: a model list that quotes a secret gives back wiped every block of its parse" {
+test "a model list that quotes a secret gives back wiped every block of its parse" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // Escaped, the secret is only in the copies the parse decodes.
     const body =

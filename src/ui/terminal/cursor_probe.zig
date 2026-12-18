@@ -5,7 +5,7 @@ pub const Position = struct {
     col: u16,
 };
 
-pub const ResponseParseError = error{
+const ResponseParseError = error{
     CursorPositionUnavailable,
 };
 
@@ -17,7 +17,7 @@ pub const Protocol = enum {
 // A resize probe emits adjacent reports at columns 1 and 2. A single
 // CPR-shaped input sequence is forwarded; only the matching pair is terminal
 // protocol traffic.
-pub const first_tag_column: u16 = 1;
+const first_tag_column: u16 = 1;
 pub const confirmation_tag_column: u16 = 2;
 const max_response_bytes = 16;
 const max_candidate_bytes = 64;

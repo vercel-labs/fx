@@ -51,7 +51,7 @@ pub fn decide(state: State, sender: Sender, now_ms: i64) Decision {
 
 /// The state after a monthly allowance 429 at `now_ms`. `reset_after_s` is
 /// set only for a Retry-After of 300 seconds or more (`gemini_errors.zig`).
-pub fn pausedAt(now_ms: i64, reset_after_s: ?u64) State {
+fn pausedAt(now_ms: i64, reset_after_s: ?u64) State {
     const seconds = reset_after_s orelse return .{ .paused = true };
     const wait_ms: i64 = std.math.cast(i64, seconds *| std.time.ms_per_s) orelse std.math.maxInt(i64);
     return .{ .paused = true, .reset_at_ms = now_ms +| wait_ms };

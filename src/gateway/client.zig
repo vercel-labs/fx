@@ -4,6 +4,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const experiment_build = @import("../core/config/experiment_build.zig");
 const secret = @import("../core/auth/secret.zig");
 const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
@@ -18,6 +19,7 @@ const io_mod = @import("../core/shared/io.zig");
 const select_watch = @import("../core/shared/select_watch.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const types = @import("../core/shared/types.zig");
+const error_codes = @import("error_codes.zig");
 const atomic_value = @import("../core/mcp/atomic_value.zig");
 const json_comparison = @import("../core/shared/json_comparison.zig");
 const sse = @import("sse.zig");
@@ -32,6 +34,7 @@ const open_job = @import("../core/shared/open_job.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
 const served_model = @import("../core/config/served_model.zig");
+const token_pass = @import("../core/gateway/token_pass.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
@@ -80,7 +83,7 @@ pub fn networkFailureCause(err: anyerror) ?agent_stream_provider.NetworkFailureC
 /// was sent and no generation exists. Distinct from
 /// connected-but-failed errors (reset mid-stream, closed connection), which
 /// carry delivery ambiguity and belong to the retry class.
-pub fn isConnectivityFailure(err: anyerror) bool {
+fn isConnectivityFailure(err: anyerror) bool {
     return err == error.UnknownHostName or
         err == error.NameServerFailure or
         err == error.NoAddressReturned or
@@ -288,8 +291,8 @@ const e2e_gateway_models_url_env = "FX_TEST_GATEWAY_MODELS_URL";
 const e2e_gateway_credits_url_env = "FX_TEST_GATEWAY_CREDITS_URL";
 const default_gateway_base_url = gateway_endpoint.public_origin;
 pub const vercel_ai_gateway_team_header = "x-vercel-ai-gateway-team";
-pub const vercel_gateway_extended_time_header = "x-vercel-gateway-extended-time";
-pub const vercel_gateway_extended_time_value = "true";
+const vercel_gateway_extended_time_header = "x-vercel-gateway-extended-time";
+const vercel_gateway_extended_time_value = "true";
 /// Identifies fx on every AI Gateway request; the zig std.http default
 /// (`zig/<version> (std.http)`) is never sent to the gateway.
 pub const user_agent = "fx/" ++ build_options.app_version;
@@ -1045,15 +1048,6 @@ pub fn gatewayBaseUrl() []const u8 {
             return gateway_endpoint.baseUrl() orelse default_gateway_base_url;
         },
     };
-}
-
-pub fn generationBaseUrl() []const u8 {
-    return std.mem.trimEnd(u8, gatewayBaseUrl(), "/");
-}
-
-pub fn isTrustedGenerationOrigin(origin: []const u8) bool {
-    return std.mem.eql(u8, origin, default_gateway_base_url) or
-        isLoopbackHttpUrl(origin);
 }
 
 /// Monotonic request-delivery evidence. It becomes possibly sent before the
@@ -2661,7 +2655,7 @@ fn streamGatewayCompletionCoreWithOptions(
             }
         }
         if (cancel_flag.load(.seq_cst)) {
-            keepStoppedReceipt(request.stopped_receipt, &completion);
+            if (comptime experiment_build.included) keepStoppedReceipt(request.stopped_receipt, &completion);
             deinitGatewayCompletion(alloc, &completion);
             return error.Cancelled;
         }
@@ -3262,7 +3256,7 @@ const GatewayCancelWatcher = struct {
 };
 
 /// A POST that `openBoundedPost` opens. Borrowed until its request ends.
-pub const PostTarget = struct {
+const PostTarget = struct {
     uri: std.Uri,
     authorization: ?[]const u8,
     extra_headers: []const std.http.Header = &.{},
@@ -3354,7 +3348,7 @@ fn bodyReadError(response: *const std.http.Client.Response) anyerror {
     return error.ReadFailed;
 }
 
-pub const OAuthFetchResult = struct {
+const OAuthFetchResult = struct {
     status: std.http.Status,
     dpop_nonce: ?[]u8 = null,
     date_header: ?[]u8 = null,
@@ -3426,7 +3420,7 @@ pub fn fetchOnOpenJobWithResponseHeaders(
 
 /// `std.http.Client.fetch` on a client the caller owns, without its panic on
 /// a body read that fails. Redirects are not followed, as in `fetchWholeBodyOnOpenJob`.
-pub fn fetchWithClient(client: *std.http.Client, options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
+fn fetchWithClient(client: *std.http.Client, options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
     const uri = try fetchUri(options);
     try tls_roots.prepareClient(client, uri);
@@ -5046,63 +5040,6 @@ fn providerFailureCause(root: std.json.Value) ?types.ProviderFailureCause {
     return null;
 }
 
-/// Error codes a resend can outlive: server errors, overload, and upstream
-/// timeouts. The gateway fixtures pair `provider_error` and
-/// `no_available_providers` with HTTP 503, and Anthropic documents
-/// `timeout_error` as a 504.
-const transient_provider_error_codes = [_][]const u8{
-    "server_error",
-    "internal_server_error",
-    "api_error",
-    "provider_error",
-    "provider_down",
-    "provider_unavailable",
-    "no_available_providers",
-    "service_unavailable",
-    "bad_gateway",
-    "overloaded",
-    "overloaded_error",
-    "timeout_error",
-    "gateway_timeout",
-    // The gateway's upstream stream ended before its last chunk: a resend
-    // gets a new upstream stream.
-    "gateway_stream_terminated",
-};
-
-const rate_limit_error_codes = [_][]const u8{
-    "rate_limit_exceeded",
-    "rate_limit_error",
-    "rate_limited",
-    "too_many_requests",
-};
-
-/// Error codes a resend cannot fix, because the request, its credentials, or
-/// the account is the problem: the codes this repository's gateway and
-/// provider fixtures carry, and the providers' standard authentication,
-/// permission, and not-found codes.
-const non_retryable_error_codes = [_][]const u8{
-    "invalid_request_error",
-    "invalid_prompt",
-    "context_length_exceeded",
-    "authentication_error",
-    "permission_error",
-    "model_not_found",
-    "api_key_required",
-    "credit_card_required",
-    // AI Gateway's out-of-credits code, which its 402 sends too
-    // (`gateway_error_format.zig`).
-    "insufficient_funds",
-    "RestrictedProvidersError",
-    "no_providers_available",
-};
-
-/// Error codes for a used-up quota or spend cap. Providers send them with
-/// HTTP 429, but waiting does not restore the quota, so they end the turn like
-/// any other code a resend cannot fix.
-const quota_error_codes = [_][]const u8{
-    "insufficient_quota",
-};
-
 /// `type` values that name a kind of error rather than the error: the generic
 /// wrapper a provider body nests its real error under, and the AI SDK's error
 /// class names. They count as no code.
@@ -5213,16 +5150,9 @@ fn statusCodeFieldIsAbsentOr(object: std.json.ObjectMap, status: i64) bool {
 
 fn recognizedCodeClass(code: []const u8) ?ErrorEventClass {
     if (std.mem.eql(u8, code, "gateway_stream_timeout")) return .stream_timeout;
-    for (transient_provider_error_codes) |transient| {
-        if (std.mem.eql(u8, code, transient)) return .transient;
-    }
-    for (rate_limit_error_codes) |rate_limit| {
-        if (std.mem.eql(u8, code, rate_limit)) return .rate_limited;
-    }
-    for (non_retryable_error_codes ++ quota_error_codes) |non_retryable| {
-        if (std.mem.eql(u8, code, non_retryable)) return .non_retryable;
-    }
-    return null;
+    const kind = error_codes.kindOf(code) orelse return null;
+    if (kind == .rate_limited) return .rate_limited;
+    return if (kind.resendable()) .transient else .non_retryable;
 }
 
 /// The failure kind of an HTTP error response: `kind`, the provider's reading
@@ -5247,10 +5177,7 @@ fn errorBodyNamesQuota(alloc: std.mem.Allocator, body: []const u8) bool {
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return false;
     defer parsed.deinit();
     const code = providerErrorEventCode(parsed.value) orelse return false;
-    for (quota_error_codes) |quota| {
-        if (std.mem.eql(u8, code, quota)) return true;
-    }
-    return false;
+    return error_codes.kindOf(code) == .quota_exhausted;
 }
 
 /// An HTTP status an event carries in place of a code: a 5xx
@@ -5767,6 +5694,34 @@ fn parseSseResolvedProvider(alloc: std.mem.Allocator, root: std.json.Value) ?[]c
     return alloc.dupe(u8, provider_value.string) catch null;
 }
 
+/// Whether finish routing says AI Gateway skipped Token Pass because the
+/// team's Token Pass is used up for now, so another provider served the
+/// request on AI Gateway credit. A request Token Pass served names it as the
+/// final provider. Display-only, like `parseSseResolvedProvider`: absent or
+/// malformed routing reads as false.
+fn parseSseTokenPassUsedUp(root: std.json.Value) bool {
+    if (root != .object) return false;
+    const provider_metadata = root.object.get("providerMetadata") orelse return false;
+    if (provider_metadata != .object) return false;
+    const gateway = provider_metadata.object.get("gateway") orelse return false;
+    if (gateway != .object) return false;
+    const routing = gateway.object.get("routing") orelse return false;
+    if (routing != .object) return false;
+    if (routing.object.get("finalProvider")) |final_provider| {
+        if (final_provider == .string and token_pass.isTokenPassProvider(final_provider.string)) return false;
+    }
+    const skipped = routing.object.get("skippedProviderAttempts") orelse return false;
+    if (skipped != .array) return false;
+    for (skipped.array.items) |attempt| {
+        if (attempt != .object) continue;
+        const provider = attempt.object.get("provider") orelse continue;
+        const reason = attempt.object.get("reason") orelse continue;
+        if (provider != .string or reason != .string) continue;
+        if (token_pass.skippedAsUsedUp(provider.string, reason.string)) return true;
+    }
+    return false;
+}
+
 fn parseSseRoutedModel(alloc: std.mem.Allocator, root: std.json.Value, requested_model: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
     const requested = requested_model orelse return null;
     if (!vercel_model_policy.namesAlias(requested)) return null;
@@ -6025,6 +5980,7 @@ fn consumeSseStreamTracedWithEarly(
     var finish_raw: types.ProviderFinishRaw = .{};
     var finish_usage: types.Usage = .{};
     var finish_service_tier: ?types.ProviderServiceTier = null;
+    var finish_token_pass_used_up = false;
     var finish_debit: gateway_charge.Debit = .absent;
     var generation_metadata_invalid = false;
     var provider_result_identity_failure: ?types.ProviderResultIdentityFailure = null;
@@ -6504,8 +6460,11 @@ fn consumeSseStreamTracedWithEarly(
             scope.finish_resolved_provider = parseSseResolvedProvider(alloc, root);
             scope.finish_routed_model = try parseSseRoutedModel(alloc, root, requested_model);
             finish_service_tier = parseSseServiceTier(root);
-            finish_debit = gateway_charge.read(root);
-            if (finish_debit == .malformed) debug_trace.logf("sse", "finish gateway_cost=malformed", .{});
+            finish_token_pass_used_up = parseSseTokenPassUsedUp(root);
+            if (comptime experiment_build.included) {
+                finish_debit = gateway_charge.read(root);
+                if (finish_debit == .malformed) debug_trace.logf("sse", "finish gateway_cost=malformed", .{});
+            }
             traceSseTermination(resolved_model_trace, "valid_finish", finish_reason_holder);
             break;
         }
@@ -6558,11 +6517,14 @@ fn consumeSseStreamTracedWithEarly(
     completion.routed_model = scope.finish_routed_model;
     scope.finish_routed_model = null;
     completion.service_tier = finish_service_tier;
+    completion.token_pass_used_up = finish_token_pass_used_up;
     completion.generation_metadata_invalid = generation_metadata_invalid;
     completion.finish_reason = finish_reason_holder;
     completion.finish_reason_raw = finish_raw;
     completion.usage = finish_usage;
-    completion.price = gateway_charge.price(finish_debit, completion.generation_id != null, generation_metadata_invalid);
+    if (comptime experiment_build.included) {
+        completion.price = gateway_charge.price(finish_debit, completion.generation_id != null, generation_metadata_invalid);
+    }
 
     debug_trace.logf(
         "stream",
@@ -6784,6 +6746,106 @@ test "consumeSseStream captures the resolved routing provider" {
     var second_completion = try consumeSseStream(alloc, &second_reader, undefined, Noop.chunk, null, &cancel_flag);
     defer deinitGatewayCompletion(alloc, &second_completion);
     try std.testing.expect(second_completion.resolved_provider == null);
+}
+
+test "a finish's routing says the Token Pass was used up only for a skipped token-pass attempt with the used-up reason" {
+    const alloc = std.testing.allocator;
+    const used_up_attempt = "{\"credentialType\":\"system\",\"provider\":\"token-pass\",\"reason\":\"token_pass_exhausted\"}";
+    const Case = struct { name: []const u8, metadata: []const u8, expected: bool };
+    const cases = [_]Case{
+        .{ .name = "skipped used-up pass", .expected = true, .metadata = "{\"gateway\":{\"routing\":{\"originalModelId\":\"deepseek/deepseek-v4.1-flash\",\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[" ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "after another skipped attempt", .expected = true, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[{\"provider\":\"baseten\",\"reason\":\"rate_limited\"}," ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "no final provider named", .expected = true, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[" ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "served by the pass", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"token-pass\"}}}" },
+        .{ .name = "final provider token-pass despite the skip", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"Token-Pass\",\"skippedProviderAttempts\":[" ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "no skipped attempts", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\"}}}" },
+        .{ .name = "empty skipped attempts", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[]}}}" },
+        .{ .name = "token-pass skipped for another reason", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[{\"provider\":\"token-pass\",\"reason\":\"model_not_featured\"}]}}}" },
+        .{ .name = "another provider skipped as used up", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[{\"provider\":\"baseten\",\"reason\":\"token_pass_exhausted\"}]}}}" },
+        .{ .name = "no routing", .expected = false, .metadata = "{\"gateway\":{\"generationId\":\"gen_01ARZ3NDEKTSV4RRFFQ69G5FAV\"}}" },
+        .{ .name = "routing is not an object", .expected = false, .metadata = "{\"gateway\":{\"routing\":[" ++ used_up_attempt ++ "]}}" },
+        .{ .name = "skipped attempts is an object", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":" ++ used_up_attempt ++ "}}}" },
+        .{ .name = "skipped attempts is a string", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":\"token_pass_exhausted\"}}}" },
+        .{ .name = "an attempt that is not an object", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[\"token-pass\",null,7]}}}" },
+        .{ .name = "a provider that is not a string", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[{\"provider\":[\"token-pass\"],\"reason\":\"token_pass_exhausted\"}]}}}" },
+        .{ .name = "a reason that is not a string", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[{\"provider\":\"token-pass\",\"reason\":1}]}}}" },
+        .{ .name = "an attempt with no reason", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[{\"provider\":\"token-pass\"}]}}}" },
+        .{ .name = "a final provider that is not a string", .expected = true, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":7,\"skippedProviderAttempts\":[" ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "gateway is not an object", .expected = false, .metadata = "{\"gateway\":\"token_pass_exhausted\"}" },
+        .{ .name = "metadata is not an object", .expected = false, .metadata = "null" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        const finish = try alloc.print("{{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"stop\"}},\"providerMetadata\":{s}}}", .{case.metadata});
+        defer alloc.free(finish);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, finish, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.expected, parseSseTokenPassUsedUp(parsed.value));
+    }
+    // A finish with no provider metadata at all, or not an object.
+    var bare = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"finish\"}", .{});
+    defer bare.deinit();
+    try std.testing.expect(!parseSseTokenPassUsedUp(bare.value));
+    var scalar = try std.json.parseFromSlice(std.json.Value, alloc, "\"finish\"", .{});
+    defer scalar.deinit();
+    try std.testing.expect(!parseSseTokenPassUsedUp(scalar.value));
+}
+
+test "a finish's routing reads oversized attempts as not the used-up pass, and finds the used-up one behind many others" {
+    const alloc = std.testing.allocator;
+    const long_word: [64 * 1024]u8 = @splat('x');
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(alloc);
+    try many.appendSlice(alloc, "{\"providerMetadata\":{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[");
+    for (0..10_000) |_| try many.appendSlice(alloc, "{\"provider\":\"baseten\",\"reason\":\"rate_limited\"},");
+    // Oversized texts: the provider and reason must match exactly.
+    try many.print(alloc, "{{\"provider\":\"token-pass{s}\",\"reason\":\"token_pass_exhausted\"}},", .{&long_word});
+    try many.print(alloc, "{{\"provider\":\"token-pass\",\"reason\":\"token_pass_exhausted{s}\"}}", .{&long_word});
+    const without_end = many.items.len;
+    try many.appendSlice(alloc, "]}}}}");
+    var without = try std.json.parseFromSlice(std.json.Value, alloc, many.items, .{});
+    defer without.deinit();
+    try std.testing.expect(!parseSseTokenPassUsedUp(without.value));
+
+    many.shrinkRetainingCapacity(without_end);
+    try many.appendSlice(alloc, ",{\"provider\":\"token-pass\",\"reason\":\"token_pass_exhausted\"}]}}}}");
+    var with = try std.json.parseFromSlice(std.json.Value, alloc, many.items, .{});
+    defer with.deinit();
+    try std.testing.expect(parseSseTokenPassUsedUp(with.value));
+}
+
+test "consumeSseStream marks a reply AI Gateway credit paid for because the Token Pass is used up" {
+    const alloc = std.testing.allocator;
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const Case = struct { routing: []const u8, expected: bool };
+    const cases = [_]Case{
+        .{ .routing = "{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[{\"credentialType\":\"system\",\"provider\":\"token-pass\",\"reason\":\"token_pass_exhausted\"}]}", .expected = true },
+        .{ .routing = "{\"finalProvider\":\"token-pass\"}", .expected = false },
+        .{ .routing = "{\"finalProvider\":\"deepseek\"}", .expected = false },
+    };
+    for (cases) |case| {
+        const payload = try alloc.print(
+            "data: {{\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"hi\"}}\n\n" ++
+                "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"stop\"}},\"providerMetadata\":{{\"gateway\":{{\"routing\":{s}}}}}}}\n\n",
+            .{case.routing},
+        );
+        defer alloc.free(payload);
+        var reader = std.Io.Reader.fixed(payload);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqual(case.expected, completion.token_pass_used_up);
+        try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
+    }
+
+    // A stream that ends without a finish says nothing about Token Pass.
+    var reader = std.Io.Reader.fixed("data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"hi\"}\n\n");
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+    defer deinitGatewayCompletion(alloc, &completion);
+    try std.testing.expect(!completion.token_pass_used_up);
 }
 
 test "a reply to an alias keeps the model the gateway routed it to, and every other reply keeps none" {
@@ -7506,6 +7568,10 @@ test "errorEventClass retries only server errors, overload, and upstream timeout
         .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"RestrictedProvidersError\",\"message\":\"restricted\"}}", .class = .non_retryable },
         .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"something_new\",\"message\":\"unknown\"}}", .class = .non_retryable },
         .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"gateway_stream_timeout\",\"message\":\"too long\"}}", .class = .stream_timeout },
+        // Codes other providers send for the same failures read the same way.
+        .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"resource_exhausted\",\"message\":\"slow down\"}}", .class = .rate_limited },
+        .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"unavailable\",\"message\":\"down\"}}", .class = .transient },
+        .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"internal\",\"message\":\"oops\"}}", .class = .transient },
         // No code: `statusCode` on the event, its error, or `error.param`
         // classifies the event.
         .{ .event = "{\"type\":\"error\",\"error\":{\"message\":\"upstream down\",\"statusCode\":503}}", .class = .transient },
@@ -13704,7 +13770,7 @@ test "credits GET returns a whole 200 body" {
     try std.testing.expectEqualStrings("{\"data\":[]}", fetched.body);
 }
 
-test "FXC-4281: credits GET reads an answer at its size cap, refuses one past it, and wipes both" {
+test "credits GET reads an answer at its size cap, refuses one past it, and wipes both" {
     const alloc = std.testing.allocator;
     const note = "{\"note\":\"SECRET_MARK\"}";
     inline for (.{ credits_response_max_bytes, credits_response_max_bytes + 1 }) |body_len| {

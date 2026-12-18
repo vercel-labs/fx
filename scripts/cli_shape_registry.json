@@ -140,6 +140,10 @@
       "job": "diagnostics",
       "stability": "stable"
     },
+    "FX_RELAUNCH_PROGRAM_STATUS": {
+      "job": "internal",
+      "stability": "internal"
+    },
     "FX_REVIEW_MODEL": {
       "job": "setting-override",
       "stability": "stable",

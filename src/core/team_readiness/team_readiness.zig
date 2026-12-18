@@ -209,7 +209,7 @@ pub fn pickPlan(state: State) PickPlan {
 
 /// What fx does when a sign-in of a new fx login finishes: a team sign-in
 /// (`afterTeamSignIn`) or `fx login vercel` (`afterSignIn`).
-pub const SignInPlan = enum {
+const SignInPlan = enum {
     /// Save the new login and select the team.
     select,
     /// Save the new login and select the team, with the warning that AI

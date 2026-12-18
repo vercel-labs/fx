@@ -26,6 +26,7 @@ const prompt_policy = @import("../config/prompt_policy.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const vt_emulator = @import("../terminal/engine.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const program_status = @import("../../ui/terminal/program_status.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const context_contract = @import("../workspace/context_contract.zig");
@@ -95,7 +96,7 @@ pub const RunOutcome = union(enum) {
     exit: u8,
 };
 
-pub const BeforeInteractiveResult = union(enum) {
+const BeforeInteractiveResult = union(enum) {
     interactive: cli_surface.InteractiveLaunch,
     returned,
     exit: u8,
@@ -453,10 +454,7 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
             if (folder_relaunch == null) app.clearProgramResume();
         }
     }
-    var upgrade_env = if (relaunch_request != null and @hasDecl(App, "putProgramResumeToken"))
-        relaunchEnvironWithResumeToken(App, alloc)
-    else
-        null;
+    var upgrade_env = if (relaunch_request != null) upgradeRelaunchEnviron(App, app, alloc) else null;
     defer if (upgrade_env) |*env| env.deinit();
     const upgrade: ?Upgrade = if (relaunch_request) |*request| .{
         .request = request,
@@ -468,6 +466,9 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         app.deinit();
         break :blk .{};
     } else app.shutdownForProcessExit(upgrade);
+    // The next fx takes over the status record an update restart kept only once the exec below starts it, so every
+    // return from here quits. The terminal is given back by now, so a failed write leaves no one to tell.
+    defer if (app_lifecycle.takeKeptStatusRecord()) deps.write_stdout(deps.stdout_ctx, program_status.clear_sequence) catch {};
     // The exit's last words appear once: a close signal from here on ends fx
     // at once, and its handler writes them when this did not take them first
     // (`app_lifecycle.claimExitLines`).
@@ -836,6 +837,26 @@ fn relaunchEnvironWithResumeToken(comptime App: type, alloc: Allocator) ?std.pro
         return null;
     }
     return environ;
+}
+
+/// The environment of the update restart: the process environment with what the next fx takes over, the terminal's
+/// resume token and the status record this exit leaves in the terminal. Null when there is nothing to hand over, or
+/// when the copy fails, so the restart then starts with the process environment alone.
+fn upgradeRelaunchEnviron(comptime App: type, app: *const App, alloc: Allocator) ?std.process.Environ.Map {
+    const held: ?program_status.Held = if (comptime @hasDecl(App, "programStatusForRelaunch")) app.programStatusForRelaunch() else null;
+    const with_token: ?std.process.Environ.Map = if (comptime @hasDecl(App, "putProgramResumeToken")) relaunchEnvironWithResumeToken(App, alloc) else null;
+    const record = held orelse return with_token;
+    var environ = with_token orelse (io_mod.cloneEnvironMap(alloc) catch |err| {
+        traceRelaunchStatusDropped(err);
+        return null;
+    });
+    program_status.putRelaunchRecord(&environ, record) catch |err| traceRelaunchStatusDropped(err);
+    return environ;
+}
+
+/// The next fx then writes its first status report again, as a new start does.
+fn traceRelaunchStatusDropped(err: anyerror) void {
+    debug_trace.logf("upgrade", "event=relaunch_status_dropped err={s}", .{@errorName(err)});
 }
 
 fn traceResumeTokenDropped(err: anyerror) void {
@@ -1253,6 +1274,10 @@ const TestCapture = struct {
     replace_token_buf: [128]u8 = undefined,
     /// Null when the replace options carried no OSC7577_TOKEN.
     replace_token_len: ?usize = null,
+    /// The status record `TestApp` holds for the next fx of an update restart.
+    relaunch_status: ?program_status.Held = null,
+    /// The status record the replace options handed over; null for none.
+    replace_status: ?program_status.Held = null,
     fail_unexpected_format: bool = false,
 
     fn init(run_result: cli_surface.RunResult) TestCapture {
@@ -1358,6 +1383,7 @@ fn replaceProcessForTest(
             @memcpy(capture.replace_token_buf[0..value.len], value);
             capture.replace_token_len = value.len;
         }
+        if (environ.get(program_status.relaunch_env_name)) |value| capture.replace_status = std.meta.stringToEnum(program_status.Held, value);
     }
     return capture.replace_error;
 }
@@ -1430,6 +1456,10 @@ const TestApp = struct {
 
     pub fn hasProgramResumeToken() bool {
         return active_capture.?.resume_token_kept;
+    }
+
+    pub fn programStatusForRelaunch(_: *const TestApp) ?program_status.Held {
+        return active_capture.?.relaunch_status;
     }
 
     pub fn takeControlHandoff(_: *TestApp) app_control_runtime.HandoffResult {
@@ -2000,6 +2030,43 @@ test "app entry relaunch keeps the process environment without a program resume 
 
     try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
     try std.testing.expect(!capture.replace_has_environ);
+}
+
+test "app entry upgrade relaunch hands the status record to the next fx, with or without a program resume token" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |token_kept| {
+        var capture = TestCapture.init(.{ .interactive = .{} });
+        defer capture.deinit();
+        capture.resume_handoff_id = "session-123";
+        capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+        capture.resume_token_kept = token_kept;
+        capture.relaunch_status = .done;
+
+        _ = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+        try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
+        try std.testing.expect(capture.replace_has_environ);
+        try std.testing.expectEqual(@as(?program_status.Held, .done), capture.replace_status);
+        try std.testing.expectEqual(token_kept, capture.replaceToken() != null);
+    }
+}
+
+test "an update restart that starts no next fx clears the status record it kept" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(.{ .interactive = .{} });
+    defer capture.deinit();
+    capture.resume_handoff_id = "session-123";
+    capture.upgrade_relaunch_path = "/tmp/fx-upgraded";
+    // The exit gave the terminal back with the record kept, as the real app's does for an update restart.
+    app_lifecycle.keepStatusRecordForTest();
+
+    const outcome = try runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps());
+
+    // The test's exec fails, so fx quits.
+    try std.testing.expectEqual(@as(u8, 1), outcome.exit);
+    try std.testing.expectEqual(@as(usize, 1), capture.replace_calls);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, capture.stdout.written(), program_status.clear_sequence));
+    try std.testing.expect(!app_lifecycle.takeKeptStatusRecord());
 }
 
 test "app entry clears the program resume record on a normal interactive exit" {

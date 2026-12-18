@@ -6,6 +6,7 @@ scripts.tests.test_check_architecture_lane
 scripts.tests.test_check_architecture_ratchet
 scripts.tests.test_check_boundaries
 scripts.tests.test_check_cli_shape
+scripts.tests.test_check_declaration_use
 scripts.tests.test_check_provider_versions
 scripts.tests.test_check_static_tls
 scripts.tests.test_check_test_sleeps
@@ -32,6 +33,9 @@ scripts.tests.test_pgso_concurrency
 scripts.tests.test_process_state
 scripts.tests.test_publish_libfx
 scripts.tests.test_release_dry_run
+scripts.tests.test_release_handoff
+scripts.tests.test_release_inbox
+scripts.tests.test_release_production_inbox
 scripts.tests.test_sdk_model_check
 scripts.tests.test_sdk_package_sizes
 scripts.tests.test_shell_paths

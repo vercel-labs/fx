@@ -1070,7 +1070,7 @@ describe("Google provider (Gemini API key)", () => {
     try {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Start the payer.");
-      await session.waitForText("Daily limit reached for gemini-4-hydrogen", TIMEOUT);
+      await session.waitForText("Usage limit reached for gemini-4-hydrogen", TIMEOUT);
       // Main's first request after the wait reads every note it got for it.
       await session.waitForPane(() => mainBodies.some((body) => body.includes(tail)), TIMEOUT);
       const told = mainBodies.find((body) => body.includes(tail))!;
@@ -1273,7 +1273,7 @@ describe("Google provider (Gemini API key)", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT);
 
-  test.skipIf(!tmuxAvailable())("TUI a model chosen while a ConfigChange hook checks it drops the older waiting /model <name> at once", async () => {
+  test.skipIf(!tmuxAvailable())("[dev-experiment:hooks] TUI a model chosen while a ConfigChange hook checks it drops the older waiting /model <name> at once", async () => {
     let releaseList!: () => void;
     const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
     const f = createGeminiFixture(() => textTurnResponse("UNUSED"), { holdModelList: listHeld });

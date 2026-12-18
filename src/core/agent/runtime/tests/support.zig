@@ -7,6 +7,7 @@ const command_admission = @import("../../../permissions/command_admission.zig");
 const shell_snapshot = @import("../../../terminal/shell_snapshot.zig");
 const permission_auto_classifier = @import("../../../permissions/auto_classifier.zig");
 const types = @import("../../../shared/types.zig");
+const credentials = @import("../../../auth/credentials.zig");
 const session_usage = @import("../../../session_usage/session_usage.zig");
 const cache_warmer = @import("../cache_warmer.zig");
 const permissions = @import("../../../permissions/permissions.zig");
@@ -230,6 +231,8 @@ pub const FakeCompletion = struct {
     generation_id: ?[]const u8 = null,
     /// The model the reply names, when it names one (`config/served_model.zig`).
     served_model: ?[]const u8 = null,
+    /// AI Gateway credit paid for the reply because the Token Pass is used up.
+    token_pass_used_up: bool = false,
     delivery_ambiguous: bool = false,
     cancel_before_output: bool = false,
     cancel_after_chunks: bool = false,
@@ -264,7 +267,7 @@ pub fn expectReplyablePromptTail(alloc: Allocator, payload: []const u8, allow_co
 /// Admits `text` into `worker` the way the terminal admits a prompt typed
 /// while a turn runs; `image` attaches a screenshot, so the prompt cannot
 /// join the turn. The worker owns the prompt once it takes it.
-pub fn admitTypedPrompt(alloc: Allocator, worker: *worker_runtime.WorkerRuntime, text: []const u8, image: bool) !void {
+fn admitTypedPrompt(alloc: Allocator, worker: *worker_runtime.WorkerRuntime, text: []const u8, image: bool) !void {
     const prompt_text = try alloc.dupe(u8, text);
     errdefer alloc.free(prompt_text);
     const model = try alloc.dupe(u8, "provider/model");
@@ -537,6 +540,7 @@ pub const FakeGateway = struct {
                 .usage = completion.usage,
                 .generation_id = completion.generation_id,
                 .served_model = completion.served_model,
+                .token_pass_used_up = completion.token_pass_used_up,
             },
         } };
     }
@@ -579,7 +583,7 @@ pub const ExecuteDelegate = struct {
     set_agent_stream_provider: ?*const fn (*anyopaque, agent_stream_provider.Provider) void = null,
 };
 
-pub const PermissionRequestOverride = struct {
+const PermissionRequestOverride = struct {
     context: *anyopaque,
     request_fn: *const fn (
         *anyopaque,
@@ -753,6 +757,7 @@ pub const FakeAgentRuntimeDeps = struct {
     finalized_turn_id: u64 = 0,
     finalized_outcome: ?types.TurnPresentationOutcome = null,
     finalized_disposition: ?types.ProviderCompletionDisposition = null,
+    finalized_failure: ?types.ModelFailureDiagnostic = null,
     finalization_error: ?anyerror = null,
     /// When set, the host stops steering-detached commands, and this is
     /// its answer to whether an interrupted turn was cancelled by the user.
@@ -799,6 +804,27 @@ pub const FakeAgentRuntimeDeps = struct {
     /// view's picker does (`session_commands.zig` continueWaitingRequest).
     pick_on_need_user: ?*std.atomic.Value(bool) = null,
     pick_on_need_user_text: ?[]const u8 = null,
+    /// Sequence of replacement models picked for root missing-model waits.
+    missing_model_picks: []const []const u8 = &.{},
+    missing_model_pick_index: usize = 0,
+    missing_model_wait_gen: u64 = 0,
+    missing_model_wait_active_gen: u64 = 0,
+    missing_model_wait_sets: usize = 0,
+    missing_model_selected: ?[]const u8 = null,
+    missing_model_selected_gen: u64 = 0,
+    missing_model_force_stale_gen: bool = false,
+    /// The effort and speed each missing-model pick carries; null keeps the
+    /// request's own.
+    missing_model_settings: ?runtime_deps.PickedSettings = null,
+    /// Picks the next of `missing_model_picks` for the open missing-model
+    /// wait as soon as its error notice shows, as a person who picks at once
+    /// does, and sets the flag: before fx reports the failure to the
+    /// recovery module. Needs `enable_interactive_notices`.
+    pick_at_error_notice: ?*std.atomic.Value(bool) = null,
+    /// Presses Esc (sets the flag) when a wait for the user shows while a
+    /// pick claimed for it has no answer left in `pick_at_error_notice`'s
+    /// flag: nothing could end that wait but Esc.
+    cancel_on_stranded_pick: ?*std.atomic.Value(bool) = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
     /// With `cancel_on_need_user`: only a wait whose status names this many
@@ -852,6 +878,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// The window closes while the out-of-credits picker is up: every
     /// request in flight is closed, as SIGHUP does, before the answer.
     close_window_at_out_of_credits: bool = false,
+    /// Set as the out-of-credits card answers, as a message the person sends
+    /// right then does.
+    cancel_at_out_of_credits: ?*std.atomic.Value(bool) = null,
     /// The Gateway model a subagent's waiting request continues on, as the
     /// view's picker chose it; taken once. Null: the request keeps its model.
     continue_model: ?[]const u8 = null,
@@ -876,6 +905,11 @@ pub const FakeAgentRuntimeDeps = struct {
     /// null, the refresh keeps the request's team.
     credential_refresh_teams: []const ?[]const u8 = &.{},
     credential_refresh_index: usize = 0,
+    /// What `same_fx_login_account` answers; null leaves the hook unset.
+    same_fx_login_account_result: ?anyerror!credentials.TurnAccountProof = null,
+    /// The turn and new tokens `same_fx_login_account` was asked about, as
+    /// "turn>new".
+    compared_turn_tokens: std.ArrayList([]u8) = .empty,
     credential_refresh_sources: std.ArrayList(types.CredentialSource) = .empty,
     credential_refresh_modes: std.ArrayList(runtime_deps.CredentialRefreshMode) = .empty,
     /// The rejected token each refresh carried, in the order of the modes.
@@ -984,6 +1018,13 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Records each prompt the runtime hands back to the composer.
     capture_restored_prompts: bool = false,
     restored_prompts: std.ArrayList([]u8) = .empty,
+    /// The host fails each give-back, so the turn keeps its prompt.
+    give_back_fails: bool = false,
+    /// The input the last give-back said the turn took its prompt from.
+    given_back_input_id: ?u64 = null,
+    /// Each copy of a prompt the runtime puts in the composer while its
+    /// turn keeps the prompt, captured with `capture_restored_prompts`.
+    copied_prompts: std.ArrayList([]u8) = .empty,
     cancel_on_recovery_reservation: ?*std.atomic.Value(bool) = null,
     cancel_on_settled_checkpoint: ?*std.atomic.Value(bool) = null,
     route_recovery_status_error_attempt: ?usize = null,
@@ -1124,6 +1165,7 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.session_notices);
         freeStringList(self.alloc, &self.session_notice_topics);
         freeStringList(self.alloc, &self.restored_prompts);
+        freeStringList(self.alloc, &self.copied_prompts);
         for (self.interactive_notices.items) |notice| types.freeSemanticNotice(self.alloc, notice);
         self.interactive_notices.deinit(self.alloc);
         self.settled_launch_efforts.deinit(self.alloc);
@@ -1187,6 +1229,8 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.capability_queries);
         self.credential_refresh_sources.deinit(self.alloc);
         self.credential_refresh_modes.deinit(self.alloc);
+        for (self.compared_turn_tokens.items) |pair| self.alloc.free(pair);
+        self.compared_turn_tokens.deinit(self.alloc);
         for (self.credential_refresh_rejected.items) |token| if (token) |value| self.alloc.free(value);
         self.credential_refresh_rejected.deinit(self.alloc);
         if (self.last_credential_refresh_expected_account) |value| self.alloc.free(value);
@@ -1234,7 +1278,8 @@ pub const FakeAgentRuntimeDeps = struct {
                 .set = setRecoveryCheckpoint,
                 .clear = clearRecoveryCheckpoint,
             } else null,
-            .restore_failed_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreFailedPrompt else null,
+            .give_back_prompt = if (self.capture_restored_prompts or self.record_restored_prompt or self.give_back_fails) giveBackPrompt else null,
+            .copy_prompt_back = if (self.capture_restored_prompts or self.record_restored_prompt or self.give_back_fails) copyPromptBack else null,
             .confirm_session_writer = confirmSessionWriter,
             .propagate_grant = @This().propagateGrant,
             .push_event = pushEvent,
@@ -1251,8 +1296,12 @@ pub const FakeAgentRuntimeDeps = struct {
             .push_command_output_complete = commandOutputComplete,
             .push_http_error = httpError,
             .refresh_gateway_credential = refreshGatewayCredential,
+            .same_fx_login_account = if (self.same_fx_login_account_result != null) sameFxLoginAccount else null,
             .ask_out_of_credits = askOutOfCredits,
             .continue_selection = if (self.continue_model != null) continueSelection else null,
+            .set_missing_model_wait = setMissingModelWait,
+            .clear_missing_model_wait = clearMissingModelWait,
+            .take_missing_model_selection = takeMissingModelSelection,
             .ask_daily_limit = askDailyLimit,
             .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
             .append_turn_piece = if (self.enable_session_log) appendSessionLogPiece else null,
@@ -1311,13 +1360,24 @@ pub const FakeAgentRuntimeDeps = struct {
         self.recovery_checkpoint_clears += 1;
     }
 
-    fn restoreFailedPrompt(raw: *anyopaque, prompt: []const u8) !void {
+    fn giveBackPrompt(raw: *anyopaque, prompt: []const u8, taken: ?u64) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        if (self.record_restored_prompt) try self.record("restore_failed_prompt:{s}", .{prompt});
+        if (self.give_back_fails) return error.TestGiveBackFailed;
+        if (self.record_restored_prompt) try self.record("give_back_prompt:{s}", .{prompt});
+        self.given_back_input_id = taken;
         if (!self.capture_restored_prompts) return;
         const owned = try self.alloc.dupe(u8, prompt);
         errdefer self.alloc.free(owned);
         try self.restored_prompts.append(self.alloc, owned);
+    }
+
+    fn copyPromptBack(raw: *anyopaque, prompt: []const u8, copy: worker_runtime.PromptCopy, _: ?u64) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.record_restored_prompt) try self.record("copy_prompt_back:{s}:{s}", .{ @tagName(copy), prompt });
+        if (!self.capture_restored_prompts) return;
+        const owned = try self.alloc.dupe(u8, prompt);
+        errdefer self.alloc.free(owned);
+        try self.copied_prompts.append(self.alloc, owned);
     }
 
     fn setRecoveryCheckpoint(
@@ -1440,6 +1500,12 @@ pub const FakeAgentRuntimeDeps = struct {
             .gateway_team = team_copy,
             .gateway_team_label = if (team) |value| try alloc.dupe(u8, value) else null,
         };
+    }
+
+    fn sameFxLoginAccount(raw: *anyopaque, _: Allocator, turn_token: []const u8, new_token: []const u8) !credentials.TurnAccountProof {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        try self.compared_turn_tokens.append(self.alloc, try self.alloc.print("{s}>{s}", .{ turn_token, new_token }));
+        return self.same_fx_login_account_result.?;
     }
 
     fn takeSteeringBoundary(
@@ -1637,10 +1703,36 @@ pub const FakeAgentRuntimeDeps = struct {
         return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
     }
 
+    fn setMissingModelWait(raw: *anyopaque, _: runtime_deps.MissingModelWaitInput) u64 {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.missing_model_wait_gen += 1;
+        self.missing_model_wait_active_gen = self.missing_model_wait_gen;
+        self.missing_model_wait_sets += 1;
+        return self.missing_model_wait_gen;
+    }
+
+    fn clearMissingModelWait(raw: *anyopaque, generation: u64) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (generation == 0 or self.missing_model_wait_active_gen == generation) {
+            self.missing_model_wait_active_gen = 0;
+        }
+    }
+
+    fn takeMissingModelSelection(raw: *anyopaque, alloc: Allocator, expected_generation: u64) !?runtime_deps.CurrentSelection {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const model = self.missing_model_selected orelse return null;
+        const gen = self.missing_model_selected_gen;
+        self.missing_model_selected = null;
+        self.missing_model_selected_gen = 0;
+        if (gen != expected_generation) return null;
+        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model), .settings = self.missing_model_settings };
+    }
+
     fn askOutOfCredits(raw: *anyopaque) !runtime_deps.OutOfCreditsChoice {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.out_of_credits_count += 1;
         if (self.close_window_at_out_of_credits) _ = runtime_request_recovery.RequestRecovery.closeActive();
+        if (self.cancel_at_out_of_credits) |flag| flag.store(true, .seq_cst);
         if (self.out_of_credits_index < self.out_of_credits_choices.len) {
             const choice = self.out_of_credits_choices[self.out_of_credits_index];
             self.out_of_credits_index += 1;
@@ -1661,12 +1753,13 @@ pub const FakeAgentRuntimeDeps = struct {
         return .cancel;
     }
 
-    fn finalizeTurn(raw: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
+    fn finalizeTurn(raw: *anyopaque, finished: types.TurnFinished) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.finalization_count += 1;
-        self.finalized_turn_id = turn_id;
-        self.finalized_outcome = outcome;
-        self.finalized_disposition = disposition;
+        self.finalized_turn_id = finished.turn_id;
+        self.finalized_outcome = finished.outcome;
+        self.finalized_disposition = finished.disposition;
+        self.finalized_failure = finished.failure;
         try self.record("event:turn_finished", .{});
         if (self.finalization_error) |err| return err;
     }
@@ -2537,6 +2630,7 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.session_notice_topics.append(self.alloc, try self.alloc.dupe(u8, topic));
         try self.session_notices.append(self.alloc, try self.alloc.dupe(u8, text));
+        try self.record("session_notice:{s}:{s}", .{ topic, text });
     }
 
     fn interactiveNotice(raw: *anyopaque, notice: types.SemanticNotice) !void {
@@ -2545,6 +2639,14 @@ pub const FakeAgentRuntimeDeps = struct {
         errdefer types.freeSemanticNotice(self.alloc, owned);
         try self.record("interactive_notice:{s}:{s}", .{ notice.topic, notice.body });
         try self.interactive_notices.append(self.alloc, owned);
+        if (self.pick_at_error_notice) |flag| {
+            if (self.missing_model_wait_active_gen != 0 and self.missing_model_pick_index < self.missing_model_picks.len) {
+                self.missing_model_selected = self.missing_model_picks[self.missing_model_pick_index];
+                self.missing_model_selected_gen = self.missing_model_wait_active_gen;
+                self.missing_model_pick_index += 1;
+                flag.store(true, .seq_cst);
+            }
+        }
     }
 
     fn contextNotice(raw: *anyopaque, text: []const u8) !void {
@@ -2578,7 +2680,20 @@ pub const FakeAgentRuntimeDeps = struct {
                 }
             }.holds;
             if (self.continue_on_need_user) |flag| if (says(status, self.continue_on_need_user_text)) flag.store(true, .seq_cst);
-            if (self.pick_on_need_user) |flag| if (says(status, self.pick_on_need_user_text)) flag.store(true, .seq_cst);
+            if (self.cancel_on_stranded_pick) |cancel| if (self.pick_at_error_notice) |pick| {
+                if (self.missing_model_selected != null and !pick.load(.seq_cst)) cancel.store(true, .seq_cst);
+            };
+            if (self.pick_on_need_user) |flag| if (says(status, self.pick_on_need_user_text)) {
+                if (self.missing_model_wait_active_gen != 0 and self.missing_model_pick_index < self.missing_model_picks.len) {
+                    self.missing_model_selected = self.missing_model_picks[self.missing_model_pick_index];
+                    self.missing_model_selected_gen = if (self.missing_model_force_stale_gen)
+                        self.missing_model_wait_active_gen + 99
+                    else
+                        self.missing_model_wait_active_gen;
+                    self.missing_model_pick_index += 1;
+                }
+                flag.store(true, .seq_cst);
+            };
             if (self.cancel_on_need_user) |flag| {
                 const attempt_matches = self.cancel_on_need_user_attempt == null or self.cancel_on_need_user_attempt.? == status.attempt;
                 const text_matches = if (self.cancel_on_need_user_text) |text| std.mem.find(u8, status.text.slice(), text) != null else true;

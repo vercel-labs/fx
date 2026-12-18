@@ -216,7 +216,7 @@ fn readArgumentsFromPipeText(arena: Allocator, text: []const u8) ![]const u8 {
     return readStdinArguments(arena, reader_end);
 }
 
-test "FXC-2539: readArguments returns OutOfMemory when the JSON object check runs out of memory" {
+test "readArguments returns OutOfMemory when the JSON object check runs out of memory" {
     const alloc = testing_allocator.no_resize;
     const arguments = "{\"team\":\"ENG\",\"labels\":[\"a\",\"b\"]}";
 
@@ -264,7 +264,7 @@ test "fx mcp call stdin on a revoked terminal is a hang-up, not a read error" {
     try std.testing.expectError(error.TerminalHungUp, readStdinArguments(arena_state.allocator(), slave));
 }
 
-test "FXC-2444: readStdinArguments reads a Linux /proc file that reports size 0" {
+test "readStdinArguments reads a Linux /proc file that reports size 0" {
     if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -274,7 +274,7 @@ test "FXC-2444: readStdinArguments reads a Linux /proc file that reports size 0"
     try std.testing.expect(std.mem.startsWith(u8, text, "Name:"));
 }
 
-test "FXC-2444: readStdinArguments reads a piped object and keeps the exact request limit" {
+test "readStdinArguments reads a piped object and keeps the exact request limit" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -519,7 +519,7 @@ const max_hint_value_bytes = 32;
 /// One line saying how big a result is and how it is shaped: types, keys,
 /// and counts. The only values it shows are those of short text fields that
 /// repeat across a list's items, such as a status. Allocates in `arena`.
-pub fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
     if (bytes.len == 0) return "wrote 0 bytes";
     // Checked before the parse: a result this deep would cost a parse of every level, and its shape is not shown past the walk's cap anyway.
     if (json_depth.exceedsDepth(bytes, server_json_depth.max_server_json_depth)) {

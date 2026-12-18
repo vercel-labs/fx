@@ -2,8 +2,8 @@
 //! engine, and the catalog the model sees.
 
 const std = @import("std");
-const build_options = @import("build_options");
 const builtin = @import("builtin");
+const mods_included = @import("../config/experiment_build.zig").native;
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const elicitation = @import("../mcp/elicitation.zig");
@@ -51,7 +51,7 @@ pub const Extras = struct {
     read_stamp: ?*?u64 = null,
 };
 
-pub const BeforeChange = struct {
+const BeforeChange = struct {
     context: *anyopaque,
     wait: *const fn (context: *anyopaque) error{Canceled}!void,
 };
@@ -148,7 +148,7 @@ pub const Host = struct {
         inherited: *const std.process.Environ.Map,
         notes: []const []const u8,
     ) !void {
-        return h.reloadWithPins(configs, inherited, notes, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+        return h.reloadWithPins(configs, inherited, notes, if (!mods_included) .{} else null, if (!mods_included) .{} else null);
     }
 
     pub fn reloadWithPins(

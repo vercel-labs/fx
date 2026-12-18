@@ -101,7 +101,7 @@ fn addEntry(arena: Allocator, list: *std.ArrayList(Entry), entry: Entry) !void {
 /// A flag's fixed values: its `values` list, or the alternatives written in
 /// its placeholder, such as `today`, `7d`, and `month` in `--period <today|7d|month>`.
 /// The caller owns the result when it isn't `doc.values`.
-pub fn fixedValues(arena: Allocator, doc: OptionDoc) ![]const []const u8 {
+fn fixedValues(arena: Allocator, doc: OptionDoc) ![]const []const u8 {
     if (doc.values.len > 0) return doc.values;
     return placeholderValues(arena, doc.flag);
 }

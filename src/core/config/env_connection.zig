@@ -19,7 +19,7 @@ const model_provider = @import("model_provider.zig");
 const Allocator = std.mem.Allocator;
 
 pub const base_url_env = "FX_BASE_URL";
-pub const protocol_env = "FX_PROTOCOL";
+const protocol_env = "FX_PROTOCOL";
 pub const api_key_env = "FX_API_KEY";
 
 /// The connection's name wherever fx names a provider: `--provider env`,

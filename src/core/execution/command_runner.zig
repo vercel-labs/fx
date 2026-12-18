@@ -80,7 +80,7 @@ pub const EnvironmentVariable = struct {
     value: []const u8,
 };
 
-pub const SecretsUse = enum {
+const SecretsUse = enum {
     /// The agent's rule (`env_secrets.removeFrom`).
     agent_rule,
     /// Every variable of fx's.
@@ -148,7 +148,7 @@ test "a command loses fx's secret names but keeps its registered bridge token, a
     try std.testing.expectEqualStrings("fx-own-key", environment.get("AI_GATEWAY_API_KEY").?);
 }
 
-pub const CallbackProjection = enum {
+const CallbackProjection = enum {
     model_safe,
     raw,
 };
@@ -188,7 +188,7 @@ const foreground_session_token = "__fx_foreground_session__";
 const foreground_session_ready_byte: u8 = 0x1e;
 const foreground_session_release_byte: u8 = 0x06;
 const foreground_session_setup_timeout_ms: i64 = 5000;
-pub const TimeoutStop = enum { force, graceful };
+const TimeoutStop = enum { force, graceful };
 const foreground_target_termination_grace_ms: i64 = 700;
 const foreground_target_cleanup_wait_ms: i64 = 250;
 /// The parent waits this much longer than the supervisor's grace before it
@@ -2021,7 +2021,7 @@ pub fn spawnDetachedSession(
 
 /// A session from `spawnDetachedSession`: its supervisor, and the entry the
 /// process door lists it in until `finishDetachedSession` reaps it.
-pub const DetachedSession = struct {
+const DetachedSession = struct {
     child: std.process.Child,
     slot: process_group.Slot,
 };
@@ -2901,7 +2901,7 @@ test "user profile command with an approval from an earlier shell epoch does not
     try std.testing.expectEqual(@as(?i64, 126), stale.command_result.?.exit_code);
     try std.testing.expect(std.mem.find(u8, stale.output, "changed after it was approved") != null);
     // The agent and the person see why nothing ran, as they see a command's
-    // own stderr (the #4550 deep review).
+    // own stderr.
     try std.testing.expect(live.contains(.stderr, approval_reset_text));
     try std.testing.expect(accepted.contains(.stderr, approval_reset_text));
     std.Io.Dir.accessAbsolute(io_mod.getIo(), marker_path, .{}) catch |err| {
@@ -8362,7 +8362,7 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     try std.testing.expectEqual(@as(u32, 0), cleanup_kills);
 }
 
-test "FXC-2260: ProcessObserver.abort test cleans up started observer on early error" {
+test "ProcessObserver.abort test cleans up started observer on early error" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;

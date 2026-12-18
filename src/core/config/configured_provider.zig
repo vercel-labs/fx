@@ -16,7 +16,7 @@ const max_url_bytes = 2048;
 const max_env_bytes = 128;
 const max_json_bytes = 1024 * 1024;
 /// As many levels as fx offers for any model (`types.ReasoningEffort.max_options`).
-pub const max_effort_levels = 16;
+const max_effort_levels = 16;
 const max_effort_name_bytes = 64;
 const max_headers = 16;
 pub const max_header_name_bytes = 64;
@@ -115,7 +115,7 @@ pub const Timeouts = struct {
 };
 
 /// One effort level a model offers, and the request fields that choose it.
-pub const EffortLevel = struct {
+const EffortLevel = struct {
     name: []const u8,
     fields: request_fragment.Fragment,
 };
@@ -855,9 +855,9 @@ fn required(value: std.json.Value, name: []const u8) ParseError!std.json.Value {
 
 /// Built-in provider names added after custom connections shipped; skipped
 /// with a non-fatal warning in saved `providers` so existing files stay usable.
-pub const late_reserved_ids = [_][]const u8{"google"};
+const late_reserved_ids = [_][]const u8{"google"};
 
-pub fn late_reserved_name(id: []const u8) ?[]const u8 {
+fn late_reserved_name(id: []const u8) ?[]const u8 {
     for (late_reserved_ids) |reserved| {
         if (std.ascii.eqlIgnoreCase(id, reserved)) return reserved;
     }

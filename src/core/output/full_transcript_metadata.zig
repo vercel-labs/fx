@@ -14,7 +14,7 @@ pub const model_call_topic = "model call";
 
 /// `10:42:07`, the local clock time of `timestamp_ms`. Null for timestamps
 /// outside the supported range or when `buf` is too small.
-pub fn formatClock(buf: []u8, timestamp_ms: i64) ?[]const u8 {
+fn formatClock(buf: []u8, timestamp_ms: i64) ?[]const u8 {
     if (timestamp_ms <= 0) return null;
     const reading = local_time.local(timestamp_ms) orelse return null;
     return fmt_rt.bufPrint(buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{ reading.hour, reading.minute, reading.second }) catch null;
@@ -47,7 +47,7 @@ pub fn formatLineTime(buf: []u8, timestamp_ms: i64, previous_ms: ?i64) ?[]const 
 }
 
 /// `0.4 s`, `41.8 s`, `2m 44s`, `1h 3m`.
-pub fn writeDuration(writer: *std.Io.Writer, elapsed_ms: u64) !void {
+fn writeDuration(writer: *std.Io.Writer, elapsed_ms: u64) !void {
     if (elapsed_ms < std.time.ms_per_min) {
         return fmt_rt.print(writer, "{d}.{d} s", .{ elapsed_ms / std.time.ms_per_s, elapsed_ms % std.time.ms_per_s / 100 });
     }

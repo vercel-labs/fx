@@ -24,12 +24,71 @@ pub const default_model = "deepseek/deepseek-v4.1-flash";
 /// What fx says when it starts a session on `default_model`.
 pub const default_model_notice = "Token Pass is active, so fx uses " ++ default_model ++ ". Change it with /model.";
 
+/// What fx says when it moves a session off `default_model` because the
+/// team has no Token Pass; `{s}` is the model it moves to.
+pub const not_active_notice_format = "Token Pass is not active, so fx uses {s}. Change it with /model.";
+
+/// What fx says when it starts a session on `default_model` for a team whose
+/// Token Pass credit is used up. The team keeps its pass, and AI Gateway
+/// credit pays for the model until `reset_day`. Caller owns the result.
+pub fn usedUpModelNotice(alloc: std.mem.Allocator, reset_day: ?ResetDay) std.mem.Allocator.Error![]u8 {
+    const tail = ", so AI Gateway credit pays for " ++ default_model ++ ". Change it with /model.";
+    if (reset_day) |day| return fmt_rt.allocPrint(alloc, "Token Pass credit is used up until {s}" ++ tail, .{&day});
+    return alloc.dupe(u8, "Token Pass credit is used up" ++ tail);
+}
+
+/// A day as `YYYY-MM-DD`.
+pub const ResetDay = [10]u8;
+
+/// What fx keeps of a team's Token Pass credit, without borrowed bytes:
+/// whether it is used up, and the day it resets.
+pub const CreditStatus = struct {
+    used_up: bool = false,
+    reset_day: ?ResetDay = null,
+};
+
+/// What a credits reply says about a team's Token Pass credit.
+pub const Credit = struct {
+    /// The credit left, as AI Gateway writes it.
+    remaining: ?[]const u8 = null,
+    /// When the credit resets, as AI Gateway writes it: an ISO 8601 time.
+    resets_at: ?[]const u8 = null,
+
+    /// Whether the credit is used up: AI Gateway reports none left. Credit
+    /// fx cannot read is not used up.
+    pub fn usedUp(self: Credit) bool {
+        const raw = self.remaining orelse return false;
+        const digits = if (std.mem.startsWith(u8, raw, "-")) raw[1..] else raw;
+        if (digits.len == 0 or digits.len > 32) return false;
+        for (digits) |byte| if (!std.ascii.isDigit(byte) and byte != '.') return false;
+        const amount = std.fmt.parseFloat(f64, raw) catch return false;
+        return amount <= 0;
+    }
+
+    /// The day the credit resets, in UTC, or null when `resets_at` does not
+    /// start with a `YYYY-MM-DD` date.
+    pub fn resetDay(self: Credit) ?ResetDay {
+        const raw = self.resets_at orelse return null;
+        if (raw.len < 10) return null;
+        for (raw[0..10], 0..) |byte, index| {
+            const ok = if (index == 4 or index == 7) byte == '-' else std.ascii.isDigit(byte);
+            if (!ok) return null;
+        }
+        return raw[0..10].*;
+    }
+
+    pub fn status(self: Credit) CreditStatus {
+        const used_up = self.usedUp();
+        return .{ .used_up = used_up, .reset_day = if (used_up) self.resetDay() else null };
+    }
+};
+
 /// The most Token Pass models fx keeps for a team, and the bytes their IDs
 /// share. A team's pass pays for a handful of models; one ID may be as long as
 /// any saved model ID (`durable_model.max_bytes`), and a mark past either
 /// limit is dropped, and the trace says so.
-pub const max_team_models = 64;
-pub const max_team_model_bytes = 8 * 1024;
+const max_team_models = 64;
+const max_team_model_bytes = 8 * 1024;
 
 /// The models AI Gateway marks as paid by a team's Token Pass, in a fixed
 /// buffer so any thread can take a copy without allocating. The IDs share
@@ -98,6 +157,42 @@ pub fn startModelFor(current: []const u8, builtin_default: []const u8, has_pass:
     return startModel(builtin_default, has_pass);
 }
 
+/// What the AI Gateway catalog of the team a session changes to says about
+/// the model the change would use. AI Gateway marks a model only for a team
+/// with an active pass, so the marks alone tell whether the team has one.
+pub const TeamChange = struct {
+    /// The catalog marks at least one model as paid by Token Pass.
+    has_pass: bool,
+    /// The catalog marks the model the change would use.
+    pays_for_model: bool,
+    /// The catalog marks `default_model`.
+    pays_for_default: bool,
+    /// The catalog lists fx's built-in AI Gateway default.
+    lists_builtin_default: bool,
+    /// The change would use `default_model`.
+    model_is_default: bool,
+    /// fx, not the user, put the session on `default_model`.
+    fx_chose_default: bool,
+    /// FX_MODEL names the model, which every change keeps.
+    env_chose_model: bool,
+};
+
+pub const TeamChangeModel = enum { keep, pass_default, builtin_default };
+
+/// The model a change of provider or team into or out of a team's Token
+/// Pass runs the session on. On a team with a pass, a model the pass does
+/// not pay for gives way to `default_model`, so the session spends Token
+/// Pass credit, not AI Gateway credit. On a team without one, the
+/// `default_model` fx chose gives way to the built-in default. A model the
+/// user chose, with /model or FX_MODEL, keeps its place.
+pub fn teamChangeModel(change: TeamChange) TeamChangeModel {
+    if (change.env_chose_model) return .keep;
+    if (change.has_pass) {
+        return if (!change.pays_for_model and change.pays_for_default) .pass_default else .keep;
+    }
+    return if (change.fx_chose_default and change.model_is_default and change.lists_builtin_default) .builtin_default else .keep;
+}
+
 pub const Speeds = struct { fast_mode: bool, ultrafast_mode: bool };
 
 /// What a new session's speeds come from: the settings', with the
@@ -140,7 +235,7 @@ pub fn offersFastMode(paid_by_pass: bool, supports_fast_mode: bool) bool {
 }
 
 /// How a credential names its team, for the saved answer.
-pub const IdentityKind = enum {
+const IdentityKind = enum {
     /// fx login: the account and the team it chose. Its token changes as it
     /// renews, so the token is not part of the identity.
     login,
@@ -179,30 +274,37 @@ pub fn identity(buf: *[identity_len]u8, kind: IdentityKind, subject: []const u8,
 const provider_slug = "token-pass";
 
 /// Where a team buys Token Pass.
-pub const purchase_url = "https://vercel.com/get/token-pass";
+const purchase_url = "https://vercel.com/get/token-pass";
 
 /// The dim line under the Vercel team notice for a team that AI Gateway says
 /// has no active Token Pass.
 /// "Vercel Token Pass" is an OSC 8 link to `purchase_url`, so the terminal
 /// shows the name and not the address.
-pub const offer_line = "Get $150 of tokens for $30 with \x1b]8;;" ++ purchase_url ++ "\x1b\\Vercel Token Pass\x1b]8;;\x1b\\.";
+const offer_line = "Get \x1b]8;;" ++ purchase_url ++ "\x1b\\Vercel Token Pass\x1b]8;;\x1b\\" ++ offer_plans ++ ".";
 
 /// Plain-text form of `offer_line` for CLI output where OSC 8 escapes are not
 /// rendered.
-pub const plain_offer_line = "Get $150 of tokens for $30 with Vercel Token Pass (" ++ purchase_url ++ ").";
+const plain_offer_line = "Get Vercel Token Pass" ++ offer_plans ++ " (" ++ purchase_url ++ ").";
+
+/// The plans and their monthly prices, as the offer names them after
+/// "Vercel Token Pass".
+const offer_plans = " for $5 a month, or Token Pass Plus for $20 a month";
 
 /// Confirmation line when a team has an active Token Pass and no balance was
 /// returned.
-pub const active_line = "Vercel Token Pass is active.";
+const active_line = "Vercel Token Pass is active.";
 
 /// How a Token Pass login or team notice formats links.
-pub const LinkStyle = enum { osc8, plain };
+const LinkStyle = enum { osc8, plain };
 
 /// What fx shows under a Vercel login or team selection notice.
-pub const TeamNotice = union(enum) {
+const TeamNotice = union(enum) {
     /// The team has an active Token Pass, with its raw remaining credit when
     /// AI Gateway returned one.
     active: ?[]const u8,
+    /// The team has a Token Pass whose credit is used up, with the day it
+    /// resets when AI Gateway returned one.
+    used_up: ?ResetDay,
     /// AI Gateway explicitly said the team has no active Token Pass.
     offer,
     /// Neither `/credits` nor the model catalog proved Token Pass status.
@@ -214,11 +316,11 @@ pub const TeamNotice = union(enum) {
 /// marks proves nothing when `/credits` did not answer.
 pub fn resolveTeamNotice(
     credits_answer: ?Answer,
-    remaining: ?[]const u8,
+    credit: Credit,
     catalog_has_marks: bool,
 ) TeamNotice {
     if (credits_answer) |answer| return switch (answer) {
-        .has_pass => .{ .active = remaining },
+        .has_pass => if (credit.usedUp()) .{ .used_up = credit.resetDay() } else .{ .active = credit.remaining },
         .no_pass => .offer,
     };
     if (catalog_has_marks) return .{ .active = null };
@@ -227,7 +329,7 @@ pub fn resolveTeamNotice(
 
 /// Formats a non-negative decimal credit string as `$X.XX` into `buf`, or
 /// returns null when `raw` is not a plain finite dollar amount.
-pub fn formatCreditAmount(buf: []u8, raw: []const u8) ?[]const u8 {
+fn formatCreditAmount(buf: []u8, raw: []const u8) ?[]const u8 {
     if (raw.len == 0 or raw.len > 32) return null;
     var dots: usize = 0;
     var digits: usize = 0;
@@ -263,6 +365,10 @@ pub fn formatTeamNotice(
             }
             break :blk try alloc.dupe(u8, active_line);
         },
+        .used_up => |reset_day| if (reset_day) |day|
+            try fmt_rt.allocPrint(alloc, "Vercel Token Pass credit is used up until {s}.", .{&day})
+        else
+            try alloc.dupe(u8, "Vercel Token Pass credit is used up."),
         .offer => try alloc.dupe(u8, switch (link_style) {
             .osc8 => offer_line,
             .plain => plain_offer_line,
@@ -280,6 +386,28 @@ pub const dashboard_url = "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gate
 pub fn isTokenPassProvider(provider: []const u8) bool {
     return std.ascii.eqlIgnoreCase(provider, provider_slug);
 }
+
+/// The reason AI Gateway gives for a provider attempt it skipped because the
+/// team's Token Pass is used up for now: the same for a used-up 5-hour window
+/// and a spent monthly pass.
+const used_up_reason = "token_pass_exhausted";
+
+/// Whether a provider attempt that AI Gateway skipped, as a reply's routing
+/// names it, skipped Token Pass because the team's Token Pass is used up. AI
+/// Gateway then serves the model from another provider on AI Gateway credit.
+pub fn skippedAsUsedUp(provider: []const u8, reason: []const u8) bool {
+    return isTokenPassProvider(provider) and std.mem.eql(u8, reason, used_up_reason);
+}
+
+const used_up_notice_lead = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in ";
+
+/// What fx says, once per session, about a reply that AI Gateway credit paid
+/// for because the team's Token Pass is used up. The terminal app names its
+/// /usage.
+pub const used_up_notice = used_up_notice_lead ++ "/usage.";
+
+/// `used_up_notice` for `fx ask` and ACP, which have no /usage.
+pub const plain_used_up_notice = used_up_notice_lead ++ "fx usage.";
 
 /// A call fx makes on its own during a session, beside the session's turns.
 pub const SideCall = enum {
@@ -370,7 +498,8 @@ pub const Tracker = struct {
 /// The Token Pass reasons AI Gateway gives for a `403`
 /// `no_providers_available` error.
 pub const DeniedCause = enum {
-    /// A Token Pass key's credit is used up for this billing period.
+    /// The team's Token Pass credit is used up for this billing period, and
+    /// the request could not fall back to AI Gateway credits.
     credit_used_up,
     /// A Token Pass key called a model that is not featured, or Fast mode.
     scoped_key_model,
@@ -395,11 +524,39 @@ pub fn deniedCause(message: []const u8) ?DeniedCause {
     return null;
 }
 
+/// The words of AI Gateway's 402 for a request that no pass covers while the
+/// team's AI Gateway balance is not positive.
+const balance_refusal_marker = "requires a positive credit balance for all requests";
+
+/// The Token Pass cause of an AI Gateway refusal with HTTP `status`. A 403
+/// names its cause in its words. AI Gateway checks the balance before it
+/// routes, and lets a request through on the team's pass credit while any is
+/// left, so its balance 402 to a team with Token Pass means the pass credit
+/// is used up; the same 402 to a team without one says nothing of Token Pass.
+pub fn refusalCause(status: u16, message: []const u8, team_has_pass: bool) ?DeniedCause {
+    return switch (status) {
+        403 => deniedCause(message),
+        402 => if (team_has_pass and std.ascii.findIgnoreCase(message, balance_refusal_marker) != null) .credit_used_up else null,
+        else => null,
+    };
+}
+
+/// The words AI Gateway's refusal holds when a team's Token Pass 5-hour limit
+/// is used up. Its 429 has no code of its own: the type is the
+/// `rate_limit_exceeded` of every other rate limit.
+const window_limit_marker = "Token Pass 5-hour limit is used up";
+
+/// Whether a Gateway error message says the team's Token Pass 5-hour limit is
+/// used up. Only the window's reset, which the refusal's retry-after names,
+/// lets the request through again, so a resend before then cannot work.
+pub fn namesWindowLimit(message: []const u8) bool {
+    return std.ascii.findIgnoreCase(message, window_limit_marker) != null;
+}
+
 /// What the user can do about `cause`, as one line.
 pub fn deniedHint(cause: DeniedCause) []const u8 {
     return switch (cause) {
-        .credit_used_up => "This API key spends only Token Pass credit, so it does not fall back to AI Gateway credits. " ++
-            "Wait for the next billing period, or use a standard API key or fx login.",
+        .credit_used_up => "See when Token Pass credit resets in the Token Pass tab at " ++ dashboard_url ++ ".",
         .scoped_key_model => "This API key works only with Token Pass models at standard speed. " ++
             "Choose one under Token Pass in /models, or use a standard API key.",
         .no_active_pass => "Subscribe in the Token Pass tab at " ++ dashboard_url ++
@@ -410,7 +567,7 @@ pub fn deniedHint(cause: DeniedCause) []const u8 {
 /// What the user can do about `cause`, as notice tree rows; the TUI notice shows these, the CLI keeps `deniedHint`.
 pub fn deniedActionRows(cause: DeniedCause) []const u8 {
     return switch (cause) {
-        .credit_used_up => "└ This API key spends only Token Pass credit. Wait for the next billing period, or use a standard API key or /login.",
+        .credit_used_up => "└ \x1b]8;;" ++ dashboard_url ++ "\x1b\\See when Token Pass credit resets\x1b]8;;\x1b\\",
         .scoped_key_model => "└ This API key works only with Token Pass models at standard speed. Choose one under Token Pass in /models, or use a standard API key.",
         .no_active_pass => "├ \x1b]8;;" ++ dashboard_url ++ "\x1b\\Subscribe to Token Pass\x1b]8;;\x1b\\\n└ Or switch to the team that has Token Pass: /login",
     };
@@ -574,6 +731,25 @@ test "token pass: the tracker follows what AI Gateway says about the team" {
     try std.testing.expect(from_credits.observeCredit());
 }
 
+test "token pass: only a skipped token-pass attempt with the used-up reason means the pass is used up" {
+    try std.testing.expect(skippedAsUsedUp("token-pass", "token_pass_exhausted"));
+    try std.testing.expect(skippedAsUsedUp("Token-Pass", "token_pass_exhausted"));
+    try std.testing.expect(!skippedAsUsedUp("deepseek", "token_pass_exhausted"));
+    try std.testing.expect(!skippedAsUsedUp("token-pass", "rate_limited"));
+    try std.testing.expect(!skippedAsUsedUp("token-pass", "TOKEN_PASS_EXHAUSTED"));
+    try std.testing.expect(!skippedAsUsedUp("token-pass", "token_pass_exhausted "));
+    try std.testing.expect(!skippedAsUsedUp("", ""));
+
+    try std.testing.expectEqualStrings(
+        "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in /usage.",
+        used_up_notice,
+    );
+    try std.testing.expectEqualStrings(
+        "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in fx usage.",
+        plain_used_up_notice,
+    );
+}
+
 test "token pass: denied causes come from the documented messages" {
     try std.testing.expectEqual(
         DeniedCause.credit_used_up,
@@ -591,6 +767,14 @@ test "token pass: denied causes come from the documented messages" {
     try std.testing.expect(deniedCause("") == null);
 }
 
+test "token pass: the 5-hour limit refusal reads apart from a rate limit and a used-up pass" {
+    try std.testing.expect(namesWindowLimit("Your Vercel Token Pass 5-hour limit is used up. It resets in 3h 13m (2026-12-14T23:12:30Z). " ++
+        "Upgrade to Token Pass Plus to remove the 5-hour limit: https://vercel.com/acme/~/ai-gateway/token-pass."));
+    try std.testing.expect(!namesWindowLimit("Rate limit exceeded"));
+    try std.testing.expect(!namesWindowLimit("Your Vercel Token Pass credits are used up until your next billing cycle."));
+    try std.testing.expect(!namesWindowLimit(""));
+}
+
 test "token pass: the hints point at the picker and the dashboard" {
     try std.testing.expect(std.mem.find(u8, deniedHint(.scoped_key_model), "Token Pass in /models") != null);
     try std.testing.expect(std.mem.find(u8, deniedHint(.no_active_pass), dashboard_url) != null);
@@ -604,17 +788,71 @@ test "denied action rows never read as a denial" {
 }
 
 test "token pass: team notice resolves credits, catalog marks, and unknown safely" {
-    const active_with_credit = resolveTeamNotice(.has_pass, "79.92906", false);
+    const active_with_credit = resolveTeamNotice(.has_pass, .{ .remaining = "79.92906" }, false);
     try std.testing.expectEqualStrings("79.92906", active_with_credit.active.?);
 
-    const active_from_marks = resolveTeamNotice(null, null, true);
+    const active_from_marks = resolveTeamNotice(null, .{}, true);
     try std.testing.expect(active_from_marks == .active);
     try std.testing.expect(active_from_marks.active == null);
 
     // Explicit no_pass from credits outranks stale catalog marks.
-    try std.testing.expectEqual(TeamNotice.offer, resolveTeamNotice(.no_pass, null, true));
+    try std.testing.expectEqual(TeamNotice.offer, resolveTeamNotice(.no_pass, .{}, true));
     // Failed credits with no marks must not falsely offer to buy Token Pass.
-    try std.testing.expectEqual(TeamNotice.none, resolveTeamNotice(null, null, false));
+    try std.testing.expectEqual(TeamNotice.none, resolveTeamNotice(null, .{}, false));
+}
+
+test "token pass: a pass with no credit left is used up until its reset day" {
+    const used_up = resolveTeamNotice(.has_pass, .{ .remaining = "0", .resets_at = "2027-01-14T08:00:00.000Z" }, true);
+    try std.testing.expectEqualStrings("2027-01-14", &used_up.used_up.?);
+    const without_day = resolveTeamNotice(.has_pass, .{ .remaining = "0.00", .resets_at = "soon" }, false);
+    try std.testing.expect(without_day == .used_up and without_day.used_up == null);
+
+    // Only credit at or below zero is used up; credit fx cannot read is not.
+    const cases = [_]struct { remaining: ?[]const u8, used_up: bool }{
+        .{ .remaining = "0", .used_up = true },
+        .{ .remaining = "0.000", .used_up = true },
+        .{ .remaining = "-0.24", .used_up = true },
+        .{ .remaining = "0.01", .used_up = false },
+        .{ .remaining = "79.92906", .used_up = false },
+        .{ .remaining = null, .used_up = false },
+        .{ .remaining = "", .used_up = false },
+        .{ .remaining = "-", .used_up = false },
+        .{ .remaining = "nan", .used_up = false },
+        .{ .remaining = "-inf", .used_up = false },
+        .{ .remaining = "0x0", .used_up = false },
+        .{ .remaining = "0.0.0", .used_up = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("remaining {?s}\n", .{case.remaining});
+        try std.testing.expectEqual(case.used_up, (Credit{ .remaining = case.remaining }).usedUp());
+    }
+
+    for ([_][]const u8{ "", "2027-01-1", "2027/01/14T08:00:00Z", "\x1b[2K2027-01-14" }) |bad| {
+        try std.testing.expect((Credit{ .resets_at = bad }).resetDay() == null);
+    }
+}
+
+test "token pass: a used-up pass says when it resets and that AI Gateway credit pays meanwhile" {
+    const alloc = std.testing.allocator;
+    const with_day = (try formatTeamNotice(alloc, .{ .used_up = "2027-01-14".* }, .osc8)).?;
+    defer alloc.free(with_day);
+    try std.testing.expectEqualStrings("Vercel Token Pass credit is used up until 2027-01-14.", with_day);
+    const no_day = (try formatTeamNotice(alloc, .{ .used_up = null }, .plain)).?;
+    defer alloc.free(no_day);
+    try std.testing.expectEqualStrings("Vercel Token Pass credit is used up.", no_day);
+
+    const start_with_day = try usedUpModelNotice(alloc, "2027-01-14".*);
+    defer alloc.free(start_with_day);
+    try std.testing.expectEqualStrings(
+        "Token Pass credit is used up until 2027-01-14, so AI Gateway credit pays for deepseek/deepseek-v4.1-flash. Change it with /model.",
+        start_with_day,
+    );
+    const start_no_day = try usedUpModelNotice(alloc, null);
+    defer alloc.free(start_no_day);
+    try std.testing.expectEqualStrings(
+        "Token Pass credit is used up, so AI Gateway credit pays for deepseek/deepseek-v4.1-flash. Change it with /model.",
+        start_no_day,
+    );
 }
 
 test "token pass: team notice formats active credit, active fallback, and offers" {
@@ -647,6 +885,39 @@ test "token pass: team notice formats active credit, active fallback, and offers
     try std.testing.expect((try formatTeamNotice(alloc, .none, .osc8)) == null);
 }
 
+test "token pass: the offer names both plans at their prices and links the purchase page" {
+    try std.testing.expectEqualStrings(
+        "Get Vercel Token Pass for $5 a month, or Token Pass Plus for $20 a month (https://vercel.com/get/token-pass).",
+        plain_offer_line,
+    );
+    try std.testing.expectEqualStrings(
+        "Get \x1b]8;;https://vercel.com/get/token-pass\x1b\\Vercel Token Pass\x1b]8;;\x1b\\ for $5 a month, or Token Pass Plus for $20 a month.",
+        offer_line,
+    );
+}
+
+test "token pass: the balance 402 means a used-up pass only for a team with Token Pass" {
+    const balance = "AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at https://vercel.com/acme/~/ai-gateway?modal=top-up.";
+    try std.testing.expectEqual(DeniedCause.credit_used_up, refusalCause(402, balance, true).?);
+    try std.testing.expect(refusalCause(402, balance, false) == null);
+    // The 402 for a model the pass does not pay for names its own remedy.
+    try std.testing.expect(refusalCause(402, "Your Token Pass only covers requests served by the token-pass provider. Other models and providers require a positive AI Gateway credit balance.", true) == null);
+    try std.testing.expect(refusalCause(403, balance, true) == null);
+    try std.testing.expect(refusalCause(429, balance, true) == null);
+    try std.testing.expectEqual(DeniedCause.credit_used_up, refusalCause(403, "Your Vercel Token Pass credits are used up until your next billing cycle.", false).?);
+    try std.testing.expect(refusalCause(402, "Your Vercel Token Pass credits are used up until your next billing cycle.", true) == null);
+}
+
+test "token pass: a used-up pass points at its reset date and names no kind of credential" {
+    // AI Gateway sends this refusal to every credential that cannot fall
+    // back, and its own message names what each one can do.
+    for ([_][]const u8{ deniedHint(.credit_used_up), deniedActionRows(.credit_used_up) }) |text| {
+        try std.testing.expect(std.mem.find(u8, text, dashboard_url) != null);
+        try std.testing.expect(std.mem.find(u8, text, "API key") == null);
+        try std.testing.expect(std.mem.find(u8, text, "login") == null);
+    }
+}
+
 const test_fast: Speeds = .{ .fast_mode = true, .ultrafast_mode = false };
 const test_ultrafast: Speeds = .{ .fast_mode = false, .ultrafast_mode = true };
 const test_standard: Speeds = .{ .fast_mode = false, .ultrafast_mode = false };
@@ -663,4 +934,53 @@ test "runSpeeds: a flag that turns one speed on turns the other off, also over t
     try std.testing.expectEqual(test_standard, runSpeeds(.{ .settings = test_ultrafast, .fast_flag = false }, true));
     try std.testing.expectEqual(test_fast, runSpeeds(.{ .settings = test_fast, .ultrafast_flag = false }, false));
     try std.testing.expectEqual(test_standard, runSpeeds(.{ .settings = test_fast, .ultrafast_flag = false }, true));
+}
+
+test "token pass: a change into a team's pass moves only a model the pass does not pay for, and out of it only the default fx chose" {
+    const base: TeamChange = .{
+        .has_pass = false,
+        .pays_for_model = false,
+        .pays_for_default = false,
+        .lists_builtin_default = true,
+        .model_is_default = false,
+        .fx_chose_default = false,
+        .env_chose_model = false,
+    };
+    const Case = struct { name: []const u8, change: TeamChange, want: TeamChangeModel };
+    var into = base;
+    into.has_pass = true;
+    into.pays_for_default = true;
+    var paid = into;
+    paid.pays_for_model = true;
+    var no_default = into;
+    no_default.pays_for_default = false;
+    var into_env = into;
+    into_env.env_chose_model = true;
+    var out_of = base;
+    out_of.model_is_default = true;
+    out_of.fx_chose_default = true;
+    var out_of_user = out_of;
+    out_of_user.fx_chose_default = false;
+    var out_of_other = out_of;
+    out_of_other.model_is_default = false;
+    var out_of_unlisted = out_of;
+    out_of_unlisted.lists_builtin_default = false;
+    var out_of_env = out_of;
+    out_of_env.env_chose_model = true;
+    const cases = [_]Case{
+        .{ .name = "a pass and a model it does not pay for", .change = into, .want = .pass_default },
+        .{ .name = "a pass and a model it pays for", .change = paid, .want = .keep },
+        .{ .name = "a pass whose catalog does not mark the default", .change = no_default, .want = .keep },
+        .{ .name = "a pass and FX_MODEL", .change = into_env, .want = .keep },
+        .{ .name = "no pass, on the default fx chose", .change = out_of, .want = .builtin_default },
+        .{ .name = "no pass, on the default the user chose", .change = out_of_user, .want = .keep },
+        .{ .name = "no pass, on another model", .change = out_of_other, .want = .keep },
+        .{ .name = "no pass, a catalog without the built-in default", .change = out_of_unlisted, .want = .keep },
+        .{ .name = "no pass and FX_MODEL", .change = out_of_env, .want = .keep },
+        .{ .name = "no pass, nothing else", .change = base, .want = .keep },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        try std.testing.expectEqual(case.want, teamChangeModel(case.change));
+    }
 }

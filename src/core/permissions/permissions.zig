@@ -66,14 +66,6 @@ pub const PermissionEngine = struct {
         self.rules.deinit(alloc);
         self.rules = next_rules;
     }
-
-    pub fn configuredRuleDecision(self: PermissionEngine, alloc: std.mem.Allocator, workspace_root: []const u8, tool_name: []const u8, target_path: []const u8, target_kind: PermissionTargetKind) !RuleDecision {
-        return ruleDecisionFor(alloc, self.rules, workspace_root, tool_name, target_path, target_kind);
-    }
-
-    pub fn formatPermissionsText(self: PermissionEngine, alloc: std.mem.Allocator, workspace_root: []const u8) ![]u8 {
-        return formatPermissionsStatus(alloc, workspace_root, self.mode, self.grants.items, self.rules);
-    }
 };
 
 pub const RuleDecision = types.RuleDecision;
@@ -96,7 +88,7 @@ pub fn isWebSearchToolName(tool_name: []const u8) bool {
     return std.mem.eql(u8, tool_name, web_search_permission);
 }
 
-pub fn isWebFetchToolName(tool_name: []const u8) bool {
+fn isWebFetchToolName(tool_name: []const u8) bool {
     return std.mem.eql(u8, tool_name, web_fetch_permission);
 }
 
@@ -562,7 +554,7 @@ pub fn prepareFileMutationTargets(
     return .{ .prepared = prepared };
 }
 
-pub fn evaluatePreparedFileMutationTargets(
+fn evaluatePreparedFileMutationTargets(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,
     kind: file_mutation_contract.Kind,
@@ -1133,7 +1125,7 @@ fn ownedPermissionCallTargets(
     return .{ .items = items };
 }
 
-pub fn resolveFileToolPath(
+fn resolveFileToolPath(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
     tool_name: []const u8,
@@ -1746,7 +1738,7 @@ pub fn rulesDenyAllTargetsForTool(rules: types.PermissionRuleSet, tool_name: []c
 /// does, keyed by `shell`. fx leaves such a tool out of the tools it sends
 /// and refuses a call of it all the same, by name or through toolbox, even
 /// when the call's own permission, such as `bash` for a shell run, has no
-/// rule (FXC-2496). Only a deny counts, so no allow gets wider.
+/// rule. Only a deny counts, so no allow gets wider.
 pub fn rulesHideTool(rules: types.PermissionRuleSet, tool_name: []const u8) bool {
     if (rulesDenyAllTargetsForTool(rules, tool_name)) return true;
     return std.mem.eql(u8, tool_name, "monitor") and rulesDenyAllTargetsForTool(rules, "shell");
@@ -1790,8 +1782,8 @@ pub const reminder_grant_prefix = "monitor:reminder:";
 /// command monitor (`bash`, `monitor:stream`, `monitor:scheduled:<every>`).
 /// Each lives in its own tool-name domain so grants never cross between single
 /// runs, streams, and schedules while all sharing exact-command + shell-epoch
-/// enforcement (`vercel-labs/fx/96`).
-pub fn isCommandGrantPermission(permission: []const u8) bool {
+/// enforcement.
+fn isCommandGrantPermission(permission: []const u8) bool {
     return std.mem.eql(u8, permission, "bash") or
         std.mem.eql(u8, permission, "monitor:stream") or
         std.mem.startsWith(u8, permission, "monitor:scheduled:");
@@ -1800,7 +1792,7 @@ pub fn isCommandGrantPermission(permission: []const u8) bool {
 /// Whether a remembered grant applies in shell approval epoch `shell_epoch`.
 /// Command grants (`bash` and monitor command scopes) depend on the epoch: a
 /// shell refresh retires them. Every other grant applies in any epoch.
-pub fn grantAppliesInShellEpoch(grant: types.PermissionGrant, shell_epoch: u64) bool {
+fn grantAppliesInShellEpoch(grant: types.PermissionGrant, shell_epoch: u64) bool {
     if (!isCommandGrantPermission(permissionNameForTool(grant.tool_name))) return true;
     return grant.shell_epoch == shell_epoch;
 }
@@ -1894,7 +1886,7 @@ pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const 
     return grants.toOwnedSlice(alloc);
 }
 
-pub const FileGrantOfferError = error{
+const FileGrantOfferError = error{
     OutOfMemory,
     UnsupportedFileGrantOffer,
     ScopeProjectionTooLarge,
@@ -2060,7 +2052,7 @@ fn appendOwnedGrant(
     });
 }
 
-pub fn formatPermissionsStatus(
+fn formatPermissionsStatus(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,
     mode: types.PermissionMode,
@@ -2079,7 +2071,7 @@ pub fn formatPermissionsStatus(
 
 /// Reports whether a remembered session grant still applies. A shell refresh
 /// retires the shell command grants made before it.
-pub fn sessionGrantIsLive(grant: types.PermissionGrant) bool {
+fn sessionGrantIsLive(grant: types.PermissionGrant) bool {
     return grantAppliesInShellEpoch(grant, shell_snapshot.processOwner().approvalEpoch());
 }
 
@@ -2114,7 +2106,7 @@ pub fn permissionNameForTool(tool_name: []const u8) []const u8 {
 }
 
 /// Returns the persistent rule pattern for a session grant. Caller owns the returned slice.
-pub fn permissionRulePatternForGrant(alloc: std.mem.Allocator, workspace_root: []const u8, permission_name: []const u8, pattern: []const u8) ![]u8 {
+fn permissionRulePatternForGrant(alloc: std.mem.Allocator, workspace_root: []const u8, permission_name: []const u8, pattern: []const u8) ![]u8 {
     const permission = permissionNameForTool(permission_name);
     if (isWebSearchToolName(permission)) return alloc.dupe(u8, "*");
     if (std.mem.eql(u8, permission, web_fetch_permission)) return canonicalWebFetchDomainPattern(alloc, pattern);
@@ -3178,7 +3170,7 @@ test "a deny or ask written with an alias an older fx cut short or numbered stil
     const names: McpNames = .{ .alias = "mcp_a-server-name-long-enough-that-an-older-fx-cut_0123456789abcdef", .permission = long };
     const Case = struct { rules: []const types.PermissionRule, decision: RuleDecision, hidden: bool };
     const cases = [_]Case{
-        // #106: a broad allow, then an exact deny of the cut alias.
+        // A broad allow, then an exact deny of the cut alias.
         .{ .rules = &.{ .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }, .{ .permission = @constCast(long[0..64]), .pattern = @constCast("*"), .action = .deny } }, .decision = .deny, .hidden = true },
         .{ .rules = &.{ .{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }, .{ .permission = @constCast(long[0..64]), .pattern = @constCast("*"), .action = .ask } }, .decision = .ask, .hidden = false },
         // A numbered alias fits the tool whose name it began with.
@@ -3203,7 +3195,7 @@ test "a deny or ask written with an alias an older fx cut short or numbered stil
     try std.testing.expectEqual(RuleDecision.deny, mcpRuleDecision(.{ .rules = &open_rules }, "mcp_select_tool", names));
 }
 
-test "a deny of an older name holds its tool whatever other servers list, beside a broader allow (#120)" {
+test "a deny of an older name holds its tool whatever other servers list, beside a broader allow" {
     // docs and docs_prod overlap, so docs_prod's `delete` has a hashed alias. Whatever docs lists, such as a
     // `prod_delete_2` whose permission name is `mcp_docs_prod_delete_2`, the rule decides from this tool's own names.
     const delete: McpNames = .{ .alias = "mcp_docs_prod_delete_0123456789abcdef", .permission = "mcp_docs_prod_delete" };
@@ -3464,7 +3456,7 @@ test "web_fetch exact matcher never calls generic url wildcard matcher" {
     try std.testing.expectEqual(RuleDecision.allow, try ruleDecisionFor(alloc, rules, "/tmp/workspace", "web_fetch", target, .none));
 }
 
-// #2153 and spec A2: a configured rule matches the command with its placement stripped
+// A configured rule matches the command with its placement stripped
 // (patternForRuleMatch), so a configured allow or deny applies to local and remote runs alike.
 // A remote run therefore never escapes a configured deny.
 test "a configured allow or deny for make matches a remote make as well as a local one" {

@@ -25,7 +25,7 @@ pub const Error = elicitation.Error || mrtr.Error || error{
     UnsupportedInputRequest,
 };
 
-pub const Questioner = struct {
+const Questioner = struct {
     context: *anyopaque,
     ask_fn: *const fn (
         *anyopaque,

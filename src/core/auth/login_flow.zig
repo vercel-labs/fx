@@ -50,10 +50,10 @@ const teams_page_first_max_bytes: usize = 1024 * 1024;
 /// Pages of `/v2/teams` fx reads, at the default 20 teams a page.
 const max_team_pages: usize = 10;
 const poll_wait_slice_ms: u64 = 100;
-pub const poll_request_timeout_ms: i64 = 15_000;
+const poll_request_timeout_ms: i64 = 15_000;
 const max_poll_interval_ms = std.math.maxInt(u64) / std.time.ns_per_ms;
 
-pub const LoginError = error{
+const LoginError = error{
     ClientIdMissing,
     LoginTimedOut,
     NoSession,
@@ -101,7 +101,7 @@ pub const Team = struct {
     }
 };
 
-pub const SelectedTeam = struct {
+const SelectedTeam = struct {
     id: []u8,
     slug: []u8,
 
@@ -539,7 +539,7 @@ pub const TeamValidationResult = enum {
     unanswered,
 };
 
-pub const TeamValidator = struct {
+const TeamValidator = struct {
     context: ?*anyopaque = null,
     validate_fn: *const fn (
         ?*anyopaque,
@@ -556,7 +556,7 @@ pub const TeamValidator = struct {
 
 /// Validates the proposed token/team authority before the existing selection
 /// mutation acquires its lock and commits durable state.
-pub fn validateAndSelectTeam(
+fn validateAndSelectTeam(
     alloc: Allocator,
     selection: *const TeamSelection,
     selected_index: usize,
@@ -572,7 +572,7 @@ pub fn validateAndSelectTeam(
     return selection.select(alloc, selected_index);
 }
 
-pub const SignInState = enum {
+const SignInState = enum {
     idle,
     polling,
     /// The save passed its gate and writes; a cancel now is too late.
@@ -598,9 +598,9 @@ pub const max_manual_code_bytes: usize = 4096;
 /// terminal (`decision_line.OneShot.beginSpan`), what a sign-in reads from
 /// stdin goes through the command's paste tracker too, so the command's end
 /// finishes a paste or line the read took part of before the terminal goes
-/// back (vercel-labs/fx/206, FXC-4585). The command sets it, on the thread
+/// back. The command sets it, on the thread
 /// that reads, and clears it at its end.
-pub const StdinWatch = struct {
+const StdinWatch = struct {
     ctx: *anyopaque,
     note: *const fn (*anyopaque, []const u8) void,
 };
@@ -614,7 +614,7 @@ pub fn noteStdinBytes(bytes: []const u8) void {
 
 /// `code` without bracketed paste markers, in `buffer`: a code pasted while
 /// paste mode is on comes between `ESC [ 200 ~` and `ESC [ 201 ~`, which are
-/// no part of it (FXC-4585). A code longer than `buffer` is returned as is.
+/// no part of it. A code longer than `buffer` is returned as is.
 fn withoutPasteMarkers(buffer: []u8, code: []const u8) []const u8 {
     if (code.len > buffer.len) return code;
     var kept: usize = 0;
@@ -675,7 +675,7 @@ pub const PreparedLogin = struct {
     }
 };
 
-pub const BrowserPreparedOptions = struct {
+const BrowserPreparedOptions = struct {
     issuer: []const u8,
     authorization_endpoint_suffix: []const u8,
     /// Ownership transfers to the returned login on success.
@@ -726,7 +726,7 @@ pub fn prepareBrowserLogin(
     };
 }
 
-pub const CompleteSignInFn = *const fn (
+const CompleteSignInFn = *const fn (
     ?*anyopaque,
     Allocator,
     oauth_transport.Provider,
@@ -737,13 +737,13 @@ pub const CompleteSignInFn = *const fn (
 /// Saves a sign-in's login. It passes `SaveGate.enter` under its store's
 /// lock, right before it writes, and returns `error.Cancelled` when the gate
 /// refuses.
-pub const SaveSignInFn = *const fn (?*anyopaque, Allocator, SignInCompletion, SaveGate) anyerror!void;
+const SaveSignInFn = *const fn (?*anyopaque, Allocator, SignInCompletion, SaveGate) anyerror!void;
 pub const SaveGate = save_gate.SaveGate;
-pub const FinishSignInFn = *const fn (?*anyopaque, Allocator, bool) void;
-pub const DeinitSignInContextFn = *const fn (?*anyopaque, Allocator) void;
-pub const SubmitManualCodeFn = *const fn (?*anyopaque, Allocator, []const u8) anyerror!void;
+const FinishSignInFn = *const fn (?*anyopaque, Allocator, bool) void;
+const DeinitSignInContextFn = *const fn (?*anyopaque, Allocator) void;
+const SubmitManualCodeFn = *const fn (?*anyopaque, Allocator, []const u8) anyerror!void;
 
-pub const SignInRuntimeDeps = struct {
+const SignInRuntimeDeps = struct {
     ctx: ?*anyopaque = null,
     deinit_ctx: ?DeinitSignInContextFn = null,
     oauth_transport: oauth_transport.Provider = oauth_transport.unavailable_provider,
@@ -762,7 +762,7 @@ pub const SignInRuntimeDeps = struct {
 };
 
 /// What a team sign-in needs besides the sign-in itself.
-pub const TeamSignInOptions = struct {
+const TeamSignInOptions = struct {
     team_id: []const u8,
     /// Checks the teams with the new login; null skips the checks.
     checker: ?TeamChecker = null,
@@ -887,7 +887,7 @@ pub const DiscardedSignIn = struct {
 /// Tokens a retired sign-in attempt dropped after its provider granted them,
 /// with the source that attempt signed in to, so the caller revokes them as
 /// that source even after a newer sign-in started (`SignInRuntime.takeLate`).
-pub const LateSignIn = struct {
+const LateSignIn = struct {
     tokens: DiscardedSignIn,
     source: credentials.Source,
 };
@@ -1952,7 +1952,7 @@ const supports_cli_interrupt = !builtin.is_test and switch (builtin.target.os.ta
 
 /// Which signal a `CliInterrupt` scope took. A hang-up wins over a Ctrl+C:
 /// once the terminal is gone, fx ends quietly.
-pub const CaughtSignal = enum(u8) {
+const CaughtSignal = enum(u8) {
     none,
     interrupt,
     hang_up,
@@ -1968,7 +1968,7 @@ pub const CaughtSignal = enum(u8) {
     }
 };
 
-pub const CliInterruptOptions = struct {
+const CliInterruptOptions = struct {
     /// Also take SIGHUP, the terminal's hang-up.
     hang_up: bool = false,
     /// Set when a signal comes, so the request in flight stops. Borrowed: it
@@ -2214,7 +2214,7 @@ fn keepUnsavedSession(alloc: Allocator, session: oauth_session.Session, err: any
 /// the new login would have been saved with, or null when it had none. The
 /// team's name and slug come from Vercel, so they are written terminal-safe.
 /// The caller owns the returned text.
-pub fn newLoginKeptText(alloc: Allocator, target: ?Team) Allocator.Error![]u8 {
+fn newLoginKeptText(alloc: Allocator, target: ?Team) Allocator.Error![]u8 {
     const kept = "fx kept your earlier login.";
     const team = target orelse return alloc.dupe(u8, "Vercel lists no team for the new login, so " ++ kept);
     const name = text_utils.terminalSafe(team.name);
@@ -2411,6 +2411,7 @@ pub fn loadTeamSelection(
 
         var loaded = (try mutation.load(alloc)) orelse return LoginError.NoSession;
         errdefer loaded.deinit(alloc);
+        try credentials.readyOldLoginForPick(alloc, transport, &mutation, &loaded);
         if (loaded.expired(io_mod.milliTimestamp())) {
             try credentials.refreshFxSession(alloc, transport, &mutation, &loaded);
         }
@@ -2607,7 +2608,7 @@ fn pollForTokenWithPrompt(
     });
 }
 
-pub const LoginPollDeps = struct {
+const LoginPollDeps = struct {
     ctx: ?*anyopaque = null,
     now_ms: *const fn (?*anyopaque) i64 = realNowMs,
     poll_device_token: *const fn (
@@ -4891,8 +4892,8 @@ test "a team check that fails waits for every other check of its batch before it
 
 test "a team sign-in keeps the new login only when AI Gateway serves the team with it, and revokes it otherwise" {
     const alloc = std.testing.allocator;
-    // Dec 3, with fx's own client: after SSO the target team is no longer
-    // limited, and Vercel Labs becomes limited instead.
+    // With fx's own client, after SSO the target team is no longer limited,
+    // and Vercel Labs becomes limited instead.
     const signed_in_teams =
         \\{"teams":[
         \\{"id":"team_saml","slug":"internal-playground","name":"Internal Playground","limited":false,"saml":{"enforced":true}},
@@ -6129,7 +6130,7 @@ test "VT-8(e) withheld token HTTP poll has bounded timeout cancel restart and de
     if (deinit_fixture.failure) |err| return err;
 }
 
-test "FXC-2532: a login wait checks the terminal before each slice while the browser prompt is off" {
+test "a login wait checks the terminal before each slice while the browser prompt is off" {
     const alloc = std.testing.allocator;
     var state = LoginPollTestState.init(alloc, &.{});
     state.hang_up_at = 2;
@@ -6142,7 +6143,7 @@ test "FXC-2532: a login wait checks the terminal before each slice while the bro
     try std.testing.expectEqual(@as(usize, 0), state.wait_calls.items.len);
 }
 
-test "FXC-2532: a login wait checks the terminal before each slice after the browser prompt opened" {
+test "a login wait checks the terminal before each slice after the browser prompt opened" {
     const alloc = std.testing.allocator;
     var state = LoginPollTestState.init(alloc, &.{});
     state.hang_up_at = 2;
@@ -6155,7 +6156,7 @@ test "FXC-2532: a login wait checks the terminal before each slice after the bro
     try std.testing.expectEqual(@as(usize, 0), state.wait_calls.items.len);
 }
 
-test "FXC-2532: a login wait checks the terminal before each slice while it waits for Enter" {
+test "a login wait checks the terminal before each slice while it waits for Enter" {
     const alloc = std.testing.allocator;
     var state = LoginPollTestState.init(alloc, &.{});
     state.hang_up_at = 2;
@@ -6169,17 +6170,17 @@ test "FXC-2532: a login wait checks the terminal before each slice while it wait
     try std.testing.expectEqual(@as(usize, 0), state.open_count);
 }
 
-test "FXC-2568: a login poll checks process stdio for a hang-up only when the CLI asks for it" {
+test "a login poll checks process stdio for a hang-up only when the CLI asks for it" {
     const defaults: LoginPollDeps = .{};
     try std.testing.expect(defaults.terminal_hung_up == &unavailableTerminalHungUp);
 }
 
-test "FXC-2595: a login poll reads process stdin for Enter only when the CLI asks for it" {
+test "a login poll reads process stdin for Enter only when the CLI asks for it" {
     const defaults: LoginPollDeps = .{};
     try std.testing.expect(defaults.wait_for_enter == &unavailableWaitForEnter);
 }
 
-test "FXC-2615: an unavailable Enter wait sleeps its timeout before it reports no Enter" {
+test "an unavailable Enter wait sleeps its timeout before it reports no Enter" {
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     try std.testing.expect(!(try unavailableWaitForEnter(null, 25)));
     // The sleep runs on the real clock and this reads the awake clock in whole
@@ -6187,7 +6188,7 @@ test "FXC-2615: an unavailable Enter wait sleeps its timeout before it reports n
     try std.testing.expect(elapsedAwakeMs(started) >= 15);
 }
 
-test "FXC-2532: failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {
+test "failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {
     const test_pty = @import("../shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 

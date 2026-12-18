@@ -2,6 +2,8 @@ const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const host_target = @import("../../core/hosts/target.zig");
+const experiment_build = @import("../../core/config/experiment_build.zig");
+const has_runner = experiment_build.included and !host_target.is_wasm;
 const fx_version = @import("../../version.zig").version;
 const command_admission = @import("../../core/permissions/command_admission.zig");
 const command_contract = @import("../../core/execution/command_contract.zig");
@@ -55,7 +57,7 @@ pub const Action = enum {
 
 const ShellKind = enum { executable };
 
-pub const ShellInput = struct {
+const ShellInput = struct {
     kind: ShellKind,
     path: []const u8,
     clean_start: bool = false,
@@ -76,14 +78,14 @@ pub const Input = struct {
     force: bool = false,
 };
 
-pub const public_field_names = blk: {
+const public_field_names = blk: {
     const field_names = @typeInfo(Input).@"struct".field_names;
     var names: [field_names.len][]const u8 = undefined;
     for (field_names, 0..) |field_name, index| names[index] = field_name;
     break :blk names;
 };
 
-pub const ActionFieldContract = struct {
+const ActionFieldContract = struct {
     allowed: []const []const u8,
     required: []const []const u8,
     conflicts: []const tool_result_errors.TerminalActionFieldConflict = &.{},
@@ -93,7 +95,7 @@ const run_fields = [_][]const u8{ "action", "command", "cwd", "profile", "shell"
 const run_fields_with_runner = run_fields ++ [_][]const u8{runner_key};
 
 fn runFields(runner_field: bool) []const []const u8 {
-    return if (runner_field) &run_fields_with_runner else &run_fields;
+    return if (has_runner and runner_field) &run_fields_with_runner else &run_fields;
 }
 
 pub fn actionFieldContract(action: Action) ActionFieldContract {
@@ -325,7 +327,7 @@ const runner_value_message = "runner must be \"local\" or \"remote\"";
 /// Whether the runner field is on for this surface. WASM never loads a sandbox policy (A4), so the field
 /// is never offered there.
 fn runnerFieldOn(ctx: tool_dispatch.DispatchContext) bool {
-    if (comptime host_target.is_wasm) return false;
+    if (comptime !has_runner) return false;
     return ctx.sandbox_policy != null;
 }
 
@@ -337,7 +339,7 @@ fn isRunnerWord(value: std.json.Value) bool {
 /// `remote` is refused before anything else is read. Other actions are left to
 /// the field check, which refuses `runner` on them.
 fn runnerValueProblem(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!?[]u8 {
-    if (comptime host_target.is_wasm) return null;
+    if (comptime !has_runner) return null;
     if (ctx.sandbox_policy == null) return null;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
@@ -497,7 +499,7 @@ fn decodeInputFor(
 /// returns its request. Without the runner field, the field check has already
 /// refused `runner`, so nothing is removed.
 fn takeRunner(object: *std.json.ObjectMap, action: Action, runner_field: bool) ?sandbox_runner.Request {
-    if (comptime host_target.is_wasm) return null;
+    if (comptime !has_runner) return null;
     if (!runner_field or action != .run) return null;
     const value = object.get(runner_key) orelse return null;
     _ = object.orderedRemove(runner_key);
@@ -701,7 +703,7 @@ fn requestCorrectionFor(
     }
     // A suggested retry keeps a valid runner, so the retry is placed the same
     // way. An invalid one is refused with the E1 text instead.
-    if (!host_target.is_wasm and runner_field and action == .run) {
+    if (has_runner and runner_field and action == .run) {
         if (object.get(runner_key)) |value| {
             if (isRunnerWord(value)) {
                 try canonical.put(arena, runner_key, value);
@@ -963,7 +965,7 @@ fn callRun(
     };
     const placed_ctx = approved_run.ctx;
     // A run never places away from this machine on WASM (A4), so it has no reason line there.
-    const reason_line = if (comptime host_target.is_wasm) null else try sandbox_runner.reasonLine(request_arena, approved_run.reason, @tagName(placed_ctx.placement));
+    const reason_line = if (comptime !has_runner) null else try sandbox_runner.reasonLine(request_arena, approved_run.reason, @tagName(placed_ctx.placement));
     const timeout_ms = if (input.timeout_ms) |value|
         std.math.cast(usize, value) orelse return unavailable(ctx)
     else
@@ -984,6 +986,7 @@ fn callRun(
         .extra_environment = if (bridge_registration) |registration| registration.environment(bridgeTell()) else &.{},
         .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
         .max_output_bytes = ctx.max_command_output_bytes,
+        .monitor_output = ctx.monitor_output,
         .timeout_ms = timeout_ms,
         .command_artifact_dir = ctx.command_artifact_dir,
         .replay_capability = ctx.session_child_capability,
@@ -1005,7 +1008,7 @@ fn callRun(
     defer prepared.deinit(ctx.allocator);
     // The host's note for a placed run (N7, N6) goes in the notice of the call that reports its
     // end, with the reason line. `finishPrepared` leaves a run's note to this call.
-    const host_line: ?[]const u8 = if (comptime host_target.is_wasm) null else if (runtime.takeHostNoteAtEnd(execution_id, prepared.snapshot.state)) |note|
+    const host_line: ?[]const u8 = if (comptime !has_runner) null else if (runtime.takeHostNoteAtEnd(execution_id, prepared.snapshot.state)) |note|
         try hostNoteLine(request_arena, note)
     else
         null;
@@ -1033,7 +1036,7 @@ fn hostNoteLine(alloc: Allocator, note: managed_execution.HostNote) Allocator.Er
 /// Adds the host's N6 or N7 line to a result body, when the placed command has one to report
 /// (`Runtime.takeHostNoteAtEnd`). Frees `body` only when it returns the new one.
 fn withHostNote(alloc: Allocator, runtime: *managed_execution.Runtime, execution_id: []const u8, state: managed_execution.SnapshotState, body: []u8) Allocator.Error![]u8 {
-    if (comptime host_target.is_wasm) return body;
+    if (comptime !has_runner) return body;
     const note = runtime.takeHostNoteAtEnd(execution_id, state) orelse return body;
     const line = try hostNoteLine(alloc, note);
     defer alloc.free(line);
@@ -1138,7 +1141,7 @@ test "only a command that runs on this machine reaches the fx mcp call bridge" {
 fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Registration {
     if (comptime !mcp_call_bridge.supported) return null;
     const agent = ctx.mcp_call_agent orelse return null;
-    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, .{
+    return mcp_call_bridge.registerForBuild(experiment_build.included, agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, .{
         .chat = ctx.program_identity.session_id,
         .agent = ctx.program_identity.agent,
         .workspace_root = if (ctx.workspace_root.len > 0) ctx.workspace_root else null,
@@ -1826,6 +1829,7 @@ fn callInteract(
 /// A monitor's command is the monitor tool's: a read or a stop here would take
 /// its output or its end from the events that carry them.
 fn refuseMonitor(ctx: tool_dispatch.DispatchContext, session_id: []const u8) Allocator.Error!?tool_dispatch.ToolResult {
+    if (comptime !experiment_build.included) return null;
     const registry = ctx.monitors orelse return null;
     const monitor_id = (try registry.monitorIdForExecution(ctx.allocator, session_id)) orelse return null;
     defer ctx.allocator.free(monitor_id);
@@ -1895,7 +1899,7 @@ fn placementFailure(
     err: tool_admission.PlaceError,
     refusal: sandbox_runner.Refusal,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    if (comptime host_target.is_wasm) return unavailable(ctx);
+    if (comptime !has_runner) return unavailable(ctx);
     const sandbox = ctx.sandbox_policy orelse return unavailable(ctx);
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
@@ -1985,7 +1989,7 @@ fn remoteSetupRefusal(
     command: []const u8,
     runner: ?sandbox_runner.Request,
 ) tool_dispatch.DispatchError!?[]const u8 {
-    if (comptime host_target.is_wasm) return null;
+    if (comptime !has_runner) return null;
     const policy = ctx.sandbox_policy orelse return null;
     if (!policy.needsVercelDestination(ctx.workspace_root, command, runner)) return null;
     const intent = switch (try loadSetupIntent(ctx.allocator, arena, policy.fx_home, ctx.workspace_root)) {
@@ -2031,7 +2035,7 @@ fn sandboxRefusal(
     ctx: tool_dispatch.DispatchContext,
     command: []const u8,
 ) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
-    if (comptime host_target.is_wasm) return null;
+    if (comptime !has_runner) return null;
     const sandbox = ctx.sandbox_policy orelse return null;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
@@ -2081,7 +2085,7 @@ fn callTtyRun(
         runner,
         &refusal,
     ) catch |err| return placementFailure(ctx, err, refusal);
-    const reason_line = try sandbox_runner.reasonLine(shell_arena_state.allocator(), placed.reason, @tagName(placed.placement));
+    const reason_line = if (comptime has_runner) try sandbox_runner.reasonLine(shell_arena_state.allocator(), placed.reason, @tagName(placed.placement)) else null;
     var login_shell_buffer: [4096]u8 = undefined;
     const configured = shell_resolver.configuredLoginShellInto(&login_shell_buffer);
     const shell = ttyShell(shell_arena_state.allocator(), input, configured) catch |err|
@@ -3790,7 +3794,7 @@ test "a built-in remote run with no config is admitted, and a refused setup star
     }
 }
 
-test "FXC-2113: a shell placement refusal gives the plain provider reason as display text" {
+test "a shell placement refusal gives the plain provider reason as display text" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
@@ -3829,7 +3833,7 @@ test "FXC-2113: a shell placement refusal gives the plain provider reason as dis
     try std.testing.expectEqualStrings(tool_admission.refusal_prefix ++ "the sandbox provider cannot be used: fx-test \"reason", plain);
 }
 
-test "FXC-2621: a settings read refusal fills the display sink with the plain settings path" {
+test "a settings read refusal fills the display sink with the plain settings path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home_name = "bad\x1b[31m\x07\n\"home";
@@ -3865,7 +3869,7 @@ test "FXC-2621: a settings read refusal fills the display sink with the plain se
     try std.testing.expect(std.mem.findScalar(u8, plain, '\n') == null);
 }
 
-test "FXC-2621: an ensureRemote refusal fills the display sink with the plain workspace folder" {
+test "an ensureRemote refusal fills the display sink with the plain workspace folder" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
@@ -6909,7 +6913,7 @@ test "a stop failure counts as busy only for a retryable capacity refusal" {
     try std.testing.expect(!(try stopFailure(alloc, success, &code_buffer)).busy);
 }
 
-test "FXC-2254: stopFailure returns OutOfMemory instead of none on parse OOM" {
+test "stopFailure returns OutOfMemory instead of none on parse OOM" {
     const alloc = testing_allocator.no_resize;
     const body = try alloc.dupe(u8, "{\"error\":{\"code\":\"TerminalCapacityExceeded\",\"retryable\":true}}");
     const result: tool_dispatch.ToolResult = .{ .failure = body };

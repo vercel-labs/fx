@@ -60,7 +60,7 @@ pub const FileApprovalScreenRowKind = union(enum) {
     hint,
 };
 
-pub const ComposedFileApprovalScreenRow = struct {
+const ComposedFileApprovalScreenRow = struct {
     text: std.ArrayList(u8),
     complete: bool,
 };
@@ -232,7 +232,7 @@ const InlineCommandProjection = struct {
 /// Terminal-safe command text for approval surfaces. LF is retained as a
 /// structural row boundary; every other control and invalid byte follows the
 /// shared terminal-safe encoding policy.
-pub const ProjectedCommandText = struct {
+const ProjectedCommandText = struct {
     bytes: []u8,
 
     pub fn deinit(self: *ProjectedCommandText, alloc: Allocator) void {
@@ -240,7 +240,7 @@ pub const ProjectedCommandText = struct {
     }
 };
 
-pub fn projectCommandText(
+fn projectCommandText(
     alloc: Allocator,
     command: []const u8,
 ) !ProjectedCommandText {
@@ -382,7 +382,7 @@ pub const CommandSegmentIterator = struct {
     }
 };
 
-// From #6337's deep review (FXC-4655): the alternate screen finds the row
+// The alternate screen finds the row
 // where the command starts by each segment's place in the command, so every
 // segment, an empty one too, is a slice of the command.
 test "every command segment, an empty one too, is a slice of the command" {
@@ -451,7 +451,7 @@ const file_approval_right_margin: usize = 2;
 const file_approval_choice_prefix_width: usize = 7;
 const file_approval_line_number_min_width: usize = 5;
 
-pub const FileApprovalRowKind = union(enum) {
+const FileApprovalRowKind = union(enum) {
     top_divider,
     header,
     header_preview_spacer,
@@ -479,7 +479,7 @@ const FileApprovalHeaderProjection = struct {
     action_visible: bool = false,
 };
 
-pub const FileApprovalProjection = struct {
+const FileApprovalProjection = struct {
     rows: [max_file_approval_projected_rows]FileApprovalRowKind = undefined,
     row_count: usize = 0,
     header: FileApprovalHeaderProjection,
@@ -2196,7 +2196,7 @@ fn writeApprovalActionLine(
     try writer.print("  {s}", .{target});
 }
 
-pub fn commandTarget(label: []const u8) ?[]const u8 {
+fn commandTarget(label: []const u8) ?[]const u8 {
     if (commandLabelPrefix(label) == null) return null;
     return approvalActionTarget(approvalTarget(label));
 }
@@ -2776,8 +2776,6 @@ test "a command's rows leave no blank row when only spaces come between a cut an
     try std.testing.expect((try segments.next()) == null);
 }
 
-// From #5544's deep review (FXC-3890): a mark that a break left alone, such
-// as one between two spaces, took a row of its own, which drew blank.
 test "a command's rows leave no blank row for a mark that a break leaves alone" {
     const Case = struct { command: []const u8, rows: []const []const u8 };
     const cases = [_]Case{
@@ -3047,7 +3045,7 @@ test "approval panel renders typed amendment in the selected choice row" {
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 120);
 }
 
-// From #6337's deep review (FXC-4655): an amended choice's row paints its
+// An amended choice's row paints its
 // prefix and the person's own draft, which scrolls to fit, so the prefix is
 // the label a frame must show whole, not the placeholder before typing.
 test "an amended yes counts as whole when its row shows the prefix the row paints" {
@@ -3109,9 +3107,9 @@ test "approval panel keeps the amendment tail and cursor visible" {
 }
 
 test "approval panel draws an amendment whose cursor sits inside one joined character" {
-    // FXC-3400: a paste at the start of a draft that starts with a joiner
+    // A paste at the start of a draft that starts with a joiner
     // leaves the cursor inside one joined character, and the panel row
-    // panicked at the widths where the draft has 1 or 2 columns.
+    // must not panic at the widths where the draft has 1 or 2 columns.
     const alloc = std.testing.allocator;
     var prompt = ApprovalPrompt{};
     defer prompt.deinit(alloc);
@@ -3128,8 +3126,8 @@ test "approval panel draws an amendment whose cursor sits inside one joined char
 }
 
 test "an approval draft cut at its start leaves out the marks of the character it cuts" {
-    // From #4651's deep review: the window kept the accent of the character
-    // it left out, which joined the choice's prefix drawn before the draft.
+    // The window leaves out the accent of the character it cuts, which would
+    // join the choice's prefix drawn before the draft.
     const draft = "\u{6f22}\u{0301}x";
     const cut = approvalDraftWindow(draft, draft.len, 2);
     try std.testing.expectEqualStrings("x", cut.before);
@@ -3137,7 +3135,7 @@ test "an approval draft cut at its start leaves out the marks of the character i
     const kept_draft = "ae\u{0301}x";
     const kept = approvalDraftWindow(kept_draft, kept_draft.len, 3);
     try std.testing.expectEqualStrings("e\u{0301}x", kept.before);
-    // From #4684's deep review: a window that cuts nothing keeps a mark at
+    // A window that cuts nothing keeps a mark at
     // the draft's start, which belongs to no character it leaves out.
     const leading = approvalDraftWindow("\u{0301}x", "\u{0301}x".len, 3);
     try std.testing.expectEqualStrings("\u{0301}x", leading.before);
@@ -3153,7 +3151,7 @@ test "an approval draft cut at its start leaves out the marks of the character i
 }
 
 test "approval panel row draws no mark of a cut character on the choice before the draft" {
-    // From #4684's deep review: the cut draft's accent landed on the last
+    // The cut draft's accent must never land on the last
     // cell of the choice drawn before the draft. Every width that cuts the
     // wide character must leave its mark out of the row.
     const alloc = std.testing.allocator;
@@ -3185,10 +3183,10 @@ test "approval panel row draws no mark of a cut character on the choice before t
 }
 
 test "an approval draft window with its cursor inside one character never cuts past the cursor" {
-    // FXC-3400: after a paste before a joiner, the cursor sits inside one
-    // joined character. The cut measured that character in the whole draft,
-    // where it ends past the cursor, so the window's start passed its end and
-    // fx panicked.
+    // After a paste before a joiner, the cursor sits inside one
+    // joined character. The cut must not measure that character in the whole
+    // draft, where it ends past the cursor, which puts the window's start past
+    // its end and panics.
     const family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
     const inside = approvalDraftWindow(family, "\u{1F468}".len, 2);
     try std.testing.expectEqualStrings("", inside.before);
@@ -3729,8 +3727,8 @@ fn composeInlineApprovalRowsAndFree(alloc: Allocator, approval: ApprovalProjecti
 }
 
 test "an approval placeholder that runs out of memory while it grows gives the row back" {
-    // From #4679's deep review: the placeholder hands the row to a writer,
-    // and a write that failed left the writer holding the row's bytes.
+    // The placeholder hands the row to a writer, and a failed write must not
+    // leave the writer holding the row's bytes.
     const placeholder = "and tell fx what to do " ++ text_utils.repeat("x", 300);
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
@@ -3755,7 +3753,7 @@ test "inline approval rows that run out of memory while they grow are freed" {
     const alloc = std.testing.allocator;
     // Rows long enough to grow more than once, so a later growth can fail
     // after an earlier one. The action row draws an MCP tool's arguments
-    // with its own cut. From #4679's deep review: a request with no preview
+    // with its own cut. A request with no preview
     // grows the action row, and a long explanation grows the row below it,
     // more than once each at 200 columns.
     const Case = struct { request: permission_request.PermissionRequest, width: u16 };

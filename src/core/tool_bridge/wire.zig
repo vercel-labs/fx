@@ -122,7 +122,7 @@ pub const max_header_bytes: usize = 4 * 1024;
 pub const max_arguments_depth: usize = server_json_depth.max_server_json_depth;
 /// The deepest request line: the outer request object plus its arguments. The check runs before the parse
 /// because std.json.Stringify aborts past 256 levels, and the arguments are written back out with it.
-pub const max_request_depth: usize = max_arguments_depth + 1;
+const max_request_depth: usize = max_arguments_depth + 1;
 
 pub const token_hex_len = 2 * @sizeOf(mcp_call.Token);
 
@@ -198,6 +198,10 @@ pub const RequestError = error{ MalformedRequest, OutOfMemory };
 
 /// Parses one request line. The result borrows from `arena`.
 pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
+    return parseRequestForBuild(arena, line, true);
+}
+
+pub fn parseRequestForBuild(arena: Allocator, line: []const u8, comptime session_commands: bool) RequestError!Request {
     if (json_depth.exceedsDepth(line, max_request_depth)) return error.MalformedRequest;
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -223,9 +227,9 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
         .list => .{ .list = try nonEmptyString(object, "server") },
         .search => .{ .search = try nonEmptyString(object, "query") },
         .help => .{ .help = try nonEmptyString(object, "tool") },
-        .hello => .hello,
-        .info => .info,
-        .status => .{ .status = try stringField(object, "text") },
+        .hello => if (session_commands) .hello else return error.MalformedRequest,
+        .info => if (session_commands) .info else return error.MalformedRequest,
+        .status => if (session_commands) .{ .status = try stringField(object, "text") } else return error.MalformedRequest,
     };
     return .{
         .version = @intCast(version.integer),
@@ -416,6 +420,24 @@ test "a request line round-trips, and a bad token parses as no token" {
 
     const forged = try parseRequest(arena, "{\"v\":1,\"token\":\"nothex\",\"op\":\"call\",\"tool\":\"t\",\"arguments\":{}}");
     try std.testing.expect(forged.token == null);
+}
+
+test "stable bridge accepts MCP requests but not session commands" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const operations = [_]Operation{ .hello, .info, .{ .status = "working" }, .{ .list = "server" }, .{ .call = .{ .tool = "t", .arguments_json = "{}" } } };
+    for (operations) |operation| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeRequest(&out.writer, @splat(0x02), operation);
+        const line = out.written();
+        const request = parseRequestForBuild(arena, line[0 .. line.len - 1], false);
+        if (operation.context() != null) {
+            try std.testing.expectError(error.MalformedRequest, request);
+        } else {
+            try std.testing.expectEqual(std.meta.activeTag(operation), std.meta.activeTag((try request).operation));
+        }
+    }
 }
 
 test "hello and info round-trip with no fields, and are context requests, not lookups" {

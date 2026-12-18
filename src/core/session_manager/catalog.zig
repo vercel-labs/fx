@@ -808,8 +808,10 @@ pub const Catalog = struct {
             error.OutOfMemory => error.OutOfMemory,
             error.TooLarge => error.Io,
         };
+        diag.CloseTrace.begin("index_lock");
         const lock = try cat.acquireIndexLock();
         defer cat.releaseIndexLock(lock);
+        diag.CloseTrace.begin("index_write");
         const file = s.openFile(env.root, index_name, .read_write) catch |err| switch (err) {
             error.NotFound => s.createFile(env.root, index_name) catch |io_err| return storage.ioFault(io_err),
             else => |io_err| return storage.ioFault(io_err),
@@ -822,9 +824,11 @@ pub const Catalog = struct {
         s.writeAt(file, line.items, end) catch |io_err| return storage.ioFault(io_err);
         const size = end + line.items.len;
         if (size <= env.options.index_compact_bytes or size <= 2 * cat.lock.baseline_bytes.load(.monotonic)) {
+            diag.CloseTrace.begin("index_refresh");
             cat.refreshRecent(file, size, line.items);
             return;
         }
+        diag.CloseTrace.begin("index_compact");
         const bytes = (try cat.readIndex(gpa)).bytes;
         defer gpa.free(bytes);
         var index = try Index.fold(gpa, bytes);
@@ -997,6 +1001,7 @@ pub const Catalog = struct {
         var sleeps: u64 = 0;
         // flock has no timed wait, so the wait polls a non-blocking try between short sleeps.
         while (!(s.tryLock(file) catch |io_err| return storage.ioFault(io_err))) : (sleeps += 1) {
+            if (sleeps == 0) diag.CloseTrace.begin("index_lock_wait");
             const elapsed_ms = lock_wait.elapsedMs(started, std.Io.Timestamp.now(s.io, .awake));
             switch (lock_wait.afterFailedTry(wait, elapsed_ms, sleeps)) {
                 .give_up => return error.Busy,
@@ -2557,7 +2562,7 @@ const catalog_model_tests = struct {
         }) |shape| {
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(gpa);
-            // A time too new and one turn too few: what rauchg's list showed.
+            // A time too new and one turn too few.
             const line = try gpa.print(
                 "{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":{d},\"updated\":{d},\"turns\":0,\"opened\":[0,0,0,0,0]{s}",
                 .{ id, truth.updated + 1000, truth.updated + 5000, shape.stamp },
