@@ -12881,7 +12881,7 @@ fn processQueuedPromptLoop(
     earlier_run: *EarlierRun,
 ) !void {
     // A refresh can move the job to another Vercel team (see
-    // `refreshGatewayCredentialForJob`), so the loop keeps its own copy.
+    // `refreshGatewayCredentialForJobPinned`), so the loop keeps its own copy.
     var job = initial_job;
     var request_capabilities = initial_request_capabilities;
     // The image route core's turn state. This loop is its shell: it runs each

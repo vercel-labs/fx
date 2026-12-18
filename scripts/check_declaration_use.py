@@ -16,10 +16,20 @@ literal, and nowhere in the Zig standard library, which can call a name such as
 `export` and `extern` declarations stay: the linker or C uses them.
 
 Needless `pub`: a top-level `pub` declaration whose name occurs in no other
-tracked Zig file, as code or in a string literal. A file the build compiles as
-a root keeps its `pub` declarations, which Zig itself looks up, and so does a
-file that lists declarations with std.testing.refAllDecls,
-std.meta.declarations, or `.decls`, which see only `pub` ones.
+tracked Zig file, as code or in a string literal, and nowhere in the standard
+library. std finds `main`, `panic`, `std_options`, `format`, and
+`jsonStringify` with @hasDecl, which sees only `pub` declarations of another
+file, so dropping `pub` there would change behavior with no compile error.
+
+Reflection finds declarations by names the source never spells out, so:
+- A file that lists declarations (std.meta.declarations or `.decls`) keeps all
+  of its declarations, and the files it imports and the files that import it
+  keep their `pub` ones, which are the ones a listing sees.
+- Files around a std.testing.refAllDecls call, which compiles every `pub`
+  declaration of a type, keep their `pub` too.
+- A declaration whose name starts or ends with a string literal joined with
+  `++` inside @hasDecl, @hasField, @field, or hasFn is used and keeps its
+  `pub`: `"get" ++ name` reaches `getCircle`.
 
 A wrong finding blocks good code, while a missed one only leaves dead weight,
 so every doubt counts as a use: a name declared twice is used as soon as it
@@ -32,6 +42,7 @@ Run from the repository root: python3 -m scripts.check_declaration_use
 from __future__ import annotations
 
 import argparse
+import posixpath
 import re
 import shutil
 import sys
@@ -47,8 +58,12 @@ from scripts.zig_imports import display
 SOURCE_DIR = "src/"
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 LINKED = re.compile(r"\s*(pub\s+)?(export|extern)\b")
-BUILD_ROOT = re.compile(r'b\.path\("(src/[^"]+\.zig)"\)')
-LISTS_DECLS = re.compile(r"\brefAllDecls\s*\(|\bstd\.meta\.declarations\s*\(|\.decls\b")
+PUB = re.compile(r"\s*pub\b")
+LISTS_DECLS = re.compile(r"\bmeta\.declarations\s*\(|\.decls\b")
+COMPILES_DECLS = re.compile(r"\brefAllDecls\s*\(")
+FINDS_BY_NAME = re.compile(r"(?:@hasDecl|@hasField|@field|\bhasFn)\s*\(")
+STRING = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+NOT_A_FILE = {"std", "builtin", "root", "build_options"}
 
 
 @dataclass(frozen=True, order=True)
@@ -77,14 +92,59 @@ def std_names() -> set[str]:
     return names
 
 
-def build_roots(sources: Mapping[str, str]) -> set[str]:
-    """The files under src/ that the build compiles as a root: those a build*.zig file
-    names with b.path, and every file directly in src/."""
-    roots = {path for path in sources if path.startswith(SOURCE_DIR) and "/" not in path[len(SOURCE_DIR):]}
-    for path, text in sources.items():
-        if "/" not in path and path.startswith("build") and path.endswith(".zig"):
-            roots.update(BUILD_ROOT.findall(text))
-    return roots
+def call_arguments(text: str, open_paren: int) -> str:
+    """The text between the parenthesis at `open_paren` and the one that closes it."""
+    depth = 0
+    index = open_paren
+    while index < len(text):
+        char = text[index]
+        if char == '"':
+            match = STRING.match(text, index)
+            index = match.end() if match else index + 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_paren + 1 : index]
+        index += 1
+    return text[open_paren + 1 :]
+
+
+def name_parts(sources: Mapping[str, str]) -> set[str]:
+    """The string literals joined with `++` inside @hasDecl, @hasField, @field, or hasFn:
+    parts of declaration names that reflection builds."""
+    parts: set[str] = set()
+    for text in sources.values():
+        for call in FINDS_BY_NAME.finditer(text):
+            arguments = call_arguments(text, call.end() - 1)
+            if "++" in arguments:
+                parts.update(part for part in STRING.findall(arguments) if part)
+    return parts
+
+
+def imported_files(path: str, fact: zig_facts.Facts, by_stem: Mapping[str, set[str]]) -> set[str]:
+    """The tracked files `path` imports: by relative path, or by module name, as every
+    tracked file with that stem, since only the build knows which one a name means."""
+    files: set[str] = set()
+    for _line, target in fact.imports:
+        if target.endswith(".zig"):
+            files.add(posixpath.normpath(posixpath.join(posixpath.dirname(path), target)))
+        elif target not in NOT_A_FILE:
+            files.update(by_stem.get(target, ()))
+    return files
+
+
+def around(listing: set[str], imports: Mapping[str, set[str]]) -> set[str]:
+    """The `listing` files, the files they import, and the files that import them."""
+    near = set(listing)
+    for path, targets in imports.items():
+        if path in listing:
+            near.update(targets)
+        elif targets & listing:
+            near.add(path)
+    return near
 
 
 def find(facts: Mapping[str, zig_facts.Facts], sources: Mapping[str, str], std: set[str]) -> tuple[list[Finding], list[Finding]]:
@@ -108,11 +168,23 @@ def find(facts: Mapping[str, zig_facts.Facts], sources: Mapping[str, str], std: 
             if not span.in_test:
                 sites[span.name].add((path, span.line))
     strings_naming = {word for fact in facts.values() for word in WORD.findall(fact.strings or "")}
+    parts = name_parts(sources)
+
+    def built_by_reflection(name: str) -> bool:
+        return any(name.startswith(part) or name.endswith(part) for part in parts)
 
     def unused(name: str) -> bool:
-        return occurrences[name] <= len(sites[name]) and name not in strings_naming and name not in std
+        return occurrences[name] <= len(sites[name]) and name not in strings_naming and name not in std and not built_by_reflection(name)
 
-    roots = build_roots(sources)
+    by_stem: defaultdict[str, set[str]] = defaultdict(set)
+    for path in facts:
+        by_stem[posixpath.splitext(posixpath.basename(path))[0]].add(path)
+    imports = {path: imported_files(path, fact, by_stem) for path, fact in facts.items()}
+    listing = {path for path, fact in facts.items() if LISTS_DECLS.search(fact.code or "")}
+    compiling = {path for path, fact in facts.items() if COMPILES_DECLS.search(fact.code or "")}
+    listed = around(listing, imports)
+    keeps_pub = listed | around(compiling, imports)
+
     dead: list[Finding] = []
     needless: list[Finding] = []
     for path, fact in facts.items():
@@ -120,21 +192,25 @@ def find(facts: Mapping[str, zig_facts.Facts], sources: Mapping[str, str], std: 
             continue
         lines = sources[path].split("\n")
         top_lines: set[int] = set()
-        lists_decls = LISTS_DECLS.search(fact.code or "") is not None
         for first, _last, is_test, reach, name in fact.decls:
             if name is None or is_test:
                 continue
             top_lines.add(first)
             if LINKED.match(lines[first - 1] if first <= len(lines) else ""):
                 continue
+            if path in listing or (reach and path in listed):
+                continue
             if unused(name):
                 dead.append(Finding(path, first, name))
-            elif reach and path not in roots and not lists_decls and files_naming[name] <= {path}:
+            elif reach and path not in keeps_pub and name not in std and not built_by_reflection(name) and files_naming[name] <= {path}:
                 needless.append(Finding(path, first, name))
         for span in fact.fn_spans or ():
-            if span.in_test or span.line in top_lines:
+            if span.in_test or span.line in top_lines or path in listing:
                 continue
-            if not LINKED.match(lines[span.line - 1] if span.line <= len(lines) else "") and unused(span.name):
+            line = lines[span.line - 1] if span.line <= len(lines) else ""
+            if path in listed and PUB.match(line):
+                continue
+            if not LINKED.match(line) and unused(span.name):
                 dead.append(Finding(path, span.line, span.name))
     return sorted(set(dead)), sorted(set(needless))
 

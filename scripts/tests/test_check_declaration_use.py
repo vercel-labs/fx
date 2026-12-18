@@ -85,18 +85,54 @@ class NeedlessPubTests(unittest.TestCase):
         })
         self.assertEqual([], needless)
 
-    def test_a_build_root_keeps_its_pub_declarations(self) -> None:
+    def test_a_hook_the_standard_library_looks_up_keeps_its_pub(self) -> None:
         sources = {
-            "src/main.zig": "pub fn local() void {}\ntest {\n    local();\n}\n",
-            "src/core/entry.zig": "pub fn local2() void {}\ntest {\n    local2();\n}\n",
-            "build.zig": 'const std = @import("std");\npub fn build(b: *std.Build) void {\n    _ = b.path("src/core/entry.zig");\n}\n',
+            "src/core/row.zig": "id: u32,\npub fn format(self: @This(), w: anytype) !void {\n    _ = self;\n    _ = w;\n}\n",
+            "src/core/sub/root.zig": "pub fn main() void {}\npub const std_options = .{};\npub fn local() void {}\ntest {\n    local();\n}\n",
         }
-        _, needless = check(sources)
-        self.assertEqual([], needless)
+        _, needless = check(sources, STD | {"main", "std_options"})
+        self.assertEqual(["src/core/sub/root.zig:3:local"], needless)
 
-    def test_a_file_that_lists_its_declarations_keeps_its_pub(self) -> None:
+    def test_a_file_directly_in_src_is_checked_like_any_other(self) -> None:
+        _, needless = check({"src/fetch_state.zig": "pub const Step = enum { read };\ntest {\n    _ = Step.read;\n}\n"})
+        self.assertEqual(["src/fetch_state.zig:1:Step"], needless)
+
+    def test_a_file_that_compiles_its_declarations_keeps_its_pub(self) -> None:
         source = "pub fn local() void {}\ntest {\n    local();\n    @import(\"std\").testing.refAllDecls(@This());\n}\n"
         _, needless = check({"src/core/a.zig": source})
+        self.assertEqual([], needless)
+
+    def test_a_file_another_file_compiles_keeps_its_pub(self) -> None:
+        _, needless = check({
+            "src/core/a.zig": 'test {\n    @import("std").testing.refAllDecls(@import("b.zig"));\n}\n',
+            "src/core/b.zig": "pub fn local() void {}\ntest {\n    local();\n}\n",
+        })
+        self.assertEqual([], needless)
+
+
+class ReflectionTests(unittest.TestCase):
+    def test_declarations_another_file_lists_are_used_and_keep_their_pub(self) -> None:
+        dead, needless = check({
+            "src/core/cmds.zig": "pub fn cmdAlpha() void {}\npub fn cmdBeta() void {}\nfn neverCalled() void {}\n",
+            "src/core/run.zig": 'const cmds = @import("cmds.zig");\ntest {\n    inline for (@typeInfo(cmds).@"struct".decls) |d| @field(cmds, d.name)();\n}\n',
+        })
+        self.assertEqual(["src/core/cmds.zig:3:neverCalled"], dead)
+        self.assertEqual([], needless)
+
+    def test_a_listing_reaches_the_pub_declarations_of_a_file_that_imports_it(self) -> None:
+        dead, needless = check({
+            "src/core/registry.zig": 'const std = @import("std");\npub fn runAll(comptime T: type) void {\n    inline for (comptime std.meta.declarations(T)) |d| @field(T, d.name)();\n}\n',
+            "src/core/hooks.zig": 'const registry = @import("registry.zig");\npub fn onStart() void {}\ntest {\n    registry.runAll(@This());\n}\n',
+        })
+        self.assertEqual([], dead)
+        self.assertEqual([], needless)
+
+    def test_a_name_built_with_plus_plus_is_used_and_keeps_its_pub(self) -> None:
+        dead, needless = check({
+            "src/core/hooks.zig": "pub fn onOpen() void {}\npub fn getCircle() u32 {\n    return 1;\n}\nfn unrelated() void {}\n",
+            "src/core/fire.zig": 'const hooks = @import("hooks.zig");\nfn fire(comptime ev: []const u8) void {\n    if (@hasDecl(hooks, "on" ++ ev)) @field(hooks, "on" ++ ev)();\n}\nfn get(comptime name: []const u8) u32 {\n    return @field(hooks, "get" ++ name)();\n}\ntest {\n    fire("Open");\n    _ = get("Circle");\n}\n',
+        })
+        self.assertEqual(["src/core/hooks.zig:5:unrelated"], dead)
         self.assertEqual([], needless)
 
 

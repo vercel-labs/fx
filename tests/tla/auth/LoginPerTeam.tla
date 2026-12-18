@@ -1146,7 +1146,7 @@ Send(c) == SendStep(c, FALSE)
 \* "B", WithAccountCheck: in the middle of chat c's turn, fx takes the saved
 \* login in place of the turn's token: the provider answered 401 for it and
 \* the saved login now holds another token (orchestrator.zig
-\* refreshGatewayCredentialForJob, which proves no account), a refresh before
+\* refreshGatewayCredentialForJobPinned, which proves no account), a refresh before
 \* a request, or the stored sign-in watch. Only the old login's own check
 \* (checkOldLogin) stands between: a process with no account to compare takes
 \* the record as it is. Modeled for a turn whose token a model pick kept
