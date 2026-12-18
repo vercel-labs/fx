@@ -9004,7 +9004,7 @@ const FlushApp = struct {
         try worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast(shown) } });
         try worker.pushEvent(gpa, .{ .finish_prompt = &.{ .turn = finished_turn } });
         try worker.postMail(gpa, try queuedRequest(gpa, "a report"));
-        try std.testing.expect(worker.queued_prompts.items[0].delivery.isContinuation());
+        try std.testing.expect(worker.queued_prompts.items[0].continues_work);
         worker.finishProcessing();
         try Runtime(FlushApp).tick(self, self.agent(), self.handlers());
     }
@@ -9087,7 +9087,7 @@ test "typed text that missed a finished turn starts immediately after drain comm
     try worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("still showing") } });
     try worker.pushEvent(gpa, .{ .finish_prompt = &.{ .turn = FlushApp.finished_turn } });
     worker.finishProcessing();
-    try std.testing.expect(worker.queued_prompts.items[0].delivery.isContinuation());
+    try std.testing.expect(worker.queued_prompts.items[0].continues_work);
 
     try Runtime(FlushApp).tick(&app, agent, app.handlers());
 

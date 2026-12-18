@@ -9936,6 +9936,28 @@ fn queueTestPrompt(agent: *agents.Agent, text: []const u8) !void {
     try agent.worker.enqueuePrompt(alloc, prompt);
 }
 
+/// Puts in `agent`'s queue a turn that a restart stopped, which runs as a
+/// turn of its own and never joins another, for tests. The queue owns it, as
+/// `queueTestPrompt`'s.
+fn queueResumedTestTurn(agent: *agents.Agent, text: []const u8) !void {
+    const alloc = std.heap.c_allocator;
+    var prompt: worker_runtime.QueuedPrompt = .{
+        .author = .user,
+        .prompt = try alloc.dupe(u8, text),
+        .images = &.{},
+        .model = &.{},
+        .api_key = &.{},
+        .permission_mode = .ask,
+        .history = &.{},
+        .grants = &.{},
+    };
+    errdefer worker_runtime.freeQueuedPrompt(alloc, prompt);
+    prompt.model = try alloc.dupe(u8, "test-model");
+    prompt.api_key = try alloc.dupe(u8, "test-key");
+    prompt.resumed.stop = .yielded;
+    try agent.worker.enqueuePrompt(alloc, prompt);
+}
+
 /// Leaves in `agent`'s worker what a cancelled turn strands of the person's steering, with no session log record:
 /// a steer whose model request got no response byte, and one that no request carried.
 fn strandTestSteering(agent: *agents.Agent) !void {
@@ -19626,7 +19648,9 @@ test "a report reaches the agent that owns its host as its subagent's message" {
     try std.testing.expectEqual(types.MessageAuthor.child, queued.author);
     try std.testing.expectEqual(@as(usize, 0), queued.images.len);
     try std.testing.expectEqual(@as(usize, 1), child.agent.pending_images.items.len);
-    try std.testing.expect(queued.delivery == .continuation);
+    // It continues the work, and no running turn takes it: it starts the next one.
+    try std.testing.expect(queued.continues_work);
+    try std.testing.expectEqual(@as(u64, 0), queued.queued_in_turn);
 }
 
 test "a turn another agent's message opened continues as that agent's after a crash, never the user's" {
@@ -20237,9 +20261,10 @@ test "the hand-off wait ends at once, as delivered, for a report that cannot joi
     const deps = app_callbacks.Bindings(App).agentRuntimeDeps(&app, &child.agent);
     const Wait = @TypeOf(deps).HandoffMailWait;
 
-    // Older work waits for a later turn: a report posted while the worker is idle.
-    try postTestReport(&app, &reporter, "OLDER_REPORT");
-    App.AgentsAppRuntime.takePosts(&app);
+    // Older work waits for a turn of its own: a turn a restart stopped. A report
+    // queued while the worker is idle would not do: the turn takes it, and the
+    // mail behind it, at its next boundary.
+    try queueResumedTestTurn(&child.agent, "RESUMED_WORK");
     try std.testing.expectEqual(@as(usize, 1), child.agent.worker.queuedPromptCount());
     child.agent.worker.worker_processing = true;
     child.agent.worker.active_turn_id = 9;

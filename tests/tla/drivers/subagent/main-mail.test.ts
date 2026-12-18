@@ -371,6 +371,8 @@ async function checkTrace(observations: Obs[], dir: string): Promise<{ verdict: 
     "SPECIFICATION TraceSpec",
     "CONSTANTS",
     `  Mail = {${(posts > 0 ? Array.from({ length: posts }, (_, i) => `m${i + 1}`) : ["m1"]).map(str).join(", ")}}`,
+    "  Texts = {}",
+    "  Images = {}",
     `  MaxTurns = ${Math.max(1, turns)}`,
     "  Joins = TRUE",
     "  Commits = FALSE",
@@ -385,6 +387,8 @@ async function checkTrace(observations: Obs[], dir: string): Promise<{ verdict: 
     "  NoneLost",
     "  InOrder",
     "  WaitHonest",
+    "  PromptBoundary",
+    "  HandOffNext",
     "CHECK_DEADLOCK FALSE",
     "",
   ].join("\n"));

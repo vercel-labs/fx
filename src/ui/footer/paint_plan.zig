@@ -595,7 +595,6 @@ fn pushSteeringRows(
     const layout = render_input.bannerLayout(
         ctx.steering_messages,
         width,
-        ctx.steering_waits_for_boundary,
         steering_row_budget,
     );
     var painted: u16 = 0;
@@ -606,7 +605,6 @@ fn pushSteeringRows(
             render_input.hiddenCountText(&count_buf, hidden_count),
             width,
             1,
-            ctx.steering_waits_for_boundary,
         );
         defer count_rows.deinit(alloc);
         for (count_rows.rows.items) |*row| {
@@ -626,7 +624,6 @@ fn pushSteeringRows(
             message,
             width,
             row_limit,
-            ctx.steering_waits_for_boundary,
         );
         defer rows.deinit(alloc);
         for (rows.rows.items) |*row| {
@@ -1767,57 +1764,54 @@ test "footer paints an inline completion suffix without moving the composer curs
     );
 }
 
-test "steering banner keeps two clean lines and a composer gap in both delivery modes" {
-    for ([_]bool{ false, true }) |waiting| {
-        const alloc = std.testing.allocator;
+test "steering banner keeps two clean lines and a composer gap" {
+    const alloc = std.testing.allocator;
 
-        var input = InputRuntime{};
-        defer input.deinit(alloc);
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
 
-        var shell = TranscriptRuntime{
-            .layout = .{
-                .rows = 12,
-                .cols = 48,
-                .content_bottom = 6,
-                .divider_top_row = 7,
-                .input_row = 8,
-                .divider_bottom_row = 9,
-                .hint_row = 10,
-            },
-            .owned_top_row = 1,
-            .viewport_top_row = 1,
-            .cursor_row = 4,
-            .cursor_col = 1,
-        };
-        defer shell.deinit(alloc);
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 12,
+            .cols = 48,
+            .content_bottom = 6,
+            .divider_top_row = 7,
+            .input_row = 8,
+            .divider_bottom_row = 9,
+            .hint_row = 10,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 4,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
 
-        const messages = [_][]const u8{"FIRST_LINE\nSECOND_LINE\nHIDDEN_END"};
-        var ctx = testContext(&input);
-        ctx.steering_messages = &messages;
-        ctx.steering_waits_for_boundary = waiting;
-        const planner_input: FooterPlannerInput = .{
-            .active_label = null,
-            .ctx = ctx,
-            .place_mid_line_active = false,
-            .input_extra = 0,
-            .input_visible = true,
-            .composer_top_chrome_rows = composerTopChromeRows(),
-            .picker_rows = 0,
-            .footer_extra_rows = 3,
-            .banner_active = true,
-            .banner_rows = 3,
-        };
+    const messages = [_][]const u8{"FIRST_LINE\nSECOND_LINE\nHIDDEN_END"};
+    var ctx = testContext(&input);
+    ctx.steering_messages = &messages;
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = true,
+        .composer_top_chrome_rows = composerTopChromeRows(),
+        .picker_rows = 0,
+        .footer_extra_rows = 3,
+        .banner_active = true,
+        .banner_rows = 3,
+    };
 
-        const frame_plan = planFooterPaint(&shell, planner_input);
-        var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
-        defer frame.deinit(alloc);
+    const frame_plan = planFooterPaint(&shell, planner_input);
+    var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+    defer frame.deinit(alloc);
 
-        const banner = frame_plan.paint.footer.banner;
-        try expectFrameRowContains(&frame, banner, shell.layout.cols, if (waiting) "┋ FIRST_LINE" else "FIRST_LINE");
-        try expectFrameRowContains(&frame, banner + 1, shell.layout.cols, "SECOND_LINE…");
-        try expectFrameRowTextTrimmed(&frame, banner + 2, shell.layout.cols, "");
-        try expectFrameCellForeground(&frame, banner, shell.layout.cols, 1, .{ .indexed = if (waiting) 245 else 255 });
-    }
+    const banner = frame_plan.paint.footer.banner;
+    try expectFrameRowContains(&frame, banner, shell.layout.cols, "┋ FIRST_LINE");
+    try expectFrameRowContains(&frame, banner + 1, shell.layout.cols, "SECOND_LINE…");
+    try expectFrameRowTextTrimmed(&frame, banner + 2, shell.layout.cols, "");
+    try expectFrameCellForeground(&frame, banner, shell.layout.cols, 1, .{ .indexed = 245 });
 }
 
 test "a steering banner too short for its newest messages counts every one it hides" {
@@ -1846,7 +1840,6 @@ test "a steering banner too short for its newest messages counts every one it hi
     const messages = [_][]const u8{ "long-1\nmore", "long-2\nmore", "long-3\nmore", "long-4\nmore", "long-5\nmore" };
     var ctx = testContext(&input);
     ctx.steering_messages = &messages;
-    ctx.steering_waits_for_boundary = true;
     // Five rows for the banner, after its composer gap: the count row and two messages of two rows each.
     const planner_input: FooterPlannerInput = .{
         .active_label = null,

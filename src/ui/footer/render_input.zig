@@ -523,7 +523,6 @@ pub const RenderContext = struct {
     composer_visible: bool = true,
     permission_mode: types.PermissionMode = .ask,
     steering_messages: []const []const u8 = &.{},
-    steering_waits_for_boundary: bool = false,
     fast_indicator_active: bool = false,
     effort: types.ReasoningEffort = .auto,
     model_supports_effort: bool = false,
@@ -697,15 +696,16 @@ fn rowEndWithoutBreakSpaces(message: []const u8, start: usize, end: usize) usize
 /// painting share this layout. Blank lines around text take no row, so a preview
 /// never shows an empty row or a lone `…` for them. A message with no text, such
 /// as a queued image-only one, keeps its single row so its marker still shows.
-pub fn steering_message_layout(
-    message: []const u8,
-    width: u16,
-    waits_for_boundary: bool,
-    row_limit: u16,
-) SteeringMessageLayout {
-    var layout: SteeringMessageLayout = .{
-        .content_width = if (waits_for_boundary) width -| 2 else width,
-    };
+/// A queued message always draws behind its `┋ ` rail, so its text gets two
+/// cells less than `width`.
+pub fn steering_message_layout(message: []const u8, width: u16, row_limit: u16) SteeringMessageLayout {
+    return messageRowsLayout(message, width -| 2, row_limit);
+}
+
+/// The rows of `message` in `content_width` cells, at most `row_limit` of them,
+/// with no rail. Borrows `message`.
+pub fn messageRowsLayout(message: []const u8, content_width: u16, row_limit: u16) SteeringMessageLayout {
+    var layout: SteeringMessageLayout = .{ .content_width = content_width };
     const limit = @min(row_limit, max_message_layout_rows);
     const first_text = skipBlankLines(message, 0);
     var offset: usize = if (first_text == message.len) 0 else first_text;
@@ -797,17 +797,12 @@ const BannerLayout = struct {
 
 /// The banner's layout in `row_budget` rows, without the composer gap. The count row shows only with room for a
 /// message row under it.
-pub fn bannerLayout(
-    messages: []const []const u8,
-    width: u16,
-    waits_for_boundary: bool,
-    row_budget: u16,
-) BannerLayout {
+pub fn bannerLayout(messages: []const []const u8, width: u16, row_budget: u16) BannerLayout {
     const banner = bannerMessages(messages);
-    const without_count = fitNewestMessages(banner.shown, width, waits_for_boundary, row_budget);
+    const without_count = fitNewestMessages(banner.shown, width, row_budget);
     const hides_none = banner.hidden == 0 and without_count.start == 0;
     if (hides_none or row_budget <= 1) return without_count.layout(banner.shown, null);
-    const under_count = fitNewestMessages(banner.shown, width, waits_for_boundary, row_budget - 1);
+    const under_count = fitNewestMessages(banner.shown, width, row_budget - 1);
     var layout = under_count.layout(banner.shown, banner.hidden + under_count.start);
     layout.rows += 1;
     return layout;
@@ -830,18 +825,12 @@ const NewestMessagesFit = struct {
     }
 };
 
-fn fitNewestMessages(
-    messages: []const []const u8,
-    width: u16,
-    waits_for_boundary: bool,
-    row_budget: u16,
-) NewestMessagesFit {
+fn fitNewestMessages(messages: []const []const u8, width: u16, row_budget: u16) NewestMessagesFit {
     var fit: NewestMessagesFit = .{ .start = messages.len, .oldest_row_limit = 0, .rows = 0 };
     while (fit.start > 0 and fit.rows < row_budget) {
         const message_rows = steering_message_layout(
             messages[fit.start - 1],
             width,
-            waits_for_boundary,
             max_steering_message_rows,
         ).row_count;
         fit.start -= 1;
@@ -859,46 +848,32 @@ pub fn hiddenCountText(buf: *[hidden_count_buf_len]u8, hidden: usize) []const u8
     return std.mem.print(buf, "… {d} more queued", .{hidden}) catch "… more queued";
 }
 
-pub fn steeringBannerRowsForMessages(
-    messages: []const []const u8,
-    waits_for_boundary: bool,
-    width: u16,
-) u16 {
-    if (messages.len == 0 or !waits_for_boundary) return 0;
+/// The footer rows the queued messages take: every queued message shows there
+/// until a turn takes it, in every phase of the turn.
+pub fn steeringBannerRowsForMessages(messages: []const []const u8, width: u16) u16 {
+    if (messages.len == 0) return 0;
     const unbounded_rows = std.math.maxInt(u16);
-    return bannerLayout(messages, width, waits_for_boundary, unbounded_rows).rows +| steering_composer_gap_rows;
+    return bannerLayout(messages, width, unbounded_rows).rows +| steering_composer_gap_rows;
 }
 
 pub fn steeringBannerRows(ctx: RenderContext, width: u16) u16 {
-    return steeringBannerRowsForMessages(
-        ctx.steering_messages,
-        ctx.steering_waits_for_boundary,
-        width,
-    );
+    return steeringBannerRowsForMessages(ctx.steering_messages, width);
 }
 
 test "steering banner reserves message rows and one composer gap" {
-    for ([_]bool{ false, true }) |waiting| {
-        try std.testing.expectEqual(@as(u16, if (waiting) 3 else 0), steeringBannerRowsForMessages(&.{"first\nsecond\nthird"}, waiting, 80));
-    }
-    try std.testing.expectEqual(
-        @as(u16, 0),
-        steeringBannerRowsForMessages(&.{}, true, 80),
-    );
-    try std.testing.expectEqual(
-        @as(u16, 0),
-        steeringBannerRowsForMessages(&.{ "first", "second" }, false, 80),
-    );
+    try std.testing.expectEqual(@as(u16, 3), steeringBannerRowsForMessages(&.{"first\nsecond\nthird"}, 80));
+    try std.testing.expectEqual(@as(u16, 0), steeringBannerRowsForMessages(&.{}, 80));
+    try std.testing.expectEqual(@as(u16, 3), steeringBannerRowsForMessages(&.{ "first", "second" }, 80));
     try std.testing.expectEqual(
         @as(u16, 5),
-        steeringBannerRowsForMessages(&.{ "first steering message", "second steering message" }, true, 12),
+        steeringBannerRowsForMessages(&.{ "first steering message", "second steering message" }, 12),
     );
 }
 
 test "a long waiting list takes the rows of its newest few messages and one count row" {
     const many = [_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten" };
     // The newest messages, one row each, the count row, and the composer gap.
-    try std.testing.expectEqual(@as(u16, max_banner_messages + 2), steeringBannerRowsForMessages(&many, true, 80));
+    try std.testing.expectEqual(@as(u16, max_banner_messages + 2), steeringBannerRowsForMessages(&many, 80));
     const banner = bannerMessages(&many);
     try std.testing.expectEqual(@as(usize, many.len - max_banner_messages), banner.hidden);
     try std.testing.expectEqualStrings("ten", banner.shown[banner.shown.len - 1]);
@@ -908,14 +883,14 @@ test "a long waiting list takes the rows of its newest few messages and one coun
     // A list that fits shows every message and no count row.
     const few = many[0..max_banner_messages];
     try std.testing.expectEqual(@as(usize, 0), bannerMessages(few).hidden);
-    try std.testing.expectEqual(@as(u16, max_banner_messages + 1), steeringBannerRowsForMessages(few, true, 80));
+    try std.testing.expectEqual(@as(u16, max_banner_messages + 1), steeringBannerRowsForMessages(few, 80));
 }
 
 test "a banner too short for its newest messages counts every message it hides" {
     const messages = [_][]const u8{ "long-1\nmore", "long-2\nmore", "long-3\nmore", "long-4\nmore", "long-5\nmore" };
 
     // The count row and two messages of two rows each: three are hidden, one of them a newest one.
-    const short = bannerLayout(&messages, 60, true, 5);
+    const short = bannerLayout(&messages, 60, 5);
     try std.testing.expectEqual(@as(?usize, 3), short.hidden_count);
     try std.testing.expectEqual(@as(usize, 2), short.shown.len);
     try std.testing.expectEqualStrings("long-4\nmore", short.shown[0]);
@@ -923,21 +898,21 @@ test "a banner too short for its newest messages counts every message it hides" 
     try std.testing.expectEqual(@as(u16, 5), short.rows);
 
     // Three messages that do not fit get a count row too.
-    const three = bannerLayout(messages[2..], 60, true, 3);
+    const three = bannerLayout(messages[2..], 60, 3);
     try std.testing.expectEqual(@as(?usize, 2), three.hidden_count);
     try std.testing.expectEqual(@as(usize, 1), three.shown.len);
     try std.testing.expectEqual(@as(u16, 3), three.rows);
 
     // One row leaves no room for a message under a count row.
-    const one_row = bannerLayout(&messages, 60, true, 1);
+    const one_row = bannerLayout(&messages, 60, 1);
     try std.testing.expectEqual(@as(?usize, null), one_row.hidden_count);
     try std.testing.expectEqualStrings("long-5\nmore", one_row.shown[0]);
     try std.testing.expectEqual(@as(u16, 1), one_row.oldest_row_limit);
 
     // With room for all, the row count the footer reserves is the layout's, with the composer gap.
-    const roomy = bannerLayout(&messages, 60, true, std.math.maxInt(u16));
+    const roomy = bannerLayout(&messages, 60, std.math.maxInt(u16));
     try std.testing.expectEqual(@as(?usize, 2), roomy.hidden_count);
-    try std.testing.expectEqual(roomy.rows + steering_composer_gap_rows, steeringBannerRowsForMessages(&messages, true, 60));
+    try std.testing.expectEqual(roomy.rows + steering_composer_gap_rows, steeringBannerRowsForMessages(&messages, 60));
 }
 
 test "steering preview layout retains prefix slices at row boundaries" {
@@ -952,7 +927,7 @@ test "steering preview layout retains prefix slices at row boundaries" {
         .{ .text = "\n \t\nfirst\r\n\r\n  \nsecond\nthird", .width = 20, .first = "first", .second = "second", .truncated = true },
     };
     for (cases) |case| {
-        const layout = steering_message_layout(case.text, case.width, false, 2);
+        const layout = messageRowsLayout(case.text, case.width, 2);
         try std.testing.expectEqual(@as(u16, 2), layout.row_count);
         try std.testing.expectEqualStrings(case.first, layout.rows[0]);
         try std.testing.expectEqualStrings(case.second, layout.rows[1]);
@@ -978,7 +953,7 @@ test "steering preview rows never end in the spaces of their wrap point" {
         .{ .text = "aaaa\t\tbbbb", .width = 5, .first = "aaaa", .second = "bbbb" },
     };
     for (cases) |case| {
-        const layout = steering_message_layout(case.text, case.width, false, 2);
+        const layout = messageRowsLayout(case.text, case.width, 2);
         try std.testing.expectEqual(@as(u16, 2), layout.row_count);
         try std.testing.expectEqualStrings(case.first, layout.rows[0]);
         try std.testing.expectEqualStrings(case.second, layout.rows[1]);
@@ -987,7 +962,7 @@ test "steering preview rows never end in the spaces of their wrap point" {
 
 test "a one-row steering preview cut at a run of spaces ends at its last word before its ellipsis" {
     for ([_][]const u8{ "aaaa  bbbb", "aaaa\t\tbbbb" }) |text| {
-        const layout = steering_message_layout(text, 6, false, 1);
+        const layout = messageRowsLayout(text, 6, 1);
         try std.testing.expectEqual(@as(u16, 1), layout.row_count);
         try std.testing.expect(layout.truncated);
         try std.testing.expectEqualStrings("aaaa", layout.rows[0]);
@@ -995,21 +970,21 @@ test "a one-row steering preview cut at a run of spaces ends at its last word be
 }
 
 test "steering preview layout skips blank lines, so they draw no empty row or lone ellipsis" {
-    const trailing = steering_message_layout("only line\n  \n\n", 20, false, 2);
+    const trailing = messageRowsLayout("only line\n  \n\n", 20, 2);
     try std.testing.expectEqual(@as(u16, 1), trailing.row_count);
     try std.testing.expectEqualStrings("only line", trailing.rows[0]);
     try std.testing.expect(!trailing.truncated);
 
     // A message with no text keeps one row, as a queued image-only message needs.
     for ([_][]const u8{ "", " \n\t\n" }) |no_text| {
-        const blank = steering_message_layout(no_text, 20, false, 2);
+        const blank = messageRowsLayout(no_text, 20, 2);
         try std.testing.expectEqual(@as(u16, 1), blank.row_count);
         try std.testing.expect(!blank.truncated);
     }
-    try std.testing.expectEqual(@as(u16, 2), steeringBannerRowsForMessages(&.{" \n "}, true, 80));
+    try std.testing.expectEqual(@as(u16, 2), steeringBannerRowsForMessages(&.{" \n "}, 80));
 
     // A queued steering message with a blank line reserves its two real rows.
-    try std.testing.expectEqual(@as(u16, 3), steeringBannerRowsForMessages(&.{"first\n\nthird"}, true, 80));
+    try std.testing.expectEqual(@as(u16, 3), steeringBannerRowsForMessages(&.{"first\n\nthird"}, 80));
 }
 
 pub fn transientActivityGapRows(shell: *const TranscriptRuntime, tool_before_activity: bool) u16 {

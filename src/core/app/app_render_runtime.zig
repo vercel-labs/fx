@@ -188,7 +188,6 @@ const RenderReconciliation = union(enum) {
 const SteeringProjection = struct {
     messages: [][]u8 = &.{},
     pending_feedback: [][]u8 = &.{},
-    waits_for_boundary: bool = false,
 
     fn deinit(self: *SteeringProjection, alloc: std.mem.Allocator) void {
         for (self.messages) |message| alloc.free(message);
@@ -361,14 +360,16 @@ fn pendingPromptActivityVisible(app: anytype) bool {
     return !pending.showsOwnState();
 }
 
+/// The transcript cards of the messages a turn took and the transcript has not
+/// shown yet, oldest first. A queued message never gets a card here: it keeps
+/// its `┋` row in the footer until a turn takes it.
 fn buildPendingSteeringCardProjection(
     alloc: std.mem.Allocator,
     shell: *const transcript_runtime.TranscriptRuntime,
-    steering: SteeringProjection,
+    taken: []const []u8,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !?PendingCardProjection {
-    const queued_count = if (steering.waits_for_boundary) 0 else steering.messages.len;
-    var index = steering.pending_feedback.len + queued_count;
+    var index = taken.len;
     if (index == 0) return null;
 
     var card_bytes: std.ArrayList(u8) = .empty;
@@ -377,10 +378,7 @@ fn buildPendingSteeringCardProjection(
     const row_limit = @max(shell.layout.content_bottom, 1);
     while (index > 0 and row_count < row_limit) {
         index -= 1;
-        const message = if (index < steering.pending_feedback.len)
-            steering.pending_feedback[index]
-        else
-            steering.messages[index - steering.pending_feedback.len];
+        const message = taken[index];
         const gap: u16 = @intFromBool(card_bytes.items.len > 0);
         const remaining_rows = row_limit - row_count -| gap;
         if (remaining_rows == 0) break;
@@ -495,7 +493,6 @@ fn buildSteeringProjection(comptime App: type, app: *App) !SteeringProjection {
         if (comptime agents.hasAgentField(App, "submission")) {
             try agents.screenAgentOf(app).submission.addHeldToSteering(app.alloc, &snapshot);
         }
-        projection.waits_for_boundary = snapshot.waits_for_boundary;
         projection.messages = snapshot.messages;
         snapshot.messages = &.{};
         projection.pending_feedback = snapshot.pending_feedback;
@@ -1172,7 +1169,6 @@ pub fn Runtime(comptime App: type) type {
                 // The agent on screen's own mode.
                 .permission_mode = app_permission_runtime.Runtime(App).currentMode(app),
                 .steering_messages = steering.messages,
-                .steering_waits_for_boundary = steering.waits_for_boundary,
                 .fast_indicator_active = fast_indicator_active,
                 .effort = visible_effort,
                 .model_supports_effort = model_supports_effort,
@@ -1783,7 +1779,7 @@ pub fn Runtime(comptime App: type) type {
                 null;
             const pending_submission_card = pending_card != null;
             if (pending_card == null and !render_reconciliation.alternate_screen_owns_rendering) {
-                pending_card = try buildPendingSteeringCardProjection(app.alloc, presentation_shell, steering, checkpoint);
+                pending_card = try buildPendingSteeringCardProjection(app.alloc, presentation_shell, steering.pending_feedback, checkpoint);
             }
             defer if (pending_card) |*card| card.deinit(app.alloc);
 
@@ -4318,7 +4314,7 @@ test "pending prompt projection waits for a paintable terminal width" {
     try std.testing.expect(projection.paint_row_count > 0);
 }
 
-test "pending steering cards preserve feedback order and tool waiting placement" {
+test "pending steering cards show what the turn took, in order, clipped to the transcript rows" {
     const alloc = std.testing.allocator;
     var shell = transcript_runtime.TranscriptRuntime{
         .layout = .{
@@ -4334,33 +4330,21 @@ test "pending steering cards preserve feedback order and tool waiting placement"
         .cursor_col = 1,
     };
     defer shell.deinit(alloc);
-    var feedback = [_][]u8{@constCast("accepted earlier")};
-    var queued = [_][]u8{@constCast("accepted later")};
-    var steering = SteeringProjection{ .messages = &queued, .pending_feedback = &feedback };
-    var card = (try buildPendingSteeringCardProjection(alloc, &shell, steering, null)).?;
+    try std.testing.expect((try buildPendingSteeringCardProjection(alloc, &shell, &.{}, null)) == null);
+    var taken = [_][]u8{ @constCast("taken first"), @constCast("taken second") };
+    var card = (try buildPendingSteeringCardProjection(alloc, &shell, &taken, null)).?;
     defer card.deinit(alloc);
-    const first = std.mem.find(u8, card.bytes, "accepted earlier").?;
-    const second = std.mem.find(u8, card.bytes, "accepted later").?;
-    try std.testing.expect(first < second);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "taken first").? < std.mem.find(u8, card.bytes, "taken second").?);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, card.bytes, "┃"));
     try std.testing.expect(std.mem.find(u8, card.bytes, "┋") == null);
 
-    steering.waits_for_boundary = true;
-    var waiting = (try buildPendingSteeringCardProjection(alloc, &shell, steering, null)).?;
-    defer waiting.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, waiting.bytes, "accepted earlier") != null);
-    try std.testing.expect(std.mem.find(u8, waiting.bytes, "accepted later") == null);
-    steering.pending_feedback = &.{};
-    try std.testing.expect((try buildPendingSteeringCardProjection(alloc, &shell, steering, null)) == null);
-
-    steering.waits_for_boundary = false;
     shell.layout.content_bottom = 1;
-    var clipped = (try buildPendingSteeringCardProjection(alloc, &shell, steering, null)).?;
+    var clipped = (try buildPendingSteeringCardProjection(alloc, &shell, taken[1..], null)).?;
     defer clipped.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 1), clipped.paint_row_count);
     for ([_]u16{ 1, 2 }) |cols| {
         shell.layout.cols = cols;
-        try std.testing.expect((try buildPendingSteeringCardProjection(alloc, &shell, steering, null)) == null);
+        try std.testing.expect((try buildPendingSteeringCardProjection(alloc, &shell, taken[1..], null)) == null);
     }
 }
 
@@ -4682,7 +4666,7 @@ fn expectPendingCardFramesAfter(
         .steering => {
             app.agent().stream.active = true;
             app.agent().stream.phase = .thinking;
-            app.agent().worker.steering_messages = &.{message};
+            app.agent().worker.delivered_steering = &.{message};
         },
     }
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
@@ -4692,7 +4676,7 @@ fn expectPendingCardFramesAfter(
 
     switch (kind) {
         .submitted_prompt => app.agent().submission.pending.?.phase = .adopted,
-        .steering => app.agent().worker.steering_messages = &.{},
+        .steering => app.agent().worker.delivered_steering = &.{},
     }
     const card_text = try alloc.dupe(u8, message);
     defer alloc.free(card_text);
@@ -4854,6 +4838,66 @@ test "prompts held behind a waiting prompt show as queued rows under its card, w
     }
 }
 
+test "a queued message keeps its queued row in every phase, and only the turn's take puts its card in the transcript" {
+    // A queued message's place used to follow whether a tool phase was on:
+    // a card while the model thought, a queued row while a call streamed or
+    // ran, a card again at the next step, for a message no turn had taken.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "queued-steering.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    const rows: u16 = 24;
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{ .stdout_file = file, .layout = .{ .cols = 80, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2, .divider_bottom_row = rows - 1, .hint_row = rows } },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    var physical = try vt_emulator.Grid.init(alloc, 80, rows);
+    defer physical.deinit();
+    physical.defer_sync_updates = false;
+    var history: std.ArrayList(u8) = .empty;
+    defer history.deinit(alloc);
+    var offset: u64 = 0;
+    const prompt = try alloc.dupe(u8, "run the tests");
+    defer alloc.free(prompt);
+    _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = prompt }, true, &.{});
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+    defer alloc.free(first);
+    try feedRewritePublicationFrame(alloc, &physical, &history, first);
+
+    app.agent().stream.active = true;
+    app.agent().worker.queued_steering = &.{"r u ok"};
+    const Phase = enum { thinking, tool_running, compacting, next_step };
+    for (std.enums.values(Phase)) |phase| {
+        switch (phase) {
+            .thinking, .next_step => app.agent().stream.phase = .thinking,
+            .tool_running => app.agent().stream.phase = .running,
+            .compacting => {
+                const id = app.agent().worker.compaction.begin(.automatic, 1, io_mod.milliTimestamp());
+                app.agent().worker.compaction.running(id, .summary);
+            },
+        }
+        _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+        try std.testing.expect((try findGridRow(alloc, &physical, "┋ r u ok")) != null);
+        try std.testing.expectEqual(@as(?u16, null), try findGridRow(alloc, &physical, "┃ r u ok"));
+        if (phase == .compacting) app.agent().worker.compaction = .{};
+    }
+
+    // The turn takes it: its card shows in the transcript, and its queued row goes.
+    app.agent().worker.queued_steering = &.{};
+    app.agent().worker.delivered_steering = &.{"r u ok"};
+    _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    try std.testing.expect((try findGridRow(alloc, &physical, "┃ r u ok")) != null);
+    try std.testing.expectEqual(@as(?u16, null), try findGridRow(alloc, &physical, "┋ r u ok"));
+    app.agent().worker.delivered_steering = &.{};
+}
+
 test "a long list of held prompts shows its newest few and a count, so the card and the notices above it stay" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4939,8 +4983,8 @@ fn pendingSteeringRowsAfterReset(alloc: std.mem.Allocator, rows: u16, tail: Tran
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
 
     app.agent().stream.active = true;
-    app.agent().worker.steering_messages = messages;
-    defer app.agent().worker.steering_messages = &.{};
+    app.agent().worker.delivered_steering = messages;
+    defer app.agent().worker.delivered_steering = &.{};
     app.shell.terminal_reset_pending = true;
     try @import("../../ui/shell_runtime.zig").requestRedraw(&app.shell, &app.metrics, .reanchor_top);
     try std.testing.expectEqual(@as(u16, 1), app.shell.cursor_col);
@@ -5180,7 +5224,7 @@ test "pending steering on a full screen paints below the summary and leaves no f
     try std.testing.expect(app.shell.cursor_row >= app.shell.layout.content_bottom);
 
     const steering = "FULL_SCREEN_STEERING";
-    app.agent().worker.steering_messages = &.{steering};
+    app.agent().worker.delivered_steering = &.{steering};
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
     const steering_row = (try findGridRow(alloc, &physical, steering)) orelse return error.SteeringPreviewNotPainted;
     const summary_row = (try findGridRow(alloc, &physical, "6m 25s")) orelse return error.SummaryMissing;
@@ -5191,7 +5235,7 @@ test "pending steering on a full screen paints below the summary and leaves no f
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, preview, summary));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, preview, steering));
 
-    app.agent().worker.steering_messages = &.{};
+    app.agent().worker.delivered_steering = &.{};
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
     const cleared = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(cleared);
@@ -6133,7 +6177,11 @@ const CoordinatorTestWorker = struct {
     submitted_permission: ?types.ToolPermissionDecision = null,
     cancel_requested: bool = false,
     cancel_continues_turn: bool = false,
-    steering_messages: []const []const u8 = &.{},
+    /// Messages the turn took that the transcript has not painted yet: they
+    /// show as transcript cards.
+    delivered_steering: []const []const u8 = &.{},
+    /// Messages that wait in the queue: they show as queued rows.
+    queued_steering: []const []const u8 = &.{},
     compaction: @import("../output/compaction_activity.zig").State = .{},
 
     pub fn compactionActivitySnapshot(self: *const @This()) @import("../output/compaction_activity.zig").Snapshot {
@@ -6146,13 +6194,21 @@ const CoordinatorTestWorker = struct {
     ) !@import("../agent/worker_runtime.zig").SteeringPresentationSnapshot {
         var snapshot: @import("../agent/worker_runtime.zig").SteeringPresentationSnapshot = .{};
         errdefer snapshot.deinit(alloc);
-        if (self.steering_messages.len == 0) return snapshot;
-        snapshot.messages = try alloc.alloc([]u8, self.steering_messages.len);
-        for (snapshot.messages) |*message| message.* = &.{};
-        for (self.steering_messages, 0..) |message, index| {
-            snapshot.messages[index] = try alloc.dupe(u8, message);
-        }
+        snapshot.pending_feedback = try dupeTestSteering(alloc, self.delivered_steering);
+        snapshot.messages = try dupeTestSteering(alloc, self.queued_steering);
         return snapshot;
+    }
+
+    fn dupeTestSteering(alloc: std.mem.Allocator, source: []const []const u8) ![][]u8 {
+        if (source.len == 0) return &.{};
+        const copies = try alloc.alloc([]u8, source.len);
+        for (copies) |*copy| copy.* = &.{};
+        errdefer {
+            for (copies) |copy| alloc.free(copy);
+            alloc.free(copies);
+        }
+        for (source, copies) |message, *copy| copy.* = try alloc.dupe(u8, message);
+        return copies;
     }
 
     pub fn isCancelRequested(self: *const @This()) bool {

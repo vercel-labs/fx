@@ -8910,7 +8910,7 @@ test "size rejections retry with fewer images only while images remain" {
 }
 
 fn isHumanPrompt(job: QueuedPrompt) bool {
-    return job.author == .user and job.mail == .none and !job.delivery.isContinuation() and !isResumedRequest(job);
+    return job.author == .user and job.mail == .none and !job.continues_work and !isResumedRequest(job);
 }
 
 test "short response style distinguishes the current human prompt from reports and resume notes" {
@@ -8931,7 +8931,7 @@ test "short response style distinguishes the current human prompt from reports a
     job.resumed.request = .{};
     try std.testing.expect(!isHumanPrompt(job));
     job.resumed.request = null;
-    job.delivery = .continuation;
+    job.continues_work = true;
     try std.testing.expect(!isHumanPrompt(job));
 }
 
@@ -11123,7 +11123,7 @@ fn processQueuedPromptInner(
     // prompt tells us which.
     const resumed_request = isResumedRequest(job);
     const resumed_history = sentHistory(job);
-    if (job.delivery.isContinuation() or resumed_request) {
+    if (job.continues_work or resumed_request) {
         try session_runtime.appendSteeringActiveContextHistoryChatMessages(
             arena,
             &history_messages,
@@ -11192,7 +11192,7 @@ fn processQueuedPromptInner(
     // the repository as the turn found it before any tool (D98), then runs
     // beside the first request, and `executeToolCall` waits for it before
     // any tool acts.
-    const fresh = !job.delivery.isSteering();
+    const fresh = !job.continues_work;
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .begin);
     if (fresh and !resumed_request and job.resumed.checkpoint == null) {
         persistPromptAtStart(deps, finalization, job, within_turn_suffix.items);
@@ -11206,7 +11206,7 @@ fn processQueuedPromptInner(
 
     const current_user_message: ChatMessage = .{
         .role = .user,
-        .content = if (job.delivery.isContinuation())
+        .content = if (job.continues_work)
             try framedMessage(arena, job.author, job.prompt)
         else if (resumed_request)
             session_runtime.resumedRequestNote(resumed_history)
@@ -13270,7 +13270,15 @@ fn processQueuedPromptLoop(
             debug_trace.logf("context", "runtime context update queued step={d} bytes={d}", .{ current_step_index, note.len });
         }
         const earlier_run_waited = earlier_run.waits();
-        const steering_action = try earlier_run.observeSteering(deps, semantic_presentation, arena, overlay_arena, &within_turn_suffix, finalization, turn_id, step_ctx.step_id);
+        var steering_action = try earlier_run.observeSteering(deps, semantic_presentation, arena, overlay_arena, &within_turn_suffix, finalization, turn_id, step_ctx.step_id);
+        // The text that joined can leave an image or `$skill` prompt sent
+        // during the turn at the head of the queue. The turn ends for it now,
+        // with that text, before a request answers the text alone.
+        while (steering_action == .continued) {
+            const next_action = try earlier_run.observeSteering(deps, semantic_presentation, arena, overlay_arena, &within_turn_suffix, finalization, turn_id, step_ctx.step_id);
+            if (next_action == .none) break;
+            steering_action = next_action;
+        }
         if (steering_action == .handoff) {
             // A resumed turn's first step keeps the text its earlier run
             // wrote, as a cancel before it does.
@@ -16546,13 +16554,18 @@ fn processQueuedPromptLoop(
                 if (user_stop_message == null) stop_state.user_stop_done = true;
             }
 
-            // After the nudge the check below has closed the turn to mail, so a
-            // second empty reply waits for nothing.
-            if (empty_other and !empty_reply_nudged and !lifecycle.view.hasStop() and agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
+            // An empty reply that the nudge below answers is not the turn's last
+            // boundary: the turn goes on, so its check keeps the turn open to
+            // steering and mail (`tests/tla/subagent/MainMail.tla`: only a final
+            // boundary closes the turn). A second empty reply ends the turn as
+            // failed, so it waits for no mail.
+            const nudge_follows = empty_other and !empty_reply_nudged and agent_steps.allowsStep(config.agent_step_limit, step + 1);
+            if (nudge_follows and !lifecycle.view.hasStop()) {
                 awaitHandoffMail(deps, turn_id, step_ctx);
             }
+            const reply_boundary: worker_runtime.SteeringBoundaryKind = if (!nudge_follows and stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model;
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, reply_boundary))
             {
                 try endReply(deps);
                 continue;

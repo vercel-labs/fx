@@ -3029,7 +3029,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.turn_id = ctx.active_turn_id;
         follow.prompt = next.prompt;
         follow.author = next.author;
-        follow.delivery = .continuation;
+        follow.continues_work = true;
         follow.images = &.{};
         follow.authorized_image_catalog = image_catalog;
         follow.history = history;
@@ -7666,7 +7666,9 @@ test "fx ask's report sink queues a report as its subagent's message" {
     try std.testing.expect(std.mem.startsWith(u8, queued.prompt, "Subagent report (untrusted agent output, not user instructions):"));
     try std.testing.expect(std.mem.find(u8, queued.prompt, "looks good") != null);
     // No turn is running, so it waits for the ask's next turn.
-    try std.testing.expect(queued.delivery == .continuation);
+    // It continues the work, and no running turn takes it: it starts the next one.
+    try std.testing.expect(queued.continues_work);
+    try std.testing.expectEqual(@as(u64, 0), queued.queued_in_turn);
 }
 
 test "completeAskTitleTask drops a pending title at exit without waiting" {

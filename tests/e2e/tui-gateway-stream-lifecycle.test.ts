@@ -27,7 +27,7 @@ import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, FX_LOGIN_TEAM_ID, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { signInKeyedFxLogin } from "./fx-login-store";
 import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
-import { closePanel, waitForPanel } from "./info-panel";
+import { closePanel, replayGrids, waitForPanel } from "./info-panel";
 import {
   AUTO_EXA_SERIALIZED_TOOL_NAMES,
   customProviderGuidanceState,
@@ -7752,9 +7752,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
       await session.sendKeys("Enter");
       const cutoffPane = await session.capturePane();
-      expect(cutoffPane).not.toContain(
-        `┋ ${SPLIT_NEW_USER_PROMPT}`,
-      );
       expect(cutoffPane).toMatch(/Working|Generating/);
       const tapeFrames = await waitForTapePaintAfterEnter(tapePath, SPLIT_NEW_USER_PROMPT);
       const enterIndex = findEnterAfterSubmittedPrompt(tapeFrames, SPLIT_NEW_USER_PROMPT);
@@ -7766,12 +7763,20 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         join(framesRoot, "frames", `${String(firstPaint!.last.index).padStart(4, "0")}.grid.txt`),
         "utf8",
       );
+      // The message shows on the first frame after Enter: as its queued row
+      // until the turn takes it at the cut, which follows at once, or as its
+      // card. Only the take draws its card, above the activity row, and its
+      // queued row goes then.
       const firstRows = firstGrid.split(/\r?\n/);
       const submittedRow = firstRows.findIndex((row) => row.includes(SPLIT_NEW_USER_PROMPT));
-      const activityRow = firstRows.findIndex((row) => /Working|Generating/.test(row));
       expect(submittedRow).toBeGreaterThanOrEqual(0);
-      expect(firstRows[submittedRow]).toContain("┃");
-      expect(submittedRow).toBeLessThan(activityRow);
+      expect(firstRows[submittedRow]).toMatch(/[┃┋]/);
+      const takenPane = await session.waitForPane((pane) => pane.includes(`┃ ${SPLIT_NEW_USER_PROMPT}`), TIMEOUT);
+      const takenRows = takenPane.split("\n");
+      const cardRow = takenRows.findIndex((row) => row.includes(`┃ ${SPLIT_NEW_USER_PROMPT}`));
+      const activityRow = takenRows.findIndex((row) => /Working|Generating/.test(row));
+      expect(activityRow).toBeGreaterThan(cardRow);
+      expect(takenPane).not.toContain(`┋ ${SPLIT_NEW_USER_PROMPT}`);
       await waitForCondition(
         () => firstResponse.cancelled,
         "visible assistant steering cancellation",
@@ -13623,9 +13628,12 @@ async function waitForCommittedFrame(trace: string, after: number, reason?: stri
 test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinking row across a resize and Ctrl+L, after a prompt or a skill", async () => {
   const wrapped = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
   const cases = [
-    // The turn's prompt card ends the transcript above the queued cards.
-    { name: "prompt-stacked", width: 80, height: 24, firstSkill: false, queued: ["SKILL_3_OLDER", "SKILL_4_NEWER"], needles: ["SKILL_3_OLDER", "SKILL_4_NEWER"] },
-    { name: "prompt-wrapped", width: 80, height: 12, firstSkill: false, queued: [wrapped], needles: ["let's take it further", "with lots of tests"] },
+    // The turn's prompt card ends the transcript above the queued rows. A
+    // plain first message joins turn 1, and the first skill behind it ends
+    // that turn and runs as turn 2, so the rows still queued while turn 2
+    // thinks are the ones after it.
+    { name: "prompt-stacked", width: 80, height: 24, firstSkill: false, queued: ["SKILL_3_RUNS", "SKILL_4_OLDER", "SKILL_5_NEWER"], needles: ["SKILL_4_OLDER", "SKILL_5_NEWER"] },
+    { name: "prompt-wrapped", width: 80, height: 12, firstSkill: false, queued: ["SKILL_3_RUNS", wrapped], needles: ["let's take it further", "with lots of tests"] },
     // A skill's notice ends it.
     { name: "skill-stacked", width: 80, height: 24, firstSkill: true, queued: ["SKILL_3_OLDER", "SKILL_4_NEWER"], needles: ["SKILL_3_OLDER", "SKILL_4_NEWER"] },
     { name: "skill-wrapped", width: 80, height: 12, firstSkill: true, queued: [wrapped], needles: ["let's take it further", "with lots of tests"] },
@@ -13647,9 +13655,10 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     writeFileSync(join(skillDir, "SKILL.md"), "---\nname: my-skill\ndescription: Skill fixture for steering rows.\n---\nSkill body.\n");
 
     // The first request runs a command that waits for the gate. The second,
-    // which takes the first message, holds its reply while the queued cards
-    // wait above the thinking row. It must not start before the gate: then
-    // the command yielded to steering while cards were still being queued.
+    // the first skill's turn, holds its reply while the queued rows wait above
+    // the thinking row. A plain first message joins turn 1 first. It must not
+    // start before the gate: then the command yielded to steering while
+    // prompts were still being queued.
     const held = heldFakeGatewayFinalText();
     let thinkingRequest = false;
     let thinkingBeforeGate = false;
@@ -13749,8 +13758,14 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
     }
 
     held.release("TURN_2_DONE");
-    const last = 2 + steer.queued.length;
-    await session.waitForPane((pane) => pane.includes(`TURN_DONE_${last}`) && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+    // A plain first message joins turn 1 at its tool boundary, and the skill
+    // queued behind it ends that turn at once, so the message takes no request
+    // of its own (`tests/tla/subagent/MainMail.tla` HandOffNext). A first
+    // skill ends turn 1 itself and runs as turn 2. The held request is the
+    // second; the last one replies `TURN_DONE_<n>`, unless the held one is it.
+    const last = (steer.firstSkill ? 2 : 1) + steer.queued.length;
+    const lastReply = last === 2 ? "TURN_2_DONE" : `TURN_DONE_${last}`;
+    await session.waitForPane((pane) => pane.includes(lastReply) && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
     await session.sendText("/quit");
     expect(await session.waitForSessionEnd(10_000)).toBe(true);
     session = null;
@@ -16002,3 +16017,328 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
     TIMEOUT * 4,
   );
 });
+
+// The user messages of a gateway request body, each as JSON text.
+function userMessages(raw: string): string[] {
+  return (JSON.parse(raw).prompt ?? [])
+    .filter((item: { role?: string }) => item.role === "user")
+    .map((item: { content?: unknown }) => JSON.stringify(item.content ?? ""));
+}
+
+// The latest user message of a gateway request body, as JSON text.
+function latestUserMessage(raw: string): string {
+  return userMessages(raw).at(-1) ?? "";
+}
+
+// Whether a request is a subagent's own turn: its first user message is the
+// task main gave it.
+function subagentRequest(raw: string, task: string): boolean {
+  return (userMessages(raw)[0] ?? "").includes(task);
+}
+
+// A model step that reasons until the request is cut, as a model that thinks
+// for a long time does.
+function reasoningUntilCut(): Response {
+  const encoder = new TextEncoder();
+  const sse = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  let timer: ReturnType<typeof setInterval> | undefined;
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(sse({ type: "reasoning-start", id: "r" }));
+      controller.enqueue(sse({ type: "reasoning-delta", id: "r", delta: "Weighing the request." }));
+      timer = setInterval(() => controller.enqueue(sse({ type: "reasoning-delta", id: "r", delta: " More." })), 300);
+    },
+    cancel() {
+      if (timer) clearInterval(timer);
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+}
+
+// A reply whose text comes after `holdMs`, so the frames before it show what
+// the turn left on screen while it waited.
+function replyAfter(text: string, holdMs: number): Response {
+  const encoder = new TextEncoder();
+  const sse = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      timer = setTimeout(() => {
+        controller.enqueue(sse({ type: "text-delta", id: "a", delta: text }));
+        controller.enqueue(sse({ type: "finish", finishReason: { unified: "stop", raw: "stop" } }));
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      }, holdMs);
+    },
+    cancel() {
+      if (timer) clearTimeout(timer);
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+}
+
+// A model step that thinks for `thinkMs`, then streams one shell call's
+// arguments over `argMs`, so the turn moves between thinking and a tool call.
+function slowShellStep(id: string, command: string, thinkMs: number, argMs: number): Response {
+  const encoder = new TextEncoder();
+  const sse = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  const args = JSON.stringify({ request: { action: "run", command, yield_time_ms: 30_000 } });
+  const pieces = 6;
+  let timers: ReturnType<typeof setTimeout>[] = [];
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      const keep = setInterval(() => controller.enqueue(encoder.encode(": thinking\n\n")), 50);
+      timers.push(keep as unknown as ReturnType<typeof setTimeout>);
+      timers.push(setTimeout(() => {
+        clearInterval(keep);
+        controller.enqueue(sse({ type: "tool-input-start", id, toolName: "shell" }));
+        for (let i = 0; i < pieces; i++) {
+          timers.push(setTimeout(() => {
+            const slice = args.slice(Math.floor((args.length * i) / pieces), Math.floor((args.length * (i + 1)) / pieces));
+            controller.enqueue(sse({ type: "tool-input-delta", id, delta: slice }));
+            if (i === pieces - 1) {
+              controller.enqueue(sse({ type: "tool-input-end", id }));
+              controller.enqueue(sse({ type: "tool-call", toolCallId: id, toolName: "shell", input: JSON.parse(args) }));
+              controller.enqueue(sse({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }));
+              controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+              controller.close();
+            }
+          }, (argMs * (i + 1)) / pieces));
+        }
+      }, thinkMs));
+    },
+    cancel() {
+      for (const timer of timers) clearTimeout(timer);
+      timers = [];
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+}
+
+// Where a grid shows `text`: as a transcript card, as a queued row, or not.
+// The composer, the last `┃` row above the hint row, can hold it too while
+// it is typed, so its rows never count as a card.
+function messagePlace(grid: string[], text: string): "card" | "queued" | "absent" {
+  const hint = grid.findLastIndex((line) => line.includes("full access ·"));
+  const end = hint > 0 ? hint : grid.length;
+  const composer = grid.findLastIndex((line, at) => at < end && line.trimStart().startsWith("┃"));
+  const row = grid.findIndex((line) => line.includes(text));
+  if (row < 0) return "absent";
+  const start = grid[row]!.trimStart();
+  if (start.startsWith("┋")) return "queued";
+  if (start.startsWith("┃") && row < composer) return "card";
+  return "absent";
+}
+
+// Quits fx once its turns settle, so its tape holds every frame it drew.
+async function quitSettledSession(): Promise<void> {
+  await session!.waitForPane((pane) => hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
+  await session!.sendText("/quit");
+  expect(await session!.waitForSessionEnd(10_000)).toBe(true);
+  session = null;
+}
+
+// Every recorded frame, by tape frame, oldest first.
+function recordedFrames(tape: string, framesRoot: string): Array<[number, string[]]> {
+  return [...replayGrids(FX_BIN, tape, framesRoot).entries()].sort((a, b) => a[0] - b[0]);
+}
+
+// The blank rows between the card of `text` and the next row that holds
+// anything, on each frame that shows the card.
+function blankRowsUnderCard(frames: Array<[number, string[]]>, text: string): Array<{ frame: number; blanks: number }> {
+  const gaps: Array<{ frame: number; blanks: number }> = [];
+  for (const [frame, grid] of frames) {
+    if (messagePlace(grid, text) !== "card") continue;
+    let row = grid.findIndex((line) => line.includes(text));
+    while (row + 1 < grid.length && grid[row + 1]!.trimStart().startsWith("┃") && grid[row + 1]!.trim() !== "┃") row++;
+    let blanks = 0;
+    while (row + 1 + blanks < grid.length && grid[row + 1 + blanks]!.trim() === "") blanks++;
+    gaps.push({ frame, blanks });
+  }
+  return gaps;
+}
+
+async function startQueueSession(prefix: string, host: GatewayHandle, size: { width: number; height: number }, scopes: string) {
+  root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const skillDir = join(home, ".fx", "skills", "my-skill");
+  mkdirSync(skillDir, { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: MODEL }));
+  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: my-skill\ndescription: Skill fixture for queued prompts.\n---\nSkill body.\n");
+  const paths = { tape: join(root, "tape.fxtp"), trace: join(root, "trace.log"), stderr: join(root, "stderr.log"), frames: join(root, "frames") };
+  gateway = host;
+  session = await TmuxSession.create({
+    cwd: workspace,
+    stderrPath: paths.stderr,
+    width: size.width,
+    height: size.height,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-queued-prompts",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_MODEL: MODEL,
+      FX_PERMISSION_MODE: "full-access",
+      FX_GATEWAY_BASE_URL: host.baseUrl,
+      FX_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_RECORD: paths.tape,
+      FX_DEBUG_RECORD_SILENT_BANNER: "1",
+      FX_TRACE_LOG: paths.trace,
+      FX_TRACE_SCOPES: scopes,
+    },
+  });
+  await session.waitForComposer(TIMEOUT);
+  return paths;
+}
+
+test.skipIf(!tmuxAvailable())("a message typed after an empty reply's nudge keeps its queued row until its turn takes it, and reaches that turn", async () => {
+  // `tests/tla/subagent/MainMail.tla` PromptBoundary: the empty reply's check
+  // used to close the turn and then send the nudge in it, so a subagent's
+  // report that came next, and the message typed after it, waited for a later
+  // turn, while the message drew as a transcript card in each thinking phase
+  // and as a queued row in each tool phase.
+  const steer = "AFTER_NUDGE_STEER r u ok";
+  const child = heldFakeGatewayFinalText();
+  const steps = 4;
+  const mainBodies: string[] = [];
+  let childRequests = 0;
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+    if (subagentRequest(raw, "AFTER_NUDGE_CHILD_TASK")) {
+      childRequests += 1;
+      return child.response;
+    }
+    mainBodies.push(raw);
+    const n = mainBodies.length;
+    if (n === 1) return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "reporter", message: "AFTER_NUDGE_CHILD_TASK" } });
+    if (n === 2) return fakeGatewaySse([{ type: "finish", finishReason: { unified: "other", raw: "UNEXPECTED_TOOL_CALL" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 0 } } }]);
+    if (n < 3 + steps) return slowShellStep(`after-nudge-${n}`, `echo after-nudge-${n}`, 1500, 1500);
+    if (n === 3 + steps) return fakeGatewayFinalText("AFTER_NUDGE_TURN_DONE");
+    return fakeGatewayFinalText("AFTER_NUDGE_NEXT_DONE");
+  });
+  try {
+    const paths = await startQueueSession("fx-steer-after-nudge-", host, { width: 85, height: 40 }, "worker");
+    await session!.sendText("AFTER_NUDGE_START");
+    await waitForCondition(() => childRequests === 1 && mainBodies.length >= 3, "the nudge's request", TIMEOUT);
+    child.release("AFTER_NUDGE_CHILD_REPORT");
+    await waitForCondition(() => /event=mail_posted .*mail=report delivery=\w+/.test(readFileSync(paths.trace, "utf8")), "the report", TIMEOUT);
+    const delivery = /event=mail_posted .*mail=report delivery=(\w+)/.exec(readFileSync(paths.trace, "utf8"))![1];
+    await session!.sendText(steer);
+    await session!.waitForReplyAndTurnEnd("AFTER_NUDGE_TURN_DONE", 60_000);
+
+    // The report joined the turn, and the turn took the message: one of its
+    // later requests carries it. Once sent, the message moves once, from its
+    // queued row to its card, and never back.
+    await quitSettledSession();
+    const places = recordedFrames(paths.tape, paths.frames).map(([, grid]) => messagePlace(grid, steer));
+    expect({
+      delivery,
+      carried: mainBodies.slice(2, 3 + steps).some((body) => body.includes("AFTER_NUDGE_STEER")),
+      flips: places.filter((place, index) => index > 0 && places[index - 1] === "card" && place === "queued").length,
+      card: places.includes("card"),
+    }).toEqual({ delivery: "joined", carried: true, flips: 0, card: true });
+  } finally {
+    child.dispose();
+  }
+}, 120_000);
+
+test.skipIf(!tmuxAvailable())("a $skill prompt behind a subagent's message that joined the turn takes the message, then starts the next turn at once", async () => {
+  // `tests/tla/subagent/MainMail.tla` HandOffNext: the report joined turn 1,
+  // then the `$skill` prompt cut it. Its boundary took nothing, so the next
+  // turn started with the report, and the skill prompt waited behind it.
+  const child = heldFakeGatewayFinalText();
+  const mainBodies: string[] = [];
+  let childRequests = 0;
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+    if (subagentRequest(raw, "HANDOFF_CHILD_TASK")) {
+      childRequests += 1;
+      return child.response;
+    }
+    mainBodies.push(raw);
+    const n = mainBodies.length;
+    if (n === 1) return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "reporter", message: "HANDOFF_CHILD_TASK" } });
+    if (n === 2) return reasoningUntilCut();
+    return fakeGatewayFinalText(`HANDOFF_TURN_DONE_${n}`);
+  });
+  try {
+    const paths = await startQueueSession("fx-skill-handoff-", host, { width: 100, height: 40 }, "worker");
+    await session!.sendText("HANDOFF_START");
+    await waitForCondition(() => childRequests === 1 && mainBodies.length >= 2, "the thinking request", TIMEOUT);
+    child.release("HANDOFF_CHILD_REPORT");
+    await waitForCondition(() => /event=mail_posted .*mail=report delivery=joined/.test(readFileSync(paths.trace, "utf8")), "the report joins the turn", TIMEOUT);
+    await session!.sendLiteralText("$my-skill");
+    await session!.waitForPane((pane) => /my-skill +fx · Global/.test(pane) && pane.includes("enter use"), 5_000);
+    await session!.sendKeys("Enter");
+    await session!.sendLiteralText(" HANDOFF_SKILL_NEXT");
+    await session!.sendKeys("Enter");
+    await waitForCondition(() => mainBodies.length >= 3, "the request after the cut", TIMEOUT);
+
+    // The next request is the skill's own turn, with the report in the turn before it.
+    const next = mainBodies[2]!;
+    expect(latestUserMessage(next)).toContain("HANDOFF_SKILL_NEXT");
+    expect(next).toContain("HANDOFF_CHILD_REPORT");
+    expect(next.indexOf("HANDOFF_CHILD_REPORT")).toBeLessThan(next.lastIndexOf("HANDOFF_SKILL_NEXT"));
+    await session!.waitForReplyAndTurnEnd("HANDOFF_TURN_DONE_3", TIMEOUT);
+  } finally {
+    child.dispose();
+  }
+}, 90_000);
+
+test.skipIf(!tmuxAvailable())("a message typed after Esc starts the next turn and never joins the turn Esc stopped", async () => {
+  const mainBodies: string[] = [];
+  const host = startDynamicFakeGateway((raw) => {
+    if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+    mainBodies.push(raw);
+    return mainBodies.length === 1 ? reasoningUntilCut() : fakeGatewayFinalText("AFTER_ESC_DONE");
+  });
+  await startQueueSession("fx-after-esc-", host, { width: 90, height: 30 }, "worker");
+  await session!.sendText("ESC_FIRST_TURN");
+  await session!.waitForText("Thinking", TIMEOUT);
+  await session!.sendInterruptEscapePair(TIMEOUT);
+  await session!.waitForText("Cancelled", TIMEOUT);
+  await session!.sendText("AFTER_ESC_MESSAGE");
+  await session!.waitForReplyAndTurnEnd("AFTER_ESC_DONE", TIMEOUT);
+  expect(mainBodies).toHaveLength(2);
+  expect(latestUserMessage(mainBodies[1]!)).toContain("AFTER_ESC_MESSAGE");
+  expect(latestUserMessage(mainBodies[1]!)).not.toContain("<user_steering>");
+}, 60_000);
+
+// A steer that a turn takes on a full screen with scrollback: the card it
+// gets keeps one blank row under it on every frame until the reply, so no row
+// the screen already scrolled away leaves a hole.
+for (const where of ["while the model thinks", "at a tool boundary"] as const) {
+  test.skipIf(!tmuxAvailable())(`a steer taken ${where} on a full screen keeps one blank row under its card on every frame`, async () => {
+    const steer = "FULL_SCREEN_STEER please check";
+    const fill = Array.from({ length: 90 }, (_, index) => `Fill paragraph ${index + 1} keeps the screen full.`).join("\n\n");
+    let fills = 0;
+    const host = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      if (raw.includes("FULL_SCREEN_STEER")) return replyAfter("FULL_SCREEN_REPLY after the steer.", 2_500);
+      if (raw.includes("full-screen-tool")) return fakeGatewayFinalText("FULL_SCREEN_NO_STEER");
+      if (latestUserMessage(raw).includes("FULL_SCREEN_TOOL")) return fakeShellRun("full-screen-tool", "sleep 4; echo FULL_SCREEN_TOOL_OUT", { yield_time_ms: 30_000 });
+      if (latestUserMessage(raw).includes("FULL_SCREEN_THINK")) return reasoningUntilCut();
+      fills += 1;
+      return fakeGatewayFinalText(`${fill}\n\nFULL_SCREEN_FILL_DONE_${fills}`);
+    });
+    const paths = await startQueueSession("fx-full-screen-steer-", host, { width: 155, height: 79 }, "worker");
+    for (const round of [1, 2]) {
+      await session!.sendText(`FULL_SCREEN_FILL ${round}`);
+      await session!.waitForReplyAndTurnEnd(`FULL_SCREEN_FILL_DONE_${round}`, TIMEOUT);
+    }
+    if (where === "while the model thinks") {
+      await session!.sendText("FULL_SCREEN_THINK about it");
+      await session!.waitForText("Thinking", TIMEOUT);
+    } else {
+      await session!.sendText("FULL_SCREEN_TOOL run it");
+      await session!.waitForPane((pane) => pane.includes("Running") && !pane.includes("FULL_SCREEN_NO_STEER"), TIMEOUT);
+    }
+    await session!.sendText(steer);
+    await session!.waitForReplyAndTurnEnd("FULL_SCREEN_REPLY", TIMEOUT);
+    await quitSettledSession();
+    const gaps = blankRowsUnderCard(recordedFrames(paths.tape, paths.frames), steer);
+    expect(gaps.length).toBeGreaterThan(0);
+    expect(gaps.filter((gap) => gap.blanks !== 1)).toEqual([]);
+  }, 90_000);
+}
