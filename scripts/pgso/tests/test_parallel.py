@@ -1130,6 +1130,8 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                     record("aggregate", env)
                     agg_out = pathlib.Path(argv_list[argv_list.index("--output-dir") + 1])
                     cand_dir = pathlib.Path(argv_list[argv_list.index("--candidate-dir") + 1])
+                    proofs = [pathlib.Path(argv_list[argv_list.index(flag) + 1]) for flag in ("--startup-dir", "--heavy-dir")]
+                    eligible = all(distributed.measurements_eligible(distributed._load_documents(folder)) for folder in proofs)
                     cand_bytes = (cand_dir / "candidate" / "fx").read_bytes()
                     cand_sha = make_binary(agg_out / "candidate" / "fx", cand_bytes)
                     _write_json(
@@ -1138,7 +1140,7 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                             "schema_version": 1,
                             "status": "passed",
                             "stage": "complete",
-                            "eligible": True,
+                            "eligible": eligible,
                             "evidence": {
                                 "identity": {
                                     "source_sha": FAKE_SHA,
@@ -1242,6 +1244,8 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
             self.assertEqual("passed", summary["status"])
             self.assertIs(False, summary["release_build"])
+            self.assertIs(json.loads(pathlib.Path(summary["aggregate_manifest"]).read_bytes())["eligible"], True)
+            self.assertIn("report", order)
             self.assertEqual("x86_64-linux", summary["target"])
             self.assertEqual(FAKE_SHA, summary["source_sha"])
             self.assertEqual("stable", summary["update_channel"])
@@ -1308,6 +1312,8 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                 })
             summary, order, counts = self._run_mocked_qualification(root, measurements_dir=incoming)
             self.assertEqual("example-1", json.loads(summary.read_bytes())["measurement_run_id"])
+            self.assertIs(json.loads((root / "run/aggregate/manifest.json").read_bytes())["eligible"], False)
+            self.assertNotIn("report", order)
             self.assertEqual(1, counts["aggregate"])
             self.assertNotIn("measure-01", order)
             self.assertNotIn("measure-02", order)

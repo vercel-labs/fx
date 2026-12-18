@@ -1797,6 +1797,12 @@ def run_measurement_shard(arguments: argparse.Namespace) -> pathlib.Path:
     return output
 
 
+def measurements_eligible(documents: Sequence[Mapping[str, object]]) -> bool:
+    # The native workflows also distribute jobs, but only a diagnostic import
+    # takes measurements from outside the workflow or the builder.
+    return bool(documents) and all("diagnostic_run_id" not in doc for doc in documents)
+
+
 def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     output = _fresh_directory(arguments.output_dir)
     corpus = load_corpus(arguments.corpus, repo_root=REPO_ROOT)
@@ -1813,8 +1819,9 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         expected_artifact_sha256=candidate_hash,
     )
     startup_names = tuple(f"startup-{name}" for name, _argv in STARTUP_COMMANDS)
+    startup_documents = _load_documents(arguments.startup_dir)
     startup = aggregate_measurement_shards(
-        _load_documents(arguments.startup_dir),
+        startup_documents,
         phase="startup",
         expected_names=startup_names,
         expected_identity=identity,
@@ -1857,8 +1864,9 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         }
         for workload in plan.workloads:
             heavy_profile_linkage[workload.name] = linkage
+    heavy_documents = _load_documents(arguments.heavy_dir)
     heavy = aggregate_measurement_shards(
-        _load_documents(arguments.heavy_dir),
+        heavy_documents,
         phase="heavy",
         expected_names=heavy_names,
         expected_identity=identity,
@@ -1878,7 +1886,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         "command": "distributed",
         "status": "passed",
         "stage": "complete",
-        "eligible": True,
+        "eligible": measurements_eligible(startup_documents) and measurements_eligible(heavy_documents),
         "error": None,
         "evidence": {
             "identity": dataclasses.asdict(identity),

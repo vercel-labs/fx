@@ -49,6 +49,9 @@ class MeasurementImportTests(unittest.TestCase):
         self.transfer()
         self.assertEqual(2, len(list(self.dest.glob("*/*/*/manifest.json"))))
         self.assertEqual(2, len(list(self.dest.glob("*/host.json"))))
+        for path in self.dest.glob("*/*/*/manifest.json"):
+            self.assertEqual(BINDING["run_id"], json.loads(path.read_bytes())["diagnostic_run_id"])
+            self.assertNotIn("diagnostic_run_id", json.loads((self.source / path.relative_to(self.dest)).read_bytes()))
         with self.assertRaises(PgsoError):
             self.transfer()
 

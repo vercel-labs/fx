@@ -1329,6 +1329,7 @@ def _run_aggregate(
     candidate_dir: pathlib.Path,
     behavior_dir: pathlib.Path,
     measure_dir: pathlib.Path,
+    diagnostic_import: bool,
     measure_plan: Sequence[Mapping[str, object]],
     logs_dir: pathlib.Path,
     base_env: Mapping[str, str],
@@ -1365,17 +1366,22 @@ def _run_aggregate(
         timeout_s=AGGREGATE_TIMEOUT_S,
         step_name="aggregate",
     )
-    _run_step_command(
-        argv=(python_exe, "-m", "scripts.pgso", "report", "--output-dir", str(agg_dir)),
-        cwd=REPO_ROOT,
-        env=base_env,
-        log_path=logs_dir / "report.log",
-        timeout_s=120,
-        step_name="report",
-    )
     agg_manifest = parallel_native.read_json_mapping(agg_dir / "manifest.json", "aggregate manifest")
-    if agg_manifest.get("eligible") is not True:
-        raise PgsoError("aggregate manifest is not eligible")
+    if diagnostic_import:
+        if agg_manifest.get("eligible") is not False:
+            raise PgsoError("imported measurements must produce an ineligible diagnostic manifest")
+        emit_progress("diagnostic measurements verified; this build cannot qualify for release")
+    else:
+        if agg_manifest.get("eligible") is not True:
+            raise PgsoError("aggregate manifest is not eligible")
+        _run_step_command(
+            argv=(python_exe, "-m", "scripts.pgso", "report", "--output-dir", str(agg_dir)),
+            cwd=REPO_ROOT,
+            env=base_env,
+            log_path=logs_dir / "report.log",
+            timeout_s=120,
+            step_name="report",
+        )
     agg_fx = agg_dir / "candidate" / "fx"
     agg_evidence = agg_manifest.get("evidence")
     if not isinstance(agg_evidence, Mapping):
@@ -1692,6 +1698,7 @@ def _qualify(arguments: argparse.Namespace, output_dir: pathlib.Path) -> pathlib
             candidate_dir=candidate_dir,
             behavior_dir=behavior_dir,
             measure_dir=measure_dir,
+            diagnostic_import=arguments.measurements_dir is not None,
             measure_plan=measure_plan,
             logs_dir=logs_dir,
             base_env=base_env,

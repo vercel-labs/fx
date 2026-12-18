@@ -89,5 +89,6 @@ def import_groups(
                     ):
                         raise PgsoError(f"invalid measurement proof for {group}: {name}")
                     make_folder((stage / relative).parent, "measurement proof folder")
+                    proof["diagnostic_run_id"] = run_id
                     write_text(stage / relative, json.dumps(proof), "measurement proof")
         move_file(stage, destination, "verified measurement groups")
