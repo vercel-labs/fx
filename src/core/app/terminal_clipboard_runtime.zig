@@ -115,8 +115,8 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             // A bracketed paste may have begun while the terminal answered;
-            // the placeholder would land among its bytes, as #5841's text
-            // rule says of a reply's text (`pasteArriving`).
+            // the placeholder would land among its bytes, as `pasteArriving`
+            // says of a reply's text.
             const paste_rt = input_paste_runtime.PasteEditRuntime(App);
             if (outcome == .image and paste_rt.pasteArriving(app)) {
                 debug_trace.logf(

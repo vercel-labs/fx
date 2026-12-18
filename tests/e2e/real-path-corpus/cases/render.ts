@@ -64,7 +64,7 @@ const c01: Case = {
       { text: "abc \u200b def", cuts: [4, 5] },
       { text: "ab \u0301c", cuts: [3, 4] },
     ]);
-    // #5572: "abc \u200b def at 5 columns draws abc / def"; #5687 B2: "ab \u0301c at 5 columns gave ab, \u0301c; now ab, c".
+    // "abc \u200b def" at 5 columns draws abc / def; "ab \u0301c" at 5 columns draws ab, c, not ab, \u0301c.
     expect(rowTexts(first!)).toEqual(["  abc", "  def"]);
     expect(rowTexts(second!)).toEqual(["  ab", "  c"]);
     return { rows: [...rowTexts(first!), ...rowTexts(second!)] };
@@ -83,8 +83,8 @@ const c02: Case = {
       { text: "aaaaa bbbbbb\tcc", cuts: [12, 13] },
       { text: "bbbbbb\tcc", cuts: [6, 7] },
     ]);
-    // #5964: the moved row draws what the same text draws when it starts a
-    // row; before, "  bbbbbbcc" drew the words touching.
+    // The moved row draws what the same text draws when it starts a row,
+    // never "  bbbbbbcc" with the words touching.
     expect(rowTexts(moved!)[0]).toBe("  aaaaa");
     expect(rowTexts(moved!).slice(1)).toEqual(rowTexts(alone!));
     expect(rowTexts(moved!).join("\n")).not.toContain("bbbbbbc");
@@ -92,7 +92,7 @@ const c02: Case = {
   },
 };
 
-/// The #6084 quoted list: 16 items, a task item, a long word, and an item
+/// The quoted list: 16 items, a task item, a long word, and an item
 /// whose text starts with a tab and a mark.
 const QUOTED_LIST = (() => {
   const items = Array.from({ length: 16 }, (_, index) => `> - item${String(index + 1).padStart(2, "0")} alpha beta gamma delta epsilon`);
@@ -105,7 +105,7 @@ const QUOTED_LIST = (() => {
   ];
 })();
 
-/// #6084: each quote row is an item's first row, with its marker, or a row of
+/// Each quote row is an item's first row, with its marker, or a row of
 /// its text under the item's text.
 function expectItemRows(rows: readonly string[]): void {
   const bad: string[] = [];
@@ -149,7 +149,7 @@ const c03: Case = {
       await turn(ctx, tui, "q1");
       const rows = rowTexts(replyRows(tui.screen(), "q1"));
       expectItemRows(rows);
-      // After a resize the same items draw the same way (#6084).
+      // After a resize the same items draw the same way.
       await tui.resize(30, 80);
       await tui.settle();
       expectItemRows(rowTexts(replyRows(tui.screen(), "q1")));
@@ -176,7 +176,7 @@ const c04: Case = {
       { text: "aaaa bbbb cccc dddd \t", cuts: [19] },
       { text: "aaaa bbbb cccc dddd", cuts: [10] },
     ]);
-    // #6065: drew "aaaa bbbb cccc" / "dddd", where the trimmed text draws "aaaa bbbb" / "cccc dddd".
+    // Not "aaaa bbbb cccc" / "dddd": the trimmed text draws "aaaa bbbb" / "cccc dddd".
     expect(rowTexts(trailing!)).toEqual(["  aaaa bbbb", "  cccc dddd"]);
     expect(rowTexts(trailing!)).toEqual(rowTexts(trimmed!));
     return { rows: rowTexts(trailing!) };
@@ -192,7 +192,7 @@ const c04b: Case = {
   sameAcrossSplits: true,
   async run(ctx) {
     const [rows] = await replies(ctx, 18, 30, [{ text: "aaaa bbbbbbbbbbb \tcc", cuts: [17, 18] }]);
-    // #6065: "aaaa bbbbbbbbbbb \tcc at 16 columns drew 3 rows where 2 fit".
+    // "aaaa bbbbbbbbbbb \tcc" at 16 columns draws the 2 rows that fit, not 3.
     expect(rows!.length).toBe(2);
     expectSameCharacters(rows!, "aaaa bbbbbbbbbbb cc");
     return { rows: rowTexts(rows!) };
@@ -214,7 +214,7 @@ const c05: Case = {
   sameAcrossSplits: true,
   async run(ctx) {
     const [link] = await replies(ctx, 4, 30, [{ text: "[a  \t](https://x.example)cc", cuts: [4, 5] }]);
-    // #6103: "a  \t in a link, then cc (gutter), at 4: a in the link", where main drew "a " in the link.
+    // "a  \t" in a link, then cc (gutter), at 4: a in the link, never "a " in the link.
     expect(rowTexts(link!)).toEqual(["  a", "  cc"]);
     expect(link![0]!.runs.map((run) => [run.text, run.link])).toEqual([["a", "https://x.example"]]);
     expect(styledTail(link![0]!)).toEqual([]);
@@ -269,7 +269,7 @@ const c06: Case = {
     }
     const tabs = await pagedRecordPeak(ctx, "a" + "\t\u200b".repeat(pairs) + "\nTABS_DONE", "TABS_DONE");
     ctx.note(`peak growth: control ${control} KiB, tabs ${tabs} KiB`);
-    // #6138: 4 MiB of \t U+200B cost 78.7 MB more through the paged record.
+    // 4 MiB of \t U+200B must cost little more through the paged record.
     expect(tabs - control).toBeLessThan(40 * 1024);
     return {};
   },
@@ -284,7 +284,7 @@ function memoryKib(pid: number): { rss: number; peak: number } {
 const c07: Case = {
   id: "C07",
   title: "a reply burst taller than the screen shows every line once",
-  bugs: ["#5915", "FXC-3894"],
+  bugs: ["#5915"],
   covers: [...WRAP_FILES, "src/main.zig"],
   splits: ["one-delta", "three-deltas"],
   async run(ctx) {

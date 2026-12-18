@@ -1120,7 +1120,7 @@ test "exact legacy read does not create state" {
     );
 }
 
-test "FXC-2762: a FIFO remembered selection is refused at once, and the read never waits for a writer" {
+test "a FIFO remembered selection is refused at once, and the read never waits for a writer" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1139,7 +1139,7 @@ test "FXC-2762: a FIFO remembered selection is refused at once, and the read nev
     try std.testing.expectError(error.InvalidRememberedSession, opened);
 }
 
-test "FXC-2762: a regular remembered selection reads back through the regular-file helper" {
+test "a regular remembered selection reads back through the regular-file helper" {
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

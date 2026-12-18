@@ -2297,7 +2297,7 @@ test "Vision provider response schema matches the strict parser contract" {
     );
 }
 
-test "FXC-2231: build_provider_response_schema allocation sweep returns OutOfMemory and never WriteFailed" {
+test "build_provider_response_schema allocation sweep returns OutOfMemory and never WriteFailed" {
     const SchemaSweep = struct {
         fn run(alloc: Allocator) !void {
             const schema = try build_provider_response_schema(alloc, 2);
@@ -2308,7 +2308,7 @@ test "FXC-2231: build_provider_response_schema allocation sweep returns OutOfMem
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, SchemaSweep.run, .{});
 }
 
-test "FXC-2231: stringify_vision_result allocation sweep returns OutOfMemory and never WriteFailed" {
+test "stringify_vision_result allocation sweep returns OutOfMemory and never WriteFailed" {
     const StringifySweep = struct {
         fn run(alloc: Allocator) !void {
             var visible_text = [_][]u8{@constCast("line one")};
@@ -2338,7 +2338,7 @@ test "FXC-2231: stringify_vision_result allocation sweep returns OutOfMemory and
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, StringifySweep.run, .{});
 }
 
-test "FXC-2231: project_image_references allocation sweep returns OutOfMemory and never WriteFailed" {
+test "project_image_references allocation sweep returns OutOfMemory and never WriteFailed" {
     const ReferencesSweep = struct {
         fn run(alloc: Allocator) !void {
             const catalog = [_]types.ImageAttachment{

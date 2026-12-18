@@ -907,8 +907,7 @@ fn composeWireFrame(
         // The link the terminal holds: the model's until the first band,
         // which closes it, and none after that, since a band leaves no link
         // open. Neither model takes the band bytes, so each band gets it
-        // from here, and a close goes out only while a link is open
-        // (FXC-3804).
+        // from here, and a close goes out only while a link is open.
         var held_link = previous_for_diff.current_style.hyperlink_id;
         if (full_repaint) {
             var clear_baseline = try cloneAuthoritativeShadow(
@@ -921,7 +920,7 @@ fn composeWireFrame(
 
             // Each row is cleared and drawn before the next one, so a cut
             // leaves every row above the one it fell in whole, which the
-            // frame after it trusts (FXC-3246; `recoverPartialFrame`).
+            // frame after it trusts (`recoverPartialFrame`).
             for (repaint_window.ranges()) |range| {
                 var row = range.top;
                 while (row <= range.bottom) : (row += 1) {
@@ -1392,8 +1391,8 @@ fn recoverPartialFrame(
     // The shadow becomes what the terminal holds: the bytes it took, then
     // the cleanup. The next frame is a diff against it, so it sends only
     // what the terminal did not take, and a frame larger than one write
-    // still reaches the terminal, a part each time it reads (FXC-3248;
-    // `tests/tla/flow_ledger/FlowLedger.tla` BusyFrame, CutRepaired).
+    // still reaches the terminal, a part each time it reads
+    // (`tests/tla/flow_ledger/FlowLedger.tla` BusyFrame, CutRepaired).
     shadowAfterCut(
         input.surface.alloc,
         input.previous,
@@ -2753,8 +2752,8 @@ test "append pending wrap real sink preserves occupied last cell in history" {
 }
 
 test "an append after a full row writes no link close while no link is open" {
-    // FXC-3787: restoring the occupied last cell before the append closed a
-    // link with none open, once for each append after a full row.
+    // Restoring the occupied last cell before the append closes no link
+    // while none is open, after any number of appends after a full row.
     const alloc = std.testing.allocator;
     const painter = @import("../transcript/painter.zig");
     const raw = "A\nB\nC\n12345678X\nY\nZ\nW\n";
@@ -2779,7 +2778,7 @@ test "an append after a full row writes no link close while no link is open" {
 /// The OSC 8 closes and the closes written with no link open in `bytes`,
 /// for a terminal that holds a link before them when `link_open`. Each
 /// sequence is read by the one OSC 8 parser (R1.8), so a BEL ends it as ESC \
-/// does, and one with no second `;` is no link at all (FXC-4214).
+/// does, and one with no second `;` is no link at all.
 fn countLinkCloses(bytes: []const u8, link_open: bool) struct { all: usize, lone: usize } {
     const display_width = @import("../../core/shared/display_width.zig");
     const link_rows = @import("../../core/shared/link_rows.zig");
@@ -2804,9 +2803,8 @@ fn countLinkCloses(bytes: []const u8, link_open: bool) struct { all: usize, lone
 }
 
 test "countLinkCloses reads OSC 8 as the terminal does" {
-    // FXC-4214: the count looked only for ESC \ terminators, so a close
-    // ended by BEL went uncounted, and it took an OSC 8 with no second `;`,
-    // which opens and closes nothing, for a close.
+    // The count takes a close ended by BEL as well as by ESC \, and no OSC 8
+    // with no second `;`, which opens and closes nothing, as a close.
     const Case = struct { bytes: []const u8, link_open: bool, all: usize, lone: usize };
     for ([_]Case{
         .{ .bytes = "A\x1b]8;;\x07B", .link_open = false, .all = 1, .lone = 1 },
@@ -2824,9 +2822,9 @@ test "countLinkCloses reads OSC 8 as the terminal does" {
 }
 
 test "a full repaint closes a link the terminal holds once, before its first row" {
-    // FXC-3804: each row of a full repaint started from the link the
-    // terminal held before the frame, so every row after the first closed it
-    // again with no link open.
+    // Only the first row of a full repaint starts from the link the terminal
+    // held before the frame, so no row after it closes the link again with
+    // no link open.
     const alloc = std.testing.allocator;
     const painter = @import("../transcript/painter.zig");
     const open = "\x1b]8;;https://example.com\x1b\\";
@@ -2865,8 +2863,8 @@ test "a full repaint closes a link the terminal holds once, before its first row
 }
 
 test "a diff frame of two bands closes a link the terminal holds once" {
-    // FXC-3804: the second band started from the link the terminal held
-    // before the frame, which the first band had closed.
+    // The second band does not start from the link the terminal held before
+    // the frame, which the first band closes.
     const alloc = std.testing.allocator;
     const open = "\x1b]8;;https://example.com\x1b\\";
     const seed = "r1\r\nr2\r\nr3\r\nr4" ++ open;
@@ -2911,9 +2909,9 @@ test "a diff frame of two bands closes a link the terminal holds once" {
 }
 
 test "a diff frame of two bands keeps a held style on its later band while it closes a held link once" {
-    // From #5528's gate: the later band took the frame's held bold as its
-    // pen once its link was 0, so its first bold cell wrote no SGR, though
-    // the first band had reset the terminal's style.
+    // The first band resets the terminal's style, so the later band does not
+    // take the frame's held bold as its pen once its link is 0, and its first
+    // bold cell writes its SGR.
     const alloc = std.testing.allocator;
     const open = "\x1b]8;;https://example.com\x1b\\";
     const seed = "r1\r\nr2\r\nr3\r\nr4\x1b[1m" ++ open;
@@ -4380,8 +4378,8 @@ test "flushFrame treats accepted byte prefix as partial write recovery" {
 
 test "a cut whose bytes the shadow cannot follow ends fx instead of repainting without end" {
     // Without the shadow nothing tells which rows the busy terminal holds,
-    // and a frame that repaints them all is cut again on every write
-    // (FXC-3248), so the frame ends fx with its own error.
+    // and a frame that repaints them all is cut again on every write,
+    // so the frame ends fx with its own error.
     var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer previous.deinit();
     var surface = try makeSurface(std.testing.allocator, previous, testPlan());
@@ -6311,8 +6309,7 @@ test "a cut that took none of the frame leaves the shadow as it was, its cursor 
 test "a cut in an append's leading move or clear is before its document, and a cut in its document leaves the cursor on the append's rows" {
     // Before the first document byte the terminal holds none of the append's
     // rows: the cursor is still where the frame before left it, or on a row
-    // a band clear erased. Only the document's own bytes put rows on screen
-    // (FXC-3246).
+    // a band clear erased. Only the document's own bytes put rows on screen.
     const alloc = std.testing.allocator;
     const Case = struct { name: []const u8, append: frame_scroll_plan.FrameDocumentAppend, scroll: u16 };
     const cases = [_]Case{

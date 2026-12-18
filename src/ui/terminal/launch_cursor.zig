@@ -28,7 +28,7 @@
 //! that fills leaves the last held delivery open (`continuesInTerminal`): the
 //! rest of it is in the terminal, and the input loop reads it next. So bytes
 //! in the same write as a paste's end, after a reply-shaped sequence, stay
-//! that paste's suffix (vercel-labs/fx/28).
+//! that paste's suffix.
 //!
 //! A launch read that stops at a full hold leaves the replies still to come
 //! in the terminal, behind the bytes that filled it. The launch cursor keeps
@@ -401,7 +401,7 @@ test "the last held byte ends its delivery, so a key the input loop reads after 
 }
 
 test "the cursor answer ends no delivery, so a paste that holds a forged answer keeps the bytes after it as its suffix" {
-    // vercel-labs/fx/28: a clipboard pasted while fx waits, with a paste end, an answer, and Enter inside, in one
+    // A clipboard pasted while fx waits, with a paste end, an answer, and Enter inside, in one
     // burst. Only the terminal's reads end a delivery, so the Enter stays in the paste's delivery.
     var launch: LaunchCursor = .{};
     launch.noteAsked(0);

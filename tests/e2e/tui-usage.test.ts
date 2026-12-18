@@ -703,7 +703,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   );
 
   test(
-    "FXC-1930: one Esc closes /usage with a typed query and gives back the draft it set aside",
+    "one Esc closes /usage with a typed query and gives back the draft it set aside",
     async () => {
       const { home, env } = start("fx-tui-usage-one-esc-", { report: (from) => rows(from) });
       const fxDir = join(home, ".fx");
@@ -1478,7 +1478,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   );
 
   test(
-    "FXC-2023 E2E: Ctrl+D on /usage closes it, restores the draft, and traces reason=ctrl_d",
+    "Ctrl+D on /usage closes it, restores the draft, and traces reason=ctrl_d",
     async () => {
       const { home, env } = start("fx-tui-usage-ctrld-close-", { report: (from) => rows(from) });
       const fxDir = join(home, ".fx");

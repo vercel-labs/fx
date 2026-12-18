@@ -2898,7 +2898,7 @@ test "normalizeAssistantTextForDisplay keeps stars and backticks that are not Ma
     }
 }
 
-test "FXC-2434: normalizeAssistantTextForDisplay returns OutOfMemory on allocation failure" {
+test "normalizeAssistantTextForDisplay returns OutOfMemory on allocation failure" {
     const Sweep = struct {
         fn run(alloc: std.mem.Allocator) !void {
             const normalized = normalizeAssistantTextForDisplay(alloc, "\n\n\t **`Hello`** *world*  \n") catch |err| {
@@ -2912,7 +2912,7 @@ test "FXC-2434: normalizeAssistantTextForDisplay returns OutOfMemory on allocati
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }
 
-test "FXC-2470: normalizeAssistantTextForDisplay keeps its text when the writer's buffer moves and trailing space is left after stripped markdown" {
+test "normalizeAssistantTextForDisplay keeps its text when the writer's buffer moves and trailing space is left after stripped markdown" {
     // no_resize makes toOwnedSlice move the buffer, so text read from the old
     // buffer after the move would be freed memory.
     for ([_][2][]const u8{
@@ -2926,7 +2926,7 @@ test "FXC-2470: normalizeAssistantTextForDisplay keeps its text when the writer'
     }
 }
 
-test "FXC-2470: normalizeAssistantTextForDisplay frees everything when an allocation fails after trailing space is left" {
+test "normalizeAssistantTextForDisplay frees everything when an allocation fails after trailing space is left" {
     const Sweep = struct {
         fn run(alloc: std.mem.Allocator) !void {
             const normalized = normalizeAssistantTextForDisplay(alloc, "Hello *x*  ") catch |err| {
@@ -3076,7 +3076,7 @@ test "a chunk sends one tail to a sink that shows tails, not one per word" {
     };
     defer stream_ctx.deinit();
 
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    // Each chunk ends with a blank: an open line's last word waits for one.
     try streamAssistantChunk(&stream_ctx, "one two three ");
     try std.testing.expectEqual(@as(usize, 1), tail_calls);
 }
@@ -3160,7 +3160,7 @@ test "staged language gate streams provisional tails without committing before a
     defer stream_ctx.deinit();
 
     // Below 5-byte probe threshold: stays staged and emits provisional tail without .assistant_rendered.
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    // Each chunk ends with a blank: an open line's last word waits for one.
     try streamAssistantChunk(&stream_ctx, "  hi ");
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
@@ -3200,7 +3200,7 @@ test "assistant stream probe accepts a Latin reply whose probe cut falls inside 
 
 test "accepting staged language gate commits identical output and replaces provisional tail" {
     const alloc = std.testing.allocator;
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    // Each chunk ends with a blank: an open line's last word waits for one.
     const chunks = [_][]const u8{ "\n  **bold", " word**\n", "next " };
 
     var baseline_cap = StreamCapture{};
@@ -3322,7 +3322,7 @@ test "response_language_hold_until_completion streams one provisional tail per c
     };
     defer stream_ctx.deinit();
 
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    // Each chunk ends with a blank: an open line's last word waits for one.
     try streamAssistantChunk(&stream_ctx, "alpha beta\ngamma ");
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
@@ -3352,7 +3352,7 @@ test "English-gated first chunk accepted immediately emits one tail for the whol
     };
     defer stream_ctx.deinit();
 
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    // Each chunk ends with a blank: an open line's last word waits for one.
     try streamAssistantChunk(
         &stream_ctx,
         "one two three four five six seven eight nine ten eleven twelve ",
@@ -3476,7 +3476,7 @@ test "a sink that shows tails gets one tail per chunk, however many words it hol
     };
     defer stream_ctx.deinit();
 
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    // Each chunk ends with a blank: an open line's last word waits for one.
     try streamAssistantChunk(&stream_ctx, "one two three four ");
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expectEqualStrings("one two three four", tail_cap.last_text.items);
@@ -3545,7 +3545,7 @@ test "sendAssistantTail skips duplicate non-empty provisional tail by value" {
     };
     defer stream_ctx.deinit();
 
-    // A closed bold and a blank make the open line's words whole, so it shows (FXC-2779).
+    // A closed bold and a blank make the open line's words whole, so it shows.
     try streamAssistantChunk(&stream_ctx, "**hello** ");
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expect(stream_ctx.sent_tail.items.len > 0);

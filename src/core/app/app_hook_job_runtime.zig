@@ -3,7 +3,7 @@
 //! what it prints. The tick takes the finished job and shows its lines as the verbs always did. One job
 //! runs at a time. Only `/hook test` can be stopped: it runs hooks, and Esc sets the flag its hooks poll,
 //! so they stop within one poll (R2.1, R2.4). The App owns the job: it starts it, takes its output, and
-//! cancels and awaits it on shutdown (R3.9, PR #57 lesson 2).
+//! cancels and awaits it on shutdown (R3.9).
 
 const std = @import("std");
 const builtin = @import("builtin");

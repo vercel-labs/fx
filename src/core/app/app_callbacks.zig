@@ -1226,7 +1226,7 @@ pub fn Bindings(comptime App: type) type {
             // A test fake may keep no worker copy: it has none to take.
             if (comptime !@hasDecl(@TypeOf(agent.worker), "takeContinueSelection")) return null;
             const selection = agent.worker.takeContinueSelection() orelse return null;
-            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
+            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()), .settings = selection.settings };
         }
 
         fn agentSetMissingModelWait(ctx: *anyopaque, wait: agent_runtime.MissingModelWaitInput) u64 {
@@ -1245,7 +1245,7 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             if (comptime !@hasDecl(@TypeOf(agent.worker), "takeContinueSelectionForGeneration")) return null;
             const selection = agent.worker.takeContinueSelectionForGeneration(expected_generation) orelse return null;
-            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()) };
+            return .{ .provider = selection.provider, .model = try alloc.dupe(u8, selection.modelText()), .settings = selection.settings };
         }
 
         pub fn agentAvailableModelCapabilities(ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -3115,8 +3115,8 @@ test "a long TUI reply queues about one text event per model chunk, not one per 
 }
 
 test "a finished prompt whose snapshot handoff fails is still freed" {
-    // From #5275's deep review: push_event frees the event when it fails,
-    // but a failed handoff returned before the free was set up.
+    // push_event frees the event when it fails, and a handoff that fails
+    // before that point frees it too.
     if (comptime builtin.target.os.tag != .linux or !builtin.target.abi.isGnu()) return error.SkipZigTest;
     const glibc = struct {
         const Mallinfo2 = extern struct {

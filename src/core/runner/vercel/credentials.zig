@@ -549,7 +549,7 @@ test "disk reads an absolute auth file and refuses a relative path" {
     try std.testing.expect((try disk.read(null, arena, "relative/auth.json")) == .unreadable);
 }
 
-test "FXC-2736: disk reads a regular auth file through the regular-file helper" {
+test "disk reads a regular auth file through the regular-file helper" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -563,7 +563,7 @@ test "FXC-2736: disk reads a regular auth file through the regular-file helper" 
     try std.testing.expectEqualStrings("{\"token\":\"vca_regular\"}", read.bytes);
 }
 
-test "FXC-2736: disk refuses a FIFO auth file at once, as an unreadable file, and never waits for a writer" {
+test "disk refuses a FIFO auth file at once, as an unreadable file, and never waits for a writer" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

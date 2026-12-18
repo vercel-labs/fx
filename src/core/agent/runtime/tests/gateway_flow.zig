@@ -4117,7 +4117,7 @@ test "a GPT-6 compaction during the lower-effort resend after a cut reply names 
     try expectCompactionNamesAnchor(&gateway, &hooks, 1, "high");
     // The compacted part goes as the agent's requests sent it, update included.
     try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"xhigh\"");
-    // The block leads the resend, and the resend itself keeps its lowered effort and sends no update (FXC-1415).
+    // The block leads the resend, and the resend itself keeps its lowered effort and sends no update.
     try expectBodyContains(&gateway, 2, "cmp_1");
     try expectBodyNotContains(&gateway, 2, "\"reasoning\":\"high\"");
     try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
@@ -6620,7 +6620,7 @@ test "steering that comes after a reply the step kept starts the next step" {
     try std.testing.expectEqual(@as(usize, 2), steps.highest);
 }
 
-test "FXC-4690: steering that comes after a reply the last allowed step kept stays queued for the next turn" {
+test "steering that comes after a reply the last allowed step kept stays queued for the next turn" {
     const alloc = std.testing.allocator;
     const steering = [_][]const u8{"STEER_AFTER_REPLY"};
     const completions = [_]FakeCompletion{
@@ -7267,7 +7267,7 @@ const CancelInPulseAfter = struct {
     }
 };
 
-test "FXC-4467: a cancel only the pulse reads, after a resumed turn checks its images, ends the turn at its next check" {
+test "a cancel only the pulse reads, after a resumed turn checks its images, ends the turn at its next check" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" }};
     for ([_]CancelInPulseAfter.Wait{ .image_check, .prompt_image_save, .runtime_context }) |after| {
@@ -11709,8 +11709,8 @@ test "a provider-run search row ends when its result streams in, before the answ
     try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
 
     // Rows after a live row stay out of terminal history, so the answer
-    // after the search reaches scrollback only once the search row ends
-    // (FXC-3544). The reply's end does not end the row a second time.
+    // after the search reaches scrollback only once the search row ends.
+    // The reply's end does not end the row a second time.
     var finished: usize = 0;
     var first_finished: ?usize = null;
     var answer: ?usize = null;
@@ -15032,6 +15032,99 @@ test "processQueuedPrompt continues on a model picked as soon as the 404 shows, 
     try std.testing.expectEqualStrings("alpha", gateway.request_models.items[0]);
     try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt continues a 404 request with the effort and speed picked with the replacement model" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "beta answer" },
+    };
+    const capabilities: model_capabilities.Capabilities = .{ .context_window = 200_000, .reasoning_efforts = .fromSlice(&gpt6_efforts), .supports_fast_mode = true };
+    const overrides = [_]ModelCapabilityOverride{
+        .{ .model = "alpha", .capabilities = capabilities },
+        .{ .model = "beta", .capabilities = capabilities },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{"beta"};
+    hooks.missing_model_settings = .{ .effort = types.ReasoningEffort.literal("high"), .fast_mode = false, .ultrafast_mode = false };
+    var job = fixture.job();
+    job.model = @constCast("alpha");
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
+    job.agent_settings.fast_mode = true;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"low\"");
+    try expectBodyContains(&gateway, 0, "\"speed\":\"fast\"");
+    try std.testing.expectEqualStrings("beta", gateway.request_models.items[1]);
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"high\"");
+    try expectBodyNotContains(&gateway, 1, "\"speed\":\"fast\"");
+    try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt continues a GPT-6 404 request with an effort update for the picked effort (D106)" {
+    const alloc = std.testing.allocator;
+    const first = "openai/gpt-6.1-sol";
+    const second = "openai/gpt-6.2";
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .not_found,
+            .err_body = "{\"error\":{\"message\":\"Model 'openai/gpt-6.1-sol' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+        },
+        .{ .content = "Done" },
+    };
+    const capabilities: model_capabilities.Capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) };
+    const overrides = [_]ModelCapabilityOverride{
+        .{ .model = first, .capabilities = capabilities },
+        .{ .model = second, .capabilities = capabilities },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var history = [_]HistoryTurn{turnThatAsked(types.ReasoningEffort.literal("high"))};
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    hooks.pick_on_need_user = &pick_flag;
+    hooks.missing_model_picks = &.{second};
+    hooks.missing_model_settings = .{ .effort = types.ReasoningEffort.literal("xhigh"), .fast_mode = false, .ultrafast_mode = false };
+    var job = fixture.job();
+    job.model = @constCast(first);
+    job.agent_settings.effort = types.ReasoningEffort.literal("low");
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try expectBodyContains(&gateway, 0, effort_update_low);
+    // The session's first effort stays the anchor; the update asks for the pick's.
+    try expectBodyContains(&gateway, 1, "\"reasoning\":\"high\"");
+    try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"xhigh\"");
+    try expectBodyNotContains(&gateway, 1, effort_update_low);
+    try expectSavedEffort(&hooks, "xhigh", "xhigh");
 }
 
 test "processQueuedPrompt resumes post-tool root step-1 404 model_not_found without re-running step-0 tool" {

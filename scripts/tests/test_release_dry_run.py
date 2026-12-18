@@ -308,8 +308,8 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertTrue(chmod_before_version(smoke))
 
     def test_a_comment_left_where_the_chmod_was_is_not_the_chmod(self) -> None:
-        # The deep review of #6161: the order read the first copy of each
-        # command anywhere, a comment too.
+        # The order reads each command's own line, not its first copy
+        # anywhere, such as a comment.
         smoke = workflow_job(dry_run(), "smoke-macos-x86_64")
         chmod = "        run: chmod +x zig-out/bin/fx\n"
         self.assertIn(chmod, smoke)

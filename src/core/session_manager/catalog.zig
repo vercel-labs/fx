@@ -2562,7 +2562,7 @@ const catalog_model_tests = struct {
         }) |shape| {
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(gpa);
-            // A time too new and one turn too few: what rauchg's list showed.
+            // A time too new and one turn too few.
             const line = try gpa.print(
                 "{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":{d},\"updated\":{d},\"turns\":0,\"opened\":[0,0,0,0,0]{s}",
                 .{ id, truth.updated + 1000, truth.updated + 5000, shape.stamp },

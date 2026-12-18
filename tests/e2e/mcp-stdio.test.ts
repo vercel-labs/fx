@@ -7546,7 +7546,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       const socketPath = await waitForFileValue(join(root.workspace, "socket.txt"), 20_000);
       const token = await waitForFileValue(join(root.workspace, "token.txt"), 5_000);
       // The shell creates each pid file before it writes the pid: wait for
-      // the whole line (FXC-4311).
+      // the whole line.
       pids.push(await pidWrittenTo(join(root.workspace, "command.pid"), { timeoutMs: 5_000 }));
       const childPid = await pidWrittenTo(join(root.workspace, "child.pid"), { timeoutMs: 5_000 });
       pids.push(childPid);

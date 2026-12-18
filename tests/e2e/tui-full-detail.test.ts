@@ -1021,7 +1021,7 @@ describe("Ctrl+O full detail", () => {
   test.skipIf(!tmuxAvailable())("a toolbox run of web_fetch shows no credential of its URL in Ctrl+O, carried or refused, live and after a resume", async () => {
     // A field toolbox does not take, a URL outside `arguments`, spaces around
     // the run's name, which toolbox keeps, and a run of toolbox that carries
-    // the fetch (FXC-4706). None of them runs, so nothing reaches the network.
+    // the fetch. None of them runs, so nothing reaches the network.
     const httpUrl = "http://alice:hunter2@example.com/a";
     const httpsUrl = "https://alice:hunter2@example.com/p?token=tok_secret_99";
     const runs = [

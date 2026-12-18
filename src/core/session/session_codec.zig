@@ -6946,8 +6946,8 @@ test "journal and checkpoint history preserve a steering handoff" {
     try std.testing.expectEqualStrings("partial", decoded.interrupted.assistant.?);
 }
 
-// From #6780's deep review (FXC-5049): only a cancelled turn with no tool in
-// flight can be a handoff, and the field is a boolean.
+// Only a cancelled turn with no tool in flight can be a handoff, and the
+// field is a boolean.
 test "a saved steering handoff that is not a boolean, ends a failed turn, or keeps a tool call is refused" {
     const alloc = std.testing.allocator;
     const handoff: session.InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("start") }, .steering_handoff = true };

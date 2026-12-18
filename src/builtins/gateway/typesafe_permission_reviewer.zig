@@ -584,7 +584,7 @@ test "jev decision parsing reads the gateway envelope" {
     try std.testing.expect(std.mem.find(u8, args, "confidence=0.940") != null);
 }
 
-test "FXC-4281: a jev answer that quotes a secret gives back wiped every block of its parse" {
+test "a jev answer that quotes a secret gives back wiped every block of its parse" {
     // Escaped, the secret is only in the copies the parse decodes.
     const body =
         \\{"note":"refused SECRET\u005fMARK","answers":{"decision":{"type":"choice","choice":"clear","confidence":0.98}}}

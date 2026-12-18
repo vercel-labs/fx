@@ -1080,7 +1080,7 @@ OpensSettle ==
     \A r \in Reqs :
         (reqRow[r] # None) ~> (installed = r \/ owner[r] \in {"failed", "freed", "asked"} \/ (r \in cancelled /\ owner[r] = "none")
                                \* An open abandoned on a hidden instance is freed only once it
-                               \* shows again (FXC-2075).
+                               \* shows again.
                                \/ hidden)
 LocksComeBack == <>[](Quiet \/ exited) => <>[]LocksOwned
 (* A hidden instance's abandoned open does not hold the theme for ever.  *)

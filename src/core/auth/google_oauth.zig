@@ -3465,7 +3465,7 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
     try pending_revocation.expectKept(pending_revocation.Place.of(.google), &.{});
 }
 
-test "FXC-2271: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed pty and null on pipe EOF" {
+test "StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed pty and null on pipe EOF" {
     const test_pty = @import("../shared/test_pty.zig");
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
@@ -3486,7 +3486,7 @@ test "FXC-2271: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a clos
     try testing.expectError(error.TerminalHungUp, pty_reader.pollFromFd(pty.slave));
 }
 
-test "FXC-2465: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed descriptor, not the read error" {
+test "StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed descriptor, not the read error" {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -3497,7 +3497,7 @@ test "FXC-2465: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a clos
     try testing.expectError(error.TerminalHungUp, reader.pollFromFd(pipe[0]));
 }
 
-test "FXC-2465: StdinManualUrlReader.pollFromFd reads end of file from /dev/null without a hang-up" {
+test "StdinManualUrlReader.pollFromFd reads end of file from /dev/null without a hang-up" {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const null_fd = try std.posix.openatZ(std.posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -3539,7 +3539,7 @@ const StdoutAt = struct {
     }
 };
 
-test "FXC-2465: writeStdout maps a broken stdout pipe to OutputReaderGone" {
+test "writeStdout maps a broken stdout pipe to OutputReaderGone" {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -3547,10 +3547,10 @@ test "FXC-2465: writeStdout maps a broken stdout pipe to OutputReaderGone" {
     defer _ = std.c.close(pipe[1]);
     const stdout_at = try StdoutAt.point(pipe[1]);
     defer stdout_at.restore();
-    try testing.expectError(error.OutputReaderGone, writeStdout("FXC-2465 hello\n"));
+    try testing.expectError(error.OutputReaderGone, writeStdout("hello\n"));
 }
 
-test "FXC-2465: writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
+test "writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
     const test_pty = @import("../shared/test_pty.zig");
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
@@ -3560,5 +3560,5 @@ test "FXC-2465: writeStdout reports a stdout terminal that hung up as TerminalHu
     _ = std.c.close(pty.master);
     const stdout_at = try StdoutAt.point(pty.slave);
     defer stdout_at.restore();
-    try testing.expectError(error.TerminalHungUp, writeStdout("FXC-2465 hello\n"));
+    try testing.expectError(error.TerminalHungUp, writeStdout("hello\n"));
 }

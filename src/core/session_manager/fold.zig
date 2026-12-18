@@ -600,7 +600,7 @@ pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw
     } else state.inputs_known = false;
     const inputs_unknown = !state.inputs_known and (try f.opt(bool, "open_inputs_unknown") orelse false);
     // Only a cache: a place in any other shape is dropped, and the open
-    // reads the report lines from line 1 (D115, FXC-3593). Every other
+    // reads the report lines from line 1 (D115). Every other
     // field keeps its strict rule.
     var reports_from_unreadable = false;
     if (f.raw("reports_from")) |raw_from| {
@@ -930,7 +930,7 @@ test "snapshot state round trips" {
     try testing.expectEqual(@as(?[]u8, null), decoded.prefs);
 }
 
-test "a report place in a shape this fx can't read decodes as none, and every other field stays strict (D115, FXC-3593)" {
+test "a report place in a shape this fx can't read decodes as none, and every other field stays strict (D115)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

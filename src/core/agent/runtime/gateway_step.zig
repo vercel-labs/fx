@@ -1160,7 +1160,7 @@ test "selected MCP schemas replace old definitions without duplicate names" {
     try std.testing.expect(!properties.contains("old_value"));
 }
 
-test "FXC-2296: gatewayHttpErrorDetail allocation sweep returns OutOfMemory and never WriteFailed" {
+test "gatewayHttpErrorDetail allocation sweep returns OutOfMemory and never WriteFailed" {
     const Sweep = struct {
         fn run(alloc: Allocator) !void {
             const detail = gatewayHttpErrorDetail(

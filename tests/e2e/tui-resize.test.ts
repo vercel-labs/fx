@@ -251,8 +251,6 @@ function sameStyle(got: CellStyle | null, want: CellStyle): boolean {
   );
 }
 
-// FXC-4280: styledRows left all but the ESC of an escape it did not read, so
-// ESC 7, ESC ( B, or a CSI with an intermediate byte showed as cells.
 test("styledRows leaves no byte of ESC 7, ESC ( B, or another CSI", () => {
   const rows = styledRows("\x1b[1mab\x1b7c\x1b(Bd\x1b[2 qe\x1b[?25lf");
   expect(rows.map((cells) => cells.map((cell) => cell.ch).join(""))).toEqual(["abcdef"]);
@@ -1910,7 +1908,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
     LARGE_SKILL_TIMEOUT,
   );
 
-  // From #5572's deep review (FXC-3994): the wrap's tests read its bytes, so
+  // The wrap's tests read its bytes, so
   // this one reads what tmux draws. tmux joins a zero-width character to the
   // cell before it, so one that a break leaves alone shows on the gutter, or
   // on a row of only blanks.
@@ -4055,7 +4053,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   const footerReleaseCases: Array<{
-    issue: string;
     label: string;
     width: number;
     height: number;
@@ -4066,7 +4063,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
     openSurface(active: TmuxSession): Promise<void>;
   }> = [
     {
-      issue: "FXC-118",
       label: "statusline",
       width: 72,
       height: 16,
@@ -4082,7 +4078,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       },
     },
     {
-      issue: "FXC-120",
       label: "help",
       width: 72,
       height: 16,
@@ -4095,7 +4090,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       },
     },
     {
-      issue: "FXC-125",
       label: "usage",
       width: 120,
       height: 36,
@@ -4108,7 +4102,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       },
     },
     {
-      issue: "FXC-126",
       label: "model",
       width: 120,
       height: 36,
@@ -4122,7 +4115,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       },
     },
     {
-      issue: "FXC-127",
       label: "workspace",
       width: 120,
       height: 36,
@@ -4135,7 +4127,6 @@ describe.skipIf(SKIP)("tui: resize", () => {
       },
     },
     {
-      issue: "FXC-129",
       label: "file completion",
       width: 120,
       height: 36,
@@ -4152,7 +4143,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
 
   for (const surfaceCase of footerReleaseCases) {
     test(
-      `${surfaceCase.issue} ${surfaceCase.label} release does not wait for the next edit to reflow`,
+      `${surfaceCase.label} release does not wait for the next edit to reflow`,
       async () => {
         const gateway = surfaceCase.fakeModels
           ? startFakeGateway([], {
@@ -4210,7 +4201,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
   }
 
   test(
-    "FXC-122 workspace Add handoff suppresses only its synthetic completion row",
+    "workspace Add handoff suppresses only its synthetic completion row",
     async () => {
       const fixture = await launchRecordedSurfaceSession(
         "workspace-add",
@@ -5911,7 +5902,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
   test(
     "a /theme switch recolors every cell of a wrapped inline code span and link, backgrounds included",
     async () => {
-      // From #5182's review: a theme's inline code and link backgrounds on
+      // A theme's inline code and link backgrounds on
       // wrapped rows, before and after a live /theme switch.
       const root = mkdtempSync(join(tmpdir(), "fx-wrapped-background-switch-"));
       const home = join(root, "home");
@@ -5984,12 +5975,12 @@ describe.skipIf(SKIP)("tui: resize", () => {
   test(
     "a /theme switch recolors the inline code and heading cells that later pacer ticks showed",
     async () => {
-      // From #5182's review: while a reply's finish is still on its way, the
-      // pacer shows a long span over several ticks, and each later tick
-      // opens with a restore of the span's style. That restore wrote the
-      // slot's color and background as escapes of their own, which the
-      // transcript's retint, keyed on each slot's whole escape, does not
-      // map, so after /theme the later ticks' cells kept the old colors.
+      // While a reply's finish is still on its way, the pacer shows a long
+      // span over several ticks, and each later tick opens with a restore of
+      // the span's style. A restore that wrote the slot's color and
+      // background as escapes of their own would miss the transcript's
+      // retint, keyed on each slot's whole escape, so after /theme the later
+      // ticks' cells would keep the old colors.
       const root = mkdtempSync(join(tmpdir(), "fx-paced-theme-switch-"));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -6068,7 +6059,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
   test(
     "a /theme switch recolors a paced heading that shares a slot's color and a paced slot with only a background, also inside a heading",
     async () => {
-      // From #5239's deep review: a heading sharing inline code's or the link's
+      // A heading sharing inline code's or the link's
       // color, and an inline code slot with a background and bold but no color
       // (alone or inside a heading), must keep slot-mapped escapes that /theme
       // recolors across streamed chunks and a long wrapped styled span.
@@ -6238,7 +6229,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
   test(
     "a paced quoted list keeps each item's marker and indent wherever a tick ends, also after a resize",
     async () => {
-      // From #6019's deep review (FXC-4307): streamed quoted list items must
+      // Streamed quoted list items must
       // keep each item's marker, indent, and combining-mark safety across
       // multiple revealed chunks and after a live resize, rather than falling
       // back to plain quote rows or leaving a bullet alone on its row. Chunks
@@ -6387,7 +6378,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
   test(
     "a paced reply keeps a bold italic theme's markers, and level-6 headings that start as markers stay prose, wherever a tick ends",
     async () => {
-      // From #6084's deep review (FXC-4335): with a bold italic quote and list
+      // With a bold italic quote and list
       // marker theme, streamed list markers must keep their continuation indent
       // and level-6 headings starting with "│ ", "• ", or "☐ " after earlier
       // dim lines must stay prose, across held chunks and live resizes.
@@ -6549,11 +6540,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
   test(
     "a quoted list item's link keeps no space before its close where the orphan rule drops a tab before a wide letter",
     async () => {
-      // From #6103's deep review (FXC-4364): the orphan rule read the next
-      // row's first cell at the tab its wrap drops, as one column, so under
-      // a prefix that leaves one column it found the wide letter after the
-      // tab too wide, gave up, and the plain wrap left the link's last space
-      // inside the link, before its close.
+      // The orphan rule must not read the next row's first cell at the tab
+      // its wrap drops as one column: under a prefix that leaves one column
+      // it would find the wide letter after the tab too wide and give up, and
+      // the plain wrap would leave the link's last space inside the link,
+      // before its close.
       const root = mkdtempSync(join(tmpdir(), "fx-orphan-wide-after-tab-"));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -6798,8 +6789,8 @@ describe.skipIf(SKIP)("tui: a terminal larger than fx draws", () => {
     TIMEOUT * 3,
   );
 
-  // From #5419's review: a tape of a session resized while fx was stopped
-  // replayed the frames after `fg` at the old size.
+  // A tape of a session resized while fx was stopped must not replay the
+  // frames after `fg` at the old size.
   test(
     "fx continued after Ctrl+Z in a terminal resized while it was stopped records the new size on its tape",
     async () => {
@@ -6899,7 +6890,7 @@ describe.skipIf(SKIP)("tui: rows above a short terminal's first view", () => {
     async () => {
       // The banner and the notice are taller than the 1-row transcript area
       // at the first frame, so its view starts below them; they are owed and
-      // written later, never counted as in scrollback unwritten (FXC-4058).
+      // written later, never counted as in scrollback unwritten.
       await expectUnknownThemeStartKeepsEveryRow(60, 5);
     },
     TIMEOUT * 3,
@@ -6909,8 +6900,8 @@ describe.skipIf(SKIP)("tui: rows above a short terminal's first view", () => {
     "a start on a 40x7 pane with an unknown FX_THEME keeps the banner, the whole notice, and every reply row once",
     async () => {
       // The first frame pins the banner above the notice's last row, rows
-      // that do not follow each other; the next frame wrote that row into
-      // scrollback in place of the notice's first row (FXC-4206).
+      // that do not follow each other; the next frame must not write that row
+      // into scrollback in place of the notice's first row.
       await expectUnknownThemeStartKeepsEveryRow(40, 7);
     },
     TIMEOUT * 3,

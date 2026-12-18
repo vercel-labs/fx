@@ -673,8 +673,6 @@ async function recordedLinks(tape: string, targets: Record<string, string>): Pro
     Bun.deepEquals(lastLinkTargets(text, targets), targets));
 }
 
-// From #4613's deep review: a cut command row drew its "…" in the color of
-// the highlighted token that the cut leaves out.
 test.skipIf(!tmuxAvailable())(
   "a cut command row draws its marker in the row's style, not the style of the token it leaves out",
   async () => {
@@ -2424,8 +2422,7 @@ test.skipIf(!tmuxAvailable())(
     expect(failedRows(paneLines(pane))).toEqual(want);
     // None of the output's escapes reaches the terminal, not even as bytes
     // the terminal would hide. The tape has a frame header between two
-    // writes, so fx's writes are searched joined, and the whole file too
-    // (FXC-4196).
+    // writes, so fx's writes are searched joined, and the whole file too.
     const noOutputEscapes = async (recorded: string) => {
       const written = await recordedText(recorded, "each failed row's reason", (text) => {
         const after = (name: string, reason: string) => {
@@ -3539,24 +3536,24 @@ for (const [label, replies, ids] of CALL_ID_CASES) {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "FXC-2245: TUI row, Ctrl+O, and resume show plain failure text while model, fx ask, and literal entities stay untouched",
+  "TUI row, Ctrl+O, and resume show plain failure text while model, fx ask, and literal entities stay untouched",
   async () => {
     const root = createStoryRoot();
     roots.push(root);
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
     writeFileSync(join(root.workspace, "sample.txt"), "hello\n");
-    const finalText = "FXC2245_TUI_DONE";
+    const finalText = "TST2245_TUI_DONE";
     const gateway = startFakeGateway([
       fakeGatewaySse([
         { type: "tool-call", toolCallId: "call_read_quote", toolName: "read_file", input: { path: 'nowhere"dir' } },
         TOOL_CALLS_FINISH,
       ]),
-      fakeGatewayFinalText("FXC2245_READ_DONE"),
+      fakeGatewayFinalText("TST2245_READ_DONE"),
       fakeGatewaySse([
         { type: "tool-call", toolCallId: "call_fetch_quote", toolName: "web_fetch", input: { url: "https://example.com", 'bad"field': 1 } },
         TOOL_CALLS_FINISH,
       ]),
-      fakeGatewayFinalText("FXC2245_FETCH_DONE"),
+      fakeGatewayFinalText("TST2245_FETCH_DONE"),
       fakeGatewaySse([
         {
           type: "tool-call",
@@ -3584,11 +3581,11 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(session);
     await session.waitForComposer();
     await session.sendText("Check missing read.");
-    await session.waitForText("FXC2245_READ_DONE", TIMEOUT);
+    await session.waitForText("TST2245_READ_DONE", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
 
     await session.sendText("Check bad fetch field.");
-    await session.waitForText("FXC2245_FETCH_DONE", TIMEOUT);
+    await session.waitForText("TST2245_FETCH_DONE", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
 
     await session.sendText("Check literal entity edit.");
@@ -3615,7 +3612,7 @@ test.skipIf(!tmuxAvailable())(
 
     // Resumed TUI Ctrl+O shows plain quote for read_file & web_fetch as well.
     const { resumed } = await resumeStory(root, gateway, finalText, undefined, {
-      ready: /FXC2245_TUI_DONE/,
+      ready: /TST2245_TUI_DONE/,
       width: 120,
       height: 60,
     });
@@ -3629,7 +3626,7 @@ test.skipIf(!tmuxAvailable())(
     // fx ask output stays unchanged (same JSON summary; model still sees scalar-encoded nowhere&quot;dir).
     const askGateway = startFakeGateway([
       fakeGatewayToolCall("call_ask_read", "read_file", { path: 'nowhere"dir' }),
-      fakeGatewayFinalText("FXC2245_ASK_DONE"),
+      fakeGatewayFinalText("TST2245_ASK_DONE"),
     ]);
     gateways.push(askGateway);
     const askRoot = createStoryRoot();
@@ -3640,8 +3637,8 @@ test.skipIf(!tmuxAvailable())(
     });
     expect(askRun.code).toBe(0);
     expect(JSON.parse(askRun.stdout)).toMatchObject({
-      output: "FXC2245_ASK_DONE",
-      final_output: "FXC2245_ASK_DONE",
+      output: "TST2245_ASK_DONE",
+      final_output: "TST2245_ASK_DONE",
       exit_code: 0,
       tool_calls: [{ name: "read_file", status: "error" }],
     });
@@ -3653,7 +3650,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "FXC-3024: a fetch's row and Ctrl+O lines show its URL as the one URL reader shows it, live and after a resume",
+  "a fetch's row and Ctrl+O lines show its URL as the one URL reader shows it, live and after a resume",
   async () => {
     const root = createStoryRoot({ permission_mode: "auto", permission: { web_fetch: { "domain:example.com": "deny" } } });
     roots.push(root);
@@ -3663,17 +3660,17 @@ test.skipIf(!tmuxAvailable())(
     const pathTokenUrl = `https://example.com/v1/ghp_tok_test_${"A".repeat(27)}`;
     // web_fetch refuses a URL with a password before it sends anything.
     const failedUrl = "https://user:tok_test_F1@docs.example.org/p";
-    // The #4187 review's form: no reader reads one host from it, so none of it shows.
+    // No reader reads one host from it, so none of it shows.
     const unreadableUrl = "https://user:pw@host:tok_test_T3/x";
-    // A URL inside a query value shows by the same rule (FXC-3349).
+    // A URL inside a query value shows by the same rule.
     const nestedUrl = "https://example.com/n?next=https://user:tok_test_N1@other.com/x";
-    // A host that holds a `;` or `,`, and nested user info that holds a `&` (FXC-3429).
+    // A host that holds a `;` or `,`, and nested user info that holds a `&`.
     const semicolonUrl = "https://example.com/s?a=https://a.com;token=tok_test_REG1";
     const ampersandUrl = "https://example.com/q?next=https://user:1234&tok_test_ADV4@other.com/x";
     const pathCommaUrl = "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x";
     // Read with `a.com;b=https` as its host, its path would be `//user:...@b.com` and name the row.
     const topSemicolonUrl = "https://a.com;b=https://user:tok_test_ADV7@b.com";
-    const finalText = "FXC3024_DONE";
+    const finalText = "TST3024_DONE";
     const gateway = startFakeGateway([
       fakeGatewaySse([
         { type: "tool-call", toolCallId: "fetch_denied", toolName: "web_fetch", input: { url: deniedUrl } },
@@ -3682,7 +3679,7 @@ test.skipIf(!tmuxAvailable())(
         { type: "tool-call", toolCallId: "fetch_failed", toolName: "web_fetch", input: { url: failedUrl } },
         { type: "tool-call", toolCallId: "fetch_unreadable", toolName: "web_fetch", input: { url: unreadableUrl } },
         { type: "tool-call", toolCallId: "fetch_nested", toolName: "web_fetch", input: { url: nestedUrl } },
-        // A url that is not a string shows none of it (FXC-3432).
+        // A url that is not a string shows none of it.
         { type: "tool-call", toolCallId: "fetch_nonstr_array", toolName: "web_fetch", input: { url: ["https://user:pw@host:tok_test_NONSTR1/x"] } },
         { type: "tool-call", toolCallId: "fetch_nonstr_object", toolName: "web_fetch", input: { url: { u: "https://user:pw@host:tok_test_NONSTR2/x" } } },
         { type: "tool-call", toolCallId: "fetch_semicolon", toolName: "web_fetch", input: { url: semicolonUrl } },
@@ -3745,7 +3742,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
 
-    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3024_DONE/, width: 120 });
+    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /TST3024_DONE/, width: 120 });
     expectNoToken(lines.join("\n"), rows);
     await resumed.sendKeys("C-o");
     expectFull(await resumed.waitForText("esc close", TIMEOUT));
@@ -3754,14 +3751,14 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "FXC-3556: Ctrl+O hides a url nested in a fetch's other arguments, its own or a toolbox run's, as ACP does, live and after a resume",
+  "Ctrl+O hides a url nested in a fetch's other arguments, its own or a toolbox run's, as ACP does, live and after a resume",
   async () => {
     const root = createStoryRoot({ permission_mode: "auto", permission: { web_fetch: { "domain:example.com": "deny" } } });
     roots.push(root);
     const url = "https://example.com/ok";
     // The model's own JSON text, so `\u0075` and `\u0074` reach fx as escapes of `u` and `t`.
     const escapedExtra = String.raw`{"url":["https://\u0075ser:pw@host:\u0074ok_test_E3/x"]}`;
-    const finalText = "FXC3556_DONE";
+    const finalText = "TST3556_DONE";
     const gateway = startFakeGateway([
       fakeGatewaySse([
         { type: "tool-call", toolCallId: "fetch_nested_array", toolName: "web_fetch", input: { url, extra: { url: ["https://user:pw@host:tok_test_E1/x"] } } },
@@ -3802,7 +3799,7 @@ test.skipIf(!tmuxAvailable())(
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
 
-    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /FXC3556_DONE/, width: 120 });
+    const { resumed, lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /TST3556_DONE/, width: 120 });
     expectHidden(lines.join("\n"));
     await resumed.sendKeys("C-o");
     expectFull(await resumed.waitForText("esc close", TIMEOUT));

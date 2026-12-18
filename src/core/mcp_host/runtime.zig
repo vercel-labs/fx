@@ -1818,7 +1818,7 @@ pub const Runtime = struct {
     }
 
     /// Server `i`'s login ended: removes the names fx kept of its tools, so the next login, maybe of another
-    /// account, shows none of them before its own list comes (Vercel Security Review vercel-labs/fx/234). The list
+    /// account, shows none of them before its own list comes. The list
     /// the engine still holds came for the login that ended, so only another list is kept again.
     fn forgetToolNames(r: *Runtime, i: usize) void {
         r.flags[i].names_settled = r.heldListFingerprint(i);
@@ -5419,7 +5419,7 @@ test "a call cancelled before it is queued never reaches its server, and ends ca
     try testing.expectEqual(@as(usize, 0), f.slowCalls());
 }
 
-// From the review of #5644: `fx mcp show` and `fx mcp add` ask for a list
+// `fx mcp show` and `fx mcp add` ask for a list
 // with the host's closing flag or the terminal's hang-up, past the catalog.
 test "a tools wait cancelled before it is queued starts no server and ends cancelled" {
     var f: Fixture = undefined;
@@ -5561,7 +5561,7 @@ test "the command check reads a shared server's command from the config it regis
     try testing.expect(!try commandMissingOf(statuses, "fake"));
 }
 
-// From the review of #6294: the sign-in job passes its cancel so a login
+// The sign-in job passes its cancel so a login
 // cancelled at exit never opens a listener or a browser.
 test "a login cancelled before it is queued never reaches the owner and ends cancelled" {
     var f: Fixture = undefined;

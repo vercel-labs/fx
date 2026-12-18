@@ -2992,7 +2992,7 @@ fn captureBesideFifo(repos: TestRepos, repo: Repository, fifo: []const u8, budge
     return .{ outcome, started.durationTo(.now(testing.io, .awake)).raw.toMilliseconds() };
 }
 
-test "FXC-2533: copyPreservingTime refuses a FIFO index at once instead of waiting for a writer" {
+test "copyPreservingTime refuses a FIFO index at once instead of waiting for a writer" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

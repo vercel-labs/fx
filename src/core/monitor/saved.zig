@@ -521,8 +521,9 @@ pub fn loadStatus(alloc: Allocator, home: []const u8, session_id: []const u8) Lo
     return status;
 }
 
-/// The monitors the session's record holds, or null when it holds none or
-/// cannot be read.
+/// The monitors the session's record holds, or null when it cannot be read.
+/// A current-format snapshot may hold no monitors; an older record with none
+/// is null.
 pub fn load(alloc: Allocator, home: []const u8, session_id: []const u8) ?Loaded {
     return switch (loadStatus(alloc, home, session_id)) {
         .loaded => |loaded| loaded,
@@ -728,7 +729,10 @@ fn decodeInto(
         };
         try entries.append(arena, entry);
     }
-    if (entries.items.len == 0) return error.Malformed;
+    // A snapshot with no monitors is valid: earlier builds wrote one when
+    // every monitor had ended and only their history remained. It restores
+    // nothing, keeps `next_id`, and leaves the record writable.
+    if (entries.items.len == 0 and !(strict and list.array.items.len == 0)) return error.Malformed;
 
     loaded.schema_version = schema_version;
     loaded.format = format;
@@ -900,8 +904,9 @@ fn parseBaseline(bval: std.json.Value) ?Baseline {
     return .{ .output_hash = parseHexU64(hval.string) orelse return null, .exit_code = cval.integer };
 }
 
-/// The monitors `bytes` holds, or null when it holds none or is not a
-/// record. An entry without a command is skipped. Older records without
+/// The monitors `bytes` holds, or null when it is not a record. A
+/// current-format snapshot may hold no monitors; an older record with none
+/// is null. An entry without a command is skipped. Older records without
 /// `next_id`, `id`, or `until` (or with `shell-N` ids) stay readable (R3.5).
 fn decode(alloc: Allocator, bytes: []const u8) ?Loaded {
     return switch (decodeStatus(alloc, bytes, null)) {
@@ -1010,6 +1015,27 @@ test "a text cut at the cap never splits a character" {
     defer read.deinit();
     try std.testing.expect(std.unicode.utf8ValidateSlice(read.entries[0].command));
     try std.testing.expectEqual(max_text_bytes - 1, read.entries[0].command.len);
+}
+
+test "a snapshot whose monitors all ended loads empty, keeps next_id, and is not malformed" {
+    // Earlier builds kept ended monitors only in a `recent` history, so a
+    // session whose monitors all ended saved `"monitors":[]`.
+    const alloc = std.testing.allocator;
+    const bytes =
+        \\{"schema_version":2,"session_id":"sess_alpha","next_id":7,"monitors":[],"recent":[{"kind":"stream","id":"mon-6","label":"ci","body":"gh pr checks","stop_reason":"until_matched"}]}
+    ;
+    var status = decodeStatus(alloc, bytes, "sess_alpha");
+    switch (status) {
+        .loaded => |*loaded| {
+            defer loaded.deinit();
+            try std.testing.expectEqual(@as(usize, 0), loaded.entries.len);
+            try std.testing.expectEqual(@as(u64, 7), loaded.next_id);
+            try std.testing.expectEqual(Format.snapshot, loaded.format);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    // Another session's empty snapshot is still that session's.
+    try std.testing.expectEqual(LoadStatus.session_mismatch, decodeStatus(alloc, bytes, "sess_beta"));
 }
 
 test "a damaged record means no monitors" {
@@ -1154,6 +1180,7 @@ test "a monitor record reads on fuzzed bytes and what it saves reads back" {
             "{\"schema_version\":99,\"session_id\":\"sess_1\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"reminder\",\"label\":\"x\",\"every\":\"1d\",\"prompt\":\"y\"}]}",
             "{\"monitors\":[{\"id\":\"shell-2\",\"label\":\"old\",\"command\":\"tail -f log\"}]}",
             "{\"monitors\":[{\"label\":3,\"command\":\"x\"},{\"command\":\"\"}]}",
+            "{\"schema_version\":2,\"session_id\":\"sess_1\",\"next_id\":7,\"monitors\":[]}",
             "{\"monitors\":{}}",
             "not json",
             "\xff\x00{",
@@ -1172,7 +1199,10 @@ fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
     const bytes = buffer[0..@intCast(smith.slice(buffer))];
     var loaded = decode(alloc, bytes) orelse return;
     defer loaded.deinit();
-    try std.testing.expect(loaded.entries.len >= 1 and loaded.entries.len <= max_entries);
+    try std.testing.expect(loaded.entries.len <= max_entries);
+    // Only a current-format snapshot may hold no monitors; an older record
+    // with none is not a record.
+    if (loaded.entries.len == 0) try std.testing.expectEqual(Format.snapshot, loaded.format);
     try std.testing.expect(loaded.next_id >= 1);
     const text = encodeSnapshot(alloc, loaded.session_id, loaded.next_id, loaded.entries) catch |err| switch (err) {
         error.RecordTooLarge => return,
