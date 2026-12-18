@@ -315,11 +315,11 @@ def _fetch_worker_checkout(
     git_env = clean_git_environment(env, GIT_ALLOW_PROTOCOL="file")
     source_uri = resolved(repo_root, "source repository").as_uri()
     steps = (
-        ("init", ("git", "init", "-q", "--template=")),
+        ("init", git_command(src, "init", "-q", "--template=")),
         (
             "fetch",
-            (
-                "git",
+            git_command(
+                src,
                 "-c",
                 "protocol.file.allow=always",
                 "fetch",
@@ -330,7 +330,7 @@ def _fetch_worker_checkout(
                 source_sha,
             ),
         ),
-        ("checkout", ("git", "checkout", "--detach", "--quiet", source_sha)),
+        ("checkout", git_command(src, "checkout", "--detach", "--quiet", source_sha)),
     )
     for label, cmd in steps:
         rc = _run_to_log(cmd, cwd=src, env=git_env, log_path=prepare_log, timeout_s=CLONE_TIMEOUT_S)
