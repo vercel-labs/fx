@@ -2971,6 +2971,10 @@ const App = struct {
         try InputSubmitRuntime.submitUserPrompt(self, text);
     }
 
+    pub fn ensureCompactionWorker(self: *App, agent: *agents.Agent) !void {
+        try AgentsAppRuntime.ensureCompactionWorker(self, agent);
+    }
+
     pub fn enqueueContextCompaction(self: *App, agent: *agents.Agent, operation_id: @import("core/output/compaction_activity.zig").OperationId) !bool {
         if (agent.worker.isProcessing() or agent.worker.queuedPromptCount() > 0) return false;
         // The compaction sizes its room by the model's context window, which

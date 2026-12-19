@@ -4080,6 +4080,114 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     TIMEOUT,
   );
 
+  for (const retry of [false, true]) {
+    test(
+      retry
+        ? "a restored subagent can cancel /compact and retry while switching screens"
+        : "/compact on a restored subagent finishes before its first new message",
+      async () => {
+        const history = "history alpha beta gamma delta sample line\n".repeat(1600);
+        const order = ["azure", "anthropic"];
+        let summaries = 0;
+        const first = held();
+        const second = held();
+        await withFx(async (body) => {
+          const request = JSON.parse(body);
+          if (request.toolChoice?.type === "none" && request.tools?.length === 0) {
+            summaries++;
+            if (retry) await (summaries === 1 ? first : second).promise;
+            return text("summary", "Turn 1\nIn between: Read notes.txt.\nT1: read notes.txt\n\nFacts:\nF1: RESTORED_SUMMARY covers the reader's earlier work.");
+          }
+          if (isMainRequest(body)) {
+            if (!body.includes('"start_reader"')) return messageSteps([
+              { id: "start_reader", agent: "reader", message: "FIRST_TASK", report: "never" },
+              { id: "start_writer", agent: "writer", message: "OTHER_TASK", report: "never" },
+            ]);
+            if (latestUserText(body).includes("SECOND")) {
+              if (!body.includes('"more_reader"')) return messageSteps([
+                { id: "more_reader", agent: "reader", message: "SECOND_TASK", report: "never" },
+              ]);
+              return text("second", "MAIN_SECOND");
+            }
+            return text("first", "MAIN_FIRST");
+          }
+          const latest = latestUserText(body);
+          if (latest.includes("OTHER_TASK")) return text("other", "WRITER_DONE");
+          if (latest.includes("SECOND_TASK")) return text("second", "READER_SECOND");
+          if (latest.includes("AFTER_COMPACT")) return text("after", "READER_AFTER");
+          if (!body.includes('"reader_notes"')) return toolCall("reader_notes", "read_file", { path: "notes.txt" });
+          return text("first", history + "READER_FIRST");
+        }, async (session, { home, workspace, launch, requests, stderrPath }) => {
+          writeFileSync(join(workspace, "notes.txt"), "READER_NOTES");
+          await session.sendText("SWITCH_USER start both");
+          await session.waitForReplyAndTurnEnd("MAIN_FIRST", 30_000);
+          await showAgent(session, "writer");
+          await session.waitForReplyAndTurnEnd("WRITER_DONE", 30_000);
+          await showAgent(session, "reader");
+          await session.waitForReplyAndTurnEnd("READER_FIRST", 30_000);
+          await showAgent(session, "main");
+          await session.sendText("SWITCH_USER SECOND");
+          await session.waitForReplyAndTurnEnd("MAIN_SECOND", 30_000);
+          await showAgent(session, "reader");
+          await session.waitForReplyAndTurnEnd("READER_SECOND", 30_000);
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(15_000)).toBe(true);
+
+          const [parent] = rootSessionIds(home);
+          const [reader] = sessionsHolding(home, "READER_SECOND").filter((id) => id !== parent);
+          const [writer] = sessionsHolding(home, "WRITER_DONE").filter((id) => id !== parent);
+          expect(endedLogLines(home, reader!).filter((line) => line.kind === "turn_committed")).toHaveLength(2);
+          const restart = traceText().length;
+          const resumed = await launch(`--resume ${parent}`);
+          await showAgent(resumed, "reader");
+          await resumed.waitForText("READER_SECOND");
+          expect(traceText().slice(restart)).not.toContain("event=agent_started ");
+          const otherLogs = () => [parent, writer].map((id) => logLines(home, id!));
+          const before = otherLogs();
+          const mark = requests.length;
+          await resumed.sendText("/compact");
+          if (retry) {
+            await until("reader's first summary request", () => summaries === 1);
+            await resumed.sendInterruptEscapePair(10_000);
+            await resumed.waitForText("Compaction cancelled");
+            first.release();
+            expect(logLines(home, reader!).some((line) => line.kind === "compacted")).toBe(false);
+            await resumed.sendText("/compact");
+            await until("reader's next summary request", () => summaries === 2);
+            await resumed.sendText("/compact");
+            await showAgent(resumed, "main");
+            second.release();
+            await until("reader's saved summary", () => logLines(home, reader!).some((line) => line.kind === "compacted"));
+            await showAgent(resumed, "reader");
+          }
+          await resumed.waitForPane((pane) => pane.includes("Context compacted") && !pane.includes("Compacting") && hasEmptyComposer(pane), 30_000);
+          expect(summaries).toBe(retry ? 2 : 1);
+          expect(requests.slice(mark)).toHaveLength(summaries);
+          expect(traceText().slice(restart).match(/event=agent_started /g)).toHaveLength(1);
+          for (const { body } of requests.slice(mark)) {
+            expect(body).toContain("READER_FIRST");
+            expect(JSON.parse(body).providerOptions?.gateway?.only).toEqual(order);
+          }
+          expect(sessionsHolding(home, "RESTORED_SUMMARY")).toEqual([reader]);
+          expect(logLines(home, reader!).filter((line) => line.kind === "compacted")).toHaveLength(1);
+          expect(otherLogs()).toEqual(before);
+          await resumed.sendText("AFTER_COMPACT");
+          await resumed.waitForReplyAndTurnEnd("READER_AFTER", 30_000);
+          const followUp = requests[mark + summaries]!.body;
+          expect(latestUserText(followUp)).toContain("AFTER_COMPACT");
+          expect(followUp).toContain("RESTORED_SUMMARY");
+          await resumed.sendText("/quit");
+          expect(await resumed.waitForSessionEnd(15_000)).toBe(true);
+          expect(resumed.recordedExitStatus()).toBe(0);
+          expect(readFileSync(stderrPath!, "utf8")).toBe("");
+        }, (home) => {
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", provider_order: order, provider_strict: true }));
+        }, false, { FX_TRACE_SCOPES: "input,host,worker,compaction" }, {}, "", true);
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "/compact on a subagent's screen saves to its own session, and its next turns use it, after a restart too",
     async () => {
