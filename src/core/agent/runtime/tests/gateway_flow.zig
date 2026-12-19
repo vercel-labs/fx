@@ -3748,6 +3748,116 @@ test "a turn whose compaction cuts out the only text in another script does not 
     }
 }
 
+test "in-turn automatic compaction counts summary usage once in turn_usage and record_usage" {
+    const alloc = std.testing.allocator;
+    const old_user = try alloc.alloc(u8, 48_000);
+    defer alloc.free(old_user);
+    @memset(old_user, 'u');
+    const old_assistant = try alloc.alloc(u8, 48_000);
+    defer alloc.free(old_assistant);
+    @memset(old_assistant, 'a');
+    var old_steps = [_]types.ToolExecutionStep{.{ .assistant = old_assistant }};
+    var history = [_]HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = old_user },
+            .assistant = @constCast("old final reply"),
+            .execution = .{ .tool_steps = &old_steps },
+        } },
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("recent user") },
+            .assistant = @constCast("recent assistant"),
+        } },
+    };
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "test-model",
+        .capabilities = .{ .context_window = 32_000, .max_output_tokens = 16_000 },
+    }};
+    const compact_usage: types.Usage = .{ .input_tokens = 4_000, .output_tokens = 300, .cache_read_tokens = 2_500 };
+    const main_usage: types.Usage = .{ .input_tokens = 1_000, .output_tokens = 50, .cache_read_tokens = 400 };
+    for ([_]bool{ true, false }) |record_usages| {
+        for ([_]bool{ false, true }) |main_fails| {
+            const completions = [_]FakeCompletion{
+                .{ .content = "Earlier work summarized.", .generation_id = "gen_compact", .usage = compact_usage },
+                if (main_fails)
+                    .{ .status = .bad_request, .err_body = "{\"error\":\"boom\"}" }
+                else
+                    .{ .content = "Done", .generation_id = "gen_main", .usage = main_usage },
+            };
+            var gateway = FakeGateway.init(alloc, &completions);
+            defer gateway.deinit();
+            var hooks = FakeAgentRuntimeDeps.init(alloc);
+            defer hooks.deinit();
+            hooks.available_capability_overrides = &overrides;
+            hooks.record_usages = record_usages;
+            var fixture = PromptFixture{};
+            const config = fixture.config();
+            var job = fixture.job();
+            job.model = @constCast("test-model");
+            job.history = &history;
+            var agent: runtime_agent.Agent = .{};
+            defer agent.deinit(alloc);
+            const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+            try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+            try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+            if (main_fails) {
+                try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+                try std.testing.expectEqual(std.http.Status.bad_request, hooks.http_status.?);
+                try std.testing.expectEqual(compact_usage, agent.turn_usage);
+            } else {
+                try std.testing.expectEqual(types.Usage{
+                    .input_tokens = 5_000,
+                    .output_tokens = 350,
+                    .cache_read_tokens = 2_900,
+                }, agent.turn_usage);
+            }
+            if (record_usages) {
+                try std.testing.expectEqual(@as(usize, if (main_fails) 1 else 2), hooks.recorded_usages.items.len);
+                try std.testing.expectEqual(compact_usage, hooks.recorded_usages.items[0]);
+                const compact_source = hooks.recorded_sources.items[0] orelse return error.TestExpectedRequestSource;
+                try std.testing.expectEqualStrings("gateway", compact_source.provider);
+                try std.testing.expectEqual(@as(?session_usage.Billing, .metered), compact_source.billing);
+                try std.testing.expectEqualStrings("gen_compact", compact_source.request_id.?);
+            } else {
+                try std.testing.expectEqual(@as(usize, 0), hooks.recorded_usages.items.len);
+            }
+        }
+    }
+}
+
+test "in-turn provider compaction counts once without double-counting the cut reply" {
+    const alloc = std.testing.allocator;
+    const model = "openai/gpt-6.1-sol";
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+    const completions = [_]FakeCompletion{
+        .{ .finish_reason = .length, .usage = .{ .input_tokens = 390_000, .output_tokens = 1_000 } },
+        .{ .content = "Compacted.", .provider_state_json = openai_compaction_block, .generation_id = "gen_block", .usage = .{ .input_tokens = 120_000, .output_tokens = 4_000 } },
+        .{ .content = "Done", .usage = .{ .input_tokens = 20_000, .output_tokens = 200 } },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    gateway.allow_compaction_reply_tail = true;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    hooks.record_usages = true;
+    var history = turnsAtHigh();
+    var fixture = PromptFixture{};
+    const config = fixture.config();
+    var job = fixture.job();
+    job.agent_settings.effort = types.ReasoningEffort.literal("medium");
+    job.model = @constCast(model);
+    job.history = &history;
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(types.Usage{ .input_tokens = 530_000, .output_tokens = 5_200 }, agent.turn_usage);
+    try std.testing.expectEqual(@as(usize, 3), hooks.recorded_usages.items.len);
+    try std.testing.expectEqualStrings("gen_block", hooks.recorded_sources.items[1].?.request_id.?);
+}
+
 test "processQueuedPrompt compacts with the selected working model" {
     const alloc = std.testing.allocator;
     const old_user = try alloc.alloc(u8, 48_000);
