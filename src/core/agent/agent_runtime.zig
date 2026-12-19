@@ -50,6 +50,7 @@ pub const manualCompactionSize = runtime_orchestrator.manualCompactionSize;
 pub const keptReasoningToRefold = runtime_orchestrator.keptReasoningToRefold;
 pub const sessionWriteFailure = runtime_orchestrator.sessionWriteFailure;
 pub const CompactorCaller = @import("runtime/text_completion.zig").CompactorCaller;
+pub const UsageSink = @import("runtime/text_completion.zig").UsageSink;
 pub const persistedStatusForCurrentFxLocalResult = runtime_execution_memory.persistedStatusForCurrentFxLocalResult;
 pub const classifyProviderExecutedResultStatus = runtime_execution_memory.classifyProviderExecutedResultStatus;
 pub const normalizeAssistantTextForDisplay = runtime_assistant_stream.normalizeAssistantTextForDisplay;
