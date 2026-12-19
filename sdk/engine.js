@@ -25,8 +25,13 @@ const maxModelBytes = 1024;
 const maxEffortBytes = 64;
 const maxUrlBytes = 16 * 1024;
 // The answer a resumed turn gives a call its crash left running; matches
-// unfinished_tool_output in session_adapter.zig.
-const unfinishedToolOutput = "fx stopped while this tool was running, so it may have partly run. Check its effects before running it again.";
+// unfinished_call_output in src/core/continuation/continuation.zig.
+const unfinishedToolOutput = "fx stopped while this tool was running, so it may have partly run. " +
+  "Its result is lost, and the call may have done all, part, or none of its work. " +
+  "Check its effect before you do anything else: read what it changes, such as the files it writes or git status. " +
+  "If the effect is there, the call already ran: do not call it again, not even to confirm it, because a second call makes the same change twice. " +
+  "If only part of the effect is there, finish or undo that part first. " +
+  "Call it again only when none of its effect is there, or when it only reads and changes nothing.";
 const maxModelCatalogBytes = 4 * 1024 * 1024;
 const maxModelCatalogEntries = 10_000;
 const chatModelTypes = new Set(["language", "router", "virtual"]);

@@ -27,7 +27,8 @@ pub const Stop = enum {
 pub const Answer = enum {
     /// The result recorded as the call finished.
     recorded,
-    /// `unfinished_call_output`: the call may have partly run.
+    /// `unfinished_call_output`: the call may have partly run, and how the
+    /// model checks its effect before it calls it again.
     may_have_partly_run,
 };
 
@@ -91,8 +92,37 @@ pub fn notice(stop: Stop, told: Told) Notice {
 /// an interruption.
 pub const resume_notice = "Resuming from unexpected session interruption.";
 
-/// What the model reads for a call that was running when its turn stopped.
-pub const unfinished_call_output = "fx stopped while this tool was running, so it may have partly run. Check its effects before running it again.";
+/// What the model reads for a call that was running when its turn stopped:
+/// what happened, how to check the call's effect, and when a second call is
+/// safe. A model told only to check its effects first checked, found the
+/// effect, and ran the call again to confirm it, which made the change twice
+/// (FXC-4218, RULES.md R3.3). The first sentence is the one fx sent before,
+/// so the tool row that shows it reads the same.
+pub const unfinished_call_output = "fx stopped while this tool was running, so it may have partly run. " ++
+    "Its result is lost, and the call may have done all, part, or none of its work. " ++
+    "Check its effect before you do anything else: read what it changes, such as the files it writes or git status. " ++
+    "If the effect is there, the call already ran: do not call it again, not even to confirm it, because a second call makes the same change twice. " ++
+    "If only part of the effect is there, finish or undo that part first. " ++
+    "Call it again only when none of its effect is there, or when it only reads and changes nothing.";
+
+/// The words fx gave such a call before. Saved data can hold them as a call's
+/// result once its turn went on: a libfx checkpoint keeps the step that
+/// answers the calls, and a turn that writes itself again in full (D118)
+/// writes its answered calls.
+const earlier_unfinished_call_outputs = [_][]const u8{
+    "fx stopped while this tool was running, so it may have partly run. Check its effects before running it again.",
+};
+
+/// Whether `output` is fx's answer for a call a stop left running, in the
+/// words fx gives today or in earlier ones, so a session an earlier fx saved
+/// reads the same (RULES.md R3.5).
+pub fn isUnfinishedCallOutput(output: []const u8) bool {
+    if (std.mem.eql(u8, output, unfinished_call_output)) return true;
+    for (earlier_unfinished_call_outputs) |earlier| {
+        if (std.mem.eql(u8, output, earlier)) return true;
+    }
+    return false;
+}
 
 test "continuation: a recorded call keeps its result and any other may have partly run" {
     try std.testing.expectEqual(Answer.recorded, answer(.recorded));
@@ -117,7 +147,36 @@ test "continuation: a yielded turn reads no notice" {
 test "continuation: the texts the model reads are pinned byte for byte" {
     try std.testing.expectEqualStrings("Resuming from unexpected session interruption.", resume_notice);
     try std.testing.expectEqualStrings(
-        "fx stopped while this tool was running, so it may have partly run. Check its effects before running it again.",
+        "fx stopped while this tool was running, so it may have partly run. " ++
+            "Its result is lost, and the call may have done all, part, or none of its work. " ++
+            "Check its effect before you do anything else: read what it changes, such as the files it writes or git status. " ++
+            "If the effect is there, the call already ran: do not call it again, not even to confirm it, because a second call makes the same change twice. " ++
+            "If only part of the effect is there, finish or undo that part first. " ++
+            "Call it again only when none of its effect is there, or when it only reads and changes nothing.",
         unfinished_call_output,
     );
+}
+
+test "continuation: a stopped call's answer says how to check it and when a second call is safe" {
+    const contains = struct {
+        fn f(needle: []const u8) bool {
+            return std.mem.find(u8, unfinished_call_output, needle) != null;
+        }
+    }.f;
+    try std.testing.expect(contains("Its result is lost"));
+    try std.testing.expect(contains("Check its effect before you do anything else"));
+    try std.testing.expect(contains("If the effect is there, the call already ran: do not call it again"));
+    // A model that found the effect ran the call again to confirm it.
+    try std.testing.expect(contains("not even to confirm it"));
+    try std.testing.expect(contains("Call it again only when none of its effect is there"));
+    // The tool row shows the start, so it keeps the words fx gave before.
+    try std.testing.expect(std.mem.startsWith(u8, unfinished_call_output, "fx stopped while this tool was running, so it may have partly run. "));
+}
+
+test "continuation: a stopped call's answer is known in today's words and in earlier ones" {
+    try std.testing.expect(isUnfinishedCallOutput(unfinished_call_output));
+    try std.testing.expect(isUnfinishedCallOutput("fx stopped while this tool was running, so it may have partly run. Check its effects before running it again."));
+    try std.testing.expect(!isUnfinishedCallOutput("fx stopped while this tool was running, so it may have partly run."));
+    try std.testing.expect(!isUnfinishedCallOutput(""));
+    try std.testing.expect(!isUnfinishedCallOutput("{\"error\":\"no terminal to ask in\"}"));
 }
