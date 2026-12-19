@@ -150,7 +150,7 @@ fn callWithList(
     options.skipped_names = ctx.ignored_list_entries;
     options.include_hidden = options.include_hidden or shouldIncludeHidden(root_relative, input.pattern);
     if (options.file_filter == null) options.file_filter = tool_files.patternFilter(&compiled_pattern);
-    options.max_depth = compiled_pattern.maxDepth();
+    if (options.max_depth == null) options.max_depth = compiled_pattern.maxDepth();
 
     if (root.is_directory) {
         const listing = list_files(ctx.scratch_allocator, arena, ctx.workspace_root, root.absolute, options) catch |err| switch (err) {
@@ -1097,6 +1097,24 @@ test "glob_files prunes recursion by pattern depth before candidate cap" {
         try std.testing.expectEqual(.success, result.status);
         try std.testing.expect(std.mem.find(u8, result.body, "aaa/b/c/d/e/f0.zig") != null);
         try std.testing.expect(std.mem.find(u8, result.body, "dev/fx/build.zig") != null);
+    }
+
+    // Caller-supplied `max_depth` in `list_options` is preserved.
+    {
+        const owned_pattern = try alloc.dupe(u8, "*.zig");
+        const owned_path = alloc.dupe(u8, ".") catch |err| {
+            alloc.free(owned_pattern);
+            return err;
+        };
+        var input: Input = .{ .pattern = owned_pattern, .path = owned_path };
+        defer input.deinit(alloc);
+        const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+        var result = try callWithWorkspaceOptions(ctx, erased, .{ .max_depth = 3 });
+        defer result.deinit(alloc);
+        switch (result) {
+            .success => |body| try std.testing.expectEqualStrings("[glob] 1 matches for *.zig\n - dev/fx/build.zig\n", body),
+            else => return error.TestUnexpectedResult,
+        }
     }
 }
 

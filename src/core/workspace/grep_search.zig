@@ -152,7 +152,9 @@ fn listCandidates(
     if (options.file_filter == null) {
         if (include) |*pattern| options.file_filter = tool_files.patternFilter(pattern);
     }
-    options.max_depth = if (include) |pattern| pattern.maxDepth() else null;
+    if (options.max_depth == null) {
+        options.max_depth = if (include) |pattern| pattern.maxDepth() else null;
+    }
     return tool_files.list(scratch, arena, workspace_root, absolute_root, options);
 }
 
@@ -1714,6 +1716,10 @@ test "grep_files prunes recursion by include pattern depth before candidate cap"
         const all = try countDirectoryMatchesWithOptions(alloc, arena, workspace, workspace, "needle", false, tool_files.default_skipped_names, include, .{});
         try std.testing.expectEqual(@as(usize, 6), all.matching_files);
     }
+
+    // Caller-supplied `max_depth` in `list_options` is preserved.
+    const explicit = try countDirectoryMatchesWithOptions(alloc, arena, workspace, workspace, "needle", false, tool_files.default_skipped_names, null, .{ .max_depth = 3 });
+    try std.testing.expectEqual(@as(usize, 1), explicit.matching_files);
 }
 
 test "grep search collection cap saturation reports metadata" {

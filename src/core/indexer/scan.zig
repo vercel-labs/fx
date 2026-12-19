@@ -2093,3 +2093,39 @@ test "file_filter stops cleanly at max_visited_files" {
     try std.testing.expect(nested.tree.incomplete and nested.tree.visit_limit_reached and !nested.tree.cap_reached);
     try std.testing.expect(nested_counter.calls.load(.monotonic) <= 2);
 }
+
+test "scan max_depth prunes deep subtrees before file_filter and max_visited_files" {
+    const Counter = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        fn matches(ctx: ?*const anyopaque, rel: []const u8) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            _ = @constCast(&self.calls).fetchAdd(1, .monotonic);
+            return std.mem.endsWith(u8, rel, "build.zig");
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+
+    // 20 deep files past max_depth=3 must not consume max_visited_files=5.
+    for (0..20) |i| try tree.file(try arena.print("aaa/b/c/d/deep_{d:0>2}.txt", .{i}), "d");
+    // 4 shallow non-matching files + 1 matching file at depth <= 3 = 5 total shallow files.
+    for (0..4) |i| try tree.file(try arena.print("dev/fx/drop_{d}.bin", .{i}), "x");
+    try tree.file("dev/fx/build.zig", "ok");
+
+    var counter: Counter = .{};
+    var res = try scan(std.testing.allocator, tree.root, .{
+        .candidate_cap = 2,
+        .max_depth = 3,
+        .max_visited_files = 5,
+        .file_filter = .{ .context = &counter, .matches = Counter.matches },
+    }, null);
+    defer res.deinit();
+    try std.testing.expect(!res.tree.incomplete);
+    try std.testing.expect(!res.tree.cap_reached);
+    try std.testing.expect(!res.tree.visit_limit_reached);
+    try std.testing.expectEqual(@as(usize, 5), counter.calls.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), testFileCount(res.tree.entries));
+}
