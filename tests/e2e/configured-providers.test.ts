@@ -13,7 +13,7 @@ import { endedLogLines, holdChildAnswerInOrder, rebuildLog, rootSessionIds, save
 import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
-import { solidPng } from "./fixtures/image-encoding";
+import { paddedPng, solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 
@@ -1538,6 +1538,35 @@ describe("custom connection options", () => {
       expect(titles).toEqual(["Renderer Loop Refactor"]);
     } finally { f.close(); }
   }, 40000);
+
+  test("Anthropic Messages sends large user and tool images without compacting their base64", async () => {
+    let calls = 0;
+    const f = fixture(undefined, {
+      [messagesFake.path]: body => ++calls === 1
+        ? messagesFake.toolCompletion(body.model, "read_file", { path: "second.png" })
+        : messagesFake.completion(body.model, "saw both images"),
+    });
+    try {
+      connection(f).protocol = "anthropic-messages";
+      Object.assign(metadata(f), { context_window: 131072, supports_vision: true });
+      f.save();
+      // Each encoded payload alone would exceed the context window as text.
+      const first = paddedPng(solidPng(512, 512), 512 * 1024);
+      const second = paddedPng(solidPng(640, 480), 512 * 1024);
+      writeFileSync(join(f.workspace, "first.png"), first);
+      writeFileSync(join(f.workspace, "second.png"), second);
+      const result = await runFx(["ask", "--json", "--no-save", "--image", "first.png", "Compare with second.png"], {
+        cwd: f.workspace, env: f.env, timeoutMs: 20000,
+      });
+      expect(result.code, result.stdout + result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout).output).toBe("saw both images");
+      expect(f.requests.map(request => request.path)).toEqual([messagesFake.path, messagesFake.path]);
+      const user = f.requests[0].body.messages.at(-1).content;
+      expect(user.find((part: any) => part.type === "image").source.data).toBe(first.toString("base64"));
+      const tool = f.requests[1].body.messages.at(-1).content.find((part: any) => part.type === "tool_result");
+      expect(tool.content.find((part: any) => part.type === "image").source.data).toBe(second.toString("base64"));
+    } finally { f.close(); }
+  }, 25000);
 
   test("vision: the connection's vision model reads an image for a model that cannot, and without one fx offers no fallback", async () => {
     const visionResult = JSON.stringify({ images: [{ image_id: 1, status: "ok", summary: "a square logo", visible_text: ["FX LOGO"], details: ["square layout"] }] });
