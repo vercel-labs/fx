@@ -232,7 +232,7 @@ LPT_COMPARED="$LPT-design-b-window $LPT-design-b-chat-renew-chat"
 LPT_REFUSAL="$LPT-design-b-legacy-refusal"
 # The witnesses of the account check of chats on the old record. Its design
 # config, design-b-legacy-account, runs in main-1: main-3 is a long part, and
-# main-2's design-a-legacy alone takes about half of a part's time limit.
+# main-2's design-a-legacy alone takes from 14 to 26 minutes.
 LPT_ACCOUNT_WITNESSES="$LPT-witness-b-account-pause $LPT-witness-b-kept-team
 $LPT-witness-b-kept-turn-token $LPT-witness-b-turn-stop"
 # The planted bugs of the login store itself, which one login key per fx
