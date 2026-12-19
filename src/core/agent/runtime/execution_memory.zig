@@ -15,6 +15,7 @@ const io_mod = @import("../../shared/io.zig");
 const continuation = @import("../../continuation/continuation.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const diff_mod = @import("../../output/diff.zig");
+const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
 const text_utils = @import("../../shared/text_utils.zig");
@@ -1286,6 +1287,8 @@ fn prepareCapturedOutputIn(
 }
 
 /// Retains the original tool images so later requests can project a safe view.
+/// Once persisted to the session store, keeps only the handle in `arena` and
+/// clears `memory.tool_images`; encoding scratch stays off the turn arena.
 pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes: usize, call: ToolCall, prepared: *result_store.PreparedResult) !void {
     const memory = &prepared.memory;
     if (memory.tool_images.len == 0 or memory.tool_image_handle != null) return;
@@ -1295,17 +1298,22 @@ pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes:
         if (config.tool_image_display) |display| memory.tool_image_views = try display.views(arena, memory.tool_images);
     }
     const capability = config.session_child_capability orelse return;
-    const handle = result_store.storeToolImages(arena, capability, call.id, call.name, memory.tool_images) catch |err| {
+    const scratch = tool_dispatch.presentation_scratch_allocator;
+    const stored_handle = result_store.storeToolImages(scratch, capability, call.id, call.name, memory.tool_images) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf("session", "tool images remain inline because artifact storage failed call_id={s} err={s}", .{ call.id, @errorName(err) });
         return;
     };
-    memory.tool_image_handle = handle;
+    defer scratch.free(stored_handle);
+    const handle = try arena.dupe(u8, stored_handle);
     const notice = try arena.print("Saved images: {s}. Use read_tool_result with this handle to load them again.\n", .{handle});
     const limit = max_tool_result_bytes -| notice.len;
     const keep = @import("../../config/context_limits.zig").utf8PrefixLength(prepared.model_output, limit);
+    const model_output = try std.mem.concat(arena, u8, &.{ notice, prepared.model_output[0..keep] });
     if (keep < prepared.model_output.len) memory.truncated = true;
-    prepared.model_output = try std.mem.concat(arena, u8, &.{ notice, prepared.model_output[0..keep] });
+    memory.tool_image_handle = handle;
+    memory.tool_images = &.{};
+    prepared.model_output = model_output;
 }
 
 fn needsImageMaterialization(messages: []const ChatMessage) bool {
@@ -1477,6 +1485,89 @@ test "a host that draws images gets a view of each tool image, saved session or 
     // What the model reads does not change with the host.
     try std.testing.expectEqualStrings(plain.model_output, shown.model_output);
     try std.testing.expectEqual(@as(usize, 1), shown.memory.tool_images.len);
+}
+
+test "retainToolImages clears inline images and keeps store scratch off the turn arena once saved" {
+    const TurnArena = @import("../../shared/testing_allocator.zig").TurnArena;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, root, .tool_results, .writable);
+    defer capability.deinit();
+    var readonly = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, root, .tool_results, .read_only);
+    defer readonly.deinit();
+
+    const png = try tool_image_display.testPng(alloc, 320, 180, 64 * 1024);
+    defer alloc.free(png);
+    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
+    defer alloc.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, png);
+    const mime = try alloc.dupe(u8, "image/png");
+    defer alloc.free(mime);
+    const images = [_]types.ToolImage{.{ .data = encoded, .mime_type = mime }};
+    const call = toolCall("call_saved_frame", "read_file", "{\"path\":\"frame.png\"}");
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var display: tool_image_display.Store = .{
+        .alloc = alloc,
+        .dir_path = try alloc.print("{s}/display", .{root}),
+        .terminal_draws = .init(true),
+    };
+    defer display.deinit();
+
+    var config = testImageConfig(&cancel);
+    config.session_child_capability = &capability;
+    if (comptime experiment_build.included) config.tool_image_display = &display;
+
+    var turn = TurnArena.init();
+    defer turn.deinit();
+    var prepared = result_store.PreparedResult{
+        .model_output = "<path>frame.png</path>",
+        .memory = .{ .tool_images = &images },
+    };
+    try retainToolImages(turn.allocator(), config, tool_result_limits.min_configured_tool_result_bytes, call, &prepared);
+
+    const handle = prepared.memory.tool_image_handle orelse return error.TestExpectedStoredImageHandle;
+    try std.testing.expect(result_store.isImageHandle(handle));
+    try std.testing.expectEqual(@as(usize, 0), prepared.memory.tool_images.len);
+    if (comptime experiment_build.included) {
+        try std.testing.expectEqual(@as(usize, 1), prepared.memory.tool_image_views.len);
+    }
+    try std.testing.expect(turn.requested_bytes < encoded.len / 2);
+
+    var request_arena = std.heap.ArenaAllocator.init(alloc);
+    defer request_arena.deinit();
+    const messages = [_]ChatMessage{.{
+        .role = .tool,
+        .content = prepared.model_output,
+        .tool_result_memory = prepared.memory,
+    }};
+    const materialized = try materializeToolImages(
+        request_arena.allocator(),
+        config,
+        tool_result_limits.min_configured_tool_result_bytes,
+        &messages,
+    );
+    try std.testing.expectEqual(@as(usize, 1), materialized[0].tool_result_memory.?.tool_images.len);
+    try std.testing.expectEqualStrings(encoded, materialized[0].tool_result_memory.?.tool_images[0].data);
+    try std.testing.expectEqualStrings("image/png", materialized[0].tool_result_memory.?.tool_images[0].mime_type);
+    try std.testing.expectEqual(@as(usize, 0), messages[0].tool_result_memory.?.tool_images.len);
+
+    // Storage failure keeps the inline image intact without publishing a handle.
+    var failed_config = testImageConfig(&cancel);
+    failed_config.session_child_capability = &readonly;
+    var failed_turn = TurnArena.init();
+    defer failed_turn.deinit();
+    var failed_prepared = result_store.PreparedResult{
+        .model_output = "<path>frame.png</path>",
+        .memory = .{ .tool_images = &images },
+    };
+    try retainToolImages(failed_turn.allocator(), failed_config, tool_result_limits.min_configured_tool_result_bytes, call, &failed_prepared);
+    try std.testing.expect(failed_prepared.memory.tool_image_handle == null);
+    try std.testing.expectEqual(@as(usize, 1), failed_prepared.memory.tool_images.len);
+    try std.testing.expect(failed_turn.requested_bytes < encoded.len / 2);
 }
 
 test "request image notices remain bounded without mutating retained text" {

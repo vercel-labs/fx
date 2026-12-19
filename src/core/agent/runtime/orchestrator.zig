@@ -10903,6 +10903,13 @@ const PromptInnerExitScope = struct {
     }
 };
 
+fn overlayBackingAllocator(comptime os_tag: std.Target.Os.Tag) Allocator {
+    return switch (os_tag) {
+        .macos, .linux => std.heap.page_allocator,
+        else => std.heap.c_allocator,
+    };
+}
+
 fn processQueuedPromptInner(
     deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
@@ -10995,9 +11002,9 @@ fn processQueuedPromptInner(
         debug_trace.logf("context", "stale shell handles note queued turn_start=true recovered_messages={d}", .{within_turn_suffix.items.len - 1});
     }
 
-    // Reuse request storage across steps. On macOS, return its pages at turn
-    // end instead of leaving successively larger request buffers in malloc.
-    const overlay_backing = if (builtin.target.os.tag == .macos) std.heap.page_allocator else std.heap.c_allocator;
+    // Reuse request storage across steps. On macOS and Linux, return its pages
+    // to the OS instead of leaving successively larger request buffers in malloc.
+    const overlay_backing = overlayBackingAllocator(builtin.target.os.tag);
     var overlay_arena_state = std.heap.ArenaAllocator.init(overlay_backing);
     inner_scope.overlay_arena = &overlay_arena_state;
 
@@ -20772,6 +20779,21 @@ test "PromptInnerExitScope settles workspace capture, gates error trace on error
         try std.testing.expectEqual(@as(usize, 0), state.settle_calls);
         try std.testing.expect(finish_trace.emitted);
     }
+}
+
+test "overlayBackingAllocator uses page_allocator on macOS and Linux" {
+    try std.testing.expectEqual(std.heap.page_allocator.vtable, overlayBackingAllocator(.macos).vtable);
+    try std.testing.expectEqual(std.heap.page_allocator.vtable, overlayBackingAllocator(.linux).vtable);
+    try std.testing.expectEqual(std.heap.c_allocator.vtable, overlayBackingAllocator(.wasi).vtable);
+    try std.testing.expectEqual(std.heap.c_allocator.vtable, overlayBackingAllocator(.windows).vtable);
+
+    var arena_state = std.heap.ArenaAllocator.init(overlayBackingAllocator(.linux));
+    defer arena_state.deinit();
+    const first = try arena_state.allocator().alloc(u8, 64 * 1024);
+    @memset(first, 0x5a);
+    _ = arena_state.reset(.retain_capacity);
+    const second = try arena_state.allocator().alloc(u8, 128 * 1024);
+    @memset(second, 0xa5);
 }
 
 test "ParallelBatchScope and ToolCallScope release resources in reverse order and survive OOM sweeps" {
