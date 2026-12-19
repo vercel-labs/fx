@@ -276,13 +276,16 @@ fn readInteger(value: std.json.Value) DecodeError!i128 {
     };
 }
 
+/// Reads a JSON number. std.json keeps one past f64, such as 1e999, as a
+/// number string, which reads as infinite and `encode` cannot write back.
 fn readFloat(value: std.json.Value) DecodeError!f64 {
-    return switch (value) {
+    const number: f64 = switch (value) {
         .float => |number| number,
         .integer => |number| @floatFromInt(number),
-        .number_string => |text| std.fmt.parseFloat(f64, text) catch error.WrongType,
-        else => error.WrongType,
+        .number_string => |text| std.fmt.parseFloat(f64, text) catch return error.WrongType,
+        else => return error.WrongType,
     };
+    return if (std.math.isFinite(number)) number else error.OutOfRange;
 }
 
 fn readName(names: []const []const u8, value: std.json.Value) DecodeError!u8 {
@@ -470,6 +473,12 @@ test "decode refuses a missing required member, a wrong type, an unknown name an
     try decodeText(arena, types.InitializeRequest.table, &initialize, "{\"protocolVersion\":65535}");
     try std.testing.expectEqual(@as(u16, 65535), initialize.protocol_version);
     try std.testing.expect(!initialize.client_capabilities.terminal);
+    // std.json keeps a number past f64 as text, which would read as infinite.
+    var cost: types.Cost = undefined;
+    try std.testing.expectError(error.OutOfRange, decodeText(arena, types.Cost.table, &cost, "{\"amount\":1e999,\"currency\":\"USD\"}"));
+    try std.testing.expectError(error.OutOfRange, decodeText(arena, types.Cost.table, &cost, "{\"amount\":-1e999,\"currency\":\"USD\"}"));
+    try decodeText(arena, types.Cost.table, &cost, "{\"amount\":18446744073709551616,\"currency\":\"USD\"}");
+    try std.testing.expectEqual(@as(f64, 18446744073709551616), cost.amount);
 }
 
 test "a member the schema decodes leniently falls back to its zero value, and a bad list item is skipped" {
