@@ -101,7 +101,7 @@ pub const CredentialInUse = struct {
 /// The credential for a child's route. ACP gives its main agent's rule
 /// (`server.prepareChildCredentialForRoute`), so a libfx child sends the host
 /// marker on a route its host manages and the host's key on Gateway.
-pub const RouteCredential = struct {
+const RouteCredential = struct {
     context: *anyopaque,
     /// `copy` is the parent's credential as the child holds it, the one it
     /// sends unless its route needs another; null keeps it. A value is the
@@ -1000,18 +1000,14 @@ fn optionalCredentialFieldEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left.?, right.?);
 }
 
-fn finalizeTurn(
-    raw: *anyopaque,
-    turn_id: u64,
-    outcome: types.TurnPresentationOutcome,
-    disposition: ?types.ProviderCompletionDisposition,
-) !void {
+fn finalizeTurn(raw: *anyopaque, finished: types.TurnFinished) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn_outcome = outcome;
-    // The parent hears why, such as a reply cut off at the output limit, in
-    // place of `agent_turn_failed`; a failure set earlier stays first.
+    context.turn_outcome = finished.outcome;
+    // The parent hears why, such as the provider's refusal or a reply cut off
+    // at the output limit, in place of `agent_turn_failed`; a failure set
+    // earlier stays first.
     if (context.turn.failureDiagnostic() == null) {
-        if (types.turnFailureFor(.{ .turn_id = turn_id, .outcome = outcome, .disposition = disposition })) |failure| {
+        if (types.turnFailureFor(finished)) |failure| {
             context.turn.failure_diagnostic = failure;
         }
     }
@@ -1416,7 +1412,7 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
             const child_id = context.turn.child_id orelse return;
             context.config.host.noteChildQuiet(child_id, context.turn.child_name orelse child_id, crossing);
         },
-        .provisional, .progress, .turn_finished => {},
+        .provisional, .progress, .command_status, .turn_finished => {},
     }
 }
 
@@ -1478,11 +1474,11 @@ fn pushLiveOutputChunk(
     text: []const u8,
 ) anyerror!void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveEvent(.{ .command_output = .{
-        .lifecycle_id = lifecycle_id,
-        .stream = stream,
-        .text = @constCast(text),
-    } });
+    context.turn.appendLiveEvent(.{ .command_output = worker_runtime.CommandOutputChunk.init(
+        lifecycle_id,
+        stream,
+        @constCast(text),
+    ) });
 }
 
 test "a child's system prompt names it and who started it, then wraps the run's overlay" {

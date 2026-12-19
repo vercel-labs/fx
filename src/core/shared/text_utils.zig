@@ -12,7 +12,7 @@ pub noinline fn writeJsonString(writer: *std.Io.Writer, value: []const u8) std.I
     return std.json.Stringify.encodeJsonString(value, .{}, writer);
 }
 
-pub noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) std.Io.Writer.Error!void {
+noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) std.Io.Writer.Error!void {
     if (value) |s| return writeJsonString(writer, s);
     return writer.writeAll("null");
 }
@@ -67,7 +67,7 @@ pub fn utf8ForwardBoundary(text: []const u8, index: usize) usize {
     return len;
 }
 
-pub const HeadRounding = enum { down, up };
+const HeadRounding = enum { down, up };
 
 /// Writes text truncated to max_content_bytes as head + marker + tail with
 /// rune-safe cut points. The caller chooses how the retained budget splits
@@ -167,7 +167,7 @@ pub fn normalizeLineEndingsInPlace(bytes: []u8) []u8 {
     return bytes[0..write];
 }
 
-pub const EncodedText = struct {
+const EncodedText = struct {
     bytes: []u8,
     truncated: bool,
 
@@ -1016,7 +1016,7 @@ pub fn secretValueCovers(text: []const u8, index: usize) bool {
 }
 
 /// The text that replaces each secret span in masked output.
-const redaction_marker = "[redacted]";
+pub const redaction_marker = "[redacted]";
 
 /// `maskSecrets` for fixed buffers, as `maskSecretsCutShortInto` uses it. It
 /// writes the masked `text` into `out` and returns the part that was written.
@@ -2058,7 +2058,7 @@ test "joinLinesInsideSecrets stops joining past the longest secret it needs whol
 /// The part before the break is left to `maskSecrets`, and a secret whose part
 /// before the break is too short to be found is not masked here. Returns
 /// `text` when it masks nothing; otherwise the result is allocated in `arena`.
-pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return secretTails(arena, text, null);
 }
 
@@ -3034,7 +3034,7 @@ pub fn maskSecretsCutShort(arena: std.mem.Allocator, text: []const u8) std.mem.A
 
 /// `maskSecretsCutShort`, and each whole secret value it masks is put in
 /// `values`, for `maskSecretPieces` to find the pieces a wrap leaves of them.
-pub fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values: *SecretValues) std.mem.Allocator.Error![]const u8 {
+fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values: *SecretValues) std.mem.Allocator.Error![]const u8 {
     return maskCutShortMarkers(arena, try maskSecretsWith(arena, text, values));
 }
 
@@ -3171,9 +3171,6 @@ fn cutShortSecretStart(text: []const u8, floor: usize, end: usize) ?usize {
     }
     return earliest;
 }
-
-/// What a redacted value is shown as.
-const redacted_marker = "[redacted]";
 
 /// RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
 pub fn isUriScheme(text: []const u8) bool {
@@ -3367,7 +3364,7 @@ fn isFormatCodepoint(codepoint: u21) bool {
 /// control byte, no code point that `isNonPrintingCodepoint` names, and no
 /// format character (`isFormatCodepoint`), such as a right-to-left override,
 /// a zero-width space, or a soft hyphen. The reader sees only a link's text,
-/// so no part of its address may turn around or hide (FXC-3745). The markdown
+/// so no part of its address may turn around or hide. The markdown
 /// parser makes a link only of such an address, and a table keeps only such
 /// a link. Only an address refuses every format character: the terminal-safe
 /// escapes show only what `isNonPrintingCodepoint` names, and other text
@@ -3407,8 +3404,6 @@ test "a link's address is UTF-8 text with no control and no character that draws
     }
 }
 
-// #5443's gate: a soft hyphen and the Mongolian vowel separator still made
-// links, as the escapes' list lacks them.
 test "a link's address holds no format character, such as a soft hyphen" {
     const refused = [_]u21{
         0x00ad, 0x0600,  0x0605,  0x06dd,  0x070f,  0x0890,  0x0891,  0x08e2,  0x180e,  0xfff9,
@@ -3429,9 +3424,8 @@ test "a link's address holds no format character, such as a soft hyphen" {
 }
 
 test "terminal-safe text shows every bidirectional control and line separator as an escape" {
-    // The deep review of #4629: the Arabic letter mark passed through.
     const alloc = std.testing.allocator;
-    // The deep review of #4645: all 14, not 9 of them.
+    // All 14 of them, the Arabic letter mark too.
     var encoded = try encodeTerminalSafeInline(alloc, "a\u{061c}b\u{200e}\u{200f}c\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}d\u{2066}\u{2067}\u{2068}\u{2069}e\u{2028}\u{2029}f", std.math.maxInt(usize));
     defer encoded.deinit(alloc);
     try std.testing.expectEqualStrings("a\\u{061c}b\\u{200e}\\u{200f}c\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}d\\u{2066}\\u{2067}\\u{2068}\\u{2069}e\\u{2028}\\u{2029}f", encoded.bytes);
@@ -3534,10 +3528,11 @@ fn coverSecrets(span_seg: Segment, from: UnitContext, span: SecretSpan) SecretSp
             var at = unit.at;
             while (at < unit_end) : (at += 1) {
                 const found = findKnownSecretSpan(text, at) orelse continue;
+                if (!payForFound(seg, &covered, at, found)) return covered;
                 if (own_close) |close| {
                     if (close.readAsOwn(at, found)) continue;
                 }
-                if (!growCover(seg, &covered, at, found)) return covered;
+                extendCover(&covered, found);
             }
             if (unit.startsWord(seg)) {
                 if (matchesPasswordOrCookie(unit.ruleAt(seg))) |found| {
@@ -3562,23 +3557,35 @@ fn coverSecrets(span_seg: Segment, from: UnitContext, span: SecretSpan) SecretSp
     return covered;
 }
 
-/// Grows `covered` to the end of `found`, a secret that starts at `at`
-/// inside it, and pays `found`'s length from the read budget. False when the
-/// budget runs out: `covered` then runs to its segment's end, `inexact`, so
-/// it fails closed.
+/// Pays for `found`, a secret that starts at `at` inside `covered`
+/// (`payForFound`), and grows `covered` to its end. False when the budget
+/// runs out.
 fn growCover(seg: Segment, covered: *SecretSpan, at: usize, found: SecretSpan) bool {
+    if (!payForFound(seg, covered, at, found)) return false;
+    extendCover(covered, found);
+    return true;
+}
+
+/// Pays the length of `found`, a secret that starts at `at`, from the read
+/// budget, also when the cover then leaves it out (`OwnClose.readAsOwn`):
+/// finding it read that far. False when the budget runs out: `covered` then
+/// runs to its segment's end, `inexact`, so it fails closed.
+fn payForFound(seg: Segment, covered: *SecretSpan, at: usize, found: SecretSpan) bool {
     const inner_end = found.prefix_end + found.value_len;
-    if (!seg.takeWork(inner_end -| at)) {
-        covered.value_len = seg.end - covered.prefix_end;
-        covered.inexact = true;
-        return false;
-    }
+    if (seg.takeWork(inner_end -| at)) return true;
+    covered.value_len = seg.end - covered.prefix_end;
+    covered.inexact = true;
+    return false;
+}
+
+/// Grows `covered` to the end of `found`, a secret inside it.
+fn extendCover(covered: *SecretSpan, found: SecretSpan) void {
+    const inner_end = found.prefix_end + found.value_len;
     if (inner_end > covered.prefix_end + covered.value_len) {
         covered.value_len = inner_end - covered.prefix_end;
         covered.quote = found.quote;
         covered.inexact = true;
     }
-    return true;
 }
 
 /// The shell word right after the quote that closes `span`'s own value, when
@@ -3848,7 +3855,7 @@ const inline_token_shapes = [_]TokenShape{
     .{ .prefix = "vca_", .body = .random, .min_bytes = 16 },
     // Google API keys: `AIza` and 35 bytes, or fewer when a provider quotes
     // part of one. A longer run is masked whole, since a key that more token
-    // bytes follow is still a key (vercel-labs/fx/236).
+    // bytes follow is still a key.
     .{ .prefix = "AIza", .body = .random, .min_bytes = 16 },
     // Google OAuth access tokens, which can hold dots, as `ya29.c.` ones do.
     // A piece as long as the shortest body, so a token at the floor matches.
@@ -5570,14 +5577,6 @@ test "hasSecretKeyPart finds the key rule's names and parts with any separator a
     for (secret) |word| try std.testing.expect(hasSecretKeyPart(word));
     const plain = [_][]const u8{ "name", "owner", "region", "api", "key", "private", "pass" };
     for (plain) |word| try std.testing.expect(!hasSecretKeyPart(word));
-}
-
-fn firstDelimiter(text: []const u8, start: usize, delimiters: []const u8) usize {
-    var index = start;
-    while (index < text.len) : (index += 1) {
-        if (std.mem.findScalar(u8, delimiters, text[index]) != null) return index;
-    }
-    return text.len;
 }
 
 fn isAssignmentKeyChar(c: u8) bool {
@@ -8224,6 +8223,26 @@ test "a cover that grows a value across an inner field's quote makes the collect
     try std.testing.expect(!kept.inexact);
 }
 
+test "a cover pays for each key inside the value that reads the closing quote as its own" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Each `TOKEN=` reads the run after it up to the value's closing quote,
+    // which it takes as its own. Each read pays, so a long run spends the
+    // budget and the cover masks to its segment's end instead of reading the
+    // run again for each name.
+    const names = try arena.alloc(u8, 6 * 100_000);
+    for (0..100_000) |i| @memcpy(names[6 * i ..][0..6], "TOKEN=");
+    const text = try std.mem.concat(arena, u8, &.{ "MY_TOKEN='", names, "' after" });
+    const span = findSecretSpan(text, 0).?;
+    try std.testing.expect(span.inexact);
+    try std.testing.expectEqual(text.len, span.prefix_end + span.value_len);
+    for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+        try std.testing.expectEqualStrings("MY_TOKEN='[redacted]", masked);
+    }
+}
+
 test "a cover's reads pay for each run of backslashes they step over" {
     const run = repeat("\\", 4096);
     const budget = 1024;
@@ -8999,8 +9018,6 @@ test "clippedLabel clips by display width with an ellipsis" {
     try std.testing.expectEqualStrings("short", fits);
 }
 
-// FXC-4463: a label whose kept text was longer than its buffer was cut at the
-// buffer's last byte, inside a character, and lost its "...".
 test "clippedLabel keeps whole characters and its ellipsis when the kept text is longer than its buffer" {
     var backing: [64]u8 = undefined;
     const wide = "\u{65e5}";
@@ -9326,8 +9343,8 @@ test "suffixTerminalSafeByWidth preserves escape and UTF-8 token boundaries" {
 }
 
 test "terminal-safe suffix cuts leave out the marks of the character they cut" {
-    // From #4624's deep review: the kept end started with the accent of the
-    // character the cut left out, which joined the "…" before it.
+    // The kept end never starts with the accent of the character the cut
+    // leaves out, which would join the "…" before it.
     try std.testing.expectEqualStrings("x", suffixTerminalSafeByWidth("prefix/\u{6f22}\u{0301}x", 1));
     // A mark of a kept character stays with it.
     try std.testing.expectEqualStrings("e\u{0301}x", suffixTerminalSafeByWidth("prefix/e\u{0301}x", 2));
@@ -9340,8 +9357,8 @@ test "terminal-safe suffix cuts leave out the marks of the character they cut" {
     // A cut that leaves out only marks leaves an empty end.
     try std.testing.expectEqualStrings("", suffixTerminalSafeByWidth("prefix/\u{6f22}\u{0301}\u{0302}", 1));
     // A basename that starts with a mark keeps it, and the start of the
-    // basename never passes the cut (#4651's ship gate: without the clamp
-    // the start underflows).
+    // basename never passes the cut (without the clamp the start
+    // underflows).
     var mark_basename = try encodeTerminalSafePathTail(std.testing.allocator, "aaaa/\u{0301}b", 6);
     defer mark_basename.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("…\u{0301}b", mark_basename.bytes);
@@ -9440,7 +9457,7 @@ test "dupeValidUtf8 escapes only bytes outside valid sequences" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(fixed));
 }
 
-test "FXC-2296: maskSecrets and maskSecretsWith return OutOfMemory and never WriteFailed" {
+test "maskSecrets and maskSecretsWith return OutOfMemory and never WriteFailed" {
     const Sweep = struct {
         fn run(alloc: std.mem.Allocator) !void {
             var values: SecretValues = .{};

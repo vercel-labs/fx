@@ -18,9 +18,12 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import {
+  expectedBuild,
+  HELP_COMMAND_COUNT,
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayRoutedFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
@@ -32,6 +35,8 @@ import {
   TmuxSession,
   tmuxAvailable,
   tmuxRawPasteFlags,
+  tokenPassServedRouting,
+  tokenPassUsedUpRouting,
   turnSettled,
   shellQuote,
 } from "./tmux-helpers";
@@ -100,7 +105,7 @@ function captureViewportEscapes(session: TmuxSession): string {
 }
 
 function runningBinaryTitle(workspace: string): string {
-  const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
+  const { version } = expectedBuild();
   expect(version).toMatch(/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/);
   return `fx v${version} | ${basename(workspace)}`;
 }
@@ -810,8 +815,6 @@ function gridFromAnsiCapture(capture: string): string[] {
   return capture.replace(/\n$/, "").split("\n").map(stripAnsi);
 }
 
-// FXC-4324: this reader left all but the ESC of an escape it did not read
-// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
 test("gridFromAnsiCapture leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
   expect(gridFromAnsiCapture(`pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04\n`)).toEqual(["pa01pa02pa03pa04"]);
 });
@@ -2375,7 +2378,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "sandbox setup names the installed fx after an update replaced the running fx on disk",
+    "[dev-experiment:sandbox_execution] sandbox setup names the installed fx after an update replaced the running fx on disk",
     async () => {
       const installDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-sandbox-setup-install-")));
       workDirs.push(installDir);
@@ -2409,7 +2412,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "sandbox setup sends the setup prompt with running fx path, settings, and last destination",
+    "[dev-experiment:sandbox_execution] sandbox setup sends the setup prompt with running fx path, settings, and last destination",
     async () => {
       const fxBin = realpathSync(FX_BIN);
       gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_SENT")]);
@@ -2456,7 +2459,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "sandbox setup still runs when workspace .fx.json is malformed",
+    "[dev-experiment:sandbox_execution] sandbox setup still runs when workspace .fx.json is malformed",
     async () => {
       const fxBin = realpathSync(FX_BIN);
       gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_MALFORMED_FX_OK")]);
@@ -2482,7 +2485,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "sandbox setup keeps 256-byte team_slug and 256-byte project_name in Last destination used",
+    "[dev-experiment:sandbox_execution] sandbox setup keeps 256-byte team_slug and 256-byte project_name in Last destination used",
     async () => {
       const fxBin = realpathSync(FX_BIN);
       const longTeam = "t".repeat(256);
@@ -2514,7 +2517,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "sandbox setup with remote commands off names the setting and sends no turn",
+    "[dev-experiment:sandbox_execution] sandbox setup with remote commands off names the setting and sends no turn",
     async () => {
       gateway = startFakeGateway([]);
       await launchSandboxSession(false);
@@ -2529,7 +2532,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
-    "sandbox without a known word shows its usage and sends no turn",
+    "[dev-experiment:sandbox_execution] sandbox without a known word shows its usage and sends no turn",
     async () => {
       gateway = startFakeGateway([]);
       await launchSandboxSession(true);
@@ -3703,7 +3706,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("/help");
-      let grid = await waitForHelpMenu(session, 44);
+      let grid = await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       let pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
@@ -3719,7 +3722,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       grid = await waitForHelpMenu(session, 5);
       expect(grid.join("\n")).toContain("[General]");
       await session.sendKeys("BTab");
-      grid = await waitForHelpMenu(session, 44);
+      grid = await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       expect(grid.join("\n")).toContain("[All]");
 
       await session.sendLiteralText("clipboard");
@@ -3730,11 +3733,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("/clear");
 
       await session.sendKeys("C-u");
-      await waitForHelpMenu(session, 44);
+      await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
       pane = await session.waitForPane(
-        (current) => hasEmptyComposer(current) && !current.includes("Commands 44"),
+        (current) => hasEmptyComposer(current) && !current.includes(`Commands ${HELP_COMMAND_COUNT}`),
         5_000,
       );
       expect(composerContains(pane, "/clear")).toBe(false);
@@ -3743,7 +3746,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 44);
+      await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       await session.sendLiteralText("additional directories");
       await waitForHelpMenu(session, 1);
       await session.sendKeys("Enter");
@@ -3760,7 +3763,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 44);
+      await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       await session.sendLiteralText("no command can match this query");
       await session.waitForText("No commands found.", 5_000);
       await session.sendKeys("Escape");
@@ -4337,7 +4340,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
       await session.sendText("/help");
-      grid = await waitForHelpMenu(session, 44);
+      grid = await waitForHelpMenu(session, HELP_COMMAND_COUNT);
       expect(grid.join("\n")).toContain("Run /help for commands");
       expect(await alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
       expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
@@ -5534,6 +5537,61 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "a Token Pass reply that AI Gateway credit paid for, because the pass is used up, says so once per session and points at /usage",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-token-pass-used-up-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const notice = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in /usage.";
+      gateway = startFakeGateway([
+        fakeGatewayRoutedFinalText("PASS_PAID_REPLY", tokenPassServedRouting),
+        fakeGatewayRoutedFinalText("CREDIT_FIRST_LINE\nCREDIT_PAID_REPLY", tokenPassUsedUpRouting),
+        fakeGatewayRoutedFinalText("CREDIT_PAID_AGAIN", tokenPassUsedUpRouting),
+      ], {
+        models: markedPickerModels(),
+        usage: tokenPassCredits(() => true),
+        titleResponses: [fakeGatewayFinalText("Token Pass title")],
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+
+      // The pass paid for the first reply, so nothing is said about credit.
+      await session.sendText("First.");
+      await session.waitForReplyAndTurnEnd("PASS_PAID_REPLY", 10_000);
+      expect(await session.captureFullScrollback()).not.toContain("Token Pass is used up");
+
+      // AI Gateway skipped the used-up pass and billed AI Gateway credit.
+      await session.sendText("Second.");
+      await session.waitForReplyAndTurnEnd("CREDIT_PAID_REPLY", 10_000);
+      await session.waitForText(notice, 10_000);
+
+      // A later reply on credit does not repeat it.
+      await session.sendText("Third.");
+      await session.waitForReplyAndTurnEnd("CREDIT_PAID_AGAIN", 10_000);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback.split(notice).length - 1).toBe(1);
+      // The notice is about the reply, so it follows the reply's last line.
+      expect(scrollback.indexOf("CREDIT_FIRST_LINE")).toBeLessThan(scrollback.indexOf("CREDIT_PAID_REPLY"));
+      expect(scrollback.indexOf("CREDIT_PAID_REPLY")).toBeLessThan(scrollback.indexOf(notice));
+      expect(scrollback.indexOf(notice)).toBeLessThan(scrollback.indexOf("Third."));
+      // The team still has its pass, so the start model stays the Token Pass default.
+      expect(gateway.requests.map(chatModelOf)).toEqual(Array(3).fill("deepseek/deepseek-v4.1-flash"));
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "a profile warning that quotes AI Gateway's Token Pass denial leaves the team's answer alone; only the real 403 records it",
     async () => {
       const fixture = createModelsMenuFixture();
@@ -5991,6 +6049,111 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForReplyAndTurnEnd("CONFIRMED_PASS_REPLY", 10_000);
       expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
       expect((await session.captureFullScrollback()).split(notice).length - 1).toBe(1);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a team whose Token Pass credit is used up hears that AI Gateway credit pays until the reset, not that Token Pass is active",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-used-up-token-pass-key";
+      const tracePath = join(fixture.home, "trace.log");
+      writeFileSync(
+        join(fixture.home, ".fx", "token-pass.json"),
+        JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: "has_pass" } }),
+      );
+      const creditsHeld = creditsGate();
+      gateway = startFakeGateway([fakeGatewayFinalText("USED_UP_PASS_REPLY")], {
+        models: tokenPassPickerModels,
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          return creditsHeld.wait.then(() => Response.json({
+            balance: "4.00",
+            token_pass: { granted: "18.87", remaining: "0", resets_at: "2027-01-14T08:00:00.000Z", window: null },
+          }));
+        },
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      creditsHeld.open();
+
+      // The team still has its pass, so the session stays on the Token Pass
+      // default, which AI Gateway credit pays for until the pass resets.
+      const notice = "Token Pass credit is used up until 2027-01-14, so AI Gateway credit pays for deepseek/deepseek-v4.1-flash. Change it with /model.";
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await session.waitForText(notice, 10_000);
+      await session.sendText("Use the Token Pass default.");
+      await session.waitForReplyAndTurnEnd("USED_UP_PASS_REPLY", 10_000);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback.split(notice).length - 1).toBe(1);
+      expect(scrollback).not.toContain("Token Pass is active");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a session whose start line said the Token Pass credit is used up does not say it again after replies AI Gateway credit paid for",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-used-up-start-then-reply-key";
+      const tracePath = join(fixture.home, "trace.log");
+      writeFileSync(
+        join(fixture.home, ".fx", "token-pass.json"),
+        JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: "has_pass" } }),
+      );
+      gateway = startFakeGateway([
+        fakeGatewayRoutedFinalText("USED_UP_CREDIT_REPLY", tokenPassUsedUpRouting),
+        fakeGatewayRoutedFinalText("USED_UP_CREDIT_AGAIN", tokenPassUsedUpRouting),
+      ], {
+        models: tokenPassPickerModels,
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({
+            balance: "4.00",
+            token_pass: { granted: "18.87", remaining: "0", resets_at: "2027-01-14T08:00:00.000Z", window: null },
+          })
+          : null,
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+
+      const startLine = "Token Pass credit is used up until 2027-01-14, so AI Gateway credit pays for deepseek/deepseek-v4.1-flash. Change it with /model.";
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await session.waitForText(startLine, 10_000);
+      await session.sendText("First.");
+      await session.waitForReplyAndTurnEnd("USED_UP_CREDIT_REPLY", 10_000);
+      await session.sendText("Second.");
+      await session.waitForReplyAndTurnEnd("USED_UP_CREDIT_AGAIN", 10_000);
+
+      // The start line already said AI Gateway credit pays, so the line
+      // after a reply on credit stays out of this session.
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback.split(startLine).length - 1).toBe(1);
+      expect(scrollback).not.toContain("Token Pass is used up for now");
+      expect(gateway.requests.map(chatModelOf)).toEqual(Array(2).fill("deepseek/deepseek-v4.1-flash"));
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);

@@ -110,7 +110,7 @@ pub const ActivitySample = struct {
     write_bytes: u64 = 0,
 };
 
-pub const ActivityGrowth = struct {
+const ActivityGrowth = struct {
     cpu: bool = false,
     writes: bool = false,
 };
@@ -1631,7 +1631,7 @@ fn darwinProcessGroupLiveMemberCountWith(comptime Libproc: type, pgid: std.posix
     return live;
 }
 
-test "FXC-2150: darwinGroupMemberIsLive treats EPERM and running as live and ESRCH and zombie as not live" {
+test "darwinGroupMemberIsLive treats EPERM and running as live and ESRCH and zombie as not live" {
     const full: c_int = @sizeOf(Darwin.ProcBsdInfo);
     try std.testing.expect(!darwinGroupMemberIsLive(.{ .len = 0, .errno = .SRCH }, 0));
     try std.testing.expect(!darwinGroupMemberIsLive(.{ .len = -1, .errno = .SRCH }, 0));
@@ -1644,7 +1644,7 @@ test "FXC-2150: darwinGroupMemberIsLive treats EPERM and running as live and ESR
     try std.testing.expect(darwinGroupMemberIsLive(.{ .len = full, .errno = .SUCCESS }, 2));
 }
 
-test "FXC-2260: darwinProcessGroupLiveMemberCount treats full buffer with dead slots as live" {
+test "darwinProcessGroupLiveMemberCount treats full buffer with dead slots as live" {
     const FakeLibproc = struct {
         var list_bytes: c_int = 0;
         var list_pids: [64]c_int = @splat(0);
@@ -1699,7 +1699,7 @@ test "FXC-2260: darwinProcessGroupLiveMemberCount treats full buffer with dead s
     try std.testing.expectEqual(@as(?usize, 64), darwinProcessGroupLiveMemberCountWith(FakeLibproc, 7));
 }
 
-test "FXC-2260: macOS darwinProcessGroupLiveMemberCount checks invalid, empty, and launchd groups" {
+test "macOS darwinProcessGroupLiveMemberCount checks invalid, empty, and launchd groups" {
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
 
     try std.testing.expectEqual(@as(?usize, null), darwinProcessGroupLiveMemberCount(0));
@@ -1863,7 +1863,7 @@ fn testMacOSToken(started_us: u64) !process_identity.ProcessInstanceToken {
 }
 
 /// How a child of this process ended.
-pub const ChildEnd = union(enum) {
+const ChildEnd = union(enum) {
     exited: u8,
     /// Killed by a signal, whether or not it dumped core: the signal's number.
     signaled: u32,
@@ -3905,7 +3905,7 @@ test "checkTrackedProcessAlive distinguishes identity mismatch and transient rea
     try std.testing.expect(perm_res == .keep_on_error);
 }
 
-test "FXC-2565: pruneExited keeps entries on macOS when either prune allocation fails" {
+test "pruneExited keeps entries on macOS when either prune allocation fails" {
     if (builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
 
@@ -4434,7 +4434,7 @@ test "a proc_pidinfo zero return does not read an errno left by an earlier call"
     );
 }
 
-test "FXC-2431: a proc_pidinfo negative return reads its errno, so ESRCH means the process is gone" {
+test "a proc_pidinfo negative return reads its errno, so ESRCH means the process is gone" {
     ErrnoLibproc.reset();
     ErrnoLibproc.len_after_call = -1;
     ErrnoLibproc.code_after_call = @backingInt(std.c.E.SRCH);
@@ -4520,7 +4520,7 @@ test "a zero proc_pidfdinfo that reports another errno is a pipe that cannot be 
     );
 }
 
-test "FXC-2495: a negative proc_pidfdinfo that reports ESRCH is a process that is gone" {
+test "a negative proc_pidfdinfo that reports ESRCH is a process that is gone" {
     PipeFdLibproc.reset();
     PipeFdLibproc.len_after_call = -1;
     PipeFdLibproc.code_after_call = @backingInt(std.c.E.SRCH);
@@ -4530,7 +4530,7 @@ test "FXC-2495: a negative proc_pidfdinfo that reports ESRCH is a process that i
     );
 }
 
-test "FXC-2495: a negative proc_pidfdinfo that reports EPERM is a pipe that cannot be read" {
+test "a negative proc_pidfdinfo that reports EPERM is a pipe that cannot be read" {
     PipeFdLibproc.reset();
     PipeFdLibproc.len_after_call = -1;
     PipeFdLibproc.code_after_call = @backingInt(std.c.E.PERM);
@@ -4974,9 +4974,9 @@ test "parseLinuxStat handles process names with closing parens and spaces" {
 }
 
 test "parseLinuxStat counts a process its parent is reaping as exited, and a stopped one as alive" {
-    // From #5297's deep review: the kernel shows X for a moment after Z while
-    // the parent reaps the zombie, and the stat read only Z as exited, so a
-    // check right after a Z saw the process alive again.
+    // The kernel shows X for a moment after Z while the parent reaps the
+    // zombie, so the stat reads both as exited and a check right after a Z
+    // never sees the process alive again.
     for ([_]struct { state: u8, exited: bool }{
         .{ .state = 'Z', .exited = true },
         .{ .state = 'X', .exited = true },
@@ -5219,7 +5219,7 @@ test "Linux sampleActivity keeps unreaped zombie child CPU with a busy sibling" 
     }
 }
 
-test "FXC-2312 T1: pruneMacOSExitedAt keeps exited parent and cooldown state when Effects.list fails with ProcessTreeInspectionFailed" {
+test "pruneMacOSExitedAt keeps exited parent and cooldown state when Effects.list fails with ProcessTreeInspectionFailed" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
@@ -5293,7 +5293,7 @@ test "FXC-2312 T1: pruneMacOSExitedAt keeps exited parent and cooldown state whe
     try std.testing.expect(!tracker.macos_exited_unscanned);
 }
 
-test "FXC-2312 T2: PID reuse over an exited parent keeps tombstone macos_unique_id and appends new entry" {
+test "PID reuse over an exited parent keeps tombstone macos_unique_id and appends new entry" {
     const alloc = std.testing.allocator;
 
     const FakeEffects = struct {
@@ -5388,7 +5388,7 @@ test "FXC-2312 T2: PID reuse over an exited parent keeps tombstone macos_unique_
     }
 }
 
-test "FXC-2312 T3: stopProcessesWith and signalProcessesOnceWith skip exited entries without capturing or marking incomplete" {
+test "stopProcessesWith and signalProcessesOnceWith skip exited entries without capturing or marking incomplete" {
     const alloc = std.testing.allocator;
 
     const FakeEffects = struct {
@@ -5442,7 +5442,7 @@ test "FXC-2312 T3: stopProcessesWith and signalProcessesOnceWith skip exited ent
     try std.testing.expect(!summary.incomplete);
 }
 
-test "FXC-2437: a reused pid over an unmarked macOS entry keeps the old unique id for the next scan in trackChildWith" {
+test "a reused pid over an unmarked macOS entry keeps the old unique id for the next scan in trackChildWith" {
     const alloc = std.testing.allocator;
 
     const FakeEffects = struct {
@@ -5477,7 +5477,7 @@ test "FXC-2437: a reused pid over an unmarked macOS entry keeps the old unique i
     try std.testing.expect(tracker.containsMacOSUniqueId(42));
 }
 
-test "FXC-2437: a reused pid over an unmarked macOS entry keeps the old unique id for the next scan in trackLineageProcessWith" {
+test "a reused pid over an unmarked macOS entry keeps the old unique id for the next scan in trackLineageProcessWith" {
     const alloc = std.testing.allocator;
 
     const FakeEffects = struct {
@@ -5512,7 +5512,7 @@ test "FXC-2437: a reused pid over an unmarked macOS entry keeps the old unique i
     try std.testing.expect(tracker.containsMacOSUniqueId(42));
 }
 
-test "FXC-2437: a shared pid keeps its exited tombstone until a scan, and a kill reaches the live entry once" {
+test "a shared pid keeps its exited tombstone until a scan, and a kill reaches the live entry once" {
     const alloc = std.testing.allocator;
     const own_pid = std.c.getpid();
     const real = try captureSnapshot(alloc, own_pid);
@@ -5590,7 +5590,7 @@ test "FXC-2437: a shared pid keeps its exited tombstone until a scan, and a kill
     try std.testing.expect(!tracker.macos_exited_unscanned);
 }
 
-test "FXC-2510: a refresh that marks an exit keeps the flag, so the next prune scans before dropping the exited parent" {
+test "a refresh that marks an exit keeps the flag, so the next prune scans before dropping the exited parent" {
     const alloc = std.testing.allocator;
     const live_pid = std.c.getpid();
     const live_real = try captureSnapshot(alloc, live_pid);
@@ -5665,7 +5665,7 @@ test "FXC-2510: a refresh that marks an exit keeps the flag, so the next prune s
     try std.testing.expect(!tracker.macos_exited_unscanned);
 }
 
-test "FXC-2510: a reuse during a prune's lineage scan keeps the exited entry until a later scan adopts its child" {
+test "a reuse during a prune's lineage scan keeps the exited entry until a later scan adopts its child" {
     const alloc = std.testing.allocator;
     const live_pid = std.c.getpid();
     const live_real = try captureSnapshot(alloc, live_pid);
@@ -5748,7 +5748,7 @@ test "FXC-2510: a reuse during a prune's lineage scan keeps the exited entry unt
     try std.testing.expect(!tracker.macos_exited_unscanned);
 }
 
-test "FXC-2565: a live entry that a lineage scan marks exited is kept with the flag set until a later scan drops it" {
+test "a live entry that a lineage scan marks exited is kept with the flag set until a later scan drops it" {
     const alloc = std.testing.allocator;
     const own_pid = std.c.getpid();
     const real = try captureSnapshot(alloc, own_pid);
@@ -5800,7 +5800,7 @@ test "FXC-2565: a live entry that a lineage scan marks exited is kept with the f
     try std.testing.expect(!tracker.macos_exited_unscanned);
 }
 
-test "FXC-2565: an allocation failure for the exited snapshot keeps every entry and the cooldown state until a later prune" {
+test "an allocation failure for the exited snapshot keeps every entry and the cooldown state until a later prune" {
     const CountingScan = struct {
         var calls: usize = 0;
 
@@ -5849,7 +5849,7 @@ test "FXC-2565: an allocation failure for the exited snapshot keeps every entry 
     try std.testing.expect(!tracker.macos_exited_unscanned);
 }
 
-test "FXC-2565: exited entries that were already scanned are compacted without a lineage scan or cooldown change" {
+test "exited entries that were already scanned are compacted without a lineage scan or cooldown change" {
     const alloc = std.testing.allocator;
     const own_pid = std.c.getpid();
     const real = try captureSnapshot(alloc, own_pid);

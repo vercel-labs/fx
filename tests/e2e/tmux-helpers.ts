@@ -32,6 +32,28 @@ export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, plainEnv } from "../evals/eval-help
 
 let sessionCounter = 0;
 
+export const buildChannel = process.env.FX_E2E_BUILD_CHANNEL ?? "stable";
+export const HELP_COMMAND_COUNT = buildChannel === "dev" ? 44 : 42;
+
+// Protocols use the app version. Only the CLI and terminal add a dev build label.
+export function expectedBuild() {
+  const source = readFileSync(join(REPO_ROOT, "src/version.zig"), "utf8");
+  const version = source.match(/pub const version = "([^"]+)";/)?.[1];
+  if (!version) throw new Error("src/version.zig version declaration not found");
+  const revision = buildChannel === "dev"
+    ? execFileSync("git", ["rev-parse", "--short=12", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim()
+    : "";
+  const label = revision ? `${version}-${revision.slice(0, 7)}` : version;
+  return {
+    version,
+    cli: revision ? `${label} (dev)` : label,
+    banner: revision ? `${label} [dev]` : label,
+    upgrade: revision ? `dev ${revision} (v${version}) (changes)` : `v${version} (notes)`,
+    notes: revision ? `https://github.com/vercel-labs/fx/commit/${revision}` : `https://fx.sh/changelog#v${version}`,
+    linkLabel: revision ? "changes" : "notes",
+  };
+}
+
 export const FAKE_GATEWAY_MODEL = "openai/gpt-5";
 const TMUX_CAPTURE_MAX_BUFFER = 32 * 1024 * 1024;
 const TMUX_HEX_CHUNK_BYTES = 256;
@@ -393,9 +415,9 @@ export function hasEmptyComposer(pane: string): boolean {
 
 const LIVE_TURN_STATUS_ROW =
   /^(?:•\s+|\s*)(?:Working|Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
-// The row of a prompt or a turn that waits to start, with its seconds (`Name.words` in src/core/wait/wait.zig).
-const LIVE_WAIT_ROW =
-  /^(?:•\s+|\s*)(?:Working|Reading saved sign-in|Refreshing sign-in|Switching provider|Switching team|Checking Token Pass|Loading skills) \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
+// The row of a prompt or a turn that waits to start: Working with its seconds from Enter, whatever fx waits for
+// (`waitingProjection` in src/core/output/activity_status.zig).
+const LIVE_WAIT_ROW = /^(?:•\s+|\s*)Working \((?:\d+h)?(?:\d+m)?\d+s\)[ \t]*$/m;
 // Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
 const LIVE_TURN_RECOVERY_ROWS = [
   /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
@@ -478,6 +500,14 @@ export function turnSettled(pane: string): boolean {
     return false;
   }
   return !isLiveCauseStatusRow(statusRowAboveComposer(pane));
+}
+
+/** The activity row of a turn that runs tools, such as `• Running (4s)`. */
+export const RUNNING_ROW = /^[• ] ?Running \(/m;
+
+/** Each tool group's header and child rows on a pane, in pane order. */
+export function toolRowLines(pane: string): string[] {
+  return pane.split("\n").map((line) => line.trimEnd()).filter((line) => /^[●├└] /.test(line));
 }
 
 export function fakeGatewaySse(events: object[]) {
@@ -631,6 +661,44 @@ export function fakeGatewayFinalText(text: string) {
     },
   ]);
 }
+
+// A reply whose finish event carries AI Gateway's routing, as
+// `providerMetadata.gateway.routing`.
+export function fakeGatewayRoutedFinalText(text: string, routing: object) {
+  return fakeGatewaySse([
+    { type: "text-delta", id: "answer_1", delta: text },
+    {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "stop" },
+      usage: {
+        inputTokens: { total: 3 },
+        outputTokens: { total: 5 },
+      },
+      providerMetadata: { gateway: { routing } },
+    },
+  ]);
+}
+
+// The routing of a Token Pass model's reply that the team's Token Pass paid for.
+export const tokenPassServedRouting = {
+  originalModelId: "deepseek/deepseek-v4.1-flash",
+  resolvedProvider: "token-pass",
+  canonicalSlug: "deepseek/deepseek-v4.1-flash",
+  finalProvider: "token-pass",
+};
+
+// The routing of a Token Pass model's reply that AI Gateway credit paid for,
+// because the team's Token Pass is used up for now: AI Gateway skipped the
+// Token Pass provider and served the model from another one.
+export const tokenPassUsedUpRouting = {
+  originalModelId: "deepseek/deepseek-v4.1-flash",
+  resolvedProvider: "deepseek",
+  canonicalSlug: "deepseek/deepseek-v4.1-flash",
+  finalProvider: "deepseek",
+  skippedProviderAttempts: [
+    { credentialType: "system", provider: "token-pass", reason: "token_pass_exhausted" },
+  ],
+};
 
 export function heldFakeGatewayFinalText() {
   const encoder = new TextEncoder();
@@ -992,6 +1060,7 @@ export function startUpgradeServer(
   root: string,
   argvLogPath: string,
   options: {
+    stableVersion?: string;
     revision?: string;
     /** The dev release's build number in dev.json; left out when unset. */
     build?: number;
@@ -1044,14 +1113,15 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
   let devChecks = 0;
   const stableRevision = revision;
   archiveFor(revision);
-  const stableArchiveRoute = `/v9.9.9/fx-${platform}.tar.gz`;
+  const stableVersion = options.stableVersion ?? "9.9.9";
+  const stableArchiveRoute = `/v${stableVersion}/fx-${platform}.tar.gz`;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       const path = new URL(request.url).pathname;
       const devArchiveRoute = `/dev/${revision}/fx-${platform}.tar.gz`;
-      if (path === "/latest.txt") return new Response("v9.9.9\n");
+      if (path === "/latest.txt") return new Response(`v${stableVersion}\n`);
       if (path === "/dev.json") {
         devChecks += 1;
         return Response.json(build === undefined ? { version: "9.9.9", commit: revision } : { version: "9.9.9", commit: revision, build });
@@ -2011,7 +2081,7 @@ export class TmuxSession {
   /**
    * As `waitForText`, on the scrollback and the pane: for text that can leave
    * the pane before a look finds it. After fx ask's prompt the reply starts
-   * at the screen's top (FXC-3850), so the line tmux writes for a dead pane
+   * at the screen's top, so the line tmux writes for a dead pane
    * can scroll a short reply into the scrollback.
    */
   async waitForScrollbackText(
@@ -2077,6 +2147,30 @@ export class TmuxSession {
     );
   }
 
+  /**
+   * The pane once `ready` holds and nothing on it but the activity row's
+   * clock, bullet, and token counts has changed for `steadyMs`, far longer
+   * than fx takes to paint an event it has. A test that checks that a row is
+   * absent reads the pane here, so a row an event already sent has had time
+   * to show; a fixed sleep proves nothing.
+   */
+  async waitForSteadyPane(
+    ready: (pane: string) => boolean,
+    timeoutMs = 15_000,
+    steadyMs = 500,
+  ): Promise<string> {
+    const still = (pane: string) => pane.replace(/^[• ] ?(Working|Running|Generating|Thinking) \(.*$/gm, "$1");
+    let last = "";
+    let since = Date.now();
+    return await this.waitForPane((pane) => {
+      if (still(pane) !== last) {
+        last = still(pane);
+        since = Date.now();
+      }
+      return ready(pane) && Date.now() - since >= steadyMs;
+    }, timeoutMs);
+  }
+
   async waitForStableScrollback(
     predicate: (scrollback: string) => boolean,
     timeoutMs = 15_000,
@@ -2138,7 +2232,7 @@ export class TmuxSession {
     } catch (err) {
       // A kill-session that hung did not end the session, so it stays live:
       // a later kill() tries again, and the end-of-run hook ends it
-      // (`killLiveTmuxSessions`, FXC-4602). Any other failure is a session
+      // (`killLiveTmuxSessions`). Any other failure is a session
       // that already ended.
       if (tmuxCallTimedOut(err)) {
         throw new Error(`tmux kill-session for ${this.name} did not end within ${TMUX_STOP_CALL_LIMIT_MS} ms`, { cause: err });
@@ -2193,7 +2287,7 @@ export class TmuxSession {
     try {
       this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
     } catch {}
-    // Its files go too, as kill() removes them (FXC-4446, FXC-4602).
+    // Its files go too, as kill() removes them.
     rmSync(this.exitStatusPath, { force: true });
     rmSync(this.launchScriptPath, { force: true });
   }
@@ -2248,7 +2342,7 @@ export class TmuxSession {
 /// running are killed: a kill() for each took 4.9 s of the hook's 5 s for
 /// tui-slash-menu.test.ts on an M-series Mac, and more on the macOS runner.
 /// A kill that throws still ends its session by name, the later sessions
-/// still end, and the errors are thrown together at the end (FXC-4349).
+/// still end, and the errors are thrown together at the end.
 export async function killLiveTmuxSessions(): Promise<void> {
   const running = new Map<string, ReadonlySet<string> | null>();
   const failures: unknown[] = [];
@@ -2265,15 +2359,14 @@ export async function killLiveTmuxSessions(): Promise<void> {
 
 /// How long the end-of-run hook waits for one session's kill, which takes
 /// about a second at most, before it ends the session by name and goes on, so
-/// a kill that never returns stops no later one (FXC-4446). The timer bounds
+/// a kill that never returns stops no later one. The timer bounds
 /// only the kill's waits: each of its tmux calls is synchronous and blocks the
 /// test process, so each has its own limit, `TMUX_STOP_CALL_LIMIT_MS`.
 const RUN_END_KILL_LIMIT_MS = 2_000;
 
 /// The longest one tmux call that stops a session may take. These calls are
 /// synchronous, so a tmux that hangs would block the whole test process and
-/// every timer in it; past this, tmux is killed and the call throws
-/// (FXC-4446).
+/// every timer in it; past this, tmux is killed and the call throws.
 const TMUX_STOP_CALL_LIMIT_MS = 2_000;
 const TMUX_STOP_CALL_OPTIONS = { stdio: "pipe", timeout: TMUX_STOP_CALL_LIMIT_MS, killSignal: "SIGKILL" } as const;
 

@@ -9,7 +9,7 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const ChoiceDirection = enum {
+const ChoiceDirection = enum {
     previous,
     next,
 };
@@ -216,15 +216,6 @@ pub const QuestionPrompt = struct {
         entries: []const types.QuestionBatchEntry,
     ) !void {
         return self.syncFromOptions(alloc, entries, true);
-    }
-
-    /// Rebuild the prompt without the synthetic freeform slot.
-    pub fn syncChoicesFrom(
-        self: *QuestionPrompt,
-        alloc: Allocator,
-        entries: []const types.QuestionBatchEntry,
-    ) !void {
-        return self.syncFromOptions(alloc, entries, false);
     }
 
     fn syncFromOptions(
@@ -1954,7 +1945,7 @@ test "question prompt keeps a full ask batch consistent under seeded random inpu
 }
 
 test "a batch with control bytes asked again keeps the choice, and its labels are terminal-safe" {
-    // From FXC-3645: the prompt keeps terminal-safe copies, so the check for
+    // The prompt keeps terminal-safe copies, so the check for
     // a batch asked again compares them with the safe form of its text.
     const alloc = std.testing.allocator;
     var prompt = QuestionPrompt{};

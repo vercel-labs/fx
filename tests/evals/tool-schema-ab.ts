@@ -774,12 +774,32 @@ function fxToolCallsFrom(doc: { tool_calls?: unknown }): FxToolCall[] {
 }
 
 /**
+ * The id fx gives a call whose provider id it cannot keep, such as an id an
+ * earlier call took, followed by a number (`src/gateway/tool_call_ids.zig`
+ * ReplyIds).
+ */
+const FX_CALL_ID_PREFIX = "fx_call_";
+
+/** Takes the first item that matches out of `items`, in place. */
+function takeFirst<T>(items: T[], matches: (item: T) => boolean): T | undefined {
+  const index = items.findIndex(matches);
+  return index < 0 ? undefined : items.splice(index, 1)[0];
+}
+
+/**
  * Every tool call of the root agent's turn, in order: the calls in the last
  * root request, with their results, then the calls of its response, which no
  * later request carries because the turn ended after them, with the outcome
- * fx reported last for their id. Each call gets the arguments the model
- * streamed for it in a root response, so a call fx repaired counts as
- * repaired, not as one the model wrote right.
+ * fx reported for them. Each call gets the arguments the model streamed for
+ * it in a root response, so a call fx repaired counts as repaired, not as one
+ * the model wrote right.
+ *
+ * A model can send an id again. fx keeps it only for the same call sent
+ * again, and gives any other call a new id, which the requests and fx's
+ * report use but the model's response does not. So a call takes, in order,
+ * the first entry with its id, and a call whose id has none takes the first
+ * entry left of the same tool. Subagents' responses stay out: their ids can
+ * repeat the root's.
  *
  * Only a later request shows the exact arguments fx ran. fx reports a call's
  * `arguments` masked and cut, a toolbox run as the tool it ran, and arguments
@@ -790,38 +810,48 @@ export function runToolCalls(requests: RecordedRequest[], taskPrompt: string, fx
   const roots = rootRequests(requests, taskPrompt);
   const root = roots.at(-1);
   const calls = extractToolCalls(root?.prompt ?? []);
-  // A model can send an id again, so each call takes the first streamed call
-  // with its id that no earlier call took. Subagents' responses stay out:
-  // their ids can repeat the root's.
   const streamed = roots.slice(0, -1).flatMap((request) => request.responseCalls ?? []);
-  for (const call of calls) {
-    const index = streamed.findIndex((candidate) => candidate.id === call.id);
-    const source = index < 0 ? undefined : streamed.splice(index, 1)[0];
+  const sources = calls.map((call) => takeFirst(streamed, (candidate) => candidate.id === call.id));
+  calls.forEach((call, index) => {
+    const source = (sources[index] ??= takeFirst(streamed, (candidate) => candidate.name === call.name));
     call.modelInputRaw = source?.inputRaw ?? null;
     // fx stores a stand-in for arguments that are not a JSON object and runs
     // nothing, so only an object it changed counts as repaired.
     call.repaired = source !== undefined && jsonObject(source.inputRaw) !== null && canonicalJson(source.inputRaw) !== canonicalJson(call.inputRaw);
-  }
+  });
+  // The calls of the request took their outcomes from it, so they leave fx's
+  // entries for the calls that ended the turn. A call that never ran has
+  // none, and an entry fx gave a new id belongs to no other call.
   const unpaired = [...fxCalls];
-  for (const ended of root?.responseCalls ?? []) {
-    const fx = unpaired.filter((c) => c.callId === ended.id).at(-1);
-    if (fx) unpaired.splice(unpaired.indexOf(fx), 1);
+  for (const call of calls) takeFirst(unpaired, (c) => c.callId === call.id);
+  const ended = root?.responseCalls ?? [];
+  const outcomes = ended.map((call) => takeFirst(unpaired, (c) => c.callId === call.id));
+  ended.forEach((call, index) => {
+    outcomes[index] ??= takeFirst(unpaired, (c) => c.callId?.startsWith(FX_CALL_ID_PREFIX) === true && ranAs(call, c.name));
+  });
+  for (const [index, call] of ended.entries()) {
+    const fx = outcomes[index];
     const error = fx?.status === "error";
     calls.push({
-      id: ended.id,
-      name: ended.name,
-      input: jsonObject(ended.inputRaw),
-      inputRaw: ended.inputRaw,
-      providerExecuted: ended.providerExecuted,
+      id: call.id,
+      name: call.name,
+      input: jsonObject(call.inputRaw),
+      inputRaw: call.inputRaw,
+      providerExecuted: call.providerExecuted,
       resultType: fx ? (error ? "error-text" : "text") : null,
       resultText: (fx?.resultText ?? "").slice(0, 2000),
       error,
-      modelInputRaw: ended.inputRaw,
+      modelInputRaw: call.inputRaw,
       repaired: false,
       ...(fx?.commandStarted ? { commandStarted: true } : {}),
     });
   }
   return calls;
+}
+
+/** Whether fx reports a run of `call` under the tool name `fxName`: a toolbox run under the tool it ran. */
+function ranAs(call: ResponseToolCall, fxName: string): boolean {
+  return fxName === call.name || (call.name === "toolbox" && fxName === jsonObject(call.inputRaw)?.run);
 }
 
 function jsonObject(raw: string): Record<string, unknown> | null {

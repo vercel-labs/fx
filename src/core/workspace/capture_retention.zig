@@ -178,7 +178,7 @@ pub const Config = struct {
 
 pub const EvictionReason = enum { orphan, budget };
 
-pub const Eviction = struct {
+const Eviction = struct {
     key: []const u8,
     reason: EvictionReason,
     /// Refs deleted; a ref a capture moved meanwhile stays.
@@ -1001,7 +1001,7 @@ fn readUsage(arena: Allocator, io: std.Io, path: []const u8, now_ms: i64) Alloca
         return null;
     };
     defer file.close(io);
-    const text = io_mod.readFileToEnd(arena, &file, max_usage_bytes) catch |err| switch (err) {
+    const text = io_mod.readFileToEnd(arena, &file, max_usage_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             capture_store.keepCancel(io, err);
@@ -1530,6 +1530,34 @@ fn fuzzParse(_: void, smith: *std.testing.Smith) anyerror!void {
         }
         try std.testing.expectEqualStrings(again, try formatUsage(arena, reparsed));
     }
+}
+
+test "capture retention reads a usage file of exactly max_usage_bytes, and no more" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var profile = try TestProfile.init(arena);
+    defer profile.deinit();
+    const io = std.testing.io;
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = profile.usage, .data = try testUsageText(arena, max_usage_bytes) });
+    const usage = (try readUsage(arena, io, profile.usage, 2000)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 7), usage.total);
+
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = profile.usage, .data = try testUsageText(arena, max_usage_bytes + 1) });
+    try std.testing.expect((try readUsage(arena, io, profile.usage, 2000)) == null);
+}
+
+/// A `usage` text of `len` bytes with no stores: its total, 7, has leading
+/// zeros that pad it to that size.
+fn testUsageText(arena: Allocator, len: usize) ![]u8 {
+    const head = "v2 ";
+    const tail = "7 1000\n";
+    const text = try arena.alloc(u8, len);
+    @memcpy(text[0..head.len], head);
+    @memset(text[head.len .. len - tail.len], '0');
+    @memcpy(text[len - tail.len ..], tail);
+    return text;
 }
 
 test "capture retention rotates a journal over its limit" {

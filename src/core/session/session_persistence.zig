@@ -67,7 +67,7 @@ const SwitchInputsSession = struct {
 };
 
 /// A save-failure notice in the transcript: its entry and the save's error.
-pub const WrittenSaveFailure = struct {
+const WrittenSaveFailure = struct {
     entry_id: u32,
     failure: anyerror,
 };
@@ -546,7 +546,7 @@ pub fn selectionAfterLoadedPage(
 
 /// What the picker does with the session a launch named (D112) after a
 /// poll. Pure.
-pub const LaunchPickStep = enum {
+const LaunchPickStep = enum {
     /// No listing shows its row yet, or an open the person chose runs.
     wait,
     /// Open the selected row, the session's own, as Enter does: its folder
@@ -559,7 +559,7 @@ pub const LaunchPickStep = enum {
     drop,
 };
 
-pub const LaunchPickFacts = struct {
+const LaunchPickFacts = struct {
     load_state: session_catalog.LoadState,
     /// The picker shows v2's sessions while the listing still reads v1's.
     rest_loading: bool,
@@ -2017,8 +2017,7 @@ pub const PendingCancelledCommand = struct {
     command_artifact_handle: ?[]u8 = null,
 
     pub fn matches(self: PendingCancelledCommand, id: types.ToolLifecycleId) bool {
-        return self.lifecycle_id.turn_id == id.turn_id and
-            std.mem.eql(u8, self.lifecycle_id.call_id, id.call_id);
+        return self.lifecycle_id.eql(id);
     }
 
     pub fn discard(self: *PendingCancelledCommand, alloc: Allocator) void {
@@ -2916,6 +2915,9 @@ pub const Persistence = struct {
     pending_input_restore: PendingInputRestore = .{},
     /// The input box's unsent text, kept in the session's draft file.
     draft: draft_saver.DraftSaver = .{},
+    /// The unsent inputs of `v2`'s log whose prompts the box holds, until
+    /// the draft file names them. Allocated with `draft.alloc`.
+    held_inputs: draft_saver.HeldInputs = .{},
     image_snapshot_temp_dir: ?[]u8 = null,
     resume_handoff_intent: ResumeHandoffIntent = .none,
     pending_live_session_policy: ?BackgroundSessionPolicy = null,
@@ -2946,7 +2948,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 59) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 60) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2998,6 +3000,7 @@ pub const Persistence = struct {
         storage.transcript_archive_read = .{};
         storage.pending_input_restore = .{};
         storage.draft = .{};
+        storage.held_inputs = .{};
         storage.image_snapshot_temp_dir = null;
         storage.resume_handoff_intent = .none;
         storage.pending_live_session_policy = null;
@@ -3133,6 +3136,7 @@ pub const Persistence = struct {
         self.pending_input_restore.deinit();
         // Only the main conversation keeps a draft, and its exit already
         // ended the draft's task (`flushDraftForExit`).
+        self.held_inputs.deinit(self.draft.alloc);
         self.draft.deinit();
         self.transcript_archive_boundaries.deinit(alloc);
         // After the picker's listing and open, which read through it, ended
@@ -4455,9 +4459,6 @@ test "the theme hold ends on every path: an abandoned read at once, a failed fin
     try std.testing.expect(!open.holdsTheme());
 }
 
-// From #6064's deep review: closing an agent handed its open off while the
-// worker still finalized, and the theme hold read only the agents' opens, so a
-// theme change rewrote the theme the finalize read.
 test "a closed agent's finalize that still runs holds the theme from the handed-off tasks until it ends" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
     var home: OpenTestHome = undefined;

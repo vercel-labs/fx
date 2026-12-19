@@ -147,7 +147,7 @@ pub fn step(state: *State, timing: Timing, event: Event) Plan {
 }
 
 /// Why a ping the gateway refused is not sent again.
-pub const ResendSkip = enum {
+const ResendSkip = enum {
     /// The session moved on while the ping was out: it was disarmed or
     /// armed with another request.
     stale,

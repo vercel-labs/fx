@@ -55,6 +55,7 @@
 //! begun after the cancel is recorded as cancelled without running, so a
 //! cancelled turn's end capture is too.
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
@@ -76,10 +77,10 @@ const Allocator = std.mem.Allocator;
 const Session = session_adapter.Session;
 
 /// Whether this build can capture: it needs processes for git and threads
-/// for the indexer, which the libfx kernel and WebAssembly builds do not
-/// use. Hosts leave the start hook unset and skip the end capture when it
-/// is false.
-pub const supported = !build_options.libfx_kernel and !builtin.single_threaded and switch (builtin.target.os.tag) {
+/// for the indexer, which native stable, the libfx kernel, and WebAssembly
+/// builds do not use. Hosts leave the start hook unset and skip the end
+/// capture when it is false.
+pub const supported = experiment_build.included and !build_options.libfx_kernel and !builtin.single_threaded and switch (builtin.target.os.tag) {
     .wasi, .freestanding => false,
     else => true,
 };
@@ -92,7 +93,7 @@ pub const deadline_ms: i64 = 2000;
 
 /// Bounds background maintenance, measuring included. It runs at most every
 /// `capture_retention.measure_interval_ms`, and no turn waits for it.
-pub const maintenance_deadline_ms: i64 = 30_000;
+const maintenance_deadline_ms: i64 = 30_000;
 
 /// How long `finishMaintenance` lets a maintenance running at process end
 /// finish before it cancels it.
@@ -128,6 +129,7 @@ pub fn contextFor(
     alloc: Allocator,
     cancel: ?*const std.atomic.Value(bool),
 ) ?Context {
+    if (comptime !supported) return null;
     const session = sink.captureLog() orelse return null;
     return .{ .session = session, .home = home orelse return null, .path = path, .alloc = alloc, .cancel = cancel };
 }
@@ -145,7 +147,7 @@ pub const Target = struct {
 
 /// Repositories beyond the session's own that one turn captures, so a turn
 /// that wanders through many repositories delays its tools a bounded time.
-pub const max_reached = 8;
+const max_reached = 8;
 
 /// Takes, encodes and saves one capture; `record` outside tests. A `skip`
 /// reason saves the capture as unavailable for that reason without taking it.
@@ -211,6 +213,7 @@ pub const TurnCapture = struct {
     /// and before `start`, so a kill during the start capture keeps the
     /// prompt.
     pub fn begin(self: *TurnCapture, context: Context, fresh: bool) void {
+        if (comptime !supported) return;
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         if (!fresh and self.current != null and !self.ended) {
@@ -237,6 +240,7 @@ pub const TurnCapture = struct {
     /// before `reach` and `end`, and before the next turn. When no task can
     /// start, the capture runs here.
     pub fn start(self: *TurnCapture, context: Context, lock: *std.Io.Mutex) void {
+        if (comptime !supported) return;
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         const turn = self.current orelse {
@@ -277,6 +281,7 @@ pub const TurnCapture = struct {
     /// running. Safe from any thread, and from several at once, such as tool
     /// calls running in parallel: one awaits the task and the others wait.
     pub fn settle(self: *TurnCapture) void {
+        if (comptime !supported) return;
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -303,6 +308,7 @@ pub const TurnCapture = struct {
     /// captured (`isPrivateRoot`). The trace names every skip but the
     /// session's own repository and one already captured.
     pub fn reach(self: *TurnCapture, context: Context, dir: []const u8, tool: []const u8, lock: *std.Io.Mutex) void {
+        if (comptime !supported) return;
         const io = io_mod.getIo();
         // The session's own start capture comes before any other
         // repository's.
@@ -367,6 +373,7 @@ pub const TurnCapture = struct {
     /// commit writes only this turn's captures. A retried commit's second
     /// call returns the same token without a second capture.
     pub fn end(self: *TurnCapture, context: Context, lock: *std.Io.Mutex) ?Session.CaptureTurn {
+        if (comptime !supported) return null;
         const io = io_mod.getIo();
         // The start capture comes before the end.
         self.settle();
@@ -410,6 +417,7 @@ pub const TurnCapture = struct {
     /// turn there may commit after the next has begun, so it uses the token
     /// `end` returned, which rides on its finished prompt (D98).
     pub fn token(self: *TurnCapture) ?Session.CaptureTurn {
+        if (comptime !supported) return null;
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -421,6 +429,7 @@ pub const TurnCapture = struct {
     /// current, such as an ended turn a steering message replaced, changes
     /// nothing here.
     pub fn committed(self: *TurnCapture, used: ?Session.CaptureTurn) void {
+        if (comptime !supported) return;
         const turn = used orelse return;
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -435,6 +444,10 @@ pub const TurnCapture = struct {
     /// Frees what the turn's repositories hold. The owner calls it once no
     /// thread uses the captures.
     pub fn deinit(self: *TurnCapture) void {
+        if (comptime !supported) {
+            self.* = .{};
+            return;
+        }
         self.settle();
         self.forgetLocked();
         self.reached.deinit(std.heap.c_allocator);
@@ -442,6 +455,7 @@ pub const TurnCapture = struct {
     }
 
     fn capture(self: *const TurnCapture, context: Context, turn: Session.CaptureTurn, phase: capture_store.Phase, lock: *std.Io.Mutex, trigger_tool: ?[]const u8, skip: ?capture_policy.Reason) void {
+        if (comptime !supported) return;
         (self.recorder orelse &record)(context, turn, phase, lock, trigger_tool, skip);
     }
 
@@ -588,6 +602,7 @@ pub const ForkCopy = struct {
     /// Starts the copy for a fork just made; null, traced, when it cannot
     /// start. Owned by the caller until `finish`.
     pub fn start(home: []const u8, source_id: []const u8, fork: *Session, copies: []const Session.ChildCopy) ?*ForkCopy {
+        if (comptime !supported) return null;
         freeLeftCopiesDone();
         const task = std.heap.c_allocator.create(ForkCopy) catch |err| {
             debug_trace.logf("workspace", "event=workspace_capture_fork_refs_failed from={s} to={s} err={s}", .{ source_id, fork.id(), @errorName(err) });
@@ -624,12 +639,14 @@ pub const ForkCopy = struct {
 
     /// Whether every copy has run, so `finish` returns at once.
     pub fn done(self: *const ForkCopy) bool {
+        if (comptime !supported) return true;
         return self.finished.load(.acquire);
     }
 
     /// Skips the copies not begun, waits for the one running, and frees
     /// the task.
     pub fn finish(self: *ForkCopy) void {
+        if (comptime !supported) return;
         self.cancel.store(true, .release);
         // A copy that has run returns at once, so on the input loop, where
         // the next fork frees it, this is a finished wait.
@@ -646,6 +663,7 @@ pub const ForkCopy = struct {
     /// being waited for (RULES.md R2.1): the next fork's start frees it once
     /// it has run, and the process's end awaits it (`finishLeftForkCopies`).
     pub fn leave(self: *ForkCopy) void {
+        if (comptime !supported) return;
         self.cancel.store(true, .release);
         if (self.done()) return self.finish();
         const io = io_mod.getIo();
@@ -736,6 +754,7 @@ pub fn leftForkCopiesForTest() usize {
 /// The process's end, off the input loop: awaits each fork copy its owner
 /// left, which ends within its own `deadline_ms`, and frees it.
 pub fn finishLeftForkCopies() void {
+    if (comptime !supported) return;
     const io = io_mod.getIo();
     left_copies.mutex.lockUncancelable(io);
     var left = left_copies.first;

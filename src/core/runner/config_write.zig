@@ -20,7 +20,7 @@ pub const lock_wait_ms: u64 = 60 * 1000;
 
 /// A `.config.json.tmp.*` file this old, or older, is left by a write that did
 /// not finish. The next write deletes it (spec U9).
-pub const stale_temp_age_s: i64 = 60 * 60;
+const stale_temp_age_s: i64 = 60 * 60;
 
 const sandbox_name = "sandbox";
 const config_name = "config.json";
@@ -851,4 +851,43 @@ test "a config of exactly max_bytes is written, and a write that would make it l
     defer arena_state.deinit();
     const after = try tmp.dir.readFileAlloc(testing.io, "fxhome/sandbox/config.json", arena_state.allocator(), .limited(config.max_bytes + 2));
     try testing.expectEqualSlices(u8, compact.items, after);
+}
+
+test "a write whose indented config is exactly max_bytes is written, and one byte more is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The command needs no escape, so each byte of it is one byte of the written config.
+    const confirmed_at = try isoTime(arena, test_now_s);
+    const short = try ruleConfig(arena, 1);
+    const fits = 1 + config.max_bytes - (try configWithRemote(arena, short, testDestination(), confirmed_at)).len;
+    const full = try ruleConfig(arena, fits);
+    try testing.expectEqual(config.max_bytes, (try configWithRemote(arena, full, testDestination(), confirmed_at)).len);
+    try putConfig(tmp.dir, full);
+    const first = writeOnce(alloc, fx_home, try fingerprintOf(alloc, full), testDestination());
+    defer if (first == .invalid) alloc.free(first.invalid);
+    try testing.expect(first == .written);
+    const written = try tmp.dir.readFileAlloc(testing.io, "fxhome/sandbox/config.json", arena, .limited(config.max_bytes + 2));
+    try testing.expectEqual(config.max_bytes, written.len);
+
+    const over = try ruleConfig(arena, fits + 1);
+    try putConfig(tmp.dir, over);
+    const result = writeOnce(alloc, fx_home, try fingerprintOf(alloc, over), testDestination());
+    try testing.expect(result == .invalid);
+    defer alloc.free(result.invalid);
+    try testing.expect(std.mem.endsWith(u8, result.invalid, "/sandbox/config.json: written back, it would be over 256 KiB, the most fx reads; make it smaller by hand first"));
+    try testing.expectEqualSlices(u8, over, try tmp.dir.readFileAlloc(testing.io, "fxhome/sandbox/config.json", arena, .limited(config.max_bytes + 2)));
+}
+
+/// A compact config with one rule whose command is `command_len` letters.
+fn ruleConfig(arena: std.mem.Allocator, command_len: usize) ![]const u8 {
+    const command = try arena.alloc(u8, command_len);
+    @memset(command, 'x');
+    return fmt_rt.allocPrint(arena, "{{\"rules\":[{{\"command\":\"{s}\",\"runner\":\"local\"}}]}}", .{command});
 }

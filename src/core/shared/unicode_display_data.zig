@@ -26,13 +26,13 @@ pub const Range = struct {
     last: u21,
 };
 
-pub const TrieNode = struct {
+const TrieNode = struct {
     edge_start: u32,
     edge_len: u16,
     terminal: bool,
 };
 
-pub const TrieEdge = struct {
+const TrieEdge = struct {
     codepoint: u21,
     child: u32,
 };

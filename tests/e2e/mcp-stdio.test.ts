@@ -20,8 +20,10 @@ import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { LARGE_TOOL, OTHER_TOOL, SMALL_TOOL, runPaths, seen, type PathName, type PathsRun } from "./mcp-rules-paths";
+import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { pngPixelSize, solidPng } from "./fixtures/image-encoding";
 import {
+  buildChannel,
   fakeGatewayFinalText,
   fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
@@ -489,7 +491,7 @@ async function waitForTtyAskExit(
 
 describe("modern MCP stdio compatibility", () => {
   test.skipIf(!tmuxAvailable())(
-    "a toolbox run of an MCP tool streams into that tool's row, with no toolbox row of its own",
+    "a toolbox run of an MCP tool updates its pending row in place without a duplicate",
     async () => {
       // The shell can ask, so it says so in every request's capabilities.
       const root = createRoot("tui-streamed-toolbox-run", MODERN_FIXTURE, {
@@ -498,11 +500,19 @@ describe("modern MCP stdio compatibility", () => {
       const stderrPath = join(root.root, "stderr.log");
       const encoder = new TextEncoder();
       let timer: ReturnType<typeof setInterval> | undefined;
+      let sendTarget: (() => void) | undefined;
       let sendRest: (() => void) | undefined;
+      const second = createHeldSseStream();
+      second.sendRaw(sseData({
+        type: "tool-call",
+        toolCallId: "call_2",
+        toolName: "toolbox",
+        input: { run: TOOL_NAME, arguments: { text: "second" } },
+      }));
       const activeGateway = startFakeGateway([
         fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
         fakeGatewayToolCall("call_1", "toolbox", { run: TOOL_NAME, arguments: { text: "first" } }),
-        fakeGatewayToolCall("call_2", "toolbox", { run: TOOL_NAME, arguments: { text: "second" } }),
+        second.response,
         () =>
           new Response(
             new ReadableStream<Uint8Array>({
@@ -510,8 +520,10 @@ describe("modern MCP stdio compatibility", () => {
                 const send = (event: object) =>
                   controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
                 send({ type: "tool-input-start", id: "call_3", toolName: "toolbox" });
-                send({ type: "tool-input-delta", id: "call_3", delta: `{"run":"${TOOL_NAME}",` });
                 timer = setInterval(() => controller.enqueue(encoder.encode(": hold-toolbox-arguments\n\n")), 50);
+                sendTarget = () => {
+                  send({ type: "tool-input-delta", id: "call_3", delta: `{"run":"${TOOL_NAME}",` });
+                };
                 sendRest = () => {
                   clearInterval(timer);
                   send({ type: "tool-input-delta", id: "call_3", delta: '"arguments":{"text":"third"}}' });
@@ -549,25 +561,65 @@ describe("modern MCP stdio compatibility", () => {
 
       await tui.waitForComposer(15_000);
       await tui.sendText("Call the MCP fixture three times.");
-      // The tool's own row; the open before it names the tool too.
+      try {
+        await tui.waitForText(`└ Preparing to use ${TOOL_ROW} · 1 completed`, 20_000);
+        second.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
+      } finally {
+        second.close();
+      }
+      // The tool's own rows; the load before them names the tool definition.
       const toolRows = (pane: string) => pane.split("\n").filter((line) => /^[●├└] /.test(line) && line.includes(TOOL_ROW));
-      // The held call's arguments name its tool and nothing more: it waits
-      // in that tool's row, which says it runs, and shows no row of its own.
-      await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Using ${TOOL_ROW} ×3`), 20_000);
+      // Before any arguments arrive, the third request has no row and nothing
+      // counts it: the tool's row keeps its two completed calls, and nothing
+      // claims execution.
+      await tui.waitForPane(() => sendTarget !== undefined, 20_000);
+      const beforeTarget = await tui.waitForSteadyPane((pane) => /^└ /m.test(pane), 20_000);
+      expect(toolRows(beforeTarget)).toEqual([`└ Used ${TOOL_ROW} ×2`]);
+      expect(beforeTarget).not.toContain("Preparing");
+      expect(beforeTarget).not.toContain("preparing");
+      expect(beforeTarget.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
+
+      // Once arguments name the MCP tool, the tool's row updates in place to
+      // count the pending call, without a separate toolbox row or claiming
+      // execution before finish.
+      sendTarget?.();
+      await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Preparing to use ${TOOL_ROW}`), 20_000);
       for (let sample = 0; sample < 6; sample += 1) {
         const pane = await tui.capturePane();
-        // The only row that says it uses something is the tool's own.
-        expect(pane.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([`└ Using ${TOOL_ROW} ×3`]);
-        expect(toolRows(pane)).toHaveLength(1);
+        expect(pane).toContain("· preparing 1 call");
+        expect(pane.split("\n").filter((line) => /^[●├└] Preparing\b/.test(line))).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
+        expect(pane.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
+        expect(toolRows(pane)).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
+        expect(pane).not.toContain(`MCP ${TOOL_NAME}`);
         await Bun.sleep(100);
       }
 
       sendRest?.();
       const done = await tui.waitForText("MCP_STREAMED_RUN_DONE", 20_000);
-      expect(toolRows(done)).toEqual([expect.stringContaining(`Used ${TOOL_ROW} ×3`)]);
+      expect(toolRows(done)).toEqual([`└ Used ${TOOL_ROW} ×3`]);
       expect(done).not.toContain(`MCP ${TOOL_NAME}`);
+      expect(done).not.toContain("Pending");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+
+      const resumedStderr = join(root.root, "resumed-stderr.log");
+      tui = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        isolated: true,
+        cwd: root.workspace,
+        width: 140,
+        height: 40,
+        stderrPath: resumedStderr,
+        env: fixtureEnv(root, activeGateway),
+      });
+      await tui.waitForComposer(15_000);
+      const resumed = await tui.waitForText("MCP_STREAMED_RUN_DONE", 20_000);
+      expect(toolRows(resumed)).toEqual([`└ Used ${TOOL_ROW} ×3`]);
+      expect(resumed).not.toContain("Pending");
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
       await tui.kill();
       tui = null;
       await expectFixtureProcessesExited(readWire(root.wireLogPath));
@@ -2027,7 +2079,7 @@ describe("modern MCP stdio compatibility", () => {
   ];
   for (const imageCase of inlineImageCases) {
     test.skipIf(process.platform === "win32")(
-      `a terminal ${imageCase.name}`,
+      `${imageCase.experiment ? "[dev-experiment:inline_tool_images] " : ""}a terminal ${imageCase.name}`,
       async () => {
         const png = solidPng(300, 200);
         const { root, pty, tempDir, imageFolders } = await runImageTurn({ label: "inline-image", experiment: imageCase.experiment, terminal: imageCase.terminal, png });
@@ -2102,7 +2154,7 @@ describe("modern MCP stdio compatibility", () => {
   ];
   for (const closeCase of imageCloseCases) {
     test.skipIf(process.platform === "win32")(
-      `tool images leave no file behind when ${closeCase.name}`,
+      `[dev-experiment:inline_tool_images] tool images leave no file behind when ${closeCase.name}`,
       async () => {
         const { pty, imageFolders } = await runImageTurn({ label: "inline-image-close", experiment: true, terminal: GHOSTTY, png: solidPng(300, 200) });
         try {
@@ -2119,7 +2171,7 @@ describe("modern MCP stdio compatibility", () => {
   }
 
   test.skipIf(process.platform === "win32")(
-    "tool images that a killed fx left behind go when the next fx makes its own folder, and a running fx's stay",
+    "[dev-experiment:inline_tool_images] tool images that a killed fx left behind go when the next fx makes its own folder, and a running fx's stay",
     async () => {
       const shared = realpathSync(mkdtempSync(join("/tmp", "fx-images-shared-")));
       cleanupRoots.push(shared);
@@ -3787,7 +3839,6 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     },
     60_000,
   );
-
 
   test.skipIf(!tmuxAvailable())(
     "the TUI and the trace name the rejected arguments when an MCP server refuses a call's parameters",
@@ -6729,7 +6780,7 @@ describe("fx mcp call", () => {
   const callTo = (outFile: string, text = "hello") =>
     `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"${text}"}' > ${outFile} 2> err.txt; echo "exit=$?"; cat err.txt; echo "out=$(wc -c < ${outFile} | tr -d ' ')"`;
 
-  test("with experimental.child_cooperation on, fx session info lists a session's MCP tools among its operations, names no chat for --no-save, and fx mcp call still works", async () => {
+  test("[dev-experiment:child_cooperation] with experimental.child_cooperation on, fx session info lists a session's MCP tools among its operations, names no chat for --no-save, and fx mcp call still works", async () => {
     const root = bridgeRoot("bridge-session-info", { experimental: { child_cooperation: true } });
     const seen = await runBridgeCommand(root, `"${FX_BIN}" session info --json > info.json; echo "info=$?"; ${callTo("out.txt")}`);
     expect(seen).toContain("info=0");
@@ -6741,7 +6792,7 @@ describe("fx mcp call", () => {
     expect(info.agent).toBeNull();
   }, 120_000);
 
-  test("with experimental.child_cooperation on, a command that speaks the protocol itself hears hello's answer, and another version or a forged token is refused", async () => {
+  test("[dev-experiment:child_cooperation] with experimental.child_cooperation on, a command that speaks the protocol itself hears hello's answer, and another version or a forged token is refused", async () => {
     const root = bridgeRoot("bridge-session-hello", { experimental: { child_cooperation: true } });
     // Each request on its own connection, as the wire has it; each reply printed as one JSON string.
     const speaker = [
@@ -7494,7 +7545,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       const socketPath = await waitForFileValue(join(root.workspace, "socket.txt"), 20_000);
       const token = await waitForFileValue(join(root.workspace, "token.txt"), 5_000);
       // The shell creates each pid file before it writes the pid: wait for
-      // the whole line (FXC-4311).
+      // the whole line.
       pids.push(await pidWrittenTo(join(root.workspace, "command.pid"), { timeoutMs: 5_000 }));
       const childPid = await pidWrittenTo(join(root.workspace, "child.pid"), { timeoutMs: 5_000 });
       pids.push(childPid);
@@ -7836,35 +7887,68 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     }
   }, 60_000);
 
-  test("a command gets only its own fx mcp call access, never the access an outer fx's command gave this fx", async () => {
+  test("a command gets only its own fx mcp call access, never the access an outer fx's command gave this fx, and FX_SOCKET and FX_TOKEN are fx's only with experimental.child_cooperation on or when they hold an outer fx's access", async () => {
     // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
-    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
-    const show = `printf 'socket=%s token=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN"`;
+    const outer = { FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "ab".repeat(32), FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    // With the experiment off, FX_SOCKET and FX_TOKEN are a person's own, for another tool.
+    const own = { ...outer, FX_SOCKET: "/tmp/own-tool/s", FX_TOKEN: "own-token" };
+    const show = `printf 'socket=%s token=%s new=%s|%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "\${FX_SOCKET-unset}" "\${FX_TOKEN-unset}"`;
     const calls = [{ action: "run", command: show }, { action: "run", tty: true, command: show }];
 
-    // With MCP tools, the bridge registers each command and gives it its own access.
+    // With MCP tools and the experiment off, the bridge registers each
+    // command and gives it its own access under the older names; a person's
+    // own FX_SOCKET and FX_TOKEN pass through, and fx mcp call reads past them.
     const withTools = bridgeRoot("bridge-outer-access");
-    for (const seen of await runShellCalls(withTools, calls, outer)) {
-      expect(seen).toMatch(/socket=\S*fx-mcp-[0-9a-f]+\/s token=[0-9a-f]{64} end/);
+    for (const seen of await runShellCalls(withTools, calls, own)) {
+      expect(seen).toMatch(/socket=\S*fx-mcp-[0-9a-f]+\/s token=[0-9a-f]{64} new=\/tmp\/own-tool\/s\|own-token end/);
       expect(seen).not.toContain(outer.FX_MCP_CALL_SOCKET);
       expect(seen).not.toContain(outer.FX_MCP_CALL_TOKEN);
+    }
+    const [call] = await runShellCalls(withTools, [{ action: "run", command: callTo("own-socket.txt") }], own);
+    expect(call).toContain("exit=0");
+    // An outer fx with the experiment on gave its command the same access
+    // under both pairs: the new names that hold the older names' values are
+    // that fx's, and go with the older names, though this fx gives the
+    // command its own access under the older names.
+    for (const seen of await runShellCalls(withTools, calls, outer)) {
+      expect(seen).toMatch(/socket=\S*fx-mcp-[0-9a-f]+\/s token=[0-9a-f]{64} new=unset\|unset end/);
+      expect(seen).not.toContain(outer.FX_SOCKET);
+      expect(seen).not.toContain(outer.FX_TOKEN);
+    }
+
+    // Only dev honors the opt-in. There the same access also goes under FX_SOCKET and
+    // FX_TOKEN, and an outer fx's values under them never pass through.
+    const told = bridgeRoot("bridge-outer-access-told", { experimental: { child_cooperation: true } });
+    for (const seen of await runShellCalls(told, calls, outer)) {
+      const match = seen.match(/socket=(\S*fx-mcp-[0-9a-f]+\/s) token=([0-9a-f]{64}) new=([^|]*)\|(\S*) end/);
+      expect(match).not.toBeNull();
+      expect({ socket: match![3], token: match![4] }).toEqual(
+        buildChannel === "dev" ? { socket: match![1], token: match![2] } : { socket: "unset", token: "unset" },
+      );
+      expect(seen).not.toContain(outer.FX_SOCKET);
+      expect(seen).not.toContain(outer.FX_TOKEN);
     }
 
     // Without MCP tools, the bridge registers no command, so a command gets no access at all.
     const withoutTools = bridgeRoot("bridge-outer-no-tools");
     rmSync(join(withoutTools.home, ".fx", "mcp.json"));
-    for (const seen of await runShellCalls(withoutTools, calls, outer)) {
-      expect(seen).toContain("socket= token= end");
+    for (const seen of await runShellCalls(withoutTools, calls, own)) {
+      expect(seen).toContain("socket= token= new=/tmp/own-tool/s|own-token end");
     }
-  }, 120_000);
+    for (const seen of await runShellCalls(withoutTools, calls, outer)) {
+      expect(seen).toContain("socket= token= new=unset|unset end");
+    }
+  }, 240_000);
 
   test.skipIf(!existsSync("/bin/bash"))("a shell's startup files never get the fx mcp call access an outer fx's command gave this fx", async () => {
     // An outer fx's command started this fx. The user's startup files run in the shell fx reads them with, for a
-    // `profile: user` command, and in a terminal's shell before fx's own setup, so each records what it sees.
-    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    // `profile: user` command, and in a terminal's shell before fx's own setup, so each records what it sees. The
+    // outer fx had experimental.child_cooperation on, so its command has the same access under both pairs; this fx
+    // has it off.
+    const outer = { FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "ab".repeat(32), FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
     const root = bridgeRoot("bridge-outer-startup-files");
     const seenPath = join(root.workspace, "startup-seen.txt");
-    const record = `printf 'startup socket=%s token=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" >> '${seenPath}'\n`;
+    const record = `printf 'startup socket=%s token=%s new=%s|%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "$FX_SOCKET" "$FX_TOKEN" >> '${seenPath}'\n`;
     for (const file of [".bash_profile", ".bashrc"]) writeFileSync(join(root.home, file), record);
     const results = await runShellCalls(root, [
       { action: "run", command: "echo CAPTURED_RAN" },

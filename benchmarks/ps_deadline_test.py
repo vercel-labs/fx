@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The process tools that the benchmark and test scripts run, `ps`, `lsof`
 and `pgrep`, have a deadline (RULES.md R2.3), so one that hangs cannot hang a
-benchmark or a test (the deep reviews of #5025, #5038, #5039 and #5042). A
+benchmark or a test. A
 sync call that hangs also stops Bun's own test timeout.
 
 This is a text scan of the .ts, .mjs and .js files under benchmarks/ and
@@ -21,7 +21,7 @@ A call that is only in a comment is no call. It does not see a command in a vari
 variable. A file that names none of the calls is not masked, the masking
 pass jumps from one quote, comment or `/` to the next, and the call patterns
 are tried only where a call name ends in `Sync(`, so the scan of the whole
-tree stays under about a second (the #5132 gate: 6 to 9 s before)."""
+tree stays under about a second."""
 
 import bisect
 import pathlib
@@ -711,8 +711,8 @@ class PsDeadlineTests(unittest.TestCase):
         self.assertEqual([], ps_calls_without_a_deadline('execFileSync("pgrep", ["-P", "1"], {\n  encoding: "utf8",\n  timeout: MS,\n});\n'))
 
     def test_the_scan_reads_every_call_form_and_no_false_deadline(self) -> None:
-        # The deep review of #5038: single quotes, execSync, spawnSync,
-        # Bun.spawnSync, a timeout of 0, and a timeout in a comment.
+        # Single quotes, execSync, spawnSync, Bun.spawnSync, a timeout of 0,
+        # and a timeout in a comment.
         found = [
             "execFileSync('ps', ['-M'], { encoding: 'utf8' });",
             'execSync("ps -p 1", { encoding: "utf8" });',
@@ -725,13 +725,12 @@ class PsDeadlineTests(unittest.TestCase):
             'execFileSync("ps", ["-p", pid], { encoding: "utf8", timeout: 0_000 });',
             'execFileSync("ps", ["-p", pid], { encoding: "utf8" }); // timeout: none',
             'execFileSync("ps", ["-p", pid], {\n  encoding: "utf8", // timeout: later\n});',
-            # The deep review of #5039: a comment line of its own, also at
-            # the start of the line, and a timeout only inside a string.
+            # A comment line of its own, also at the start of the line, and a
+            # timeout only inside a string.
             'execFileSync("ps", ["-p", pid], {\n  encoding: "utf8",\n// timeout: 10_000\n});',
             'execFileSync("ps", ["-p", pid], {\n  // timeout: 10_000 (later)\n  encoding: "utf8",\n});',
             'execFileSync("ps", ["-o", "timeout: 5", "-p", pid], { encoding: "utf8" });',
-            # The deep review of #5042, FOLLOW-UP 4: a timeout in a block
-            # comment, and zero in any form.
+            # A timeout in a block comment, and zero in any form.
             'execFileSync("ps", ["-p", "1"], { /* timeout: 10_000 */ encoding: "utf8" });',
             'execFileSync("ps", ["-p", "1"], {\n  /*\n   * timeout: 10_000\n   */\n  encoding: "utf8",\n});',
             'execFileSync("ps", ["-p", "1"], { timeout: 0_0_0 });',
@@ -742,7 +741,7 @@ class PsDeadlineTests(unittest.TestCase):
             'execFileSync("ps", ["-p", "1"], { timeout: 0.0 });',
             'execFileSync("ps", ["-p", "1"], { timeout: 0e3 });',
             'execFileSync("ps", ["-p", "1"], { timeout: 0_000 // comment\n});',
-            # FOLLOW-UP 1: a process tool in a shell's command string.
+            # A process tool in a shell's command string.
             'spawnSync("sh", ["-c", `lsof -ti tcp:${port} | xargs kill 2>/dev/null`], { stdio: "ignore" });',
             'execFileSync("bash", ["-c", "ps -p 1"], { encoding: "utf8" });',
             "spawnSync('/bin/zsh', ['-c', 'kill $(pgrep -f marker)']);",
@@ -761,15 +760,13 @@ class PsDeadlineTests(unittest.TestCase):
             'Bun.spawnSync(["git", "status"]);',
             'spawnSync("/usr/bin/pgrep", ["-f", marker], { timeout: 10_000 });',
             'spawnSync("/usr/bin/pstree", ["-p", "1"]);',
-            # The deep review of #5039: a parenthesis inside a string, of
-            # each kind of quote, does not end the call early.
+            # A parenthesis inside a string, of each kind of quote, does not end the call early.
             'execFileSync("pgrep", ["-f", "a)"], { timeout: 1000 });',
             "execFileSync('pgrep', ['-f', 'a)'], { timeout: 1000 });",
             'execFileSync("pgrep", ["-f", `${name})`], { timeout: 1000 });',
             'execFileSync("pgrep", ["-f", "a\\")"], { timeout: 1000 });',
             'execFileSync("pgrep", ["-f", "http://x)"], { timeout: 1000 });',
-            # The deep review of #5042, FOLLOW-UP 4: a call that is only in
-            # a comment, numbers that are not zero, a regex literal with a
+            # A call that is only in a comment, numbers that are not zero, a regex literal with a
             # quote, and a template inside a template.
             '// execFileSync("ps", ["-p", "1"], { encoding: "utf8" });',
             '  // const out = execFileSync("lsof", ["-p", "1"]);',
@@ -782,13 +779,13 @@ class PsDeadlineTests(unittest.TestCase):
             'execFileSync("ps", ["-p", "1"], { timeout: 0 + LIMIT });',
             'execFileSync("ps", ["-p", s.replace(/"/g, "")], { timeout: 10_000 });',
             'execFileSync("pgrep", ["-f", `${`a)`})`], { timeout: 1000 });',
-            # FOLLOW-UP 1: shell commands with a deadline, or with no tool.
+            # Shell commands with a deadline, or with no tool.
             'spawnSync("sh", ["-c", `lsof -ti tcp:${port} | xargs kill`], { stdio: "ignore", timeout: 10_000 });',
             'execFileSync("bash", ["-c", "git status"], { encoding: "utf8" });',
             'spawnSync("sh", ["-c", "curl -s https://example.com/psql"]);',
             'execSync("git log -1", { encoding: "utf8" });',
-            # The #5163 gate: a value that goes on to the next line, and
-            # void in a choice, give a deadline.
+            # A value that goes on to the next line, and void in a choice,
+            # give a deadline.
             'execFileSync("ps", ["-p", "1"], {\n  timeout: null\n    ?? 500,\n});',
             'execFileSync("ps", ["-p", "1"], {\n  timeout: (0)\n    || 500,\n});',
             'execFileSync("ps", ["-p", "1"], {\n  timeout: +\n    LIMIT,\n});',
@@ -802,12 +799,11 @@ class PsDeadlineTests(unittest.TestCase):
                 self.assertEqual([], ps_calls_without_a_deadline(text + "\n"))
 
     def test_the_scan_refuses_every_value_that_gives_no_deadline(self) -> None:
-        # The #5132 gate: -0, +0, undefined and null passed as a deadline, and
-        # Node then runs the call with none.
+        # -0, +0, undefined and null are no deadline: Node runs the call with
+        # none.
         for value in ("-0", "+0", "- 0", "+ 0", "(0)", "-(0)", "( - 0 )", "((0))", "-0x0", "+0.0", "-0_000",
                       "undefined", "null", "(null)", "void 0", "void(0)", "void LIMIT", "void (a || b)", "void\n  0",
-                      # The deep review of #5163: Bun.spawnSync runs these with no
-                      # deadline, and Node refuses each of them.
+                      # Bun.spawnSync runs these with no deadline, and Node refuses each of them.
                       "NaN", "-NaN", "+NaN", "(NaN)", "Infinity", "+Infinity", "(Infinity)", "-Infinity", "-(Infinity)",
                       "Number.NaN", "Number.POSITIVE_INFINITY", "-Number.NEGATIVE_INFINITY", "0e0_0", "-0E0_0", "0.0e1_0"):
             with self.subTest(value=value, form="one line"):
@@ -822,8 +818,8 @@ class PsDeadlineTests(unittest.TestCase):
                 self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
 
     def test_optional_chaining_after_void_is_no_choice(self) -> None:
-        # The deep review of #5181, BLOCKING 3: the `?` of `?.` was read as a
-        # choice, so `void opts?.timeout` passed as a deadline. Node and Bun
+        # The `?` of `?.` is no choice, so `void opts?.timeout` is no
+        # deadline. Node and Bun
         # run each of the first four with none, and each of the last three
         # with a deadline of 500 ms.
         for value in ("void opts?.timeout", "void fn?.()", "void opts?.a?.b", "void (opts?.timeout ?? 500)"):
@@ -834,10 +830,9 @@ class PsDeadlineTests(unittest.TestCase):
                 self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
 
     def test_a_regex_in_a_shell_template_does_not_end_it(self) -> None:
-        # The deep review of #5181, BLOCKING 4: the shell check read the
-        # template with a second reader that knew no regex literals, so the
-        # `}` of /}/ ended the `${`, and the backtick after it the template.
-        # It now reads where masks() says each string ends.
+        # The shell check reads where masks() says each string ends, so the
+        # `}` of /}/ does not end the `${`, and the backtick after it does not
+        # end the template.
         for text in (
             'spawnSync("sh", ["-c", `echo ${x.replace(/}/g, `a`)} | lsof -ti tcp:80`]);',
             'spawnSync("sh", ["-c", `echo ${x.match(/`/)} | ps -p 1`]);',
@@ -851,9 +846,9 @@ class PsDeadlineTests(unittest.TestCase):
         self.assertEqual(1, len(ps_calls_without_a_deadline('execSync(`ps -p ${pid.replace(/`/g, "")}`);\n')))
 
     def test_a_value_that_is_no_number_never_ends_the_scan(self) -> None:
-        # The deep review of #5163: NUMBER took a radix prefix with only
-        # underscores, so int("0x", 0) raised ValueError and ended the scan.
-        # Such a text is no number literal; it counts as an expression.
+        # A radix prefix with only underscores is no number literal, so
+        # int("0x", 0) never raises ValueError and ends the scan; such a text
+        # counts as an expression.
         for value in ("0x_", "-0x_", "0b_", "0o_", "(0b_)", "0X__", "0x_n", "+(0o_)", "0e_", "0b1__0"):
             with self.subTest(value=value):
                 self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
@@ -868,9 +863,9 @@ class PsDeadlineTests(unittest.TestCase):
                 gives_no_deadline(value)
 
     def test_file_text_never_ends_the_scan(self) -> None:
-        # The #5309 gate: a string that the file ends in, after a final
-        # backslash, made the old string_end step past the end, and shell_command
-        # raised IndexError.
+        # A string that the file ends in, after a final backslash, must not
+        # make string_end step past the end, or shell_command raises
+        # IndexError.
         for text in ('spawnSync("sh","-c","\\', 'execSync(`\\', 'spawnSync("sh", ["-c", `${"\\', "execSync('\\", 'spawnSync("sh","-c",`a ${`b\\'):
             with self.subTest(text=text):
                 ps_calls_without_a_deadline(text)
@@ -885,8 +880,6 @@ class PsDeadlineTests(unittest.TestCase):
                 ps_calls_without_a_deadline(text)
 
     def test_every_helper_in_the_scan_has_a_caller(self) -> None:
-        # The deep review of #5163: masked() was left with no caller after
-        # the scan began to call masks() itself.
         import ast
 
         tree = ast.parse(pathlib.Path(__file__).read_text(encoding="utf-8"))
@@ -895,9 +888,9 @@ class PsDeadlineTests(unittest.TestCase):
         self.assertEqual(set(), helpers - called)
 
     def test_and_after_void_is_no_choice(self) -> None:
-        # The deep review of #5319, FOLLOW-UP 1: `void` binds tighter than
-        # `&&`, so `void 0 && 500` is undefined, and Node and Bun run the
-        # call with no deadline; it passed as a choice. With `||` or `??`
+        # `void` binds tighter than `&&`, so `void 0 && 500` is undefined,
+        # and Node and Bun run the call with no deadline; it is no choice.
+        # With `||` or `??`
         # after it, the value can be a deadline (1000 and 500 ms in both).
         for value in ("void 0 && 500", "void opts?.x && 500", "void arr?.[0]", "void a && b && 500"):
             with self.subTest(value=value):
@@ -907,10 +900,9 @@ class PsDeadlineTests(unittest.TestCase):
                 self.assertEqual([], ps_calls_without_a_deadline(f'execFileSync("ps", ["-p", "1"], {{ timeout: {value} }});\n'))
 
     def test_deep_nesting_reads_in_one_pass(self) -> None:
-        # The deep review of #5319, FOLLOW-UP 4: each template nested in a
-        # `${ }` took three Python calls, so about 800 levels raised
-        # RecursionError, and a string holding many shell calls was read once
-        # for each of them, in time that grew with the square of their count.
+        # Templates nested in `${ }` read without recursion, so about 800
+        # levels raise no RecursionError, and a string holding many shell
+        # calls is read once, not once for each of them.
         import time
 
         for name, text in (
@@ -930,11 +922,10 @@ class PsDeadlineTests(unittest.TestCase):
         self.assertEqual(3_001, len(ends))
 
     def test_nested_closed_calls_and_comments_in_strings_read_in_linear_time(self) -> None:
-        # The deep review of #5382, FOLLOW-UP 1: deeply nested closed calls
-        # each have their own end, and each text was searched again (4,000
-        # took 4.1 s); and an unclosed comment in a template inside a string
-        # ran to the end of the file, and each shell call there read it again
-        # and built its masks (2,000 took 3.8 s).
+        # Deeply nested closed calls each have their own end, and no text is
+        # searched again; an unclosed comment in a template inside a string
+        # runs to the end of the file, and no shell call there reads it again
+        # or builds its masks again.
         import time
 
         n = 20_000
@@ -951,11 +942,10 @@ class PsDeadlineTests(unittest.TestCase):
         self.assertEqual(200, len(ps_calls_without_a_deadline("execSync(`${" * 200 + "`ps -p 1`" + "}`)" * 200)))
 
     def test_unclosed_strings_and_regex_classes_in_strings_read_in_linear_time(self) -> None:
-        # The deep review of #5411, FOLLOW-UP 1: in a string, the fake
-        # template of each shell call held a quote or a regex class that is
-        # not closed; each ran to the end of the line, and each call read it
-        # again (4,000 took 3.3 s and 3.8 s). Each read that the shell check
-        # starts now steps over what an earlier one read.
+        # In a string, the fake template of each shell call holds a quote or
+        # a regex class that is not closed, and each runs to the end of the
+        # line. Each read that the shell check starts steps over what an
+        # earlier one read.
         import time
 
         n = 20_000
@@ -1012,8 +1002,8 @@ class PsDeadlineTests(unittest.TestCase):
                     self.assertEqual(found, SHELL_TOOL.search(command) is not None)
 
     def test_deep_parentheses_take_one_pass(self) -> None:
-        # The #5163 gate: each `(` taken off read the whole value again, so
-        # thousands of them took a time that grew with the square of the
+        # Taking off each `(` must not read the whole value again, or
+        # thousands of them take a time that grows with the square of the
         # depth.
         import time
 
@@ -1024,9 +1014,8 @@ class PsDeadlineTests(unittest.TestCase):
         self.assertLess(time.perf_counter() - started, 0.1)
 
     def test_a_shell_template_with_a_nested_template_is_read_whole(self) -> None:
-        # The deep review of #5132: shell_command ended the `sh -c` template
-        # at the backtick of a template inside `${...}`, so the lsof after it
-        # was not seen.
+        # shell_command does not end the `sh -c` template at the backtick of a
+        # template inside `${...}`, so the lsof after it is seen.
         for text in (
             'spawnSync("sh", ["-c", `echo ${`hi`} | lsof -ti tcp:80`]);',
             'spawnSync("sh", ["-c", `echo ${a ? `x` : "y"} | ps -p 1`]);',

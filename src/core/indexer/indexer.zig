@@ -55,7 +55,7 @@ pub const loadSnapshot = snapshot_mod.load;
 /// Saves trees atomically to the absolute path; an all-empty save deletes it.
 pub const saveSnapshot = snapshot_mod.save;
 
-pub const RepoFilters = struct {
+const RepoFilters = struct {
     /// Absolute git directory of the repository containing the root, found
     /// the way git discovers one, or null outside a repository.
     git_dir: ?[]const u8,
@@ -112,7 +112,7 @@ pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error
     return result;
 }
 
-pub const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable };
+const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable };
 
 /// Finds the repository containing the absolute `workspace_root` and every
 /// filter driver its own config defines: `config`, `config.worktree` and the

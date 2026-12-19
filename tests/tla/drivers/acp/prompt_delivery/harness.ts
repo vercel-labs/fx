@@ -32,7 +32,7 @@ export class Acp {
     (async () => {
       const decoder = new TextDecoder();
       for await (const chunk of proc.stdout as ReadableStream<Uint8Array>) {
-        this.buffer += decoder.decode(chunk);
+        this.buffer += decoder.decode(chunk, { stream: true });
         const parts = this.buffer.split("\n");
         this.buffer = parts.pop() ?? "";
         for (const line of parts) if (line.trim()) this.receive(JSON.parse(line));
@@ -40,7 +40,7 @@ export class Acp {
     })();
     (async () => {
       const decoder = new TextDecoder();
-      for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) this.stderr += decoder.decode(chunk);
+      for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) this.stderr += decoder.decode(chunk, { stream: true });
     })();
   }
 
@@ -229,7 +229,11 @@ export class Fixture {
       (entry) => this.acpLog.push(entry),
     );
     const initialized = await acp.request("initialize", init);
-    if (initialized.error) throw new Error(`initialize failed: ${JSON.stringify(initialized.error)}`);
+    if (initialized.error) {
+      // Nothing holds this child yet, so close it here; dispose cannot reach it.
+      await acp.close();
+      throw new Error(`initialize failed: ${JSON.stringify(initialized.error)}`);
+    }
     return acp;
   }
 

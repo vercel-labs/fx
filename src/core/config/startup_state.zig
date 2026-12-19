@@ -9,6 +9,7 @@ const io_mod = @import("../shared/io.zig");
 const provider_order = @import("../shared/provider_order.zig");
 const agent_steps = @import("agent_steps.zig");
 const env_settings = @import("env_settings.zig");
+const experiment_build = @import("experiment_build.zig");
 const config_runtime = @import("config_runtime.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -357,7 +358,7 @@ pub const StartupState = struct {
 };
 
 /// Where `fx status` found the selected model.
-pub const ModelOrigin = enum {
+const ModelOrigin = enum {
     env,
     settings,
     default,
@@ -448,7 +449,7 @@ pub fn loadStartupStateWithAuthMode(
 /// settings and binds configured provider names like the launch flag does.
 /// `model_override` is the run's `--model`. It stands in for a provider without
 /// a saved model; callers still apply it over the selected or resumed model.
-pub fn loadStartupStateForRun(
+fn loadStartupStateForRun(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     secret_store: host.SecretStore,
@@ -666,7 +667,7 @@ pub fn loadStartupStatusWithAuthMode(
         .agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps),
         .update_channel = settings.update_channel orelse .stable,
         .config_diagnostics = detailed.diagnostics,
-        .experimental_hooks = settings.experimental_hooks orelse false,
+        .experimental_hooks = if (comptime experiment_build.included) (settings.experimental_hooks orelse false) else false,
     };
     auth_status.owned_team = null;
     detailed.diagnostics = &.{};
@@ -806,6 +807,9 @@ fn loadStartupStateWithKeychainRead(
     const default_provider: config_runtime.DefaultProvider = if (provider_override != null) .chosen_by_caller else .resolve;
     var detailed = try config_runtime.loadMergedSettingsDetailedFor(alloc, profile_home orelse io_mod.homeDir(), state.workspace_root, default_provider);
     defer detailed.deinit(alloc);
+    if (comptime !experiment_build.included) {
+        if (detailed.unsupported_isolation.any()) return error.UnsupportedIsolationSetting;
+    }
     // The gateway endpoint setting is read with the other settings, so no
     // later reader of it, such as the footer's credential label, reads disk.
     _ = gateway_endpoint.current();
@@ -870,7 +874,9 @@ fn loadStartupStateWithKeychainRead(
     try skill_runtime.setConfiguredSymlinkAuthorities(settings.skill_symlink_authorities orelse &.{});
     // The agent's commands start from every surface, so the allowed names are
     // installed process-wide in the same way.
-    try env_secrets.setAllowed(settings.env_allow orelse &.{});
+    if (comptime experiment_build.included) {
+        try env_secrets.setAllowed(settings.env_allow orelse &.{});
+    }
 
     // A launch --provider override must bind configured provider names against
     // the registry just like the settings and FX_PROVIDER paths do.
@@ -1026,16 +1032,26 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     const sound_on_override: ?bool = if (sound_override) |level| level != .off else null;
     const max_override: ?bool = if (sound_override) |level| level == .max else null;
     state.notification_turn_end = sound_on_override orelse settings.notification_turn_end orelse notification_sound.default_enabled;
-    state.workspace_capture = settings.experimental_workspace_capture orelse false;
-    state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
-    state.monitor = settings.experimental_monitor orelse false;
-    state.intercom = settings.experimental_intercom orelse false;
-    state.respond_style_short = settings.experimental_respond_style_short orelse false;
-    state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
-    state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
+    if (comptime experiment_build.included) {
+        state.workspace_capture = settings.experimental_workspace_capture orelse false;
+        state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
+        state.monitor = settings.experimental_monitor orelse false;
+        state.intercom = settings.experimental_intercom orelse false;
+        state.respond_style_short = settings.experimental_respond_style_short orelse false;
+        state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
+        state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
+    } else {
+        state.workspace_capture = false;
+        state.sandbox_execution = false;
+        state.monitor = false;
+        state.intercom = false;
+        state.respond_style_short = false;
+        state.sandbox_team = &.{};
+        state.sandbox_project = &.{};
+    }
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;
     state.notification_max = max_override orelse settings.notification_max orelse false;
-    state.experimental_hooks = settings.experimental_hooks orelse false;
+    state.experimental_hooks = if (comptime experiment_build.included) (settings.experimental_hooks orelse false) else false;
 }
 
 const StartupFastMode = struct {
@@ -1937,9 +1953,10 @@ test "a run that reads its credential beside its start leaves a Keychain fx logi
     var home: @import("../auth/stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json) };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
     defer keychain.deinit();
     keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, oauth_session.test_keychain_login_json);
     defer oauth_session.FakeOAuthKeychain.uninstall();
 
     var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try io_mod.realpathAlloc(alloc, home.home), "default/model", 25, .local, null, .refresh_if_needed, null, null, .deferred, &.{});

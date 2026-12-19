@@ -22,7 +22,7 @@ const legacy_permission_request_sentinel =
 pub const cancel_sentinel = "(user cancelled the question)";
 /// What a subagent reads once its question went to its parent
 /// (`tests/tla/subagent/QuestionRoute.tla` NoChildAsksUser).
-pub const sent_to_parent_text = "fx sent your question to your parent, not to the user. Its answer arrives as a message from your parent, which starts your next turn once this one ends. End this turn now with a short status, unless other work in your task does not need the answer.";
+const sent_to_parent_text = "fx sent your question to your parent, not to the user. Its answer arrives as a message from your parent, which starts your next turn once this one ends. End this turn now with a short status, unless other work in your task does not need the answer.";
 const not_sent_lead = "fx could not send your question to your parent: ";
 const not_sent_tail = " Decide from your task, or end your turn with the question as your report.";
 /// What a call reads where no one can answer it, such as `fx ask`, which
@@ -31,10 +31,10 @@ const not_sent_tail = " Decide from your task, or end your turn with the questio
 pub const no_answer_route_text = "ask_user_question is not available in this run: no person or parent can answer a question here. Do not call it again. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
 /// What a call reads when the person gave no answer in the time the host
 /// waits for one.
-pub const timed_out_text = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+const timed_out_text = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
 /// What a call reads when the host's form cannot show its questions in full.
-pub const too_long_text = std.fmt.comptimePrint(
-    "Your questions are too long to show the user in full, so fx did not ask them. Ask again with each question and option label at most {d} bytes, and all questions with their option descriptions at most {d} bytes.",
+const too_long_text = std.fmt.comptimePrint(
+    "Your questions are too long to show the user in full, so fx did not ask them. Ask again with fewer or shorter questions: each question and option label at most {d} bytes, and all questions with their option descriptions at most {d} bytes.",
     .{ question_form.max_title_bytes, question_form.max_message_bytes },
 );
 
@@ -111,6 +111,9 @@ pub fn validate(
     ctx: tool_dispatch.DispatchContext,
     erased: tool_dispatch.ToolInput,
 ) tool_dispatch.DispatchError!?[]u8 {
+    // Where no one can answer, call says so before any field is read: a
+    // refusal of a field would have the model fix it and call again.
+    if (!canAsk(ctx)) return null;
     const input = erased.as(Input);
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
@@ -240,12 +243,17 @@ fn writePlaceUnknownFields(out: *std.Io.Writer, place: PlaceUnknownFields) std.I
     return out.print(" {s} {f}; its fields are {s}", .{ place.names.hasNoText(), place.names, comptime tool_args.fieldList(&fields) });
 }
 
+/// Whether someone can answer a question in `ctx`: the parent of a subagent,
+/// or the person through the host's asker.
+fn canAsk(ctx: tool_dispatch.DispatchContext) bool {
+    return ctx.questions_go_to_parent or ctx.ask_question_batch != null;
+}
+
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
+    if (!canAsk(ctx)) return .{ .failure = try ctx.allocator.dupe(u8, no_answer_route_text) };
     if (ctx.questions_go_to_parent) return askParent(ctx, input.args_json);
-    const request = ctx.ask_question_batch orelse {
-        return .{ .failure = try ctx.allocator.dupe(u8, no_answer_route_text) };
-    };
+    const request = ctx.ask_question_batch.?;
     const output = executeWithRequester(ctx.allocator, ctx.scratch_allocator, input.args_json, .{
         .observer = ctx.observer,
         .call_id = ctx.tool_call_id,
@@ -419,7 +427,7 @@ test "validate looks for a legacy permission request in the scratch allocator, n
     const batch = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\",\"description\":\"" ++ note ++ "\"},{\"label\":\"No\"}]}]";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
-    const ctx: tool_dispatch.DispatchContext = .{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator };
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator, .ask_question_batch = requesterCancel };
     for ([_]struct { args: []const u8, refused: bool }{
         .{ .args = batch ++ "}", .refused = false },
         .{ .args = batch ++ ",\"permission_request_id\":\"p1\"}", .refused = true },
@@ -479,7 +487,7 @@ test "validate refuses a field outside the schema in the batch, a question, or a
     }) |case| {
         const input = (try decode(.{ .allocator = std.testing.allocator }, case.args)).input;
         defer input.deinit(std.testing.allocator);
-        const reason = try validate(.{ .allocator = std.testing.allocator }, input);
+        const reason = try validate(.{ .allocator = std.testing.allocator, .ask_question_batch = requesterCancel }, input);
         defer if (reason) |text| std.testing.allocator.free(text);
         if (case.refusal) |expected| {
             try std.testing.expectEqualStrings(expected, reason orelse return error.TestExpectedRefusal);
@@ -489,7 +497,7 @@ test "validate refuses a field outside the schema in the batch, a question, or a
     }
 }
 
-test "FXC-4866: validate names every field outside the schema, in every place, in one refusal" {
+test "validate names every field outside the schema, in every place, in one refusal" {
     const Case = struct { args: []const u8, refusal: []const u8 };
     const ten_questions = "{\"question\":\"Q?\",\"x\":1,\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}" ++
         text_utils.repeat(",{\"question\":\"Q?\",\"x\":1,\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}", 9);
@@ -515,7 +523,7 @@ test "FXC-4866: validate names every field outside the schema, in every place, i
     }) |case| {
         const input = (try decode(.{ .allocator = std.testing.allocator }, case.args)).input;
         defer input.deinit(std.testing.allocator);
-        const reason = try validate(.{ .allocator = std.testing.allocator }, input);
+        const reason = try validate(.{ .allocator = std.testing.allocator, .ask_question_batch = requesterCancel }, input);
         defer if (reason) |text| std.testing.allocator.free(text);
         try std.testing.expectEqualStrings(case.refusal, reason orelse return error.TestExpectedRefusal);
     }
@@ -1007,7 +1015,7 @@ fn expectValidateTakesOrNamesField(args_json: []const u8) !void {
     const alloc = std.testing.allocator;
     const input = (try decode(.{ .allocator = alloc }, args_json)).input;
     defer input.deinit(alloc);
-    const reason = (try validate(.{ .allocator = alloc }, input)) orelse return;
+    const reason = (try validate(.{ .allocator = alloc, .ask_question_batch = requesterCancel }, input)) orelse return;
     defer alloc.free(reason);
     try std.testing.expect(std.mem.startsWith(u8, reason, "ask_user_question "));
     // " has no field " for one name, " has no fields " for more.
@@ -1395,7 +1403,7 @@ test "ask_user_question full batch frees every allocation when any allocation fa
     try std.testing.expect(fail_index > question_answer.max_questions);
 }
 
-test "FXC-2231: ask_user_question.call allocation sweep returns OutOfMemory instead of invalid-arguments text" {
+test "ask_user_question.call allocation sweep returns OutOfMemory instead of invalid-arguments text" {
     const valid_args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}";
     const decoded = try decode(.{ .allocator = std.testing.allocator }, valid_args);
     const input = switch (decoded) {
@@ -1518,7 +1526,7 @@ test "ask_user_question validation rejects legacy permission references before p
         .input => |owned| owned,
     };
     defer input.deinit(alloc);
-    const failure = (try validate(.{ .allocator = alloc }, input)) orelse
+    const failure = (try validate(.{ .allocator = alloc, .ask_question_batch = requesterCancel }, input)) orelse
         return error.TestExpectedEqual;
     defer alloc.free(failure);
     try std.testing.expectEqualStrings(legacy_permission_request_sentinel, failure);

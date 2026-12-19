@@ -1,3 +1,4 @@
+const experiment_build = @import("../core/config/experiment_build.zig");
 const std = @import("std");
 const text_utils = @import("../core/shared/text_utils.zig");
 const build_options = @import("build_options");
@@ -558,7 +559,7 @@ pub const ServerState = struct {
 
     /// The hooks runtime this connection owns, or null (also on Wasm, which runs none).
     pub fn hooksRuntime(self: *ServerState) ?*runtime_lifecycle.UserHooksRuntime {
-        if (comptime host_target.is_wasm) {
+        if (comptime !experiment_build.included or host_target.is_wasm) {
             return null;
         } else {
             return if (self.user_hooks) |*rt| rt else null;
@@ -619,7 +620,7 @@ pub const ServerState = struct {
         // Retention's maintenance, if one runs, ends with the server.
         if (comptime turn_capture.supported) turn_capture.finishMaintenance();
         // The prompts, subagents, and worker that could place a command have ended.
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             if (self.sandbox_policy) |loaded| loaded.destroy();
             self.sandbox_policy = null;
         }
@@ -645,7 +646,7 @@ pub const ServerState = struct {
         self.web_fetch_runtime.deinit(self.alloc);
         self.web_search_runtime.deinit();
         self.lifecycle_runtime.deinit();
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.deinit();
         }
         self.host_tools.deinit();
@@ -672,12 +673,12 @@ fn credentialMatchesProvider(
     return model_provider.authorizesCredential(provider, source);
 }
 
-pub fn missingCredentialMessage(provider: model_provider.ProviderId) []const u8 {
+fn missingCredentialMessage(alloc: Allocator, provider: model_provider.ProviderId) []const u8 {
     return switch (provider) {
         .gateway => credentials.missing_credential_message,
         .codex => credentials.missing_chatgpt_credential_message,
         .grok => credentials.missing_grok_credential_message,
-        .google => credentials.missing_google_credential_message,
+        .google => credentials.missingGoogleCredentialMessage(alloc),
         .configured => "Configured provider authentication is unavailable",
     };
 }
@@ -994,7 +995,7 @@ pub fn streamProviderFor(
     return state.cfg.provider_set.select(provider).agent_stream_or_unavailable();
 }
 
-pub fn catalogProviderFor(
+fn catalogProviderFor(
     state: *const ServerState,
     provider: model_provider.ProviderId,
 ) ?@import("../core/gateway/model_catalog.zig").Provider {
@@ -1216,7 +1217,7 @@ fn destroyActiveSession(state: *ServerState) void {
     const active = if (state.active_session) |*session| session else return;
     // Every ACP session end comes here, including a session that a new one replaces. The user's
     // SessionEnd hooks see it while its id is still alive.
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.hooksRuntime()) |rt| rt.endSession(active.session_id, if (state.ending) "exit" else "other", active.permission_mode.label());
     }
     if (active.title_task) |task| {
@@ -1232,7 +1233,9 @@ fn destroyActiveSession(state: *ServerState) void {
     types.freePermissionGrantSlice(state.alloc, active.session_grants);
     if (comptime !host_target.is_wasm) {
         if (state.cfg.allowsAcpMcp()) if (active.mcp_host) |h| h.destroy();
-        if (state.sandbox_policy) |policy| policy.remote.forgetSession(active.session_id);
+        if (comptime experiment_build.included) {
+            if (state.sandbox_policy) |policy| policy.remote.forgetSession(active.session_id);
+        }
     }
     active.session_rt.deinit(state.alloc);
     // Before the session closes: a start capture still running uses it.
@@ -1365,7 +1368,7 @@ fn postAcpReport(
 }
 
 /// What a queued report answers. All strings are owned (`std.heap.c_allocator`).
-pub const ReportCall = struct {
+const ReportCall = struct {
     /// The subagent call that sent the work; empty for a message a child sent.
     call_id: []u8,
     child_id: []u8,
@@ -1613,7 +1616,7 @@ fn serve(
 /// The error reply to a request whose handler failed with `err`.
 fn answerDispatchFailure(state: *ServerState, alloc: Allocator, id: ?jsonrpc.RequestId, err: anyerror) !void {
     // A launch read that found no usable sign-in, as when there was none.
-    if (signInRequiredError(err, state.provider)) |answer| return state.writer.writeError(alloc, id, answer);
+    if (signInRequiredError(alloc, err, state.provider)) |answer| return state.writer.writeError(alloc, id, answer);
     const auth_notice = auth_runtime.preparationFailureNotice(err);
     try state.writer.writeError(alloc, id, if (err == error.Cancelled) .{
         .code = ErrorCode.request_cancelled,
@@ -1746,7 +1749,7 @@ fn outboundRefusedLocked(state: *const ServerState) bool {
     return session.cancel_flag.load(.seq_cst);
 }
 
-pub fn closeOutboundOnEof(state: *ServerState) void {
+fn closeOutboundOnEof(state: *ServerState) void {
     state.outbound_mutex.lockUncancelable(io_mod.getIo());
     defer state.outbound_mutex.unlock(io_mod.getIo());
     state.outbound_closed = true;
@@ -1955,7 +1958,7 @@ pub fn removeLegacyUrl(
     }
 }
 
-pub fn acceptLegacyUrl(
+fn acceptLegacyUrl(
     state: *ServerState,
     origin: tool_mcp_runtime.InputOrigin,
     acp_id: []const u8,
@@ -3917,7 +3920,7 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 /// request is checked, so a request that fails never waits, and once the
 /// session it replaces has ended its prompt. A catalog with Token Pass marks
 /// answers for the team, so the catalog comes first.
-pub fn awaitTokenPassForNewSession(state: *ServerState) !void {
+fn awaitTokenPassForNewSession(state: *ServerState) !void {
     return awaitTokenPassForSessionStart(state, launchStartModel(state), null);
 }
 
@@ -4601,7 +4604,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.workspace_access.deinit(state.alloc);
     state.workspace_access = startup.takeWorkspaceAccess();
 
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.user_hooks) |*old| old.deinit();
         state.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
             .enabled = startup.experimental_hooks and !state.cfg.minimalKernel(),
@@ -4754,7 +4757,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         settleStartupCredential(state) catch |err| {
             // A read that found no usable sign-in leaves this launch signed
             // out, so the reply offers the login.
-            if (signInRequiredError(err, state.provider) == null) return err;
+            if (signInRequiredError(alloc, err, state.provider) == null) return err;
             dropStartupCredential(state);
         };
     }
@@ -4775,8 +4778,8 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.context_enabled = startup.context_enabled;
     state.session_titles = startup.session_title_generation;
     state.cache_warming = startup.cache_warming;
-    state.workspace_capture = startup.workspace_capture;
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included) state.workspace_capture = startup.workspace_capture;
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (startup.sandbox_execution) loadSandboxPolicyOnce(state);
     }
 
@@ -4863,17 +4866,22 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 /// ACP's `auth_required` error for a route with no sign-in, with the text
 /// that names the login to run. Every request that needs a sign-in answers
 /// a missing one with it, so the client can offer the login there.
-pub fn missingSignInError(provider: model_provider.ProviderId) jsonrpc.RpcError {
-    return .{ .code = ErrorCode.authentication_required, .message = missingCredentialMessage(provider) };
+pub fn missingSignInError(alloc: Allocator, provider: model_provider.ProviderId) jsonrpc.RpcError {
+    return .{ .code = ErrorCode.authentication_required, .message = missingCredentialMessage(alloc, provider) };
 }
 
 /// `missingSignInError`, or a Google sign-in that must be made again, when
 /// `err` says the route has no usable sign-in; null for any other error.
-pub fn signInRequiredError(err: anyerror, provider: model_provider.ProviderId) ?jsonrpc.RpcError {
+pub fn signInRequiredError(alloc: Allocator, err: anyerror, provider: model_provider.ProviderId) ?jsonrpc.RpcError {
     const message = switch (err) {
-        error.ProviderCredentialUnavailable, error.StartupCredentialMissing => return missingSignInError(provider),
+        error.ProviderCredentialUnavailable, error.StartupCredentialMissing => return missingSignInError(alloc, provider),
         error.GoogleSignInRequired => credentials.google_sign_in_required_message,
+        // The account signed out with no account active: choosing one is a sign-in.
+        error.GoogleNoActiveAccount => credentials.no_active_google_account_message,
         error.GoogleSessionDamaged => credentials.google_session_damaged_message,
+        // An older fx changed the fx login this one shares, and fx could not
+        // check it is still the person's account: a sign-in confirms it.
+        error.OldFxLoginChanged => credentials.older_fx_changed_login_message,
         else => return null,
     };
     return .{ .code = ErrorCode.authentication_required, .message = message };
@@ -4921,7 +4929,7 @@ fn handleAuthenticate(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
     // The sign-in runs in another process, so the launch's read is stale.
     supersedeStartupCredential(state);
     const prepared = prepareCredentialForProvider(state, state.provider) catch |err|
-        return state.writer.writeError(alloc, msg.id, signInRequiredError(err, state.provider) orelse return err);
+        return state.writer.writeError(alloc, msg.id, signInRequiredError(alloc, err, state.provider) orelse return err);
     // A live credential already fits the route; nothing else to take.
     if (prepared == null) return state.writer.writeResponse(alloc, msg.id, "{}");
     var credential = prepared.?;
@@ -5998,8 +6006,8 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     }
                 }
                 const selected = selectCredentialForProvider(state, session.provider) catch |err|
-                    return state.writer.writeError(alloc, msg.id, signInRequiredError(err, session.provider) orelse return err);
-                if (!selected) return state.writer.writeError(alloc, msg.id, missingSignInError(session.provider));
+                    return state.writer.writeError(alloc, msg.id, signInRequiredError(alloc, err, session.provider) orelse return err);
+                if (!selected) return state.writer.writeError(alloc, msg.id, missingSignInError(alloc, session.provider));
             }
         }
         // A model change that a PreModelSwitch hook refuses leaves the session on its current model.
@@ -6075,9 +6083,9 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     target,
                     if (target == .gateway) state.gateway_source_preference else null,
                 ) catch |err|
-                    return state.writer.writeError(alloc, msg.id, signInRequiredError(err, target) orelse return err);
+                    return state.writer.writeError(alloc, msg.id, signInRequiredError(alloc, err, target) orelse return err);
                 break :credential prepared orelse
-                    return state.writer.writeError(alloc, msg.id, missingSignInError(target));
+                    return state.writer.writeError(alloc, msg.id, missingSignInError(alloc, target));
             };
             defer if (staged_credential) |*credential| credential.deinit(alloc);
             if (staged_credential) |credential| if (!model_provider.authorizesCredential(target, credential.source)) {
@@ -6337,7 +6345,7 @@ pub fn refreshModelCatalog(state: *ServerState) !void {
 /// The active session's catalog request: its provider's catalog and its
 /// credential. Null where no catalog lists models: the web core, the minimal
 /// kernel, no active session, or a provider without a catalog.
-pub const CatalogRequest = struct {
+const CatalogRequest = struct {
     session_id: []const u8,
     provider: model_catalog.Provider,
     input: model_catalog.FetchInput,
@@ -6992,7 +7000,7 @@ fn saveSessionPermissionMode(state: *ServerState, alloc: Allocator, mode: types.
 }
 
 /// The mode a session starts in and the permission mode it enforces.
-pub const StartingMode = struct {
+const StartingMode = struct {
     id: []const u8,
     permission_mode: types.PermissionMode,
 };
@@ -7172,7 +7180,7 @@ test "ACP initialize request validation requires a uint16 protocol version" {
     }
 }
 
-test "FXC-2206: ACP initialize params return OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+test "ACP initialize params return OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
     var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
     try std.testing.expectError(
         error.OutOfMemory,
@@ -7327,9 +7335,10 @@ test "ACP initialize reads the fx login from the Keychain once, and every later 
     const login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
         "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
         "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, login) };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
     defer keychain.deinit();
     keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, login);
     defer oauth_session.FakeOAuthKeychain.uninstall();
     defer @import("../core/gateway/token_pass_team.zig").clear();
 
@@ -7375,15 +7384,17 @@ test "ACP initialize reads the fx login from the Keychain once, and every later 
     var after_login = (try auth_runtime.prepareCredential(alloc, transport, state.cfg.secret_store, .gateway, null)).?;
     defer after_login.deinit(alloc);
     try std.testing.expectEqualStrings("next-access", after_login.token);
-    try std.testing.expect(keychain.load_calls > reads_before_login_read);
+    try std.testing.expectEqual(reads_before_login_read + 1, keychain.load_calls);
 
     // After a logout deletes it, the next read finds none.
-    var logout = (try oauth_session.beginExistingMutation()).?;
+    var logout = (try oauth_session.beginExistingMutation(alloc)).?;
     _ = try logout.delete(alloc);
     logout.deinit();
     const reads_before_logout_read = keychain.load_calls;
     try std.testing.expect(try auth_runtime.prepareCredential(alloc, transport, state.cfg.secret_store, .gateway, null) == null);
-    try std.testing.expect(keychain.load_calls > reads_before_logout_read);
+    // The login store's index answers that no login is left, so the read
+    // asks the Keychain nothing.
+    try std.testing.expectEqual(reads_before_logout_read, keychain.load_calls);
 }
 
 /// Tests only: a server whose run starts with its fx login in a fake Keychain
@@ -7411,8 +7422,9 @@ const HeldKeychainFixture = struct {
         const alloc = std.testing.allocator;
         try self.home.install(alloc);
         errdefer self.home.deinit();
-        self.keychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = .init(true) };
+        self.keychain = .{ .alloc = alloc, .hold_loads = .init(true) };
         self.keychain.install();
+        try oauth_session.seedLoginForTest(alloc, &self.keychain, oauth_session.test_keychain_login_json);
         self.replies = .empty;
         self.input = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
         self.input_open = true;
@@ -8393,9 +8405,10 @@ test "with no request after initialize, the ACP request loop takes the fx login 
     var home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json), .hold_loads = .init(true) };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .hold_loads = .init(true) };
     defer keychain.deinit();
     keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, oauth_session.test_keychain_login_json);
     defer oauth_session.FakeOAuthKeychain.uninstall();
     defer @import("../core/gateway/token_pass_team.zig").clear();
     // A failed `serve` must not leave the read held for the hold limit.
@@ -8546,8 +8559,7 @@ test "ACP initialize with no saved credential offers the terminal login, and a s
     var fixture: HeldKeychainFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    if (fixture.keychain.value) |value| secret.zeroAndFree(std.testing.allocator, value);
-    fixture.keychain.value = null;
+    fixture.keychain.forgetAll();
     fixture.state.cfg.model_override = "test-model";
 
     // The registry's auth check marks terminal auth in `_meta`, as clients
@@ -8567,12 +8579,12 @@ test "ACP initialize with no saved credential offers the terminal login, and a s
 
     // A session needs the sign-in its first prompt would send.
     try fixture.request(new_session_line_2);
-    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
+    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(std.testing.allocator, .gateway));
 
     // So does `authenticate` for the method, until a sign-in exists; a method
     // fx never advertised is a bad request.
     try fixture.request(authenticate_line_3);
-    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
+    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(std.testing.allocator, .gateway));
     try fixture.request(unknown_authenticate_line_4);
     try fixture.expectErrorReply(4, ErrorCode.invalid_params, "Unknown authentication method");
 }
@@ -8629,9 +8641,9 @@ test "ACP local Google without OAuth client advertises key-only method and authe
     }
 
     try fixture.request(new_session_line_2);
-    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(.google));
+    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(std.testing.allocator, .google));
     try fixture.request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"authenticate\",\"params\":{\"methodId\":\"google-api-key\"}}");
-    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(.google));
+    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(std.testing.allocator, .google));
     try fixture.request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"authenticate\",\"params\":{\"methodId\":\"google\"}}");
     try fixture.expectErrorReply(4, ErrorCode.invalid_params, "Unknown authentication method");
     try fixture.request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"authenticate\",\"params\":{\"methodId\":\"terminal-login\"}}");
@@ -8655,11 +8667,10 @@ test "a launch Keychain read that finds no fx login answers the prompt with auth
     const session_id = try fixture.sessionIdOf(2);
     defer alloc.free(session_id);
     // The login is gone by the time the Keychain answers, as after `fx logout`.
-    if (fixture.keychain.value) |value| secret.zeroAndFree(alloc, value);
-    fixture.keychain.value = null;
+    fixture.keychain.forgetAll();
     fixture.keychain.release();
     try fixture.sessionRequest(3, "session/prompt", session_id, prompt_params);
-    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
+    try fixture.expectErrorReply(3, ErrorCode.authentication_required, missingCredentialMessage(std.testing.allocator, .gateway));
 }
 
 test "an fx login that initialize reads from the Keychain for --fast starts the Token Pass check" {
@@ -8684,9 +8695,9 @@ test "a Keychain fx login that initialize reads for --fast and finds unusable st
     try fixture.init();
     defer fixture.deinit();
     fixture.keychain.hold_loads.store(false, .release);
-    // A login with no team sends no request, so it is no sign-in.
-    if (fixture.keychain.value) |value| secret.zeroAndFree(alloc, value);
-    fixture.keychain.value = try alloc.dupe(u8, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+    // A login with no team sends no request, so it is no sign-in. A new
+    // fx's sign-in saves it as the last login, which a new process takes.
+    try HeldKeychainFixture.oauth_session.seedLoginForTest(alloc, &fixture.keychain, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
         "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
         "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}");
     fixture.state.cfg.fast_override = true;
@@ -8698,7 +8709,7 @@ test "a Keychain fx login that initialize reads for --fast and finds unusable st
     const methods = parsed.value.object.get("result").?.object.get("authMethods").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), methods.len);
     try fixture.request(new_session_line_2);
-    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(.gateway));
+    try fixture.expectErrorReply(2, ErrorCode.authentication_required, missingCredentialMessage(std.testing.allocator, .gateway));
 }
 
 test "authenticate while the launch Keychain read still runs takes the login and starts the Token Pass check" {
@@ -9073,9 +9084,10 @@ test "ACP initialize reads the fx login once when settings prefer a sign-in of a
     const login = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
         "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
         "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
-    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc, .value = try alloc.dupe(u8, login) };
+    var keychain: oauth_session.FakeOAuthKeychain = .{ .alloc = alloc };
     defer keychain.deinit();
     keychain.install();
+    try oauth_session.seedLoginForTest(alloc, &keychain, login);
     defer oauth_session.FakeOAuthKeychain.uninstall();
     defer @import("../core/gateway/token_pass_team.zig").clear();
 
@@ -10550,11 +10562,11 @@ test "ACP setConfigOption model on a provider with its own catalog answers cance
 }
 
 test "ACP missingCredentialMessage returns provider-specific guidance for every provider" {
-    try std.testing.expectEqualStrings(credentials.missing_credential_message, missingCredentialMessage(.gateway));
-    try std.testing.expectEqualStrings(credentials.missing_chatgpt_credential_message, missingCredentialMessage(.codex));
-    try std.testing.expectEqualStrings(credentials.missing_grok_credential_message, missingCredentialMessage(.grok));
-    try std.testing.expectEqualStrings(credentials.missing_google_credential_message, missingCredentialMessage(.google));
-    try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(.{ .configured = .{ .len = 0 } }));
+    try std.testing.expectEqualStrings(credentials.missing_credential_message, missingCredentialMessage(std.testing.allocator, .gateway));
+    try std.testing.expectEqualStrings(credentials.missing_chatgpt_credential_message, missingCredentialMessage(std.testing.allocator, .codex));
+    try std.testing.expectEqualStrings(credentials.missing_grok_credential_message, missingCredentialMessage(std.testing.allocator, .grok));
+    try std.testing.expectEqualStrings(credentials.missing_google_credential_message, missingCredentialMessage(std.testing.allocator, .google));
+    try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(std.testing.allocator, .{ .configured = .{ .len = 0 } }));
 }
 
 test "ACP answers every missing or expired sign-in with auth_required, and no other error" {
@@ -10563,12 +10575,13 @@ test "ACP answers every missing or expired sign-in with auth_required, and no ot
         .{ .err = error.StartupCredentialMissing, .message = credentials.missing_chatgpt_credential_message },
         .{ .err = error.GoogleSignInRequired, .message = credentials.google_sign_in_required_message },
         .{ .err = error.GoogleSessionDamaged, .message = credentials.google_session_damaged_message },
+        .{ .err = error.GoogleNoActiveAccount, .message = credentials.no_active_google_account_message },
     };
     for (cases) |case| {
-        const answer = signInRequiredError(case.err, .codex).?;
+        const answer = signInRequiredError(std.testing.allocator, case.err, .codex).?;
         try std.testing.expectEqual(ErrorCode.authentication_required, answer.code);
         try std.testing.expectEqualStrings(case.message, answer.message);
     }
-    try std.testing.expect(signInRequiredError(error.CredentialStorageUnavailable, .gateway) == null);
-    try std.testing.expect(signInRequiredError(error.OutOfMemory, .gateway) == null);
+    try std.testing.expect(signInRequiredError(std.testing.allocator, error.CredentialStorageUnavailable, .gateway) == null);
+    try std.testing.expect(signInRequiredError(std.testing.allocator, error.OutOfMemory, .gateway) == null);
 }

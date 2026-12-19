@@ -178,6 +178,22 @@ def rename_profile_text(proftext: str, drop_functions: Iterable[str]) -> tuple[s
     return ("\n".join(out_lines) + ("\n" if out_lines else "")), {"kept": kept, "renamed": renamed}
 
 
+def _profile_record_function_name(record_name: str) -> str:
+    """Return the function name in an LLVM text profile record name.
+
+    LLVM names a local function `<file>;<name>`, and older LLVM used
+    `<file>:<name>`. A Zig name can hold `:` in brackets, as in
+    `array_list.Aligned([:0]const u8,null).append`, so only a `:` prefix
+    without `(` or `[` is a file.
+    """
+    if ";" in record_name:
+        return record_name.split(";", 1)[1]
+    prefix, colon, rest = record_name.partition(":")
+    if colon and "(" not in prefix and "[" not in prefix:
+        return rest
+    return record_name
+
+
 def profiled_function_names(proftext: str) -> set[str]:
     """Return the set of function names present in an LLVM text profile."""
     names: set[str] = set()
@@ -192,9 +208,7 @@ def profiled_function_names(proftext: str) -> set[str]:
             and idx + 1 < total
             and lines[idx + 1].startswith("# Func Hash:")
         ):
-            fn_name = stripped.split(";", 1)[-1] if ";" in stripped else stripped
-            if ":" in fn_name:
-                fn_name = fn_name.split(":", 1)[-1]
+            fn_name = _profile_record_function_name(stripped)
             names.add(fn_name)
             idx += 2
         else:
@@ -239,9 +253,7 @@ def profile_hot_function_names(
                 idx += 2
                 continue
             all_counters.extend(counters)
-            fn_name = stripped.split(";", 1)[-1] if ";" in stripped else stripped
-            if ":" in fn_name:
-                fn_name = fn_name.split(":", 1)[-1]
+            fn_name = _profile_record_function_name(stripped)
             if not fn_name.startswith(("__fx_profile_summary.", "__pgso_cold_pad_")):
                 function_peaks.append((fn_name, max(counters)))
             idx += 6 + num_counters

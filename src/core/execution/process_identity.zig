@@ -1,7 +1,7 @@
 const std = @import("std");
 
 /// When a process started, as a macOS token records it.
-pub const MacOSStart = struct { seconds: u64, microseconds: u64 };
+const MacOSStart = struct { seconds: u64, microseconds: u64 };
 
 pub const ProcessInstanceToken = struct {
     bytes: [128]u8 = undefined,

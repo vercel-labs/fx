@@ -20,9 +20,9 @@ const stream_provider = @import("../agent/stream_provider.zig");
 const types = @import("../shared/types.zig");
 
 /// How long one review tries again after its first failure.
-pub const default_budget_ms: u64 = 2 * 60 * 1_000;
+const default_budget_ms: u64 = 2 * 60 * 1_000;
 /// The shortest budget `FX_TEST_REVIEW_RETRY_BUDGET_MS` may set.
-pub const min_test_budget_ms: u64 = 100;
+const min_test_budget_ms: u64 = 100;
 
 /// Returns `default_budget_ms`, or `value` when it is a whole number of
 /// milliseconds from `min_test_budget_ms` to the default.
@@ -34,7 +34,7 @@ pub fn budgetFromValue(value: ?[]const u8) u64 {
 }
 
 /// Bytes kept of AI Gateway's reason for a refused send.
-pub const max_gateway_reason_bytes: usize = 160;
+const max_gateway_reason_bytes: usize = 160;
 
 /// AI Gateway's reason for a refused send, as chat errors word it, such as
 /// `User budget exceeded. (HTTP 402 · quota_for_entity_exceeded)`. The

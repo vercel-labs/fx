@@ -34,11 +34,50 @@ const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The bridge's socket, for commands the session's shell tool runs. `child_env`
-/// owns the name, and removes it from every program the bridge did not register.
-pub const socket_env = child_env.bridge_socket_name;
-/// The token of the command that runs `fx mcp call`, valid until that command ends.
-pub const token_env = child_env.bridge_token_name;
+/// Where a client reaches the bridge as the command it runs in: the socket's
+/// path and that command's token, as text, valid until the command ends.
+pub const Access = struct {
+    socket_path: []const u8,
+    token_text: []const u8,
+    /// The variable the token came from, so a message names it.
+    token_name: []const u8,
+};
+
+/// The access of the command a client runs in, from fx's environment: the
+/// first pair of the names fx gives under `tell` (`child_env.givenBridgeNames`)
+/// whose socket is set, so `FX_SOCKET` and `FX_TOKEN` win over the older
+/// names while the experiment is on, and are not read while it is off, when
+/// they are a person's own. The two pairs are never mixed. `child_env` owns
+/// the names, and removes them from every program the bridge did not
+/// register. Null when no pair is set.
+pub fn commandAccess(tell: child_env.Tell) ?Access {
+    // One read of each name, in the order of `child_env.bridge_variable_names`.
+    const values = [child_env.bridge_variable_names.len]?[]const u8{
+        io_mod.getenv(child_env.socket_name),
+        io_mod.getenv(child_env.token_name),
+        io_mod.getenv(child_env.mcp_call_socket_name),
+        io_mod.getenv(child_env.mcp_call_token_name),
+    };
+    return firstAccess(&values, tell);
+}
+
+/// The first pair of `values`, each socket before its token, among the pairs
+/// `tell` gives, whose socket is set and names something.
+fn firstAccess(values: *const [child_env.bridge_variable_names.len]?[]const u8, tell: child_env.Tell) ?Access {
+    var pair = child_env.bridge_names.len - child_env.givenBridgeNames(tell).len;
+    while (pair < child_env.bridge_names.len) : (pair += 1) {
+        const socket_path = values[2 * pair] orelse continue;
+        // An empty value names nothing.
+        if (socket_path.len == 0) continue;
+        return .{
+            .socket_path = socket_path,
+            .token_text = values[2 * pair + 1] orelse "",
+            .token_name = child_env.bridge_names[pair].token,
+        };
+    }
+    return null;
+}
+
 /// The file beside the socket that the bridge holds an exclusive lock on while
 /// it runs. The system lets the lock go when fx ends, even when it is killed,
 /// so a client that is refused can tell a dead fx from a full listen queue.
@@ -83,7 +122,7 @@ pub const max_header_bytes: usize = 4 * 1024;
 pub const max_arguments_depth: usize = server_json_depth.max_server_json_depth;
 /// The deepest request line: the outer request object plus its arguments. The check runs before the parse
 /// because std.json.Stringify aborts past 256 levels, and the arguments are written back out with it.
-pub const max_request_depth: usize = max_arguments_depth + 1;
+const max_request_depth: usize = max_arguments_depth + 1;
 
 pub const token_hex_len = 2 * @sizeOf(mcp_call.Token);
 
@@ -159,6 +198,10 @@ pub const RequestError = error{ MalformedRequest, OutOfMemory };
 
 /// Parses one request line. The result borrows from `arena`.
 pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
+    return parseRequestForBuild(arena, line, true);
+}
+
+pub fn parseRequestForBuild(arena: Allocator, line: []const u8, comptime session_commands: bool) RequestError!Request {
     if (json_depth.exceedsDepth(line, max_request_depth)) return error.MalformedRequest;
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -184,9 +227,9 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
         .list => .{ .list = try nonEmptyString(object, "server") },
         .search => .{ .search = try nonEmptyString(object, "query") },
         .help => .{ .help = try nonEmptyString(object, "tool") },
-        .hello => .hello,
-        .info => .info,
-        .status => .{ .status = try stringField(object, "text") },
+        .hello => if (session_commands) .hello else return error.MalformedRequest,
+        .info => if (session_commands) .info else return error.MalformedRequest,
+        .status => if (session_commands) .{ .status = try stringField(object, "text") } else return error.MalformedRequest,
     };
     return .{
         .version = @intCast(version.integer),
@@ -328,6 +371,38 @@ test "a result too large is a failure that says so, which a client that knows no
     try std.testing.expectError(error.MalformedReply, parseHeader(arena, "{\"v\":1,\"status\":\"failed\",\"too_large\":\"yes\",\"bytes\":3}"));
 }
 
+test "a client reads FX_SOCKET and FX_TOKEN before the older names while told where it runs, never mixes two pairs, and skips an empty socket" {
+    // `commandAccess` reads the names in this order.
+    const order = [_][]const u8{ child_env.socket_name, child_env.token_name, child_env.mcp_call_socket_name, child_env.mcp_call_token_name };
+    for (order, child_env.bridge_variable_names) |name, bridge_name| try std.testing.expectEqualStrings(bridge_name, name);
+    const told: child_env.Tell = .{ .identity = true };
+
+    try std.testing.expect(firstAccess(&.{ null, null, null, null }, told) == null);
+    const old = firstAccess(&.{ null, null, "/tmp/fx-mcp-old/s", "old-token" }, told).?;
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-old/s", old.socket_path);
+    try std.testing.expectEqualStrings("old-token", old.token_text);
+    try std.testing.expectEqualStrings("FX_MCP_CALL_TOKEN", old.token_name);
+    const new = firstAccess(&.{ "/tmp/fx-mcp-new/s", "new-token", "/tmp/fx-mcp-old/s", "old-token" }, told).?;
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-new/s", new.socket_path);
+    try std.testing.expectEqualStrings("new-token", new.token_text);
+    try std.testing.expectEqualStrings("FX_TOKEN", new.token_name);
+    // A new socket without its token is not given the older token.
+    const new_socket_only = firstAccess(&.{ "/tmp/fx-mcp-new/s", null, "/tmp/fx-mcp-old/s", "old-token" }, told).?;
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-new/s", new_socket_only.socket_path);
+    try std.testing.expectEqualStrings("", new_socket_only.token_text);
+    const after_empty = firstAccess(&.{ "", "new-token", "/tmp/fx-mcp-old/s", "old-token" }, told).?;
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-old/s", after_empty.socket_path);
+    try std.testing.expectEqualStrings("old-token", after_empty.token_text);
+}
+
+test "a client not told where it runs reads only the older names, and passes over a person's own FX_SOCKET and FX_TOKEN" {
+    const untold: child_env.Tell = .{ .identity = false };
+    const old = firstAccess(&.{ "/tmp/own-tool/s", "own-token", "/tmp/fx-mcp-old/s", "old-token" }, untold).?;
+    try std.testing.expectEqualStrings("/tmp/fx-mcp-old/s", old.socket_path);
+    try std.testing.expectEqualStrings("old-token", old.token_text);
+    try std.testing.expect(firstAccess(&.{ "/tmp/own-tool/s", "own-token", null, null }, untold) == null);
+}
+
 test "a request line round-trips, and a bad token parses as no token" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -345,6 +420,24 @@ test "a request line round-trips, and a bad token parses as no token" {
 
     const forged = try parseRequest(arena, "{\"v\":1,\"token\":\"nothex\",\"op\":\"call\",\"tool\":\"t\",\"arguments\":{}}");
     try std.testing.expect(forged.token == null);
+}
+
+test "stable bridge accepts MCP requests but not session commands" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const operations = [_]Operation{ .hello, .info, .{ .status = "working" }, .{ .list = "server" }, .{ .call = .{ .tool = "t", .arguments_json = "{}" } } };
+    for (operations) |operation| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeRequest(&out.writer, @splat(0x02), operation);
+        const line = out.written();
+        const request = parseRequestForBuild(arena, line[0 .. line.len - 1], false);
+        if (operation.context() != null) {
+            try std.testing.expectError(error.MalformedRequest, request);
+        } else {
+            try std.testing.expectEqual(std.meta.activeTag(operation), std.meta.activeTag((try request).operation));
+        }
+    }
 }
 
 test "hello and info round-trip with no fields, and are context requests, not lookups" {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../config/experiment_build.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const mcp_tool_words = @import("../../mcp/tool_words.zig");
@@ -17,6 +18,7 @@ const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const served_model = @import("../../config/served_model.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
+const token_pass = @import("../../gateway/token_pass.zig");
 const types = @import("../../shared/types.zig");
 const session_usage = @import("../../session_usage/session_usage.zig");
 const experiments = @import("../../config/experiments.zig");
@@ -40,7 +42,6 @@ const hold_marker = @import("../../shared/hold_marker.zig");
 const test_markers = @import("../../shared/test_markers.zig");
 const quiesce = @import("../../quiesce/quiesce.zig");
 const host_target = @import("../../hosts/target.zig");
-const runtime_profile = @import("../../hosts/runtime_profile.zig");
 const secret = @import("../../auth/secret.zig");
 const auth_transition = @import("../../auth/auth_transition.zig");
 const credentials = @import("../../auth/credentials.zig");
@@ -197,6 +198,13 @@ const malformed_tool_call_retry_notice = std.fmt.comptimePrint(
     "The model's tool call could not be read (provider reason: {s}). {s}",
     .{ types.malformed_function_call_reason, malformed_tool_call_asking },
 );
+
+/// What fx shows once in a chat for a model that takes no tools, with the model id.
+const toolless_notice_format = "{s} can't use tools, so it replies in text only. Choose a model that supports tools to read or edit files.";
+
+/// What fx shows when it cannot send images to a model that takes no tools
+/// and has no image input, with the model id.
+const toolless_image_line_format = "{s} can't read images or use tools, so fx didn't send this message. Choose a model that supports images.";
 
 /// What fx shows once the feedback is spent: the turn failed, and the next
 /// step is the user's.
@@ -930,14 +938,31 @@ const StepCancel = struct {
     step_ctx: TraceContext,
     stop_state: *CommonStopState,
     finish_trace: *PromptFinishTrace,
-    origin: runtime_config.TurnOrigin,
+    prompt_return: PromptReturn,
+    /// The step's index in the turn, 0 for its first.
+    step: usize,
 
-    /// A provider switch ended the wait that just stopped: the prompt goes
-    /// back to the composer (`restorePromptAfterSwitch`). The caller ends the
-    /// turn as failed, since an interrupted turn's events, its restored prompt
-    /// among them, are dropped.
-    fn handBackIfSwitched(self: *const StepCancel, request_recovery: *const runtime_request_recovery.RequestRecovery) void {
-        if (request_recovery.endedForSwitch()) restorePromptAfterSwitch(self.deps, self.job.*, self.origin);
+    /// A provider switch ended the wait that just stopped. The request was
+    /// built for the provider the person left, so it never resends: an
+    /// unanswered prompt goes back to the composer to send on the new one
+    /// (`PromptReturn`). The caller ends the turn as failed, since an
+    /// interrupted turn's events are dropped.
+    fn handBackIfSwitched(
+        self: *const StepCancel,
+        request_recovery: *const runtime_request_recovery.RequestRecovery,
+        stream_ctx: *const runtime_assistant_stream.StreamChunkContext,
+    ) void {
+        if (!request_recovery.endedForSwitch()) return;
+        debug_trace.logf("recovery", "provider switch ended the waiting request", .{});
+        _ = self.prompt_return.giveBack(self.job.*, self.answeredNothing(stream_ctx), .provider_switch);
+    }
+
+    /// Whether no model answered the turn yet (`nothingAnsweredYet`): no
+    /// text in this attempt or one cut off before it, and no answer the
+    /// turn keeps for a stop.
+    fn answeredNothing(self: *const StepCancel, stream_ctx: *const runtime_assistant_stream.StreamChunkContext) bool {
+        const wrote = stream_ctx.raw_text.items.len > 0 or stream_ctx.interruption_source_or("").len > 0 or self.stop_state.retained_candidate != null;
+        return nothingAnsweredYet(self.step, self.within_turn_suffix.items, wrote, stream_ctx.saw_tool_start);
     }
 
     /// Ends the turn as failed after a provider switch ended its request's
@@ -998,13 +1023,34 @@ const StepCancel = struct {
     /// queued for the next turn (RULES.md R3.8) and the turn is saved as
     /// interrupted.
     fn endWithSteering(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin, steering_allowed: bool) !CancelledStepEnd {
+        return self.endOrGiveBack(partial_assistant, origin, steering_allowed, false);
+    }
+
+    /// Ends the step as `endWithSteering` does. With `give_back`, a cancel
+    /// that no steering joins gives the turn's prompt back to the composer
+    /// in place of saving the turn (`PromptReturn`), as Esc does on a
+    /// request no model answered; a prompt that cannot go back whole keeps
+    /// the turn's save and goes back as a copy.
+    fn endOrGiveBack(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin, steering_allowed: bool, give_back: bool) !CancelledStepEnd {
         runtime_telemetry.traceCancelObserved(self.step_ctx, false);
         // Nothing more comes of the step's calls, so their Ctrl+O lines that
         // still wait show first, before steering that takes the request's
         // place or the turn's end, as a resume shows them.
         self.finalization.showWaitingRows();
-        if (steering_allowed and try self.joinSteering(partial_assistant)) return .steered;
+        // A turn whose prompt went back ends here: steering sent after that
+        // waits for the next turn (RULES.md R3.8), so the turn never goes on
+        // without the prompt it gave back.
+        const given_back = self.prompt_return.finalization.given_back;
+        if (steering_allowed and !given_back and try self.joinSteering(partial_assistant)) return .steered;
+        if ((give_back or given_back) and self.prompt_return.giveBackWhole(self.job.*)) {
+            try self.finalization.finish(.interrupted, null, null);
+            self.finish_trace.finish("given_back");
+            return .interrupted;
+        }
         try self.interrupt(partial_assistant, origin);
+        // A prompt that cannot go back whole stays in the saved turn, and a
+        // copy goes to the composer.
+        if (give_back) _ = self.prompt_return.copyBack(self.job.*, .cancel);
         return .interrupted;
     }
 
@@ -1096,7 +1142,7 @@ const StepCancel = struct {
             if (try request_recovery.waitForSend() != null) return if (steered) .steered_resend else .resend;
             if (request_recovery.budgetExhausted()) return .stopped;
             if (request_recovery.waitsForUser()) {
-                self.handBackIfSwitched(request_recovery);
+                self.handBackIfSwitched(request_recovery, stream_ctx);
                 return .stopped;
             }
             runtime_telemetry.traceCancelObserved(self.step_ctx, false);
@@ -1117,6 +1163,9 @@ const StepCancel = struct {
     fn joinSteering(self: *const StepCancel, partial_assistant: []const u8) !bool {
         if (!try joinSteeringAfter(self.deps, self.arena, self.within_turn_suffix, self.finalization, self.turn_id, partial_assistant)) return false;
         self.resend.drop();
+        // The cancel that ended this step's request was the steering's, and the turn goes on with it, so the trace
+        // reads the request as replaced, not failed.
+        if (self.deps.note_steering_replaced_request) |note| note(self.deps.ctx, self.step_ctx.turn_id, self.step_ctx.step_id, self.step_ctx.subagent_id);
         return true;
     }
 
@@ -1575,7 +1624,7 @@ test "a resumed turn asks its open question as the question tool itself, and a c
     var results = [_]types.PersistedToolResult{session_codec.answeredResult("q1", "toolbox", null)};
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
 
-    // FXC-4370: a cancel only the one-thread host's pulse has read counts too.
+    // A cancel only the one-thread host's pulse has read counts too.
     const CancellingPulse = struct {
         fn run(raw: *anyopaque) anyerror!void {
             const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
@@ -1624,7 +1673,7 @@ test "a resumed turn asks its open question as the question tool itself, and a c
     }
 }
 
-test "FXC-4467: a cancel only the pulse reads after a stopped question ends asks no next question and keeps no error as the answer" {
+test "a cancel only the pulse reads after a stopped question ends asks no next question and keeps no error as the answer" {
     const support = @import("tests/support.zig");
     // A host whose question tool ends, answered or with error.Cancelled,
     // before its pulse reads the cancel, as the libfx web host's can.
@@ -4586,7 +4635,7 @@ test "a prepared call of a tool fx does not know names it as visible text" {
     try std.testing.expectEqual(@as(?[]const u8, null), passed.display_output);
 }
 
-test "FXC-2576: a prepared terminal keeps its plain display text beside the model text" {
+test "a prepared terminal keeps its plain display text beside the model text" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5871,30 +5920,34 @@ fn appendProviderExecutedToolResult(
     );
     const prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, max_tool_result_bytes, call, execution, null);
     const safe_tool_output = prepared.model_output;
-    const visible_id = stream_ctx.provisional_statuses.visibleId(call);
+    var scoped_call = call;
+    if (scoped_call.step_order == null and stream_ctx.step_id != 0) {
+        scoped_call.step_order = .{ .step_id = stream_ctx.step_id, .ordinal = 0 };
+    }
+    const visible_id = stream_ctx.provisional_statuses.visibleId(scoped_call);
     const ProviderVisibleLifecycle = struct {
         call: ToolCall,
         status_started: bool,
     };
     var provider_visible_lifecycle: ?ProviderVisibleLifecycle = null;
-    if (stream_ctx.provisional_statuses.hasTerminal(call.id)) {
+    if (stream_ctx.provisional_statuses.hasTerminal(scoped_call.id)) {
         // Its row ended when its result streamed in (`finishStreamedProviderCall`).
     } else if (visible_id) |id| {
-        var visible_call = call;
+        var visible_call = scoped_call;
         visible_call.id = id;
         provider_visible_lifecycle = .{
             .call = visible_call,
             .status_started = true,
         };
-    } else if (runtime_tool_presentation.isProviderSearchAlias(call.name)) {
+    } else if (runtime_tool_presentation.isProviderSearchAlias(scoped_call.name)) {
         provider_visible_lifecycle = .{
-            .call = call,
+            .call = scoped_call,
             .status_started = try runtime_tool_presentation.startToolVisibleLifecycle(
                 deps,
                 arena,
                 turn_id,
                 stream_ctx.provisional_statuses.presentation_group_id,
-                call,
+                scoped_call,
                 null,
                 advertised_dynamic_tool_names,
             ),
@@ -6917,6 +6970,10 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
 }
 
 /// The turn's own model request. Its PreModelRequest and PostModelRequest hooks only observe it.
+fn refusedSignedOutGoogleRequest() error{GoogleNoActiveAccount}!runtime_gateway_step.StreamResult {
+    return error.GoogleNoActiveAccount;
+}
+
 fn streamMainCompletion(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -7669,6 +7726,20 @@ fn noteServedModel(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord)
     };
 }
 
+/// Tells the person that AI Gateway credit paid for a reply because the
+/// team's Token Pass is used up for now, through the session notice path
+/// every host wires. Each host shows a notice once per session, so later
+/// replies on credit do not repeat it. Only the terminal app has /usage, and
+/// only it shows interactive notices; `fx ask` and ACP name `fx usage`.
+fn noteTokenPassUsedUp(deps: *const AgentRuntimeDeps) void {
+    const push = deps.push_session_notice orelse return;
+    debug_trace.logf("token_pass", "reply paid by AI Gateway credit reason=token_pass_used_up", .{});
+    const text = if (deps.push_interactive_notice != null) token_pass.used_up_notice else token_pass.plain_used_up_notice;
+    push(deps.ctx, "", text) catch |err| {
+        debug_trace.logf("agent", "Token Pass used up notice dropped err={s}", .{@errorName(err)});
+    };
+}
+
 fn publishModelCall(deps: *const AgentRuntimeDeps, record: types.ModelCallRecord) void {
     const owned = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
         debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
@@ -7697,7 +7768,11 @@ fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRec
 /// filter, ended by a provider error, cut off before its finish, or one whose
 /// finish does not match its tool calls. It keeps the estimate of the request
 /// it measured, made on `history`, which a resumed process calibrates from.
+/// A failed one keeps what the provider said, with `credential` masked; its
+/// strings are in `arena` or borrowed from `result`.
 fn settledCallRecord(
+    arena: Allocator,
+    credential: ?[]const u8,
     provider: *const model_provider.ProviderId,
     model: []const u8,
     started_ms: i64,
@@ -7711,6 +7786,7 @@ fn settledCallRecord(
         record.outcome = .failed;
         record.failure = failure;
     };
+    if (record.outcome == .failed) record.failure_detail = savedFailureDetail(arena, result.*, credential);
     model_call_record.gateServedModel(&record, std.meta.activeTag(provider.*) == .configured);
     if (request_cost) |cost| {
         var estimate = runtime_prompt_context.estimateOf(cost);
@@ -7718,6 +7794,20 @@ fn settledCallRecord(
         record.request_estimate = estimate;
     }
     return record;
+}
+
+/// What the provider said about a failed call, as its record keeps it, in
+/// `arena`; null when it said nothing. Running out of memory costs the
+/// record only these words.
+fn savedFailureDetail(arena: Allocator, result: runtime_gateway_step.StreamResult, credential: ?[]const u8) ?[]const u8 {
+    const words = runtime_gateway_step.providerFailureWords(arena, result, credential) catch |err| {
+        debug_trace.logf("agent", "model call words dropped err={s} dropped=failure_detail", .{@errorName(err)});
+        return null;
+    } orelse return null;
+    return model_call_record.failureDetail(arena, words) catch |err| {
+        debug_trace.logf("agent", "model call words dropped err={s} dropped=failure_detail", .{@errorName(err)});
+        return null;
+    };
 }
 
 /// What a reply that did not answer its request failed with, in the words of
@@ -7731,6 +7821,57 @@ fn unansweredReply(completion: types.ModelCompletion) ?[]const u8 {
         // Only a turn's finish passes these; a completion never has them.
         .step_limited, .kept_failure => null,
     };
+}
+
+test "a failed call's record keeps the provider's words on one line, with the call's key masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const key = "fixture-secret-key";
+    const gateway: model_provider.ProviderId = .gateway;
+    const not_cancelled: std.atomic.Value(bool) = .init(false);
+    // A stream that an error event ended with status 200, and an HTTP error.
+    const refused: runtime_gateway_step.StreamResult = .{ .completed = .{ .completion = .{
+        .finish_reason = .provider_error,
+        .provider_failure_cause = .non_retryable,
+        .provider_failure_detail = "cyber_policy: This content was flagged for possible cybersecurity risk.\nKey " ++ key ++ " was sent.",
+    } } };
+    const rejected: runtime_gateway_step.StreamResult = .{ .failed = .{
+        .kind = .invalid_request,
+        .http_status = .bad_request,
+        .detail = @constCast("{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"Invalid prompt: flagged as potentially violating our usage policy.\"}}"),
+    } };
+    for ([_]runtime_gateway_step.StreamResult{ refused, rejected }, [_][]const u8{ "cyber_policy: This content was flagged", "invalid_prompt" }) |result, start| {
+        const record = settledCallRecord(arena, key, &gateway, "test/model", 0, &result, &not_cancelled, null, &.{});
+        try std.testing.expectEqual(types.ModelCallOutcome.failed, record.outcome);
+        const detail = record.failure_detail orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.find(u8, detail, start) != null);
+        try std.testing.expect(std.mem.find(u8, detail, key) == null);
+        try std.testing.expect(types.validModelCallText(detail));
+    }
+    // A reply that answered keeps no words.
+    const answered: runtime_gateway_step.StreamResult = .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
+    try std.testing.expectEqual(@as(?[]const u8, null), settledCallRecord(arena, key, &gateway, "m", 0, &answered, &not_cancelled, null, &.{}).failure_detail);
+}
+
+test "a failed call's record masks a password field in an error object it saves as JSON" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gateway: model_provider.ProviderId = .gateway;
+    const not_cancelled: std.atomic.Value(bool) = .init(false);
+    const password = "opaque-pass-value-7Qm2";
+    // A stream that ended with status 200 on an error object with no code or
+    // message, which the client saves rendered as JSON.
+    const refused: runtime_gateway_step.StreamResult = .{ .completed = .{ .completion = .{
+        .finish_reason = .provider_error,
+        .provider_failure_cause = .non_retryable,
+        .provider_failure_detail = "{\"type\":\"upstream_auth\",\"password\":\"" ++ password ++ "\"}",
+    } } };
+    const record = settledCallRecord(arena, "fixture-secret-key", &gateway, "test/model", 0, &refused, &not_cancelled, null, &.{});
+    const detail = record.failure_detail orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, detail, "upstream_auth") != null);
+    try std.testing.expect(std.mem.find(u8, detail, password) == null);
 }
 
 /// The turn's model call sink for requests made outside the step loop, such
@@ -7784,6 +7925,7 @@ fn recordReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, receipt:
 /// the providers record keeps it: with `experimental.provider_usage` off,
 /// fx saves the same totals as before.
 fn recordStoppedReply(deps: *const AgentRuntimeDeps, job: *const QueuedPrompt, evidence: *const runtime_gateway_step.AttemptEvidence) void {
+    if (comptime !experiment_build.included) return;
     const receipt = &(evidence.stopped_receipt orelse return);
     if (!experiments.on(.provider_usage)) return;
     recordReply(deps, job, receipt);
@@ -7842,8 +7984,8 @@ fn sentHistory(job: QueuedPrompt) []const HistoryTurn {
 /// The options of the compaction request made from a step's own `options`.
 /// On a model that takes effort changes as messages, it names the session's
 /// first effort, the one a provider block saves as `reasoning_anchor`, even
-/// when the step names another: a lower-effort resend after a cut reply
-/// (FXC-1415), or a resend without the updates a fallback refused (D106).
+/// when the step names another: a lower-effort resend after a cut reply,
+/// or a resend without the updates a fallback refused (D106).
 /// After such a refusal it sends no updates, as the compaction's own resend
 /// does (`text_completion.zig` compactWithProvider).
 fn compactionRequestOptions(
@@ -8018,19 +8160,12 @@ test "discarded completion prose preserves ownership and fails atomically" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
 }
 
-fn isRetryableModelFailure(kind: agent_stream_provider.FailureKind) bool {
-    return switch (kind) {
-        .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => true,
-        else => false,
-    };
-}
-
 test "every HTTP status retries exactly when it is 429 or a 5xx other than 501 and 505, and its failure names that status" {
     var code: u16 = 100;
     while (code <= 999) : (code += 1) {
         const status: std.http.Status = @fromBackingInt(@intCast(code));
         const kind = agent_stream_provider.FailureKind.fromHttpStatus(status);
-        try std.testing.expectEqual(code == 429 or (code >= 500 and code <= 599 and code != 501 and code != 505), isRetryableModelFailure(kind));
+        try std.testing.expectEqual(code == 429 or (code >= 500 and code <= 599 and code != 501 and code != 505), kind.resendable());
         try std.testing.expectEqual(status, failureStatus(.{ .kind = kind, .http_status = status }));
     }
 }
@@ -8098,7 +8233,7 @@ fn needsUserFailureKind(
 
 /// Whether the request uses an fx login on AI Gateway. Only such a login
 /// retries a 401 that follows a refresh that worked, since the refresh proved
-/// the login good and the refusal is the gateway's (vercel-labs/fx#1858), and
+/// the login good and the refusal is the gateway's, and
 /// only its sign-in wait shows the provider's reason, which the gateway
 /// builtin masks. A ChatGPT or Grok subscription signs in again as before.
 fn gatewayLogin(credential_source: ?types.CredentialSource) bool {
@@ -8280,20 +8415,49 @@ fn waitForAnswer(request_recovery: *runtime_request_recovery.RequestRecovery) !U
 /// Reads the provider, model and capabilities a subagent's continued request
 /// runs with: the pick its worker holds for this one wait, taken so no later
 /// request can use it (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
-/// A root request keeps the copy it started with, so only a non-root origin
-/// calls this, and only for a send that a pick made
-/// (`RequestRecovery.takePickedModel`).
+/// True when the request now runs with the pick.
 fn applyContinuedSelection(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     job: *QueuedPrompt,
     capabilities: *model_capabilities.Capabilities,
-) !void {
-    const current = deps.continue_selection orelse return;
-    const selection = (try current(deps.ctx, arena)) orelse return;
+    picked_settings: *?runtime_deps.PickedSettings,
+) !bool {
+    const current = deps.continue_selection orelse return false;
+    const selection = (try current(deps.ctx, arena)) orelse return false;
     job.provider = selection.provider;
     job.model = selection.model;
     capabilities.* = deps.available_model_capabilities(deps.ctx, job.model);
+    picked_settings.* = selection.settings;
+    return true;
+}
+
+/// Tells the image route that the turn goes on with a picked model, so the
+/// next request routes images by that model's support, not the refused
+/// model's (`tests/tla/image_route/spec/ImageRoute.tla` ModelChanged).
+fn modelChangedForImages(state: *image_route.State, capabilities: model_capabilities.Capabilities) void {
+    state.* = image_route.step(state.*, .{ .model_changed = capabilities.image_input_support }).state;
+}
+
+/// Applies a generation-matched replacement model for a root/instance
+/// definitive `model_not_found` wait. Returns false (fail closed) if absent,
+/// stale, on another provider, or unchanged from the rejected model.
+fn applyRootContinuedSelection(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    job: *QueuedPrompt,
+    capabilities: *model_capabilities.Capabilities,
+    expected_generation: u64,
+    picked_settings: *?runtime_deps.PickedSettings,
+) !bool {
+    const take = deps.take_missing_model_selection orelse return false;
+    const selection = (try take(deps.ctx, arena, expected_generation)) orelse return false;
+    if (!selection.provider.same_authority(job.provider)) return false;
+    if (selection.model.len == 0 or std.mem.eql(u8, selection.model, job.model)) return false;
+    job.model = selection.model;
+    capabilities.* = deps.available_model_capabilities(deps.ctx, job.model);
+    picked_settings.* = selection.settings;
+    return true;
 }
 
 /// A subagent's waiting request continues on the model the view's picker
@@ -8306,19 +8470,28 @@ fn continueOnPickedModel(request_recovery: *runtime_request_recovery.RequestReco
     return try request_recovery.waitForSend() != null;
 }
 
-/// Reports a failure that needs the user and waits for their answer.
+/// Reports a failure that needs the user and waits for their answer. With
+/// `pick_wait_open`, the host already opened this failure's wait for a model
+/// pick, so a pick made as soon as the error showed answers it.
 fn waitForUser(
     request_recovery: *runtime_request_recovery.RequestRecovery,
     deps: *const AgentRuntimeDeps,
     kind: runtime_request_recovery.Failure.Kind,
     failure: agent_stream_provider.Failure,
     job: QueuedPrompt,
+    cause_text: ?[]const u8,
+    pick_wait_open: bool,
 ) !UserAnswer {
-    var send = try request_recovery.failed(.{
+    const report: runtime_request_recovery.Failure = .{
         .kind = kind,
         .retry_after_ms = if (kind == .daily_limit) retryAfterMs(failure.retry_after_seconds) else null,
         .heals = kind == .daily_limit and failure.heals,
-    });
+        .cause_text = cause_text,
+    };
+    var send = if (pick_wait_open)
+        try request_recovery.failedWithPickWait(report)
+    else
+        try request_recovery.failed(report);
     // fx compacts a request that is too long before it reports one, so the
     // module's compacted send would repeat the same request. That send fails
     // the same way without going out, and the module asks the user.
@@ -8386,6 +8559,9 @@ const ContextOverflowRecovery = struct {
     /// The step has not compacted for an overflow yet.
     recovery_available: bool = true,
     cancelled: bool = false,
+    /// A refusal that names no cause most likely refused the request's
+    /// length (`agent_stream_provider.refusedForLength`).
+    refused_for_length: bool = false,
 };
 
 fn shouldRecoverContextOverflow(failure: agent_stream_provider.Failure, recovery: ContextOverflowRecovery) bool {
@@ -8393,7 +8569,22 @@ fn shouldRecoverContextOverflow(failure: agent_stream_provider.Failure, recovery
         recovery.recovery_available and
         recovery.has_compactable_context and
         recovery.replay_safe and
-        agent_stream_provider.isContextOverflow(failure);
+        (agent_stream_provider.isContextOverflow(failure) or recovery.refused_for_length);
+}
+
+/// A request a step compacted for after its provider refused it as too long,
+/// on a model whose context window fx does not know.
+const UnknownWindowRefusal = struct {
+    /// `model_provider.routeKey`, in the turn's arena.
+    route: []const u8,
+    estimated_tokens: usize,
+};
+
+test "a bare refusal judged too long compacts on the same terms as a named overflow" {
+    const bare: agent_stream_provider.Failure = .{ .kind = .invalid_request, .detail = @constCast("AI_APICallError: Bad Request") };
+    try std.testing.expect(shouldRecoverContextOverflow(bare, .{ .has_compactable_context = true, .refused_for_length = true }));
+    try std.testing.expect(!shouldRecoverContextOverflow(bare, .{ .has_compactable_context = true }));
+    try std.testing.expect(!shouldRecoverContextOverflow(bare, .{ .has_compactable_context = true, .refused_for_length = true, .recovery_available = false }));
 }
 
 fn containsRoute(routes: []const []const u8, route: []const u8) bool {
@@ -8520,6 +8711,9 @@ const UntriedImagesResend = struct {
     /// The refused request reached no model.
     replay_safe: bool = true,
     cancelled: bool = false,
+    /// The refusal names the request's model as missing, so another model,
+    /// not an image, is the answer.
+    model_missing: bool = false,
 };
 
 /// Whether a refused request goes again once without the images its model
@@ -8531,6 +8725,7 @@ fn shouldResendWithoutUntriedImages(failure: agent_stream_provider.Failure, rese
     return !resend.cancelled and
         !resend.already_resent and
         !resend.out_of_credits and
+        !resend.model_missing and
         resend.replay_safe and
         resend.untried_images > 0 and
         refused and
@@ -8550,6 +8745,7 @@ test "a refused request with new images goes again once without them" {
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .cancelled = true }));
     // Refusals with their own handling.
     try std.testing.expect(!shouldResendWithoutUntriedImages(refusal, .{ .untried_images = 1, .out_of_credits = true }));
+    try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request }, .{ .untried_images = 1, .model_missing = true }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .detail = @constCast("prompt is too long: 1077372 tokens > 1000000 maximum") }, .{ .untried_images = 1 }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .needs_account_change = true }, .{ .untried_images = 1 }));
     try std.testing.expect(!shouldResendWithoutUntriedImages(.{ .kind = .invalid_request, .daily_limit = true }, .{ .untried_images = 1 }));
@@ -9111,7 +9307,7 @@ const ProviderEventContext = struct {
 /// A call the provider ran streamed its final result, so its row ends now,
 /// as it would when the reply ends. Until a row ends, the rows after it stay
 /// out of terminal history, and the reply often streams its whole answer
-/// after its searches (FXC-3544). The step's end skips a row ended here.
+/// after its searches. The step's end skips a row ended here.
 fn finishStreamedProviderCall(ctx: *ProviderEventContext, call: ToolCall) void {
     const stream = ctx.stream;
     const visible = stream.provisional_statuses.visibleId(call) != null;
@@ -9199,12 +9395,7 @@ fn optionalBytesEqual(current: ?[]const u8, next: []const u8) bool {
     return std.mem.eql(u8, value, next);
 }
 
-/// Refreshes the job's login in `mode` and takes it, with its team, through
-/// `adoptJobCredential`. `rejected_token`, with `.force`, is the access token
-/// the provider just answered 401 for: the saved login then rotates only while
-/// it still holds that token (`tests/tla/auth/SharedLoginRefresh.tla`
-/// NoRedundantRotation).
-fn refreshGatewayCredentialForJob(
+fn refreshGatewayCredentialForJobPinned(
     deps: *const AgentRuntimeDeps,
     alloc: Allocator,
     job: *QueuedPrompt,
@@ -9214,10 +9405,55 @@ fn refreshGatewayCredentialForJob(
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
     trace_ctx: TraceContext,
+    no_active_google_account: *bool,
+    pin_gateway_team: bool,
 ) !bool {
-    const refreshed = (try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
+    no_active_google_account.* = false;
+    const refreshed = (if (rejected_token == null)
+        try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job.*), mode, trace_ctx, no_active_google_account)
+    else
+        try loadJobCredential(deps, alloc, job.*, mode, rejected_token, trace_ctx)) orelse return false;
+    if (pin_gateway_team) {
+        // An fx login with no account_id of its own, whose token changed
+        // since the turn began, such as one an older fx renewed: only a token
+        // the issuer names the same account as the turn's own may replace it.
+        // A check the process made against an account it learned elsewhere
+        // is not enough: that account can be another than the turn's. The
+        // turn's own token goes on only while later reads check against its
+        // account, since a 401 on it renews from the saved login
+        // (`tests/tla/auth/LoginPerTeam.tla` TurnPick).
+        if (fxLoginTokenChanged(job.*, refreshed, active_api_key.*)) switch (credential_renewal.turnAccountProof(deps, alloc, active_api_key.*, refreshed.token, trace_ctx)) {
+            .same => {},
+            .turn_bound => {
+                credential_renewal.free(alloc, refreshed);
+                debug_trace.eventf("recovery", "root_model_pick_kept_turn_token", trace_ctx, "reason=fx_login_account_unproved", .{});
+                return false;
+            },
+            .unproven => {
+                credential_renewal.free(alloc, refreshed);
+                debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=fx_login_account_unproven", .{});
+                return error.FxLoginAccountUnproven;
+            },
+        };
+        const team_changed = if (refreshed.gateway_team) |team|
+            !optionalBytesEqual(job.gateway_team, team)
+        else
+            job.credential_source == .fx_login and job.gateway_team != null;
+        if (team_changed) {
+            credential_renewal.free(alloc, refreshed);
+            debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=gateway_team_changed", .{});
+            return error.IdentityChanged;
+        }
+    }
     try adoptJobCredential(alloc, job, job_arena, mode, refreshed, active_api_key, owned_api_key, trace_ctx);
     return true;
+}
+
+/// Whether `refreshed`, an fx login with no account_id of its own, is a token
+/// other than the turn's `active_token`.
+fn fxLoginTokenChanged(job: QueuedPrompt, refreshed: RefreshedGatewayCredential, active_token: []const u8) bool {
+    return job.credential_source == .fx_login and job.account_id == null and
+        !std.mem.eql(u8, refreshed.token, active_token);
 }
 
 fn loadJobCredential(
@@ -9313,7 +9549,7 @@ fn renewRejectedCredentialForJob(
     job_arena: Allocator,
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
-    google_sign_in_required: *bool,
+    sign_in_detail: *?[]const u8,
     trace_ctx: TraceContext,
 ) !bool {
     // A host can free the active key while it loads the stored one, such as
@@ -9322,7 +9558,7 @@ fn renewRejectedCredentialForJob(
     const rejected = try alloc.dupe(u8, active_api_key.*);
     defer secret.zeroAndFree(alloc, rejected);
     const renewal = try credential_renewal.renewRejected(deps, alloc, jobSignIn(job.*), rejected, trace_ctx);
-    google_sign_in_required.* = renewal.google_sign_in_required;
+    sign_in_detail.* = renewal.sign_in_detail;
     // Adopt the stored one even when it is the rejected token: the job then
     // owns the bytes it holds if the forced refresh gives nothing.
     if (renewal.stored) |stored| adoptJobCredential(alloc, job, job_arena, .reload, stored, active_api_key, owned_api_key, trace_ctx) catch |err| {
@@ -9444,9 +9680,6 @@ fn pushUnsafeNoRetryStatus(
     });
 }
 
-/// A turn that can never recover hands the user's prompt back to the composer
-/// so nothing typed is lost. Only genuine user turns restore: resumed recovery
-/// jobs and subagent turns keep their own state.
 /// fx's words for why it could not send a request, cut to what the status
 /// line takes, with a mark where it was cut, so a long reason still shows.
 /// Borrows `buf`.
@@ -9469,46 +9702,134 @@ test "a reason too long for the status line is cut at a whole character, with a 
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
 }
 
-fn restorePromptAfterTerminalFailure(
+/// Gives a turn's prompt back to the person's composer when no model
+/// answered it, so the person owns it again and the conversation does not:
+/// the host leaves the turn out and keeps the prompt as an unsent input in
+/// one write (`AgentRuntimeDeps.give_back_prompt`), and the next request
+/// holds it only if the person sends it again (`tests/tla/session/GiveBack.tla`
+/// NoDoubleInstruction). A turn whose prompt cannot go back whole, such as
+/// one with images, keeps it and gives back a copy (`copy_prompt_back`).
+const PromptReturn = struct {
     deps: *const AgentRuntimeDeps,
-    job: QueuedPrompt,
-    config: Config,
-) void {
-    if (job.resumed.checkpoint != null) return;
-    handPromptBack(deps, job, config.origin);
-}
+    finalization: *TurnFinalizationGuard,
+    origin: runtime_config.TurnOrigin,
+    /// The turn's end flags that its later saves check: once the prompt went
+    /// back, none of them saves the turn.
+    persisted: *bool,
+    materializing: *bool,
 
-/// A provider switch ended the request while it waited for the person. The
-/// request was built for the provider they left, so it never resends; the
-/// prompt goes back to the composer to send on the new one, also for a turn
-/// a relaunch resumed, since the person chose to leave its request.
-fn restorePromptAfterSwitch(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
-    debug_trace.logf("recovery", "provider switch ended the waiting request; its prompt goes back to the composer", .{});
-    handPromptBack(deps, job, origin);
-}
+    const Outcome = enum { given_back, copied, kept };
 
-/// Puts the main conversation's prompt back in the composer and withdraws
-/// its accepted input. A subagent has no composer, and only the person's own
-/// prompt goes back: the composer sends what it holds as the person's words,
-/// so a subagent's report or a parent's task would speak as them (R4.4).
-fn handPromptBack(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
-    if (origin != .root or job.author != .user) return;
-    const restore = deps.restore_failed_prompt orelse return;
-    const prompt = std.mem.trim(u8, job.prompt, " \t\r\n");
-    if (prompt.len == 0) return;
-    restore(deps.ctx, prompt) catch |err| {
-        debug_trace.logf("agent", "failed to restore terminal-failure prompt err={s}", .{@errorName(err)});
-        return;
+    /// The path that ends the turn, which decides whether a prompt that
+    /// cannot go back whole goes back as a copy.
+    const Copy = enum {
+        /// A failure the turn does not recover from. A turn a relaunch
+        /// resumed from its checkpoint keeps its prompt.
+        failure,
+        /// A provider switch ended the request, also of a resumed turn,
+        /// since the person chose to leave its request.
+        provider_switch,
+        /// Esc on a request a model refused. As for `failure`, a turn
+        /// resumed from its checkpoint keeps its prompt.
+        cancel,
     };
-    if (comptime runtime_profile.host.durable_sessions) {
-        if (job.input_id) |input_id| {
-            if (deps.withdraw_accepted_input) |withdraw| {
-                withdraw(deps.ctx, input_id) catch |err| {
-                    debug_trace.logf("agent", "failed to withdraw restored terminal-failure prompt err={s}", .{@errorName(err)});
-                };
-            }
-        }
+
+    /// Gives `job`'s prompt back if nothing answered it (`nothingAnsweredYet`):
+    /// whole when it can, or else as a copy, as `copy` allows. Returns what
+    /// went back, now or earlier in the turn.
+    fn giveBack(self: PromptReturn, job: QueuedPrompt, answered_nothing: bool, copy: Copy) Outcome {
+        if (!answered_nothing) return if (self.finalization.given_back) .given_back else .kept;
+        if (self.giveBackWhole(job)) return .given_back;
+        return if (self.copyBack(job, copy)) .copied else .kept;
     }
+
+    /// Gives `job`'s unanswered prompt back whole, if it can go back
+    /// (`givesPromptBack`). Returns whether it went back, now or earlier in
+    /// the turn.
+    fn giveBackWhole(self: PromptReturn, job: QueuedPrompt) bool {
+        if (self.finalization.given_back) return true;
+        if (!givesPromptBack(job, self.origin)) return false;
+        const give_back = self.deps.give_back_prompt orelse return false;
+        give_back(self.deps.ctx, job.prompt, job.input_id) catch |err| {
+            debug_trace.logf("agent", "prompt kept in the turn turn_id={d} prompt_bytes={d} reason=give_back_failed err={s}", .{ self.finalization.turn_id, job.prompt.len, @errorName(err) });
+            return false;
+        };
+        self.finalization.given_back = true;
+        self.persisted.* = true;
+        self.materializing.* = true;
+        debug_trace.logf("agent", "prompt given back turn_id={d} prompt_bytes={d}", .{ self.finalization.turn_id, job.prompt.len });
+        return true;
+    }
+
+    /// Puts a copy of the person's prompt in the composer, as fx did before
+    /// prompts went back whole. The text goes without its images.
+    fn copyBack(self: PromptReturn, job: QueuedPrompt, copy: Copy) bool {
+        if (self.finalization.prompt_copied) return true;
+        if (self.origin != .root or job.author != .user) return false;
+        if (copy != .provider_switch and job.resumed.checkpoint != null) return false;
+        const copy_prompt_back = self.deps.copy_prompt_back orelse return false;
+        const text = if (copy == .cancel) job.prompt else std.mem.trim(u8, job.prompt, " \t\r\n");
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return false;
+        const why: worker_runtime.PromptCopy = if (copy == .cancel) .after_cancel else .after_failure;
+        copy_prompt_back(self.deps.ctx, text, why, if (copy == .cancel) null else job.input_id) catch |err| {
+            debug_trace.logf("agent", "prompt copy not given back turn_id={d} prompt_bytes={d} err={s}", .{ self.finalization.turn_id, text.len, @errorName(err) });
+            return false;
+        };
+        self.finalization.prompt_copied = true;
+        debug_trace.logf("agent", "prompt copied back turn_id={d} prompt_bytes={d} images={d}", .{ self.finalization.turn_id, text.len, job.images.len });
+        return true;
+    }
+};
+
+/// Whether `job`'s prompt can go back to the composer whole. Only the
+/// person's own prompt to the main conversation goes back: the composer
+/// sends what it holds as their words, so a subagent's report or a parent's
+/// task would speak as them (R4.4). The composer cannot take images back,
+/// and a turn a relaunch resumed continues one an earlier run started, so
+/// both keep their prompt.
+fn givesPromptBack(job: QueuedPrompt, origin: runtime_config.TurnOrigin) bool {
+    if (origin != .root or job.author != .user or job.delivery != .ordinary) return false;
+    if (job.images.len > 0) return false;
+    if (job.resumed.checkpoint != null or job.resumed.request != null or job.resumed.stop != null) return false;
+    return std.mem.trim(u8, job.prompt, " \t\r\n").len > 0;
+}
+
+/// A turn left out of the conversation takes with it what it saved once
+/// for the whole conversation: the project rules and the toolbox menu it
+/// sent first (D93, D103). So the next turn saves them again, and a resume
+/// sends what that turn sent. The runtime context and the effort come from
+/// the history each turn (D94, D106).
+fn forgetConversationRecords(agent: *runtime_agent.Agent, agent_alloc: Allocator, finalization: *const TurnFinalizationGuard) void {
+    if (finalization.saved_sent_rules != null) agent.sent_rules.unsaved = true;
+    if (finalization.saved_toolbox_menu != null) agent.toolbox_menu.clear(agent_alloc);
+}
+
+/// Whether the turn is still at its first request with nothing from the
+/// model: no finished step, no streamed text, no started tool, and only
+/// notes fx wrote itself in the turn so far, such as the runtime context
+/// update after a model or effort change (D94) or hook context. Only then
+/// is the prompt still the person's to send again.
+fn nothingAnsweredYet(step: usize, within_turn_suffix: []const ChatMessage, streamed_text: bool, tool_started: bool) bool {
+    if (step != 0 or streamed_text or tool_started) return false;
+    for (within_turn_suffix) |message| {
+        if (!message.context_note and !message.recovery_prompt) return false;
+    }
+    return true;
+}
+
+test "only fx's own notes leave a first request unanswered" {
+    const runtime_update: ChatMessage = .{ .role = .system, .content = "model changed", .context_note = true };
+    const hook_context: ChatMessage = .{ .role = .user, .content = "fx hook context", .recovery_prompt = true };
+    const steering: ChatMessage = .{ .role = .user, .content = "also check the tests" };
+    const tool_call: ChatMessage = .{ .role = .assistant, .content = "reading" };
+
+    try std.testing.expect(nothingAnsweredYet(0, &.{}, false, false));
+    try std.testing.expect(nothingAnsweredYet(0, &.{ runtime_update, hook_context }, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{ runtime_update, steering }, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{tool_call}, false, false));
+    try std.testing.expect(!nothingAnsweredYet(1, &.{}, false, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{runtime_update}, true, false));
+    try std.testing.expect(!nothingAnsweredYet(0, &.{runtime_update}, false, true));
 }
 
 /// Whether a turn that a failure ends with nothing else to save ends in the
@@ -9516,9 +9837,10 @@ fn handPromptBack(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runt
 /// left open, a later launch would call it interrupted and send it again
 /// (`tests/tla/recovery/Resume.tla` EndFail). A request fx closed for a
 /// closed window keeps its turn open with a clean record for the next
-/// launch to resume (Close).
+/// launch to resume (Close). A turn whose prompt went back has nothing left
+/// in the log to end (`PromptReturn`).
 fn endsSavedTurnAsFailed(finalization: *const TurnFinalizationGuard, request_closed: bool) bool {
-    return finalization.state == .open and finalization.turn_saved and !request_closed;
+    return finalization.state == .open and finalization.turn_saved and !request_closed and !finalization.given_back;
 }
 
 /// The error a failed turn reports when the write that ends it fails too.
@@ -9797,7 +10119,7 @@ pub fn processAgentPrompt(
     {
         effective_lifecycle.scope.subagent_id = effective_config.subagent_id;
     }
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (effective_lifecycle.user_hooks) |hooks_runtime| hooks_runtime.refresh();
     }
     agent.startTurn();
@@ -9827,7 +10149,7 @@ pub fn processAgentPrompt(
         const outcome = observedTurnOutcome(observed_error, finalization.outcome);
         // The user's Interrupt hooks run once, after the turn has ended, for a cancel the user
         // made. The cancel flag is no longer read here, so the hooks get no cancel of their own.
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             if (finalization.ended_by_user) {
                 var interrupt_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
                 defer interrupt_arena.deinit();
@@ -9884,8 +10206,8 @@ fn appendPermissionFeedbackAfterToolResult(
 }
 
 test "a feedback event that push_event refuses is freed once" {
-    // From #5275's deep review: push_event frees the event when it fails,
-    // and an errdefer here freed it again.
+    // push_event frees the event when it fails, so no errdefer here frees it
+    // again.
     const support = @import("tests/support.zig");
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
@@ -10645,7 +10967,7 @@ fn processQueuedPromptInner(
     var turn_hooks = runtime_user_hooks.TurnHooks.init(lifecycle, deps, turn_id, null, job.permission_mode);
     turn_hooks.sessionStart(arena, job.history.len > 0);
     var prompt_context: ?[]const u8 = null;
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         const person_prompt = config.origin == .root and job.author == .user and job.mail == .none and
             job.resumed.checkpoint == null and job.resumed.request == null;
         if (person_prompt) {
@@ -10839,7 +11161,9 @@ fn processQueuedPromptInner(
             debug_trace.logf("skills", "explicit skill note queued index={d} bytes={d}", .{ explicit_note_index.?, section.text.len });
         }
     }
-    agent.restoreRequestTokenCalibration(job.history, try model_provider.routeKey(arena, job.provider, job.model));
+    const job_route = try model_provider.routeKey(arena, job.provider, job.model);
+    agent.restoreRequestTokenCalibration(job.history, job_route);
+    agent.restoreLearnedContextWindow(job.history, job_route);
     const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
     // A resumed conversation sends the rules its instructions held (D93).
     const rules_attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
@@ -10960,6 +11284,10 @@ fn processQueuedPromptInner(
     };
 
     var stop_state = CommonStopState{};
+    // A turn whose prompt went back takes the records it saved for the
+    // conversation with it, but its requests borrow the toolbox menu, so they
+    // are forgotten only once nothing of the turn reads them.
+    defer if (finalization.given_back) forgetConversationRecords(agent, lifecycle.outcome_allocator, finalization);
     processQueuedPromptLoop(
         deps,
         semantic_presentation,
@@ -11174,7 +11502,7 @@ fn permissionDeniedModelOutput(
             if (outcome.auto_review_result) |result| result.rationale else null,
             outcome.auto_review_failure,
         ),
-        .user_denied, .auto_denied, .policy_denied, .permission_required => tool_result_errors.toolPermissionDeniedJson(
+        .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => tool_result_errors.toolPermissionDeniedJson(
             alloc,
             tool_name,
             reason,
@@ -11198,7 +11526,7 @@ fn activeCredentialLease(
 fn reviewFeedbackMemory(reason: types.ToolPermissionDenialReason) ?types.ToolResultMemory {
     return switch (reason) {
         .review_caution, .review_evidence_incomplete, .review_unavailable => .{ .review_feedback = true },
-        .user_denied, .auto_denied, .policy_denied, .permission_required => null,
+        .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => null,
     };
 }
 
@@ -11229,6 +11557,14 @@ fn buildToolExecutionRootUserContext(
         root_user_context,
         trusted_permission_feedback.items,
     );
+}
+
+/// Whether a request's images can go through the vision tool: the provider
+/// offers it, it is registered, and the model takes tools, since the fallback
+/// asks the model to call it.
+fn visionToolReachable(deps: *const AgentRuntimeDeps, config: Config, capabilities: model_capabilities.Capabilities) bool {
+    return config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null and
+        !capabilities.refuses_tools;
 }
 
 /// The vision tool mode the request offers, for the mode the image route chose.
@@ -11632,7 +11968,7 @@ fn markCacheBreakpoint(stable: []ChatMessage) void {
     if (stable.len > 0) stable[stable.len - 1].cache_breakpoint = true;
 }
 
-pub const ContextCompactionRequest = struct {
+const ContextCompactionRequest = struct {
     operation_id: ?compaction_activity.OperationId = null,
     activity_origin: compaction_activity.Origin,
     failure_provenance: ?*?compaction_activity.ErrorProvenance = null,
@@ -11644,7 +11980,7 @@ pub const ContextCompactionRequest = struct {
     instructions: ?[]const u8 = null,
 };
 
-pub const BeforeSummary = struct {
+const BeforeSummary = struct {
     context: *anyopaque,
     run_fn: *const fn (context: *anyopaque) anyerror!void,
 };
@@ -11699,11 +12035,13 @@ test "a /compact resolves capabilities that name no context window, and keeps th
 }
 
 /// The sizes a `/compact` works with. It runs outside a turn, so first it
-/// takes the calibration `history` saved for `provider`'s `model`, as a
-/// turn's first request does: after a resume, or once the conversation came
-/// back to them from another provider or model.
+/// takes the calibration and the learned context window `history` saved for
+/// `provider`'s `model`, as a turn's first request does: after a resume, or
+/// once the conversation came back to them from another provider or model.
 pub fn manualCompactionSize(arena: Allocator, agent: *runtime_agent.Agent, history: []const types.HistoryTurn, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) Allocator.Error!compactor.Size {
-    agent.restoreRequestTokenCalibration(history, try model_provider.routeKey(arena, provider, model));
+    const route = try model_provider.routeKey(arena, provider, model);
+    agent.restoreRequestTokenCalibration(history, route);
+    agent.restoreLearnedContextWindow(history, route);
     return compactionSize(agent, capabilities, percent, provider, model);
 }
 
@@ -11735,11 +12073,35 @@ test "a /compact takes the calibration its history saved for its own provider an
     try std.testing.expect(elsewhere.correction == null);
 }
 
+test "compaction stays below a learned context window only where the catalog gives none" {
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "private/model").compact_at_tokens);
+
+    agent.learnContextWindow("gateway\x00private/model", 100_000);
+    const learned = compactionSize(&agent, .{}, 80, .gateway, "private/model");
+    try std.testing.expectEqual(@as(?usize, 80_000), learned.compact_at_tokens);
+    // It sets when to compact, never a size that stops a send.
+    try std.testing.expectEqual(@as(?usize, null), learned.usable_tokens);
+    // The catalog's window wins, and another model learned nothing.
+    try std.testing.expectEqual(@as(?usize, 400_000), compactionSize(&agent, .{ .context_window = 500_000 }, 80, .gateway, "private/model").compact_at_tokens);
+    try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "other/model").compact_at_tokens);
+}
+
 /// The sizes compaction works with for `provider`'s `model`, including what
-/// `agent` measured of its recent requests to them: their fixed part, and how
-/// far fx's token estimate ran from the provider's count.
+/// `agent` measured of its recent requests to them: their fixed part, how
+/// far fx's token estimate ran from the provider's count, and the context
+/// window it learned when the catalog gives none.
 fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabilities.Capabilities, percent: u8, provider: model_provider.ProviderId, model: []const u8) compactor.Size {
     var size = compactor.Size.of(capabilities, percent);
+    // A learned window only says when to compact. It never stops a send:
+    // only a request the model takes can show it was wrong
+    // (`runtime_agent.Agent.noteTakenRequest`).
+    if (capabilities.context_window == null) if (agent.learnedContextWindow(provider.label(), model)) |tokens| {
+        var learned = capabilities;
+        learned.context_window = std.math.cast(u32, tokens) orelse std.math.maxInt(u32);
+        size.compact_at_tokens = compactor.Size.of(learned, percent).compact_at_tokens;
+    };
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
@@ -12629,11 +12991,12 @@ fn processQueuedPromptLoop(
     earlier_run: *EarlierRun,
 ) !void {
     // A refresh can move the job to another Vercel team (see
-    // `refreshGatewayCredentialForJob`), so the loop keeps its own copy.
+    // `refreshGatewayCredentialForJobPinned`), so the loop keeps its own copy.
     var job = initial_job;
     var request_capabilities = initial_request_capabilities;
     // The image route core's turn state. This loop is its shell: it runs each
-    // effect `image_route.step` returns and feeds the result back.
+    // effect `image_route.step` returns and feeds the result back, and tells
+    // it when a pick moves the turn to another model (`modelChangedForImages`).
     var image_route_state = image_route.step(.{}, .{ .turn_started = request_capabilities.image_input_support }).state;
     const history_messages = history_messages_ptr.*;
     var within_turn_suffix = within_turn_suffix_ptr.*;
@@ -12786,6 +13149,13 @@ fn processQueuedPromptLoop(
         .interrupted_persisted_out = interrupted_persisted_ptr,
     };
     defer result_scope.release();
+    const prompt_return: PromptReturn = .{
+        .deps = deps,
+        .finalization = finalization,
+        .origin = config.origin,
+        .persisted = &interrupted_persisted,
+        .materializing = &stop_state.terminal_materializing,
+    };
     var silent_tool_steps: usize = 0;
     var continuation_injected = false;
     // The last reply stopped for `other` with nothing in it and was answered
@@ -12829,7 +13199,9 @@ fn processQueuedPromptLoop(
     var pending_image_ids: []const usize = initial_pending_image_ids;
     var configured_first_tool_choice_pending = true;
     var active_presentation_group_id: ?types.ToolPresentationGroupId = null;
-    const selected_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
+    // The person's speed for this request: every save of the turn names it,
+    // and a model picked with another speed changes it below.
+    var selected_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
     const selected_ultrafast_mode = job.agent_settings.ultrafast_mode;
     const selection_changed = if (job.resumed.checkpoint) |checkpoint|
         recoverySelectionChanged(
@@ -12850,7 +13222,7 @@ fn processQueuedPromptLoop(
             return error.RecoveryCredentialAuthorityChanged;
         }
     }
-    const route_fast_mode = if (selection_changed)
+    var route_fast_mode = if (selection_changed)
         selected_fast_mode
     else if (job.resumed.checkpoint) |checkpoint|
         checkpoint.fast_mode
@@ -12858,9 +13230,9 @@ fn processQueuedPromptLoop(
         selected_fast_mode;
     var fast_unavailable_notified = false;
     var ultrafast_unconfirmed_notified = false;
-    // The notice waits until the reply it is about has shown.
-    var ultrafast_notice_pending = false;
-    defer if (ultrafast_notice_pending) debug_trace.logf("agent", "dropped the unconfirmed Ultrafast notice: its reply never showed", .{});
+    // The notices wait until the reply they are about has shown.
+    var reply_notices: PendingReplyNotices = .{};
+    defer reply_notices.traceDropped();
     // Attachment pixel sizes probed during this turn, so each step does not
     // reread every attachment snapshot. Entries live in the turn arena.
     var attachment_dimensions: image_attachments.AttachmentDimensionCache = .empty;
@@ -12925,9 +13297,9 @@ fn processQueuedPromptLoop(
             pending_context_notes.clearRetainingCapacity();
         }
         current_step_index = step + 1;
-        const resend_effort = length_resend_effort;
+        var resend_effort = length_resend_effort;
         length_resend_effort = null;
-        const step_effort = resend_effort orelse job.agent_settings.effort;
+        var step_effort = resend_effort orelse job.agent_settings.effort;
         if (deps.observer) |observer| if (!joined_by_steering) observer.beginStep(current_step_index);
         var step_scope: StepExitScope = .{
             .deps = deps,
@@ -12959,7 +13331,8 @@ fn processQueuedPromptLoop(
             .step_ctx = step_ctx,
             .stop_state = stop_state,
             .finish_trace = &finish_trace,
-            .origin = config.origin,
+            .prompt_return = prompt_return,
+            .step = step,
         };
         // What ran since the last check, such as the turn's prompt image
         // save, can be a host wait that a one-thread host does not pulse.
@@ -13053,7 +13426,9 @@ fn processQueuedPromptLoop(
             // Each attempt decides it from the request it builds.
             .response_language_hold_until_completion = false,
             .provisional_statuses = .{
+                .step_id = step_ctx.step_id,
                 .presentation_group_id = presentation_group_id,
+                .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
             },
         };
         step_scope.stream_ctx = &stream_ctx;
@@ -13134,7 +13509,7 @@ fn processQueuedPromptLoop(
         // The next send reads the stored credential again, after a sign-in.
         var credential_reload_pending = false;
         var auth_retry_used = false;
-        var google_sign_in_required = false;
+        var sign_in_detail: ?[]const u8 = null;
         // The gateway's reason for refusing this request's login is on
         // screen; its resends do not repeat it.
         var auth_reason_shown = false;
@@ -13142,7 +13517,12 @@ fn processQueuedPromptLoop(
         // Malformed tool calls this step has answered with feedback.
         var malformed_tool_call_feedbacks: usize = 0;
         var skip_next_preflight_refresh = false;
+        // The last credential check found no Google account active.
+        var preflight_no_active_google_account = false;
         var context_overflow_recovery: ContextOverflowRecoveryState = .ready;
+        // Its size becomes the model's learned context window once a request
+        // after the compaction is accepted, which proves the length was the cause.
+        var unknown_window_refusal: ?UnknownWindowRefusal = null;
         var request_size_retries: usize = 0;
         // The route and images of the last request refused for its size.
         var request_images_last_refused: ?SizeRefusal = null;
@@ -13211,7 +13591,7 @@ fn processQueuedPromptLoop(
                 // dropped with its other events (`tests/tla/recovery/Resume.tla`
                 // EndFail).
                 if (request_recovery.endedForSwitch()) {
-                    step_cancel.handBackIfSwitched(&request_recovery);
+                    step_cancel.handBackIfSwitched(&request_recovery, &stream_ctx);
                     try step_cancel.endTurnForSwitch(&request_recovery, &stream_ctx);
                     return;
                 }
@@ -13225,6 +13605,7 @@ fn processQueuedPromptLoop(
             }
         }
 
+        var pending_root_model_wait_gen: u64 = 0;
         attempt: while (true) {
             // Every attempt of the request starts here: the first, each
             // resend, and the rebuild after a compaction that finished as
@@ -13246,19 +13627,87 @@ fn processQueuedPromptLoop(
                 },
                 .interrupted => return,
             };
-            google_sign_in_required = false;
+            sign_in_detail = null;
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
                 call_rows.beginAttempt(&request_recovery);
             }
 
-            // A subagent's send that the person's model pick made, at once or
-            // after the resend it waited on failed, goes out on that model
-            // (`tests/tla/subagent/ViewWaits.tla` ModelChosen). A root request
-            // keeps its own model.
             const picked_model = request_recovery.takePickedModel();
-            if (picked_model and config.origin != .root) try applyContinuedSelection(deps, arena, &job, &request_capabilities);
+            const root_wait_gen = pending_root_model_wait_gen;
+            pending_root_model_wait_gen = 0;
+            var root_model_pick_retry = false;
+            var picked_settings: ?runtime_deps.PickedSettings = null;
+            if (picked_model) {
+                if (config.origin != .root) {
+                    if (try applyContinuedSelection(deps, arena, &job, &request_capabilities, &picked_settings)) modelChangedForImages(&image_route_state, request_capabilities);
+                } else {
+                    if (!try applyRootContinuedSelection(deps, arena, &job, &request_capabilities, root_wait_gen, &picked_settings)) {
+                        debug_trace.eventf("recovery", "root_model_pick_aborted", step_ctx, "reason=selection_unavailable_or_stale gen={d}", .{root_wait_gen});
+                        return error.ModelError;
+                    }
+                    modelChangedForImages(&image_route_state, request_capabilities);
+                    root_model_pick_retry = true;
+                }
+            }
+            if (picked_settings) |settings| {
+                // The effort and speed picked with the model apply from this
+                // request on, as the line that announced the pick says, and
+                // every later save of the turn names that speed as the
+                // person's. A lower effort that a cut reply of the old model
+                // asked for was that model's, so it goes with it.
+                settings.applyTo(&job.agent_settings);
+                resend_effort = null;
+                step_effort = job.agent_settings.effort;
+                route_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
+                selected_fast_mode = route_fast_mode;
+                // The picked model's levels and Fast support decide this
+                // request, as they decide a turn's first one: a model the
+                // held catalog does not describe is read once now. Images
+                // keep their own question (`image_route`).
+                var read_cancelled = false;
+                if (job.agent_settings.ultrafast_mode or requiresResolvedRequestCapabilities(
+                    false,
+                    false,
+                    job.agent_settings.effort,
+                    job.agent_settings.fast_mode,
+                    deps.agent_stream_provider.effortUpdates(job.model),
+                    request_capabilities,
+                )) {
+                    if (deps.resolve_model_capabilities(deps.ctx, arena, job.model)) |resolved| {
+                        request_capabilities = resolved;
+                    } else |err| {
+                        if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                        read_cancelled = true;
+                    }
+                }
+                // While no step of the turn has a reply, the turn decides its
+                // effort again for the picked model, as after a compaction
+                // (D106). A model that takes effort changes as messages gets
+                // the anchor and the picked effort as an update; any other
+                // gets the picked effort itself, and the turn saves no effort
+                // state, as any turn on such a model.
+                if (!hasAssistantStep(within_turn_suffix.items[compacted_suffix_len..])) {
+                    if (deps.agent_stream_provider.effortUpdates(job.model)) {
+                        const asked = job.agent_settings.effort;
+                        const history = if (active_compaction_handoff != null) compaction_history else sentHistory(initial_job);
+                        const decision = try effort_anchor_state.decide(arena, history, request_capabilities.reasoning_efforts.slice(), asked);
+                        finalization.turn_effort = asked;
+                        effort_anchor = decision.anchor;
+                        finalization.effort_update = decision.update;
+                    } else {
+                        finalization.turn_effort = null;
+                        effort_anchor = null;
+                        finalization.effort_update = null;
+                    }
+                    current_user_effective.effort_update = finalization.effort_update;
+                }
+                // A cancel during the read ends where every attempt starts,
+                // with the turn's effort state already the picked model's, so
+                // steering that joins there keeps none of the refused one's.
+                if (read_cancelled) continue :attempt;
+            }
             gateway_model = job.model;
             // A resend without Fast keeps it off for the rest of this request.
             const attempt_fast_mode = route_fast_mode and !request_recovery.send.no_fast;
@@ -13267,17 +13716,29 @@ fn processQueuedPromptLoop(
                 skip_next_preflight_refresh = false;
             } else {
                 skip_next_preflight_refresh = false;
-                _ = try refreshGatewayCredentialForJob(
+                _ = refreshGatewayCredentialForJobPinned(
                     deps,
                     std.heap.c_allocator,
                     &job,
                     arena,
-                    if (credential_reload_pending) .reload else .if_needed,
+                    if (credential_reload_pending or (root_model_pick_retry and job.credential_source == .fx_login)) .reload else .if_needed,
                     null,
                     &active_api_key,
                     &owned_refreshed_api_key,
                     step_ctx,
-                );
+                    &preflight_no_active_google_account,
+                    root_model_pick_retry,
+                ) catch |err| switch (err) {
+                    error.IdentityChanged, error.FxLoginAccountUnproven => {
+                        const restores_prompt = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure) != .kept;
+                        if (err == error.FxLoginAccountUnproven) try deps.pushTurnFailureNotice(if (restores_prompt)
+                            credentials.turn_account_unproven_restored_message
+                        else
+                            credentials.turn_account_unproven_kept_message);
+                        return error.ModelError;
+                    },
+                    else => return err,
+                };
                 credential_reload_pending = false;
             }
             provider_prompt = try build_provider_prompt_with_response_language_control(
@@ -13320,15 +13781,16 @@ fn processQueuedPromptLoop(
             // decision it returns (`tests/tla/image_route/spec/ImageRoute.tla`
             // OneSnapshot).
             const user_images = requestUserImages(recovery_source_messages, current_user_message_index);
-            const request_catalog_failure = if (deps.model_catalog_failure) |failure| failure(deps.ctx) else null;
-            var image_event: image_route.Event = .{ .request_ready = .{
+            var request_catalog_failure = if (deps.model_catalog_failure) |failure| failure(deps.ctx) else null;
+            var image_request: image_route.Request = .{
                 .user_images = job.images.len > 0 or user_images.this_turn,
                 .earlier_images = user_images.earlier,
                 .pending_images = pending_image_ids.len > 0,
                 .tool_images = requestHasToolImages(recovery_source_messages),
-                .fallback = config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null,
+                .fallback = visionToolReachable(deps, config, request_capabilities),
                 .catalog_down = request_catalog_failure != null,
-            } };
+            };
+            var image_event: image_route.Event = .{ .request_ready = image_request };
             var image_decision: ?image_route.Decision = null;
             var image_failure: ?image_route.FailReason = null;
             var notify_catalog_down = false;
@@ -13357,6 +13819,21 @@ fn processQueuedPromptLoop(
                     .fail => |reason| image_failure = reason,
                 };
                 image_event = reply orelse break;
+                // The reply can change the request's other facts too, as for
+                // a picked model the catalog fx held did not list: whether
+                // the model takes tools, and so can call the vision tool, and
+                // whether the catalog is down, which asking may have found
+                // out first. The core gets the request again with both, and
+                // the reply answers that newest request
+                // (`tests/tla/image_route/spec/ImageRoute.tla` RequestReady).
+                request_catalog_failure = if (deps.model_catalog_failure) |failure| failure(deps.ctx) else null;
+                image_request.fallback = visionToolReachable(deps, config, request_capabilities);
+                image_request.catalog_down = request_catalog_failure != null;
+                const refreshed = image_route.step(image_route_state, .{ .request_ready = image_request });
+                // A request delivered while a reply is owed runs nothing
+                // (ImageRoute.tla DuplicateRequestIsQuiet).
+                std.debug.assert(refreshed.effects().len == 0);
+                image_route_state = refreshed.state;
             }
             if (image_failure) |reason| switch (reason) {
                 .capability_unknown => {
@@ -13374,6 +13851,12 @@ fn processQueuedPromptLoop(
                 },
                 .no_native_image => {
                     diagnostics.recordModelCatalogEvent(true, .image_gate, "model={s} image_support=non_native err=SubscriptionNativeImageUnavailable", .{gateway_model});
+                    // A model that takes no tools cannot call the vision tool
+                    // either, so the reason is the model, not the provider.
+                    if (request_capabilities.refuses_tools) {
+                        try deps.push_text(deps.ctx, .{ .turn_failure = try overlay_arena.print(toolless_image_line_format, .{gateway_model}) });
+                        try deps.push_text(deps.ctx, .{ .turn_failure = "\n" });
+                    }
                     return error.SubscriptionNativeImageUnavailable;
                 },
             };
@@ -13554,7 +14037,16 @@ fn processQueuedPromptLoop(
             var sent_effort_labels_buffer: [256]u8 = undefined;
             var sent_effort_labels: std.Io.Writer = .fixed(&sent_effort_labels_buffer);
             const sent_effort_updates = model_capabilities.sentEffortUpdates(provider_opts, request_messages, &sent_effort_labels);
-            const tool_choice: types.ToolChoice = if (recovery_strategy == .reconcile_tool)
+            // A model whose catalog entry leaves `tools` out of its parameters
+            // refuses any request that offers tools, so it gets none and
+            // replies in text. The host shows the notice once in a chat for
+            // each model.
+            const takes_tools = !request_capabilities.refuses_tools;
+            if (!takes_tools) {
+                debug_trace.eventf("agent", "tools_withheld", step_ctx, "model={s} reason=catalog_refuses_tools", .{gateway_model});
+                if (deps.push_session_notice) |push| try push(deps.ctx, "model", try overlay_arena.print(toolless_notice_format, .{gateway_model}));
+            }
+            const tool_choice: types.ToolChoice = if (!takes_tools or recovery_strategy == .reconcile_tool)
                 .none
             else if (configured_first_tool_choice_pending and vision_mode != .required)
                 job.agent_settings.first_call_tool_choice
@@ -13565,12 +14057,12 @@ fn processQueuedPromptLoop(
                 .instructions = gateway_instructions.items,
                 .messages = request_messages,
                 .current_turn_messages = within_turn_suffix.items,
-                .tools = .{
+                .tools = if (takes_tools) .{
                     .registry = deps.tool_registry,
                     .advertised_names = config.advertised_tool_names,
                     .advertised_functions = config.advertised_functions,
                     .selected_dynamic = advertised_dynamic_tools,
-                },
+                } else .{},
                 .tool_choice = tool_choice,
                 .vision_mode = vision_mode,
                 .provider_options = provider_opts,
@@ -13719,6 +14211,7 @@ fn processQueuedPromptLoop(
                     var summary_model: runtime_text_completion.CompactorCaller = .{
                         .observer = deps.observer,
                         .model_calls = turn_model_calls.sink(&job.provider),
+                        .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
                         .stream_provider = deps.agent_stream_provider,
                         .cooperative_transport_pulse = deps.cooperative_transport_pulse,
                         .provider = job.provider,
@@ -14138,7 +14631,13 @@ fn processQueuedPromptLoop(
             // Each send's trace record names its try, so a trace links a
             // failed try to the one that answered.
             model_request.trace_ctx.try_number = request_recovery.tryNumber();
-            const streamed = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
+            // The step's credential check found that the Google account this
+            // turn holds signed out and no account is active: nothing goes out
+            // with its token, and the turn ends with that error.
+            const streamed = if (preflight_no_active_google_account)
+                refusedSignedOutGoogleRequest()
+            else
+                streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
             request_recovery.endSend();
             stream_result = streamed catch |err| {
                 runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, summary_accumulator.finishTokenRequestWithoutUsage(gateway_delivery.load() == .possibly_sent)) catch |progress_err| {
@@ -14341,7 +14840,7 @@ fn processQueuedPromptLoop(
                 }
                 if (reconciliation_tool_violation) {
                     try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
-                    try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
+                    try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
                     try finishUncertainToolReview(
                         deps,
                         &request_recovery,
@@ -14360,10 +14859,10 @@ fn processQueuedPromptLoop(
                         .cause = failure_cause,
                         .diagnostic = failure_diagnostic,
                     });
-                    restorePromptAfterTerminalFailure(deps, job, config);
+                    _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
                 }
                 try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
-                try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
+                try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
                 const failed_assistant_source = stream_ctx.interruption_source_or("");
                 if (stop_state.retained_candidate != null) {
                     try copyLatestStopPartial(
@@ -14404,7 +14903,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -14423,7 +14922,7 @@ fn processQueuedPromptLoop(
                     arena,
                     &active_api_key,
                     &owned_refreshed_api_key,
-                    &google_sign_in_required,
+                    &sign_in_detail,
                     step_ctx,
                 );
                 if (renewed) {
@@ -14440,7 +14939,7 @@ fn processQueuedPromptLoop(
                         if (config.cancel_flag.load(.seq_cst)) recordStoppedReply(deps, &job, &replay_evidence);
                         return err;
                     };
-                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",
@@ -14455,9 +14954,10 @@ fn processQueuedPromptLoop(
                     debug_trace.eventf("gateway", "ultrafast_served_tier", step_ctx, "requested=ultrafast served={s}", .{if (completion.service_tier) |tier| @tagName(tier) else "unconfirmed"});
                     if (completion.service_tier != .ultrafast and !ultrafast_unconfirmed_notified) {
                         ultrafast_unconfirmed_notified = true;
-                        ultrafast_notice_pending = true;
+                        reply_notices.ultrafast_unconfirmed = true;
                     }
                 }
+                if (completion.token_pass_used_up) reply_notices.token_pass_used_up = true;
                 agent.observeUsage(completion.usage);
                 recordReply(deps, &job, &completion.receipt());
                 armCacheWarming(deps, .{
@@ -14546,7 +15046,7 @@ fn processQueuedPromptLoop(
                     .keep,
                 );
                 try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
-                try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
+                try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
                 try finishUncertainToolReview(
                     deps,
                     &request_recovery,
@@ -14591,22 +15091,36 @@ fn processQueuedPromptLoop(
                     reset_stream_for_next_attempt = true;
                     continue;
                 };
+                const window_unknown = request_capabilities.context_window == null;
+                const refused_for_length = if (request_cost_for_attempt) |cost| agent_stream_provider.refusedForLength(failure, .{
+                    .names_no_cause = gateway_error_format.namesNoCause(overlay_arena, failure.detail orelse ""),
+                    .window_unknown = window_unknown,
+                    .request_bytes = cost.serialized_bytes,
+                    .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
+                    .untried_images = (try agent.image_refusals.untried(overlay_arena, attempt_route, try request_image_budget.imageKeys(overlay_arena, request_data.messages))).len,
+                    .out_of_credits = gateway_error_format.namesOutOfCredits(overlay_arena, failure.detail orelse ""),
+                }) else false;
                 if (shouldRecoverContextOverflow(failure, .{
                     .has_compactable_context = has_compactable_context,
                     .replay_safe = attemptReplaySafe(&stream_ctx),
                     .recovery_available = context_overflow_recovery == .ready,
                     .cancelled = config.cancel_flag.load(.seq_cst),
+                    .refused_for_length = refused_for_length,
                 })) {
                     compactor.traceEvent(
                         step_ctx,
                         .provider_overflow_recovery,
-                        "model={s} request_bytes={d} estimated_tokens={d}",
+                        "model={s} request_bytes={d} estimated_tokens={d} cause={s}",
                         .{
                             gateway_model,
                             if (request_cost_for_attempt) |cost| cost.serialized_bytes else 0,
                             if (request_cost_for_attempt) |cost| cost.estimated_input_tokens else 0,
+                            if (agent_stream_provider.isContextOverflow(failure)) "named" else "outgrew_last_taken",
                         },
                     );
+                    if (window_unknown) if (request_cost_for_attempt) |cost| {
+                        unknown_window_refusal = .{ .route = attempt_route, .estimated_tokens = cost.estimated_input_tokens };
+                    };
                     _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
                     stream_result.deinit(arena);
                     stream_result_set = false;
@@ -14704,7 +15218,7 @@ fn processQueuedPromptLoop(
                 continue;
             }
 
-            if (response_failure) |failure| if (isRetryableModelFailure(failure.kind) and !failure.daily_limit) {
+            if (response_failure) |failure| if (failure.kind.resendable() and !failure.daily_limit) {
                 // 429 and 5xx wait and resend through the recovery module,
                 // which honors the server's Retry-After. Esc during the wait
                 // falls through to the cancel path below.
@@ -14841,6 +15355,7 @@ fn processQueuedPromptLoop(
                     .out_of_credits = gateway_error_format.namesOutOfCredits(overlay_arena, failure.detail orelse ""),
                     .replay_safe = attemptReplaySafe(&stream_ctx),
                     .cancelled = config.cancel_flag.load(.seq_cst),
+                    .model_missing = untried.len > 0 and gateway_error_format.namesModelSurelyMissing(overlay_arena, failureStatus(failure), failure.detail orelse "", gateway_model),
                 })) {
                     images_refused_in_step = try std.mem.concat(arena, u64, &.{ images_refused_in_step, untried });
                     try image_refusal_resent_routes.append(arena, attempt_route);
@@ -14867,6 +15382,7 @@ fn processQueuedPromptLoop(
             // request unchanged, and Esc ends the turn through the cancel
             // path below. Cancelling the out-of-credits picker, or choosing
             // another model, ends it on the error.
+            var cancelled_model_rejection = false;
             if (response_failure) |failure| if (request_recovery.canAskUser() and
                 !config.cancel_flag.load(.seq_cst))
             {
@@ -14880,12 +15396,43 @@ fn processQueuedPromptLoop(
                     http_failure_notice_shown = true;
                 }
                 if (needsUserFailureKind(arena, failure, job.credential_source)) |kind| {
+                    const model_rejected = kind == .rejected and gateway_error_format.namesModelNotFound(
+                        arena,
+                        failureStatus(failure),
+                        failure.detail orelse "",
+                        gateway_model,
+                    );
+                    const can_resume_root_model_pick = config.origin == .root and
+                        model_rejected and
+                        stream_ctx.raw_text.items.len == 0 and
+                        !stream_ctx.saw_tool_start;
+                    const wait_gen: u64 = if (can_resume_root_model_pick)
+                        if (deps.set_missing_model_wait) |set_wait| set_wait(deps.ctx, .{
+                            .turn_id = turn_id,
+                            .provider = job.provider,
+                            .credential_source = job.credential_source,
+                            .model = gateway_model,
+                            .account_id = job.account_id,
+                            .gateway_team = job.gateway_team,
+                        }) else 0
+                    else
+                        0;
+                    defer if (wait_gen != 0) if (deps.clear_missing_model_wait) |clear_wait| clear_wait(deps.ctx, wait_gen);
                     // The provider's reason stays visible while fx waits, and
                     // after Esc, so the user knows what to change. A wait for
                     // a sign-in resends now and then; for an fx login it shows
                     // the gateway's reason once, and for another provider
                     // none, as on main, since fx opens the sign-in.
-                    if (kind != .sign_in or (gatewayLogin(job.credential_source) and !auth_reason_shown)) {
+                    // An older fx changed the shared fx login, and fx could not
+                    // check the account: the wait says so, in place of the
+                    // gateway's refusal of the token this chat had.
+                    const older_fx_changed_login = kind == .sign_in and
+                        if (sign_in_detail) |detail| std.mem.eql(u8, detail, credentials.older_fx_changed_login_message) else false;
+                    if (older_fx_changed_login) {
+                        if (!auth_reason_shown) try deps.pushWarningNotice(credentials.older_fx_changed_login_message);
+                        http_failure_notice_shown = true;
+                        auth_reason_shown = true;
+                    } else if (kind != .sign_in or (gatewayLogin(job.credential_source) and !auth_reason_shown)) {
                         try pushWaitingHttpFailureReason(deps, arena, failure, job, request_capabilities);
                         http_failure_notice_shown = true;
                         if (kind == .sign_in) auth_reason_shown = true;
@@ -14898,12 +15445,13 @@ fn processQueuedPromptLoop(
                         request_recovery.sign_in_renewed = .{ .ctx = &stored_sign_in, .check = StoredSignInWatch.renewed };
                     }
                     defer request_recovery.sign_in_renewed = null;
-                    switch (try waitForUser(&request_recovery, deps, kind, failure, job)) {
+                    switch (try waitForUser(&request_recovery, deps, kind, failure, job, if (older_fx_changed_login) credentials.older_fx_changed_login_reason else null, wait_gen != 0)) {
                         .resend => {
+                            pending_root_model_wait_gen = wait_gen;
                             stream_result.deinit(arena);
                             stream_result_set = false;
                             http_failure_notice_shown = false;
-                            google_sign_in_required = false;
+                            sign_in_detail = null;
                             // The resend uses the credential the sign-in stored.
                             if (kind == .sign_in) credential_reload_pending = true;
                             recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
@@ -14911,11 +15459,11 @@ fn processQueuedPromptLoop(
                             continue;
                         },
                         .switch_model => {
-                            // The prompt goes back to the composer before the
-                            // picker opens, so the picker keeps it as the
-                            // draft and the user can send it again on the new
-                            // model.
-                            restorePromptAfterTerminalFailure(deps, job, config);
+                            // An unanswered prompt goes back to the composer
+                            // before the picker opens, so the picker keeps it
+                            // as the draft and the user can send it again on
+                            // the new model.
+                            _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
                             try deps.push_event(deps.ctx, .open_model_picker);
                             // A subagent has no composer to send from again:
                             // its wait stays open across the picker, and the
@@ -14928,22 +15476,26 @@ fn processQueuedPromptLoop(
                                 stream_result.deinit(arena);
                                 stream_result_set = false;
                                 http_failure_notice_shown = false;
-                                google_sign_in_required = false;
+                                sign_in_detail = null;
                                 recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                                 reset_stream_for_next_attempt = true;
                                 continue;
                             }
                         },
                         .use_gemini_api_key => {
-                            restorePromptAfterTerminalFailure(deps, job, config);
+                            _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
                             try deps.push_event(deps.ctx, .open_google_api_key_picker);
                         },
                         // The request was built for the provider the person
-                        // left, so it ends on its failure and the prompt goes
-                        // back to the composer to send on the new one
-                        // (`tests/tla/recovery/Resume.tla` EndFail).
-                        .provider_switched => restorePromptAfterSwitch(deps, job, config.origin),
-                        .cancelled => {},
+                        // left, so it ends on its failure and an unanswered
+                        // prompt goes back to the composer to send on the new
+                        // one (`tests/tla/recovery/Resume.tla` EndFail).
+                        .provider_switched => {
+                            _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .provider_switch);
+                        },
+                        .cancelled => {
+                            cancelled_model_rejection = model_rejected and step_cancel.answeredNothing(&stream_ctx);
+                        },
                     }
                 }
             };
@@ -14979,10 +15531,13 @@ fn processQueuedPromptLoop(
                 // came as it waited to resend or for the person, so its
                 // steering joins the step.
                 const steering_joins_this_step = response_failure != null or settled_disposition != .completed;
-                switch (try step_cancel.endWithSteering(
+                // Esc on a request a model refused before it answered gives
+                // the prompt back in place of an interrupted turn.
+                switch (try step_cancel.endOrGiveBack(
                     stream_ctx.interruption_source_or(attempt_completion.content orelse ""),
                     .turn,
                     steering_joins_this_step or agent_steps.allowsStep(config.agent_step_limit, step + 1),
+                    cancelled_model_rejection,
                 )) {
                     .steered => {
                         steering_joins_step = steering_joins_this_step;
@@ -15069,7 +15624,7 @@ fn processQueuedPromptLoop(
 
             try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
             try runtime_assistant_stream.finishAssistantTail(&stream_ctx);
-            try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
+            try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
 
             const partial_assistant = if (attempt_disposition == .completed)
                 stream_ctx.accepted_source_or(attempt_completion.content orelse "")
@@ -15340,6 +15895,7 @@ fn processQueuedPromptLoop(
                 const finish_reason = attempt_completion.finish_reason.?;
                 const diagnostic = attempt_failure_diagnostic orelse
                     try providerCompletionDiagnostic(arena, attempt_completion, finish_reason.label());
+                finalization.noteFailure(diagnostic);
                 const replay_safe = providerFailureReplaySafe(attempt_completion, &stream_ctx);
                 debug_trace.eventf("agent", "provider_completion_failed", step_ctx, "finish_reason={s} content_bytes={d} tool_call_count={d}", .{
                     finish_reason.label(),
@@ -15348,7 +15904,7 @@ fn processQueuedPromptLoop(
                 });
                 if (attempt_completion.provider_failure_cause == .non_retryable) {
                     try deps.pushTurnFailureNotice(try providerRefusalText(arena, gateway_model, attempt_completion, finish_reason.label()));
-                    restorePromptAfterTerminalFailure(deps, job, config);
+                    _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
                     const failed_assistant_source = stream_ctx.interruption_source_or("");
                     if (stop_state.retained_candidate == null and
                         std.mem.trim(u8, failed_assistant_source, " \t\r\n").len > 0)
@@ -15378,7 +15934,7 @@ fn processQueuedPromptLoop(
                             diagnostic,
                         );
                     }
-                    restorePromptAfterTerminalFailure(deps, job, config);
+                    _ = prompt_return.giveBack(job, step_cancel.answeredNothing(&stream_ctx), .failure);
                 }
 
                 if (finish_reason == .content_filter) {
@@ -15402,6 +15958,24 @@ fn processQueuedPromptLoop(
             if (streamSucceeded(stream_result)) {
                 agent.image_refusals.noteRefused(images_refused_in_step);
                 agent.image_refusals.noteAccepted(attempt_route, try request_image_budget.imageKeys(overlay_arena, request_data.messages));
+                if (request_cost_for_attempt) |taken| {
+                    const refused_here: ?usize = if (unknown_window_refusal) |refusal|
+                        (if (std.mem.eql(u8, refusal.route, attempt_route)) refusal.estimated_tokens else null)
+                    else
+                        null;
+                    if (refused_here) |refused_tokens| {
+                        agent.learnFromRefusal(attempt_route, refused_tokens, taken.estimated_input_tokens);
+                        compactor.traceLog(false, "context window learned model={s} refused_tokens={d} taken_tokens={d} learned={any}", .{
+                            gateway_model,
+                            refused_tokens,
+                            taken.estimated_input_tokens,
+                            agent.learnedContextWindow(job.provider.label(), gateway_model),
+                        });
+                    } else {
+                        agent.noteTakenRequest(attempt_route, taken.estimated_input_tokens);
+                    }
+                }
+                unknown_window_refusal = null;
             }
             successful_gateway_model = gateway_model;
             successful_request_cost = request_cost_for_attempt;
@@ -15486,11 +16060,15 @@ fn processQueuedPromptLoop(
                 if (config.recovery_retry_budget_exhausted) |out| out.* = true;
             }
             if (!http_failure_notice_shown) {
-                const http_detail = if (google_sign_in_required)
-                    credentials.google_sign_in_required_message
+                const http_detail = if (sign_in_detail) |detail|
+                    detail
                 else
                     try httpFailureDetail(arena, failure, job, request_capabilities, request_recovery.canAskUser());
                 try deps.push_http_error(deps.ctx, failureStatus(failure), http_detail, job.credential_source);
+            }
+            const sent_key: ?[]const u8 = if (job.credential_source == .host_managed or active_api_key.len == 0) null else active_api_key;
+            if (try runtime_gateway_step.providerFailureWords(arena, stream_result, sent_key)) |words| {
+                finalization.noteFailure(try prepareExternalFailureDiagnostic(arena, words, "provider_http_error"));
             }
             // The user's StopFailure hooks see the failed request before the turn ends. A detail that
             // cannot be built is traced and the hooks are skipped, so no exit below changes.
@@ -15541,6 +16119,13 @@ fn processQueuedPromptLoop(
                     "http_error",
                     null,
                 );
+                return;
+            }
+            // The prompt went back to the composer: the turn's notes go with
+            // it, and nothing of the turn is saved (`PromptReturn`).
+            if (finalization.given_back) {
+                try finalization.finish(.failed, null, null);
+                finish_trace.finish("http_error");
                 return;
             }
             if (try runtime_finalization.finishExecutionOnlyFailureIfNeeded(
@@ -15825,7 +16410,7 @@ fn processQueuedPromptLoop(
             try stream_ctx.accept_staged_response_language();
             try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
             try runtime_assistant_stream.finishAssistantTail(&stream_ctx);
-            try showPendingUltrafastNotice(deps, &stream_ctx, &ultrafast_notice_pending);
+            try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
         }
         if (output_limit_action) |action| if (action != .end_turn) {
             const calls = cut_reply.?;
@@ -16706,7 +17291,19 @@ fn processQueuedPromptLoop(
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;
         empty_reply_nudged = false;
         if (step_has_content) {
-            try endReply(deps);
+            // `onStreamToolStart` already closed pre-tool prose with "\n" and
+            // `.answer_break` before showing the early pending tool row. Do not
+            // emit another "\n" after that tool row when no text followed it,
+            // or the transcript opens an empty reply before command output.
+            if (deps.pending_tool_headers and
+                stream_ctx.provisional_statuses.hasAnyShown() and
+                stream_ctx.saw_visible_text and
+                !stream_ctx.saw_visible_text_after_tool_start)
+            {
+                try deps.push_text(deps.ctx, .answer_break);
+            } else {
+                try endReply(deps);
+            }
             silent_tool_steps = 0;
         } else {
             silent_tool_steps += 1;
@@ -16726,6 +17323,11 @@ fn processQueuedPromptLoop(
         for (effective_tool_calls) |tool_call| {
             malformed_arguments_retry.observe(tool_call);
         }
+        for (effective_tool_calls, 0..) |*call, call_index| {
+            const order: types.ToolStepOrder = .{ .step_id = step_ctx.step_id, .ordinal = @intCast(call_index) };
+            call.step_order = order;
+            if (toolbox_subjects[call_index]) |*subject| subject.step_order = order;
+        }
         var settled_vision_ids: std.ArrayList(usize) = .empty;
         step_scope.settled_vision_ids = &settled_vision_ids;
         var parallel_skip_until: usize = 0;
@@ -16736,6 +17338,7 @@ fn processQueuedPromptLoop(
             const identity_call = prepared_tool_call.call();
             var tool_call = toolbox_subjects[tool_call_index] orelse identity_call;
             tool_call.resolved_display_target = effective_tool_calls[tool_call_index].resolved_display_target;
+            tool_call.step_order = effective_tool_calls[tool_call_index].step_order;
             const root_live_permission_mode = snapshotRootPermissionMode(deps);
             const root_action_permission_mode = permissionModeForAction(
                 job.permission_mode,
@@ -17970,6 +18573,7 @@ fn processQueuedPromptLoop(
                 try types.dupeToolCall(call_allocator, tool_call)
             else
                 tool_call;
+            execution_call.step_order = tool_call.step_order;
             const review_attempt_available = action_permission_mode != .auto or
                 turn_review_cache.reviewAttemptAvailable();
             var review_context = buildReviewTurnContext(
@@ -18524,7 +19128,7 @@ fn processQueuedPromptLoop(
                     );
                 };
             }
-            const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .call_id = execution_call.id };
+            const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = execution_call.id };
             const execution_is_command = runtime_tool_presentation.activityKindForCall(deps.tool_registry, tool_call) == .command;
             var execution_error: ?anyerror = null;
             var execution = deps.executeToolCall(.{
@@ -18812,19 +19416,36 @@ fn processQueuedPromptLoop(
                 tool_call,
                 execution,
             );
-            try runtime_tool_presentation.finishExecutedToolStatus(
-                deps,
-                call_allocator,
-                turn_id,
-                execution_call,
-                status_started,
-                tool_display_target,
-                execution,
-                safe_tool_output,
-                prepared.memory,
-                execution.diff_entry,
-                advertised_dynamic_tool_names,
-            );
+            if (status_started) {
+                try runtime_tool_presentation.finishExecutedToolStatus(
+                    deps,
+                    call_allocator,
+                    turn_id,
+                    execution_call,
+                    status_started,
+                    tool_display_target,
+                    execution,
+                    safe_tool_output,
+                    prepared.memory,
+                    execution.diff_entry,
+                    advertised_dynamic_tool_names,
+                );
+            } else if (stream_ctx.provisional_statuses.visibleId(execution_call) != null) {
+                _ = try stream_ctx.provisional_statuses.finishExecutedCall(
+                    deps,
+                    stream_ctx.alloc,
+                    call_allocator,
+                    turn_id,
+                    execution_call,
+                    status_started,
+                    tool_display_target,
+                    execution,
+                    safe_tool_output,
+                    prepared.memory,
+                    execution.diff_entry,
+                    advertised_dynamic_tool_names,
+                );
+            }
             if (status_started) tool_scope.command_replay_capture = null;
             if (execution_is_command) {
                 try deps.push_command_output_complete(deps.ctx, execution_lifecycle_id);
@@ -19319,15 +19940,35 @@ fn breakOpenStreamLine(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assis
 
 const ultrafast_unconfirmed_notice = "Ultrafast was requested, but Gateway did not confirm it was served; this response may have used a standard or lower tier.\n";
 
-/// Shows the notice that Gateway did not confirm Ultrafast once the reply it
-/// is about has shown: after each flush of the stream, and not while the
-/// reply's text is still held for the language check. The line break before
-/// it already records the ended line, and the notice ends its own.
-fn showPendingUltrafastNotice(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assistant_stream.StreamChunkContext, pending: *bool) !void {
-    if (!pending.* or stream_ctx.holdsTextForLanguageCheck()) return;
-    pending.* = false;
-    try breakOpenStreamLine(deps, stream_ctx);
-    try deps.push_text(deps.ctx, .{ .operational = ultrafast_unconfirmed_notice });
+/// The notices about a turn's reply that wait until the reply has shown.
+const PendingReplyNotices = struct {
+    /// Gateway did not confirm Ultrafast.
+    ultrafast_unconfirmed: bool = false,
+    /// AI Gateway credit paid for the reply because the team's Token Pass is
+    /// used up for now.
+    token_pass_used_up: bool = false,
+
+    fn traceDropped(self: PendingReplyNotices) void {
+        if (self.ultrafast_unconfirmed) debug_trace.logf("agent", "dropped the unconfirmed Ultrafast notice: its reply never showed", .{});
+        if (self.token_pass_used_up) debug_trace.logf("agent", "dropped the Token Pass used up notice: its reply never showed", .{});
+    }
+};
+
+/// Shows the pending notices once the reply they are about has shown: after
+/// each flush of the stream, and not while the reply's text is still held
+/// for the language check. The line break before the Ultrafast notice
+/// already records the ended line, and the notice ends its own.
+fn showPendingReplyNotices(deps: *const AgentRuntimeDeps, stream_ctx: *runtime_assistant_stream.StreamChunkContext, pending: *PendingReplyNotices) !void {
+    if (stream_ctx.holdsTextForLanguageCheck()) return;
+    if (pending.ultrafast_unconfirmed) {
+        pending.ultrafast_unconfirmed = false;
+        try breakOpenStreamLine(deps, stream_ctx);
+        try deps.push_text(deps.ctx, .{ .operational = ultrafast_unconfirmed_notice });
+    }
+    if (pending.token_pass_used_up) {
+        pending.token_pass_used_up = false;
+        noteTokenPassUsedUp(deps);
+    }
 }
 
 fn finishFailedTurnWithNotice(
@@ -19578,7 +20219,7 @@ test "eb03: append_steering_guidance carries SteeringMessage.input_id onto ChatM
     try std.testing.expectEqual(@as(?u64, null), suffix.items[1].input_id);
 }
 
-test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and restorePromptAfterTerminalFailure" {
+test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and the prompt's give-back" {
     const support = @import("tests/support.zig");
     const alloc = std.testing.allocator;
     const Capture = struct {
@@ -19586,8 +20227,8 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
         piece_count: usize = 0,
         checkpoint_ids: [2]?u64 = @splat(null),
         checkpoint_count: usize = 0,
-        withdrawn_id: ?u64 = null,
-        restored_count: usize = 0,
+        taken_id: ?u64 = null,
+        given_back_count: usize = 0,
 
         fn appendPiece(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -19600,13 +20241,10 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
             self.checkpoint_count += 1;
         }
         fn clearCheckpoint(_: *anyopaque) !void {}
-        fn restorePrompt(raw: *anyopaque, _: []const u8) !void {
+        fn giveBack(raw: *anyopaque, _: []const u8, taken: ?u64) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.restored_count += 1;
-        }
-        fn withdrawInput(raw: *anyopaque, id: u64) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.withdrawn_id = id;
+            self.given_back_count += 1;
+            self.taken_id = taken;
         }
     };
 
@@ -19620,8 +20258,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
         .set = Capture.setCheckpoint,
         .clear = Capture.clearCheckpoint,
     };
-    test_deps.restore_failed_prompt = Capture.restorePrompt;
-    test_deps.withdraw_accepted_input = Capture.withdrawInput;
+    test_deps.give_back_prompt = Capture.giveBack;
 
     var guard = TurnFinalizationGuard.init(&test_deps, 10, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
     defer guard.deinit();
@@ -19688,10 +20325,22 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     try std.testing.expectEqual(@as(usize, 2), capture.checkpoint_count);
     for (0..2) |i| try std.testing.expectEqual(@as(?u64, 64), capture.checkpoint_ids[i]);
 
-    var fixture = support.PromptFixture{};
-    restorePromptAfterTerminalFailure(&test_deps, job, fixture.config());
-    try std.testing.expectEqual(@as(usize, 1), capture.restored_count);
-    try std.testing.expectEqual(@as(?u64, 64), capture.withdrawn_id);
+    var persisted = false;
+    var materializing = false;
+    const prompt_return: PromptReturn = .{
+        .deps = &test_deps,
+        .finalization = &guard,
+        .origin = .root,
+        .persisted = &persisted,
+        .materializing = &materializing,
+    };
+    try std.testing.expectEqual(PromptReturn.Outcome.kept, prompt_return.giveBack(job, false, .failure));
+    try std.testing.expectEqual(@as(usize, 0), capture.given_back_count);
+    try std.testing.expectEqual(PromptReturn.Outcome.given_back, prompt_return.giveBack(job, true, .failure));
+    try std.testing.expectEqual(PromptReturn.Outcome.given_back, prompt_return.giveBack(job, false, .failure));
+    try std.testing.expectEqual(@as(usize, 1), capture.given_back_count);
+    try std.testing.expectEqual(@as(?u64, 64), capture.taken_id);
+    try std.testing.expect(guard.given_back and persisted and materializing);
 
     var notice_fake = support.FakeAgentRuntimeDeps.init(alloc);
     defer notice_fake.deinit();
@@ -19717,6 +20366,85 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     try std.testing.expectEqual(@as(usize, 1), notice_fake.history_turns.items.len);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.history_turns.items[0].assistant.user.input_id);
     try std.testing.expectEqual(@as(?u64, 64), notice_fake.finish_user_input_id);
+}
+
+test "a prompt with images goes back as one copy that the turn keeps, and a model's answer or a subagent's prompt keeps it with no copy" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        given_back_count: usize = 0,
+        copy_count: usize = 0,
+        text: [64]u8 = undefined,
+        text_len: usize = 0,
+        copy: ?worker_runtime.PromptCopy = null,
+        taken_id: ?u64 = null,
+
+        fn giveBack(raw: *anyopaque, _: []const u8, _: ?u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.given_back_count += 1;
+        }
+        fn copyBack(raw: *anyopaque, prompt: []const u8, copy: worker_runtime.PromptCopy, taken: ?u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.copy_count += 1;
+            @memcpy(self.text[0..prompt.len], prompt);
+            self.text_len = prompt.len;
+            self.copy = copy;
+            self.taken_id = taken;
+        }
+    };
+
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    var test_deps = fake.deps();
+    var images = [_]types.ImageAttachment{.{ .path = @constCast("pixel.png"), .media_type = @constCast("image/png") }};
+    const job: QueuedPrompt = .{
+        .author = .user,
+        .turn_id = 12,
+        .input_id = 65,
+        .prompt = @constCast("  look at [Image #1]\n"),
+        .images = &images,
+        .model = @constCast("gateway/model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+
+    const Case = struct { origin: runtime_config.TurnOrigin, answered_nothing: bool, copy: PromptReturn.Copy, outcome: PromptReturn.Outcome, text: []const u8, why: ?worker_runtime.PromptCopy, taken: ?u64 };
+    const cases = [_]Case{
+        .{ .origin = .root, .answered_nothing = true, .copy = .failure, .outcome = .copied, .text = "look at [Image #1]", .why = .after_failure, .taken = 65 },
+        .{ .origin = .root, .answered_nothing = true, .copy = .provider_switch, .outcome = .copied, .text = "look at [Image #1]", .why = .after_failure, .taken = 65 },
+        .{ .origin = .root, .answered_nothing = true, .copy = .cancel, .outcome = .copied, .text = "  look at [Image #1]\n", .why = .after_cancel, .taken = null },
+        .{ .origin = .root, .answered_nothing = false, .copy = .failure, .outcome = .kept, .text = "", .why = null, .taken = null },
+        .{ .origin = .subagent, .answered_nothing = true, .copy = .failure, .outcome = .kept, .text = "", .why = null, .taken = null },
+    };
+    for (cases) |case| {
+        var capture = Capture{};
+        test_deps.ctx = &capture;
+        test_deps.give_back_prompt = Capture.giveBack;
+        test_deps.copy_prompt_back = Capture.copyBack;
+        var guard = TurnFinalizationGuard.init(&test_deps, 12, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+        defer guard.deinit();
+        var persisted = false;
+        var materializing = false;
+        const prompt_return: PromptReturn = .{
+            .deps = &test_deps,
+            .finalization = &guard,
+            .origin = case.origin,
+            .persisted = &persisted,
+            .materializing = &materializing,
+        };
+        try std.testing.expectEqual(case.outcome, prompt_return.giveBack(job, case.answered_nothing, case.copy));
+        // A second failure in the same turn adds no second copy.
+        try std.testing.expectEqual(case.outcome, prompt_return.giveBack(job, case.answered_nothing, case.copy));
+        try std.testing.expectEqual(@as(usize, 0), capture.given_back_count);
+        try std.testing.expectEqual(@as(usize, if (case.why == null) 0 else 1), capture.copy_count);
+        try std.testing.expectEqualStrings(case.text, capture.text[0..capture.text_len]);
+        try std.testing.expectEqual(case.why, capture.copy);
+        try std.testing.expectEqual(case.taken, capture.taken_id);
+        // The turn keeps the prompt: its saves still run.
+        try std.testing.expect(!guard.given_back and !persisted and !materializing);
+    }
 }
 
 test "pushUnsafeNoRetryStatus records request.attempt() on unsafe_assistant_output and unsafe_tool_start" {
@@ -19836,7 +20564,7 @@ test "file mutation execution freshness gives true reasons for host tools and de
     );
 }
 
-test "FXC-2262: resolveLiveToolAuthority resolves toolbox_lookup calls with target_kind none" {
+test "resolveLiveToolAuthority resolves toolbox_lookup calls with target_kind none" {
     const builtin_tools = @import("../../../builtins/tools.zig");
     const support = @import("tests/support.zig");
     const alloc = std.testing.allocator;

@@ -221,14 +221,14 @@ class ChildProcessTests(Scratch):
 
     def test_a_str_for_a_child_in_bytes_mode_is_refused(self) -> None:
         # As `subprocess.run` refuses it. The refusal stops the child with
-        # SIGTERM, before the SIGKILL after the grace (FXC-4305).
+        # SIGTERM, before the SIGKILL after the grace.
         began = time.monotonic()
         with self.assertRaises(TypeError), default_sigterm():
             child_process.run(["cat"], timeout_s=10, input="in")
         self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
     def test_a_feed_to_a_child_with_no_stdin_pipe_says_so_for_text_and_bytes(self) -> None:
-        # The #4559 gate (N3): a str gave a TypeError about text mode.
+        # A str does not give a TypeError about text mode.
         for data in ("in", b"in"):
             with self.subTest(data=data), child_process.started(["true"], stdout=subprocess.PIPE) as child:
                 with self.assertRaisesRegex(ValueError, "no stdin pipe"):
@@ -238,11 +238,10 @@ class ChildProcessTests(Scratch):
                 child.finish()
 
     def test_a_refused_feed_leaves_the_stdin_pipe_to_a_later_feed(self) -> None:
-        # The #4586 gate (M1): the refused str took the pipe, so the bytes
-        # that followed were refused too and cat never saw its input end.
-        # Then (run 2): a number or a list took the pipe before memoryview
-        # refused it. A view whose bytes are not in one piece could not be
-        # written, and took the pipe too.
+        # A refused str, number, or list does not take the pipe, so the bytes
+        # that follow are not refused too and cat sees its input end. A view
+        # whose bytes are not in one piece cannot be written, and does not take
+        # the pipe either.
         seen = []
         with child_process.started(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
             for refused in ("in", 123, ["x"], memoryview(b"abcd")[::2]):
@@ -255,8 +254,8 @@ class ChildProcessTests(Scratch):
         self.assertEqual(b"in", b"".join(seen))
 
     def test_a_feed_of_a_buffer_that_is_not_bytes_sends_all_its_bytes(self) -> None:
-        # The #4586 gate (N4): an array of 4-byte items sent a quarter of its
-        # bytes, because each write's byte count cut the view by items. The
+        # Each write's byte count cuts the view by bytes, not by items, or an
+        # array of 4-byte items would send a quarter of its bytes. The
         # array is four writes of items long, so this holds whatever the
         # platform's write size is.
         data = array.array("i", range(4 * child_process.WRITE_BYTES))
@@ -273,9 +272,8 @@ class ChildProcessTests(Scratch):
             child_process.run(["true"])
 
     def test_text_read_from_one_child_goes_to_another_unchanged(self) -> None:
-        # The deep review of #4577: `read` kept the byte as a surrogate, but
-        # `feed` encoded with the pipe's strict errors and raised
-        # UnicodeEncodeError.
+        # `read` keeps the byte as a surrogate, so `feed` must not encode with
+        # the pipe's strict errors, which raise UnicodeEncodeError.
         read = child_process.run(["sh", "-c", r"printf 'bad \377\n'"], timeout_s=10, text=True).stdout
         self.assertEqual("bad \udcff\n", read)
         fed = child_process.run(["od", "-An", "-tx1"], timeout_s=10, text=True, input=read)
@@ -285,8 +283,8 @@ class ChildProcessTests(Scratch):
         self.assertEqual(["62", "61", "64", "20", "3f", "0a"], named.stdout.split())
 
     def test_an_empty_errors_name_is_the_caller_s_as_subprocess_takes_it(self) -> None:
-        # The deep review of #4577: "" counted as no name, so the output was
-        # decoded with "surrogateescape" where `subprocess` refuses the name.
+        # "" is a name, not no name: `subprocess` refuses it, so the output is
+        # not decoded with "surrogateescape".
         argv = ["sh", "-c", r"printf 'bad \377\n'"]
         with self.assertRaises(LookupError):
             subprocess.run(argv, capture_output=True, text=True, errors="", timeout=10)
@@ -307,7 +305,7 @@ class ChildProcessTests(Scratch):
         with self.assertRaises(subprocess.TimeoutExpired) as late, default_sigterm():
             child_process.run(["sh", "-c", "echo early; exec sleep 20"], timeout_s=0.5, text=True)
         self.assertEqual("early\n", late.exception.output)
-        # SIGTERM stopped the child, not the SIGKILL after the grace (FXC-4305).
+        # SIGTERM stopped the child, not the SIGKILL after the grace.
         self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
     def test_sigterm_and_sighup_stop_the_child_and_end_the_script_as_they_would(self) -> None:
@@ -322,7 +320,7 @@ class ChildProcessTests(Scratch):
                 # it has when started from a terminal, so the test holds however
                 # its run was started. It sets SIGTERM's too, since the stop
                 # sends it to the child: a child that kept it ignored outlived
-                # it until the SIGKILL after STOP_GRACE_SECONDS (FXC-4211).
+                # it until the SIGKILL after STOP_GRACE_SECONDS.
                 script = self.script(
                     """
                     import signal, sys
@@ -351,8 +349,7 @@ class ChildProcessTests(Scratch):
         # so the script never took the Ctrl-C and the wait timed out. The
         # script sets Python's own handler, which it has when started from a
         # terminal, so the test holds however its run was started. It sets
-        # SIGTERM's default action too, since the stop sends it to the group
-        # (FXC-4211).
+        # SIGTERM's default action too, since the stop sends it to the group.
         fifo = self.fifo()
         script = self.script(
             """
@@ -371,8 +368,8 @@ class ChildProcessTests(Scratch):
         output, _ = script.communicate(timeout=END_SECONDS)
         self.assertIn("KeyboardInterrupt", output)
         self.assertTrue(gone(pid), "the fuzzer's child still runs")
-        # Without SIGTERM's default action, the group ran on until the
-        # SIGKILL after the grace, and the test still passed (FXC-4268).
+        # Without SIGTERM's default action, the group would run on until the
+        # SIGKILL after the grace, and the test would still pass.
         self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
     def test_a_signal_the_script_handles_keeps_its_handler(self) -> None:
@@ -398,7 +395,7 @@ class ChildProcessTests(Scratch):
         output, _ = script.communicate(timeout=END_SECONDS)
         self.assertEqual((0, "pipeline cancelled by SIGTERM\n"), (script.returncode, output))
         self.assertTrue(gone(pid), "the child still runs")
-        # SIGTERM stopped the child, not the SIGKILL after the grace (FXC-4305).
+        # SIGTERM stopped the child, not the SIGKILL after the grace.
         self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
     def test_run_refuses_a_time_limit_that_is_not_some_seconds(self) -> None:
@@ -466,9 +463,9 @@ class ChildProcessTests(Scratch):
 
 
 class OneOwnerTests(Scratch):
-    """The Child starts no thread, so nothing it holds is shared or left: the
-    deep review of #4503 found a pipe leaked when a reader thread could not
-    start (B3), and a capture read and written by two threads (B4)."""
+    """The Child starts no thread, so nothing it holds is shared or left: no
+    pipe leaks when a reader thread cannot start, and no capture is read and
+    written by two threads."""
 
     def test_a_block_starts_no_thread_and_its_takes_run_on_its_own_thread(self) -> None:
         takers: set[int] = set()
@@ -555,7 +552,7 @@ class OneOwnerTests(Scratch):
                 child.stop()
                 child.stop()
         self.assertEqual([], late)
-        # SIGTERM stopped the sleep, not the SIGKILL after the grace (FXC-4305).
+        # SIGTERM stopped the sleep, not the SIGKILL after the grace.
         self.assertLess(time.monotonic() - began, child_process.STOP_GRACE_SECONDS)
 
 
@@ -591,7 +588,7 @@ class SignalTests(Scratch):
             patch.start()
             self.addCleanup(patch.stop)
         # A test sets self.originals to the handlers it installs, so the
-        # restore keeps its own copy of the ones the test found (FXC-4227).
+        # restore keeps its own copy of the ones the test found.
         found = handlers()
         self.originals = dict(found)
         self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in found.items()])
@@ -613,11 +610,11 @@ class SignalTests(Scratch):
     @contextlib.contextmanager
     def stops_within_grace(self, *raised: type[BaseException]):
         """Fails unless the block starts a stop that ends before
-        STOP_GRACE_SECONDS, timed from its SIGTERM: a child that ignored
-        SIGTERM ran on until the SIGKILL after the grace, and the test still
-        passed (FXC-4334). A block that ends, or ends with one of `raised`,
+        STOP_GRACE_SECONDS, timed from its SIGTERM: a child that ignores
+        SIGTERM runs on until the SIGKILL after the grace, and the test would
+        still pass. A block that ends, or ends with one of `raised`,
         the exceptions its signals raise, with no stop fails too, since it
-        checked nothing (FXC-4383)."""
+        checks nothing."""
         sent: list[float] = []
         terminate = child_process.Child._terminate
 
@@ -751,8 +748,8 @@ class SignalTests(Scratch):
                     self.assertTrue(gone(self.watch(int(pid_file.read_text()))), "the grandchild still runs")
 
     def test_a_handler_that_does_not_raise_drops_no_later_signal(self) -> None:
-        # The deep review of #4410: a second signal while the first one's
-        # handler ran stayed kept, and every signal after it was dropped.
+        # A second signal that comes while the first one's handler runs does
+        # not stay kept, so no signal after it is dropped.
         calls: list[int] = []
         signal.signal(signal.SIGHUP, lambda number, _frame: calls.append(number))
         signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -801,9 +798,9 @@ class SignalTests(Scratch):
         self.assert_nothing_left(pid_file, fds)
 
     def test_a_signal_still_in_the_wake_pipe_is_raised_before_one_the_close_holds(self) -> None:
-        # The deep review of #4559 (B2): SIGTERM at draining, then SIGINT at
-        # closing, raised SIGINT first, since the close took the held signal
-        # before the one still in the wake pipe.
+        # SIGTERM at draining, then SIGINT at closing, raises SIGTERM first:
+        # the close does not take the held signal before the one still in the
+        # wake pipe.
         class Stopped(Exception):
             pass
 
@@ -837,9 +834,9 @@ class SignalTests(Scratch):
     )
 
     def test_two_signals_at_every_pair_of_steps_are_raised_again_in_the_order_they_came(self) -> None:
-        # One signal at each step could not show the order that the deep
-        # review of #4559 (B2) found reversed, nor one that comes after the
-        # close took the held signals, which ran before them (the #4595 gate).
+        # One signal at each step cannot show that the order is kept, nor
+        # that one that comes after the close took the held signals does not
+        # run before them.
         calls: list[int] = []
         for number in self.originals:
             signal.signal(number, lambda signum, _frame: calls.append(signum))
@@ -865,9 +862,8 @@ class SignalTests(Scratch):
                         self.assert_nothing_left(pid_file, fds)
 
     def test_a_swap_in_that_fails_keeps_the_wakeup_fd_the_script_had(self) -> None:
-        # The deep review of #4559 (follow-up 2): a swap in whose wake pipe
-        # the system refused set the script's wakeup fd to none as it backed
-        # out.
+        # A swap in whose wake pipe the system refuses backs out without
+        # setting the script's wakeup fd to none.
         theirs = os.pipe()
         os.set_blocking(theirs[1], False)
         # Left blocking, which set_wakeup_fd refuses.
@@ -884,8 +880,6 @@ class SignalTests(Scratch):
         self.assertEqual(theirs[1], kept)
 
     def test_two_signals_before_the_stop_kill_the_group_at_once(self) -> None:
-        # The deep review of #4503 (follow-up 3): two signals that came before
-        # the stop began still waited STOP_GRACE_SECONDS.
         fifo = self.fifo()
         stubborn = "import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(30)"
         signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -909,10 +903,9 @@ class SignalTests(Scratch):
         self.assertTrue(gone(child.process.pid))
 
     def test_a_signal_in_the_middle_of_the_swap_back_leaves_nothing_swapped(self) -> None:
-        # The deep review of #4503 (B1): Ctrl-C right after the script's
-        # SIGINT handler was put back raised in the middle of the swap back,
-        # and left SIGTERM and SIGHUP with the Child, the wake pipe set, and
-        # its two ends open.
+        # Ctrl-C right after the script's SIGINT handler is put back raises in
+        # the middle of the swap back, and must not leave SIGTERM and SIGHUP
+        # with the Child, the wake pipe set, or its two ends open.
         signal.signal(signal.SIGINT, signal.default_int_handler)
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         signal.signal(signal.SIGHUP, signal.SIG_DFL)
@@ -943,8 +936,8 @@ class SignalTests(Scratch):
         self.assertEqual(fds, set(os.listdir("/dev/fd")), "a file is still open")
 
     def test_a_pipe_that_a_process_outside_the_group_holds_waits_a_bounded_time_and_a_signal_ends_the_wait(self) -> None:
-        # The deep review of #4410: a second Ctrl-C while the script waited
-        # for a reader that such a pipe held was swallowed.
+        # A second Ctrl-C while the script waits for a reader that such a pipe
+        # holds is not swallowed.
         outside = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(20)"
         # The child's own stdout is the pipe under test, and the outside
         # process holds it; the child ends at once, or waits for a signal.
@@ -981,8 +974,8 @@ class SignalTests(Scratch):
                 self.assertEqual("", output())
                 # A signal ends the wait before the stop's grace for the
                 # child: under `trap '' TERM` the child of "a signal before
-                # the read" ignored SIGTERM and the stop waited out its grace
-                # before the SIGKILL (FXC-4268).
+                # the read" ignores SIGTERM, so the stop would wait out its grace
+                # before the SIGKILL.
                 self.assertLess(waited, grace + 2 if not plan else child_process.STOP_GRACE_SECONDS)
                 self.assertTrue(alive(outside_pid))
                 os.kill(outside_pid, signal.SIGKILL)
@@ -998,9 +991,9 @@ def line_within(process: subprocess.Popen, seconds: float) -> str:
 
 
 class SnapshotTests(Scratch):
-    """pgso's `repository_copy._extract` reads git's output itself. The deep
-    review of #4503 (B2) found that Ctrl-C, even twice, never ended it when
-    git, or a grandchild that holds its stdout, ignored SIGTERM."""
+    """pgso's `repository_copy._extract` reads git's output itself. Ctrl-C
+    ends it even when git, or a grandchild that holds its stdout, ignores
+    SIGTERM."""
 
     CODE = """
         import pathlib, sys
@@ -1063,9 +1056,8 @@ class SnapshotTests(Scratch):
 class TimeLimitTests(Scratch):
     """A test that stops a child at its limit starts it with SIGTERM's
     default action, and its stop ends before STOP_GRACE_SECONDS. Under
-    `trap '' TERM` each such child ignored SIGTERM and ran on until the
-    SIGKILL after the grace, and the class took 21.9 s, against 1.9 s
-    without the trap (FXC-4267)."""
+    `trap '' TERM` each such child would ignore SIGTERM and run on until the
+    SIGKILL after the grace."""
 
     def test_a_gh_whose_reason_is_not_utf8_keeps_it(self) -> None:
         self.fake("gh", r"printf 'HTTP 401: Bad \377credentials\n' >&2; exit 4")
@@ -1075,7 +1067,6 @@ class TimeLimitTests(Scratch):
         self.assertEqual("gh issue failed with status 4: HTTP 401: Bad \\xffcredentials", display(str(raised.exception)))
 
     def test_a_wait_and_a_stream_refuse_a_time_that_is_not_some_seconds(self) -> None:
-        # The deep review of #4503 (follow-up 2).
         with child_process.started(["true"], stdout=subprocess.PIPE) as child:
             for seconds in (None, True, -1, float("nan"), float("inf")):
                 with self.subTest(wait=seconds), self.assertRaises(ValueError):
@@ -1088,8 +1079,6 @@ class TimeLimitTests(Scratch):
             self.assertTrue(child.wait(0))
 
     def test_a_stream_ends_at_its_limit_while_the_child_writes_all_the_time(self) -> None:
-        # The deep review of #4559 (B1): a pipe that stayed readable was read
-        # past the limit, 1.50 s against 0.25 s.
         stopped = time.monotonic()
         with default_sigterm(), child_process.started(["yes"], stdout=subprocess.PIPE) as child:
             stream = child.stream("stdout", 0.25)
@@ -1112,8 +1101,7 @@ class TimeLimitTests(Scratch):
             self.assertTrue(child.wait(0))
 
     def test_every_time_limit_option_takes_only_some_seconds(self) -> None:
-        # The deep review of #4559 (follow-up 1): pgso's measure and
-        # fuzz_nightly's options took NaN and infinity.
+        # pgso's measure and fuzz_nightly's options refuse NaN and infinity too.
         for text in ("0", "-1", "nan", "inf", "x"):
             with self.subTest(text=text), self.assertRaises(argparse.ArgumentTypeError):
                 child_process.time_limit_option(text)
@@ -1188,8 +1176,6 @@ class OneWayTests(unittest.TestCase):
         )
 
     def test_the_check_finds_a_wildcard_import_and_a_submodule(self) -> None:
-        # The deep review of #4410: a wildcard import of subprocess and the
-        # asyncio.subprocess module were not found.
         source = textwrap.dedent(
             """
             from subprocess import *

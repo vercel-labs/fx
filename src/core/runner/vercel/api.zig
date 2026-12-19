@@ -22,18 +22,18 @@ pub const max_teams: usize = 300;
 /// The most team pages one listing reads. A page holds up to `team_page_limit` teams.
 pub const max_team_pages: usize = 16;
 pub const max_team_hints: usize = 10;
-pub const team_page_limit: usize = 100;
-pub const project_page_limit: usize = 20;
+const team_page_limit: usize = 100;
+const project_page_limit: usize = 20;
 /// The most bytes one setup reply may hold. Real list entries are large, and a page of
 /// projects can be several MiB (U5). Every other REST reply keeps the transport's limit.
-pub const setup_reply_bytes: usize = 8 * 1024 * 1024;
+const setup_reply_bytes: usize = 8 * 1024 * 1024;
 /// The sandbox project that setup creates, or reuses on a 409 (U6, U8).
 pub const sandbox_project_name = "fx-sandbox";
 pub const max_id_bytes: usize = 128;
 pub const max_name_bytes: usize = 256;
 pub const max_cursor_bytes: usize = 64;
 /// The most items one reply may hold.
-pub const max_reply_items: usize = 300;
+const max_reply_items: usize = 300;
 
 /// What one call needs: where it goes, the login, the call's cancel flag, and
 /// where its trace lines go.

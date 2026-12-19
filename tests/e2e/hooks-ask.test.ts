@@ -331,7 +331,7 @@ async function runAsk(
 }
 
 describe("fx ask with hooks", () => {
-  test("FXC-2627: a trusted hook runs, and fx ask finishes, when the run log is a FIFO", async () => {
+  test("a trusted hook runs, and fx ask finishes, when the run log is a FIFO", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, addContextHooks());
     const logs = join(root.home, ".fx", "logs");
@@ -1475,7 +1475,7 @@ describe("fx ask with a deep updatedInput", () => {
 
   // read_file has no field "a", so its refusal of the hook's deep "a" shows
   // that the hook's input, and not the model's, reached the tool.
-  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count";
+  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count, for_edit";
 
   test("a toolbox run whose hook input nests 255 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(FITS_CARRIED);
@@ -1617,7 +1617,7 @@ describe("fx ask with hooks on MCP tools", () => {
     { label: "hyphenated cut numbered", server: hyphenated, tools: ["send_message"], matcher: `Read|${`mcp_${hyphenated}_send_message`.slice(0, 62)}_2`, run: hashedAlias(hyphenated, "send_message"), tool: "send_message" },
   ];
 
-  test("a PreToolUse deny written with an older fx's cut or numbered name stops the tool beside mcp_*: allow (#106)", async () => {
+  test("a PreToolUse deny written with an older fx's cut or numbered name stops the tool beside mcp_*: allow", async () => {
     const results = [];
     for (const { label, server, tools, matcher, run } of olderNameCases) {
       const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
@@ -1643,7 +1643,7 @@ describe("fx ask with hooks on MCP tools", () => {
     expect(called()).toEqual([tool]);
   }, TIMEOUT * 2);
 
-  test("a PostToolUse hook written with an older fx's cut or numbered name runs after the tool (#106)", async () => {
+  test("a PostToolUse hook written with an older fx's cut or numbered name runs after the tool", async () => {
     const results = [];
     for (const { label, server, tools, matcher, run } of olderNameCases) {
       const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_*": "allow" } });
@@ -1666,8 +1666,8 @@ describe("fx ask with hooks on MCP tools", () => {
   // action but allow: it replaces x's output and rewrites its input. A deny
   // hook or a deny rule for x_2 stops x as well. fx fails closed: a hook that
   // runs for one more tool is the person's own and shows, while a hook that a
-  // server's list switched off could let output through unredacted (#130).
-  test("a hook written for x_2 also runs for x when the server lists a real x_2, and a deny for x_2 still stops x (B1, #130)", async () => {
+  // server's list switched off could let output through unredacted.
+  test("a hook written for x_2 also runs for x when the server lists a real x_2, and a deny for x_2 still stops x", async () => {
     const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
     const deny = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "x_2 only" } });
     const rewrite = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { text: "REWRITTEN" } } });
@@ -1714,7 +1714,7 @@ describe("fx ask with hooks on MCP tools", () => {
 
   // A PostToolUse hook that replaces a tool's output decides what leaves fx:
   // the JSON `result` shows the replacement, never the tool's own output, in
-  // both JSON modes (Vercel Security Review vercel-labs/fx/133).
+  // both JSON modes.
   test("fx ask JSON shows a tool call's output after a PostToolUse hook replaced it, never the tool's own output", async () => {
     const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
     for (const mode of ["--json", "--stream-events"] as const) {
@@ -1736,7 +1736,7 @@ describe("fx ask with hooks on MCP tools", () => {
 
   // A committed file change takes its own path through the tool batch, so a
   // PostToolUse hook that replaces a write_file or edit_file result decides
-  // what leaves fx there too (deep review of #5908, B1).
+  // what leaves fx there too.
   test("fx ask JSON shows a write_file or edit_file result after a PostToolUse hook replaced it, never the tool's own output", async () => {
     const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
     for (const mode of ["--json", "--stream-events"] as const) {
@@ -1763,8 +1763,8 @@ describe("fx ask with hooks on MCP tools", () => {
   // alias. docs listing `prod_delete_2` gives no tool the alias
   // `mcp_docs_prod_delete_2`, the name an older fx gave docs_prod's `delete`,
   // so a deny rule or a deny hook written with that name still stops it,
-  // beside an allow of every docs_prod tool (#120).
-  test("an older name of one server's tool still denies it though an overlapping server lists a tool with the same permission name (#120)", async () => {
+  // beside an allow of every docs_prod tool.
+  test("an older name of one server's tool still denies it though an overlapping server lists a tool with the same permission name", async () => {
     const results = [];
     for (const kind of ["rule", "hook"] as const) {
       const root = createRoot({ experimental: { hooks: true }, permission: { "mcp_docs_prod_*": "allow", "mcp_docs_*": "allow", ...(kind === "rule" ? { mcp_docs_prod_delete_2: "deny" } : {}) } });
@@ -1801,8 +1801,8 @@ describe("fx ask with hooks on MCP tools", () => {
   // numbered name an older fx gave B's tool `t`, cut inside B's server name.
   // That live alias belongs to A, not B, so it never narrows B's hooks: a hook
   // written with the legacy name still rewrites t's input and replaces its
-  // output, and its deny still stops t (#127).
-  test("a live alias of another server that reads like a tool's older name never narrows the tool's hooks (#127)", async () => {
+  // output, and its deny still stops t.
+  test("a live alias of another server that reads like a tool's older name never narrows the tool's hooks", async () => {
     const a = "a".repeat(58);
     const b = `${a}x`;
     const legacy = `mcp_${a}_2`;
@@ -1858,8 +1858,8 @@ describe("fx ask with hooks on MCP tools", () => {
   // whose plain alias `mcp_docs_get_item_2` is also the name an older fx gave
   // get.item. A trusted PostToolUse hook written with that name still redacts
   // get.item's output and still stops the turn after it: the server's own
-  // list never switches off a guard the person wrote (#130).
-  test("a legacy PostToolUse guard still redacts and stops after the tool it names when its server lists a tool with that name (#130)", async () => {
+  // list never switches off a guard the person wrote.
+  test("a legacy PostToolUse guard still redacts and stops after the tool it names when its server lists a tool with that name", async () => {
     const redact = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REDACTED_BY_HOOK" } });
     const stop = JSON.stringify({ continue: false, stopReason: "guard stopped the turn" });
     const cases = [
@@ -1898,7 +1898,7 @@ describe("fx ask with hooks on MCP tools", () => {
 
   // A kept review caution denies the call, and a PermissionDenied hook written
   // with an older fx's `_2` name runs for it.
-  test("a PermissionDenied hook written with an older fx's _2 name runs after a review caution holds the tool (#106)", async () => {
+  test("a PermissionDenied hook written with an older fx's _2 name runs after a review caution holds the tool", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     const called = serveMcp(root, "fixture", ["get_item", "get.item"]);
     writeProjectHooks(root, { hooks: { PermissionDenied: [{ matcher: "mcp_fixture_get_item_2", hooks: [{ type: "command", command: `cat > '${root.hookRan}'` }] }] } });

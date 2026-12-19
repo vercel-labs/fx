@@ -66,9 +66,9 @@ pub const Parsed = union(enum) {
     usage: struct { verb: ?Verb, message: []const u8 },
 };
 
-pub const PromptVerb = enum { add, update };
+const PromptVerb = enum { add, update };
 
-pub const PromptOps = struct {
+const PromptOps = struct {
     ctx: ?*anyopaque = null,
     is_tty: *const fn (?*anyopaque) error{TerminalHungUp}!bool = defaultIsTty,
     confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8, *decision_line.OneShot) anyerror!bool = defaultConfirm,
@@ -366,7 +366,7 @@ test "a batch update writes a mod's stderr line before the next mod's result lin
     try std.testing.expect(alpha_line < beta_line);
 }
 
-test "every way out of fx mod add and update ends the span it began, so its settle runs (vercel-labs/fx/214)" {
+test "every way out of fx mod add and update ends the span it began, so its settle runs" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1044,7 +1044,7 @@ noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name
 
 /// A command that may ask on the terminal turns paste mode on before it
 /// fetches, so a paste while it fetches has markers and never answers the
-/// question (vercel-labs/fx/206). `--yes` and fx's shell ask nothing.
+/// question. `--yes` and fx's shell ask nothing.
 fn beginQuestionSpan(c: Context, yes: bool, decision: *decision_line.OneShot) void {
     if (yes or c.surface == .shell) return;
     decision.beginSpan();
@@ -1328,7 +1328,7 @@ fn mcpViewsFromRaw(arena: Allocator, raw: ?std.json.Value, name: []const u8, dir
     };
 }
 
-pub const UpdateSafetyDiff = struct {
+const UpdateSafetyDiff = struct {
     command: bool = false,
     mcp: bool = false,
     files: bool = false,
@@ -1339,7 +1339,7 @@ pub const UpdateSafetyDiff = struct {
     }
 };
 
-pub fn diffUpdateSafety(
+fn diffUpdateSafety(
     old_providers: []const output_contracts.ModProviderView,
     new_providers: []const output_contracts.ModProviderView,
     old_servers: []const mcp_config.McpServerConfig,
@@ -1499,7 +1499,7 @@ fn providerSends(arena: Allocator, def: configured_provider.Definition) ![]const
     var sends: std.ArrayList(output_contracts.ModProviderSend) = .empty;
     switch (def.auth) {
         .bearer => |env| try sends.append(arena, .{ .env = env, .header = "Authorization" }),
-        .none, .command => {},
+        .none, .command, .bearer_file => {},
     }
     for (def.headers) |header| try sends.append(arena, .{ .env = header.env, .header = header.name });
     return sends.items;

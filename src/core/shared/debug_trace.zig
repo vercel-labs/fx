@@ -80,8 +80,15 @@ pub fn nextTurnId() u64 {
     return next_turn_id.fetchAdd(1, .seq_cst);
 }
 
+var next_step_id_wasi: u64 = 1;
+
 pub fn nextStepId() u64 {
-    if (comptime @import("builtin").target.os.tag == .wasi) return 1;
+    if (comptime @import("builtin").target.os.tag == .wasi) {
+        const id = next_step_id_wasi;
+        next_step_id_wasi +%= 1;
+        if (next_step_id_wasi == 0) next_step_id_wasi = 1;
+        return id;
+    }
     return next_step_id.fetchAdd(1, .seq_cst);
 }
 

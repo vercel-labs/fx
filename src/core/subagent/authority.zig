@@ -1,5 +1,6 @@
 const std = @import("std");
 const experiments = @import("../config/experiments.zig");
+const mods_included = @import("../config/experiment_build.zig").native;
 const collections = @import("../shared/collections.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
@@ -175,7 +176,7 @@ pub const HostResolveError = error{
     HostAuthorityUnavailable,
 };
 
-pub const LiveAuthority = struct {
+const LiveAuthority = struct {
     generation: u64,
     root_id: []const u8,
     tools: []const []const u8,
@@ -305,7 +306,9 @@ pub const ProfileCache = struct {
         switch (saved.source) {
             .builtin => {},
             .mod => {
-                if (saved.mod_name) |mod_name| {
+                if (comptime !mods_included) {
+                    prompt = if (saved.mod_name != null) "not_loaded" else "not_in_source";
+                } else if (saved.mod_name) |mod_name| {
                     const mods_dir = if (home != null and experiments.on(.mods)) try profile_paths.modsDir(arena, home.?) else null;
                     var failure: ?[]const u8 = null;
                     if (profiles.loadFromMod(arena, mods_dir, mod_name, name, &failure)) |loaded| {
@@ -673,7 +676,7 @@ pub const Resolver = struct {
     }
 };
 
-pub const ToolAuthorityDecision = enum { allow, ask, deny, unavailable };
+const ToolAuthorityDecision = enum { allow, ask, deny, unavailable };
 
 pub fn decideToolAuthority(
     alloc: Allocator,
@@ -1116,7 +1119,7 @@ test "a session approval lets an asked action run, and never a tool the child la
     );
 }
 
-test "FXC-2119: decideToolAuthority maps shell run to run_command and shell interact/stop to terminal" {
+test "decideToolAuthority maps shell run to run_command and shell interact/stop to terminal" {
     const alloc = std.testing.allocator;
     const workspace = "/tmp/workspace";
     const run_target = "/tmp/workspace::echo hello";
@@ -1186,7 +1189,7 @@ test "FXC-2119: decideToolAuthority maps shell run to run_command and shell inte
     }
 }
 
-test "FXC-2262: decideToolAuthority separates run_command and terminal grants and maps renamed command tools" {
+test "decideToolAuthority separates run_command and terminal grants and maps renamed command tools" {
     const shell_snapshot = @import("../terminal/shell_snapshot.zig");
     const alloc = std.testing.allocator;
     const workspace = "/tmp/workspace";

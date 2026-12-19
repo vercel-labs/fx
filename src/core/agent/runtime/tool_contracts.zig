@@ -208,7 +208,7 @@ pub const ToolExecutionRequest = struct {
 
 pub const DiffEntryPayload = diff.DiffEntryPayload;
 
-pub const ToolCallValidationWitness = struct {
+const ToolCallValidationWitness = struct {
     mcp_runtime_generation: ?u64 = null,
 };
 

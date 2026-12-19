@@ -28,7 +28,7 @@ const isLoopbackHttpUrl = oauth.isLoopbackHttpUrl;
 const pkceChallengeAlloc = oauth.pkceChallengeAlloc;
 const randomUrlSafeSecret = oauth.randomUrlSafeSecret;
 
-pub const authorize_url = "https://accounts.google.com/o/oauth2/v2/auth";
+const authorize_url = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const token_url = "https://oauth2.googleapis.com/token";
 pub const revoke_url = "https://oauth2.googleapis.com/revoke";
 pub const connections_url = "https://myaccount.google.com/connections";
@@ -37,16 +37,16 @@ pub const plan_help_url = "https://ai.dev/connect";
 
 pub const required_scope = "https://www.googleapis.com/auth/generative-language.peruserquota";
 pub const browser_scope = "openid email profile " ++ required_scope;
-pub const redirect_path = "/oauth2callback";
+const redirect_path = "/oauth2callback";
 pub const browser_login_timeout_seconds: i64 = 10 * 60;
-pub const accepted_issuer_https = "https://accounts.google.com";
-pub const accepted_issuer_host = "accounts.google.com";
-pub const id_token_clock_skew_s: i64 = 60;
+const accepted_issuer_https = "https://accounts.google.com";
+const accepted_issuer_host = "accounts.google.com";
+const id_token_clock_skew_s: i64 = 60;
 
 const default_access_token_ttl_s: i64 = 3599;
 const default_refresh_token_ttl_s: i64 = 7 * std.time.s_per_day;
 const max_granted_scopes: usize = 32;
-pub const http_date_len: usize = 29;
+const http_date_len: usize = 29;
 
 const placeholder_client_id = "GOOGLE_DESKTOP_CLIENT_ID_PLACEHOLDER";
 const placeholder_client_secret = "GOOGLE_DESKTOP_CLIENT_SECRET_PLACEHOLDER";
@@ -65,7 +65,7 @@ const e2e_revoke_url_env = "FX_TEST_GOOGLE_REVOKE_URL";
 const e2e_client_id_env = "FX_TEST_GOOGLE_CLIENT_ID";
 const e2e_client_secret_env = "FX_TEST_GOOGLE_CLIENT_SECRET";
 
-pub const SignInOptions = struct {
+const SignInOptions = struct {
     force_consent: bool = false,
     login_hint: ?[]const u8 = null,
 };
@@ -89,14 +89,14 @@ pub const Access = struct {
     }
 };
 
-pub const DisconnectResult = struct {
+const DisconnectResult = struct {
     local_deleted: bool,
     remote_revoked: bool,
     refresh_token_found: bool,
     retry_kept: bool = false,
 };
 
-pub const LocalDisconnect = struct {
+const LocalDisconnect = struct {
     local_deleted: bool,
     /// Owned by caller; release with `secret.zeroAndFree`.
     refresh_token: ?[]u8 = null,
@@ -224,7 +224,7 @@ pub fn startSignIn(
     return startSignInWithOptions(runtime, alloc, transport, .{});
 }
 
-pub fn startSignInWithOptions(
+fn startSignInWithOptions(
     runtime: *login_flow.SignInRuntime,
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -953,6 +953,15 @@ fn validateIdTokenClaims(
     };
 }
 
+/// Whether Google accounts are saved on this device while none is active:
+/// the active one signed out and the person has not picked another by
+/// signing in. Errors read as false.
+pub fn savedWithoutActive(alloc: Allocator) bool {
+    var record = (google_session.load(alloc) catch return false) orelse return false;
+    defer record.deinit(alloc);
+    return record.active_account_sub == null and record.accounts.items.len > 0;
+}
+
 pub fn sourceExists(alloc: Allocator) !bool {
     var account = (try google_session.loadActiveAccount(alloc)) orelse return false;
     defer account.deinit(alloc);
@@ -990,7 +999,15 @@ pub fn loadAccess(
     var mutation = (try google_session.beginExistingMutation(alloc)) orelse return null;
     defer mutation.deinit(alloc);
     const record = &(mutation.record orelse return null);
-    const active = record.activeAccount() orelse return null;
+    const active = record.activeAccount() orelse {
+        // The account the caller holds signed out and no account is active:
+        // it refreshes no other account and says so.
+        if (expected_subject != null) {
+            debug_trace.logf("auth", "Google refresh refused: no Google account is active", .{});
+            return error.GoogleNoActiveAccount;
+        }
+        return null;
+    };
 
     const now_s = nowSeconds();
     const rejected: ?[]const u8 = switch (mode) {
@@ -1486,7 +1503,7 @@ fn buildBrowserAuthorizationUrl(
     return out.toOwnedSlice();
 }
 
-pub fn parseManualCallbackTargetAlloc(
+fn parseManualCallbackTargetAlloc(
     alloc: Allocator,
     input: []const u8,
     expected_redirect_uri: []const u8,
@@ -1626,7 +1643,7 @@ const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Ju
 
 /// Parses an RFC 9110 IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix
 /// seconds, or null if malformed or before 1970-01-01.
-pub fn parseHttpDate(raw: []const u8) ?i64 {
+fn parseHttpDate(raw: []const u8) ?i64 {
     const s = std.mem.trim(u8, raw, " \t");
     if (s.len != http_date_len) return null;
     if (s[3] != ',' or s[4] != ' ' or s[7] != ' ' or s[11] != ' ' or s[16] != ' ' or
@@ -3058,6 +3075,78 @@ test "every saved input of the google_oauth_callback fuzz target starts with the
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_oauth_callback, google_oauth_callback_buffer_bytes);
 }
 
+test "a sign-out of the active Google account leaves no account active and keeps the others saved" {
+    const alloc = testing.allocator;
+    var home = try TestHome.init(alloc, &.{.{ e2e_revoke_url_env, "http://127.0.0.1:1/revoke" }});
+    defer home.deinit();
+
+    // A, then B, which the newest sign-in makes active.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+
+    // Signing out of A, which is not active, keeps B active.
+    try testing.expect(try signOutOnDevice(alloc, "sub-A"));
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqualStrings("sub-B", saved.active_account_sub.?);
+        try testing.expect(saved.findAccount("sub-A") == null);
+    }
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+
+    // Signing out of the active B on this device leaves no account active,
+    // and A stays saved.
+    try testing.expect(try signOutOnDevice(alloc, null));
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqual(@as(?[]u8, null), saved.active_account_sub);
+        try testing.expect(saved.findAccount("sub-A") != null);
+        try testing.expect(saved.findAccount("sub-B") == null);
+    }
+    try testing.expect((try google_session.loadActiveAccount(alloc)) == null);
+    // With no account active there is nothing to sign out of by default.
+    try testing.expect(!try signOutOnDevice(alloc, null));
+
+    // The same for a disconnect of the active account.
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    const local = try disconnectLocally(alloc, null);
+    defer if (local.refresh_token) |rt| secret.zeroAndFree(alloc, rt);
+    defer if (local.kept != null) pending_revocation.forget(alloc, .google, local.refresh_token.?);
+    try testing.expect(local.local_deleted);
+    {
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqual(@as(?[]u8, null), saved.active_account_sub);
+        try testing.expect(saved.findAccount("sub-A") != null);
+        try testing.expect(saved.findAccount("sub-B") == null);
+    }
+}
+
+test "with no Google account active a load refreshes no account: a held account refuses, a startup load finds none" {
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    // A and B are saved, both due; B was active and signed out.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() - 10, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() - 10, nowSeconds() + 86400, null);
+    try testing.expect(!savedWithoutActive(alloc));
+    try testing.expect(try signOutOnDevice(alloc, null));
+    try testing.expect(savedWithoutActive(alloc));
+
+    var transport = ErrorTransport(error.ConnectionRefused){};
+    // An fx that held B, or A, refuses and refreshes neither.
+    try testing.expectError(error.GoogleNoActiveAccount, loadAccess(alloc, transport.provider(), .force, "sub-B"));
+    try testing.expectError(error.GoogleNoActiveAccount, loadAccess(alloc, transport.provider(), .if_needed, "sub-A"));
+    // A startup load holds no account yet and finds none to use.
+    try testing.expect((try loadAccess(alloc, transport.provider(), .if_needed, null)) == null);
+    try testing.expect((try loadAccess(alloc, transport.provider(), .stored, null)) == null);
+    try testing.expectEqual(@as(usize, 0), transport.calls);
+    try testing.expect(!(try sourceExists(alloc)));
+}
+
 test "Google signOutOnDevice removes local login without revoking, and failed disconnect queues retry" {
     const alloc = testing.allocator;
     var home = try TestHome.init(alloc, &.{.{ e2e_revoke_url_env, "http://127.0.0.1:1/revoke" }});
@@ -3376,7 +3465,7 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
     try pending_revocation.expectKept(pending_revocation.Place.of(.google), &.{});
 }
 
-test "FXC-2271: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed pty and null on pipe EOF" {
+test "StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed pty and null on pipe EOF" {
     const test_pty = @import("../shared/test_pty.zig");
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
@@ -3397,7 +3486,7 @@ test "FXC-2271: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a clos
     try testing.expectError(error.TerminalHungUp, pty_reader.pollFromFd(pty.slave));
 }
 
-test "FXC-2465: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed descriptor, not the read error" {
+test "StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed descriptor, not the read error" {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -3408,7 +3497,7 @@ test "FXC-2465: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a clos
     try testing.expectError(error.TerminalHungUp, reader.pollFromFd(pipe[0]));
 }
 
-test "FXC-2465: StdinManualUrlReader.pollFromFd reads end of file from /dev/null without a hang-up" {
+test "StdinManualUrlReader.pollFromFd reads end of file from /dev/null without a hang-up" {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const null_fd = try std.posix.openatZ(std.posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
@@ -3450,7 +3539,7 @@ const StdoutAt = struct {
     }
 };
 
-test "FXC-2465: writeStdout maps a broken stdout pipe to OutputReaderGone" {
+test "writeStdout maps a broken stdout pipe to OutputReaderGone" {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
 
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -3458,10 +3547,10 @@ test "FXC-2465: writeStdout maps a broken stdout pipe to OutputReaderGone" {
     defer _ = std.c.close(pipe[1]);
     const stdout_at = try StdoutAt.point(pipe[1]);
     defer stdout_at.restore();
-    try testing.expectError(error.OutputReaderGone, writeStdout("FXC-2465 hello\n"));
+    try testing.expectError(error.OutputReaderGone, writeStdout("hello\n"));
 }
 
-test "FXC-2465: writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
+test "writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
     const test_pty = @import("../shared/test_pty.zig");
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
@@ -3471,5 +3560,5 @@ test "FXC-2465: writeStdout reports a stdout terminal that hung up as TerminalHu
     _ = std.c.close(pty.master);
     const stdout_at = try StdoutAt.point(pty.slave);
     defer stdout_at.restore();
-    try testing.expectError(error.TerminalHungUp, writeStdout("FXC-2465 hello\n"));
+    try testing.expectError(error.TerminalHungUp, writeStdout("hello\n"));
 }

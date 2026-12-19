@@ -80,7 +80,7 @@ pub const EnvironmentVariable = struct {
     value: []const u8,
 };
 
-pub const SecretsUse = enum {
+const SecretsUse = enum {
     /// The agent's rule (`env_secrets.removeFrom`).
     agent_rule,
     /// Every variable of fx's.
@@ -98,22 +98,20 @@ fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
 }
 
-test "a command the bridge did not register loses the inherited fx mcp call names, and a registered one gets its own" {
+test "a command the bridge did not register loses the inherited bridge names, and a registered one gets its own" {
     var environment = std.process.Environ.Map.init(std.testing.allocator);
     defer environment.deinit();
     // An outer fx's command started this fx, so fx's own environment holds
-    // that command's access to the outer chat.
-    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
-    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+    // that command's access to the outer chat, under the new and the older names.
+    const names = [_][]const u8{ "FX_SOCKET", "FX_TOKEN", "FX_MCP_CALL_SOCKET", "FX_MCP_CALL_TOKEN" };
+    for (names) |name| try environment.put(name, "outer");
     try environment.put("PATH", "/usr/bin");
 
     try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1 });
-    try std.testing.expect(environment.get("FX_MCP_CALL_SOCKET") == null);
-    try std.testing.expect(environment.get("FX_MCP_CALL_TOKEN") == null);
+    for (names) |name| try std.testing.expect(environment.get(name) == null);
     try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
 
-    try environment.put("FX_MCP_CALL_SOCKET", "/tmp/fx-mcp-outer/s");
-    try environment.put("FX_MCP_CALL_TOKEN", "outer-token");
+    for (names) |name| try environment.put(name, "outer");
     const registered = [_]EnvironmentVariable{
         .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-inner/s" },
         .{ .name = "FX_MCP_CALL_TOKEN", .value = "inner-token" },
@@ -121,6 +119,9 @@ test "a command the bridge did not register loses the inherited fx mcp call name
     try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &registered });
     try std.testing.expectEqualStrings("/tmp/fx-mcp-inner/s", environment.get("FX_MCP_CALL_SOCKET").?);
     try std.testing.expectEqualStrings("inner-token", environment.get("FX_MCP_CALL_TOKEN").?);
+    // A registration that gives only the older names leaves none of an outer fx's new ones.
+    try std.testing.expect(environment.get("FX_SOCKET") == null);
+    try std.testing.expect(environment.get("FX_TOKEN") == null);
 }
 
 test "a command loses fx's secret names but keeps its registered bridge token, and a runner launch keeps every name" {
@@ -130,11 +131,15 @@ test "a command loses fx's secret names but keeps its registered bridge token, a
     try environment.put("AI_GATEWAY_API_KEY", "fx-own-key");
     try environment.put("PATH", "/usr/bin");
     const registered = [_]EnvironmentVariable{
+        .{ .name = "FX_SOCKET", .value = "/tmp/fx-mcp-inner/s" },
+        .{ .name = "FX_TOKEN", .value = "inner-token" },
         .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp-inner/s" },
         .{ .name = "FX_MCP_CALL_TOKEN", .value = "inner-token" },
     };
     try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &registered });
     try std.testing.expect(environment.get("AI_GATEWAY_API_KEY") == null);
+    // Both token names look like a secret's, and the bridge's are set after the secrets go.
+    try std.testing.expectEqualStrings("inner-token", environment.get("FX_TOKEN").?);
     try std.testing.expectEqualStrings("inner-token", environment.get("FX_MCP_CALL_TOKEN").?);
     try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
 
@@ -143,7 +148,7 @@ test "a command loses fx's secret names but keeps its registered bridge token, a
     try std.testing.expectEqualStrings("fx-own-key", environment.get("AI_GATEWAY_API_KEY").?);
 }
 
-pub const CallbackProjection = enum {
+const CallbackProjection = enum {
     model_safe,
     raw,
 };
@@ -183,7 +188,7 @@ const foreground_session_token = "__fx_foreground_session__";
 const foreground_session_ready_byte: u8 = 0x1e;
 const foreground_session_release_byte: u8 = 0x06;
 const foreground_session_setup_timeout_ms: i64 = 5000;
-pub const TimeoutStop = enum { force, graceful };
+const TimeoutStop = enum { force, graceful };
 const foreground_target_termination_grace_ms: i64 = 700;
 const foreground_target_cleanup_wait_ms: i64 = 250;
 /// The parent waits this much longer than the supervisor's grace before it
@@ -2016,7 +2021,7 @@ pub fn spawnDetachedSession(
 
 /// A session from `spawnDetachedSession`: its supervisor, and the entry the
 /// process door lists it in until `finishDetachedSession` reaps it.
-pub const DetachedSession = struct {
+const DetachedSession = struct {
     child: std.process.Child,
     slot: process_group.Slot,
 };
@@ -2896,7 +2901,7 @@ test "user profile command with an approval from an earlier shell epoch does not
     try std.testing.expectEqual(@as(?i64, 126), stale.command_result.?.exit_code);
     try std.testing.expect(std.mem.find(u8, stale.output, "changed after it was approved") != null);
     // The agent and the person see why nothing ran, as they see a command's
-    // own stderr (the #4550 deep review).
+    // own stderr.
     try std.testing.expect(live.contains(.stderr, approval_reset_text));
     try std.testing.expect(accepted.contains(.stderr, approval_reset_text));
     std.Io.Dir.accessAbsolute(io_mod.getIo(), marker_path, .{}) catch |err| {
@@ -8357,7 +8362,7 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     try std.testing.expectEqual(@as(u32, 0), cleanup_kills);
 }
 
-test "FXC-2260: ProcessObserver.abort test cleans up started observer on early error" {
+test "ProcessObserver.abort test cleans up started observer on early error" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;

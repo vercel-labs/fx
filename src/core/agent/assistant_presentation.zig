@@ -170,7 +170,7 @@ pub const StagedAssistantTail = struct {
     events: []Event,
 };
 
-pub const AssistantTail = struct {
+const AssistantTail = struct {
     events: []Event,
     /// When fx's worker queued the tail for the screen. The TUI's reveal
     /// counts its window from here, so a screen that falls behind catches up
@@ -199,16 +199,6 @@ pub fn wordCount(events: []const Event) usize {
     return count;
 }
 
-/// The bytes of the text `events` show.
-pub fn textBytes(events: []const Event) usize {
-    var bytes: usize = 0;
-    for (events) |event| switch (event) {
-        .text, .attempt_restart => |text| bytes += text.len,
-        else => {},
-    };
-    return bytes;
-}
-
 fn eventWordCount(event: Event) usize {
     return switch (event) {
         .text, .attempt_restart => |text| textWordCount(text),
@@ -228,7 +218,7 @@ fn textWordCount(text: []const u8) usize {
 /// reveal that shows part of a tail. A cut text keeps each escape sequence
 /// whole and closes the styles and the link it leaves open. The caller owns
 /// the result (`freeEventSlice`).
-pub fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocator.Error![]Event {
+fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocator.Error![]Event {
     var out: std.ArrayList(Event) = .empty;
     errdefer {
         for (out.items) |*event| event.deinit(alloc);
@@ -308,8 +298,7 @@ fn checkTailCutAllocationFailures(alloc: Allocator) !void {
 }
 
 test "a tail cut frees what it built when an allocation fails" {
-    // From #5423's deep review: a clone or cut that its list then failed to
-    // take was never freed.
+    // A clone or cut that its list fails to take is freed too.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkTailCutAllocationFailures, .{});
 }
 
@@ -336,8 +325,7 @@ test "a tail cut keeps whole word pieces and closes the style and link it leaves
     try std.testing.expectEqualStrings(&link_text, whole[2].text);
 }
 
-// From #5677's deep review (FXC-4032): the cut read its links by a rule of
-// its own, not by `link_rows`, the one rule of every writer (R1.8).
+// The cut reads its links by `link_rows`, the one rule of every writer (R1.8).
 test "a tail cut leaves out a link close that closes nothing and an opener after its last cell" {
     const alloc = std.testing.allocator;
     var lone_close = ("one " ++ link_rows.link_close ++ "two three").*;
@@ -487,15 +475,6 @@ pub const MarkdownProcessor = struct {
     /// Innermost last; each entry's shift already includes its parents'.
     open_ordered_items: std.ArrayList(OpenOrderedItem) = .empty,
 
-    pub fn openTailByteCount(self: *const MarkdownProcessor) usize {
-        var total = self.line_buf.items.len +
-            self.pending_top_level_line.items.len +
-            self.pipe_buf.items.len +
-            self.code_buf.items.len;
-        for (self.footnotes.items) |note| total += note.body.items.len;
-        return total;
-    }
-
     pub fn deinit(self: *MarkdownProcessor, alloc: Allocator) void {
         self.line_buf.deinit(alloc);
         self.safe_line.deinit(alloc);
@@ -630,7 +609,7 @@ pub const MarkdownProcessor = struct {
             if (!table_row) switch (open_line_preview) {
                 .decided => {
                     // The open line shows only what later bytes cannot change, so no
-                    // shown word changes its style or kind (FXC-2779). Table rows keep
+                    // shown word changes its style or kind. Table rows keep
                     // their own preview.
                     // The cut reads the line as it shows. A control byte in the
                     // raw line can turn a link off that its escaped form turns on.
@@ -1270,7 +1249,7 @@ pub const OpenLinePreview = enum {
 };
 
 /// What a provisional render found on the held text.
-pub const ProvisionalResult = struct {
+const ProvisionalResult = struct {
     /// An open-end rule, a hidden block-marker line, or split UTF-8 changed the open line.
     open_end_applied: bool = false,
     /// The held pipe row was completed with a display delimiter row.
@@ -1278,7 +1257,7 @@ pub const ProvisionalResult = struct {
 };
 
 /// Frees the events from `first` on, then removes them from `events`.
-pub fn deinitEventsFrom(alloc: Allocator, events: *std.ArrayList(Event), first: usize) void {
+fn deinitEventsFrom(alloc: Allocator, events: *std.ArrayList(Event), first: usize) void {
     for (events.items[first..]) |*event| event.deinit(alloc);
     events.shrinkRetainingCapacity(first);
 }
@@ -2099,13 +2078,12 @@ test "non-URL and unsafe inline code stays literal" {
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
 }
 
-// FXC-3745: no part of a link's address may turn around or hide from the
+// No part of a link's address may turn around or hide from the
 // reader, who sees only its text in the reply.
 test "a link whose address holds a character that draws nothing or turns text around stays text" {
     const alloc = std.testing.allocator;
     const forms = [_][]const u8{ "See [x](https://a.example/{s}y) now.\n", "See <https://a.example/{s}y> now.\n", "See https://a.example/{s}y now.\n" };
-    // From U+00AD on, format characters that the escapes' list lacks
-    // (#5443's gate).
+    // From U+00AD on, format characters that the escapes' list lacks.
     const hidden_characters = [_][]const u8{ "\u{202e}", "\u{200b}", "\u{feff}", "\u{00ad}", "\u{180e}", "\u{0600}", "\u{fff9}", "\u{110bd}", "\u{1d173}" };
     for (hidden_characters) |hidden| for (forms) |form| {
         const input = try std.mem.replaceOwned(u8, alloc, form, "{s}", hidden);
@@ -2121,7 +2099,7 @@ test "a link whose address holds a character that draws nothing or turns text ar
     };
 }
 
-// #5443's gate: in prose, a control in an address becomes its visible escape
+// In prose, a control in an address becomes its visible escape
 // before the parser reads the line, so the link it makes holds only text
 // and no control reaches the terminal.
 test "prose shows a control in a link's address as its escape, so the link holds no control" {
@@ -5640,8 +5618,8 @@ fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
     return out.toOwnedSlice(alloc);
 }
 
-// From #6088's review (FXC-4340): the helper found an OSC's end at its first
-// ESC and its address after a second `;` that need not be there.
+// The helper does not end an OSC at its first ESC, nor look for its address
+// after a second `;` that need not be there.
 test "the shown cells of a reply link only where the terminal reads an OSC 8 link" {
     const link: u64 = 1 << 63;
     const cases = [_]struct { display: []const u8, text: []const u8, linked: []const bool }{
@@ -5664,8 +5642,8 @@ test "the shown cells of a reply link only where the terminal reads an OSC 8 lin
     }
 }
 
-// From #6186's deep review (FXC-4608): an SGR reset cleared the link of the
-// cells after it, where the terminal keeps the link open to its close.
+// An SGR reset keeps the link of the cells after it, as the terminal keeps
+// the link open to its close.
 test "the shown cells of a reply keep their link across an SGR reset" {
     const link: u64 = 1 << 63;
     for ([_][]const u8{ "\x1b[0m", "\x1b[m" }) |reset| {
@@ -5681,8 +5659,6 @@ test "the shown cells of a reply keep their link across an SGR reset" {
     }
 }
 
-// From #6186's deep review (FXC-4608): the helper ended an OSC at its first
-// ESC, where the terminal reads on to its BEL or ST.
 test "the plain text of a preview drops an OSC up to where the terminal ends it" {
     const cases = [_]struct { display: []const u8, plain: []const u8 }{
         // No BEL or ST ends it, so the terminal reads the rest as the OSC.
@@ -6261,7 +6237,7 @@ test "a held line and its terminal-safe copy agree on a leading pipe, whatever b
 }
 
 // No lone "\r": a held header split before its "\n" still previews an
-// escaped carriage return that the commit drops (FXC-2391).
+// escaped carriage return that the commit drops.
 const fuzz_preview_pieces = [_][]const u8{
     "**",                                 "*",     "~~",       "`",      "[",   "](", ")",       "|",
     "| --- |\n",                          "\n",    " ",        "- ",     "1. ", "> ", "# ",      "[^a]: ",
@@ -6421,7 +6397,7 @@ const OpenCase = struct {
 };
 
 // What an open line shows while the stream still sends it: only the whole
-// words before the first mark that has no partner yet (FXC-2779). An opening
+// words before the first mark that has no partner yet. An opening
 // `**`, backtick, `[`, or `~~` waits for its partner or for the end of the
 // line, so it never shows first as one style and then as another.
 const open_cases = [_]OpenCase{
@@ -6598,7 +6574,7 @@ test "an open marker line that gains text previews as text, not as a rule" {
     }
     const shown = try displayOf(alloc, tail.items);
     defer alloc.free(shown);
-    // "****w5" opens emphasis with no partner yet, so it waits (FXC-2779).
+    // "****w5" opens emphasis with no partner yet, so it waits.
     try std.testing.expect(std.mem.find(u8, shown, "w5") == null);
     try std.testing.expectEqualStrings("w1\n", shown);
 }

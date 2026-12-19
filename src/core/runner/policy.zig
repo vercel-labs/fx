@@ -1481,6 +1481,27 @@ test "a sandbox state folder fx can't create says why in words" {
     try testing.expectEqualStrings(expected, policy.message());
 }
 
+test "the last remote reads from a sandbox config of exactly the 256 KiB a config may hold, and not one byte more" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeFxHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+    const text = try alloc.alloc(u8, max_config_bytes + 1);
+    defer alloc.free(text);
+    @memcpy(text[0..remote_config_text.len], remote_config_text);
+    @memset(text[remote_config_text.len..], ' ');
+
+    try writeConfigFile(tmp.dir, text[0..max_config_bytes]);
+    const last = (try readLastRemote(alloc, fx_home, "/Users/example")) orelse return error.TestUnexpectedResult;
+    defer last.deinit(alloc);
+    try testing.expectEqualStrings("acme", last.team_slug);
+    try testing.expectEqualStrings("repo", last.project_name);
+
+    try writeConfigFile(tmp.dir, text);
+    try testing.expect((try readLastRemote(alloc, fx_home, "/Users/example")) == null);
+}
+
 test "a sandbox config of exactly the 256 KiB a config may hold loads" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

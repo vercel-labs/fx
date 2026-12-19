@@ -47,7 +47,7 @@ pub const GateEvent = union(enum) {
 
 pub const GiveUp = enum { needs_sign_in, failed };
 
-pub const GateEffect = union(enum) {
+const GateEffect = union(enum) {
     /// Post request `key`, again if it went out before, with the token of
     /// generation `token` (0: none).
     post: struct { key: u64, token: u32 },
@@ -310,7 +310,7 @@ pub const FlowConfig = struct {
     max_authorizations: u8 = 3,
 };
 
-pub const FlowPhase = enum { idle, discovering, registering, authorizing, redeeming };
+const FlowPhase = enum { idle, discovering, registering, authorizing, redeeming };
 
 /// How the response's iss compared with the issuer recorded: absent, the
 /// same string, or another.
@@ -342,7 +342,7 @@ pub const FlowEvent = union(enum) {
 
 pub const Stage = enum { discovery, registration, response, redemption, cancelled };
 
-pub const FlowEffect = union(enum) {
+const FlowEffect = union(enum) {
     discover,
     /// Register with the flow's issuer.
     register,

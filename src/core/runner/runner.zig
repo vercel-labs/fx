@@ -16,7 +16,7 @@ pub const exit_did_not_run = runner_main.exit_did_not_run;
 pub const LastRemote = policy.LastRemote;
 pub const readLastRemote = policy.readLastRemote;
 
-pub const SetupPromptContext = struct {
+const SetupPromptContext = struct {
     fx_bin: []const u8,
     sandbox_team: ?[]const u8 = null,
     sandbox_project: ?[]const u8 = null,
@@ -97,9 +97,6 @@ pub const forceStopLine = decide_module.forceStopLine;
 
 const setup_host = @import("setup_host.zig");
 
-pub const RemoteHost = setup_host.Host;
-pub const RemoteCall = setup_host.Call;
-pub const RemoteResult = setup_host.Result;
 pub const SetupIntent = setup_host.SetupIntent;
 pub const team_setting_key = setup_host.team_setting_key;
 pub const project_setting_key = setup_host.project_setting_key;
@@ -111,9 +108,6 @@ pub const no_channel_text = setup_host.e7_text;
 pub const declined_text = setup_host.e8_text;
 pub const sub_agent_text = setup_host.e10_text;
 pub const repoKey = policy.repoKey;
-pub const RemoteClock = setup_host.Clock;
-pub const ensureRemoteReady = setup_host.ensureReady;
-pub const remote_trace = setup_host.debug_trace_sink;
 pub const remoteCall = setup_host.callFor;
 pub const settingsErrorText = setup_host.settingsErrorText;
 pub const runningBinaryPath = setup_host.runningBinaryPath;

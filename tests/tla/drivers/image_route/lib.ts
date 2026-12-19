@@ -31,11 +31,13 @@ export type Act =
   | { name: "Init" | "Crash" }
   | { name: "TurnStarted"; view: View }
   | { name: "RequestReady"; req: Request }
-  | { name: "CapabilitiesResolved"; view: View; answered: Request[] };
+  | { name: "CapabilitiesResolved"; view: View; answered: Request[] }
+  | { name: "ModelChanged"; view: View };
 export type Event =
   | { event: "turn_started"; view: View }
   | { event: "request_ready"; req: Request }
   | { event: "capabilities_resolved"; view: View }
+  | { event: "model_changed"; view: View }
   | { event: "crash" };
 
 /// The pinned toolchain, or a reason it is not the pinned one.
@@ -191,6 +193,7 @@ export function eventFor(act: Act): Event {
     case "TurnStarted": return { event: "turn_started", view: act.view };
     case "RequestReady": return { event: "request_ready", req: act.req };
     case "CapabilitiesResolved": return { event: "capabilities_resolved", view: act.view };
+    case "ModelChanged": return { event: "model_changed", view: act.view };
     case "Crash": return { event: "crash" };
     case "Init": throw new Error("Init is not an event");
   }
@@ -202,6 +205,7 @@ export function actFor(event: Event, before: Shown): Act {
     case "turn_started": return { name: "TurnStarted", view: event.view };
     case "request_ready": return { name: "RequestReady", req: event.req };
     case "capabilities_resolved": return { name: "CapabilitiesResolved", view: event.view, answered: before.pending };
+    case "model_changed": return { name: "ModelChanged", view: event.view };
     case "crash": return { name: "Crash" };
   }
 }

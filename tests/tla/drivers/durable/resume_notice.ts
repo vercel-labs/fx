@@ -21,8 +21,8 @@
 // unexpected session interruption." notice. From what the process did, the
 // driver writes the scenario as Resumption.tla actions, and TLC replays every
 // scenario through the model's own actions. --self-check also replays them
-// through the notice rule fx had before (#1584, Rule = "each") and the one
-// #1615 proposed (Rule = "moved"), which must each reject them. --direct
+// through an older notice rule (Rule = "each") and a proposed one
+// (Rule = "moved"), which must each reject them. --direct
 // checks the same rules on the requests themselves instead of with TLC, for
 // long fuzz and stress runs.
 //

@@ -13,7 +13,8 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const shared_theme = @import("../shared/theme.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
-const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
+const mods_included = @import("../config/experiment_build.zig").native;
+const mods_mod = if (mods_included) @import("../mods/mods.zig") else struct {};
 
 pub const LoadError = error{ InvalidName, ThemeNotFound, InvalidTheme, OutOfMemory };
 
@@ -209,7 +210,7 @@ pub const PinnedSource = if (build_options.libfx) struct {
     }
 } else struct {
     kind: enum { uninitialized, none, user, mod, clash } = .uninitialized,
-    pin: ?mods_mod.Pin = null,
+    pin: if (mods_included) ?mods_mod.Pin else struct {} = if (mods_included) null else .{},
     themes_dir: ?[]u8 = null,
     io: std.Io = undefined,
     /// The name the source was found for; `validThemeName` bounds it.
@@ -217,7 +218,9 @@ pub const PinnedSource = if (build_options.libfx) struct {
     bound_name_len: usize = 0,
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
-        if (self.pin) |*p| p.release(alloc, self.io);
+        if (comptime mods_included) {
+            if (self.pin) |*p| p.release(alloc, self.io);
+        }
         if (self.themes_dir) |dir| alloc.free(dir);
         self.* = .{};
     }
@@ -236,7 +239,10 @@ pub const PinnedSource = if (build_options.libfx) struct {
         const home = io_mod.homeDir();
         const user_dir = if (home) |h| try profile_paths.rootPath(theme_alloc, h, &.{"themes"}) else null;
         defer if (user_dir) |d| theme_alloc.free(d);
-        const mods_dir = if (home != null and experiments.on(.mods)) try profile_paths.modsDir(theme_alloc, home.?) else null;
+        const mods_dir = if (comptime mods_included)
+            (if (home != null and experiments.on(.mods)) try profile_paths.modsDir(theme_alloc, home.?) else null)
+        else
+            null;
         defer if (mods_dir) |d| theme_alloc.free(d);
         return self.resolveIn(source_alloc, theme_alloc, user_dir, mods_dir, name, terminal_light, options);
     }
@@ -280,18 +286,20 @@ pub const PinnedSource = if (build_options.libfx) struct {
             }
         }
 
-        if (mods_dir) |m_dir| {
-            switch (try self.bindModSource(source_alloc, m_dir, name)) {
-                .bound => {
-                    const dir = self.themes_dir orelse return .missing;
-                    return resolveFromDir(theme_alloc, dir, name, self.modName(), terminal_light, options);
-                },
-                .clash => if (shared_theme.namedTheme(name) == null) {
-                    // fx ships no theme by this name to fall back on.
-                    self.kind = .clash;
-                    return .{ .broken = .init(.in_two_mods, name, null) };
-                },
-                .none => {},
+        if (comptime mods_included) {
+            if (mods_dir) |m_dir| {
+                switch (try self.bindModSource(source_alloc, m_dir, name)) {
+                    .bound => {
+                        const dir = self.themes_dir orelse return .missing;
+                        return resolveFromDir(theme_alloc, dir, name, self.modName(), terminal_light, options);
+                    },
+                    .clash => if (shared_theme.namedTheme(name) == null) {
+                        // fx ships no theme by this name to fall back on.
+                        self.kind = .clash;
+                        return .{ .broken = .init(.in_two_mods, name, null) };
+                    },
+                    .none => {},
+                }
             }
         }
 
@@ -337,6 +345,7 @@ pub const PinnedSource = if (build_options.libfx) struct {
     }
 
     fn modName(self: *const @This()) ?[]const u8 {
+        if (comptime !mods_included) return null;
         return if (self.pin) |p| p.name else null;
     }
 
@@ -422,7 +431,7 @@ fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []con
     return true;
 }
 
-test "FXC-2627: a FIFO theme file counts as present and reads as not a file, without blocking" {
+test "a FIFO theme file counts as present and reads as not a file, without blocking" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

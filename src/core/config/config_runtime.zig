@@ -7,6 +7,7 @@ const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig")
 const debug_trace = @import("../shared/debug_trace.zig");
 const child_env = @import("../child_env/child_env.zig");
 const error_words = @import("../shared/error_words.zig");
+const experiment_build = @import("experiment_build.zig");
 const experiments = @import("experiments.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
@@ -173,7 +174,7 @@ pub const Settings = struct {
     }
 };
 
-pub const ProjectMcpChoiceLoad = struct {
+const ProjectMcpChoiceLoad = struct {
     choices: project_config.ProjectMcpChoices = .{},
     diagnostics: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty,
 
@@ -237,7 +238,7 @@ pub const ConfigSources = struct {
 
 /// How the loader used one settings layer in a run, as it decided while
 /// merging (`mergeDetailedSettingsLayer`).
-pub const LayerUse = enum {
+const LayerUse = enum {
     /// Not merged: absent, unreadable, or refused with nothing salvaged.
     none,
     /// Merged whole.
@@ -285,7 +286,7 @@ pub const LayerUses = struct {
     }
 };
 
-pub const ProviderModelSources = struct {
+const ProviderModelSources = struct {
     const Entry = struct { provider: model_provider.NameKey, source: ConfigSource };
     entries: [model_preferences.max_preferences]?Entry = @splat(null),
 
@@ -498,7 +499,8 @@ fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) 
             if (diagnostic.setting_key) |problem| if (!std.mem.eql(u8, problem, "shortcuts")) try writer.print("{f}; ", .{key});
             try writer.print("bind each key to a command or a model preset (see fx config schema), at most {d} shortcuts", .{shortcut_rules.max_entries});
         },
-        .invalid_intercom => try writer.print("experimental.intercom is ignored, since {f} isn't true or false, so Intercom stays off; other settings still load", .{key}),
+        .invalid_intercom => if (comptime experiment_build.included)
+            try writer.print("experimental.intercom is ignored, since {f} isn't true or false, so Intercom stays off; other settings still load", .{key}),
         .invalid_additional_directories => try writer.print(
             "additional_directories is ignored: it must be a list of at most {d} different absolute folder paths for this workspace",
             .{workspace_access.max_additional_directories},
@@ -532,6 +534,17 @@ const max_skill_symlink_authorities: usize = 32;
 /// Upper bound on `env_allow` entries.
 const max_env_allow: usize = 64;
 
+/// Profile safeguards that stable builds cannot enforce.
+const UnsupportedIsolation = struct {
+    hooks: bool = false,
+    sandbox_execution: bool = false,
+    remove_env_secrets: bool = false,
+
+    pub fn any(self: UnsupportedIsolation) bool {
+        return self.hooks or self.sandbox_execution or self.remove_env_secrets;
+    }
+};
+
 pub const DetailedSettings = struct {
     settings: Settings,
     diagnostics: []ConfigDiagnostic = &.{},
@@ -548,6 +561,7 @@ pub const DetailedSettings = struct {
     prompt_history_store_allowed: bool = true,
     additional_directories: ?[][]u8 = null,
     additional_directory_sources: ?[][]u8 = null,
+    unsupported_isolation: UnsupportedIsolation = .{},
 
     pub fn deinit(self: *DetailedSettings, alloc: Allocator) void {
         self.settings.deinit(alloc);
@@ -657,8 +671,9 @@ fn modelNotSelectedError(provider: model_provider.ProviderId) ?ModelSelectionErr
 /// What fx says about a provider name that isn't built in and isn't defined
 /// under "providers". `fx provider` and `fx ask --provider` both print it.
 pub fn unknownProviderMessage(alloc: Allocator, name: []const u8) ![]u8 {
+    const suffix = if (experiment_build.included) " or an installed mod" else "";
     return alloc.print(
-        "unknown provider {s}; expected " ++ provider_catalog.provider_name_list ++ ", or a name under \"providers\" in {s} or an installed mod",
+        "unknown provider {s}; expected " ++ provider_catalog.provider_name_list ++ ", or a name under \"providers\" in {s}" ++ suffix,
         .{ name, profile_paths.displayText("~/.fx/settings.json") },
     );
 }
@@ -752,7 +767,7 @@ fn mergeProfileAndModProviders(
     mods_root_path: ?[]const u8,
     diagnostics: ?*std.ArrayList(ConfigDiagnostic),
 ) !?configured_provider.Registry {
-    if (comptime build_options.libfx) return settings_providers;
+    if (comptime build_options.libfx or !experiment_build.included) return settings_providers;
     var settings_reg = settings_providers;
     errdefer if (settings_reg) |*reg| reg.deinit(alloc);
 
@@ -961,11 +976,41 @@ pub fn configuredProviderMessage(alloc: Allocator, err: anyerror) Allocator.Erro
     if (err == error.ConfiguredCommandAuthLimit) {
         return try alloc.dupe(u8, "fx hit its custom-connection limit; restart fx to clear older connections");
     }
+    if (!experiment_build.included and err == error.UnsupportedIsolationSetting) {
+        return try alloc.print("Stable fx cannot apply hooks, sandbox_execution, or remove_env_secrets in {s}. Use the dev build to keep these settings active.", .{profile_paths.displayText("~/.fx/settings.json")});
+    }
     if (err == error.ConfiguredCommandAuthFailed) {
         if (comptime build_options.libfx) return null;
         return commandAuthFailureMessage(alloc);
     }
     return null;
+}
+
+fn detectUnsupportedIsolation(
+    user_root: ?std.json.Value,
+    workspace_root: []const u8,
+    comptime include_experiments: bool,
+) UnsupportedIsolation {
+    if (comptime include_experiments) return .{};
+    const root = user_root orelse return .{};
+    if (root != .object) return .{};
+
+    const workspaces: std.json.Value = root.object.get("workspaces") orelse .null;
+    const local = if (workspaces == .object) workspaces.object.get(workspace_root) else null;
+    return .{
+        .hooks = isolationSwitch(local, "hooks") orelse isolationSwitch(root, "hooks") orelse false,
+        .sandbox_execution = isolationSwitch(local, "sandbox_execution") orelse isolationSwitch(root, "sandbox_execution") orelse false,
+        .remove_env_secrets = isolationSwitch(root, "remove_env_secrets") orelse false,
+    };
+}
+
+fn isolationSwitch(layer: ?std.json.Value, name: []const u8) ?bool {
+    const root = layer orelse return null;
+    if (root != .object) return null;
+    const group = root.object.get("experimental") orelse return null;
+    if (group != .object) return null;
+    const value = group.object.get(name) orelse return null;
+    return if (value == .bool) value.bool else null;
 }
 
 const ProviderRefusal = struct { err: anyerror };
@@ -1404,7 +1449,7 @@ pub fn loadMergedSettingsDetailedFor(
 
     if (user_root) |parsed| try appendOlderToolPlacementNote(alloc, &diagnostics, parsed.value, workspace_root);
 
-    if (comptime !build_options.libfx) {
+    if (comptime !build_options.libfx and experiment_build.included) {
         const mods_root = if (home_dir) |home| try profile_paths.modsDir(alloc, home) else null;
         defer if (mods_root) |path| alloc.free(path);
         settings.providers = try mergeProfileAndModProviders(alloc, settings.providers, mods_root, &diagnostics);
@@ -1474,6 +1519,11 @@ pub fn loadMergedSettingsDetailedFor(
         .prompt_history_store_allowed = prompt_history_store_allowed,
         .additional_directories = additional_directories,
         .additional_directory_sources = additional_directory_sources,
+        .unsupported_isolation = detectUnsupportedIsolation(
+            if (user_root) |parsed| parsed.value else null,
+            workspace_root,
+            experiment_build.included,
+        ),
     };
 }
 
@@ -1492,7 +1542,7 @@ const ParsedAdditionalDirectories = struct {
 };
 
 /// A boolean `FX_*` override.
-pub const EnvBool = union(enum) {
+const EnvBool = union(enum) {
     /// Absent or blank.
     unset,
     value: bool,
@@ -1553,7 +1603,7 @@ pub fn resolveAutoCompactPercent(configured: ?u8) u8 {
     };
 }
 
-pub const ReviewModelEnv = union(enum) {
+const ReviewModelEnv = union(enum) {
     /// Absent or blank.
     unset,
     /// Borrows process environment storage.
@@ -1723,7 +1773,9 @@ fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: Conf
     if (settings.rex_session_rename != null) sources.rex_session_rename = source;
     if (settings.message_background != null) sources.message_background = source;
     if (settings.prompt_history_enabled != null) sources.prompt_history_enabled = source;
-    if (settings.experimental_hooks != null) sources.experimental_hooks = source;
+    if (comptime experiment_build.included) {
+        if (settings.experimental_hooks != null) sources.experimental_hooks = source;
+    }
     if (settings.statusline_context != null) sources.statusline_context = source;
     if (settings.statusline_session != null) sources.statusline_session = source;
     if (settings.notification_turn_end != null) sources.notification_turn_end = source;
@@ -1796,10 +1848,12 @@ fn mergeDetailedSettingsLayer(
                 .setting_key = key,
             });
         }
-        if (incoming.intercom_ignored) |ignored| {
-            const shown = try alloc.dupe(u8, ignored.text());
-            errdefer alloc.free(shown);
-            try state.diagnostics.append(alloc, .{ .layer = diagnostic_layer, .cause = .invalid_intercom, .setting_key = shown });
+        if (comptime experiment_build.included) {
+            if (incoming.intercom_ignored) |ignored| {
+                const shown = try alloc.dupe(u8, ignored.text());
+                errdefer alloc.free(shown);
+                try state.diagnostics.append(alloc, .{ .layer = diagnostic_layer, .cause = .invalid_intercom, .setting_key = shown });
+            }
         }
         try mergeSettings(state.settings, &incoming, alloc);
         state.layer_uses.record(source, .merged);
@@ -1968,7 +2022,7 @@ pub fn parsePermissionMode(raw: []const u8) ?types.PermissionMode {
     return types.PermissionMode.parse(raw);
 }
 
-pub const PermissionModeEnv = union(enum) {
+const PermissionModeEnv = union(enum) {
     /// Absent or blank.
     unset,
     mode: types.PermissionMode,
@@ -2237,7 +2291,7 @@ fn loadMergedSettingsFromPathsFor(alloc: Allocator, paths: Paths, default_provid
         try mergeSettingsFile(&settings, alloc, paths.workspace_settings);
     }
 
-    if (comptime !build_options.libfx) {
+    if (comptime !build_options.libfx and experiment_build.included) {
         const mods_root = try modsDirFromPaths(alloc, paths);
         defer if (mods_root) |path| alloc.free(path);
         settings.providers = try mergeProfileAndModProviders(alloc, settings.providers, mods_root, null);
@@ -2363,7 +2417,10 @@ fn mergeStartupStatusSettings(target: *StartupStatusSettings, incoming: *Startup
 /// off. The merge drops them (`dropWorkspaceEntryUnread`, and the workspace
 /// parse leaves out `status_line.workspace`), so `fx config` names no
 /// workspace entry as their origin.
-const workspace_entry_unread_keys = [_][]const u8{ "update_channel", "status_line.workspace", "experimental.intercom" };
+const workspace_entry_unread_keys = if (experiment_build.included)
+    [_][]const u8{ "update_channel", "status_line.workspace", "experimental.intercom" }
+else
+    [_][]const u8{ "update_channel", "status_line.workspace" };
 
 /// Whether a profile's workspace entry sets `key`, as the merge reads it.
 fn workspaceEntrySets(key: []const u8) bool {
@@ -2376,8 +2433,10 @@ fn workspaceEntrySets(key: []const u8) bool {
 fn dropWorkspaceEntryUnread(settings: *Settings) void {
     settings.update_channel = null;
     settings.statusline_workspace = null;
-    settings.experimental_intercom = null;
-    settings.intercom_ignored = null;
+    if (comptime experiment_build.included) {
+        settings.experimental_intercom = null;
+        settings.intercom_ignored = null;
+    }
 }
 
 fn mergeWorkspaceOverridesFromValue(target: *Settings, alloc: Allocator, root_value: std.json.Value, workspace_root: []const u8) !void {
@@ -2702,7 +2761,7 @@ fn parseSettingsValueForLayer(
         if (root.object.get("shortcuts")) |value| try parseShortcutsSetting(alloc, &settings, value);
         // libfx has no profile and never turns on live steering
         // (`experiments.on`), so it leaves the Fast Talker settings out.
-        if (!build_options.libfx) {
+        if (comptime experiment_build.native) {
             if (root.object.get(fast_talker.key)) |value| settings.fast_talker = try fast_talker.parse(alloc, value);
         }
     }
@@ -2831,16 +2890,18 @@ fn parseProfileOnlyFields(
         }
     }
 
-    if (root.object.get("sandbox_team")) |value| {
-        if (value != .string) return error.InvalidSandboxTeamType;
-        if (!settings_keys.fitsText(.resource_name, value.string)) return error.InvalidSandboxTeamValue;
-        settings.sandbox_team = try alloc.dupe(u8, value.string);
-    }
+    if (comptime experiment_build.included) {
+        if (root.object.get("sandbox_team")) |value| {
+            if (value != .string) return error.InvalidSandboxTeamType;
+            if (!settings_keys.fitsText(.resource_name, value.string)) return error.InvalidSandboxTeamValue;
+            settings.sandbox_team = try alloc.dupe(u8, value.string);
+        }
 
-    if (root.object.get("sandbox_project")) |value| {
-        if (value != .string) return error.InvalidSandboxProjectType;
-        if (!settings_keys.fitsText(.resource_name, value.string)) return error.InvalidSandboxProjectValue;
-        settings.sandbox_project = try alloc.dupe(u8, value.string);
+        if (root.object.get("sandbox_project")) |value| {
+            if (value != .string) return error.InvalidSandboxProjectType;
+            if (!settings_keys.fitsText(.resource_name, value.string)) return error.InvalidSandboxProjectValue;
+            settings.sandbox_project = try alloc.dupe(u8, value.string);
+        }
     }
 
     if (root.object.get("fast_mode")) |fast_mode_value| {
@@ -2923,10 +2984,12 @@ fn parseProfileOnlyFields(
         settings.skill_symlink_authorities = paths;
     }
 
-    if (root.object.get("env_allow")) |value| {
-        const names = try parseEnvAllow(alloc, value);
-        if (settings.env_allow) |old| freeStringSlice(alloc, old);
-        settings.env_allow = names;
+    if (comptime experiment_build.included) {
+        if (root.object.get("env_allow")) |value| {
+            const names = try parseEnvAllow(alloc, value);
+            if (settings.env_allow) |old| freeStringSlice(alloc, old);
+            settings.env_allow = names;
+        }
     }
 
     if (root.object.get("prompt_history")) |prompt_history_value| {
@@ -2937,11 +3000,13 @@ fn parseProfileOnlyFields(
         }
     }
 
-    if (root.object.get("experimental")) |experimental_value| {
-        if (experimental_value != .object) return error.InvalidExperimentalType;
-        if (experimental_value.object.get("hooks")) |hooks_value| {
-            if (hooks_value != .bool) return error.InvalidExperimentalHooksType;
-            settings.experimental_hooks = hooks_value.bool;
+    if (comptime experiment_build.included) {
+        if (root.object.get("experimental")) |experimental_value| {
+            if (experimental_value != .object) return error.InvalidExperimentalType;
+            if (experimental_value.object.get("hooks")) |hooks_value| {
+                if (hooks_value != .bool) return error.InvalidExperimentalHooksType;
+                settings.experimental_hooks = hooks_value.bool;
+            }
         }
     }
 
@@ -3022,33 +3087,35 @@ fn parseProfileOnlyFields(
         }
     }
 
-    if (root.object.get("experimental")) |experimental_value| {
-        if (experimental_value != .object) {
-            debug_trace.logf("config", "ignoring experimental: not an object", .{});
-        } else {
-            if (experimental_value.object.get("workspace_capture")) |value| {
-                if (value != .bool) return error.InvalidExperimentalWorkspaceCaptureType;
-                settings.experimental_workspace_capture = value.bool;
-            }
-            if (experimental_value.object.get("sandbox_execution")) |value| {
-                if (value != .bool) return error.InvalidExperimentalSandboxExecutionType;
-                settings.experimental_sandbox_execution = value.bool;
-            }
-            if (experimental_value.object.get("intercom")) |value| switch (value) {
-                .bool => |enabled| settings.experimental_intercom = enabled,
-                // Ignored alone, so fx still starts, with Intercom off
-                // (`tests/tla/intercom/IntercomSwitch.tla` InvalidValueStillStarts).
-                else => settings.intercom_ignored = .of(value),
-            };
-            if (experimental_value.object.get("respond_style_short")) |value| {
-                if (value != .bool) return error.InvalidExperimentalRespondStyleShortType;
-                settings.experimental_respond_style_short = value.bool;
-            }
-            // The browser build has no monitor tool, so it reads no such setting.
-            if (comptime !host_target.is_wasm) {
-                if (experimental_value.object.get("monitor")) |value| {
-                    if (value != .bool) return error.InvalidExperimentalMonitorType;
-                    settings.experimental_monitor = value.bool;
+    if (comptime experiment_build.included) {
+        if (root.object.get("experimental")) |experimental_value| {
+            if (experimental_value != .object) {
+                debug_trace.logf("config", "ignoring experimental: not an object", .{});
+            } else {
+                if (experimental_value.object.get("workspace_capture")) |value| {
+                    if (value != .bool) return error.InvalidExperimentalWorkspaceCaptureType;
+                    settings.experimental_workspace_capture = value.bool;
+                }
+                if (experimental_value.object.get("sandbox_execution")) |value| {
+                    if (value != .bool) return error.InvalidExperimentalSandboxExecutionType;
+                    settings.experimental_sandbox_execution = value.bool;
+                }
+                if (experimental_value.object.get("intercom")) |value| switch (value) {
+                    .bool => |enabled| settings.experimental_intercom = enabled,
+                    // Ignored alone, so fx still starts, with Intercom off
+                    // (`tests/tla/intercom/IntercomSwitch.tla` InvalidValueStillStarts).
+                    else => settings.intercom_ignored = .of(value),
+                };
+                if (experimental_value.object.get("respond_style_short")) |value| {
+                    if (value != .bool) return error.InvalidExperimentalRespondStyleShortType;
+                    settings.experimental_respond_style_short = value.bool;
+                }
+                // The browser build has no monitor tool, so it reads no such setting.
+                if (comptime !host_target.is_wasm) {
+                    if (experimental_value.object.get("monitor")) |value| {
+                        if (value != .bool) return error.InvalidExperimentalMonitorType;
+                        settings.experimental_monitor = value.bool;
+                    }
                 }
             }
         }
@@ -3256,7 +3323,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     }
     // Only the profile's top level parses the map, so a layer without one
     // leaves it alone.
-    if (incoming.fast_talker.entries.items.len > 0 or incoming.fast_talker.problems.items.len > 0) {
+    if (experiment_build.native and (incoming.fast_talker.entries.items.len > 0 or incoming.fast_talker.problems.items.len > 0)) {
         target.fast_talker.deinit(alloc);
         target.fast_talker = incoming.fast_talker;
         incoming.fast_talker = .{};
@@ -3291,28 +3358,34 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
         target.skill_symlink_authorities = value;
         incoming.skill_symlink_authorities = null;
     }
-    if (incoming.env_allow) |value| {
-        if (target.env_allow) |old| freeStringSlice(alloc, old);
-        target.env_allow = value;
-        incoming.env_allow = null;
+    if (comptime experiment_build.included) {
+        if (incoming.env_allow) |value| {
+            if (target.env_allow) |old| freeStringSlice(alloc, old);
+            target.env_allow = value;
+            incoming.env_allow = null;
+        }
     }
     if (incoming.prompt_history_enabled) |value| target.prompt_history_enabled = value;
-    if (incoming.experimental_hooks) |value| target.experimental_hooks = value;
+    if (comptime experiment_build.included) {
+        if (incoming.experimental_hooks) |value| target.experimental_hooks = value;
+    }
     if (incoming.effort) |value| target.effort = value;
     if (incoming.review_model) |value| {
         if (target.review_model) |old| alloc.free(old);
         target.review_model = value;
         incoming.review_model = null;
     }
-    if (incoming.sandbox_team) |value| {
-        if (target.sandbox_team) |old| alloc.free(old);
-        target.sandbox_team = value;
-        incoming.sandbox_team = null;
-    }
-    if (incoming.sandbox_project) |value| {
-        if (target.sandbox_project) |old| alloc.free(old);
-        target.sandbox_project = value;
-        incoming.sandbox_project = null;
+    if (comptime experiment_build.included) {
+        if (incoming.sandbox_team) |value| {
+            if (target.sandbox_team) |old| alloc.free(old);
+            target.sandbox_team = value;
+            incoming.sandbox_team = null;
+        }
+        if (incoming.sandbox_project) |value| {
+            if (target.sandbox_project) |old| alloc.free(old);
+            target.sandbox_project = value;
+            incoming.sandbox_project = null;
+        }
     }
 
     if (incoming.statusline_context) |value| target.statusline_context = value;
@@ -3321,11 +3394,13 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.notification_turn_end) |value| target.notification_turn_end = value;
     if (incoming.notification_attention_required) |value| target.notification_attention_required = value;
     if (incoming.notification_max) |value| target.notification_max = value;
-    if (incoming.experimental_workspace_capture) |value| target.experimental_workspace_capture = value;
-    if (incoming.experimental_sandbox_execution) |value| target.experimental_sandbox_execution = value;
-    if (incoming.experimental_monitor) |value| target.experimental_monitor = value;
-    if (incoming.experimental_intercom) |value| target.experimental_intercom = value;
-    if (incoming.experimental_respond_style_short) |value| target.experimental_respond_style_short = value;
+    if (comptime experiment_build.included) {
+        if (incoming.experimental_workspace_capture) |value| target.experimental_workspace_capture = value;
+        if (incoming.experimental_sandbox_execution) |value| target.experimental_sandbox_execution = value;
+        if (incoming.experimental_monitor) |value| target.experimental_monitor = value;
+        if (incoming.experimental_intercom) |value| target.experimental_intercom = value;
+        if (incoming.experimental_respond_style_short) |value| target.experimental_respond_style_short = value;
+    }
 
     if (incoming.has_permission_rules) {
         target.permission_rules.deinit(alloc);
@@ -7765,4 +7840,58 @@ test "a mods folder fx can't read says why in words, not by its error's name" {
     defer if (registry) |*reg| reg.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), diagnostics.items.len);
     try std.testing.expectEqualStrings("mods folder could not be read: a part of the path is not a folder.", diagnostics.items[0].message.?);
+}
+
+test "stable refuses isolation loss and respects the workspace sandbox override" {
+    const alloc = std.testing.allocator;
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"experimental\":{\"sandbox_execution\":true}}", .{});
+        defer parsed.deinit();
+        const found = detectUnsupportedIsolation(parsed.value, "/w", false);
+        try std.testing.expect(found.any() and found.sandbox_execution and !found.remove_env_secrets);
+    }
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"experimental\":{\"remove_env_secrets\":true}}", .{});
+        defer parsed.deinit();
+        const found = detectUnsupportedIsolation(parsed.value, "/w", false);
+        try std.testing.expect(found.any() and !found.sandbox_execution and found.remove_env_secrets);
+    }
+    {
+        var parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            alloc,
+            "{\"experimental\":{\"sandbox_execution\":true,\"remove_env_secrets\":false},\"workspaces\":{\"/w\":{\"experimental\":{\"sandbox_execution\":false,\"remove_env_secrets\":true}}}}",
+            .{},
+        );
+        defer parsed.deinit();
+        // Workspace override can turn sandbox_execution off for `/w`, while remove_env_secrets is top-level only.
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/w", false).any());
+        try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/other", false).sandbox_execution);
+    }
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"experimental\":{\"mods\":true,\"hooks\":false,\"monitor\":true,\"sandbox_execution\":false}}", .{});
+        defer parsed.deinit();
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/w", false).any());
+    }
+}
+
+test "stable refuses enabled profile hooks but dev can run them" {
+    const alloc = std.testing.allocator;
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+            \\{"experimental":{"hooks":true},"workspaces":{"/w":{"experimental":{"hooks":false}}}}
+        , .{});
+        defer parsed.deinit();
+        try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/other", false).any());
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/other", true).any());
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/w", false).any());
+    }
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+            \\{"workspaces":{"/w":{"experimental":{"hooks":true}}}}
+        , .{});
+        defer parsed.deinit();
+        try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/w", false).any());
+        try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/other", false).any());
+    }
 }

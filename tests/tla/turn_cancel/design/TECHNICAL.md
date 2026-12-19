@@ -108,7 +108,7 @@ Each rule is an invariant of `../TurnCancel.tla`.
 - Keep the `cancel requested processing=` trace line; four E2E tests wait for it.
 - `TurnMarks.request` must stay safe in a signal handler (`cli_ask.zig`'s Ctrl+C).
 - No input thread waits for the disk (RULES.md R2.1).
-- Do not touch `src/core/recovery/` or the session manager, but for the log's reserve for the cancel mark, which Pranit approved (D117, `SPACE.md`).
+- Do not touch `src/core/recovery/` or the session manager, but for the log's reserve for the cancel mark (D117, `SPACE.md`).
 
 ## Done when
 
@@ -123,5 +123,5 @@ Each rule is an invariant of `../TurnCancel.tla`.
 
 ## Open questions
 
-- Q1, for Pranit: on a full disk, the next prompt closes a crashed turn's failed continuation as superseded. The macOS grid row in `sessions.test.ts`, "a session crashed-mid-tool, entered by app", checks that no log holds `superseded`. May that row accept one?
+- Q1: on a full disk, the next prompt closes a crashed turn's failed continuation as superseded. The macOS grid row in `sessions.test.ts`, "a session crashed-mid-tool, entered by app", checks that no log holds `superseded`. May that row accept one?
 - Q2: a turn that only another turn's open closed shows "Cancelled", because it can never resume. Is that right?

@@ -17,6 +17,156 @@ import { solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 
+describe("bearer token file", () => {
+  function useFile(f: ReturnType<typeof fixture>, token = "first-file-token") {
+    const path = join(f.home, ".fx", "work.key");
+    writeFileSync(path, token, { mode: 0o600 });
+    Object.assign(f.settings.providers.local, { auth: { type: "bearer", file: "work.key" } });
+    f.save();
+    return path;
+  }
+
+  test("a missing or public token file names the problem without falling back to Gateway", async () => {
+    const f = fixture();
+    const path = useFile(f);
+    try {
+      chmodSync(path, 0o644);
+      const refused = await runFx(["ask", "answer"], { cwd: f.workspace, env: f.env });
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("chmod 600");
+      expect(refused.stderr).not.toContain("gateway endpoint");
+      rmSync(path);
+      const missing = await runFx(["ask", "answer"], { cwd: f.workspace, env: f.env });
+      expect(missing.code).toBe(1);
+      expect(missing.stderr).toContain("bearer token file is missing");
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  });
+
+  test("private file size and contents determine whether a request is sent", async () => {
+    const f = fixture();
+    try {
+      const path = useFile(f);
+      for (const value of ["", "bad\nvalue", "bad\u0000byte", "x".repeat(8193), "x".repeat(8192 * 1000)]) {
+        writeFileSync(path, value);
+        const bad = await runFx(["ask", "answer"], { cwd: f.workspace, env: f.env });
+        expect(bad.code).not.toBe(0);
+        expect(f.requests).toHaveLength(0);
+      }
+      for (const size of [8, 80, 800, 8000, 8192]) {
+        const token = "A" + "x".repeat(size - 2) + "Z";
+        writeFileSync(path, token);
+        const valid = await runFx(["ask", "answer"], { cwd: f.workspace, env: f.env });
+        expect(valid.code, valid.stderr).toBe(0);
+        expect(f.requests.at(-1)?.authorization).toBe(`Bearer ${token}`);
+      }
+      expect(f.requests).toHaveLength(5);
+    } finally { f.close(); }
+  });
+
+  test("remote model discovery retries once with the replacement token", async () => {
+    const f = fixture(undefined, { "/v1/models": () => {
+      if (f.requests.length === 1) {
+        writeFileSync(path, "new-catalog-token");
+        return new Response("refused", { status: 401 });
+      }
+      return Response.json({ data: [{ id: "catalog-file-model" }] });
+    } });
+    Object.assign(f.settings.providers.local, { fetch_models: true });
+    const path = useFile(f);
+    try {
+      const result = await runFx(["models", "--json"], { cwd: f.workspace, env: f.env });
+      expect(result.code, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout).ids).toContain("catalog-file-model");
+      expect(f.requests.map(r => r.authorization)).toEqual(["Bearer first-file-token", "Bearer new-catalog-token"]);
+    } finally { f.close(); }
+  });
+
+  test("a redirect never sends the file token to a second provider", async () => {
+    const target = fixture();
+    const f = fixture(() => Response.redirect(`${target.settings.providers.local.base_url}/chat/completions`, 307));
+    try {
+      useFile(f);
+      const result = await runFx(["ask", "answer"], { cwd: f.workspace, env: f.env });
+      expect(result.code).not.toBe(0);
+      expect(f.requests.map(r => r.authorization)).toEqual(["Bearer first-file-token"]);
+      expect(target.requests).toHaveLength(0);
+    } finally { f.close(); target.close(); }
+  });
+
+  test("a second refusal stops and keeps both tokens out of diagnostics and saved state", async () => {
+    const f = fixture(() => {
+      const token = f.requests.length === 1 ? "first-file-token" : "second-file-token";
+      writeFileSync(path, f.requests.length === 1 ? "second-file-token" : "third-file-token");
+      return Response.json({ error: { message: `refused ${token}` } }, { status: 401 });
+    });
+    const path = useFile(f);
+    try {
+      const result = await runFx(["ask", "--json", "answer"], {
+        cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: join(f.home, "trace.log") },
+      });
+      expect(result.code).toBe(1);
+      expect(f.requests.map(r => r.authorization)).toEqual(["Bearer first-file-token", "Bearer second-file-token"]);
+      expect(result.stdout + result.stderr).not.toContain("file-token");
+      expect(existsSync(join(f.home, "trace.log"))).toBe(true);
+      for (const file of collectFiles(f.home).filter(file => file !== path)) {
+        expect(readFileSync(file, "utf8")).not.toContain("file-token");
+      }
+    } finally { f.close(); }
+  });
+
+  test("two simultaneous requests only use their own token", async () => {
+    const f = fixture();
+    try {
+      useFile(f);
+      Object.assign(f.settings.providers.remote, { auth: { type: "bearer", file: "other.key" } });
+      writeFileSync(join(f.home, ".fx", "other.key"), "other-file-token", { mode: 0o600 });
+      f.save();
+      const results = await Promise.all(["local", "remote"].map(provider =>
+        runFx(["ask", "--provider", provider, "answer"], { cwd: f.workspace, env: f.env })));
+      expect(results.map(r => r.code)).toEqual([0, 0]);
+      expect(f.requests.map(r => `${r.body.model} ${r.authorization}`).sort()).toEqual([
+        "local-model Bearer first-file-token", "remote-model Bearer other-file-token",
+      ]);
+    } finally { f.close(); }
+  });
+
+  for (const rotate of [true, false]) {
+    test(`401 retries only with a changed token: rotate=${rotate}`, async () => {
+      const f = fixture(body => {
+        if (f.requests.length === 1 && rotate) writeFileSync(path, "second-file-token");
+        if (f.requests.length === 2) return completion(body.model);
+        return Response.json({ error: { message: "rejected first-file-token" } }, { status: 401 });
+      });
+      const path = useFile(f);
+      try {
+        const result = await runFx(["ask", "answer"], { cwd: f.workspace, env: f.env });
+        const expected = ["Bearer first-file-token"];
+        if (rotate) expected.push("Bearer second-file-token");
+        expect(f.requests.map(r => r.authorization)).toEqual(expected);
+        expect(result.code).toBe(rotate ? 0 : 1);
+        expect(result.stdout + result.stderr).not.toContain("file-token");
+      } finally { f.close(); }
+    });
+  }
+
+  test("removing the file stops the next request in the same turn", async () => {
+    const f = fixture(body => {
+      if (f.requests.length > 1) return completion(body.model);
+      rmSync(path);
+      return toolCompletion(body.model, "read_file", { path: "note.txt" });
+    });
+    const path = useFile(f);
+    try {
+      writeFileSync(join(f.workspace, "note.txt"), "continue");
+      const result = await runFx(["ask", "--auto", "read note.txt"], { cwd: f.workspace, env: f.env });
+      expect(f.requests.map(r => r.authorization)).toEqual(["Bearer first-file-token"]);
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).not.toContain("first-file-token");
+    } finally { f.close(); }
+  });
+});
+
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
   return new Response(prefix + await response.text(), { headers: response.headers });
@@ -470,13 +620,13 @@ describe("configured providers", () => {
       expect(selection.code).toBe(2);
       expect(selection.stdout).toBe("");
       expect(selection.stderr).toBe(
-        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json or an installed mod\n',
+        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json' + (process.env.FX_E2E_BUILD_CHANNEL === "dev" ? " or an installed mod" : "") + "\n",
       );
       // fx ask --provider names it the same way.
       const ask = await runFx(["ask", "--provider", "remte", "hi"], { cwd: f.workspace, env: f.env });
       expect(ask.code).toBe(2);
       expect(ask.stderr).toBe(
-        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json or an installed mod\n',
+        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json' + (process.env.FX_E2E_BUILD_CHANNEL === "dev" ? " or an installed mod" : "") + "\n",
       );
       expect(readFileSync(f.settingsPath, "utf8")).toBe(before);
       expect(f.requests).toHaveLength(0);
@@ -2483,7 +2633,7 @@ describe("custom connection command auth", () => {
       });
 
       // The shell creates the file before it writes the pid: wait for the
-      // whole line (FXC-4311).
+      // whole line.
       helperPid = await pidWrittenTo(pidFile, { timeoutMs: 5000 });
       expect(processAlive(helperPid)).toBe(true);
 

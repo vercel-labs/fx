@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 pub const max_encoded_image_bytes: usize = 5 * 1024 * 1024;
 pub const max_result_frame_bytes: usize = 8 * 1024 * 1024;
 pub const max_tool_images: usize = 8;
-pub const max_source_ref_bytes: usize = 512;
+const max_source_ref_bytes: usize = 512;
 pub const Error = Allocator.Error || error{ InvalidImage, ImageLimitExceeded, UnsupportedImageType };
 
 pub fn validSourceRef(source_ref: []const u8) bool {
@@ -41,7 +41,7 @@ test "tool source references support deferred images without weakening validatio
 }
 
 /// Owns validated images until take transfers them to the result owner.
-pub const ImageList = struct {
+const ImageList = struct {
     alloc: Allocator,
     items: std.ArrayList(types.ToolImage) = .empty,
     encoded_bytes: usize = 0,
@@ -172,7 +172,7 @@ fn detectFormat(bytes: []const u8) ?ImageFormat {
 /// side, but limits every image to 2000 when a request carries over 20 images.
 pub const max_image_dimension: u32 = 2000;
 pub const max_single_image_dimension: u32 = 8000;
-pub const strict_image_count: usize = 20;
+const strict_image_count: usize = 20;
 
 pub fn writeHostImageRecoveryNotice(writer: *std.Io.Writer, source_ref: []const u8, max_dimension: u32) std.Io.Writer.Error!void {
     try writer.writeAll("Host source reference: ");
@@ -232,7 +232,7 @@ pub fn encodedImageDimensions(encoded: []const u8) ?Dimensions {
 /// Reads image bytes on demand from caller-owned storage such as a file.
 /// `read_at` copies bytes starting at `offset` into `buffer` and returns the
 /// copied prefix, which is shorter at the end of the data or on failure.
-pub const PositionalReader = struct {
+const PositionalReader = struct {
     context: *const anyopaque,
     read_at: *const fn (context: *const anyopaque, offset: u64, buffer: []u8) []const u8,
 };

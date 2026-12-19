@@ -186,7 +186,7 @@ pub const DeliveryCertainty = struct {
 };
 
 /// The host's say on whether a request may leave (`DeliveryCertainty.beginDelivery`).
-pub const DeliveryGate = struct {
+const DeliveryGate = struct {
     context: *anyopaque,
     may_send_fn: *const fn (context: *anyopaque) bool,
     withdraw_fn: ?*const fn (context: *anyopaque) void = null,
@@ -350,7 +350,7 @@ test "a cancel the pulse learns of counts, and a host with no pulse reads the fl
     try std.testing.expect(try cancelledAfterPulse(&cancel_flag, null));
 }
 
-test "FXC-4370: a turn already cancelled counts as cancelled with no pulse" {
+test "a turn already cancelled counts as cancelled with no pulse" {
     const FailingPulse = struct {
         runs: usize = 0,
 
@@ -698,7 +698,7 @@ pub const ModelRequest = struct {
     }
 };
 
-pub const ResultOwnership = enum {
+const ResultOwnership = enum {
     borrowed,
     owned,
 };
@@ -731,6 +731,15 @@ pub const FailureKind = enum {
             .service_unavailable => .unavailable,
             .gateway_timeout => .gateway_timeout,
             else => if (types.isRetryableServerStatus(@backingInt(status))) .server_error else .provider_error,
+        };
+    }
+
+    /// Whether the same request can succeed later: a rate limit or a failure
+    /// on the provider's side. Every other kind fails the same way again.
+    pub fn resendable(self: FailureKind) bool {
+        return switch (self) {
+            .rate_limited, .server_error, .bad_gateway, .unavailable, .gateway_timeout => true,
+            .invalid_request, .unauthorized, .forbidden, .request_too_large, .quota_exhausted, .provider_error => false,
         };
     }
 };
@@ -801,6 +810,66 @@ pub fn isContextOverflow(failure: Failure) bool {
         if (text_utils.containsIgnoreCase(detail, needle)) return true;
     }
     return false;
+}
+
+/// What tells whether a refusal that names no cause refused the request's length.
+const LengthEvidence = struct {
+    /// The error body gives no reason (`gateway_error_format.namesNoCause`).
+    names_no_cause: bool,
+    /// The catalog gives the model no context window.
+    window_unknown: bool,
+    request_bytes: usize,
+    /// The size of the last request this provider and model took, if known.
+    last_taken_bytes: ?usize,
+    /// Images the model has not taken before, a likelier cause.
+    untried_images: usize = 0,
+    out_of_credits: bool = false,
+};
+
+/// Whether a 400 that names no cause most likely refused the request's
+/// length: fx does not know the model's context window, and the request is
+/// larger than the last one the model took. Some providers refuse an
+/// overlong request with a bare "Bad Request", which `isContextOverflow`
+/// cannot tell.
+pub fn refusedForLength(failure: Failure, evidence: LengthEvidence) bool {
+    if (failure.kind != .invalid_request or failure.daily_limit or failure.needs_account_change) return false;
+    if (!evidence.names_no_cause) return false;
+    if (!evidence.window_unknown or evidence.untried_images > 0 or evidence.out_of_credits) return false;
+    const taken = evidence.last_taken_bytes orelse return false;
+    return evidence.request_bytes > taken;
+}
+
+test "a bare refusal counts as too long only when it outgrew what the model took and its window is unknown" {
+    const bare: Failure = .{ .kind = .invalid_request, .detail = @constCast("AI_APICallError: Bad Request") };
+    const grown: LengthEvidence = .{ .names_no_cause = true, .window_unknown = true, .request_bytes = 600_000, .last_taken_bytes = 450_000 };
+    try std.testing.expect(refusedForLength(bare, grown));
+
+    var gave_a_reason = grown;
+    gave_a_reason.names_no_cause = false;
+    try std.testing.expect(!refusedForLength(bare, gave_a_reason));
+
+    var not_grown = grown;
+    not_grown.request_bytes = 450_000;
+    try std.testing.expect(!refusedForLength(bare, not_grown));
+    var nothing_taken = grown;
+    nothing_taken.last_taken_bytes = null;
+    try std.testing.expect(!refusedForLength(bare, nothing_taken));
+    var window_known = grown;
+    window_known.window_unknown = false;
+    try std.testing.expect(!refusedForLength(bare, window_known));
+    var new_images = grown;
+    new_images.untried_images = 1;
+    try std.testing.expect(!refusedForLength(bare, new_images));
+    var no_credits = grown;
+    no_credits.out_of_credits = true;
+    try std.testing.expect(!refusedForLength(bare, no_credits));
+
+    // Refusals with a cause of their own.
+    for ([_]FailureKind{ .unauthorized, .forbidden, .rate_limited, .quota_exhausted, .server_error, .provider_error }) |kind| {
+        try std.testing.expect(!refusedForLength(.{ .kind = kind }, grown));
+    }
+    try std.testing.expect(!refusedForLength(.{ .kind = .invalid_request, .daily_limit = true }, grown));
+    try std.testing.expect(!refusedForLength(.{ .kind = .invalid_request, .needs_account_change = true }, grown));
 }
 
 test "a context overflow is recognized in each family's words, and nothing else is" {

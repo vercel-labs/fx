@@ -48,7 +48,7 @@ pub const AdmissionError =
         InvalidCorrelationId,
     };
 
-pub const CompletionKind = enum {
+const CompletionKind = enum {
     response,
     cancelled,
     /// The operation failed before it produced a result.
@@ -279,7 +279,7 @@ const open_backends = struct {
 /// tty command acts after the save. Later starts are refused. Bounded by
 /// each registry's exit grace and join limits. A runtime that frees its
 /// backend meanwhile waits for this to end.
-pub fn closeEveryTerminal() void {
+fn closeEveryTerminal() void {
     const zio = io_mod.getIo();
     open_backends.mutex.lockUncancelable(zio);
     defer open_backends.mutex.unlock(zio);
@@ -456,14 +456,6 @@ pub const Runtime = struct {
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
         return self.projection.snapshot(alloc);
-    }
-
-    pub fn clearTerminalProjection(self: *Runtime) bool {
-        const zio = io_mod.getIo();
-        self.mutex.lockUncancelable(zio);
-        defer self.mutex.unlock(zio);
-        const alloc = self.alloc orelse return false;
-        return self.projection.clear(alloc);
     }
 
     /// Ends the in-flight mark that a start with `retain_in_flight` left on

@@ -32,6 +32,10 @@ pub const Limits = struct {
     max_number_bytes: usize = 4096,
     max_number_exponent_abs: i64 = 1_000_000,
     max_number_expanded_digits: usize = 8192,
+    /// Refuse a field whose name or title names a secret (`isSecretField`).
+    /// Only fx's own forms, whose words are fx's and not an MCP server's,
+    /// turn this off.
+    refuse_secret_fields: bool = true,
 };
 
 pub const Error = error{
@@ -64,7 +68,7 @@ pub const Mode = enum {
     unknown,
 };
 
-pub const HostClassification = enum {
+const HostClassification = enum {
     ordinary,
     punycode,
     non_ascii,
@@ -192,7 +196,7 @@ pub const RequestState = enum {
     retired,
 };
 
-const Rejection = enum {
+pub const Rejection = enum {
     duplicate,
     late,
     removed_server,
@@ -298,7 +302,7 @@ pub const Action = enum {
     unknown,
 };
 
-pub fn parseAction(value: std.json.Value) Action {
+fn parseAction(value: std.json.Value) Action {
     if (value != .string) return .unknown;
     if (std.mem.eql(u8, value.string, "accept")) return .accept;
     if (std.mem.eql(u8, value.string, "decline")) return .decline;
@@ -817,7 +821,7 @@ fn parseFieldInto(
     if (schema.object.get("description")) |description| {
         field.description = try copyString(alloc, description, limits.max_label_bytes, error.InvalidSchema);
     }
-    if (isSecretField(field.name, field.title)) return error.SecretField;
+    if (limits.refuse_secret_fields and isSecretField(field.name, field.title)) return error.SecretField;
 
     if (std.mem.eql(u8, type_value.string, "string")) {
         field.kind = .string;

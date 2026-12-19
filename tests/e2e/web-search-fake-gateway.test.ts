@@ -485,6 +485,25 @@ async function readAcpResponse(client: AcpClient, id: number) {
 }
 
 describe("web_search Gateway fixture", () => {
+  test("a bearer token file authorizes search and its follow-up on the same Gateway", async () => {
+    const gateway = startFakeGateway();
+    const root = createIsolatedRoot(null, {
+      gateway_endpoint: { base_url: gateway.baseUrl, auth: { type: "bearer", file: "search.key" } },
+    });
+    try {
+      writeFileSync(join(root.home, ".fx", "search.key"), "search-file-token", { mode: 0o600 });
+      const result = await runFx(["ask", "--auto", "--json", "--no-save", "Search the web for the latest Zig release."], {
+        cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT,
+      });
+      expect(parseFxJson(result).output).toContain(SOURCE_URL);
+      expect(gateway.requests[0].body).toContain("gateway.exa_search");
+      expect(gateway.requests.map(r => r.headers.get("authorization"))).toEqual(["Bearer search-file-token", "Bearer search-file-token"]);
+      expect(result.stdout + result.stderr).not.toContain("search-file-token");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
   test(
     "unadvertised native web_search cannot start a worker",
     async () => {
@@ -553,9 +572,9 @@ describe("web_search Gateway fixture", () => {
   test(
     "fx ask names a web_search call with a wide query on whole characters with an ellipsis",
     async () => {
-      // FXC-4463: the label clips the query into 160 bytes, which hold fewer
-      // than its 117 columns of wide characters, and it was cut inside a
-      // character, shown as `\xe7`, with no "...".
+      // The label clips the query into 160 bytes, which hold fewer than its
+      // 117 columns of wide characters; a cut inside a character would show
+      // as `\xe7`, with no "...".
       const root = createIsolatedRoot();
       const gateway = startFakeGateway([
         outerSearchCall({ query: "\u754c".repeat(61) }),

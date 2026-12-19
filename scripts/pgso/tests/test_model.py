@@ -21,8 +21,8 @@ from scripts.pgso.model import (
 
 class PgsoModelTests(unittest.TestCase):
     def test_a_scenario_name_is_one_plain_folder_name(self) -> None:
-        # The deep review of #5175: corpus, distributed and pipeline each
-        # wrote this rule out; model holds it now, and they read it there.
+        # model holds this rule, and corpus, distributed and pipeline read it
+        # there.
         for name in ("a", "tui-real", "0", "a-b-1"):
             with self.subTest(name=name):
                 self.assertTrue(is_scenario_name(name))

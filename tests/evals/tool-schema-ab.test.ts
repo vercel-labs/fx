@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FAKE_GATEWAY_MODEL, fakeGatewaySerializedToolCall, fakeGatewaySse, startFakeGateway } from "../e2e/tmux-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewaySerializedToolCall, fakeGatewaySse, startFakeGateway } from "../e2e/tmux-helpers";
 import { FX_BIN, parseStreamToolCalls } from "./eval-helpers";
 import {
   applyVariant,
@@ -641,7 +641,7 @@ describe("tool call counts of a run", () => {
     expect(calls[1].input).toEqual({ path: "a" });
   });
 
-  // The deep review of #6623, BLOCKING 4 and 5: fx takes a call's tool and
+  // fx takes a call's tool and
   // arguments from its input parts when the tool-call part leaves them out,
   // and joins input parts under a provisional id to the call with the same
   // tool and arguments (`src/gateway/client.zig`).
@@ -663,11 +663,96 @@ describe("tool call counts of a run", () => {
     ]);
   });
 
+  // fx keeps a second call with an id
+  // that an earlier call of the same response took, under a new id
+  // (`src/gateway/client.zig` SseCallIds).
+  test("a second call with the id of a call that ended in the same response counts as a call of its own", () => {
+    const stream = [
+      'data: {"type":"tool-call","toolCallId":"dup","toolName":"read_file","input":"{\\"path\\":\\"notes.txt\\"}"}',
+      'data: {"type":"tool-call","toolCallId":"dup","toolName":"read_file","input":"{\\"path\\":\\"missing.txt\\"}"}',
+      'data: {"type":"tool-input-start","id":"dup","toolName":"shell"}',
+      'data: {"type":"tool-input-delta","id":"dup","delta":"{\\"command\\":\\"ls\\"}"}',
+      'data: {"type":"tool-input-end","id":"dup"}',
+      'data: {"type":"tool-call","toolCallId":"dup"}',
+      "data: [DONE]",
+    ].join("\n");
+    expect(parseStreamToolCalls(stream)).toEqual([
+      { id: "dup", name: "read_file", inputRaw: '{"path":"notes.txt"}', providerExecuted: false },
+      { id: "dup", name: "read_file", inputRaw: '{"path":"missing.txt"}', providerExecuted: false },
+      { id: "dup", name: "shell", inputRaw: '{"command":"ls"}', providerExecuted: false },
+    ]);
+  });
+
   const agentRequest = (prompt: Array<Record<string, unknown>>, responseCalls: RecordedRequest["responseCalls"] = []): RecordedRequest =>
     ({ seq: 1, agent: true, toolsHash: null, toolsBytes: 0, toolProps: {}, prompt, usage: null, providerSearch: false, status: 200, responseCalls });
   const streamedCall = (id: string, name: string, inputRaw: string) => ({ id, name, inputRaw, providerExecuted: false });
+  const toolCall = (id: string, name: string, input: string) => ({ role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName: name, input }] });
+  const toolResult = (id: string, type: string, value: string) => ({ role: "tool", content: [{ type: "tool-result", toolCallId: id, output: { type, value } }] });
 
-  // The deep review of #6623, BLOCKING 2.
+  // fx gives a call whose id an earlier
+  // call took a new `fx_call_<n>` id (`src/gateway/tool_call_ids.zig`
+  // ReplyIds.assign), so the requests and fx's report name it by that id.
+  test("a call fx gave a new id keeps its streamed arguments and its own outcome", () => {
+    const read = '{"path":"notes.txt"}';
+    const failing = '{"action":"run","command":"exit 3"}';
+    const exited = '{"state":"completed","exit_code":3}';
+    const shell = [streamedCall("same_id", "shell", failing)];
+    const turn = [user("task"), toolCall("same_id", "read_file", read), toolResult("same_id", "text", "one")];
+    const requests = [
+      agentRequest([user("task")], [streamedCall("same_id", "read_file", read)]),
+      agentRequest(turn, shell),
+      agentRequest([...turn, toolCall("fx_call_1", "shell", failing), toolResult("fx_call_1", "error-text", exited)], shell),
+      agentRequest(
+        [...turn, toolCall("fx_call_1", "shell", failing), toolResult("fx_call_1", "error-text", exited), toolCall("fx_call_2", "shell", failing), toolResult("fx_call_2", "error-text", exited)],
+        shell,
+      ),
+    ];
+    const fx = [
+      { name: "read_file", status: "success", callId: "same_id", resultText: "one" },
+      ...[1, 2, 3].map((n) => ({ name: "shell", status: "error", callId: `fx_call_${n}`, resultText: exited, commandStarted: true })),
+    ];
+    const calls = runToolCalls(requests, "task", fx);
+    expect(calls.map((c) => [c.id, c.name, c.modelInputRaw, c.error, callFailure(c)])).toEqual([
+      ["same_id", "read_file", read, false, null],
+      ["fx_call_1", "shell", failing, true, "exited"],
+      ["fx_call_2", "shell", failing, true, "exited"],
+      ["same_id", "shell", failing, true, "exited"],
+    ]);
+  });
+
+  test("a call that ended the turn and never ran stays unanswered, even with the id of a call that ran", () => {
+    const read = '{"path":"notes.txt"}';
+    const requests = [
+      agentRequest([user("task")], [streamedCall("same_id", "read_file", read)]),
+      agentRequest([user("task"), toolCall("same_id", "read_file", read), toolResult("same_id", "text", "one")], [streamedCall("same_id", "shell", '{"command":"ls"}')]),
+    ];
+    const calls = runToolCalls(requests, "task", [{ name: "read_file", status: "success", callId: "same_id", resultText: "one" }]);
+    expect(calls.map((c) => [c.id, c.name, c.resultType, c.resultText, c.error])).toEqual([
+      ["same_id", "read_file", "text", "one", false],
+      ["same_id", "shell", null, "", false],
+    ]);
+  });
+
+  test("calls that ended the turn with one id take fx's outcomes in their order", () => {
+    const requests = [
+      agentRequest(
+        [user("task")],
+        [streamedCall("dup", "read_file", '{"path":"notes.txt"}'), streamedCall("dup", "read_file", '{"path":"missing.txt"}'), streamedCall("dup", "toolbox", '{"run":"mcp__tracker__create_ticket","arguments":{}}')],
+      ),
+    ];
+    const fx = [
+      { name: "read_file", status: "success", callId: "dup", resultText: "one" },
+      { name: "read_file", status: "error", callId: "fx_call_1", resultText: "no such file" },
+      { name: "mcp__tracker__create_ticket", status: "success", callId: "fx_call_2", resultText: "created" },
+    ];
+    const calls = runToolCalls(requests, "task", fx);
+    expect(calls.map((c) => [c.inputRaw, c.resultText, c.error])).toEqual([
+      ['{"path":"notes.txt"}', "one", false],
+      ['{"path":"missing.txt"}', "no such file", true],
+      ['{"run":"mcp__tracker__create_ticket","arguments":{}}', "created", false],
+    ]);
+  });
+
   test("a call that sends an earlier id again still counts, with the outcome fx reported last", () => {
     const failing = '{"action":"run","command":"exit 3"}';
     const call = { role: "assistant", content: [{ type: "tool-call", toolCallId: "same_id", toolName: "shell", input: failing }] };
@@ -685,7 +770,6 @@ describe("tool call counts of a run", () => {
     expect(calls.map((c) => JSON.parse(c.resultText).try)).toEqual([1, 2, 3]);
   });
 
-  // The deep review of #6623, BLOCKING 3.
   test("a subagent call with the root call's id leaves the root call's streamed arguments alone", () => {
     const delegate = '{"agent":"reader","message":"read notes"}';
     const requests = [
@@ -702,7 +786,7 @@ describe("tool call counts of a run", () => {
     expect(modelInput(calls[0])).toEqual(JSON.parse(delegate));
   });
 
-  // The deep review of #6623, BLOCKING 1: fx shows a call's arguments and
+  // fx shows a call's arguments and
   // result masked and cut, a toolbox run as the tool it ran, and arguments it
   // could not read as null (`src/core/cli/ask_tool_call_json.zig`).
   test("a call that ended the turn keeps the model's arguments, and a shell command fx reports a result for counts as started", () => {
@@ -770,9 +854,9 @@ describe("tool call counts of a run", () => {
     }
   }, 120_000);
 
-  // The deep review of #6623, BLOCKING 1, 2, and 4, through the real fx: a
-  // call whose tool-call part leaves out its tool and arguments, then three
-  // failing commands that name a secret word and send the same id each time.
+  // Through the real fx: a call whose tool-call part leaves out its tool
+  // and arguments, then three failing commands that name a secret word and
+  // send the same id each time.
   test("runOne counts a reused id's last call as an exited command, not a repair, and sees a repair of input-part arguments", async () => {
     const failing = '{"action":"run","command":"echo token=abc && exit 3"}';
     const upstream = startFakeGateway([
@@ -815,7 +899,81 @@ describe("tool call counts of a run", () => {
     }
   }, 120_000);
 
-  // The deep review of #6623, FOLLOW-UP 2.
+  /** runOne's result for a task that reads notes.txt, with fx's model calls answered by `responses` in order. */
+  const runWithResponses = async (id: string, responses: Response[]): Promise<RunResult> => {
+    const upstream = startFakeGateway(responses);
+    const task: Task = {
+      id,
+      tool: "shell",
+      setup: (repo) => writeFileSync(join(repo, "notes.txt"), "one\ntwo\n"),
+      prompt: () => "Read notes.txt, then run the failing command.",
+      check: () => ({ pass: true, reason: "ok" }),
+    };
+    const savedKey = process.env.AI_GATEWAY_API_KEY;
+    process.env.AI_GATEWAY_API_KEY = "fake-key";
+    try {
+      const arm = { name: "a", bin: FX_BIN, variant: {}, variantPath: "none" };
+      return await runOne(arm, FAKE_GATEWAY_MODEL, task, 1, "fake-key", true, upstream.baseUrl);
+    } finally {
+      if (savedKey === undefined) delete process.env.AI_GATEWAY_API_KEY;
+      else process.env.AI_GATEWAY_API_KEY = savedKey;
+      upstream.stop();
+    }
+  };
+
+  test("runOne gives each of two calls with one id in one response its own arguments", async () => {
+    const result = await runWithResponses("count-duplicate-id", [
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "dup", toolName: "read_file", input: '{"path":"notes.txt"}' },
+        { type: "tool-call", toolCallId: "dup", toolName: "read_file", input: '{"path":"missing.txt"}' },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("done"),
+    ]);
+    expect(result.calls.map((c) => [c.name, c.modelInputRaw, c.repaired])).toEqual([
+      ["read_file", '{"path":"notes.txt"}', false],
+      ["read_file", '{"path":"missing.txt"}', false],
+    ]);
+    expect(result.calls[0].id).toBe("dup");
+    expect(result.calls[1].id).toStartWith("fx_call_");
+    expect(result.repairedCalls).toBe(0);
+  }, 120_000);
+
+  test("runOne counts each failing command whose reused id fx replaced", async () => {
+    const failing = '{"action":"run","command":"exit 3"}';
+    const result = await runWithResponses("count-renamed-id", [
+      fakeGatewaySerializedToolCall("same_id", "read_file", '{"path":"notes.txt"}'),
+      fakeGatewaySerializedToolCall("same_id", "shell", failing),
+      fakeGatewaySerializedToolCall("same_id", "shell", failing),
+      // The third identical failure ends the turn (max_unchanged_shell_failure_steps).
+      fakeGatewaySerializedToolCall("same_id", "shell", failing),
+    ]);
+    expect(result.calls.map((c) => [c.name, c.modelInputRaw, c.error, callFailure(c)])).toEqual([
+      ["read_file", '{"path":"notes.txt"}', false, null],
+      ...Array(3).fill(["shell", failing, true, "exited"]),
+    ]);
+    expect([result.allErrors, result.exitedCalls, result.targetErrors]).toEqual([3, 3, 3]);
+  }, 120_000);
+
+  // fx runs no call of a response that
+  // ends for a reason it does not know, and ends the turn.
+  test("runOne leaves a call that ended the turn unanswered when fx never ran it, even with the id of a call that ran", async () => {
+    const result = await runWithResponses("count-unrun-final-call", [
+      fakeGatewaySerializedToolCall("same_id", "read_file", '{"path":"notes.txt"}'),
+      fakeGatewaySse([
+        { type: "tool-call", toolCallId: "same_id", toolName: "shell", input: '{"action":"run","command":"exit 3"}' },
+        { type: "finish", finishReason: { unified: "other", raw: "other" } },
+      ]),
+    ]);
+    expect(result.fxToolCalls).toEqual([{ name: "read_file", status: "success" }]);
+    expect(result.calls.map((c) => [c.id, c.name, c.resultType, c.error])).toEqual([
+      ["same_id", "read_file", "text", false],
+      ["same_id", "shell", null, false],
+    ]);
+    expect(result.calls[1].resultText).toBe("");
+    expect(result.allErrors).toBe(0);
+  }, 120_000);
+
   test("a summary adds up repaired calls, with none for a run stored before they were counted, and the table shows them", () => {
     const run = (arm: string, repairedCalls?: number) =>
       ({ arm, pass: true, targetCalls: 1, targetErrors: 0, allErrors: 0, rejectedCalls: 0, exitedCalls: 0, repairedCalls, offSchemaFields: [], inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1, agentRequests: 1, toolsBytes: 100 }) as unknown as RunResult;
@@ -830,10 +988,9 @@ describe("tool call counts of a run", () => {
 });
 
 describe("killPort", () => {
-  // The deep review of #5042, FOLLOW-UP 1: the lsof that a task's cleanup
-  // ran through `sh -c` had no deadline, and a failed lsof read as no
-  // process. Each case runs killPort in its own Bun with a fake lsof first
-  // on PATH, since a child that Bun starts without an env does not see a
+  // The lsof that a task's cleanup runs through `sh -c` has a deadline, and a
+  // failed lsof never reads as no process. Each case runs killPort in its
+  // own Bun with a fake lsof first on PATH, since a child that Bun starts without an env does not see a
   // change to process.env.
   test("ends what lsof names, reads lsof's exit 1 as nothing, and fails on a run that says nothing", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fx-kill-port-"));

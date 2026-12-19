@@ -150,6 +150,7 @@ pub const Store = struct {
             error.PrivateStatePermissionsUnsupported => "its permissions let others read it, or fx can't make them private",
             error.DurablePathUnsafe => "it isn't a plain file",
             error.NoSpaceLeft, error.DiskQuota => "the disk is full",
+            error.CredentialStoreTooLarge => "it would be larger than the " ++ std.fmt.comptimePrint("{d}", .{max_store_bytes / (1024 * 1024)}) ++ " MiB fx reads back",
             error.ReadOnlyFileSystem => "its disk is read-only",
             error.KeychainReadFailed, error.KeychainReadTimedOut, error.KeychainReplyTooLarge, error.KeychainWriteFailed, error.KeychainDeleteFailed => "the Keychain refused it or didn't answer",
             else => @errorName(err),
@@ -393,6 +394,8 @@ pub const Store = struct {
         var out: std.Io.Writer.Allocating = .init(wiping.allocator());
         defer out.deinit();
         try doc.encode(&out.writer);
+        // A store fx could not read back would lock every login out of it.
+        if (out.written().len > max_store_bytes) return error.CredentialStoreTooLarge;
         locked.restamp();
         switch (s.backend) {
             .keychain => try native_keychain.storeMcpHostCredentials(out.written()),
@@ -425,7 +428,7 @@ const RefreshLockName = [refresh_lock_prefix.len + 16 + refresh_lock_suffix.len]
 
 /// What names one login in files beside the store, without its name or
 /// address: its refresh lock, and the record of why it was dropped.
-pub fn keyDigest(key: Key) [32]u8 {
+fn keyDigest(key: Key) [32]u8 {
     var h: std.crypto.hash.sha2.Sha256 = .init(.{});
     for ([_][]const u8{ key.name, key.url, key.workspace orelse "" }) |part| {
         h.update(part);
@@ -682,6 +685,7 @@ test "a store that can't be written says where and why in words" {
     try testing.expectEqualStrings("~/.fx/mcp-credentials/credentials-v3.json couldn't be written: fx isn't allowed to write it", file.writeFailure(&buffer, error.AccessDenied));
     try testing.expectEqualStrings("~/.fx/mcp-credentials/credentials-v3.json couldn't be written: a newer fx saved it, or it's damaged", file.writeFailure(&buffer, error.StreamTooLong));
     try testing.expectEqualStrings("~/.fx/mcp-credentials/credentials-v3.json couldn't be written: the disk is full", file.writeFailure(&buffer, error.NoSpaceLeft));
+    try testing.expectEqualStrings("~/.fx/mcp-credentials/credentials-v3.json couldn't be written: it would be larger than the 1 MiB fx reads back", file.writeFailure(&buffer, error.CredentialStoreTooLarge));
     const keychain: Store = .{ .home = "/home/example", .backend = .keychain };
     try testing.expectEqualStrings("the Keychain item " ++ native_keychain.mcp_host_credentials_service_name ++ " couldn't be written: the Keychain refused it or didn't answer", keychain.writeFailure(&buffer, error.KeychainWriteFailed));
 }
@@ -1543,6 +1547,35 @@ test "a store file too long to read gives back no block that still holds a crede
     var scan: testing_allocator.ReleaseScan = .{ .needle = wipe_needle };
     try testing.expectError(error.StreamTooLong, store.lookup(scan.allocator(), wipe_key));
     try scan.expectWiped();
+}
+
+test "a store write of exactly max_store_bytes is saved, and one that would be larger is refused and leaves the file as it was" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const home = try testHome(&tmp);
+    defer alloc.free(home);
+    const store: Store = .{ .home = home, .backend = .file };
+    const key: Key = .{ .name = "big", .url = "https://mcp.big.example/mcp" };
+    const credential = try alloc.alloc(u8, max_store_bytes + 1);
+    defer alloc.free(credential);
+    @memset(credential, 'a');
+
+    // The credential needs no escape, so each byte of it is one byte of the file.
+    try store.put(alloc, key, credential[0..1]);
+    const one = (try tmp.dir.statFile(testing.io, test_path, .{})).size;
+    const fits = 1 + max_store_bytes - @as(usize, @intCast(one));
+    try store.put(alloc, key, credential[0..fits]);
+    try testing.expectEqual(@as(u64, max_store_bytes), (try tmp.dir.statFile(testing.io, test_path, .{})).size);
+    const saved = (try store.lookup(alloc, key)).?;
+    defer secret.zeroAndFree(alloc, saved);
+    try testing.expectEqual(fits, saved.len);
+
+    try testing.expectError(error.CredentialStoreTooLarge, store.put(alloc, key, credential[0 .. fits + 1]));
+    try testing.expectEqual(@as(u64, max_store_bytes), (try tmp.dir.statFile(testing.io, test_path, .{})).size);
+    const kept = (try store.lookup(alloc, key)).?;
+    defer secret.zeroAndFree(alloc, kept);
+    try testing.expectEqual(fits, kept.len);
 }
 
 test "the credential store and the dropped logins each read a file of exactly their limit" {

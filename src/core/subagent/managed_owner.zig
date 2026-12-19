@@ -24,9 +24,9 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 pub const StartResult = enum { started, already_running };
-pub const StartError = error{ OutOfMemory, OwnerClosed, ChildUnavailable, ThreadSpawnFailed };
+const StartError = error{ OutOfMemory, OwnerClosed, ChildUnavailable, ThreadSpawnFailed };
 pub const WaitError = error{ OutOfMemory, ChildUnavailable, StateUnavailable };
-pub const CancelError = error{ChildUnavailable};
+const CancelError = error{ChildUnavailable};
 
 pub const Observation = struct {
     phase: child_state.Phase,
@@ -144,7 +144,7 @@ const Slot = struct {
 /// RefusedOnlyWhenFull).
 pub const max_unread_feedback = 64;
 
-pub const FeedbackResult = union(enum) {
+const FeedbackResult = union(enum) {
     receipt: types.SteeringDelivery,
     waiting,
     /// A stop has ended the child's turn, which is still ending: the message
@@ -250,13 +250,13 @@ pub const start_failed_code = "start_failed";
 /// work in the registry, which the same slot then runs. Before it returns
 /// true it must call `markNext`, so the slot's stop flags are the next
 /// work's from then on.
-pub const EndHook = struct {
+const EndHook = struct {
     context: *anyopaque,
     end_fn: *const fn (*anyopaque, WorkEnd) bool,
 };
 
 /// A running child's current tool call, for status.
-pub const ChildCall = struct {
+const ChildCall = struct {
     child_id: []const u8,
     call: live_metrics.Call,
 };

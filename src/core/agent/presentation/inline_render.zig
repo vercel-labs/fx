@@ -331,9 +331,18 @@ fn tokenize(
             }
             const run = backtickRunLength(text, i);
             if (mode.isOpenEnd()) {
-                // An unpartnered run opens a code span that runs to the end of the text.
+                // An unpartnered run opens a code span that runs to the end
+                // of the text. In a table cell, a shorter run that ends the
+                // text may still grow into its closer, so it shows nothing
+                // yet: a cell that got narrower could bring back a layout
+                // the table had left (`expectOpenCellNeverNarrows`).
+                var content_end = limit;
+                if (table_cell) {
+                    while (content_end > i + run and text[content_end - 1] == '`') content_end -= 1;
+                    if (limit - content_end >= run) content_end = limit;
+                }
                 try flushLiteral(alloc, text, tokens, literal_start, i);
-                try tokens.append(alloc, .{ .code = text[i + run .. limit] });
+                try tokens.append(alloc, .{ .code = text[i + run .. content_end] });
                 literal_start = limit;
                 i = limit;
                 rule_fired = true;
@@ -353,11 +362,29 @@ fn tokenize(
                 literal_start = i;
                 continue;
             }
+            // In a table cell, the last bytes may still become one
+            // character, so they show nothing yet (`expectOpenCellNeverNarrows`).
+            if (mode.isOpenEnd() and table_cell and entityStillOpen(text[0..limit], i)) {
+                try flushLiteral(alloc, text, tokens, literal_start, i);
+                literal_start = limit;
+                i = limit;
+                rule_fired = true;
+                continue;
+            }
         }
 
         if (c == '\\' and i + 1 == text.len and first_unfinished == null) first_unfinished = i;
         if (c == '\\' and i + 1 == limit and mode.isOpenEnd()) {
             // A lone backslash at the end would escape the next byte, so it shows nothing yet.
+            try flushLiteral(alloc, text, tokens, literal_start, i);
+            literal_start = limit;
+            i = limit;
+            rule_fired = true;
+            continue;
+        }
+        if (c == '!' and i + 1 == text.len and mode.isOpenEnd() and table_cell) {
+            // In a table cell, a `[` after a final `!` would open an image,
+            // so it shows nothing yet (`expectOpenCellNeverNarrows`).
             try flushLiteral(alloc, text, tokens, literal_start, i);
             literal_start = limit;
             i = limit;
@@ -439,7 +466,7 @@ fn tokenize(
 
         if (first_unfinished == null and !mode.isOpenEnd() and bracketStillOpen(text, i, next_close_bracket)) first_unfinished = i;
         if (mode.isOpenEnd()) {
-            if (openEndLinkOpener(text, i, next_close_bracket)) |opener| {
+            if (openEndLinkOpener(text, i, next_close_bracket, table_cell)) |opener| {
                 try flushLiteral(alloc, text, tokens, literal_start, i);
                 i = opener.end;
                 literal_start = i;
@@ -549,7 +576,7 @@ fn lineBreakTagAt(text: []const u8, start: usize) LineBreakTag {
 /// still pair with later bytes, so it and everything after it wait. The last
 /// word waits too, since later bytes can still join it, and so does a wide
 /// character at the very end, which a skin tone or a combining mark can still
-/// join (FXC-2779). `text` is the line as it renders, its terminal-safe copy:
+/// join. `text` is the line as it renders, its terminal-safe copy:
 /// a control byte that the copy escapes can change which marks pair.
 pub fn decidedOpenLength(alloc: Allocator, text: []const u8) !usize {
     var tokens: std.ArrayList(Token) = .empty;
@@ -650,7 +677,7 @@ fn pairSpans(alloc: Allocator, tokens: []const Token, matches: []const Match) ![
 /// is no end, nor is one inside a link or a code span, which shows as one. A
 /// last word with nothing after it is not whole, since later bytes can join
 /// it, nor is a word end that the next code point joins, such as a ZWJ, a
-/// skin tone, or a combining mark (FXC-2779).
+/// skin tone, or a combining mark.
 fn wholeWordsEnd(text: []const u8, cut: usize, tokens: []const Token, spans: []const PairSpan) usize {
     var atomic = AtomicTokens{ .text = text, .tokens = tokens };
     var next_span: usize = 0;
@@ -741,13 +768,16 @@ const OpenEndOpener = struct {
 
 /// Open-end mode: a `[` or `![` whose link is still unfinished shows only its
 /// text. `close` is the first `]` at or after `i`.
-fn openEndLinkOpener(text: []const u8, i: usize, close: ?usize) ?OpenEndOpener {
+fn openEndLinkOpener(text: []const u8, i: usize, close: ?usize, table_cell: bool) ?OpenEndOpener {
     const bracket = if (text[i] == '!') i + 1 else i;
     if (bracket >= text.len or text[bracket] != '[') return null;
     const end = bracket + 1;
     if (close == null or close.? < bracket) return .{ .end = end };
     const close_at = close.?;
-    if (close_at + 1 >= text.len or text[close_at + 1] != '(') return null;
+    // In a table cell, a `(` may still follow the `]` that ends the text
+    // (`expectOpenCellNeverNarrows`).
+    if (close_at + 1 == text.len) return if (table_cell) .{ .end = end, .limit = close_at } else null;
+    if (text[close_at + 1] != '(') return null;
     if (!destinationStillOpen(text, close_at + 1)) return null;
     return .{ .end = end, .limit = close_at };
 }
@@ -1633,6 +1663,45 @@ const DecodedEntity = struct {
 /// shorter, so the terminator search never needs to look further.
 const max_entity_name_len = 8;
 
+/// The named HTML entities models commonly emit.
+const named_entities = [_]struct { name: []const u8, codepoint: u21 }{
+    .{ .name = "amp", .codepoint = '&' },
+    .{ .name = "lt", .codepoint = '<' },
+    .{ .name = "gt", .codepoint = '>' },
+    .{ .name = "quot", .codepoint = '"' },
+    .{ .name = "apos", .codepoint = '\'' },
+    .{ .name = "nbsp", .codepoint = 0xA0 },
+    .{ .name = "copy", .codepoint = 0xA9 },
+    .{ .name = "reg", .codepoint = 0xAE },
+    .{ .name = "hellip", .codepoint = 0x2026 },
+    .{ .name = "mdash", .codepoint = 0x2014 },
+    .{ .name = "ndash", .codepoint = 0x2013 },
+    .{ .name = "larr", .codepoint = 0x2190 },
+    .{ .name = "rarr", .codepoint = 0x2192 },
+};
+
+/// True when the `&` at `start` and every byte after it to the end of `text`
+/// can still become a reference `decodeEntity` decodes: no `;` yet, and the
+/// name so far starts a named entity or is a numeric reference's start.
+fn entityStillOpen(text: []const u8, start: usize) bool {
+    const name = text[start + 1 ..];
+    if (name.len > max_entity_name_len) return false;
+    if (name.len == 0) return true;
+    if (name[0] == '#') {
+        var digits = name[1..];
+        const hex = digits.len > 0 and (digits[0] == 'x' or digits[0] == 'X');
+        if (hex) digits = digits[1..];
+        for (digits) |byte| {
+            if (!(if (hex) std.ascii.isHex(byte) else std.ascii.isDigit(byte))) return false;
+        }
+        return true;
+    }
+    for (named_entities) |entry| {
+        if (std.mem.startsWith(u8, entry.name, name)) return true;
+    }
+    return false;
+}
+
 /// Decodes the HTML entities models commonly emit plus numeric references.
 fn decodeEntity(text: []const u8, start: usize) ?DecodedEntity {
     if (start >= text.len or text[start] != '&') return null;
@@ -1653,22 +1722,7 @@ fn decodeEntity(text: []const u8, start: usize) ?DecodedEntity {
         if (value != 0 and (value < 0x20 or (value >= 0x7F and value <= 0x9F))) return null;
         codepoint = if (value == 0 or (value >= 0xD800 and value <= 0xDFFF)) 0xFFFD else value;
     } else {
-        const named = [_]struct { name: []const u8, codepoint: u21 }{
-            .{ .name = "amp", .codepoint = '&' },
-            .{ .name = "lt", .codepoint = '<' },
-            .{ .name = "gt", .codepoint = '>' },
-            .{ .name = "quot", .codepoint = '"' },
-            .{ .name = "apos", .codepoint = '\'' },
-            .{ .name = "nbsp", .codepoint = 0xA0 },
-            .{ .name = "copy", .codepoint = 0xA9 },
-            .{ .name = "reg", .codepoint = 0xAE },
-            .{ .name = "hellip", .codepoint = 0x2026 },
-            .{ .name = "mdash", .codepoint = 0x2014 },
-            .{ .name = "ndash", .codepoint = 0x2013 },
-            .{ .name = "larr", .codepoint = 0x2190 },
-            .{ .name = "rarr", .codepoint = 0x2192 },
-        };
-        codepoint = for (named) |entry| {
+        codepoint = for (named_entities) |entry| {
             if (std.mem.eql(u8, entry.name, name)) break entry.codepoint;
         } else return null;
     }
@@ -1956,6 +2010,41 @@ test "open end shows an unclosed link or image as its text only" {
         defer alloc.free(out);
         try std.testing.expectEqualStrings(case[1], out);
     }
+}
+
+test "an open table cell holds what the next bytes can still turn into narrower markup" {
+    const alloc = std.testing.allocator;
+    // `prose` is what an open line shows, `cell` what an open table cell shows.
+    const cases = [_]struct { in: []const u8, prose: []const u8, cell: []const u8 }{
+        .{ .in = "Check [docs]", .prose = "Check [docs]", .cell = "Check docs" },
+        .{ .in = "[docs] then", .prose = "[docs] then", .cell = "[docs] then" },
+        .{ .in = "![alt]", .prose = "![alt]", .cell = "alt" },
+        .{ .in = "Wow!", .prose = "Wow!", .cell = "Wow" },
+        .{ .in = "Wow! ", .prose = "Wow! ", .cell = "Wow! " },
+        .{ .in = "AT&", .prose = "AT&", .cell = "AT" },
+        .{ .in = "AT&amp", .prose = "AT&amp", .cell = "AT" },
+        .{ .in = "a &mda", .prose = "a &mda", .cell = "a " },
+        .{ .in = "x &#x219", .prose = "x &#x219", .cell = "x " },
+        .{ .in = "x &#8594", .prose = "x &#8594", .cell = "x " },
+        .{ .in = "AT&amp;T", .prose = "AT&T", .cell = "AT&T" },
+        .{ .in = "R&D", .prose = "R&D", .cell = "R&D" },
+        .{ .in = "&ampx", .prose = "&ampx", .cell = "&ampx" },
+        .{ .in = "&#xZ", .prose = "&#xZ", .cell = "&#xZ" },
+        .{ .in = "&#123456789", .prose = "&#123456789", .cell = "&#123456789" },
+        .{ .in = "a ``b`", .prose = "a b`", .cell = "a b" },
+        .{ .in = "a ``b``", .prose = "a b", .cell = "a b" },
+        .{ .in = "a ``b```", .prose = "a b```", .cell = "a b```" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |table_cell| {
+        const out = if (table_cell) try renderCellMode(alloc, case.in, true) else try renderMode(alloc, case.in, true);
+        defer alloc.free(out);
+        const shown = try shownTextForTest(alloc, out);
+        defer alloc.free(shown);
+        std.testing.expectEqualStrings(if (table_cell) case.cell else case.prose, shown) catch |err| {
+            std.debug.print("input: {s} table_cell={}\n", .{ case.in, table_cell });
+            return err;
+        };
+    };
 }
 
 test "committed mode keeps unclosed marks, brackets, and backticks as text" {
@@ -2279,6 +2368,10 @@ test "inline open end matches committed text when no open-end rule applies" {
             "a<br>b",
             "**a<BR />b",
             "a<br",
+            "see [docs](",
+            "AT&amp;",
+            "a``a``",
+            "![",
         }) ++ @import("fuzz_corpus").inline_open_end.*),
     });
 }
@@ -2297,8 +2390,10 @@ fn fuzzInlineOpenEnd(_: void, smith: *std.testing.Smith) !void {
 /// (i) Rendering in both modes must not panic. (ii) When the committed matcher
 /// leaves no opener open and no open-end rule fires, both modes render the
 /// same bytes. (iii) After open-end matching, no opener keeps marks that would
-/// show as text.
+/// show as text. (iv) One more character never narrows an open table cell
+/// (`expectOpenCellNeverNarrows`).
 fn expectOpenEndProperties(alloc: Allocator, text: []const u8) !void {
+    try expectOpenCellNeverNarrows(alloc, text);
     for ([_]bool{ false, true }) |table_cell| {
         var committed_tokens: std.ArrayList(Token) = .empty;
         defer committed_tokens.deinit(alloc);
@@ -2318,6 +2413,36 @@ fn expectOpenEndProperties(alloc: Allocator, text: []const u8) !void {
         if (committed_left_open or open_scan.rule_fired or finalRunLeftLiteral(open_tokens.items, open_scan.end)) continue;
         try std.testing.expectEqualStrings(committed_out, open_out);
     }
+}
+
+/// A table picks its layout from the widths of its cells, so an open cell
+/// that gets narrower can bring back a layout the table had left, and the
+/// frame drops and comes back while the row streams. The cell is the
+/// terminal-safe text that `handleModelLine` passes on, trimmed as
+/// `block_render.splitCells` trims it; a pipe that is not escaped would end it.
+fn expectOpenCellNeverNarrows(alloc: Allocator, text: []const u8) !void {
+    var safe: std.ArrayList(u8) = .empty;
+    defer safe.deinit(alloc);
+    try text_utils.appendTerminalSafeText(alloc, &safe, text);
+    for (safe.items, 0..) |byte, index| {
+        if (byte == '|' and !tu.isEscapedPunctuationAt(safe.items, index)) return;
+    }
+    if (safe.items.len == 0) return;
+    var last_start = safe.items.len - 1;
+    while (last_start > 0 and safe.items[last_start] & 0xc0 == 0x80) last_start -= 1;
+    const before = try widestOpenCellLine(alloc, safe.items[0..last_start]);
+    const after = try widestOpenCellLine(alloc, safe.items);
+    // The fuzz runner saves the input that fails.
+    if (after < before) try std.testing.expectEqual(before, after);
+}
+
+fn widestOpenCellLine(alloc: Allocator, cell: []const u8) !usize {
+    const out = try renderCellMode(alloc, std.mem.trim(u8, cell, " \t"), true);
+    defer alloc.free(out);
+    var widest: usize = 0;
+    var lines = std.mem.splitScalar(u8, out, payload.table_cell_line_break);
+    while (lines.next()) |line| widest = @max(widest, display_width.visibleWidthIgnoringAnsi(line));
+    return widest;
 }
 
 test "the decided part of an open line shows as the line does when it ends there" {

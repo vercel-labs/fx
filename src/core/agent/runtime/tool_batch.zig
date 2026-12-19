@@ -43,13 +43,9 @@ pub const StepBatchState = struct {
     stop_reason: ?[]const u8 = null,
     /// The turn's user hooks, which see each executed tool's result; null in tests and outside a turn.
     user_hooks: ?*runtime_user_hooks.TurnHooks = null,
-
-    pub fn allToolResultsFailed(self: StepBatchState) bool {
-        return self.step_total_count > 0 and self.step_error_count == self.step_total_count;
-    }
 };
 
-pub const ToolResultAccounting = struct {
+const ToolResultAccounting = struct {
     increment_total: bool = true,
     increment_error: bool = false,
     record_completion: bool = false,

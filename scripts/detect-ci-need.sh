@@ -97,10 +97,17 @@
 # tests/evals/eval-helpers.ts, and the saved-session helpers in
 # tests/e2e/saved-sessions.ts.
 #
+# login_per_team: the TLA+ login per team job model-checks
+# tests/tla/auth/LoginPerTeam.tla: on a pull request the login store's configs
+# and planted bugs; on a push to main or a dispatch every LoginPerTeam config.
+# A pull request runs it only when it touches src/core/auth/,
+# src/core/hosts/native_keychain.zig (the keyed Keychain items), the models in
+# tests/tla/auth/, or the shared TLC code in tests/tla/lib/.
+#
 # tests/e2e/tmux-helpers.ts imports tests/e2e/fixtures/held-replies.ts, so
 # each check that tmux-helpers.ts starts also runs when that file changes.
 #
-# All six run when the change touches build.zig, build.zig.zon,
+# All seven run when the change touches build.zig, build.zig.zon,
 # .github/workflows/ci.yml, this script, the scripts/clean-git.sh it sources,
 # scripts/ci-diff-base.sh, which picks the base it diffs against, or
 # scripts/download-tla2tools.sh and the scripts/download-verified.sh it runs,
@@ -109,8 +116,8 @@
 # as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
 # reason to force every check.
 #
-# Writes libfx, mcp, transcript_window, subagent, managed_execution, and acp,
-# each true or false, to $GITHUB_OUTPUT and the reasons to $GITHUB_STEP_SUMMARY
+# Writes libfx, mcp, transcript_window, subagent, managed_execution, acp, and
+# login_per_team, each true or false, to $GITHUB_OUTPUT and the reasons to $GITHUB_STEP_SUMMARY
 # when those files are set. Exits non-zero when either revision cannot be read,
 # so the checks fail instead of passing without having looked at the change.
 set -euo pipefail
@@ -136,12 +143,14 @@ transcript_window=false
 subagent=false
 managed_execution=false
 acp=false
+login_per_team=false
 libfx_reasons=()
 mcp_reasons=()
 transcript_window_reasons=()
 subagent_reasons=()
 managed_execution_reasons=()
 acp_reasons=()
+login_per_team_reasons=()
 
 require_libfx() {
   libfx=true
@@ -173,6 +182,11 @@ require_acp() {
   acp_reasons+=("$1")
 }
 
+require_login_per_team() {
+  login_per_team=true
+  login_per_team_reasons+=("$1")
+}
+
 require_all() {
   require_libfx "$1"
   require_mcp "$1"
@@ -180,6 +194,7 @@ require_all() {
   require_subagent "$1"
   require_managed_execution "$1"
   require_acp "$1"
+  require_login_per_team "$1"
 }
 
 for revision in "$base" "$head"; do
@@ -247,13 +262,14 @@ while IFS= read -r -d '' path; do
       fi ;;
     src/napi_*.zig | src/wasm_core_main.zig)
       require_libfx "$path: libfx entry point changed" ;;
-    src/acp/*)
+    src/acp/* | src/protocol/jsonrpc_codec.zig)
       require_libfx "$path: code libfx owns changed"
       require_acp "$path: ACP code changed" ;;
     # Before the src/core/hosts/* arm below, which would match this file and stop there.
     src/core/hosts/native_keychain.zig)
       require_libfx "$path: code libfx owns changed"
-      require_mcp "$path: the keychain timeout StoreLockBudget.tla checks changed" ;;
+      require_mcp "$path: the keychain timeout StoreLockBudget.tla checks changed"
+      require_login_per_team "$path: the keyed login Keychain items changed" ;;
     src/core/session_manager/log.zig | src/core/session_manager/storage.zig)
       require_libfx "$path: code libfx owns changed"
       require_subagent "$path: the session log's reserve for the cancel mark changed" ;;
@@ -279,6 +295,10 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: shell quiet notice code changed" ;;
     tests/tla/managed_execution/*)
       require_managed_execution "$path: shell quiet notice model changed" ;;
+    src/core/auth/*)
+      require_login_per_team "$path: login store or sign-in code changed" ;;
+    tests/tla/auth/*)
+      require_login_per_team "$path: login per team model changed" ;;
     src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig | src/core/app/input_submit_runtime.zig | src/core/app/app_agents_runtime.zig)
       require_subagent "$path: subagent, session, accepted-input, or submit gate code changed" ;;
     tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/check.sh | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-* | tests/tla/submit_gate/*)
@@ -290,7 +310,8 @@ while IFS= read -r -d '' path; do
       require_mcp "$path: shared model-check code changed"
       require_subagent "$path: shared model-check code changed"
       require_managed_execution "$path: shared model-check code changed"
-      require_acp "$path: shared TLC script changed" ;;
+      require_acp "$path: shared TLC script changed"
+      require_login_per_team "$path: shared TLC script changed" ;;
     tests/e2e/mcp-rules-paths.ts | tests/e2e/fx-spawn.ts | tests/e2e/conditional-guidance-oracle.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
     # Before the mcp-* arm below, which would match this file and stop there.
@@ -351,6 +372,7 @@ report "transcript window" "$transcript_window" ${transcript_window_reasons[@]+"
 report "subagent and session-write" "$subagent" ${subagent_reasons[@]+"${subagent_reasons[@]}"}
 report "shell quiet notice" "$managed_execution" ${managed_execution_reasons[@]+"${managed_execution_reasons[@]}"}
 report ACP "$acp" ${acp_reasons[@]+"${acp_reasons[@]}"}
+report "login per team" "$login_per_team" ${login_per_team_reasons[@]+"${login_per_team_reasons[@]}"}
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   {
@@ -360,5 +382,6 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
     printf 'subagent=%s\n' "$subagent"
     printf 'managed_execution=%s\n' "$managed_execution"
     printf 'acp=%s\n' "$acp"
+    printf 'login_per_team=%s\n' "$login_per_team"
   } >>"$GITHUB_OUTPUT"
 fi

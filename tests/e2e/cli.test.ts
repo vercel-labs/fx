@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { createServer } from "node:net";
 import {
   chmodSync,
@@ -36,8 +36,11 @@ import {
 } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import {
+  buildChannel,
+  expectedBuild,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayRoutedFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
@@ -48,10 +51,13 @@ import {
   TmuxSession,
   tmuxAvailable,
   tokenPassCatalog,
+  tokenPassServedRouting,
+  tokenPassUsedUpRouting,
 } from "./tmux-helpers";
 import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
 import { PtySession } from "./pty-session";
 import { startFakeIssuer } from "./fx-login-fakes";
+import { anyFxLoginStored, fxLoginStoreSnapshot, lastFxLoginKey, oldFxRecord, signInKeyedFxLogin, storedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import { startRemoteSetupFixture } from "./remote-setup-fixture";
 import {
   codexBreakdownBody,
@@ -62,6 +68,8 @@ import {
   grokBillingBody,
   grokSettingsBody,
   type ReportRow,
+  tokenPassBase,
+  tokenPassCreditsBody,
   USAGE_NOW_MS,
   usageEnv,
   usageFake,
@@ -139,13 +147,6 @@ function maxLineWidth(text: string): number {
   return Math.max(...text.split(/\r?\n/).map((line) => Bun.stringWidth(line)));
 }
 
-function sourceVersion(): string {
-  const source = readFileSync(join(REPO_ROOT, "src/version.zig"), "utf8");
-  const match = source.match(/pub const version = "([^"]+)";/);
-  if (!match) throw new Error("src/version.zig version declaration not found");
-  return match[1];
-}
-
 function doctorSessionDiagnosticsLimit(): number {
   const source = readFileSync(
     join(REPO_ROOT, "src/core/cli/doctor_areas.zig"),
@@ -184,6 +185,27 @@ function writeSeededFxAuth(
   }
   writeFileSync(authPath, JSON.stringify(auth) + "\n", { mode: 0o600 });
   chmodSync(authPath, 0o600);
+}
+
+/// The login `writeSeededFxAuth` seeds, saved in the login store as a new fx
+/// saves it, for a test that checks the profile's bytes with no old record
+/// to move.
+function writeSeededKeyedFxAuth(
+  home: string,
+  teamId?: string,
+  issuer = "https://vercel.com",
+  expiresAtMs = Date.now() + 60 * 60 * 1000,
+): void {
+  signInKeyedFxLogin(home, {
+    issuer,
+    client_id: "test-client",
+    access_token: SEEDED_GATEWAY_TOKEN,
+    refresh_token: "seeded-refresh-token",
+    expires_at_ms: expiresAtMs,
+    scope: "openid",
+    token_type: "Bearer",
+    ...(teamId ? { team_id: teamId, team_slug: "vercel-labs" } : {}),
+  });
 }
 
 function startRequestCatcher() {
@@ -261,7 +283,7 @@ function startLogoutIssuer(
             typeof tokenTypeHint === "string" ? tokenTypeHint : "missing",
           validForm,
           ...(authPath
-            ? { localSessionPresent: existsSync(authPath) }
+            ? { localSessionPresent: anyFxLoginStored(dirname(dirname(authPath))) }
             : {}),
         });
         const configuredStatus = revokeStatuses[revokeAttempt] ?? 200;
@@ -313,6 +335,11 @@ function snapshotTree(root: string): string[] {
   };
   visit(root, "");
   return entries;
+}
+
+/** `profileFiles` without the lock files, which every fx run takes on its login and holds no login. */
+function profileFilesWithoutLocks(home: string): Record<string, string> {
+  return Object.fromEntries(Object.entries(profileFiles(home)).filter(([path]) => !path.endsWith(".lock")));
 }
 
 /** Each file under `home`'s `.fx` with its text, to show that a run changed nothing in the profile. */
@@ -459,7 +486,7 @@ describe("cli: help", () => {
       expect(stdout).not.toContain("\x1b]2;");
       expect(stdout).not.toContain("\x1b]9;4;");
       expect(stdout).toStartWith(
-        `𝒇x v${sourceVersion()}\nFast, native coding agent for the terminal.\n`,
+        `𝒇x v${expectedBuild().version}\nFast, native coding agent for the terminal.\n`,
       );
       expect(stdout.match(/𝒇x/g) ?? []).toHaveLength(1);
       expect(stdout).toContain("fx starts an interactive session by default.");
@@ -572,7 +599,7 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
     async () => {
       const home = realpathSync(createIsolatedTestHome());
       try {
-        for (const experiment of [false, true]) {
+        for (const experiment of buildChannel === "dev" ? [false, true] : [false]) {
           if (experiment) enableChildCooperation(home);
           for (const args of [
             ["session", "--help"],
@@ -593,6 +620,7 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
             expect({ experiment, row: /^\s+current\s+Inspect the session of the fx agent that runs this command, from FX_SESSION_ID and FX_AGENT$/m.test(r.stdout) }).toEqual({ experiment, row: experiment });
             expect({ experiment, named: r.stdout.includes("FX_SESSION_ID") }).toEqual({ experiment, named: experiment });
             expect({ experiment, row: /^\s+info \[--json\]\s+Ask the live fx session what this command runs in and what it may ask$/m.test(r.stdout) }).toEqual({ experiment, row: experiment });
+            expect(/^\s+status TEXT\s+/m.test(r.stdout)).toBe(experiment);
           }
         }
       } finally {
@@ -784,7 +812,7 @@ describe("cli: version", () => {
       async () => {
         const r = await runFx([alias]);
         expect(r.code).toBe(0);
-        expect(r.stdout).toBe(`${sourceVersion()}\n`);
+        expect(r.stdout).toBe(`${expectedBuild().cli}\n`);
         expect(r.stderr).toBe("");
       },
       TIMEOUT,
@@ -1020,7 +1048,7 @@ describe("cli: closed terminal", () => {
   // How long the helper waits for fx to exit once it closed fx's terminal,
   // before it kills fx. fx exits within milliseconds of a hang-up, so only fx
   // that never ends reaches this, not a runner that stalls fx for a few
-  // seconds, as the old 2 s could (FXC-3792). It is what is left of the test's
+  // seconds, as a 2 s bound could. It is what is left of the test's
   // 15 s TIMEOUT after NEEDLE_BOUND_S, less 2 s to start and clean up, so a
   // real hang fails here with fx killed and its wait printed.
   const CHILD_EXIT_BOUND_S = 5;
@@ -1582,7 +1610,7 @@ describe("cli: closed terminal", () => {
             argv,
             cwd: home,
             needle: "input hidden",
-            // macOS gives the pty a controlling terminal, as a real window does, so the Keychain prompt stays on it; FXC-451 tracks the hang-up without SIGHUP.
+            // macOS gives the pty a controlling terminal, as a real window does, so the Keychain prompt stays on it; a hang-up without SIGHUP is a known gap.
             controllingTerminal: process.platform === "darwin",
             env: {
               HOME: home,
@@ -1682,7 +1710,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "FXC-2465: fx login codex with the terminal closed while it waits for browser authorization exits 129 with empty stderr",
+    "fx login codex with the terminal closed while it waits for browser authorization exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
       const issuer = Bun.serve({
@@ -1955,8 +1983,8 @@ describe("cli: closed terminal", () => {
       });
       const base = `http://127.0.0.1:${vercel.port}`;
       try {
-        writeSeededFxAuth(home, "team_old", base);
-        const before = profileFiles(home);
+        writeSeededKeyedFxAuth(home, "team_old", base);
+        const before = profileFilesWithoutLocks(home);
         // The terminal closes once fx sends the pick's own check, while that
         // answer is held.
         const run = runInPty({
@@ -1975,7 +2003,7 @@ describe("cli: closed terminal", () => {
         expect(modelRequests).toBe(2);
         // No new team is saved: auth.json still names team_old. The lock file
         // is the one every fx teams run takes on the login.
-        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
       } finally {
         release();
@@ -2019,8 +2047,8 @@ describe("cli: closed terminal", () => {
     });
     const base = `http://127.0.0.1:${vercel.port}`;
     try {
-      writeSeededFxAuth(home, "team_old", base, Date.now() - 60_000);
-      const before = profileFiles(home);
+      writeSeededKeyedFxAuth(home, "team_old", base, Date.now() - 60_000);
+      const before = profileFilesWithoutLocks(home);
       const run = runInPty({
         mode: "wait_needle",
         argv,
@@ -2035,7 +2063,7 @@ describe("cli: closed terminal", () => {
       expect(await run).toEqual({ status: 129, stderr: "" });
       // Nothing after the hang-up: no token request and no list or lookup.
       expect(paths).toEqual(["/.well-known/openid-configuration"]);
-      const { "auth.lock": _lock, ...after } = profileFiles(home);
+      const after = profileFilesWithoutLocks(home);
       expect(after).toEqual(before);
     } finally {
       held.settle();
@@ -2098,8 +2126,8 @@ describe("cli: closed terminal", () => {
       });
       const base = `http://127.0.0.1:${vercel.port}`;
       try {
-        writeSeededFxAuth(home, "team_old", base);
-        const before = profileFiles(home);
+        writeSeededKeyedFxAuth(home, "team_old", base);
+        const before = profileFilesWithoutLocks(home);
         const run = runInPty({
           mode: "wait_needle",
           argv: ["usage"],
@@ -2112,10 +2140,62 @@ describe("cli: closed terminal", () => {
         const first = await Promise.race([reportAsked.promise.then(() => "report"), run.then(() => "exit")]);
         expect(first).toBe("report");
         expect(await run).toEqual({ status: 129, stderr: "" });
-        // The fetch stopped at its first request, and nothing was cached.
-        expect(paths).toEqual(["/v1/report"]);
-        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        // The Token Pass request, then the fetch stopped at its first report
+        // request, and nothing was cached.
+        expect(paths).toEqual(["/coding-agent/v1/credits", "/v1/report"]);
+        const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
+      } finally {
+        held.settle();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx usage whose terminal closes while the Token Pass request hangs exits 129 and asks nothing more",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-usage-pty-token-pass-hangup-")));
+      const held = settleable();
+      const creditsAsked = settleable();
+      const paths: string[] = [];
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          paths.push(path);
+          if (path === "/coding-agent/v1/credits") {
+            // The fetch's first request waits while the terminal closes.
+            creditsAsked.settle();
+            await held.promise;
+            return Response.json({ token_pass: null });
+          }
+          if (path === "/v1/report") return Response.json(usageRows);
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededKeyedFxAuth(home, "team_old", base);
+        const before = profileFilesWithoutLocks(home);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["usage"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: creditsAsked.promise,
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        const first = await Promise.race([creditsAsked.promise.then(() => "credits"), run.then(() => "exit")]);
+        expect(first).toBe("credits");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        // The cancel stopped the whole fetch: no report request, nothing cached.
+        expect(paths).toEqual(["/coding-agent/v1/credits"]);
+        expect(profileFilesWithoutLocks(home)).toEqual(before);
       } finally {
         held.settle();
         vercel.stop(true);
@@ -2149,8 +2229,8 @@ describe("cli: closed terminal", () => {
       });
       const base = `http://127.0.0.1:${vercel.port}`;
       try {
-        writeSeededFxAuth(home, "team_old", base);
-        const before = profileFiles(home);
+        writeSeededKeyedFxAuth(home, "team_old", base);
+        const before = profileFilesWithoutLocks(home);
         const run = runInPty({
           mode: "wait_needle",
           argv: ["doctor", "auth"],
@@ -2166,7 +2246,7 @@ describe("cli: closed terminal", () => {
         expect(first).toBe("provider check");
         expect(await run).toEqual({ status: 129, stderr: "" });
         expect(paths).toEqual(["/models"]);
-        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
       } finally {
         held.settle();
@@ -2204,8 +2284,8 @@ describe("cli: closed terminal", () => {
       });
       const base = `http://127.0.0.1:${vercel.port}`;
       try {
-        writeSeededFxAuth(home, "team_old", base);
-        const before = profileFiles(home);
+        writeSeededKeyedFxAuth(home, "team_old", base);
+        const before = profileFilesWithoutLocks(home);
         const run = runInPty({
           mode: "wait_needle",
           argv: ["usage"],
@@ -2218,10 +2298,10 @@ describe("cli: closed terminal", () => {
         const first = await Promise.race([budgetAsked.promise.then(() => "budget"), run.then(() => "exit")]);
         expect(first).toBe("budget");
         expect(await run).toEqual({ status: 129, stderr: "" });
-        // Today, the finished week and month, then the cancelled budget.
-        expect(paths).toEqual(["/v1/report", "/v1/report", "/v1/report", "/ai-gateway/usage-report"]);
+        // The Token Pass, today, the finished week and month, then the cancelled budget.
+        expect(paths).toEqual(["/coding-agent/v1/credits", "/v1/report", "/v1/report", "/v1/report", "/ai-gateway/usage-report"]);
         expect(existsSync(join(home, ".fx", "usage-cache"))).toBe(false);
-        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
       } finally {
         held.settle();
@@ -2523,8 +2603,8 @@ describe("cli: closed terminal", () => {
       });
       const base = `http://127.0.0.1:${vercel.port}`;
       try {
-        writeSeededFxAuth(home, "team_old", base);
-        const before = profileFiles(home);
+        writeSeededKeyedFxAuth(home, "team_old", base);
+        const before = profileFilesWithoutLocks(home);
         const run = runInPty({
           mode: "wait_needle",
           argv: ["teams"],
@@ -2539,7 +2619,7 @@ describe("cli: closed terminal", () => {
         expect(await run).toEqual({ status: 129, stderr: "" });
         // No team was checked after the hang-up.
         expect(modelRequests).toBe(0);
-        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
       } finally {
         held.settle();
@@ -2579,8 +2659,8 @@ describe("cli: closed terminal", () => {
       });
       const base = `http://127.0.0.1:${vercel.port}`;
       try {
-        writeSeededFxAuth(home, "team_old", base);
-        const before = profileFiles(home);
+        writeSeededKeyedFxAuth(home, "team_old", base);
+        const before = profileFilesWithoutLocks(home);
         const run = runInPty({
           mode: "wait_needle",
           argv: ["teams"],
@@ -2595,7 +2675,7 @@ describe("cli: closed terminal", () => {
         expect(first).toBe("team list");
         expect(await run).toEqual({ status: 129, stderr: "" });
         expect(modelRequests).toBe(0);
-        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
       } finally {
         held.settle();
@@ -2633,8 +2713,8 @@ describe("cli: closed terminal", () => {
       });
       const base = `http://127.0.0.1:${vercel.port}`;
       try {
-        writeSeededFxAuth(home, "team_old", base);
-        const before = profileFiles(home);
+        writeSeededKeyedFxAuth(home, "team_old", base);
+        const before = profileFilesWithoutLocks(home);
         const run = runInPty({
           mode: "wait_needle",
           argv: ["teams"],
@@ -2649,7 +2729,7 @@ describe("cli: closed terminal", () => {
         expect(await run).toEqual({ status: 129, stderr: "" });
         // fx stopped at the team's check and never sent the pick's check.
         expect(modelRequests).toBe(1);
-        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
       } finally {
         held.settle();
@@ -2829,7 +2909,7 @@ describe("cli: closed terminal", () => {
         expect(record.entries.map((entry: { refresh_token: string }) => entry.refresh_token)).toEqual(["kept-refresh-token"]);
         // Nobody was told of the dropped sign-outs, so the next retry still tells.
         expect(record.dropped).toBe(2);
-        expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+        expect(anyFxLoginStored(home)).toBe(false);
       } finally {
         rmSync(home, { recursive: true, force: true });
       }
@@ -2887,9 +2967,9 @@ describe("cli: closed terminal", () => {
   test.skipIf(!Bun.which("python3"))(
     "fx provider codex whose terminal closes just before its model list returns exits 129 quietly",
     async () => {
-      // The gate of #4566: the watch polls stdout every 50 ms, so a list that
-      // returned in that window after the hang-up printed an activation error
-      // and exited 1. The list here returns the moment the terminal is closed.
+      // The watch polls stdout every 50 ms, so a list that returns in that
+      // window after the hang-up must not print an activation error and exit
+      // 1. The list here returns the moment the terminal is closed.
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-pty-list-race-")));
       const asked = settleable();
       const held = settleable();
@@ -2959,7 +3039,7 @@ describe("cli: closed terminal", () => {
         });
         expect(paths).toEqual(["/.well-known/openid-configuration"]);
         // The login is removed first; its unconfirmed sign-out stays kept for a later retry.
-        expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+        expect(anyFxLoginStored(home)).toBe(false);
         expect(readFileSync(join(home, ".fx", "auth-revocations.json"), "utf8")).toContain("seeded-refresh-token");
       } finally {
         rmSync(home, { recursive: true, force: true });
@@ -3369,8 +3449,8 @@ describe("cli: closed terminal", () => {
       });
       const base = `http://127.0.0.1:${vercel.port}`;
       try {
-        writeSeededFxAuth(home, "team_old", base);
-        const before = profileFiles(home);
+        writeSeededKeyedFxAuth(home, "team_old", base);
+        const before = profileFilesWithoutLocks(home);
         const run = runInPty({
           mode: "wait_needle",
           argv: ["teams"],
@@ -3386,7 +3466,7 @@ describe("cli: closed terminal", () => {
         expect(await run).toEqual({ status: 129, stderr: "" });
         expect(modelRequests).toBe(2);
         // The pick was not saved after the hang-up.
-        const { "auth.lock": _lock, ...after } = profileFiles(home);
+        const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
       } finally {
         held.settle();
@@ -3595,7 +3675,7 @@ describe("cli: closed terminal", () => {
           await expectQuietVercelSignInHangUp(home, issuer);
           // The watch stopped the request in flight; nothing came after it.
           expect(issuer.paths).toEqual(paths);
-          expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+          expect(anyFxLoginStored(home)).toBe(false);
           // No login was granted, so none is kept to revoke.
           expect(existsSync(join(home, ".fx", "auth-revocations.json"))).toBe(false);
         } finally {
@@ -3621,7 +3701,7 @@ describe("cli: closed terminal", () => {
           expect(issuer.paths).toEqual([...deviceSignInPaths, "/oauth/token", "/v2/teams"]);
           // No partial sign-in is saved; the granted login stays kept for the
           // next fx login, fx logout, or start to revoke.
-          expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+          expect(anyFxLoginStored(home)).toBe(false);
           expect(readFileSync(join(home, ".fx", "auth-revocations.json"), "utf8")).toContain("granted-refresh");
         } finally {
           issuer.stop();
@@ -4278,7 +4358,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "FXC-2532: fx login vercel with the terminal closed while it waits for authentication exits 129 with empty stderr",
+    "fx login vercel with the terminal closed while it waits for authentication exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
       const issuer = startFakeIssuer({ pendingDeviceSignIn: true });
@@ -4354,7 +4434,7 @@ describe("cli: closed terminal", () => {
         });
         const code = await fx.exited;
         expect({ code, polls: polls.length, reachedTarget: reachedTarget.length }).toEqual({ code: 1, polls: 1, reachedTarget: 0 });
-        expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+        expect(anyFxLoginStored(home)).toBe(false);
       } finally {
         issuer.stop(true);
         cleanupIsolatedTestHome(home);
@@ -4420,7 +4500,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "FXC-2532: fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
+    "fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
       const google = Bun.serve({
@@ -4461,7 +4541,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "FXC-2532: fx login grok with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
+    "fx login grok with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
       const grokIssuer = Bun.serve({
@@ -4653,7 +4733,7 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
-  // FXC-4585: a terminal whose paste mode is on sends a pasted code between
+  // A terminal whose paste mode is on sends a pasted code between
   // its markers; fx reads the code without them.
   test(
     "fx login grok signs in with a pasted code that came between paste markers",
@@ -4759,7 +4839,7 @@ describe("cli: closed terminal", () => {
           },
         });
         expect(result).toEqual({ status: 129, stderr: "" });
-        const persisted = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")) as { team_id?: string };
+        const persisted = storedFxLogin(home) ?? {};
         expect(persisted.team_id).toBe("team_old");
       } finally {
         issuer.stop(true);
@@ -5694,7 +5774,9 @@ describe("cli: status", () => {
           [["config", "set", "models.codex", "gpt-5.5"], "fx config: can't change models.codex with fx config; use /model in a session\n"],
           [
             ["config", "set", "experimental", "true"],
-            "fx config: can't change experimental with fx config; set experimental.hooks, experimental.intercom, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution\n",
+            buildChannel === "dev"
+              ? "fx config: can't change experimental with fx config; set experimental.hooks, experimental.intercom, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution\n"
+              : "fx config: unknown setting experimental\nusage: fx config [list|get <key>|set <key> <value>|unset <key>|schema [--project]] [--global|--workspace] [--show-origin] [--json]\n",
           ],
           [
             ["config", "set", "sound", "true"],
@@ -5855,7 +5937,7 @@ describe("cli: status", () => {
         const defaults = await runFx(["config", "get", "tool_placement.install_skill"], { cwd, env });
         expect([defaults.code, defaults.stdout, defaults.stderr]).toEqual([0, "on_demand\n", ""]);
         const monitorDefault = await runFx(["config", "get", "tool_placement.monitor"], { cwd, env });
-        expect([monitorDefault.code, monitorDefault.stdout]).toEqual([0, "on_demand\n"]);
+        expect([monitorDefault.code, monitorDefault.stdout]).toEqual(buildChannel === "dev" ? [0, "on_demand\n"] : [1, ""]);
         const shellDefault = await runFx(["config", "get", "tool_placement.shell"], { cwd, env });
         expect([shellDefault.code, shellDefault.stdout]).toEqual([0, "always\n"]);
         const set = await runFx(["config", "set", "tool_placement.web_search", "On_Demand"], { cwd, env });
@@ -5959,8 +6041,8 @@ describe("cli: status", () => {
 
         // A set changes only its own entry, so an older fx still reads the rest.
         const monitor = await runFx(["config", "set", "tool_placement.monitor", "always"], { cwd, env });
-        expect(monitor.code).toBe(0);
-        expect(settings()).toEqual({ ...older, tool_placement: { ...older.tool_placement, monitor: "always" } });
+        expect(monitor.code).toBe(buildChannel === "dev" ? 0 : 2);
+        expect(settings()).toEqual(buildChannel === "dev" ? { ...older, tool_placement: { ...older.tool_placement, monitor: "always" } } : older);
 
         const doctor = await runFx(["doctor", "config"], { cwd, env });
         expect(doctor.code).toBe(0);
@@ -6516,7 +6598,7 @@ describe("cli: status", () => {
         expect(json).toHaveProperty("history_turns");
         expect(json).toHaveProperty("agent_step_limit");
         expect(json.update_channel).toBe("stable");
-        expect(json.build_channel).toBe("stable");
+        expect(json.build_channel).toBe(buildChannel);
         expect(json.build_revision).toMatch(/^[0-9a-f]{12}$/);
       } finally {
         cleanupIsolatedTestHome(home);
@@ -6548,7 +6630,7 @@ describe("cli: status", () => {
         expect(JSON.parse(result.stdout.trim())).toMatchObject({
           kind: "status",
           update_channel: "dev",
-          build_channel: "stable",
+          build_channel: buildChannel,
         });
       } finally {
         rmSync(root, { recursive: true, force: true });
@@ -7796,6 +7878,236 @@ describe("cli: usage", () => {
   );
 
   test(
+    "fx usage shows the Token Pass 5-hour limit and monthly credit, asking for them first",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-token-pass-", { tokenPass: tokenPassCreditsBody() });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key", TZ: "UTC" };
+      try {
+        const text = await runFx(["usage"], { env });
+        expect(text.code).toBe(0);
+        expect(text.stderr).toBe("");
+        const lines = text.stdout.split("\n");
+        expect(lines.slice(1, 3)).toEqual([
+          "Token Pass 5-hour limit: 25% used, resets 17:40 UTC",
+          "Token Pass credit:       $3.75 left of $5, resets Nov 1, 2026 00:00 UTC",
+        ]);
+        expect(text.stdout).toContain("Requests      7");
+        // The credits come first, so a refused report cannot stop them; an
+        // API key names its own team, so the request names none.
+        expect(fixture.fake.requests[0]?.path).toBe("/coding-agent/v1/credits");
+        const credits = fixture.fake.requests.filter((request) => request.path === "/coding-agent/v1/credits");
+        expect(credits).toHaveLength(1);
+        expect(credits[0]!.authorization).toBe("Bearer e2e-usage-key");
+        expect(credits[0]!.query.get("teamId")).toBeNull();
+
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(0);
+        const report = JSON.parse(json.stdout);
+        expect(report).toMatchObject({ schema_version: 2, status: "ready", totals: { request_count: 7 } });
+        expect(report.token_pass).toEqual({
+          granted: "5",
+          remaining: "3.75",
+          resets_at: "2026-11-01T00:00:00.000Z",
+          window: {
+            limit: "1",
+            used: "0.25",
+            used_percent: 25,
+            started_at: "2026-10-12T12:40:00.000Z",
+            resets_at: "2026-10-12T17:40:00.000Z",
+          },
+        });
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage with fx login asks for the team's Token Pass by teamId, before its first request in the window",
+    async () => {
+      const idle = tokenPassBase({ limit: "1", used: "0", started_at: null, resets_at: null });
+      const fixture = usageFixture("fx-e2e-usage-token-pass-member-", { tokenPass: tokenPassCreditsBody(idle) });
+      writeSeededFxAuth(fixture.home, "team_e2e", fixture.gateway.baseUrl);
+      const env = { ...fixture.env, FX_TEST_OAUTH_ISSUER_URL: fixture.gateway.baseUrl, TZ: "UTC" };
+      try {
+        const text = await runFx(["usage"], { env });
+        expect(text.code).toBe(0);
+        expect(text.stdout).toContain("Token Pass 5-hour limit: 0% used, starts with your next request\n");
+        const credits = fixture.fake.requests.find((request) => request.path === "/coding-agent/v1/credits");
+        expect(credits?.query.get("teamId")).toBe("team_e2e");
+        expect(credits?.authorization).toBe(`Bearer ${SEEDED_GATEWAY_TOKEN}`);
+        expect(text.stdout).not.toContain(SEEDED_GATEWAY_TOKEN);
+
+        const json = JSON.parse((await runFx(["usage", "--json"], { env })).stdout);
+        expect(json.token_pass.window).toEqual({ limit: "1", used: "0", used_percent: 0, started_at: null, resets_at: null });
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage shows only the Token Pass lines each plan and answer allows",
+    async () => {
+      let answer: object | Response = tokenPassCreditsBody();
+      const fixture = usageFixture("fx-e2e-usage-token-pass-cases-", { tokenPass: () => answer });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key", TZ: "UTC" };
+      const monthly = "resets Nov 1, 2026 00:00 UTC";
+      const cases: Array<{ name: string; body: object; lines: string[]; json: unknown }> = [
+        {
+          name: "window used up, and past its limit",
+          body: tokenPassCreditsBody(tokenPassBase({ limit: "1", used: "1.2", started_at: "2026-10-12T11:17:00.000Z", resets_at: "2026-10-12T16:17:00.000Z" })),
+          lines: ["Token Pass 5-hour limit: 100% used, resets 16:17 UTC", `Token Pass credit:       $3.75 left of $5, ${monthly}`],
+          json: { window: { used_percent: 100 } },
+        },
+        {
+          name: "Token Pass Plus, with no window",
+          body: tokenPassCreditsBody({ granted: "20", remaining: "18", resets_at: "2026-11-01T00:00:00.000Z", window: null }),
+          lines: [`Token Pass credit:       $18.00 left of $20, ${monthly}`],
+          json: { granted: "20", window: null },
+        },
+        {
+          name: "monthly credit used up, which hides the window",
+          body: tokenPassCreditsBody({ ...tokenPassBase(), remaining: "0" }),
+          lines: [`Token Pass credit:       used up, ${monthly}`],
+          json: { remaining: "0" },
+        },
+        {
+          name: "an older AI Gateway, with no grant or window",
+          body: tokenPassCreditsBody({ remaining: "3.75", resets_at: "2026-11-01T00:00:00.000Z" }),
+          lines: [`Token Pass credit:       $3.75 left, ${monthly}`],
+          json: { granted: null, window: null },
+        },
+        // AI Gateway's window while the limit is enforced: it could not read
+        // the window, or the pass balance; and a cap of 20% of a $4.99 grant.
+        {
+          name: "window read failed",
+          body: tokenPassCreditsBody(tokenPassBase({ limit: "1", resets_at: null, started_at: null, used: null })),
+          lines: ["Token Pass 5-hour limit: - used, reset time unknown", `Token Pass credit:       $3.75 left of $5, ${monthly}`],
+          json: { window: { limit: "1", used: null, used_percent: null } },
+        },
+        {
+          name: "balance read failed",
+          body: tokenPassCreditsBody(tokenPassBase({ limit: "1", resets_at: "2026-10-12T17:40:00.000Z", started_at: "2026-10-12T12:40:00.000Z", used: null })),
+          lines: ["Token Pass 5-hour limit: - used, resets 17:40 UTC", `Token Pass credit:       $3.75 left of $5, ${monthly}`],
+          json: { window: { used_percent: null } },
+        },
+        {
+          name: "cap of a $4.99 grant, just short of it",
+          body: tokenPassCreditsBody(tokenPassBase({ limit: "0.998", resets_at: "2026-10-12T17:40:00.000Z", started_at: "2026-10-12T12:40:00.000Z", used: "0.9979999999" })),
+          lines: ["Token Pass 5-hour limit: 99% used, resets 17:40 UTC", `Token Pass credit:       $3.75 left of $5, ${monthly}`],
+          json: { window: { used_percent: 99 } },
+        },
+        {
+          name: "unknown and unsafe values",
+          body: tokenPassCreditsBody({
+            granted: null,
+            remaining: "\u001b]52;c;aGk=\u0007",
+            resets_at: "soon\u001b[2K",
+            window: { limit: "0", used: "0.5", started_at: null, resets_at: null },
+          }),
+          lines: ["Token Pass 5-hour limit: - used, reset time unknown", "Token Pass credit:       - left, reset time unknown"],
+          json: { granted: null, remaining: null, resets_at: null, window: { limit: "0", used_percent: null } },
+        },
+      ];
+      try {
+        for (const item of cases) {
+          answer = item.body;
+          const text = await runFx(["usage"], { env });
+          expect({ name: item.name, code: text.code }).toEqual({ name: item.name, code: 0 });
+          const shown = text.stdout.split("\n").filter((line) => line.startsWith("Token Pass"));
+          expect({ name: item.name, shown }).toEqual({ name: item.name, shown: item.lines });
+          expect(text.stdout).not.toContain("\u001b");
+          const json = JSON.parse((await runFx(["usage", "--json"], { env })).stdout);
+          expect({ name: item.name, token_pass: json.token_pass }).toMatchObject({ name: item.name, token_pass: item.json });
+        }
+
+        // A team without Token Pass gets no Token Pass lines and a null field.
+        answer = tokenPassCreditsBody(null);
+        const none = await runFx(["usage"], { env });
+        expect(none.stdout).not.toContain("Token Pass");
+        expect(JSON.parse((await runFx(["usage", "--json"], { env })).stdout).token_pass).toBeNull();
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage shows the Token Pass of a team that cannot read usage reports",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-token-pass-hobby-", {
+        report: () => Response.json({ error: { message: "Custom reporting requires a paid plan" } }, { status: 403 }),
+        tokenPass: tokenPassCreditsBody(),
+      });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key", TZ: "UTC" };
+      try {
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(1);
+        const report = JSON.parse(json.stdout);
+        expect(report).toMatchObject({ status: "failed", reason: "not_available", token_pass: { remaining: "3.75" } });
+        const text = await runFx(["usage"], { env });
+        const credit = text.stdout.indexOf("Token Pass credit:       $3.75 left of $5");
+        const refused = text.stdout.indexOf("Refresh failed: usage reports aren't available for this team.");
+        expect(credit).toBeGreaterThan(0);
+        expect(refused).toBeGreaterThan(credit);
+        expect(text.stdout).toContain("Token Pass 5-hour limit: 25% used, resets 17:40 UTC");
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage still shows the spend when AI Gateway does not answer for Token Pass",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-token-pass-down-", {
+        tokenPass: new Response("unavailable", { status: 503 }),
+      });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key" };
+      try {
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(0);
+        const report = JSON.parse(json.stdout);
+        expect(report).toMatchObject({ status: "ready", reason: null, token_pass: null, totals: { request_count: 7 } });
+        expect(fixture.fake.reportRanges()).toHaveLength(3);
+        const text = await runFx(["usage"], { env });
+        expect(text.code).toBe(0);
+        expect(text.stdout).not.toContain("Token Pass");
+        expect(text.stdout).not.toContain("Refresh failed");
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage asks AI Gateway for Token Pass only for an AI Gateway sign-in",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-token-pass-codex-", {
+        codex: { usage: codexUsageBody(), profile: codexProfileBody(), breakdown: codexBreakdownBody() },
+        tokenPass: tokenPassCreditsBody(),
+      });
+      writeChatGptLogin(fixture.home, "acct_e2e");
+      const env = { ...fixture.env, FX_PROVIDER: "codex", FX_MODEL: "codex-e2e-model" };
+      try {
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(0);
+        expect(JSON.parse(json.stdout)).toMatchObject({ source: "chatgpt", token_pass: null });
+        expect(fixture.fake.requests.map((request) => request.path)).not.toContain("/coding-agent/v1/credits");
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx usage with Codex reads the ChatGPT plan's limits and activity",
     async () => {
       const fixture = usageFixture("fx-e2e-usage-codex-", {
@@ -8258,7 +8570,7 @@ describe("cli: logout", () => {
         expect(logout.code).toBe(0);
         expect(logout.stdout).toBe("Signed out of fx.\n");
         expect(logout.stderr).toBe("");
-        expect(existsSync(authPath)).toBe(false);
+        expect(anyFxLoginStored(home)).toBe(false);
         expect(issuer.requests).toEqual([
           { method: "GET", path: "/.well-known/openid-configuration" },
           {
@@ -8314,7 +8626,7 @@ describe("cli: logout", () => {
         expect(logout.stderr).toBe(
           "Warning: signed out locally, but the remote session could not be revoked.\n",
         );
-        expect(existsSync(authPath)).toBe(false);
+        expect(anyFxLoginStored(home)).toBe(false);
         // No retry could revoke it there, so nothing is kept.
         expect(existsSync(join(home, ".fx", "auth-revocations.json"))).toBe(false);
         expect(issuer.requests).toEqual([
@@ -8352,7 +8664,7 @@ describe("cli: logout", () => {
         expect(logout.stderr).toBe(
           "Warning: signed out locally, but the remote session could not be revoked.\n",
         );
-        expect(existsSync(authPath)).toBe(false);
+        expect(anyFxLoginStored(home)).toBe(false);
         // No retry could revoke it there, so nothing is kept.
         expect(existsSync(join(home, ".fx", "auth-revocations.json"))).toBe(false);
         expect(issuer.requests).toEqual([
@@ -8390,7 +8702,7 @@ describe("cli: logout", () => {
         expect(logout.stderr).toBe(
           "Warning: signed out locally, but the remote session could not be revoked.\n",
         );
-        expect(existsSync(authPath)).toBe(false);
+        expect(anyFxLoginStored(home)).toBe(false);
         expect(issuer.requests).toEqual([]);
         for (const secret of [
           SEEDED_GATEWAY_TOKEN,
@@ -8468,7 +8780,7 @@ describe("cli: logout", () => {
         expect(logout.stderr).toBe(
           "Warning: signed out locally, but the remote session could not be revoked. fx will try again later.\n",
         );
-        expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+        expect(anyFxLoginStored(home)).toBe(false);
         expect(issuer.requests).toEqual([
           { method: "GET", path: "/.well-known/openid-configuration" },
           {
@@ -8603,7 +8915,7 @@ describe("cli: logout", () => {
 
         expect(logout.code).toBe(0);
         expect(logout.stderr).toBe("");
-        expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+        expect(anyFxLoginStored(home)).toBe(false);
         expect(stored.status).toBe(0);
         expect(stored.stdout.trim()).toBe(keychainToken);
         expect(JSON.parse(status.stdout).auth).not.toBe("fx login");
@@ -11016,6 +11328,58 @@ describe("cli: credits", () => {
   );
 
   test(
+    "fx ask points a team whose Token Pass credit is used up at the Token Pass tab when AI Gateway's balance 402 arrives",
+    async () => {
+      const home = createIsolatedTestHome();
+      let hasPass = true;
+      // AI Gateway checks the balance before it routes, and passes a request
+      // on pass credit while any is left; with the pass spent and no AI
+      // Gateway credit, every credential gets this 402.
+      const balanceRefusal = () => Response.json({
+        error: {
+          message: "AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at https://vercel.com/acme/~/ai-gateway?modal=top-up.",
+          type: "insufficient_funds",
+        },
+      }, { status: 402 });
+      const gateway = startFakeGateway([balanceRefusal, balanceRefusal], {
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({ balance: "0", token_pass: hasPass ? { remaining: "0", resets_at: "2027-01-14T08:00:00.000Z" } : null })
+          : null,
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-spent-pass-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        const hint = "See when Token Pass credit resets in the Token Pass tab at https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Ftoken-pass.";
+        const spent = await runFx(["ask", "--no-save", "Reply with OK."], { env });
+        expect(spent.code).toBe(1);
+        expect(spent.stderr).toContain("AI Gateway requires a positive credit balance");
+        expect(spent.stderr).toContain(hint);
+
+        // The same 402 to a team without Token Pass says nothing of it.
+        hasPass = false;
+        const plain = await runFx(["ask", "--no-save", "Reply with OK."], { env });
+        expect(plain.code).toBe(1);
+        expect(plain.stderr).toContain("AI Gateway requires a positive credit balance");
+        expect(plain.stderr).not.toContain("Token Pass");
+        expect(gateway.requests).toHaveLength(2);
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
+  );
+
+  test(
     "fx ask starts a team with Token Pass on the Token Pass default, keeps a chosen model, and saves the answer",
     async () => {
       const home = createIsolatedTestHome();
@@ -11108,6 +11472,76 @@ describe("cli: credits", () => {
       } finally {
         stopLookupWait.abort();
         releaseHeld();
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask says once per run that AI Gateway credit paid for a Token Pass reply because the pass is used up, in text and JSON",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "work");
+      mkdirSync(workspace);
+      writeFileSync(join(workspace, "notes.md"), "Token Pass notes\n");
+      const notice = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in fx usage.";
+      const gateway = startFakeGateway([
+        // The text run takes two requests, and AI Gateway credit pays for both.
+        fakeGatewaySse([
+          { type: "tool-call", toolCallId: "notes_1", toolName: "read_file", input: { path: "notes.md" } },
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "tool-calls" },
+            providerMetadata: { gateway: { routing: tokenPassUsedUpRouting } },
+          },
+        ]),
+        fakeGatewayRoutedFinalText("CREDIT_PAID_TEXT_ASK", tokenPassUsedUpRouting),
+        fakeGatewayRoutedFinalText("CREDIT_PAID_JSON_ASK", tokenPassUsedUpRouting),
+        fakeGatewayRoutedFinalText("PASS_PAID_ASK", tokenPassServedRouting),
+      ], {
+        models: tokenPassCatalog(true),
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({ balance: "5.00", token_pass: { remaining: "0" } })
+          : null,
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-token-pass-used-up-ask-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        const count = (text: string) => text.split(notice).length - 1;
+
+        const text = await runFx(["ask", "Read notes.md, then answer."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(text.code, text.stderr).toBe(0);
+        expect(text.stdout).toContain("CREDIT_PAID_TEXT_ASK");
+        expect(count(text.stdout)).toBe(0);
+        expect(count(text.stderr)).toBe(1);
+        expect(text.stderr).toContain(`[notice] ${notice}\n`);
+
+        const json = await runFx(["ask", "--json", "Answer."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(json.code, json.stderr).toBe(0);
+        const result = JSON.parse(json.stdout);
+        expect(result.output).toContain("CREDIT_PAID_JSON_ASK");
+        expect(result.notices.filter((entry: { text: string }) => entry.text === notice))
+          .toEqual([{ topic: "system", tone: "neutral", text: notice }]);
+
+        // A reply the pass paid for says nothing about AI Gateway credit.
+        const paid = await runFx(["ask", "--json", "Answer again."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(paid.code, paid.stderr).toBe(0);
+        expect(JSON.parse(paid.stdout).output).toContain("PASS_PAID_ASK");
+        expect(count(paid.stdout + paid.stderr)).toBe(0);
+        expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id")))
+          .toEqual(Array(4).fill("deepseek/deepseek-v4.1-flash"));
+      } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
       }
@@ -11270,7 +11704,7 @@ describe("cli: credits", () => {
         scope: "openid offline_access", token_type: "Bearer", team_id: "team_1", team_slug: "example-team",
       }) + "\n", { mode: 0o600 });
       const savedPath = join(fxDir, "token-pass.json");
-      // An API key's answer: the fx login has none, as it carries no account id.
+      // An API key's answer: the old fx login names no account, so it has none.
       const saved = JSON.stringify({ teams: { "0123456789abcdef0123456789abcdef": "has_pass" } }) + "\n";
       writeFileSync(savedPath, saved, { mode: 0o600 });
       try {
@@ -11281,6 +11715,43 @@ describe("cli: credits", () => {
         expect(result.code, result.stderr).toBe(0);
         expect(existsSync(join(fxDir, "auth.json"))).toBe(false);
         expect(readFileSync(savedPath, "utf8")).toBe(saved);
+      } finally {
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx logout vercel forgets the Token Pass answer saved under the signed-out login's account and team, and only that one",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-token-pass-logout-account-")));
+      const fxDir = join(home, ".fx");
+      signInKeyedFxLogin(home, {
+        issuer: "http://127.0.0.1:9", client_id: "test-client", access_token: "fxsentinel-d4-e2e-logout-account-access",
+        refresh_token: "fxsentinel-d4-e2e-logout-account-refresh", expires_at_ms: Date.now() + 3_600_000,
+        scope: "openid offline_access", token_type: "Bearer", team_id: "team_1", team_slug: "example-team", account_id: "acct_signed_out",
+      });
+      // src/core/gateway/token_pass.zig `identity`: an fx login's answer is
+      // saved under its account and its team.
+      const loginAnswer = (account: string, team: string) =>
+        createHash("sha256").update(`login\0${account}\0${team}`).digest("hex").slice(0, 32);
+      const signedOut = loginAnswer("acct_signed_out", "team_1");
+      const otherTeam = loginAnswer("acct_signed_out", "team_2");
+      const otherAccount = loginAnswer("acct_other", "team_1");
+      const apiKey = "0123456789abcdef0123456789abcdef";
+      const savedPath = join(fxDir, "token-pass.json");
+      writeFileSync(savedPath, JSON.stringify({
+        teams: { [signedOut]: "has_pass", [otherTeam]: "has_pass", [otherAccount]: "no_pass", [apiKey]: "has_pass" },
+      }) + "\n", { mode: 0o600 });
+      try {
+        const result = await runFx(["logout", "vercel"], {
+          env: { ...NO_GATEWAY_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1", FX_TEST_OAUTH_ISSUER_URL: "http://127.0.0.1:9" },
+          timeoutMs: TIMEOUT,
+        });
+        expect(result.code, result.stderr).toBe(0);
+        expect(anyFxLoginStored(home)).toBe(false);
+        expect(JSON.parse(readFileSync(savedPath, "utf8")).teams).toEqual({ [otherTeam]: "has_pass", [otherAccount]: "no_pass", [apiKey]: "has_pass" });
       } finally {
         rmSync(home, { recursive: true, force: true });
       }
@@ -11550,6 +12021,48 @@ describe("cli: credits", () => {
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "fx ask stops at AI Gateway's Token Pass 5-hour limit after one request and shows when it resets",
+    async () => {
+      const home = createIsolatedTestHome();
+      // AI Gateway's refusal: the type of every rate limit, the reset in the
+      // message, and a retry-after that a resend cannot beat.
+      const windowMessage =
+        "Your Vercel Token Pass 5-hour limit is used up. It resets in 1m (2026-12-18T23:12:30Z). " +
+        "Upgrade to Token Pass Plus to remove the 5-hour limit: https://vercel.com/acme/~/ai-gateway/token-pass.";
+      const gateway = startDynamicFakeGateway(() =>
+        Response.json(
+          { error: { message: windowMessage, type: "rate_limit_exceeded", param: { name: "RateLimitExceededError", statusCode: 429 } } },
+          { status: 429, headers: { "retry-after": "20" } },
+        )
+      );
+      try {
+        const result = await runFx(["ask", "--no-save", "--model", FAKE_GATEWAY_MODEL, "Say hi"], {
+          env: {
+            AI_GATEWAY_API_KEY: "fake-token-pass-window-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+            // Inside this budget a rate limit would wait 20 s and send again.
+            FX_TEST_RECOVERY_RETRY_BUDGET_MS: "60000",
+          },
+          timeoutMs: 2 * TIMEOUT,
+        });
+        expect(result.code).toBe(1);
+        expect(result.stderr).toContain("Token Pass 5-hour limit is used up. It resets in 1m");
+        expect(gateway.requests).toHaveLength(1);
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    2 * TIMEOUT,
   );
 
   test(
@@ -12109,7 +12622,7 @@ describe("cli: ask input validation", () => {
     }
   }, 60_000);
 
-  test("a subagent's commands name the chat and the subagent, main's name only the chat, and both name the outer chat", async () => {
+  test("[dev-experiment:child_cooperation] a subagent's commands name the chat and the subagent, main's name only the chat, and both name the outer chat", async () => {
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
       enableChildCooperation(home);
@@ -12169,7 +12682,7 @@ describe("cli: ask input validation", () => {
     }
   }, 180_000);
 
-  test("with experimental.remove_env_secrets on, the agent's and a subagent's commands lose secret names but env_allow's, and fx keeps its own key", async () => {
+  test("[dev-experiment:remove_env_secrets] with experimental.remove_env_secrets on, the agent's and a subagent's commands lose secret names but env_allow's, and fx keeps its own key", async () => {
     // Prints `SECRETS=<FAKE_OPENAI_API_KEY>/<NPM_TOKEN>/<ALLOWED_TOKEN>/<PLAIN_VALUE>/<STARTUP_SECRET>`, with `unset` for each one the command lacks.
     const command =
       "printf '%s=%s/%s/%s/%s/%s' SECRETS \"${FAKE_OPENAI_API_KEY-unset}\" \"${NPM_TOKEN-unset}\" \"${ALLOWED_TOKEN-unset}\" \"${PLAIN_VALUE-unset}\" \"${STARTUP_SECRET-unset}\"";
@@ -12243,7 +12756,7 @@ describe("cli: ask input validation", () => {
     }
   }, 240_000);
 
-  test("a command of an fx that no other fx started gets no FX_PARENT_SESSION_ID, nor an inherited one", async () => {
+  test("[dev-experiment:child_cooperation] a command of an fx that no other fx started gets no FX_PARENT_SESSION_ID, nor an inherited one", async () => {
     // FX_SESSION_ID that is not a session id names no outer chat.
     const cases: Array<{ name: string; inherited: Record<string, string> }> = [
       { name: "top", inherited: { FX_PARENT_SESSION_ID: "stale-parent" } },
@@ -12286,7 +12799,7 @@ describe("cli: ask input validation", () => {
     }
   }, 180_000);
 
-  test("every command gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
+  test("[dev-experiment:child_cooperation] every command gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
     const version = spawnFxSync(["--version"], { encoding: "utf8" }).stdout.trim();
     expect(version.length).toBeGreaterThan(0);
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
@@ -12388,7 +12901,7 @@ describe("cli: ask input validation", () => {
     }
   }, 180_000);
 
-  test("with experimental.child_cooperation on, fx session info names each command's own agent while the main agent's command and a subagent's command run at once", async () => {
+  test("[dev-experiment:child_cooperation] with experimental.child_cooperation on, fx session info names each command's own agent while the main agent's command and a subagent's command run at once", async () => {
     const home = realpathSync(createIsolatedTestHome());
     enableChildCooperation(home);
     const go = join(home, "go");
@@ -12428,7 +12941,7 @@ describe("cli: ask input validation", () => {
     }
   }, 120_000);
 
-  test("with experimental.child_cooperation on, fx session info tells a command its chat and agent, also with no MCP tools, in plain, user, and terminal commands", async () => {
+  test("[dev-experiment:child_cooperation] with experimental.child_cooperation on, fx session info tells a command its chat and agent, also with no MCP tools, in plain, user, and terminal commands", async () => {
     const version = spawnFxSync(["--version"], { encoding: "utf8" }).stdout.trim();
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
@@ -12488,7 +13001,7 @@ describe("cli: ask input validation", () => {
     }
   }, 180_000);
 
-  test("fx session info and status exit 3 outside fx and after their command ended, and are session ids while the experiment is off", async () => {
+  test("[dev-experiment:child_cooperation] fx session info and status exit 3 outside fx and after their command ended, and are session ids while the experiment is off", async () => {
     const home = realpathSync(createIsolatedTestHome());
     const saved = join(home, "saved-access");
     const gateway = startFakeGateway([
@@ -12547,7 +13060,117 @@ describe("cli: ask input validation", () => {
     }
   }, 120_000);
 
-  test("with experimental.child_cooperation on, fx session status shows a command's status line in fx ask's stream events and plain text, at most once a second there, and the model never reads it", async () => {
+  test("only on dev with experimental.child_cooperation on, a command gets its access as FX_SOCKET and FX_TOKEN beside the older names, never an outer fx's, and fx session info reads the new pair first, then the older one; with it off, a person's own FX_SOCKET and FX_TOKEN pass through, and an outer fx's never do", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const out = join(home, "names");
+    mkdirSync(out);
+    const fx = '"$FX_BIN"';
+    // Each name's value, or "unset".
+    const show = (file: string) =>
+      `printf 'FX_SOCKET=%s\\nFX_TOKEN=%s\\nFX_MCP_CALL_SOCKET=%s\\nFX_MCP_CALL_TOKEN=%s\\n' "\${FX_SOCKET-unset}" "\${FX_TOKEN-unset}" "\${FX_MCP_CALL_SOCKET-unset}" "\${FX_MCP_CALL_TOKEN-unset}" > '${out}/${file}'`;
+    // `fx session info` with each pair alone, with both, with the older pair
+    // wrong, with the new pair wrong, and with none.
+    const ask = (name: string, prefix: string) => `${prefix}${fx} session info --json > '${out}/${name}.json' 2> '${out}/${name}.err'; echo $? > '${out}/${name}.code'`;
+    const onCommand = [
+      show("on.txt"),
+      ask("both", ""),
+      ask("new", "env -u FX_MCP_CALL_SOCKET -u FX_MCP_CALL_TOKEN "),
+      ask("old", "env -u FX_SOCKET -u FX_TOKEN "),
+      ask("old-wrong", "FX_MCP_CALL_SOCKET=/nonexistent/s FX_MCP_CALL_TOKEN=00 "),
+      ask("new-wrong", "FX_SOCKET=/nonexistent/s "),
+      ask("new-no-token", "env -u FX_TOKEN "),
+      ask("none", "env -u FX_SOCKET -u FX_TOKEN -u FX_MCP_CALL_SOCKET -u FX_MCP_CALL_TOKEN "),
+    ].join("; ");
+    const onGateway = startFakeGateway([
+      fakeGatewayToolCall("names_on", "shell", { request: { action: "run", command: onCommand, profile: "clean" } }),
+      fakeGatewayFinalText("NAMES ON\n"),
+    ]);
+    const offGateway = startFakeGateway([
+      fakeGatewayToolCall("names_off", "shell", { request: { action: "run", command: show("off.txt"), profile: "clean" } }),
+      fakeGatewayFinalText("NAMES OFF\n"),
+    ]);
+    const offOuterGateway = startFakeGateway([
+      fakeGatewayToolCall("names_off_outer", "shell", { request: { action: "run", command: show("off-outer.txt"), profile: "clean" } }),
+      fakeGatewayFinalText("NAMES OFF OUTER\n"),
+    ]);
+    // An outer fx's command started this fx, so fx's own environment holds
+    // that command's access under every name.
+    const outer = {
+      FX_SOCKET: "/tmp/fx-mcp-outer/s", FX_TOKEN: "outer-token",
+      FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "outer-token",
+    };
+    // A person's own FX_SOCKET and FX_TOKEN, for another tool.
+    const own = { ...outer, FX_SOCKET: "/tmp/own-tool/s", FX_TOKEN: "own-token" };
+    const envFor = (gateway: ReturnType<typeof startFakeGateway>, inherited: Record<string, string>) => ({
+      HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "names-fake-gateway-key", FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_PERMISSION_MODE: "full-access", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      ...inherited,
+    });
+    const namesNotSet = { FX_SOCKET: "unset", FX_TOKEN: "unset", FX_MCP_CALL_SOCKET: "unset", FX_MCP_CALL_TOKEN: "unset" };
+    const names = (file: string) => Object.fromEntries(
+      readFileSync(join(out, file), "utf8").trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+    );
+    const read = (name: string) => ({
+      code: Number(readFileSync(join(out, `${name}.code`), "utf8").trim()),
+      stdout: readFileSync(join(out, `${name}.json`), "utf8"),
+      stderr: readFileSync(join(out, `${name}.err`), "utf8"),
+    });
+    try {
+      enableChildCooperation(home);
+      const on = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(onGateway, outer), timeoutMs: 60_000 });
+      expect({ code: on.code, stderr: on.stderr }).toMatchObject({ code: 0 });
+      const given = names("on.txt");
+      if (buildChannel === "dev") {
+        // The same access under both pairs, this fx's own, never the outer one.
+        expect(given.FX_SOCKET).toBe(given.FX_MCP_CALL_SOCKET);
+        expect(given.FX_TOKEN).toBe(given.FX_MCP_CALL_TOKEN);
+        expect(given.FX_SOCKET).not.toBe(outer.FX_SOCKET);
+        expect(given.FX_SOCKET).toStartWith("/");
+        expect(given.FX_TOKEN).toMatch(/^[0-9a-f]{64}$/);
+        const chat = onlySessionId(home);
+        for (const name of ["both", "new", "old", "old-wrong"]) {
+          const answer = read(name);
+          expect({ name, code: answer.code, stderr: answer.stderr }).toEqual({ name, code: 0, stderr: "" });
+          expect({ name, session: JSON.parse(answer.stdout).session_id }).toEqual({ name, session: chat });
+        }
+        // A wrong new pair is not passed over for the older one, and with no pair fx is out of reach.
+        for (const name of ["new-wrong", "new-no-token", "none"]) {
+          const answer = read(name);
+          expect({ name, code: answer.code }).toEqual({ name, code: 3 });
+          expect(answer.stderr).toStartWith("fx session info: ");
+        }
+        // A socket with no token names the missing variable.
+        expect(read("new-no-token").stderr).toStartWith("fx session info: FX_TOKEN is missing or is not a token fx gave this command.");
+      } else {
+        expect(given).toEqual(namesNotSet);
+      }
+
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { child_cooperation: false } }));
+      const off = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(offGateway, own), timeoutMs: 60_000 });
+      expect({ code: off.code, stderr: off.stderr }).toMatchObject({ code: 0 });
+      // With the experiment off, fx leaves FX_SOCKET and FX_TOKEN as they
+      // are, so a person's own reach the command, and it owns only the older
+      // names: with no MCP tools the bridge registers no command
+      // (mcp-stdio.test.ts has the case with tools), and an outer fx's
+      // access under them never passes through.
+      expect(names("off.txt")).toEqual({ FX_SOCKET: own.FX_SOCKET, FX_TOKEN: own.FX_TOKEN, FX_MCP_CALL_SOCKET: "unset", FX_MCP_CALL_TOKEN: "unset" });
+
+      // An outer fx with the experiment on gave its command the same access
+      // under both pairs, so the new names that hold the older names' values
+      // are that fx's, and go with the older names.
+      const offOuter = await runFx(["ask", "--json", "Show the names."], { cwd: home, env: envFor(offOuterGateway, outer), timeoutMs: 60_000 });
+      expect({ code: offOuter.code, stderr: offOuter.stderr }).toMatchObject({ code: 0 });
+      expect(names("off-outer.txt")).toEqual(namesNotSet);
+    } finally {
+      onGateway.stop();
+      offGateway.stop();
+      offOuterGateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 120_000);
+
+  test("[dev-experiment:child_cooperation] with experimental.child_cooperation on, fx session status shows a command's status line in fx ask's stream events and plain text, at most once a second there, and the model never reads it", async () => {
     const home = realpathSync(createIsolatedTestHome());
     enableChildCooperation(home);
     // Twenty statuses as fast as the command sends them, then a clear. The
@@ -13147,6 +13770,8 @@ describe("cli: ask success", () => {
   for (const [placement, settings, call] of [
     ["direct", {}, { name: "ask_user_question", input: ASK_QUESTION }],
     ["toolbox", { tool_placement: { ask_user_question: "on_demand" } }, { name: "toolbox", input: { run: "ask_user_question", arguments: ASK_QUESTION } }],
+    // A field the tool does not take must not hide that no one can answer.
+    ["direct, with a field the tool does not take", {}, { name: "ask_user_question", input: { ...ASK_QUESTION, multiSelect: true } }],
   ] as const) {
     test(
       `fx ask --json offers no question tool (${placement}), a question call gets an error result, and the session resumes`,
@@ -13706,7 +14331,7 @@ describe("cli: ask success", () => {
             FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           },
         });
-        // The notice restarts fx ask's area at the screen's top (FXC-3850),
+        // The notice restarts fx ask's area at the screen's top,
         // which moves the notice into the scrollback.
         await session.waitForScrollbackText("(available: low, medium, high)", 30_000);
         const lines = (await session.captureFullScrollback()).split("\n").map((line) => line.trimEnd());
@@ -15655,7 +16280,7 @@ describe.skipIf(process.platform !== "linux" || !PRELOADS_LIBRARIES)("fx login t
       expect(passes).toContain("readv-eio");
       expect(passes).toContain("isatty-0");
       expect(stdout).toContain("Team [1]: ");
-      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      expect(anyFxLoginStored(home)).toBe(false);
     } finally {
       clearTimeout(timer);
       await holder.dispose();
@@ -15722,7 +16347,7 @@ describe("fx login team picker on a hung-up terminal", () => {
       expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 129, stderr: "" });
       expect(result.stdout).not.toContain("Select a Vercel team");
       expect(result.stdout).not.toContain("Team [");
-      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      expect(anyFxLoginStored(home)).toBe(false);
     } finally {
       gateway.stop();
       rmSync(home, { recursive: true, force: true });
@@ -15736,7 +16361,7 @@ describe("fx login team picker on a hung-up terminal", () => {
       const result = await loginWithHungUpStdin(home, [PICKER_TEAMS[0]], gateway.baseUrl);
       expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" });
       expect(result.stdout).not.toContain("Select a Vercel team");
-      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_alpha");
+      expect(storedKeyedFxLogin(home)?.team_id).toBe("team_alpha");
     } finally {
       gateway.stop();
       rmSync(home, { recursive: true, force: true });
@@ -15772,7 +16397,7 @@ describe("fx login team picker on a hung-up terminal", () => {
       expect(pty.stderr()).toBe("");
       expect(pty.output()).not.toContain("Select a Vercel team");
       expect(pty.output()).not.toContain("Team [");
-      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      expect(anyFxLoginStored(home)).toBe(false);
       // Vercel granted the login before the team list; fx keeps it for the next start to revoke.
       expect(readFileSync(join(home, ".fx", "auth-revocations.json"), "utf8")).toContain("picker-refresh-token");
     } finally {
@@ -15805,7 +16430,7 @@ describe("fx login team picker on a hung-up terminal", () => {
     try {
       expect(await fx.exited).toBe(129);
       expect(readFileSync(errPath, "utf8")).toBe("");
-      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      expect(anyFxLoginStored(home)).toBe(false);
     } finally {
       if (!hungUp) terminal.close();
       issuer.stop();
@@ -15829,7 +16454,7 @@ describe("fx login team picker on a hung-up terminal", () => {
       expect(await pty.waitForOutput((output) => output.includes("Select a Vercel team"), 30_000)).toBe(true);
       pty.write("\x1b");
       expect(await pty.waitForExit(30_000)).toEqual({ code: 1, signal: null });
-      expect(existsSync(authPath)).toBe(false);
+      expect(anyFxLoginStored(home)).toBe(false);
       expectKeptUnsavedLogin(home, granted);
       expect(issuer.revocations).toEqual([]);
 
@@ -15843,7 +16468,7 @@ describe("fx login team picker on a hung-up terminal", () => {
       });
       const [stderr, code] = await Promise.all([new Response(fx.stderr).text(), fx.exited]);
       expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
-      expect(readFileSync(authPath, "utf8")).toContain("picker-refresh-token-2");
+      expect(JSON.stringify(storedKeyedFxLogin(home))).toContain("picker-refresh-token-2");
       expectKeptLoginRevoked(home, issuer.revocations, granted);
     } finally {
       await pty?.dispose();
@@ -15869,7 +16494,7 @@ describe("fx login team picker on a hung-up terminal", () => {
       expect(stderr).toBe("");
       expect(stdout).toContain("Team [1]: ");
       expect(code).toBe(0);
-      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_beta");
+      expect(storedKeyedFxLogin(home)?.team_id).toBe("team_beta");
     } finally {
       issuer.stop();
       gateway.stop();
@@ -15893,7 +16518,7 @@ describe("fx login team picker on a hung-up terminal", () => {
       expect(stderr).toBe("");
       expect(stdout).not.toContain("Select a Vercel team");
       expect(code).toBe(0);
-      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_alpha");
+      expect(storedKeyedFxLogin(home)?.team_id).toBe("team_alpha");
     } finally {
       issuer.stop();
       gateway.stop();
@@ -15994,6 +16619,129 @@ describe("fx login Token Pass status", () => {
       expect(r.code).toBe(0);
       expect(r.stdout).toContain("Signed in to Vercel.\nVercel Token Pass is active ($120.50 remaining).\n");
       expect(r.stdout).not.toContain("may still require billing");
+      expect(r.stdout).not.toContain("Get Vercel Token Pass");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  // AI Gateway lists first a model that Token Pass does not pay for.
+  const OTHER_FIRST = { id: "anthropic/claude-fable-5.2", type: "language", tags: ["tool-use"] };
+  const TOKEN_PASS_DEFAULT = "deepseek/deepseek-v4.1-flash";
+  const ACTIVE_PASS_CREDITS = { balance: "0", token_pass: { remaining: "120.5", resets_at: "2026-12-05T08:00:00.000Z" } };
+
+  /// `fx login` against an AI Gateway whose catalog lists `models` and whose
+  /// credits reply is `credits`, after `settings` is saved, then one
+  /// `fx ask --json` with the same profile. Returns the settings the login
+  /// saved and the model of each request the ask sent.
+  async function loginThenAsk(options: {
+    models: Array<{ id: string; type: string; tags: string[]; token_pass?: boolean }>;
+    credits: Record<string, unknown>;
+    settings?: Record<string, unknown>;
+  }) {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-start-model-")));
+    if (options.settings) {
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(options.settings));
+    }
+    const issuer = startCliLoginIssuer({ id: "team_tp", slug: "tp-team", name: "Token Pass Team" });
+    const gateway = startFakeGateway([fakeGatewayFinalText("LOGIN_THEN_ASK_REPLY")], {
+      models: () => options.models,
+      usage: (url) => url.pathname === "/coding-agent/v1/credits" ? Response.json(options.credits) : null,
+    });
+    const env = {
+      ...NO_GATEWAY_AUTH,
+      HOME: home,
+      FX_MODEL: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    };
+    try {
+      const login = await runFx(["login"], { env });
+      expect(login.code, login.stderr).toBe(0);
+      const settings = JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8"));
+      const ask = await runFx(["ask", "--json", "hi"], { env, timeoutMs: TIMEOUT });
+      expect(ask.code, ask.stderr).toBe(0);
+      expect(ask.stdout).toContain("LOGIN_THEN_ASK_REPLY");
+      return { settings, sent: gateway.requests.map((request) => request.headers.get("ai-language-model-id")) };
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  test("a first fx login on a Token Pass team saves no AI Gateway model, so the first fx ask starts on the Token Pass default", async () => {
+    const { settings, sent } = await loginThenAsk({
+      models: [OTHER_FIRST, { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }, { id: TOKEN_PASS_DEFAULT, type: "language", tags: ["tool-use"], token_pass: true }],
+      credits: ACTIVE_PASS_CREDITS,
+    });
+    expect(settings.provider).toBe("gateway");
+    expect(settings.models?.gateway).toBeUndefined();
+    expect(sent).toEqual([TOKEN_PASS_DEFAULT]);
+  }, TIMEOUT);
+
+  test("fx login on a team without Token Pass still saves the catalog's first model", async () => {
+    const { settings, sent } = await loginThenAsk({
+      models: [OTHER_FIRST, { id: TOKEN_PASS_DEFAULT, type: "language", tags: ["tool-use"] }],
+      credits: { balance: "12.50", token_pass: null },
+    });
+    expect(settings.models?.gateway).toBe(OTHER_FIRST.id);
+    expect(sent).toEqual([OTHER_FIRST.id]);
+  }, TIMEOUT);
+
+  test("fx login on a Token Pass team keeps a saved AI Gateway model", async () => {
+    const { settings, sent } = await loginThenAsk({
+      models: [OTHER_FIRST, { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }, { id: TOKEN_PASS_DEFAULT, type: "language", tags: ["tool-use"], token_pass: true }],
+      credits: ACTIVE_PASS_CREDITS,
+      settings: { models: { gateway: FAKE_GATEWAY_MODEL } },
+    });
+    expect(settings.models?.gateway).toBe(FAKE_GATEWAY_MODEL);
+    expect(sent).toEqual([FAKE_GATEWAY_MODEL]);
+  }, TIMEOUT);
+
+  test("fx login says the Token Pass credit is used up until it resets instead of active with $0.00", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-tp-used-up-")));
+    const issuer = startCliLoginIssuer({ id: "team_tp", slug: "tp-team", name: "Token Pass Team" });
+    const gateway = startFakeGateway([], {
+      models: () => [
+        { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+        { id: "deepseek/deepseek-v4.1-flash", type: "language", tags: ["tool-use"], token_pass: true },
+      ],
+      usage: (url) => {
+        if (url.pathname !== "/coding-agent/v1/credits") return null;
+        return Response.json({
+          balance: "0",
+          token_pass: { granted: "18.87", remaining: "0", resets_at: "2027-01-14T08:00:00.000Z", window: null },
+        });
+      },
+    });
+    try {
+      const r = await runFx(["login"], {
+        env: {
+          ...NO_GATEWAY_AUTH,
+          HOME: home,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        },
+      });
+      expect(r.code).toBe(0);
+      // Requests need AI Gateway credit until the pass resets, so the billing
+      // line stays.
+      expect(r.stdout).toContain(
+        "Signed in to Vercel.\nAI Gateway access may still require billing or API setup for the selected account.\n" +
+          "Vercel Token Pass credit is used up until 2027-01-14.\n",
+      );
+      expect(r.stdout).not.toContain("Vercel Token Pass is active");
       expect(r.stdout).not.toContain("Get $150 of tokens");
     } finally {
       gateway.stop();
@@ -16026,7 +16774,7 @@ describe("fx login Token Pass status", () => {
       });
       expect(r.code).toBe(0);
       expect(r.stdout).toContain("Signed in to Vercel.\n");
-      expect(r.stdout).toContain("Get $150 of tokens for $30 with Vercel Token Pass (https://vercel.com/get/token-pass).\n");
+      expect(r.stdout).toContain("Get Vercel Token Pass for $5 a month, or Token Pass Plus for $20 a month (https://vercel.com/get/token-pass).\n");
       expect(r.stdout).not.toContain("Vercel Token Pass is active");
     } finally {
       gateway.stop();
@@ -16059,7 +16807,7 @@ describe("fx login Token Pass status", () => {
       });
       expect(r.code).toBe(0);
       expect(r.stdout).toContain("Signed in to Vercel.\nAI Gateway access may still require billing or API setup for the selected account.\n");
-      expect(r.stdout).not.toContain("Get $150 of tokens");
+      expect(r.stdout).not.toContain("Get Vercel Token Pass");
       expect(r.stdout).not.toContain("Vercel Token Pass is active");
     } finally {
       gateway.stop();
@@ -16089,7 +16837,7 @@ describe("fx login Token Pass status", () => {
       expect(r.code).toBe(1);
       expect(r.stderr).toContain("fx login: Vercel teams could not be loaded");
       expect(r.stdout).not.toContain("Signed in to Vercel.");
-      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      expect(anyFxLoginStored(home)).toBe(false);
       // The new login that fx did not save is kept for the next start to revoke.
       const granted = { refreshToken: "cli-refresh-token", accessToken: "cli-login-token", issuerUrl: issuer.issuerUrl };
       expectKeptUnsavedLogin(home, granted);
@@ -16126,7 +16874,7 @@ describe("fx login Token Pass status", () => {
       const r = await runFx(["login"], { env });
       expect(r.code).toBe(1);
       expect(r.stdout).not.toContain("Signed in to Vercel.");
-      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+      expect(anyFxLoginStored(home)).toBe(false);
       // The issuer granted the login, but fx cannot save a session that has already expired.
       const granted = { refreshToken: "cli-refresh-token", accessToken: "cli-login-token", issuerUrl: issuer.issuerUrl };
       expectKeptUnsavedLogin(home, granted);
@@ -16302,12 +17050,13 @@ describe("fx login Token Pass status", () => {
       const issuer = startCliLoginIssuer({ id: "team_denied", slug: "denied-team", name: "Denied Team" });
       const { gateway, modelRequests } = startGatewayAnsweringNewLogin(refusal.reply);
       try {
-        writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
-        const authPath = join(home, ".fx", "auth.json");
-        const before = readFileSync(authPath, "utf8");
+        writeSeededKeyedFxAuth(home, "team_old", issuer.issuerUrl);
+        const before = fxLoginStoreSnapshot(home);
         const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
         expect(r.code).toBe(1);
-        expect(readFileSync(authPath, "utf8")).toBe(before);
+        // Its entry, its credential, and the index's last key, byte for
+        // byte, and no entry or credential for the new login.
+        expect(fxLoginStoreSnapshot(home)).toEqual(before);
         expect(r.stdout).not.toContain("Signed in to Vercel.");
         expect(r.stderr).toBe(`fx login: Denied Team (denied-team) cannot use AI Gateway: ${refusal.why}. fx kept your earlier login.\n`);
         // fx asked about the new login's team with the new login before any save.
@@ -16322,17 +17071,49 @@ describe("fx login Token Pass status", () => {
     }, TIMEOUT);
   }
 
+  test("fx login vercel leaves an old fx's one-login record in place and unchanged when AI Gateway refuses the new login's team", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-refused-old-")));
+    const issuer = startCliLoginIssuer({ id: "team_denied", slug: "denied-team", name: "Denied Team" });
+    const { gateway, modelRequests } = startGatewayRefusingNewLogin(403);
+    try {
+      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
+      const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toBe("fx login: Denied Team (denied-team) cannot use AI Gateway: the new login has no access to the team (HTTP 403). fx kept your earlier login.\n");
+      // The old record stays the old fx's, as it was, and the only login;
+      // nothing of the new login is saved.
+      expect(existsSync(join(home, ".fx", "auth.json"))).toBe(true);
+      expect(lastFxLoginKey(home)).toBeNull();
+      expect(oldFxRecord(home)).toMatchObject({
+        issuer: issuer.issuerUrl,
+        access_token: SEEDED_GATEWAY_TOKEN,
+        refresh_token: "seeded-refresh-token",
+        team_id: "team_old",
+        team_slug: "vercel-labs",
+      });
+      const files = fxLoginStoreSnapshot(home);
+      expect(Object.keys(files).filter((file) => file.startsWith("logins/"))).toEqual([]);
+      expect(JSON.stringify(files)).not.toContain("cli-login-token");
+      expect(JSON.stringify(files)).not.toContain("cli-refresh-token");
+      expect(modelRequests).toEqual([{ authorization: "Bearer cli-login-token", teamId: "team_denied" }]);
+      expect(issuer.revocations.map((form) => form.token)).toContain("cli-refresh-token");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test("fx login vercel keeps the earlier login when the new login's team needs its SAML sign-in, and sends that team no request", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-saml-")));
     const issuer = startCliLoginIssuer({ id: "team_saml", slug: "labs", name: "Labs", limited: true, limitedBy: ["scope"], saml: { enforced: true } });
     const { gateway, modelRequests } = startGatewayRefusingNewLogin(403);
     try {
-      writeSeededFxAuth(home, "team_saml", issuer.issuerUrl);
-      const authPath = join(home, ".fx", "auth.json");
-      const before = readFileSync(authPath, "utf8");
+      writeSeededKeyedFxAuth(home, "team_saml", issuer.issuerUrl);
+      const before = fxLoginStoreSnapshot(home);
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
       expect(r.code).toBe(1);
-      expect(readFileSync(authPath, "utf8")).toBe(before);
+      expect(fxLoginStoreSnapshot(home)).toEqual(before);
       expect(r.stderr).toBe(
         "fx login: Labs (labs) needs its own SAML sign-in for the new login, so fx kept your earlier login. Choose the team in the /login team list of fx to sign in to it.\n",
       );
@@ -16350,12 +17131,11 @@ describe("fx login Token Pass status", () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-unchecked-")));
     const issuer = startCliLoginIssuer({ id: "team_busy", slug: "busy-team", name: "Busy Team" });
     try {
-      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
-      const authPath = join(home, ".fx", "auth.json");
-      const before = readFileSync(authPath, "utf8");
+      writeSeededKeyedFxAuth(home, "team_old", issuer.issuerUrl);
+      const before = fxLoginStoreSnapshot(home);
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gatewayUrl) });
       expect({ code: r.code, stderr: r.stderr }).toEqual({ code: 1, stderr });
-      expect(readFileSync(authPath, "utf8")).toBe(before);
+      expect(fxLoginStoreSnapshot(home)).toEqual(before);
       expect(r.stdout).not.toContain("Signed in to Vercel.");
       expect(issuer.revocations.map((form) => form.token)).toContain("cli-refresh-token");
     } finally {
@@ -16434,8 +17214,8 @@ describe("fx login Token Pass status", () => {
   }
 
   /** Checks that fx kept the saved login byte for byte and kept the new login to revoke later, unsaved and unrevoked. */
-  function expectEarlierLoginKeptAndNewKeptToRevoke(home: string, before: string, issuer: { issuerUrl: string; revocations: RevocationForm[] }) {
-    expect(readFileSync(join(home, ".fx", "auth.json"), "utf8")).toBe(before);
+  function expectEarlierLoginKeptAndNewKeptToRevoke(home: string, before: Record<string, string>, issuer: { issuerUrl: string; revocations: RevocationForm[] }) {
+    expect(fxLoginStoreSnapshot(home)).toEqual(before);
     expectKeptUnsavedLogin(home, { refreshToken: "cli-refresh-token", accessToken: "cli-login-token", issuerUrl: issuer.issuerUrl });
     expect(issuer.revocations).toEqual([]);
   }
@@ -16448,8 +17228,8 @@ describe("fx login Token Pass status", () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-signal-")));
       const issuer = startCliLoginIssuer({ id: "team_held", slug: "held-team", name: "Held Team" });
       const gateway = await startHeldGateway();
-      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
-      const before = readFileSync(join(home, ".fx", "auth.json"), "utf8");
+      writeSeededKeyedFxAuth(home, "team_old", issuer.issuerUrl);
+      const before = fxLoginStoreSnapshot(home);
       const fx = bunSpawnFx(["login"], {
         cwd: home,
         env: fxChildEnv({ ...cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl), FX_SOUND: "0" }),
@@ -16481,8 +17261,8 @@ describe("fx login Token Pass status", () => {
     const gateway = await startHeldGateway();
     let pty: PtySession | null = null;
     try {
-      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
-      const before = readFileSync(join(home, ".fx", "auth.json"), "utf8");
+      writeSeededKeyedFxAuth(home, "team_old", issuer.issuerUrl);
+      const before = fxLoginStoreSnapshot(home);
       pty = await PtySession.launch({
         bin: FX_BIN,
         args: ["login", "vercel"],
@@ -16518,12 +17298,11 @@ describe("fx login Token Pass status", () => {
     const issuer = startCliLoginIssuer({ id: "team_none", slug: "none", name: "None" }, { noTeams: true });
     const { gateway, modelRequests } = startGatewayRefusingNewLogin(200);
     try {
-      writeSeededFxAuth(home, "team_old", issuer.issuerUrl);
-      const authPath = join(home, ".fx", "auth.json");
-      const before = readFileSync(authPath, "utf8");
+      writeSeededKeyedFxAuth(home, "team_old", issuer.issuerUrl);
+      const before = fxLoginStoreSnapshot(home);
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
       expect({ code: r.code, stderr: r.stderr }).toEqual({ code: 1, stderr: "fx login: Vercel lists no team for the new login, so fx kept your earlier login.\n" });
-      expect(readFileSync(authPath, "utf8")).toBe(before);
+      expect(fxLoginStoreSnapshot(home)).toEqual(before);
       expect(modelRequests).toEqual([]);
       expect(issuer.revocations.map((form) => form.token)).toContain("cli-refresh-token");
     } finally {
@@ -16533,7 +17312,7 @@ describe("fx login Token Pass status", () => {
     }
   }, TIMEOUT);
 
-  test("fx login vercel replaces the earlier login when AI Gateway serves the new login's team", async () => {
+  test("fx login vercel makes the new login the last choice when AI Gateway serves the new login's team, and the earlier team keeps its login", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-team-served-")));
     const issuer = startCliLoginIssuer({ id: "team_new", slug: "new-team", name: "New Team" });
     const { gateway, modelRequests } = startGatewayRefusingNewLogin(200);
@@ -16542,8 +17321,11 @@ describe("fx login Token Pass status", () => {
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
       expect(r.code, r.stderr).toBe(0);
       expect(r.stdout).toContain("Signed in to Vercel.");
-      const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
-      expect(saved.team_id).toBe("team_new");
+      // The new login is filed under its own team and chosen last; the old
+      // record stays the old fx's, unchanged.
+      expect(lastFxLoginKey(home)).toBe("team_new");
+      expect(storedKeyedFxLogin(home)).toMatchObject({ team_id: "team_new", access_token: "cli-login-token" });
+      expect(oldFxRecord(home)).toMatchObject({ team_id: "team_old", access_token: SEEDED_GATEWAY_TOKEN });
       expect(issuer.revocations.map((form) => form.token)).not.toContain("cli-refresh-token");
       expect(modelRequests.length).toBeGreaterThanOrEqual(1);
     } finally {
@@ -16553,7 +17335,7 @@ describe("fx login Token Pass status", () => {
     }
   }, TIMEOUT);
 
-  test("fx login vercel with a gateway endpoint set saves the new login over the earlier one without a team check, and says the endpoint is in use", async () => {
+  test("fx login vercel with a gateway endpoint set saves the new login as the last choice without a team check, and says the endpoint is in use", async () => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-endpoint-")));
     const issuer = startCliLoginIssuer({ id: "team_new", slug: "new-team", name: "New Team" });
     const { gateway, modelRequests } = startGatewayRefusingNewLogin(200);
@@ -16572,8 +17354,8 @@ describe("fx login Token Pass status", () => {
       expect(r.stdout).toContain("A gateway endpoint in ~/.fx/settings.json is in use; this sign-in applies once it is removed.\n");
       // While the endpoint is set, the login goes to no Gateway address, so no
       // team is checked and the new login is saved for when it is removed.
-      const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
-      expect(saved.team_id).toBe("team_new");
+      expect(lastFxLoginKey(home)).toBe("team_new");
+      expect(storedKeyedFxLogin(home)).toMatchObject({ team_id: "team_new", access_token: "cli-login-token" });
       expect(issuer.revocations).toEqual([]);
       expect(modelRequests.filter((request) => request.authorization === "Bearer cli-login-token")).toEqual([]);
     } finally {
@@ -16590,8 +17372,8 @@ describe("fx login Token Pass status", () => {
     try {
       const r = await runFx(["login"], { env: cliLoginEnv(home, issuer.issuerUrl, gateway.baseUrl) });
       expect(r.code).toBe(1);
-      const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
-      expect(saved.team_id).toBe("team_denied");
+      expect(lastFxLoginKey(home)).toBe("team_denied");
+      expect(storedKeyedFxLogin(home)).toMatchObject({ team_id: "team_denied", access_token: "cli-login-token" });
     } finally {
       gateway.stop();
       issuer.stop();
@@ -16630,7 +17412,7 @@ describe("fx login Token Pass status", () => {
       const teams = await runFx(["teams"], { env });
       expect(teams.code).toBe(0);
       expect(teams.stdout).toContain("Vercel Token Pass is active ($79.93 remaining).\n");
-      expect(teams.stdout).not.toContain("Get $150 of tokens");
+      expect(teams.stdout).not.toContain("Get Vercel Token Pass");
     } finally {
       gateway.stop();
       issuer.stop();
@@ -16822,8 +17604,7 @@ describe("fx login Token Pass status", () => {
           .filter((message) => message.role === "system")
           .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
           .join("\n");
-        // The E2E binary is a stable build, as the --version test above expects.
-        expect(system).toContain(`<fx-turn-context>\nfx_version: ${sourceVersion()}\nfx_channel: stable\nworkspace_root: `);
+        expect(system).toContain(`<fx-turn-context>\nfx_version: ${expectedBuild().version}\nfx_channel: ${buildChannel}\nworkspace_root: `);
         expect(system).toContain("Check versions when they matter");
         expect(system).toContain("For help using fx, consult https://fx.sh/llms.txt when needed.");
         expect(system).not.toContain("fetch https://fx.sh/llms.txt first");
@@ -17535,17 +18316,17 @@ describe("cli: ask stream events", () => {
       // A key that mixes a literal %4a and a JSON \u escape (/178).
       const mixedKey = (value: string) => `{"%4a\\u0070i_key": "${value}"}`;
       const mixedCommand = `printf '%s\\n' '${mixedKey(opaque[32])}'`;
-      // A cookie header whose display mask would erase the word api_key, and a key whose literal backslashes sit beside a real escape (deep review of #6269, B1 and B2).
+      // A cookie header whose display mask would erase the word api_key, and a key whose literal backslashes sit beside a real escape.
       writeFileSync(join(workspace, "hostile.txt"), `head: ok\nCookie: "sid=1; api_key: "${opaque[36]}"\n{"\\\\u004api\\u005fkey": "${opaque[37]}"}\n`, "utf8");
       writeFileSync(join(workspace, "secret.toml"), `client_secret = """part-one"\\n${opaque[17]}"""\nowner = "demo"\n`, "utf8");
-      // A JSON escape and a URL escape in either order, an escape with a non-hex digit in it, and JSON inside a JSON string whose outer writer spells a byte with an escape of its own (deep review of #6302).
+      // A JSON escape and a URL escape in either order, an escape with a non-hex digit in it, and JSON inside a JSON string whose outer writer spells a byte with an escape of its own.
       const reverseKey = (value: string) => `x: \\\\u004a%70i_key: ${value}`;
       const bothKey = (value: string) => `\\u0061pi%5Fkey=${value}`;
       const plusKey = (value: string) => `{"\\u+04a\\u0070i_key": "${value}"}`;
       const underKey = (value: string) => `{"\\u0_4a\\u0070i_key": "${value}"}`;
       const outerKey = (value: string) => `{"output_delta":"{\\"\\\\\\\\u004a\\\\u0070\\u0069_key\\": \\"${value}\\"}"}`;
       writeFileSync(join(workspace, "outer.json"), `head: ok\n${outerKey(opaque[43])}\n`, "utf8");
-      // An escape that the decode before it writes, as a real JSON or URL decoder reads it; JSON nested three levels deep that a command prints, in its shell call's result; and a value before a doubled backslash on a nested key's line (deep review of #6470).
+      // An escape that the decode before it writes, as a real JSON or URL decoder reads it; JSON nested three levels deep that a command prints, in its shell call's result; and a value before a doubled backslash on a nested key's line.
       const synUKey = (value: string) => String.raw`{"o":"{\"\\\u00750061pi_key\":\"${value}\"}"}`;
       const synBsKey = (value: string) => String.raw`{"o":"{\"\u005cu0061pi_key\":\"${value}\"}"}`;
       const synHexKey = (value: string) => String.raw`{"o":"{\"\\u00\u00361pi_key\":\"${value}\"}"}`;
@@ -19231,7 +20012,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
   const COPY_QUESTION = "Copy this repository";
 
   // CSI, OSC, then every other ECMA-35 escape, such as ESC 7 or ESC ( B,
-  // so no byte of one is left as text (FXC-4133).
+  // so no byte of one is left as text.
   function plainText(text: string): string {
     return text
       .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "")
@@ -19323,7 +20104,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     }
   }
 
-  test("a hang-up at the copy question of a shell command's runner setup ends the turn with 129", async () => {
+  test("[dev-experiment:sandbox_execution] a hang-up at the copy question of a shell command's runner setup ends the turn with 129", async () => {
     const home = realpathSync(createIsolatedTestHome());
     const workspace = join(home, "work");
     mkdirSync(workspace);

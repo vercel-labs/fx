@@ -1070,7 +1070,7 @@ fn stringifyOmittingNulls(arena: Allocator, value: anytype) Allocator.Error![]co
 }
 
 /// The longest purpose a child keeps, its ellipsis included.
-pub const purpose_max_bytes: usize = 100;
+const purpose_max_bytes: usize = 100;
 const purpose_ellipsis = "…";
 
 const PurposeCut = struct {
@@ -1290,7 +1290,7 @@ pub fn finishOwesFlag(data: ?[]const u8) ?bool {
 /// a v1 session (`v1ImportLines`), which writes data only for a failure,
 /// leave it out there; the import's spawns name no report rule, so its
 /// finishes owe nothing.
-pub const FinishOwed = struct {
+const FinishOwed = struct {
     owed: bool,
     end: EndFacts,
 };
@@ -1378,7 +1378,7 @@ test "a folded child's name is its spawn's agent, when it is an agent name" {
     }
 }
 
-test "FXC-2206: foldedName returns OutOfMemory when its copy of the name runs out, and null on malformed JSON" {
+test "foldedName returns OutOfMemory when its copy of the name runs out, and null on malformed JSON" {
     const alloc = testing_allocator.no_resize;
     const entry: session_adapter.Child = .{
         .id = @constCast("c"),
@@ -1449,7 +1449,7 @@ fn endFactsOf(by: ?[]const u8, cause: ?[]const u8) EndFacts {
 
 /// Pure: who started the work a `child_finished` line's `data` ends, and
 /// why it was cancelled, or that the user closed a completed work.
-pub fn finishEndFacts(data: ?[]const u8) EndFacts {
+fn finishEndFacts(data: ?[]const u8) EndFacts {
     const bytes = data orelse return .{};
     var buf: ChildDataBuffer = undefined;
     const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null, unrun: ?usize = null };
@@ -2511,7 +2511,7 @@ pub const Unread = struct {
     }
 };
 
-pub fn freeUnread(alloc: Allocator, unread: []const Unread) void {
+fn freeUnread(alloc: Allocator, unread: []const Unread) void {
     for (unread) |child| child.deinit(alloc);
     alloc.free(unread);
 }
@@ -4025,7 +4025,7 @@ test "a closed v2 child is gone for good, and an older fx still reads its log" {
     try std.testing.expect(!older.last_report_owed);
 }
 
-test "FXC-4564: a work's finish names the report rule a message changed while it ran, and a reopen and a fork read it" {
+test "a work's finish names the report rule a message changed while it ran, and a reopen and a fork read it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4109,7 +4109,7 @@ test "FXC-4564: a work's finish names the report rule a message changed while it
     }
 }
 
-test "FXC-4961: a fork's copy of open work keeps the rule its spawn names, not the rule the work before it ended under" {
+test "a fork's copy of open work keeps the rule its spawn names, not the rule the work before it ended under" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4670,7 +4670,7 @@ test "a v2 child keeps the profile it started in after a reopen" {
     try std.testing.expectEqualStrings("reviewer", registry.children[0].profile.?);
 }
 
-test "FXC-1882: child_state JSON writers return OutOfMemory instead of WriteFailed on writer OOM" {
+test "child_state JSON writers return OutOfMemory instead of WriteFailed on writer OOM" {
     const alloc = testing_allocator.no_resize;
     const folded: session_adapter.Child = .{
         .id = @constCast("01J00000000000000000000001"),
@@ -4708,7 +4708,7 @@ test "FXC-1882: child_state JSON writers return OutOfMemory instead of WriteFail
     }
 }
 
-test "FXC-2112: V2Children.closedName returns OutOfMemory on parse OOM and null on invalid spawn data" {
+test "V2Children.closedName returns OutOfMemory on parse OOM and null on invalid spawn data" {
     var tp: TestParent = undefined;
     try tp.init(std.testing.allocator);
     defer tp.deinit();
@@ -4762,7 +4762,7 @@ test "a closed child's name reads as the name it goes by, beside a field this fx
     }
 }
 
-test "FXC-2112: childFromFolded returns OutOfMemory on parse OOM and InvalidState on malformed JSON" {
+test "childFromFolded returns OutOfMemory on parse OOM and InvalidState on malformed JSON" {
     const alloc = testing_allocator.no_resize;
     const valid_spawn =
         "{\"agent\":\"reviewer\",\"fingerprint\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"purpose\":\"a\\nb\"}";

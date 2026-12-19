@@ -1,7 +1,7 @@
 const std = @import("std");
 const contracts = @import("contracts.zig");
 
-pub const RecordEvidence = enum {
+const RecordEvidence = enum {
     valid,
     missing,
     partial,
@@ -9,7 +9,7 @@ pub const RecordEvidence = enum {
     unsupported,
 };
 
-pub const HostEvidence = enum {
+const HostEvidence = enum {
     present_same,
     present_foreign,
     absent,

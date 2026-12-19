@@ -24,7 +24,8 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
-const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
+const mods_included = @import("../config/experiment_build.zig").native;
+const mods_mod = if (mods_included) @import("../mods/mods.zig") else struct {};
 
 const Allocator = std.mem.Allocator;
 
@@ -34,19 +35,18 @@ pub const max_prompt_bytes = 256 * 1024;
 pub const max_list_entry_bytes = 256;
 
 pub const settings_file_name = "profile.json";
-pub const prompt_file_name = "prompt.md";
+const prompt_file_name = "prompt.md";
 pub const main_name = "main";
 pub const agent_name = "agent";
 
-const subagent_tool = "subagent";
 const wildcard = "*";
 
 pub const Source = enum { home, mod, project, builtin };
 /// Whether an agent is main or a subagent.
 pub const Role = enum { main, subagent };
-pub const PromptMode = enum { append, replace };
+const PromptMode = enum { append, replace };
 
-pub const IgnoredReason = enum {
+const IgnoredReason = enum {
     unknown_key,
     project_cannot_set_permissions,
     mod_cannot_set_permissions,
@@ -105,7 +105,7 @@ pub const ModRoot = struct {
     within: ?[]const u8 = null,
 };
 
-pub const ModClash = struct {
+const ModClash = struct {
     name: []u8,
     mods: [][]u8,
 
@@ -137,7 +137,7 @@ pub const Roots = struct {
     pub fn init(arena: Allocator, home: ?[]const u8, workspace_root: ?[]const u8) !Roots {
         return .{
             .home = if (home) |path| try profile_paths.agentsDir(arena, path) else null,
-            .mods_dir = if (comptime build_options.libfx)
+            .mods_dir = if (comptime !mods_included)
                 null
             else if (!experiments.on(.mods))
                 null
@@ -398,7 +398,7 @@ pub fn loadFromMod(
     name: []const u8,
     failure: *?[]const u8,
 ) LoadError!Profile {
-    if (comptime build_options.libfx) return error.ProfileNotFound;
+    if (comptime !mods_included) return error.ProfileNotFound;
     if (!validName(name)) return fail(arena, failure, "profile name '{s}' must use lowercase letters, digits, '-', or '_'", .{name});
     if (std.mem.eql(u8, name, main_name)) return builtin(main_name).?;
     const root_path = mods_dir orelse return error.ProfileNotFound;
@@ -440,7 +440,7 @@ pub fn loadFromMod(
 }
 
 fn loadFromConfiguredMods(arena: Allocator, roots: Roots, owned_name: []const u8, failure: *?[]const u8) LoadError!?Profile {
-    if (comptime build_options.libfx) return null;
+    if (comptime !mods_included) return null;
     if (roots.mod_roots) |mod_roots| {
         return loadFromModRoots(arena, mod_roots, owned_name, failure);
     }
@@ -580,7 +580,7 @@ const ListScanner = struct {
     }
 
     noinline fn scanMods(self: *ListScanner, roots: Roots) Allocator.Error!void {
-        if (comptime build_options.libfx) return;
+        if (comptime !mods_included) return;
         if (roots.mod_roots) |mod_roots| {
             try self.scanModRoots(mod_roots);
             return;
@@ -800,7 +800,7 @@ const max_completion_settings_bytes = 1024 * 1024;
 
 /// Profiles to offer as completions. `limited` says the scan stopped at a
 /// bound or skipped a file too large to read, so profiles may be missing.
-pub const CompletionList = struct {
+const CompletionList = struct {
     entries: []Entry,
     limited: bool,
 
@@ -957,8 +957,8 @@ fn freeEntries(alloc: Allocator, entries: []const Entry) void {
 /// Returns every profile name defined by two or more enabled mods (when not
 /// shadowed by `~/.fx/agents/`), for `fx doctor`. Caller frees each element
 /// via `ModClash.deinit` and the outer slice.
-pub fn findModClashes(alloc: Allocator, home: ?[]const u8) ![]ModClash {
-    if (comptime build_options.libfx) return &.{};
+fn findModClashes(alloc: Allocator, home: ?[]const u8) ![]ModClash {
+    if (comptime !mods_included) return &.{};
     if (!experiments.on(.mods)) return &.{};
     const root_path = if (home) |h| try profile_paths.modsDir(alloc, h) else return &.{};
     defer alloc.free(root_path);
@@ -968,7 +968,7 @@ pub fn findModClashes(alloc: Allocator, home: ?[]const u8) ![]ModClash {
 }
 
 pub fn findModClashesIn(alloc: Allocator, home_agents: ?[]const u8, mods_dir: []const u8) ![]ModClash {
-    if (comptime build_options.libfx) return &.{};
+    if (comptime !mods_included) return &.{};
 
     const Ctx = struct {
         alloc: Allocator,
@@ -1188,11 +1188,40 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
     defer file.close(io);
     // The path may have changed since the check.
     if ((try file.stat(io)).kind != .file) return error.NotRegularFile;
-    return io_mod.readFileToEnd(arena, &file, max_bytes);
+    return io_mod.readFileToEnd(arena, &file, max_bytes + 1);
 }
 
 fn statProfileFile(target: []const u8) std.Io.Dir.StatFileError!std.Io.File.Stat {
     return io_mod.statFile(std.Io.Dir.cwd(), target, .{ .follow_symlinks = false });
+}
+
+test "a profile file of exactly the size a profile file may hold loads, and one byte more is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const head = "{\"description\": \"Full\"}";
+    const settings = try arena.alloc(u8, max_settings_bytes + 1);
+    @memcpy(settings[0..head.len], head);
+    @memset(settings[head.len..], ' ');
+    const prompt = try arena.alloc(u8, max_prompt_bytes + 1);
+    @memset(prompt, 'x');
+    try writeTestProfile(tmp.dir, "home/full", settings[0..max_settings_bytes]);
+    try writeTestFile(tmp.dir, "home/full/prompt.md", prompt[0..max_prompt_bytes]);
+    try writeTestProfile(tmp.dir, "home/settings", settings);
+    try writeTestProfile(tmp.dir, "home/prompt", head);
+    try writeTestFile(tmp.dir, "home/prompt/prompt.md", prompt);
+    const roots: Roots = .{ .home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home") };
+
+    var failure: ?[]const u8 = null;
+    const full = try load(arena, roots, "full", &failure);
+    try testing.expectEqualStrings("Full", full.description);
+    try testing.expectEqual(max_prompt_bytes, full.prompt.len);
+    try testing.expectError(error.InvalidProfile, load(arena, roots, "settings", &failure));
+    try testing.expect(std.mem.find(u8, failure.?, "larger than the 64 KiB") != null);
+    try testing.expectError(error.InvalidProfile, load(arena, roots, "prompt", &failure));
+    try testing.expect(std.mem.find(u8, failure.?, "larger than the 256 KiB") != null);
 }
 
 /// Saves `target` at `sub_path` as a link, creating its folders.
@@ -1509,7 +1538,7 @@ test "a profile's prompt adds to fx's prompt, or replaces it when the profile sa
     try testing.expectEqualStrings("BASE", try systemPrompt(arena, &empty, "BASE"));
 }
 
-test "FXC-2612: a FIFO profile settings file counts as settings, without blocking" {
+test "a FIFO profile settings file counts as settings, without blocking" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

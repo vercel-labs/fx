@@ -3,6 +3,7 @@ const observation = @import("observation.zig");
 const cache_warmer = @import("cache_warmer.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const auth_runtime = @import("../../auth/auth_runtime.zig");
+const credentials = @import("../../auth/credentials.zig");
 const session_codec = @import("../../session/session_codec.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
@@ -62,7 +63,7 @@ pub const TurnProgress = struct {
 
 /// Borrows checkpoint slices only for the call. A sink must synchronously copy
 /// or serialize anything it retains, including when a save fails.
-pub const RecoveryCheckpointEffect = struct {
+const RecoveryCheckpointEffect = struct {
     set: *const fn (ctx: *anyopaque, checkpoint: session_codec.RecoveryCheckpoint) anyerror!void,
     /// Terminally dead turns clear the durable checkpoint so a later resume
     /// cannot resurrect a turn the product already called stopped.
@@ -70,7 +71,7 @@ pub const RecoveryCheckpointEffect = struct {
 };
 
 /// Presentation only. Called outside history publication's worker critical section.
-pub const CompactionActivityEffect = struct {
+const CompactionActivityEffect = struct {
     begin: *const fn (ctx: *anyopaque, origin: compaction_activity.Origin, turn_id: ?u64) compaction_activity.OperationId,
     running: *const fn (ctx: *anyopaque, id: compaction_activity.OperationId, stage: compaction_activity.Stage) void,
     settle: *const fn (ctx: *anyopaque, id: compaction_activity.OperationId, feedback: compaction_activity.Feedback) void,
@@ -80,7 +81,7 @@ pub const CompactionActivityEffect = struct {
     asked: ?*const fn (ctx: *anyopaque, id: compaction_activity.OperationId) void = null,
 };
 
-pub const ContextCompactionCommitEffect = struct {
+const ContextCompactionCommitEffect = struct {
     commit: *const fn (
         ctx: *anyopaque,
         summary: types.CompactedSummaryHistoryTurn,
@@ -165,7 +166,7 @@ pub const ToolActivityRecorder = struct {
     }
 };
 
-fn acknowledgePromptFinalization(_: *anyopaque, _: u64, _: types.TurnPresentationOutcome, _: ?types.ProviderCompletionDisposition) !void {}
+fn acknowledgePromptFinalization(_: *anyopaque, _: types.TurnFinished) !void {}
 fn discardToolLifecycle(_: *anyopaque, _: types.ToolLifecycleEvent) !void {}
 fn discardRouteRecoveryStatus(_: *anyopaque, _: types.RouteRecoveryStatus) !void {}
 fn localAvailableModelCapabilities(_: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -285,7 +286,13 @@ pub const HookNotice = struct {
 pub const CurrentSelection = struct {
     provider: model_provider.ProviderId,
     model: []u8,
+    /// Null: the request keeps the effort and speed it started with.
+    settings: ?PickedSettings = null,
 };
+
+pub const PickedSettings = worker_runtime.PickedSettings;
+
+pub const MissingModelWaitInput = worker_runtime.MissingModelWaitInput;
 
 pub const AgentRuntimeDeps = struct {
     /// One turn in its host's record of cancels (`turn_cancel`).
@@ -330,11 +337,13 @@ pub const AgentRuntimeDeps = struct {
     flush_assistant_stream_per_content_chunk: bool = false,
     render_assistant_text: bool = true,
     /// Whether synthesized early tool-request notices (without a separate wire
-    /// start event) enter the live provisional lifecycle. `fx ask` sets this
-    /// false so its non-interactive stdout, stderr, redaction, and terminal
-    /// prose-break contracts stay on authoritative lifecycle events while
-    /// preserving prior streamed `tool-input-start` receipts.
-    early_tool_request_notices: bool = true,
+    /// start event, such as standalone AI Gateway `tool-call` or Chat
+    /// Completions tool deltas) enter the live provisional lifecycle. Only
+    /// interactive TUI hosts enable this alongside `pending_tool_headers`;
+    /// non-TUI hosts (`fx ask`, ACP, libfx) keep it false while preserving
+    /// genuine wire start events (`tool-input-start`, Responses, Anthropic,
+    /// Gemini).
+    early_tool_request_notices: bool = false,
     cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     tool_registry: tool_dispatch.Registry = .{},
     context_registry: ?context_contract.Registry = null,
@@ -364,7 +373,7 @@ pub const AgentRuntimeDeps = struct {
     /// Samples host-owned root permission mode at an action boundary.
     snapshot_root_permission_mode: ?*const fn (ctx: *anyopaque) PermissionMode = null,
     tool_activity_recorder: ?ToolActivityRecorder = null,
-    finalize_turn: *const fn (ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) anyerror!void = acknowledgePromptFinalization,
+    finalize_turn: *const fn (ctx: *anyopaque, finished: types.TurnFinished) anyerror!void = acknowledgePromptFinalization,
     /// Classifies one observed steering boundary. Continued text is arena-owned
     /// non-authoritative context; handoff leaves the prompt host-owned.
     take_steering_boundary: ?*const fn (
@@ -430,6 +439,11 @@ pub const AgentRuntimeDeps = struct {
     describe_tool_action_completed: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     describe_tool_action_denied: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     subagent_status_renderer: ?types.SubagentStatusRenderer = null,
+    /// Interactive TUI hosts enable immediate `Pending ...` provisional rows
+    /// for every known tool call before arguments finish streaming. Non-TUI
+    /// hosts (`fx ask`, ACP, libfx) leave this false to keep their existing
+    /// output and event contracts.
+    pending_tool_headers: bool = false,
     permission_target_for_call: *const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, advertised_dynamic_tool_names: []const []const u8) anyerror![]const u8,
     /// The names of the MCP tool `call` runs, directly or through a toolbox
     /// run, for the hooks that match it (`tool_admission.mcpPermissionForCall`);
@@ -557,17 +571,31 @@ pub const AgentRuntimeDeps = struct {
     /// recovery, as `fx ask --json` does, forgets the previous request's
     /// here. Null: the host keeps no per-request report.
     begin_route_recovery_request: ?*const fn (ctx: *anyopaque) void = null,
-    /// A turn that can never recover hands the user's prompt back to the
-    /// composer so nothing typed is lost. Null: host keeps the prompt as-is.
-    restore_failed_prompt: ?*const fn (ctx: *anyopaque, prompt: []const u8) anyerror!void = null,
-    /// Records `input_withdrawn` when a failed turn hands a queued prompt back
-    /// to the composer so resume does not restore it a second time.
-    withdraw_accepted_input: ?*const fn (ctx: *anyopaque, input_id: u64) anyerror!void = null,
+    /// Gives the running turn's prompt back to the person's composer, as its
+    /// one owner from now on: the host's session leaves the turn out and
+    /// keeps `prompt` as an unsent input in place of `taken`, the input the
+    /// turn took it from, in one write, then puts the prompt in the composer
+    /// (`tests/tla/session/GiveBack.tla` NoDoubleInstruction, NoLoss). An error leaves the turn
+    /// as it was: the caller then keeps the prompt in the turn. Null: the
+    /// host has no composer.
+    give_back_prompt: ?*const fn (ctx: *anyopaque, prompt: []const u8, taken: ?u64) anyerror!void = null,
+    /// Puts a copy of the running turn's prompt in the person's composer
+    /// when it is empty, for a prompt that cannot go back whole, such as one
+    /// with images: the turn keeps the prompt too. `taken`, when set, is the
+    /// accepted input the turn took it from; the host withdraws it, so the
+    /// session's next open does not restore it as well. Null: the host has
+    /// no composer.
+    copy_prompt_back: ?*const fn (ctx: *anyopaque, prompt: []const u8, copy: worker_runtime.PromptCopy, taken: ?u64) anyerror!void = null,
     push_command_output_complete: *const fn (ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) anyerror!void,
     push_http_error: *const fn (ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) anyerror!void,
     /// `rejected_token` is the access token the provider just answered 401
     /// for, with `.force`; see `auth_runtime.refreshCredentialForAccount`.
     refresh_gateway_credential: ?*const fn (ctx: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: CredentialRefreshMode, expected_account_id: ?[]const u8, rejected_token: ?[]const u8) anyerror!?RefreshedGatewayCredential = null,
+    /// What a model pick may do with `new_token`, an fx login read since the
+    /// turn began, in place of `turn_token`, which the turn sends
+    /// (`credentials.sameFxLoginAccount`). Only the TUI, which continues a
+    /// turn after a model pick, sets it.
+    same_fx_login_account: ?*const fn (ctx: *anyopaque, alloc: Allocator, turn_token: []const u8, new_token: []const u8) anyerror!credentials.TurnAccountProof = null,
     /// Asks the user what to do when the account is out of credits, and
     /// blocks until they answer. Only the TUI sets it.
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,
@@ -579,6 +607,16 @@ pub const AgentRuntimeDeps = struct {
     /// from the worker's own copy so the worker thread never touches the
     /// view's strings. Null: the request keeps the job's model.
     continue_selection: ?*const fn (ctx: *anyopaque, alloc: Allocator) anyerror!?CurrentSelection = null,
+    /// Records an active root/instance definitive `model_not_found` wait with
+    /// its verified identity so a deliberate different `/model` pick can resume
+    /// only this failed model call once. Returns the wait generation (0 on drop).
+    set_missing_model_wait: ?*const fn (ctx: *anyopaque, wait: MissingModelWaitInput) u64 = null,
+    /// Clears a previously recorded root/instance missing-model wait when the
+    /// wait exits, preventing late or stale selections from firing.
+    clear_missing_model_wait: ?*const fn (ctx: *anyopaque, generation: u64) void = null,
+    /// Takes the generation-matched replacement selection for a root/instance
+    /// missing-model wait. Returns null when absent or stale (fail closed).
+    take_missing_model_selection: ?*const fn (ctx: *anyopaque, alloc: Allocator, expected_generation: u64) anyerror!?CurrentSelection = null,
     /// A request that waited for a sign-in found the login another fx
     /// process stored, and sends again with no answer from the host. The TUI
     /// marks the turn as working for Herdr. Null: nothing marks it.
@@ -608,6 +646,11 @@ pub const AgentRuntimeDeps = struct {
     /// distinct from record_tool_call_rejected so diagnostics do not report
     /// content failures as permission rejections.
     record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8, trace: debug_trace.TraceContext) anyerror!void = null,
+    /// Tells the host's trace that steering cancelled the model request of
+    /// the step `turn_id` and `step_id` name, from the agent `subagent_id`
+    /// names, and the turn went on with it. Null in a host with no trace,
+    /// such as libfx, which then links no network record.
+    note_steering_replaced_request: ?*const fn (ctx: *anyopaque, turn_id: u64, step_id: u64, subagent_id: u64) void = null,
     report_usage: ?*const fn (ctx: *anyopaque, usage: types.Usage) void = null,
     report_inner_tool_usage: ?*const fn (ctx: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void = null,
     // Accent for the +N / -N counts in a committed file's status line.

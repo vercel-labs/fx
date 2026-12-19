@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const experiment_build = @import("../config/experiment_build.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -1267,6 +1268,7 @@ pub const UsageSnapshot = struct {
         try out.writer.print("Usage ({s}, UTC) from AI Gateway", .{v.period.label()});
         if (v.fetched_at_ms) |ms| try writeLocalClock(&out.writer, ", updated ", ms);
         try out.writer.writeByte('\n');
+        if (s.token_pass) |shown| if (shown.usage) |pass| try writeTokenPassText(&out.writer, pass);
         switch (s.status) {
             .ready, .fetching => {},
             .failed => |f| try writeUsageFailure(&out.writer, f, "AI Gateway"),
@@ -1533,10 +1535,59 @@ pub const UsageSnapshot = struct {
         try text_utils.writeJsonCompact(s.grok_usage, j.w);
         try j.key("google");
         try text_utils.writeJsonCompact(s.google_usage, j.w);
+        try j.key("token_pass");
+        try writeTokenPassJson(&j, if (s.token_pass) |shown| shown.usage else null);
         try j.endObj();
         return try out.toOwnedSlice();
     }
 };
+
+/// The Token Pass lines of `fx usage`: the 5-hour window of the $5 plan,
+/// while it shows, then the monthly credit.
+fn writeTokenPassText(writer: *std.Io.Writer, pass: usage.token_pass.Usage) !void {
+    if (pass.showsWindow()) {
+        const window = pass.window.?;
+        var used_buf: [16]u8 = undefined;
+        try writer.print("Token Pass 5-hour limit: {s}, ", .{usage.token_pass.formatUsed(&used_buf, window)});
+        if (window.resetsAtMs()) |at| {
+            try writeLocalClock(writer, "resets ", at);
+        } else try writer.writeAll(if (window.notStarted()) "starts with your next request" else "reset time unknown");
+        try writer.writeByte('\n');
+    }
+    var left_buf: [96]u8 = undefined;
+    try writer.print("Token Pass credit:       {s}, ", .{usage.token_pass.formatLeft(&left_buf, pass)});
+    const reading = if (pass.resetsAtMs()) |at| local_time.local(at) else null;
+    if (reading) |r| {
+        var date_buf: [24]u8 = undefined;
+        try writer.print("resets {s} ", .{formatDate(&date_buf, &r)});
+        try writeClock(writer, &r);
+    } else try writer.writeAll("reset time unknown");
+    try writer.writeByte('\n');
+}
+
+/// `token_pass` of `fx usage --json`: null without a pass or an answer.
+fn writeTokenPassJson(j: *JsonOut, shown: ?usage.token_pass.Usage) !void {
+    const pass = shown orelse return j.w.writeAll("null");
+    try j.beginObj();
+    try j.fields(.{
+        .granted = optStr(pass.granted),
+        .remaining = optStr(pass.remaining),
+        .resets_at = optStr(pass.resets_at),
+    });
+    try j.key("window");
+    if (pass.window) |window| {
+        try j.beginObj();
+        try j.fields(.{
+            .limit = optStr(window.limit),
+            .used = optStr(window.used),
+            .used_percent = optU64Null(if (window.usedPercent()) |percent| @as(u64, percent) else null),
+            .started_at = optStr(window.started_at),
+            .resets_at = optStr(window.resets_at),
+        });
+        try j.endObj();
+    } else try j.w.writeAll("null");
+    try j.endObj();
+}
 
 /// Tokens by period, then records, habits and the most used plugins and
 /// skills. Missing numbers read `-`.
@@ -2573,7 +2624,7 @@ pub const ModAssetsView = struct {
     mcp: []const ModMcpView = &.{},
 };
 
-pub const max_mod_preview_assets: usize = 32;
+const max_mod_preview_assets: usize = 32;
 
 pub const ModEntrySnapshot = struct {
     name: []const u8,
@@ -3190,7 +3241,7 @@ pub const StatusSnapshot = struct {
             .permission_mode = permissions.permissionModeDisplayLabel(self.permission_mode),
             .workspace = safeStr(self.workspace_root),
         });
-        try writeHooksText(w, self.hooks);
+        if (comptime experiment_build.included) try writeHooksText(w, self.hooks);
         try writeKv(w, alloc, "[status] ", "=", .{
             .fx_home = omitSafeStr(self.fx_home),
             .history_turns = self.history_turns,
@@ -3299,25 +3350,27 @@ pub const StatusSnapshot = struct {
             try j.key("mcp");
             try mcp.writeJson(j.w);
         }
-        switch (self.hooks) {
-            .not_checked => {},
-            .unavailable => {
-                try j.key("hooks");
-                try j.w.writeAll("null");
-            },
-            .summary => |summary| {
-                try j.key("hooks");
-                try j.obj(.{
-                    .enabled = summary.enabled,
-                    .count = summary.count,
-                    .trusted = summary.trusted,
-                    .waiting = summary.waiting,
-                    .changed = summary.changed,
-                    .disabled = summary.disabled,
-                    .problems = summary.problems.len,
-                    .trust_refused = summary.trust_refused,
-                });
-            },
+        if (comptime experiment_build.included) {
+            switch (self.hooks) {
+                .not_checked => {},
+                .unavailable => {
+                    try j.key("hooks");
+                    try j.w.writeAll("null");
+                },
+                .summary => |summary| {
+                    try j.key("hooks");
+                    try j.obj(.{
+                        .enabled = summary.enabled,
+                        .count = summary.count,
+                        .trusted = summary.trusted,
+                        .waiting = summary.waiting,
+                        .changed = summary.changed,
+                        .disabled = summary.disabled,
+                        .problems = summary.problems.len,
+                        .trust_refused = summary.trust_refused,
+                    });
+                },
+            }
         }
         try j.endObj();
     }
@@ -7155,9 +7208,6 @@ test "doctor text wraps every header value, and breaks a long word between whole
     while (lines.next()) |line| try std.testing.expect(display_width.visibleWidth(line) <= 50);
 }
 
-// From #5544's deep review (FXC-3890): a mark that a break left alone, such
-// as one between two spaces, took a line of its own, which showed only the
-// indent.
 test "doctor text leaves no blank line for a mark that a break leaves alone" {
     const alloc = std.testing.allocator;
     const a20 = text_utils.repeat("a", 20);
@@ -7615,6 +7665,79 @@ test "usage text and JSON render the same AI Gateway facts" {
     try std.testing.expectEqualStrings("monthly", root.get("budget").?.object.get("period").?.string);
     try std.testing.expect(root.get("codex").? == .null);
     try std.testing.expectEqualStrings("ai_gateway", root.get("source").?.string);
+}
+
+test "usage text and JSON render the Token Pass of an AI Gateway team" {
+    const alloc = std.testing.allocator;
+    var views: [usage.Period.all.len]usage.View = undefined;
+    for (&views, usage.Period.all) |*v, period| {
+        v.* = .{
+            .arena = std.heap.ArenaAllocator.init(alloc),
+            .period = period,
+            .models = &.{},
+            .totals = .{},
+            .today_current = true,
+            .finished_current = true,
+            .fetched_at_ms = 20737 * std.time.ms_per_day + 15 * std.time.ms_per_hour + 30 * std.time.ms_per_min,
+            .budget = null,
+        };
+    }
+    const window: usage.token_pass.Window = .{ .limit = "1", .used = "0.25", .started_at = "2026-10-11T12:40:00.000Z", .resets_at = "2026-10-11T17:40:00.000Z" };
+    var snapshot: usage.Snapshot = .{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .views = views,
+        .status = .{ .failed = .not_available },
+        .label = "",
+        .now_ms = 0,
+        .scope = .member,
+        .token_pass = .{ .at_ms = 0, .usage = .{ .granted = "5", .remaining = "3.75", .resets_at = "2026-11-01T00:00:00.000Z", .window = window } },
+    };
+    defer snapshot.deinit();
+    const contract: UsageSnapshot = .{ .snapshot = &snapshot };
+
+    // A team that cannot read usage reports still sees its Token Pass, first.
+    const text = try contract.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "Usage (month, UTC) from AI Gateway, updated 15:30 UTC\n" ++
+        "Token Pass 5-hour limit: 25% used, resets 17:40 UTC\n" ++
+        "Token Pass credit:       $3.75 left of $5, resets Nov 1, 2026 00:00 UTC\n" ++
+        "Refresh failed: usage reports aren't available for this team.\n"));
+
+    const json = try contract.render(alloc, .json);
+    defer alloc.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const pass = parsed.value.object.get("token_pass").?.object;
+    try std.testing.expectEqualStrings("5", pass.get("granted").?.string);
+    try std.testing.expectEqualStrings("3.75", pass.get("remaining").?.string);
+    const w = pass.get("window").?.object;
+    try std.testing.expectEqual(@as(i64, 25), w.get("used_percent").?.integer);
+    try std.testing.expectEqualStrings("2026-10-11T17:40:00.000Z", w.get("resets_at").?.string);
+
+    // The window shows only while it came and credit is left; unknown values
+    // read as unknown.
+    const cases = [_]struct { pass: ?usage.token_pass.Usage, lines: []const u8 }{
+        .{ .pass = .{ .granted = "20", .remaining = "18", .resets_at = "2026-11-01T00:00:00.000Z" }, .lines = "Token Pass credit:       $18.00 left of $20, resets Nov 1, 2026 00:00 UTC\n" },
+        .{ .pass = .{ .granted = "5", .remaining = "0", .resets_at = "2026-11-01T00:00:00.000Z", .window = window }, .lines = "Token Pass credit:       used up, resets Nov 1, 2026 00:00 UTC\n" },
+        .{ .pass = .{ .window = .{ .limit = "1", .used = "0" } }, .lines = "Token Pass 5-hour limit: 0% used, starts with your next request\nToken Pass credit:       - left, reset time unknown\n" },
+        .{ .pass = .{ .remaining = "1", .window = .{ .limit = "0", .used = "0.5" } }, .lines = "Token Pass 5-hour limit: - used, reset time unknown\nToken Pass credit:       $1.00 left, reset time unknown\n" },
+        .{ .pass = null, .lines = "" },
+    };
+    for (cases) |case| {
+        var each = snapshot;
+        each.status = .ready;
+        each.token_pass = .{ .at_ms = 0, .usage = case.pass };
+        const case_text = try (UsageSnapshot{ .snapshot = &each }).render(alloc, .text);
+        defer alloc.free(case_text);
+        const after_heading = case_text[std.mem.findScalar(u8, case_text, '\n').? + 1 ..];
+        try std.testing.expect(std.mem.startsWith(u8, after_heading, case.lines));
+        try std.testing.expect(std.mem.find(u8, after_heading[case.lines.len..], "Token Pass") == null);
+        const case_json = try (UsageSnapshot{ .snapshot = &each }).render(alloc, .json);
+        defer alloc.free(case_json);
+        const case_parsed = try std.json.parseFromSlice(std.json.Value, alloc, case_json, .{});
+        defer case_parsed.deinit();
+        try std.testing.expectEqual(case.pass == null, case_parsed.value.object.get("token_pass").? == .null);
+    }
 }
 
 test "usage text and JSON render a Grok plan's allowance and credits" {

@@ -1,0 +1,16 @@
+{
+  "ticket": "FXC-5164",
+  "state": "enforced",
+  "checks": [
+    {
+      "name": "the move rule lets no line change, not even a case arm, in a detector that arch-move.py keeps as it is: one with a late NUL byte, one whose rename it refuses, and a file renamed to a detector's path",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-t", "ci/arch-v2", "-p", "test_run.py", "-k", "test_planted_case_arm_in_a_detector_the_move_script_keeps_fails"],
+      "passes": true
+    },
+    {
+      "name": "the runner judges an edited submodule the same under any diff.submodule git setting",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-t", "ci/arch-v2", "-p", "test_run.py", "-k", "test_an_edited_submodule_is_judged_the_same_under_any_diff_submodule_setting"],
+      "passes": true
+    }
+  ]
+}

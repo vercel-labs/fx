@@ -719,7 +719,7 @@ test "boundArguments hides the value of every member whose key names a secret, n
 }
 
 /// One shape for each secret-masking finding that a guess about where a
-/// value ends let through (vercel-labs/fx/132 to /165). With the cut, none
+/// value ends let through. With the cut, none
 /// of their bytes can leave, whatever the language.
 const finding_shapes = [_][]const u8{
     "api_key:\n    \"opaque-132\"\n",
@@ -737,7 +737,6 @@ const finding_shapes = [_][]const u8{
     "client_secret: 'part-one\n  part-two\\''\n  opaque-165\n",
     "{\"o\":\"{\\\"client_secret\\\":\\\"opaque-json-in-json\\\"}\"}\n",
     "opaque-before x-api-key: y\n",
-    // Deep review of #5908: B3 to B6.
     "client_secret = \"\"\"\nopaque-toml-line-1\nopaque-toml-line-2\n\"\"\"\n",
     "client_secret: \"api_key: x\nopaque-inner-leak\n]\n",
     "api_key: \"x\\\nopaque-after-bs\n",
@@ -745,7 +744,6 @@ const finding_shapes = [_][]const u8{
     "api_key: | # keep secret\n  opaque-commented-block\n",
     "\"secrets\":\n{\n  \"a\": \"opaque-wrapped-obj\"\n}\n",
     "api_token: \"ghp_123456789012345678901234567890123456:opaque-prefix-tail\"\n",
-    // Deep review of #6150: B1, B2, and F1.
     "client_secret: 'part1\n  C:\\''\n  opaque-yaml-line3\n",
     "client_secret = 'part1\\\n  part2\\', \\\n  opaque-py-line3\n",
     "client_secret='abc\\', opaque-unspaced-single'\n",
@@ -923,7 +921,7 @@ fn expectCutBeforeShape(alloc: Allocator, comptime shape: []const u8) !void {
 
 test "free text reads a key that mixes literal backslashes with JSON escapes, at each nesting level" {
     const alloc = std.testing.allocator;
-    // Deep review of #6302: B1. JSON reads `{"\\u004a\u0070i_key": 1}` as the
+    // JSON reads `{"\\u004a\u0070i_key": 1}` as the
     // key `\u004api_key`. JSON inside a JSON string doubles each run, and its
     // own writer can spell a byte with an escape of its own, such as `\u0069`.
     const shapes = [_][]const u8{
@@ -937,7 +935,7 @@ test "free text reads a key that mixes literal backslashes with JSON escapes, at
 
 test "free text reads a key whose escape the decode before it writes, as a real JSON or URL decoder does" {
     const alloc = std.testing.allocator;
-    // Deep review of #6470: B1. A JSON decoder writes plain bytes, so a `\`,
+    // A JSON decoder writes plain bytes, so a `\`,
     // `u`, hex digit, or `%` that one decode writes starts an escape in the
     // next one.
     const shapes = [_][]const u8{
@@ -955,7 +953,7 @@ test "free text reads a key whose escape the decode before it writes, as a real 
 
 test "free text reads JSON nested three levels deep inside the output envelope of a shell call" {
     const alloc = std.testing.allocator;
-    // Deep review of #6470: B2. A shell call's result writes the command's
+    // A shell call's result writes the command's
     // output as one more JSON string, which doubles every backslash run.
     const level_3 =
         \\{"o":"{\"p\":\"{\\\"\\\\\\\\u004a\\\\u0070i_\u006bey\\\": \\\"opaque-level-3\\\"}\"}"}
@@ -973,7 +971,7 @@ test "free text reads JSON nested three levels deep inside the output envelope o
 
 test "a key nested two levels deep cuts its whole line, also past a doubled backslash before an n" {
     const alloc = std.testing.allocator;
-    // Deep review of #6470: F2. `C:\\new` is a literal backslash in a JSON
+    // `C:\\new` is a literal backslash in a JSON
     // string, not a line break, so the value before it is on the key's line.
     try expectCutBeforeShape(alloc,
         \\{"val":"opaque-before-winpath","p":"C:\\new","o":"{\"\\\\u004a\\u0070\u0069_key\":\"opaque-after-winpath\"}"}
@@ -1017,7 +1015,7 @@ test "the scan finds a secret-named word whenever the oracle's escape readings d
 
 test "free text reads only ASCII hex digits in an escape" {
     const alloc = std.testing.allocator;
-    // Deep review of #6302: B2. `std.fmt.parseInt` reads `+04a` and `0_4a`
+    // `std.fmt.parseInt` reads `+04a` and `0_4a`
     // as 0x4a; an escape holds four hex digits and nothing else.
     try std.testing.expectEqual(@as(?u16, null), hexValue("+04a"));
     try std.testing.expectEqual(@as(?u16, null), hexValue("0_4a"));
@@ -1029,7 +1027,6 @@ test "free text reads only ASCII hex digits in an escape" {
 
 test "free text reads a key that mixes a URL escape with a JSON escape in either order" {
     const alloc = std.testing.allocator;
-    // Deep review of #6302: F1.
     try expectCutBeforeShape(alloc, "x: \\\\u004a%70i_key: opaque-reverse");
     try expectCutBeforeShape(alloc, "\\u0061pi%5Fkey=opaque-both");
     try expectCutBeforeShape(alloc, "%4a\\u0070i_key=opaque-forward");

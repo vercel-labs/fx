@@ -951,7 +951,7 @@ const LateCancelPulse = struct {
     }
 };
 
-test "FXC-3625: a tool the host cancelled pulses first, and a cancel the pulse learns of ends the step there" {
+test "a tool the host cancelled pulses first, and a cancel the pulse learns of ends the step there" {
     const alloc = std.testing.allocator;
     const cancelled_result: FakeExecPlan = .{ .result = .{
         .status = .failure,
@@ -998,7 +998,7 @@ test "FXC-3625: a tool the host cancelled pulses first, and a cancel the pulse l
     };
 }
 
-test "FXC-3774: a cancel the pulse learns of after a tool that returned normally starts no next call" {
+test "a cancel the pulse learns of after a tool that returned normally starts no next call" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
         toolCall("call_first", "terminal", "{\"action\":\"exec\",\"command\":\"first\"}"),
@@ -1028,7 +1028,7 @@ test "FXC-3774: a cancel the pulse learns of after a tool that returned normally
     try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
 }
 
-test "FXC-3774: a cancel the pulse learns of after a tool's permission keeps the tool from running" {
+test "a cancel the pulse learns of after a tool's permission keeps the tool from running" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}")};
     const completions = [_]FakeCompletion{
@@ -1051,7 +1051,7 @@ test "FXC-3774: a cancel the pulse learns of after a tool's permission keeps the
     try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
 }
 
-test "FXC-3795: a permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
+test "a permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}")};
     const completions = [_]FakeCompletion{
@@ -1076,7 +1076,7 @@ test "FXC-3795: a permission that ends in error.Cancelled while the cancel is on
     try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
 }
 
-test "FXC-3795: a cancel the pulse learns of after a permission answer keeps no grant and records no denial" {
+test "a cancel the pulse learns of after a permission answer keeps no grant and records no denial" {
     const alloc = std.testing.allocator;
     for ([_]types.ToolPermissionDecision{ .always, .deny }) |decision| {
         errdefer std.debug.print("failed case: {s}\n", .{@tagName(decision)});
@@ -1123,7 +1123,7 @@ const AuthorityChangingOnce = struct {
     }
 };
 
-test "FXC-3795: a revalidation that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
+test "a revalidation that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}")};
     const completions = [_]FakeCompletion{
@@ -1150,7 +1150,7 @@ test "FXC-3795: a revalidation that ends in error.Cancelled while the cancel is 
     try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
 }
 
-test "FXC-3795: a cancel the pulse learns of after a revalidation answer keeps no grant and records no denial" {
+test "a cancel the pulse learns of after a revalidation answer keeps no grant and records no denial" {
     const alloc = std.testing.allocator;
     for ([_]types.ToolPermissionDecision{ .always, .deny }) |decision| {
         errdefer std.debug.print("failed case: {s}\n", .{@tagName(decision)});
@@ -1197,7 +1197,7 @@ fn runGroupPrompt(gateway: *FakeGateway, hooks: *FakeAgentRuntimeDeps, fixture: 
     try runFakePrompt(gateway, hooks, fixture.config(), job);
 }
 
-test "FXC-4073: a group permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
+test "a group permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &group_calls },
@@ -1224,7 +1224,7 @@ test "FXC-4073: a group permission that ends in error.Cancelled while the cancel
     try std.testing.expectEqualStrings("web_fetch", hooks.interrupted_tool_name orelse "");
 }
 
-test "FXC-4073: a cancel the pulse learns of after a group permission answer keeps no grant, records no denial, and asks no more" {
+test "a cancel the pulse learns of after a group permission answer keeps no grant, records no denial, and asks no more" {
     const alloc = std.testing.allocator;
     for ([_]types.ToolPermissionDecision{ .always, .deny }) |decision| {
         errdefer std.debug.print("failed case: {s}\n", .{@tagName(decision)});
@@ -1253,7 +1253,7 @@ test "FXC-4073: a cancel the pulse learns of after a group permission answer kee
     }
 }
 
-test "FXC-4073: a cancel the pulse learns of after a group's last answer starts none of its calls" {
+test "a cancel the pulse learns of after a group's last answer starts none of its calls" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &group_calls },
@@ -1292,7 +1292,7 @@ const StartedActivity = struct {
     }
 };
 
-test "FXC-4073: a cancel the pulse learns of after a group ran sends no next request and settles no later call" {
+test "a cancel the pulse learns of after a group ran sends no next request and settles no later call" {
     const alloc = std.testing.allocator;
     // After the group, a call with broken arguments, which the step would
     // reject on its own before its next cancel check.
@@ -1338,7 +1338,7 @@ const FailingAfterCancelPulse = struct {
     }
 };
 
-test "FXC-4370: a group or a call that ends after the turn's cancel pulses no more, so a pulse error then cannot fail the turn" {
+test "a group or a call that ends after the turn's cancel pulses no more, so a pulse error then cannot fail the turn" {
     const alloc = std.testing.allocator;
     const single = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}")};
     for ([_]enum { group, single }{ .group, .single }) |case| {
@@ -1372,7 +1372,7 @@ test "FXC-4370: a group or a call that ends after the turn's cancel pulses no mo
     }
 }
 
-test "FXC-4370: a cancel the pulse learns of after a single call checks and asks nothing for the group after it" {
+test "a cancel the pulse learns of after a single call checks and asks nothing for the group after it" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{.{ .id = "call_first", .name = "terminal", .arguments_json = "{\"action\":\"exec\",\"command\":\"first\"}" }} ++ group_calls;
     // The group's check before it validates each call finds the cancel, or,
@@ -1411,7 +1411,7 @@ test "FXC-4370: a cancel the pulse learns of after a single call checks and asks
     }
 }
 
-test "FXC-4467: a cancel the pulse learns of after a single call settles no blocked call after it" {
+test "a cancel the pulse learns of after a single call settles no blocked call after it" {
     const alloc = std.testing.allocator;
     // After the call, one with broken arguments, which the step would
     // reject on its own before its next cancel check.
@@ -1456,7 +1456,7 @@ const CancelAfterExecutionsPulse = struct {
     }
 };
 
-test "FXC-4467: a cancel the pulse learns of after a step's last call ends the turn as cancelled, not as a repeated failure" {
+test "a cancel the pulse learns of after a step's last call ends the turn as cancelled, not as a repeated failure" {
     const alloc = std.testing.allocator;
     // The same shell call fails in three steps, which ends the turn as
     // failed at the third step's end.
@@ -1489,7 +1489,7 @@ test "FXC-4467: a cancel the pulse learns of after a step's last call ends the t
 const SteerAfterExecutionsPulse = test_support.SteerAfterExecutionsPulse;
 const step_end_steering = [_][]const u8{"STEER_AT_STEP_END"};
 
-test "FXC-4596: steering the pulse learns of after a step's last call joins after the step's notices" {
+test "steering the pulse learns of after a step's last call joins after the step's notices" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_first", "terminal", "{\"action\":\"exec\",\"command\":\"first\"}")};
     const completions = [_]FakeCompletion{
@@ -1516,7 +1516,7 @@ test "FXC-4596: steering the pulse learns of after a step's last call joins afte
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
 
-test "FXC-4596: steering the pulse learns of after a repeated shell failure goes on to the next step, not the failure" {
+test "steering the pulse learns of after a repeated shell failure goes on to the next step, not the failure" {
     const alloc = std.testing.allocator;
     // The same shell call fails in three steps, which ends the turn as
     // failed at the third step's end unless steering joins it there.
@@ -1548,7 +1548,7 @@ test "FXC-4596: steering the pulse learns of after a repeated shell failure goes
     try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
 }
 
-test "FXC-4596: steering the pulse learns of after the last allowed step's calls is not taken into the ending turn" {
+test "steering the pulse learns of after the last allowed step's calls is not taken into the ending turn" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_first", "terminal", "{\"action\":\"exec\",\"command\":\"first\"}")};
     const completions = [_]FakeCompletion{
@@ -1578,7 +1578,7 @@ test "FXC-4596: steering the pulse learns of after the last allowed step's calls
     try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
 }
 
-test "FXC-4596: steering the pulse learns of after a step that ran a provider tool joins after the step's reply" {
+test "steering the pulse learns of after a step that ran a provider tool joins after the step's reply" {
     const alloc = std.testing.allocator;
     // The reply ran a provider tool and stops, so it is a terminal provider
     // completion, which the step's end would deliver as the turn's reply.
@@ -1612,7 +1612,7 @@ test "FXC-4596: steering the pulse learns of after a step that ran a provider to
     try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
 }
 
-test "FXC-4690: steering the pulse learns of after a clean or file-editing step ends the shell failure streak before it" {
+test "steering the pulse learns of after a clean or file-editing step ends the shell failure streak before it" {
     const alloc = std.testing.allocator;
     const failing = [_]ToolCall{toolCall("shell_failing", "shell", "{\"command\":\"false\"}")};
     const clean = [_]ToolCall{toolCall("call_clean", "terminal", "{\"action\":\"exec\",\"command\":\"clean\"}")};
@@ -1662,7 +1662,7 @@ test "FXC-4690: steering the pulse learns of after a clean or file-editing step 
     }
 }
 
-test "FXC-4690: steering the pulse learns of after a valid step ends the malformed arguments streak before it" {
+test "steering the pulse learns of after a valid step ends the malformed arguments streak before it" {
     const alloc = std.testing.allocator;
     const broken = [_]ToolCall{.{ .id = "call_broken", .name = "web_fetch", .arguments_json = "{}", .argument_integrity = .malformed_json }};
     const clean = [_]ToolCall{toolCall("call_clean", "terminal", "{\"action\":\"exec\",\"command\":\"clean\"}")};
@@ -1698,7 +1698,7 @@ test "FXC-4690: steering the pulse learns of after a valid step ends the malform
 
 const invalid_shell_output = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"missing field\"]}}";
 
-test "FXC-4690: steering the pulse learns of after a clean step ends the shell validation streak before it" {
+test "steering the pulse learns of after a clean step ends the shell validation streak before it" {
     const alloc = std.testing.allocator;
     const invalid = [_]ToolCall{toolCall("shell_invalid", "shell", "{\"command\":\"\"}")};
     const clean = [_]ToolCall{toolCall("call_clean", "terminal", "{\"action\":\"exec\",\"command\":\"clean\"}")};
@@ -1733,7 +1733,7 @@ test "FXC-4690: steering the pulse learns of after a clean step ends the shell v
     try std.testing.expectEqualStrings("RECOVERED_DONE", hooks.finish_assistant_text.?);
 }
 
-test "FXC-4690: steering that goes on past a repeated shell validation error keeps the shell failure streak of that step" {
+test "steering that goes on past a repeated shell validation error keeps the shell failure streak of that step" {
     const alloc = std.testing.allocator;
     const failing = toolCall("shell_failing", "shell", "{\"command\":\"false\"}");
     const invalid_and_failing = [_]ToolCall{ toolCall("shell_invalid", "shell", "{\"command\":\"\"}"), failing };
@@ -1771,7 +1771,7 @@ fn invalidShellOutput(comptime problem: []const u8) []const u8 {
     return "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"" ++ problem ++ "\"]}}";
 }
 
-test "FXC-4824: steering that goes on past a repeated shell validation error ends the streaks that step broke" {
+test "steering that goes on past a repeated shell validation error ends the streaks that step broke" {
     const alloc = std.testing.allocator;
     const e1 = invalidShellOutput("E1");
     const e2 = invalidShellOutput("E2");
@@ -1822,7 +1822,7 @@ test "FXC-4824: steering that goes on past a repeated shell validation error end
     }
 }
 
-test "FXC-4824: steering the pulse learns of after a step's last group ran joins after the group, as after a single call" {
+test "steering the pulse learns of after a step's last group ran joins after the group, as after a single call" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &group_calls },
@@ -1851,7 +1851,7 @@ test "FXC-4824: steering the pulse learns of after a step's last group ran joins
     try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
 }
 
-test "FXC-4690: a cancel in or after a parallel group ends each call after the group as cancelled" {
+test "a cancel in or after a parallel group ends each call after the group as cancelled" {
     const alloc = std.testing.allocator;
     const first = toolCall("call_first", "terminal", "{\"action\":\"exec\",\"command\":\"first\"}");
     const trailing = toolCall("call_trailing", "terminal", "{\"action\":\"exec\",\"command\":\"trailing\"}");
@@ -1914,7 +1914,7 @@ const SteerAfterLifecyclePulse = struct {
     }
 };
 
-test "FXC-4596: a cancel the pulse learns of after a single call settles no blocked call in the group after it" {
+test "a cancel the pulse learns of after a single call settles no blocked call in the group after it" {
     const alloc = std.testing.allocator;
     const first = toolCall("call_first", "terminal", "{\"action\":\"exec\",\"command\":\"first\"}");
     const broken_1: ToolCall = .{ .id = "call_broken_1", .name = "web_fetch", .arguments_json = "{}", .argument_integrity = .malformed_json };
@@ -2006,11 +2006,11 @@ fn expectLiveAuthorityReadCancelled(cancelled_at: usize) !void {
     try std.testing.expectEqualStrings("terminal", hooks.interrupted_tool_name orelse "");
 }
 
-test "FXC-4073: a live authority read before the permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
+test "a live authority read before the permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
     try expectLiveAuthorityReadCancelled(1);
 }
 
-test "FXC-4073: a live authority read again after the permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
+test "a live authority read again after the permission that ends in error.Cancelled while the cancel is only in the pulse ends the turn as cancelled" {
     try expectLiveAuthorityReadCancelled(2);
 }
 
@@ -2037,7 +2037,7 @@ const CancelOnSecondLiveRead = struct {
     }
 };
 
-test "FXC-4824: a cancel as a subagent's live check reads a call's tools again ends each call after it as cancelled" {
+test "a cancel as a subagent's live check reads a call's tools again ends each call after it as cancelled" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
         toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"side-effect-1\"}"),
@@ -2091,7 +2091,7 @@ const PhaseAtPulse = struct {
     }
 };
 
-test "FXC-3794: a step whose tool calls came whole works on tools at each pulse before its calls" {
+test "a step whose tool calls came whole works on tools at each pulse before its calls" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
         toolCall("call_first", "terminal", "{\"action\":\"exec\",\"command\":\"first\"}"),
