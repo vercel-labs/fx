@@ -10921,6 +10921,13 @@ const PromptInnerExitScope = struct {
     }
 };
 
+fn overlayBackingAllocator(comptime os_tag: std.Target.Os.Tag) Allocator {
+    return switch (os_tag) {
+        .macos, .linux => std.heap.page_allocator,
+        else => std.heap.c_allocator,
+    };
+}
+
 fn processQueuedPromptInner(
     deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
@@ -11013,9 +11020,9 @@ fn processQueuedPromptInner(
         debug_trace.logf("context", "stale shell handles note queued turn_start=true recovered_messages={d}", .{within_turn_suffix.items.len - 1});
     }
 
-    // Reuse request storage across steps. On macOS, return its pages at turn
-    // end instead of leaving successively larger request buffers in malloc.
-    const overlay_backing = if (builtin.target.os.tag == .macos) std.heap.page_allocator else std.heap.c_allocator;
+    // Reuse request storage across steps. On macOS and Linux, return its pages
+    // to the OS instead of leaving successively larger request buffers in malloc.
+    const overlay_backing = overlayBackingAllocator(builtin.target.os.tag);
     var overlay_arena_state = std.heap.ArenaAllocator.init(overlay_backing);
     inner_scope.overlay_arena = &overlay_arena_state;
 
@@ -12949,6 +12956,7 @@ const StepExitScope = struct {
 /// Resources owned by one parallel tool-batch execution inside `processQueuedPromptLoop`.
 const ParallelBatchScope = struct {
     arena: Allocator,
+    parallel_run_arena: ?std.heap.ArenaAllocator = null,
     executable_calls: std.ArrayList(ToolCall) = .empty,
     executable_calls_live: bool = false,
     executable_classification_complete: std.ArrayList(bool) = .empty,
@@ -12956,7 +12964,14 @@ const ParallelBatchScope = struct {
     parallel_run: ?runtime_parallel_execution.ParallelRunResult = null,
 
     noinline fn release(self: *ParallelBatchScope) void {
-        if (self.parallel_run) |*run| run.deinit(self.arena);
+        if (self.parallel_run) |*run| {
+            const run_alloc = if (self.parallel_run_arena) |*run_arena|
+                run_arena.allocator()
+            else
+                self.arena;
+            run.deinit(run_alloc);
+        }
+        if (self.parallel_run_arena) |a| mem_utils.deinit_arena(a);
         if (self.executable_classification_complete_live) {
             mem_utils.deinitList(self.arena, &self.executable_classification_complete);
         }
@@ -17767,8 +17782,13 @@ fn processQueuedPromptLoop(
                         .{ .ctx = &completion_publisher, .notify = ParallelSubagentCompletionPublisher.notify }
                     else
                         null;
+                    // Keep parallel attempt copies on a batch-scoped arena so
+                    // large results (such as tool images) are released when the
+                    // batch scope exits instead of lingering on the turn arena.
+                    parallel_scope.parallel_run_arena = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+                    const parallel_run_alloc = parallel_scope.parallel_run_arena.?.allocator();
                     if (comptime host_target.is_wasm) {
-                        parallel_run.* = try runtime_parallel_execution.runSequentialCalls(arena, executable_calls.items, .{
+                        parallel_run.* = try runtime_parallel_execution.runSequentialCalls(parallel_run_alloc, executable_calls.items, .{
                             .exec_ctx = &parallel_exec_ctx,
                             .execute = runtime_parallel_execution.parallelHookExecute,
                             .format_ctx = &parallel_exec_ctx,
@@ -17778,7 +17798,7 @@ fn processQueuedPromptLoop(
                             .attempt_observer = attempt_observer,
                         });
                     } else {
-                        parallel_run.* = try runtime_parallel_execution.runParallelCalls(arena, executable_calls.items, .{
+                        parallel_run.* = try runtime_parallel_execution.runParallelCalls(parallel_run_alloc, executable_calls.items, .{
                             .exec_ctx = &parallel_exec_ctx,
                             .execute = runtime_parallel_execution.parallelHookExecute,
                             .format_ctx = &parallel_exec_ctx,
@@ -20811,6 +20831,21 @@ test "PromptInnerExitScope settles workspace capture, gates error trace on error
     }
 }
 
+test "overlayBackingAllocator uses page_allocator on macOS and Linux" {
+    try std.testing.expectEqual(std.heap.page_allocator.vtable, overlayBackingAllocator(.macos).vtable);
+    try std.testing.expectEqual(std.heap.page_allocator.vtable, overlayBackingAllocator(.linux).vtable);
+    try std.testing.expectEqual(std.heap.c_allocator.vtable, overlayBackingAllocator(.wasi).vtable);
+    try std.testing.expectEqual(std.heap.c_allocator.vtable, overlayBackingAllocator(.windows).vtable);
+
+    var arena_state = std.heap.ArenaAllocator.init(overlayBackingAllocator(.linux));
+    defer arena_state.deinit();
+    const first = try arena_state.allocator().alloc(u8, 64 * 1024);
+    @memset(first, 0x5a);
+    _ = arena_state.reset(.retain_capacity);
+    const second = try arena_state.allocator().alloc(u8, 128 * 1024);
+    @memset(second, 0xa5);
+}
+
 test "ParallelBatchScope and ToolCallScope release resources in reverse order and survive OOM sweeps" {
     const CommitLog = struct {
         cancel_calls: usize = 0,
@@ -20868,6 +20903,8 @@ test "ParallelBatchScope and ToolCallScope release resources in reverse order an
         fn run(alloc: Allocator) !void {
             var pscope: ParallelBatchScope = .{ .arena = alloc };
             defer pscope.release();
+            pscope.parallel_run_arena = std.heap.ArenaAllocator.init(alloc);
+            _ = try pscope.parallel_run_arena.?.allocator().dupe(u8, "parallel-attempt");
             pscope.executable_calls_live = true;
             try pscope.executable_calls.append(alloc, .{
                 .id = "c1",
