@@ -231,7 +231,8 @@ LPT_COMPARED="$LPT-design-b-window $LPT-design-b-chat-renew-chat"
 # A refused renewal on "L" needs four events, so it has its own config.
 LPT_REFUSAL="$LPT-design-b-legacy-refusal"
 # The witnesses of the account check of chats on the old record. Its design
-# config, design-b-legacy-account, runs in main-2: main-3 is the longest part.
+# config, design-b-legacy-account, runs in main-1: main-3 is a long part, and
+# main-2's design-a-legacy alone takes about half of a part's time limit.
 LPT_ACCOUNT_WITNESSES="$LPT-witness-b-account-pause $LPT-witness-b-kept-team
 $LPT-witness-b-kept-turn-token $LPT-witness-b-turn-stop"
 # The planted bugs of the login store itself, which one login key per fx
@@ -250,8 +251,9 @@ if [ "${1:-}" = "--ci" ]; then
     pr) configs="$LPT-design-b-legacy $LPT-design-b-legacy-account $LPT-design-b-limit $LPT-current-stuck $LPT-current-lost
 $LPT-current-move $LPT-current-lines $LPT_STORE_MUTANTS" ;;
     main-1) configs="$LPT-design-b-legacy $LPT-current-stuck $LPT-current-lost $LPT-current-move
-$LPT-current-lines $LPT-current-hold $LPT-simulate-ideal $LPT-simulate-nonideal $LPT-design-a-limit" ;;
-    main-2) configs="$LPT-design-a-legacy $LPT-design-b-limit $LPT-design-b-legacy-account" ;;
+$LPT-current-lines $LPT-current-hold $LPT-simulate-ideal $LPT-simulate-nonideal $LPT-design-a-limit
+$LPT-design-b-legacy-account" ;;
+    main-2) configs="$LPT-design-a-legacy $LPT-design-b-limit" ;;
     main-3) configs="$LPT-design-a $LPT-design-b-chat $LPT_COMPARED $LPT_REFUSAL $LPT_ACCOUNT_WITNESSES $LPT_MUTANTS" ;;
     *)
         echo "usage: ./check.sh --ci pr|main-1|main-2|main-3" >&2
