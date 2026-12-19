@@ -1629,13 +1629,15 @@ jobs:
   # LoginPerTeam config, in three parts side by side (main-1, main-2, main-3).
   # A pull request runs it only when scripts/detect-ci-need.sh finds a change
   # to its code; otherwise its steps skip and the job passes. The other auth
-  # configs stay local.
+  # configs stay local. The same main part took from 17 to 32 minutes on
+  # different runners, and main-1 took 40.6 on a slow one, so the limit
+  # leaves room above the slowest run seen.
   tla-login-per-team:
     name: TLA+ login per team model (${{ matrix.part }})
     if: ${{ !inputs.dev_gate }}
     needs: ci-need
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
