@@ -19,14 +19,11 @@ const io_mod = @import("../shared/io.zig");
 const process_tree = @import("process_tree.zig");
 const types = @import("../shared/types.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
-const agent_frame = if (exit_notify_supported) @import("../shared/agent_frame.zig") else struct {};
+const agent_frame = if (Runtime.exit_notify_supported) @import("../shared/agent_frame.zig") else struct {};
 const quiet_notice = @import("quiet_notice.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const yield_test_controls = @import("yield_test_controls.zig");
-
-/// Native CLI and TUI builds deliver opt-in exit notifications; WASM and libfx omit them.
-pub const exit_notify_supported = !host_target.is_wasm and !build_options.libfx;
 
 const ExitNotifyState = enum { off, armed, suppressed, delivered };
 const exit_message_unread = "Command finished. Call shell with action=interact and this session_id to read unread output.";
@@ -548,9 +545,9 @@ const Entry = struct {
     /// Sent by the worker when the command has ended. Set once, at `init`.
     end_notice: ?EndNotice = null,
     /// Guarded by `mutex`. Transitions are monotonic once `suppressed` or `delivered`.
-    exit_notify: ExitNotifyState = .off,
+    exit_notify: if (Runtime.exit_notify_supported) ExitNotifyState else void = if (Runtime.exit_notify_supported) .off else {},
     /// Whether the active `delivery.reservation` observed a terminal state. Guarded by `mutex`.
-    reserved_terminal: bool = false,
+    reserved_terminal: if (Runtime.exit_notify_supported) bool else void = if (Runtime.exit_notify_supported) false else {},
 
     fn init(runtime: *Runtime, input: StartCapturedInput) !*Entry {
         const entry = try runtime.alloc.create(Entry);
@@ -714,7 +711,7 @@ const Entry = struct {
     fn deinit(self: *Entry) void {
         std.debug.assert(self.active_operations == 0);
         std.debug.assert(self.thread == null);
-        if (comptime exit_notify_supported) std.debug.assert(self.exit_notify != .armed);
+        if (comptime Runtime.exit_notify_supported) std.debug.assert(self.exit_notify != .armed);
         switch (self.backend_state) {
             .captured => |*captured| captured.route.deinit(self.arena.allocator()),
             .tty, .tombstone => {},
@@ -952,7 +949,7 @@ const Entry = struct {
                 .{ self.execution_id, @errorName(err), @tagName(self.state) },
             );
             self.barrier.output_drained = true;
-            const wake_exit = if (comptime exit_notify_supported) self.exit_notify == .armed else false;
+            const wake_exit = if (comptime Runtime.exit_notify_supported) self.exit_notify == .armed else false;
             self.mutex.unlock(zio);
             self.worker_done.set(zio);
             if (self.end_notice) |notice| notice.send();
@@ -975,7 +972,7 @@ const Entry = struct {
         next = contract.transition(next.state, next.barrier, .output_drained);
         self.state = next.state;
         self.barrier = next.barrier;
-        const wake_exit = if (comptime exit_notify_supported) self.exit_notify == .armed else false;
+        const wake_exit = if (comptime Runtime.exit_notify_supported) self.exit_notify == .armed else false;
         self.mutex.unlock(zio);
         self.worker_done.set(zio);
         if (self.end_notice) |notice| notice.send();
@@ -1074,6 +1071,9 @@ const Entry = struct {
 };
 
 pub const Runtime = struct {
+    /// Native CLI and TUI builds deliver opt-in exit notifications; WASM and libfx omit them.
+    pub const exit_notify_supported = !host_target.is_wasm and !build_options.libfx;
+
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
     entries: [max_entries]?*Entry = @splat(null),
@@ -5064,7 +5064,7 @@ test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new 
 }
 
 test "exit notify arm after exit wakes once, instant and stop suppress" {
-    if (comptime !exit_notify_supported or builtin.target.os.tag == .windows) return;
+    if (comptime !Runtime.exit_notify_supported or builtin.target.os.tag == .windows) return;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     const wait_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(state_wait_ms), .clock = .awake } };

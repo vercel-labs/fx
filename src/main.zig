@@ -2135,8 +2135,8 @@ const App = struct {
         agents.setMcpCallWake(shell_runtime.wakeLoop);
         // An MCP config reload that ends off the loop wakes it the same way.
         self.mcp.wakeLoopOnReload(shell_runtime.wakeLoop);
-        self.setShellExitWakes(true);
-        defer self.setShellExitWakes(false);
+        if (comptime shell_exit_notify_supported) self.setShellExitWakes(true);
+        defer if (comptime shell_exit_notify_supported) self.setShellExitWakes(false);
         // An event a worker queues wakes the loop while it sleeps armed
         // (`loopPollTimeoutMs`); none is armed once the loop is gone.
         defer loop_wake.disarm();
@@ -3408,17 +3408,19 @@ const App = struct {
         WorkerAppRuntime.syncState(self, agent, app_callbacks.Bindings(App).worker_tool_lifecycle_presenter(agent));
     }
 
+    const shell_exit_notify_supported = @FieldType(agents.Agent, "managed_executions").exit_notify_supported;
+
     fn wakeShellExitLoop(_: ?*anyopaque) void {
         shell_runtime.wakeLoop();
     }
 
     pub fn installShellExitWake(_: *App, agent: *agents.Agent) void {
-        if (comptime build_options.libfx) return;
+        if (comptime !shell_exit_notify_supported) return;
         agent.managed_executions.setExitWake(.{ .wake = wakeShellExitLoop });
     }
 
     fn setShellExitWakes(self: *App, enabled: bool) void {
-        if (comptime build_options.libfx) return;
+        if (comptime !shell_exit_notify_supported) return;
         self.main_agent.managed_executions.setExitWake(if (enabled) .{ .wake = wakeShellExitLoop } else null);
         for (self.child_agents.items) |child| {
             if (child.agent.role == .instance) {
@@ -3428,7 +3430,7 @@ const App = struct {
     }
 
     fn drainShellExitNotifications(self: *App) void {
-        if (comptime build_options.libfx) return;
+        if (comptime !shell_exit_notify_supported) return;
         if (AgentsAppRuntime.firstOpen(self)) self.drainAgentShellExitNotifications(&self.main_agent);
         for (self.child_agents.items) |child| {
             if (child.agent.role == .instance) self.drainAgentShellExitNotifications(&child.agent);
@@ -4949,7 +4951,7 @@ const App = struct {
         // handled first.
         AgentsAppRuntime.takePosts(self);
         if (monitor_mod.supported and self.monitor_enabled) MonitorAppRuntime.tick(self);
-        self.drainShellExitNotifications();
+        if (comptime shell_exit_notify_supported) self.drainShellExitNotifications();
         const drain = loop_trace.span(.drain);
         try self.tickAgentsInOnePass(app_worker_runtime.interactive_drain_budget_ns);
         drain.end();

@@ -2817,7 +2817,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn installShellExitWake(app: *App, agent: *AppAgent) void {
-            if (comptime !@hasDecl(App, "installShellExitWake")) return;
+            if (comptime !agents.hasAgentField(App, "managed_executions") or !@hasDecl(App, "installShellExitWake")) return;
+            if (comptime !@TypeOf(agent.managed_executions).exit_notify_supported) return;
             app.installShellExitWake(agent);
         }
 

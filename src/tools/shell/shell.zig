@@ -79,10 +79,18 @@ pub const Input = struct {
     notify_on_exit: bool = false,
 };
 
+const has_exit_notify = managed_execution.Runtime.exit_notify_supported;
+
 const public_field_names = blk: {
     const field_names = @typeInfo(Input).@"struct".field_names;
-    var names: [field_names.len][]const u8 = undefined;
-    for (field_names, 0..) |field_name, index| names[index] = field_name;
+    const count = if (has_exit_notify) field_names.len else field_names.len - 1;
+    var names: [count][]const u8 = undefined;
+    var out: usize = 0;
+    for (field_names) |field_name| {
+        if (!has_exit_notify and std.mem.eql(u8, field_name, "notify_on_exit")) continue;
+        names[out] = field_name;
+        out += 1;
+    }
     break :blk names;
 };
 
@@ -92,7 +100,8 @@ const ActionFieldContract = struct {
     conflicts: []const tool_result_errors.TerminalActionFieldConflict = &.{},
 };
 
-const run_fields = [_][]const u8{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload", "notify_on_exit" };
+const run_fields_base = [_][]const u8{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" };
+const run_fields = if (has_exit_notify) run_fields_base ++ [_][]const u8{"notify_on_exit"} else run_fields_base;
 const run_fields_with_runner = run_fields ++ [_][]const u8{runner_key};
 
 fn runFields(runner_field: bool) []const []const u8 {
@@ -113,7 +122,10 @@ pub fn actionFieldContractFor(action: Action, runner_field: bool) ActionFieldCon
             .conflicts = &.{.{ "profile", "shell" }},
         },
         .interact => .{
-            .allowed = &.{ "action", "session_id", "chars", "yield_time_ms", "notify_on_exit" },
+            .allowed = if (has_exit_notify)
+                &.{ "action", "session_id", "chars", "yield_time_ms", "notify_on_exit" }
+            else
+                &.{ "action", "session_id", "chars", "yield_time_ms" },
             .required = &.{ "action", "session_id" },
         },
         .stop => .{
@@ -642,6 +654,7 @@ fn requestCorrectionFor(
     var canonical: std.json.ObjectMap = .empty;
     const input_info = @typeInfo(Input).@"struct";
     inline for (input_info.field_names, input_info.field_types) |field_name, field_type| {
+        if (comptime !has_exit_notify and std.mem.eql(u8, field_name, "notify_on_exit")) continue;
         if (object.get(field_name)) |original| {
             var value = original;
             const T = if (@typeInfo(field_type) == .optional) @typeInfo(field_type).optional.child else field_type;
@@ -737,7 +750,7 @@ fn correction_json(
 const exit_notify_tty_error = "notify_on_exit is supported only for captured commands (tty=false).";
 
 fn exitNotifyTtyFailure(ctx: tool_dispatch.DispatchContext) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    if (comptime !managed_execution.exit_notify_supported) return unavailable(ctx);
+    if (comptime !managed_execution.Runtime.exit_notify_supported) return unavailable(ctx);
     return .{ .failure = try ctx.allocator.dupe(u8, exit_notify_tty_error) };
 }
 
@@ -747,7 +760,7 @@ fn exitNotifyProblem(
     notify_on_exit: bool,
 ) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     if (!notify_on_exit) return null;
-    if (comptime !managed_execution.exit_notify_supported) return try unavailable(ctx);
+    if (comptime !managed_execution.Runtime.exit_notify_supported) return try unavailable(ctx);
     if (ctx.questions_go_to_parent) {
         return .{ .failure = try ctx.allocator.dupe(u8, "notify_on_exit is not supported inside a subagent; wait with action=interact instead.") };
     }
@@ -758,7 +771,7 @@ fn exitNotifyProblem(
 }
 
 fn armExitNotifyOrTrace(runtime: *managed_execution.Runtime, execution_id: []const u8) void {
-    if (comptime !managed_execution.exit_notify_supported) return;
+    if (comptime !managed_execution.Runtime.exit_notify_supported) return;
     if (!runtime.armExitNotify(execution_id)) {
         debug_trace.logf("shell", "notify_on_exit not armed session_id={s}", .{execution_id});
     }
@@ -772,7 +785,7 @@ fn argument_problem(input: Input) ?[]const u8 {
             if (input.timeout_ms == 0) return "timeout_ms must be at least 1; choose the intended deadline.";
             if (input.profile != null and input.shell != null) return "Choose either profile or shell.";
             if (!input.tty and input.shell != null) return "shell applies only with tty=true; remove shell for an ordinary command, or set tty=true for an interactive terminal.";
-            if (comptime managed_execution.exit_notify_supported) {
+            if (comptime managed_execution.Runtime.exit_notify_supported) {
                 if (input.tty and input.notify_on_exit) return exit_notify_tty_error;
             }
         },
@@ -947,11 +960,15 @@ fn callRun(
     runner: ?sandbox_runner.Request,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.tty) {
-        if (input.notify_on_exit) return exitNotifyTtyFailure(ctx);
+        if (comptime has_exit_notify) {
+            if (input.notify_on_exit) return exitNotifyTtyFailure(ctx);
+        }
         return callTtyRun(ctx, input, runner);
     }
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
-    if (try exitNotifyProblem(ctx, runtime, input.notify_on_exit)) |refusal| return refusal;
+    if (comptime has_exit_notify) {
+        if (try exitNotifyProblem(ctx, runtime, input.notify_on_exit)) |refusal| return refusal;
+    }
     const execution_authority = ctx.execution_authority orelse return unavailable(ctx);
     const authority = switch (execution_authority) {
         .run_command => |value| value,
@@ -1053,7 +1070,7 @@ fn callRun(
         result.deinit(ctx.allocator);
         return err;
     };
-    if (comptime managed_execution.exit_notify_supported) {
+    if (comptime managed_execution.Runtime.exit_notify_supported) {
         if (input.notify_on_exit and prepared.snapshot.state == .running and attached == .success) {
             armExitNotifyOrTrace(runtime, execution_id);
         }
@@ -1839,9 +1856,11 @@ fn callInteract(
     }
     const chars = input.chars orelse "";
     const yield_time_ms = effective_interact_yield_time(chars.len != 0, input.yield_time_ms);
-    if (input.notify_on_exit) {
-        if (runtime.backendFor(session_id) == .tty) return exitNotifyTtyFailure(ctx);
-        if (try exitNotifyProblem(ctx, runtime, true)) |refusal| return refusal;
+    if (comptime has_exit_notify) {
+        if (input.notify_on_exit) {
+            if (runtime.backendFor(session_id) == .tty) return exitNotifyTtyFailure(ctx);
+            if (try exitNotifyProblem(ctx, runtime, true)) |refusal| return refusal;
+        }
     }
     if (runtime.isTombstone(session_id)) {
         if (chars.len != 0) return runtimeFailure(ctx, error.ExecutionTerminal);
@@ -1870,7 +1889,7 @@ fn callInteract(
     ) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
     const result = try finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
-    if (comptime managed_execution.exit_notify_supported) {
+    if (comptime managed_execution.Runtime.exit_notify_supported) {
         if (input.notify_on_exit and prepared.snapshot.state == .running and result == .success) {
             armExitNotifyOrTrace(runtime, session_id);
         }
