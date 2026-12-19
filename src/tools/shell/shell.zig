@@ -1818,7 +1818,7 @@ fn callInteract(
     var prepared = runtime.waitOrYield(
         ctx.allocator,
         session_id,
-        yield_time_ms,
+        @max(yield_time_ms, managed_contract.default_yield_time_ms),
         ctx.cancel_flag,
         ctx.tool_yield_flag,
     ) catch |err| return runtimeFailure(ctx, err);
