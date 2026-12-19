@@ -349,6 +349,7 @@ pub const MessageAuthor = types.MessageAuthor;
 pub const SteeringMessage = struct {
     text: []u8,
     author: MessageAuthor = .user,
+    sender_name: ?[]const u8 = null,
     input_id: ?u64 = null,
 };
 
@@ -367,9 +368,28 @@ fn typedLineDropped(turn_id: u64, text: []const u8) void {
 }
 
 pub fn freeSteeringMessages(alloc: std.mem.Allocator, messages: []SteeringMessage) void {
-    for (messages) |message| alloc.free(message.text);
+    for (messages) |message| {
+        alloc.free(message.text);
+        if (message.sender_name) |name| alloc.free(name);
+    }
     alloc.free(messages);
 }
+
+pub const ParentSteering = struct {
+    text: []u8,
+    sender_name: ?[]const u8 = null,
+
+    fn dupe(self: ParentSteering, alloc: std.mem.Allocator) !ParentSteering {
+        const text = try alloc.dupe(u8, self.text);
+        errdefer alloc.free(text);
+        return .{ .text = text, .sender_name = if (self.sender_name) |name| try alloc.dupe(u8, name) else null };
+    }
+
+    fn deinit(self: ParentSteering, alloc: std.mem.Allocator) void {
+        alloc.free(self.text);
+        if (self.sender_name) |name| alloc.free(name);
+    }
+};
 
 pub const SteeringBoundaryResult = union(enum) {
     none,
@@ -454,6 +474,8 @@ pub const QueuedPrompt = struct {
     /// (`auto_classifier_context.forTurn`). It has no default: each place
     /// that queues a prompt names who wrote it.
     author: MessageAuthor,
+    /// Owned display metadata, separate from `author`.
+    sender_name: ?[]const u8 = null,
     /// Another agent's report or message, which `agent_frame.queue_cap`
     /// counts (messages only).
     mail: agent_frame.MailKind = .none,
@@ -505,6 +527,18 @@ pub const QueuedPrompt = struct {
     /// The first turn after a resume whose history names shell handles this
     /// process does not own. The turn starts with a note saying so (D93).
     stale_shell_handles: bool = false,
+
+    /// Borrows the opening turn from this prompt for presentation or saving.
+    pub fn userTurn(self: *const QueuedPrompt) types.UserTurn {
+        return .{
+            .text = self.prompt,
+            .images = self.images,
+            .work_id = self.work_id,
+            .author = self.author,
+            .sender_name = if (self.author == .parent) self.sender_name else null,
+            .input_id = self.input_id,
+        };
+    }
 };
 
 pub const ContextCompactionTask = struct {
@@ -910,6 +944,7 @@ pub const WorkerEvent = union(enum) {
     /// that opened it, so no card is written.
     begin_continued_prompt: RestartedPrompt,
     append_user_feedback: []u8,
+    append_parent_steering: ParentSteering,
     /// A subagent's report or message a boundary took into the running
     /// turn. The screen shows it as the subagent's card, never as the user's.
     append_agent_message: []u8,
@@ -2942,11 +2977,11 @@ pub const WorkerRuntime = struct {
     /// Every newly submitted user/parent prompt stays visible from admission
     /// until its turn paints it: as steering while it can join the running
     /// turn, or queued once it must wait for a turn of its own. Subagent
-    /// reports/messages (`author == .child`), already-presented turns, and
+    /// messages from agents, already-presented turns, and
     /// turns that resume a stopped one (`resumed`) are omitted so internal notes
     /// and resumed turns are never shown as fresh user input or painted twice.
     fn previewsAsSteering(prompt: QueuedPrompt) bool {
-        if (prompt.author == .child) return false;
+        if (prompt.author != .user) return false;
         if (prompt.user_prompt_already_presented or prompt.resumed.checkpoint != null) return false;
         if (prompt.resumed.request != null or prompt.resumed.stop != null) return false;
         return true;
@@ -3288,7 +3323,10 @@ pub const WorkerRuntime = struct {
         const messages = try result_alloc.alloc(SteeringMessage, steering_count);
         var copied: usize = 0;
         errdefer {
-            for (messages[0..copied]) |message| result_alloc.free(message.text);
+            for (messages[0..copied]) |message| {
+                result_alloc.free(message.text);
+                if (message.sender_name) |name| result_alloc.free(name);
+            }
             result_alloc.free(messages);
         }
         const events = try alloc.alloc(WorkerEvent, steering_count);
@@ -3299,14 +3337,23 @@ pub const WorkerRuntime = struct {
         }
         for (self.queued_prompts.items) |prompt| {
             if (prompt.delivery.activeTurnId() != turn_id) continue;
-            messages[copied] = .{ .text = try result_alloc.dupe(u8, prompt.prompt), .author = prompt.author, .input_id = prompt.input_id };
-            copied += 1;
-            // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read.
-            const text = try alloc.dupe(u8, prompt.prompt);
-            events[event_count] = if (prompt.author == .child)
-                .{ .append_agent_message = text }
-            else
-                .{ .append_user_feedback = text };
+            {
+                const text = try result_alloc.dupe(u8, prompt.prompt);
+                errdefer result_alloc.free(text);
+                const sender_name = if (prompt.author == .parent) prompt.sender_name else null;
+                messages[copied] = .{
+                    .text = text,
+                    .author = prompt.author,
+                    .sender_name = if (sender_name) |name| try result_alloc.dupe(u8, name) else null,
+                    .input_id = prompt.input_id,
+                };
+                copied += 1;
+            }
+            events[event_count] = switch (prompt.author) {
+                .user => .{ .append_user_feedback = try alloc.dupe(u8, prompt.prompt) },
+                .child => .{ .append_agent_message = try alloc.dupe(u8, prompt.prompt) },
+                .parent => .{ .append_parent_steering = try (ParentSteering{ .text = prompt.prompt, .sender_name = prompt.sender_name }).dupe(alloc) },
+            };
             event_count += 1;
         }
         try self.worker_events.ensureUnusedCapacity(alloc, event_count);
@@ -4127,7 +4174,7 @@ pub const WorkerRuntime = struct {
                 .begin_presented_prompt = queued.turn_id,
             });
         } else if (queued.resumed.checkpoint == null) {
-            const begin_prompt = try types.dupeUserTurn(alloc, .{ .text = queued.prompt, .images = queued.images, .work_id = queued.work_id, .author = queued.author, .input_id = queued.input_id });
+            const begin_prompt = try types.dupeUserTurn(alloc, queued.userTurn());
             errdefer types.freeUserTurn(alloc, begin_prompt);
             if (queued.skill_bindings.len > 0 or queued.skill_display_spans.len > 0) {
                 const skill_bindings = try dupeSkillBindings(alloc, queued.skill_bindings);
@@ -4525,14 +4572,14 @@ pub const WorkerRuntime = struct {
     fn pendingFeedbackText(event: WorkerEvent) ?[]const u8 {
         return switch (event) {
             .append_user_feedback => |text| text,
-            .begin_prompt => |turn| if (turn.author != .child) turn.text else null,
-            .begin_prompt_with_skill_bindings => |begin| if (begin.prompt.author != .child) begin.prompt.text else null,
+            .begin_prompt => |turn| if (turn.author == .user) turn.text else null,
+            .begin_prompt_with_skill_bindings => |begin| if (begin.prompt.author == .user) begin.prompt.text else null,
             else => null,
         };
     }
 
     /// Returns one coherent, allocator-owned steering presentation snapshot.
-    /// Its messages are the steering `previewsAsSteering` shows.
+    /// Its messages are only the user's steering, never agent mail.
     pub fn snapshotSteeringPresentation(self: *WorkerRuntime, alloc: std.mem.Allocator) !SteeringPresentationSnapshot {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -6453,6 +6500,7 @@ pub fn freeQueuedPrompt(alloc: std.mem.Allocator, prompt: QueuedPrompt) void {
     }
     alloc.free(prompt.prompt);
     if (prompt.work_id) |work_id| alloc.free(work_id);
+    if (prompt.sender_name) |name| alloc.free(name);
     types.freeImageAttachmentSlice(alloc, prompt.images);
     types.freeImageAttachmentSlice(alloc, prompt.authorized_image_catalog);
     alloc.free(prompt.model);
@@ -8477,6 +8525,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .begin_resumed_prompt => |started| .{ .begin_resumed_prompt = started },
         .begin_continued_prompt => |started| .{ .begin_continued_prompt = started },
         .append_user_feedback => |text| .{ .append_user_feedback = try alloc.dupe(u8, text) },
+        .append_parent_steering => |steer| .{ .append_parent_steering = try steer.dupe(alloc) },
         .append_agent_message => |text| .{ .append_agent_message = try alloc.dupe(u8, text) },
         .assistant_presentation => |presentation| .{
             .assistant_presentation = try presentation.clone(alloc),
@@ -8533,6 +8582,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .begin_prompt_with_skill_bindings => |begin| freeBox(alloc, begin, freeBeginPromptWithSkillBindings),
         .begin_presented_prompt, .begin_resumed_prompt, .begin_continued_prompt => {},
         .append_user_feedback, .append_agent_message => |text| alloc.free(text),
+        .append_parent_steering => |steer| steer.deinit(alloc),
         .assistant_presentation => |presentation| {
             var owned = presentation;
             owned.deinit(alloc);
@@ -9529,7 +9579,7 @@ test "a switch takes the steering its session owes, and leaves none for the next
     try std.testing.expectEqual(@as(usize, 0), after_take.unconfirmed.total());
 }
 
-test "a parent's steer that a boundary takes shows as feedback with its raw text" {
+test "a parent's steer that a boundary takes emits typed parent steering with its raw text" {
     const alloc = std.testing.allocator;
     var receipt = SteeringReceipt{};
     var runtime = WorkerRuntime{};
@@ -9537,15 +9587,23 @@ test "a parent's steer that a boundary takes shows as feedback with its raw text
     try std.testing.expect(runtime.beginDirectProcessing(41));
     var prompt = try makePrompt(alloc, "parent steer", "model");
     prompt.author = .parent;
+    prompt.sender_name = try alloc.dupe(u8, "main");
     prompt.steering_receipt = &receipt;
     try std.testing.expect(try runtime.admitActiveSteering(alloc, prompt));
     var output = std.heap.ArenaAllocator.init(alloc);
     defer output.deinit();
     const boundary = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
     try std.testing.expectEqualStrings("parent steer", boundary.continue_turn[0].text);
+    try std.testing.expectEqualStrings("main", boundary.continue_turn[0].sender_name.?);
+    try std.testing.expectEqual(MessageAuthor.parent, boundary.continue_turn[0].author);
     try std.testing.expectEqual(SteeringDelivery.applied, receipt.state.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 1), runtime.worker_events.pending().len);
-    try std.testing.expectEqualStrings("parent steer", runtime.worker_events.pending()[0].append_user_feedback);
+    const presentation = runtime.worker_events.pending()[0].append_parent_steering;
+    try std.testing.expectEqualStrings("parent steer", presentation.text);
+    try std.testing.expectEqualStrings("main", presentation.sender_name.?);
+    var snapshot = try runtime.snapshotSteeringPresentation(alloc);
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.pending_feedback.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
 }
 
@@ -10605,13 +10663,11 @@ test "steer retraction takes back only the user's own steer" {
     try std.testing.expect(try runtime.popQueuedSteerForEdit(alloc) == null);
     try std.testing.expectEqual(@as(usize, 2), runtime.queuedPromptCount());
 
-    // While the tool runs, the preview shows the parent's message and not
-    // the report.
+    // Neither agent's message belongs in the user's steering preview.
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
     defer snapshot.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
-    try std.testing.expectEqualStrings("from main", snapshot.messages[0]);
-    try std.testing.expect(snapshot.waits_for_boundary);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.messages.len);
+    try std.testing.expect(!snapshot.waits_for_boundary);
 }
 
 test "steer retraction requires an active processing turn" {

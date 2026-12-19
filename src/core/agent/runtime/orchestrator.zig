@@ -697,10 +697,13 @@ fn append_steering_guidance(
     guidance: []const worker_runtime.SteeringMessage,
 ) !void {
     for (guidance) |message| {
+        const sender_name = if (message.sender_name) |name| try arena.dupe(u8, name) else null;
         try within_turn_suffix.append(arena, .{
             .role = .user,
             .content = try framedMessage(arena, message.author, message.text),
             .input_id = message.input_id,
+            .steering_author = if (message.author == .parent) .parent else null,
+            .steering_sender_name = sender_name,
         });
         if (message.author == .child) subagent_reports.traceTaken(arena, .{}, message.text);
     }
@@ -6859,7 +6862,7 @@ fn persistTurnSoFar(
     const arena = scratch.allocator();
     const execution = try runtime_execution_memory.buildExecutionMemory(arena, current_turn_messages);
     try appendTurnPiece(deps, finalization, .{
-        .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
+        .user = job.userTurn(),
         .execution = try finalization.persistedExecution(arena, execution),
         .saved_execution = finalization.savedExecution(execution),
     });
@@ -6897,7 +6900,7 @@ fn saveRunningCalls(
     const running = try arena.alloc(types.ToolCall, calls.len);
     for (calls, running) |call, *saved| saved.* = try execution_memory_helpers.dupePersistedToolCall(arena, call);
     try appendTurnPiece(deps, finalization, .{
-        .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
+        .user = job.userTurn(),
         .execution = try finalization.persistedExecution(arena, execution),
         .saved_execution = finalization.savedExecution(execution),
         .running_calls = running,
@@ -7081,7 +7084,7 @@ fn persistRecoveryCheckpointWithAction(
         current_turn_messages,
     );
     const projected = try finalization.persistedExecution(arena, execution);
-    const user: types.UserTurn = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id };
+    const user: types.UserTurn = job.userTurn();
     // Every completed piece reaches the session before the next request.
     if (deps.append_turn_piece != null) {
         try appendTurnPiece(deps, finalization, .{ .user = user, .execution = projected, .saved_execution = finalization.savedExecution(execution), .recovery_record = record });
@@ -7280,7 +7283,7 @@ const CompactionSource = struct {
         const execution = try runtime_execution_memory.buildExecutionMemory(self.arena, self.current_turn_messages);
         try effect.set(deps.ctx, .{
             .turn_id = job.turn_id,
-            .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
+            .user = job.userTurn(),
             .assistant_source = @constCast(self.assistant_source),
             .execution = try self.finalization.persistedExecution(self.arena, execution),
             .cause = .compaction_prepared,
@@ -14179,7 +14182,7 @@ fn processQueuedPromptLoop(
                     agent.requested_compaction = null;
                     // The pending user is source too, even before the first tool.
                     const active_prefix: types.AssistantHistoryTurn = .{
-                        .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
+                        .user = job.userTurn(),
                         .assistant = @constCast(""),
                         .execution = try runtime_execution_memory.buildExecutionMemory(arena, within_turn_suffix.items[compacted_suffix_len..]),
                     };
@@ -16600,7 +16603,7 @@ fn processQueuedPromptLoop(
             const finish_execution = try runtime_execution_memory.buildExecutionMemory(arena, within_turn_suffix.items);
             const completed_summary = summary_accumulator.finish();
             var turn: HistoryTurn = .{ .assistant = .{
-                .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
+                .user = job.userTurn(),
                 .assistant = @constCast(assistant_text),
                 .execution = try finalization.persistedExecution(arena, finish_execution),
                 .saved_execution = finalization.savedExecution(finish_execution),
@@ -20005,7 +20008,7 @@ fn finishFailedTurnWithNotice(
     );
     const completed_summary = summary_accumulator.finish();
     var turn: HistoryTurn = .{ .assistant = .{
-        .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
+        .user = job.userTurn(),
         .assistant = @constCast(notice),
         .execution = try finalization.persistedExecution(arena, execution_memory),
         .saved_execution = finalization.savedExecution(execution_memory),

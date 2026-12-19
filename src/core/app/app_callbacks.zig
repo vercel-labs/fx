@@ -1117,7 +1117,11 @@ pub fn Bindings(comptime App: type) type {
             if (owned.len == 0) return &.{};
             defer worker_runtime.freeSteeringMessages(std.heap.c_allocator, owned);
             const result = try arena.alloc(worker_runtime.SteeringMessage, owned.len);
-            for (owned, result) |message, *dest| dest.* = .{ .text = try arena.dupe(u8, message.text), .author = message.author, .input_id = message.input_id };
+            for (owned, result) |message, *dest| {
+                const text = try arena.dupe(u8, message.text);
+                const sender_name = if (message.sender_name) |name| try arena.dupe(u8, name) else null;
+                dest.* = .{ .text = text, .author = message.author, .sender_name = sender_name, .input_id = message.input_id };
+            }
             return result;
         }
 

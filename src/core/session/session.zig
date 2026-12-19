@@ -2725,7 +2725,7 @@ pub fn appendExecutionMemoryChatMessages(
                     try messages.append(alloc, .{ .role = .assistant, .content = prefix });
                 }
             }
-            try messages.append(alloc, restoredSteeringChatMessage(steering.text));
+            try messages.append(alloc, restoredSteeringChatMessage(steering.text, steering.author, steering.sender_name));
             steering_index += 1;
         }
         if (step.tool_calls.len == 0 and step.provider_replay == null and step.assistant == null) continue;
@@ -2760,7 +2760,7 @@ pub fn appendExecutionMemoryChatMessages(
                 try messages.append(alloc, .{ .role = .assistant, .content = prefix });
             }
         }
-        try messages.append(alloc, restoredSteeringChatMessage(steering.text));
+        try messages.append(alloc, restoredSteeringChatMessage(steering.text, steering.author, steering.sender_name));
     }
 }
 
@@ -2915,7 +2915,7 @@ fn appendContextNoteChatMessages(
 /// frame. fx's own prompt to a stalled turn is steering the user never typed:
 /// it comes back as the plain user text the turn sent, never as the user's
 /// words. Empty entries only mark a checkpoint boundary. Borrows `text`.
-fn restoredSteeringChatMessage(text: []const u8) core_types.ChatMessage {
+fn restoredSteeringChatMessage(text: []const u8, author: ?core_types.MessageAuthor, sender_name: ?[]const u8) core_types.ChatMessage {
     if (recovery_prompt.fromSaved(text)) |prompt| {
         return .{ .role = .user, .content = prompt, .recovery_prompt = true };
     }
@@ -2923,7 +2923,9 @@ fn restoredSteeringChatMessage(text: []const u8) core_types.ChatMessage {
         .role = .user,
         .content = text,
         .restored_steering = true,
-        .context_origin = if (text.len > 0 and !agent_frame.isFrame(text)) .user_turn else .ordinary,
+        .steering_author = author,
+        .steering_sender_name = sender_name,
+        .context_origin = if (author == .parent or text.len == 0 or agent_frame.isFrame(text)) .ordinary else .user_turn,
     };
 }
 
@@ -2933,7 +2935,7 @@ test "saved steering with a half marker comes back as the user's words, never as
         "no opening line\n</fx_recovery_prompt>",
         "<fx_recovery_prompt>\n</fx_recovery_prompt>x",
     }) |text| {
-        const back = restoredSteeringChatMessage(text);
+        const back = restoredSteeringChatMessage(text, null, null);
         try std.testing.expect(back.restored_steering and !back.recovery_prompt);
         try std.testing.expectEqualStrings(text, back.content.?);
         try std.testing.expect(back.context_origin == .user_turn);
@@ -3023,8 +3025,8 @@ test "a turn-start context note restores before the context message" {
 
 test "a restored subagent frame is never the user's text" {
     const report = agent_frame.report_header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n";
-    try std.testing.expect(restoredSteeringChatMessage(report).context_origin == .ordinary);
-    try std.testing.expect(restoredSteeringChatMessage("focus on rendering").context_origin == .user_turn);
+    try std.testing.expect(restoredSteeringChatMessage(report, null, null).context_origin == .ordinary);
+    try std.testing.expect(restoredSteeringChatMessage("focus on rendering", null, null).context_origin == .user_turn);
 }
 
 fn toolResultMemory(result: core_types.PersistedToolResult) core_types.ToolResultMemory {

@@ -815,6 +815,7 @@ pub fn Runtime(comptime App: type) type {
                 .begin_continued_prompt,
                 .append_user_feedback,
                 .append_agent_message,
+                .append_parent_steering,
                 .notification,
                 .question_requested,
                 .clear_route_recovery_status,
@@ -2007,15 +2008,19 @@ pub fn Runtime(comptime App: type) type {
                         else
                             session_notices.resumed_request_notice);
                     },
-                    .append_user_feedback, .append_agent_message => |text| {
+                    .append_user_feedback, .append_agent_message, .append_parent_steering => {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
                             break :events;
                         }
-                        // A subagent's message draws as its card.
-                        const author: types.MessageAuthor = if (event == .append_agent_message) .child else .user;
-                        try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = author });
+                        const prompt: types.UserTurn = switch (event) {
+                            .append_user_feedback => |text| .{ .text = text },
+                            .append_agent_message => |text| .{ .text = text, .author = .child },
+                            .append_parent_steering => |parent| .{ .text = parent.text, .author = .parent, .sender_name = parent.sender_name },
+                            else => unreachable,
+                        };
+                        try handlers.write_user_prompt(handlers.ctx, prompt);
                         // The model has not read the message yet, so the
                         // row says Working until it thinks or writes
                         // (`tests/tla/activity_row/ActivityRow.tla` ThinkingNeedsReason).
