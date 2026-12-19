@@ -2409,10 +2409,17 @@ pub const Session = struct {
     mutex: std.Io.Mutex = .init,
     /// Encodings of the open turn's pieces already appended, in order.
     streamed: std.ArrayList([]u8) = .empty,
+    /// Keyed 128-bit digests of the events that produced `streamed`, in order,
+    /// so `appendProgressWithRecord` reuses unchanged prefix bytes without
+    /// re-validating or re-encoding them (`commitTurnLocked` still compares full
+    /// bytes once when the turn ends).
+    streamed_digests: std.ArrayList(PieceDigest) = .empty,
+    /// Per-session random seeds for `streamed_digests`.
+    digest_seeds: PieceDigest,
     /// Result files the open turn's stream wrote, by call id; both owned.
     stored_results: collections.StringArrayMap([]u8) = .empty,
     /// Ids of the open turn's calls already saved as running (D28), owned.
-    running: std.ArrayList([]u8) = .empty,
+    running: collections.StringArrayMap(void) = .empty,
     /// Prompt images saved as blobs (D89), digest to blob path, both owned.
     /// The store deletes no blob of a live session, so an entry stays true,
     /// and every copy of a turn the host passes encodes its images alike.
@@ -2759,8 +2766,10 @@ pub const Session = struct {
         errdefer alloc.free(files_path);
         const host = try BlobHost.create(alloc, store, handle);
         errdefer BlobHost.release(host);
+        var digest_seeds: PieceDigest = undefined;
+        io_mod.getIo().random(std.mem.asBytes(&digest_seeds));
         const self = try alloc.create(Session);
-        self.* = .{ .alloc = alloc, .store = store, .handle = handle, .files_path = files_path, .host = host, .fresh = fresh };
+        self.* = .{ .alloc = alloc, .store = store, .handle = handle, .files_path = files_path, .host = host, .fresh = fresh, .digest_seeds = digest_seeds };
         return self;
     }
 
@@ -3007,6 +3016,7 @@ pub const Session = struct {
         BlobHost.release(self.host);
         self.clearStreamed();
         self.streamed.deinit(alloc);
+        self.streamed_digests.deinit(alloc);
         self.stored_results.deinit(alloc);
         self.running.deinit(alloc);
         for (self.prompt_blobs.keys(), self.prompt_blobs.values()) |digest, path| {
@@ -3033,13 +3043,14 @@ pub const Session = struct {
     fn clearStreamed(self: *Session) void {
         for (self.streamed.items) |bytes| self.alloc.free(bytes);
         self.streamed.clearRetainingCapacity();
+        self.streamed_digests.clearRetainingCapacity();
         var stored = self.stored_results.iterator();
         while (stored.next()) |entry| {
             self.alloc.free(entry.key_ptr.*);
             self.alloc.free(entry.value_ptr.*);
         }
         self.stored_results.clearRetainingCapacity();
-        for (self.running.items) |call_id| self.alloc.free(call_id);
+        for (self.running.keys()) |call_id| self.alloc.free(call_id);
         self.running.clearRetainingCapacity();
     }
 
@@ -3460,6 +3471,9 @@ pub const Session = struct {
     /// matches what was streamed, and an item never names another session's
     /// blob (D89, `tests/tla/session_manager/PromptImages.tla` RefHasBlob).
     fn encodeEvent(self: *Session, a: Allocator, event: Event) ![]u8 {
+        if (comptime builtin.is_test) {
+            if (test_encode_event_session == self) _ = test_encode_event_count.fetchAdd(1, .monotonic);
+        }
         const user = switch (event) {
             .user => |value| value,
             .tool_result => |value| return encodePiece(a, .{ .tool_result = try withoutReviewLines(value) }),
@@ -3516,35 +3530,75 @@ pub const Session = struct {
         try self.beginWriteLocked(0);
         const whole = saved_execution orelse execution;
         const view: TurnView = .{ .cut = saved_execution != null, .copy = self.open_cut_copy, .supersedes = self.supersedes };
-        // A result's blob needs the turn on disk first (D44). Both views
-        // get their files now, while the turn is open: a cut view's results
-        // are the whole turn's, so the second pass writes none.
-        if (storesBodies(whole)) try self.openTurnLocked(self.capture_turn);
-        const whole_pieces = try self.progressPieces(a, user, whole);
-        const cut_pieces = if (view.cut) try self.progressPieces(a, user, execution) else whole_pieces;
-        var pieces = if (view.keepsCut()) cut_pieces else whole_pieces;
-        var skip = try self.continuedSkip(pieces.events);
-        var start = try self.streamedPrefix(pieces.encoded, .stream, countResults(pieces.events));
+        const active = if (view.keepsCut()) execution else whole;
+        // A result's blob needs the turn on disk first (D44). A cut view's
+        // results are the whole turn's, so when a supersede switches to the
+        // cut view its files are resolved before `clearStreamed` drops
+        // `stored_results`.
+        if (storesBodies(active)) try self.openTurnLocked(self.capture_turn);
+        const active_events = try self.progressEvents(a, user, active);
+        var cut_events: ?[]Event = null;
+        if (view.cut and !view.keepsCut() and self.turn_open and self.continuedMismatches(active_events)) {
+            cut_events = try self.progressEvents(a, user, execution);
+        }
+        var skip = try self.continuedSkip(active_events);
+        const reuse_streamed = self.turn_open and !self.turn_stale and active_events.len >= self.streamed.items.len;
+        var pieces = try self.encodeProgressEvents(a, active_events, reuse_streamed);
+        const start = blk: {
+            if (self.turn_open and self.turn_stale) {
+                if (view.cut and !view.keepsCut() and cut_events == null) {
+                    cut_events = try self.progressEvents(a, user, execution);
+                }
+                break :blk try self.streamedPrefix(pieces.encoded, .stream, countResults(pieces.events));
+            }
+            const held = if (self.turn_open) self.streamed.items.len else 0;
+            const reparsed: ?usize = if (self.turn_open) reparsedPrefix(self.alloc, self.streamed.items, pieces.encoded) else 0;
+            if (self.turn_open and reparsed == null) {
+                if (view.cut and !view.keepsCut()) {
+                    if (cut_events == null) cut_events = try self.progressEvents(a, user, execution);
+                } else if (reuse_streamed) {
+                    // `supersedeOpenTurn` frees `self.streamed`; copy borrowed prefix slices into `a` first.
+                    for (self.streamed.items, pieces.encoded[0..held]) |held_bytes, *bytes| {
+                        if (bytes.ptr == held_bytes.ptr and bytes.len == held_bytes.len) {
+                            bytes.* = try a.dupe(u8, held_bytes);
+                        }
+                    }
+                }
+            }
+            break :blk try self.finishStreamedPrefix(pieces.encoded.len, held, reparsed, .stream, countResults(pieces.events));
+        };
+        var write_start = start;
         const copies_cut = view.copiesCut(self);
         if (copies_cut) {
             self.traceCutCopy("stream", whole, execution);
-            pieces = cut_pieces;
+            if (!view.keepsCut()) {
+                const events = cut_events orelse events_blk: {
+                    if (storesBodies(execution)) try self.openTurnLocked(self.capture_turn);
+                    break :events_blk try self.progressEvents(a, user, execution);
+                };
+                pieces = try self.encodeProgressEvents(a, events, false);
+            }
             skip = try self.continuedSkip(pieces.events);
-            start = 0;
+            write_start = 0;
         }
         // The record goes out in the same write as the pieces before its
         // send, so a turn's first write already carries it
         // (`tests/tla/recovery/Resume.tla` CrashLoopStops).
         var tail: std.ArrayList(sm.Event) = .empty;
         try self.appendRecoveryItems(a, &tail, record);
-        if (!self.turn_open or start < pieces.encoded.len) {
-            // A skip happens only before the first write, so `start` is 0 then.
+        if (!self.turn_open or write_start < pieces.encoded.len) {
+            // A skip happens only before the first write, so `write_start` is 0 then.
             const written = try withoutSkipped(a, pieces.events, pieces.encoded, skip);
-            try self.writePieces(a, written.events[start..], written.encoded[start..], tail.items, user.author, self.capture_turn);
+            try self.writePieces(a, written.events[write_start..], written.encoded[write_start..], tail.items, user.author, self.capture_turn);
             self.clearContinuedBase();
             // The skipped pieces are streamed too, so a later rebuild still matches the log.
-            try self.streamed.ensureUnusedCapacity(self.alloc, pieces.encoded.len - start);
-            for (pieces.encoded[start..]) |bytes| self.streamed.appendAssumeCapacity(try self.alloc.dupe(u8, bytes));
+            const added = pieces.encoded.len - write_start;
+            try self.streamed.ensureUnusedCapacity(self.alloc, added);
+            try self.streamed_digests.ensureUnusedCapacity(self.alloc, added);
+            for (pieces.encoded[write_start..], pieces.digests[write_start..]) |bytes, digest| {
+                self.streamed.appendAssumeCapacity(try self.alloc.dupe(u8, bytes));
+                self.streamed_digests.appendAssumeCapacity(digest);
+            }
         } else if (tail.items.len > 0) {
             _ = try self.write(tail.items);
         }
@@ -3555,9 +3609,14 @@ pub const Session = struct {
     /// A turn's pieces as the log writes them, and their bytes.
     const EncodedPieces = struct { events: []Event, encoded: [][]u8 };
 
-    /// The turn so far as pieces: `user`, then `execution`'s, each result
+    /// Progress pieces with each piece's digest; when `reuse_streamed` was
+    /// set, matching prefix slices in `encoded` borrow `self.streamed` until
+    /// `supersedeOpenTurn` is guarded or skipped.
+    const EncodedProgress = struct { events: []Event, encoded: [][]u8, digests: []PieceDigest };
+
+    /// The turn so far as events: `user`, then `execution`'s, each result
     /// with the side file the commit would give it (`withResultFiles`).
-    fn progressPieces(self: *Session, a: Allocator, user: types.UserTurn, execution: types.ExecutionMemory) !EncodedPieces {
+    fn progressEvents(self: *Session, a: Allocator, user: types.UserTurn, execution: types.ExecutionMemory) ![]Event {
         var events: std.ArrayList(Event) = .empty;
         try events.append(a, .{ .user = .{ .text = user.text, .images = user.images, .work_id = user.work_id, .input_id = user.input_id } });
         // On a missing handle the list keeps the pieces before it.
@@ -3565,7 +3624,24 @@ pub const Session = struct {
             error.ConversationArtifactRequired => {},
             else => return err,
         };
-        return self.encodePieces(a, events.items);
+        return events.items;
+    }
+
+    fn encodeProgressEvents(self: *Session, a: Allocator, events: []Event, reuse_streamed: bool) !EncodedProgress {
+        const encoded = try a.alloc([]u8, events.len);
+        const digests = try a.alloc(PieceDigest, events.len);
+        const held = if (reuse_streamed) self.streamed.items.len else 0;
+        std.debug.assert(held <= self.streamed_digests.items.len and held <= events.len);
+        for (events, encoded, digests, 0..) |event, *bytes, *digest, index| {
+            const value = self.eventDigest(event);
+            digest.* = value;
+            if (index < held and std.meta.eql(value, self.streamed_digests.items[index])) {
+                bytes.* = self.streamed.items[index];
+            } else {
+                bytes.* = try self.encodeEvent(a, event);
+            }
+        }
+        return .{ .events = events, .encoded = encoded, .digests = digests };
     }
 
     /// A finished turn's pieces, its end last, as a commit writes them.
@@ -4686,11 +4762,15 @@ pub const Session = struct {
         }
         _ = try self.write(batch.items);
         try self.running.ensureUnusedCapacity(self.alloc, ids.items.len);
-        for (ids.items) |call_id| self.running.appendAssumeCapacity(try self.alloc.dupe(u8, call_id));
+        for (ids.items) |call_id| {
+            if (self.running.contains(call_id)) continue;
+            const owned = try self.alloc.dupe(u8, call_id);
+            self.running.putAssumeCapacityNoClobber(owned, {});
+        }
     }
 
     fn isRunning(self: *const Session, call_id: []const u8) bool {
-        return containsId(self.running.items, call_id);
+        return self.running.contains(call_id);
     }
 
     /// A copy of `execution` in which each tool result has what the commit
@@ -4701,13 +4781,28 @@ pub const Session = struct {
     /// turn.
     fn withResultFiles(self: *Session, a: Allocator, execution: types.ExecutionMemory) !types.ExecutionMemory {
         var copy = execution;
-        copy.tool_steps = try a.dupe(types.ToolExecutionStep, execution.tool_steps);
-        for (copy.tool_steps) |*step| {
-            step.tool_results = try a.dupe(types.PersistedToolResult, step.tool_results);
-            for (step.tool_results) |*result| {
+        var steps_copied = false;
+        for (execution.tool_steps, 0..) |step, step_idx| {
+            var results_copied = false;
+            var step_results = step.tool_results;
+            for (step.tool_results, 0..) |orig, res_idx| {
+                if (orig.preview != null and orig.output_handle != null) continue;
+                if (!steps_copied) {
+                    copy.tool_steps = try a.dupe(types.ToolExecutionStep, execution.tool_steps);
+                    steps_copied = true;
+                }
+                if (!results_copied) {
+                    step_results = try a.dupe(types.PersistedToolResult, step.tool_results);
+                    copy.tool_steps[step_idx].tool_results = step_results;
+                    results_copied = true;
+                }
+                const result = &step_results[res_idx];
                 // A result its tool already stored, such as a clipped
                 // read_tool_result page, still gets the commit's preview.
-                if (result.preview == null) result.preview = try result_store.previewText(a, result.output, result_store.summary_preview_bytes);
+                if (result.preview == null) {
+                    const prefix_len = text_utils.utf8PrefixByBytes(result.output, result_store.summary_preview_bytes).len;
+                    result.preview = result.output[0..prefix_len];
+                }
                 if (result.output_handle != null) continue;
                 const handle = self.stored_results.get(result.tool_call_id) orelse blk: {
                     const stored = try result_store.storeLargeResultManaged(self.alloc, try self.capabilityLocked(), result.tool_call_id, result.tool_name, result.output);
@@ -4910,6 +5005,12 @@ pub const Session = struct {
         if (self.continuation) |*continuation| continuation.clearBase(self.alloc);
     }
 
+    fn continuedMismatches(self: *const Session, events: []const Event) bool {
+        const continuation = self.continuation orelse return false;
+        const base = continuation.base.items;
+        return base.len > 0 and !(events.len >= 1 + base.len and samePieces(events[1 .. 1 + base.len], base));
+    }
+
     /// How many of `events`' pieces after the user piece the continuing turn
     /// must not write: the base's pieces, which the log holds in the yielded
     /// turn already. They match one for one, or the turn is written in full
@@ -5036,14 +5137,40 @@ pub const Session = struct {
         const streamed = self.streamed.items;
         const held = if (self.turn_open) streamed.len else 0;
         const reparsed: ?usize = if (self.turn_open) reparsedPrefix(self.alloc, streamed, encoded) else 0;
+        return self.finishStreamedPrefix(encoded.len, held, reparsed, phase, results);
+    }
+
+    fn finishStreamedPrefix(self: *Session, final_len: usize, held: usize, reparsed: ?usize, phase: StreamPhase, results: usize) !usize {
         debug_trace.logf("session", "event=sessions_v2_stream session={s} phase={s} held={d} kept={d} results={d} reparsed={d}", .{
             self.id(), @tagName(phase), held, if (reparsed != null) held else 0, results, reparsed orelse 0,
         });
         if (!self.turn_open) return 0;
-        if (reparsed != null) return streamed.len;
-        debug_trace.logf("session", "event=sessions_v2_stream_mismatch session={s} streamed={d} final={d} dropped=stale_turn", .{ self.id(), streamed.len, encoded.len });
+        if (reparsed != null) return held;
+        debug_trace.logf("session", "event=sessions_v2_stream_mismatch session={s} streamed={d} final={d} dropped=stale_turn", .{ self.id(), held, final_len });
         try self.supersedeOpenTurn("stream_mismatch");
         return 0;
+    }
+
+    fn eventDigest(self: *const Session, event: Event) PieceDigest {
+        var hasher = DualWyhash.init(self.digest_seeds);
+        switch (event) {
+            .user => |user| if (user.images.len > 0) {
+                hashEventValue(&hasher, std.meta.activeTag(event));
+                hashEventValue(&hasher, user.text);
+                hashEventValue(&hasher, @as(u64, user.images.len));
+                for (user.images) |image| {
+                    var resolved = image;
+                    resolved.blob_path = if (image.snapshot_sha256) |digest| self.prompt_blobs.get(digest) else null;
+                    hashEventValue(&hasher, resolved);
+                }
+                hashEventValue(&hasher, user.work_id);
+                hashEventValue(&hasher, user.input_id);
+                return hasher.final();
+            },
+            else => {},
+        }
+        hashEventValue(&hasher, event);
+        return hasher.final();
     }
 
     /// Starts a write for host turn `host_turn`, or for the turn whose writes
@@ -9391,10 +9518,87 @@ fn countResults(events: []const Event) usize {
 /// rebuild changed their bytes, or null when one of them no longer stands.
 /// A rebuild keeps each tool result's stamp, so this is 0 unless some path
 /// lost it (`tests/tla/session/TurnStream.tla` NoReparseOfStamped).
+const PieceDigest = [2]u64;
+
+const DualWyhash = struct {
+    a: std.hash.Wyhash,
+    b: std.hash.Wyhash,
+
+    fn init(seeds: PieceDigest) DualWyhash {
+        return .{ .a = .init(seeds[0]), .b = .init(seeds[1]) };
+    }
+
+    fn update(self: *DualWyhash, bytes: []const u8) void {
+        self.a.update(bytes);
+        self.b.update(bytes);
+    }
+
+    fn final(self: *DualWyhash) PieceDigest {
+        return .{ self.a.final(), self.b.final() };
+    }
+};
+
+fn hashEventValue(hasher: *DualWyhash, value: anytype) void {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool => hasher.update(&.{@intFromBool(value)}),
+        .int => |info| {
+            const v = value;
+            if (comptime info.bits == @sizeOf(T) * 8) {
+                hasher.update(std.mem.asBytes(&v));
+            } else {
+                const byte_size = comptime @divCeil(info.bits, 8);
+                hasher.update(std.mem.asBytes(&v)[0..byte_size]);
+            }
+        },
+        .@"enum" => hashEventValue(hasher, @backingInt(value)),
+        .optional => if (value) |inner| {
+            hasher.update(&.{1});
+            hashEventValue(hasher, inner);
+        } else {
+            hasher.update(&.{0});
+        },
+        .array => |info| {
+            if (info.child == u8) {
+                hasher.update(&value);
+            } else {
+                for (value) |item| hashEventValue(hasher, item);
+            }
+        },
+        .pointer => |info| switch (info.size) {
+            .slice => {
+                hashEventValue(hasher, @as(u64, value.len));
+                if (info.child == u8) {
+                    hasher.update(value);
+                } else {
+                    for (value) |item| hashEventValue(hasher, item);
+                }
+            },
+            .one => hashEventValue(hasher, value.*),
+            else => @compileError("unsupported pointer type in piece digest: " ++ @typeName(T)),
+        },
+        .@"struct" => |info| {
+            inline for (info.field_names) |field_name| {
+                hashEventValue(hasher, @field(value, field_name));
+            }
+        },
+        .@"union" => |info| {
+            if (info.tag_type == null) @compileError("untagged union in piece digest: " ++ @typeName(T));
+            hashEventValue(hasher, std.meta.activeTag(value));
+            switch (value) {
+                inline else => |payload| hashEventValue(hasher, payload),
+            }
+        },
+        else => @compileError("unsupported type in piece digest: " ++ @typeName(T)),
+    }
+}
+
 fn reparsedPrefix(alloc: Allocator, streamed: []const []const u8, encoded: []const []const u8) ?usize {
     if (streamed.len > encoded.len) return null;
     var reparsed: usize = 0;
     for (streamed, encoded[0..streamed.len]) |held, bytes| {
+        if (held.ptr == bytes.ptr and held.len == bytes.len) continue;
         if (std.mem.eql(u8, held, bytes)) continue;
         if (!samePiece(alloc, held, bytes)) return null;
         reparsed += 1;
@@ -20508,7 +20712,7 @@ test "a finished turn keeps no trace of its running calls" {
     try s.appendProgress(user, .{}, .{ .calls = &.{call} });
     try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("answered") } }, types.ConversationLanguage.default());
     // The next turn starts with nothing saved as running.
-    try testing.expectEqual(@as(usize, 0), s.running.items.len);
+    try testing.expectEqual(@as(usize, 0), s.running.count());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     s.close();
@@ -28790,6 +28994,8 @@ test "input records held before turn 1 publish with turn 1" {
 }
 
 var test_read_to_count: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
+var test_encode_event_count: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
+var test_encode_event_session: if (builtin.is_test) ?*const Session else void = if (builtin.is_test) null else {};
 var test_reads_from_line_one: if (builtin.is_test) std.atomic.Value(u64) else void = if (builtin.is_test) .init(0) else {};
 var test_reads_of: if (builtin.is_test) []const u8 else void = if (builtin.is_test) "" else {};
 /// The copy of the counted id that `test_reads_of` points into. A slice of
@@ -29649,4 +29855,112 @@ test "a damaged line before an open input no longer stops its restore" {
     defer pending.deinit(testing.allocator);
     try testing.expectEqualSlices(u64, &.{input}, pending.ids);
     try testing.expectEqualStrings("keep me", pending.texts[0]);
+}
+
+test "appendProgress encodes each unchanged streamed piece once across growing steps and compaction" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+
+    const step_count = 40;
+    const steps = try stepsUpTo(a, step_count);
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+
+    test_encode_event_count.store(0, .monotonic);
+    test_encode_event_session = s;
+    defer test_encode_event_session = null;
+
+    var summary = "summary".*;
+    for (1..step_count + 1) |k| {
+        const running_id = try a.print("call_{d}", .{k});
+        const running: Session.Running = .{ .calls = &.{.{ .id = running_id, .name = "read_file", .arguments_json = "{}" }} };
+        if (k == 20) {
+            try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 1 }, true, .{ .turns = 0, .tool_steps = 10 });
+        }
+        if (k < 20) {
+            try s.appendProgress(user, .{ .tool_steps = steps[0..k] }, running);
+            try s.appendProgress(user, .{ .tool_steps = steps[0..k] }, running);
+        } else {
+            try s.appendProgressWithRecord(user, .{ .tool_steps = steps[10..k] }, .{ .tool_steps = steps[0..k] }, running, .keep);
+            try s.appendProgressWithRecord(user, .{ .tool_steps = steps[10..k] }, .{ .tool_steps = steps[0..k] }, running, .keep);
+        }
+    }
+
+    // 1 user piece + 2 pieces (tool_call + tool_result) per step.
+    try testing.expectEqual(@as(usize, 1 + 2 * step_count), test_encode_event_count.load(.monotonic));
+    try testing.expectEqual(@as(usize, step_count), s.running.count());
+}
+
+test "appendProgress digest cache preserves drift supersede, created_at_ms reparse, and cut-copy safety" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    var closed = false;
+    defer if (!closed) s.close();
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const steps = try stepsUpTo(a, 3);
+    try s.appendProgress(user, .{ .tool_steps = steps[0..2] }, .{});
+
+    // Changing only `created_at_ms` misses the digest, falls back to samePiece, and keeps the open turn.
+    const restamped = try a.dupe(types.ToolExecutionStep, steps[0..2]);
+    restamped[1].tool_results = try a.dupe(types.PersistedToolResult, steps[1].tool_results);
+    restamped[1].tool_results[0].created_at_ms = 9999;
+    try s.appendProgress(user, .{ .tool_steps = restamped }, .{});
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, superseded_type));
+
+    // Mutating step 2's arguments while index 0..2 match by digest supersedes cleanly without UAF on borrowed slices.
+    const drifted = try a.dupe(types.ToolExecutionStep, steps[0..3]);
+    drifted[1].tool_calls = try a.dupe(types.ToolCall, &.{.{ .id = steps[1].tool_calls[0].id, .name = "read_file", .arguments_json = "{\"path\":\"changed\"}" }});
+    try s.appendProgress(user, .{ .tool_steps = drifted }, .{});
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+
+    // In-place byte mutation on an already-streamed preview is also caught.
+    const preview_buf = try a.dupe(u8, "abcdef");
+    drifted[0].tool_results = try a.dupe(types.PersistedToolResult, drifted[0].tool_results);
+    drifted[0].tool_results[0].preview = preview_buf;
+    try s.appendProgress(user, .{ .tool_steps = drifted }, .{});
+    try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, id, superseded_type));
+    preview_buf[3] = 'Z';
+    try s.appendProgress(user, .{ .tool_steps = drifted }, .{});
+    try testing.expectEqual(@as(usize, 3), try countItems(t.store.manager, id, superseded_type));
+
+    // After compaction and a cut-copy supersede, a second drift inside the cut copy also supersedes cleanly.
+    var summary = "summary".*;
+    try s.commitCompaction(.{ .summary = &summary, .removed_turn_count = 0, .compaction_count = 1 }, true, .{ .turns = 0, .tool_steps = 1 });
+    drifted[0].tool_calls = try a.dupe(types.ToolCall, &.{.{ .id = drifted[0].tool_calls[0].id, .name = "read_file", .arguments_json = "{\"path\":\"cut\"}" }});
+    const cut_steps = try a.dupe(types.ToolExecutionStep, drifted[1..3]);
+    try s.appendProgressWithRecord(user, .{ .tool_steps = cut_steps }, .{ .tool_steps = drifted }, .{}, .keep);
+    try testing.expect(s.open_cut_copy);
+    try testing.expectEqual(@as(usize, 4), try countItems(t.store.manager, id, superseded_type));
+    cut_steps[1].tool_calls = try a.dupe(types.ToolCall, &.{.{ .id = cut_steps[1].tool_calls[0].id, .name = "read_file", .arguments_json = "{\"path\":\"cut2\"}" }});
+    try s.appendProgressWithRecord(user, .{ .tool_steps = cut_steps }, .{ .tool_steps = drifted }, .{}, .keep);
+    try testing.expect(s.open_cut_copy);
+    try testing.expectEqual(@as(usize, 5), try countItems(t.store.manager, id, superseded_type));
+
+    try s.commitTurn(.{ .assistant = .{ .user = user, .assistant = @constCast("done"), .execution = .{ .tool_steps = cut_steps }, .saved_execution = .{ .tool_steps = drifted } } }, types.ConversationLanguage.default());
+    s.close();
+    closed = true;
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+    const kept = restored.history[1].assistant.execution.tool_steps;
+    try testing.expectEqual(@as(usize, 2), kept.len);
+    try testing.expectEqualStrings("{\"path\":\"changed\"}", kept[0].tool_calls[0].arguments_json);
+    try testing.expectEqualStrings("{\"path\":\"cut2\"}", kept[1].tool_calls[0].arguments_json);
 }
