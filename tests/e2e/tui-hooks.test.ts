@@ -30,7 +30,7 @@ import { createHash } from "node:crypto";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { acceptedLineCounts, onlySessionId, openAcceptedTexts, parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { FAMILIES, lastUserText, startProviderGateway } from "./provider-compaction-gateway";
-import { catalogMenuShown } from "./tui-render-assertions";
+import { catalogMenuShown, resumeHandoffIds } from "./tui-render-assertions";
 
 const TIMEOUT = 60_000;
 const TEST_TIMEOUT = 150_000;
@@ -1729,7 +1729,7 @@ test("a slow exit never writes a temporary message to the terminal", async () =>
       expect(existsSync(started)).toBe(true);
       // Scrollback alone misses a message erased before the resume command.
       expect(session.output()).not.toContain("Stopping fx");
-      expect(count(session.output(), RESUME_LABEL)).toBe(1);
+      expect(count(session.output(), 'Resume "First turn" with:')).toBe(1);
       expect(session.stderr()).toBe("");
     } finally {
       await session.dispose();
@@ -2088,7 +2088,7 @@ test.skipIf(!tmuxAvailable())(
       // The shell prints the resume line, and the exact command it names opens the session with its transcript.
       await expectShellPromptBack(session, "after the second Ctrl+C");
       const printed = await session.captureFullScrollback();
-      const resumeId = printed.match(/Resume this session with:\s*\n\s*fx --resume (\S+)/)?.[1];
+      const [resumeId] = resumeHandoffIds(printed);
       expect(resumeId).toBeDefined();
       await session.sendText("clear");
       await session.waitForPane((pane) => !pane.includes("first answer"), TIMEOUT);
@@ -2110,7 +2110,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-const RESUME_LABEL = "Resume this session with:";
+const RESUME_LABEL = 'Resume "first turn" with:';
 
 type ExitShell = { session: TmuxSession; tracePath: string; stderrPath: string; fxPid: number };
 
@@ -2322,7 +2322,7 @@ test.skipIf(!tmuxAvailable())(
       await expectShellPromptBack(session, "after the third Ctrl+C");
       // The cut ends with the exit's last words, as the exit would have.
       const scrollback = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
-      expect(scrollback).toMatch(/Resume this session with:\s+fx --resume \S+/);
+      expect(scrollback).toMatch(/Resume "first turn" with:\s+fx --resume \S+/);
       await session.sendLiteralText("pr7typed");
       await session.waitForText("pr7typed", 5_000);
       await session.sendKeys("C-u");

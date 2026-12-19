@@ -1,6 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isComposerLine } from "./tmux-helpers";
 
+export function resumeHandoffIds(scrollback: string): string[] {
+  return Array.from(scrollback.matchAll(/^Resume (?:this session|"[^\n]*") with: *\nfx --resume (\S+) *$/gm), (match) => match[1]!);
+}
+
 export type FooterBlock = {
   topDivider: number;
   input: number;

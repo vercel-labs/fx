@@ -582,9 +582,11 @@ test "a replayed turn that fx stopped says so, and only a cancelled one says Can
 /// Owns `session_id`; callers must release it with `deinit`.
 pub const ResumeHandoff = struct {
     session_id: []u8,
+    title: ?[]u8 = null,
 
     pub fn deinit(self: *ResumeHandoff, alloc: Allocator) void {
         alloc.free(self.session_id);
+        if (self.title) |title| alloc.free(title);
         self.* = undefined;
     }
 };
@@ -6279,6 +6281,11 @@ pub fn Runtime(comptime App: type) type {
             return v2.id();
         }
 
+        pub fn exitResumeSessionTitle(agent: *AppAgent) ?[]const u8 {
+            const title = cachedSessionTitle(agent) orelse return null;
+            return if (std.mem.eql(u8, title, session_display_metadata.fallback_title)) null else title;
+        }
+
         pub fn requestResumeHandoff(agent: *AppAgent) void {
             agent.session_persistence.resume_handoff_intent = .requested;
         }
@@ -8673,7 +8680,14 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("session", "resume handoff unavailable session={s} err={s}", .{ v2.id(), @errorName(err) });
                     break :blk null;
                 };
-                break :blk .{ .session_id = session_id };
+                const title = if (exitResumeSessionTitle(agent)) |cached|
+                    app.alloc.dupe(u8, cached) catch |err| title: {
+                        debug_trace.logf("session", "resume handoff title unavailable err={s}", .{@errorName(err)});
+                        break :title null;
+                    }
+                else
+                    null;
+                break :blk .{ .session_id = session_id, .title = title };
             } else null;
             if (comptime @hasDecl(@TypeOf(agent.session), "clearWebFetchArtifacts")) {
                 agent.session.clearWebFetchArtifacts();
