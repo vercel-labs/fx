@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { onlySessionId } from "./saved-sessions";
+import { onlySessionId, sessionDir, storeRoot } from "./saved-sessions";
 import { processAlive } from "./process-alive";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { stdoutFrames } from "./render-lab/tape";
@@ -14,7 +14,7 @@ const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewaySse, startFakeGa
   hasEmptyComposer,
 } = await import("./tmux-helpers");
 
-const { FX_BIN } = await import("../evals/eval-helpers");
+const { FX_BIN, cleanupIsolatedTestHome, createIsolatedTestHome, runFx } = await import("../evals/eval-helpers");
 const TIMEOUT = 30_000;
 // The hint row Ctrl+O shows at the bottom; it also says Ctrl+O is open.
 const HINT = "esc close · pgup/pgdn scroll";
@@ -1055,6 +1055,119 @@ describe("Ctrl+O full detail", () => {
     } finally {
       await session?.kill();
       env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("permission reviews stay in log.jsonl sanitized and never appear in Ctrl+O live or resumed, and --no-save writes none", async () => {
+    const rationaleCanary = "CANARY_REVIEW_RATIONALE_7067";
+    const beforeMarker = "PERM_REVIEW_BEFORE_TEXT";
+    const outputMarker = "PERM_REVIEW_OUTPUT_TEXT";
+    const afterMarker = "PERM_REVIEW_AFTER_TEXT";
+    const command = `sh -c 'printf "${outputMarker}\\n"'`;
+    const reviewClear = () => fakeGatewaySse([
+      { type: "response-metadata", id: "gen_rev_7067", modelId: "openai/gpt-5.6-luna-served" },
+      {
+        type: "tool-call",
+        toolCallId: "perm_decision_7067",
+        toolName: "permission_decision",
+        input: { risk: "low", decision: "clear", rationale: rationaleCanary },
+      },
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        usage: { inputTokens: { total: 777 }, outputTokens: { total: 33 } },
+        providerMetadata: { gateway: { resolvedProvider: "openai-upstream", finalProvider: "openai-upstream" } },
+      },
+    ]);
+    const gateway = startFakeGateway(
+      [
+        shellStep(beforeMarker, "perm_rev_call_1", command, 120, 18, genId(70)),
+        textReply(afterMarker, 210, 9, genId(71)),
+        shellStep(beforeMarker, "perm_rev_call_2", command, 120, 18, genId(72)),
+        textReply(afterMarker, 210, 9, genId(73)),
+      ],
+      { classifierResponses: [reviewClear(), reviewClear()] },
+    );
+    const home = realpathSync(createIsolatedTestHome());
+    const noSaveHome = realpathSync(createIsolatedTestHome());
+    const workspace = join(home, "workspace");
+    mkdirSync(workspace);
+    const baseEnv = (targetHome: string): Record<string, string | undefined> => ({
+      HOME: targetHome,
+      TERM: "xterm-256color",
+      NO_COLOR: "1",
+      AI_GATEWAY_API_KEY: "fake-perm-review-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_PERMISSION_MODE: "auto",
+      FX_SOUND: "0",
+    });
+    const expectHiddenWithSpacing = (rows: string[]) => {
+      const text = rows.join("\n");
+      expectNoClutter(rows);
+      expect(text).not.toContain("(permission review)");
+      expect(text).not.toContain("gpt-5.6-luna");
+      expect(text).not.toContain(rationaleCanary);
+      const before = rowOf(rows, 0, beforeMarker);
+      const tool = rowOf(rows, 0, "Ran ");
+      expect(before, text).toBeGreaterThanOrEqual(0);
+      expect(rows[before + 1], text).toContain(MODEL);
+      expect(rows[before + 2], text).toBe("");
+      expect(tool, text).toBe(before + 3);
+    };
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), workspace, baseEnv(home), 100, 40);
+      await ask(session, "Run the reviewed shell command", afterMarker);
+      expect(gateway.classifierRequests.length).toBe(1);
+
+      const live = await fullDetail(session);
+      expectHiddenWithSpacing(live);
+
+      const id = onlySessionId(home);
+      const rawLog = readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8");
+      const lines = rawLog.trim().split("\n").map((line) => JSON.parse(line));
+      const modelCalls = lines.filter((line) => line.kind === "item" && line.type === "model_call");
+      const reviewCalls = modelCalls.filter((line) => line.data?.purpose === "permission_review");
+      expect(reviewCalls.length).toBe(1);
+      const review = reviewCalls[0].data;
+      expect(review.outcome).toBe("completed");
+      expect(review.provider).toBe("gateway");
+      expect(review.model).toBe("openai/gpt-5.6-luna");
+      for (const field of ["served_by", "served_model", "routed_model", "request_estimate", "failure_detail", "retry_cause", "resent_cause"]) {
+        expect(review[field], field).toBeNull();
+      }
+      for (const line of rawLog.trim().split("\n")) {
+        if (line.includes('"type":"model_call"')) expect(line).not.toContain(rationaleCanary);
+      }
+      const usageSets = lines.filter((line) => line.kind === "set" && line.key === "usage");
+      const lastUsage = usageSets.at(-1)?.value;
+      expect(lastUsage?.input_tokens).toBe(330);
+      expect(lastUsage?.output_tokens).toBe(27);
+
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${id}`, workspace, baseEnv(home), 100, 40);
+      const resumed = await fullDetail(session);
+      expectHiddenWithSpacing(resumed);
+
+      const noSave = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Run without saving"],
+        { cwd: workspace, env: baseEnv(noSaveHome) },
+      );
+      expect(noSave.code, noSave.stderr).toBe(0);
+      expect(gateway.classifierRequests.length).toBe(2);
+      const noSaveJson = JSON.parse(noSave.stdout);
+      expect(noSaveJson.usage).toEqual({ input_tokens: 330, output_tokens: 27 });
+      expect(existsSync(storeRoot(noSaveHome))).toBe(false);
+    } finally {
+      await session?.kill();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+      cleanupIsolatedTestHome(noSaveHome);
     }
   }, 120_000);
 });
