@@ -7897,6 +7897,23 @@ const TurnModelCalls = struct {
     }
 };
 
+/// The turn's usage sink for compaction requests (`text_completion.UsageSink`).
+const TurnCompactionUsage = struct {
+    agent: *runtime_agent.Agent,
+    deps: *const AgentRuntimeDeps,
+    job: *const QueuedPrompt,
+
+    fn sink(self: *TurnCompactionUsage) runtime_text_completion.UsageSink {
+        return .{ .context = self, .record_fn = record };
+    }
+
+    fn record(context: *anyopaque, receipt: *const session_usage.Receipt) void {
+        const self: *TurnCompactionUsage = @ptrCast(@alignCast(context));
+        self.agent.observeUsage(receipt.usage);
+        recordReply(self.deps, self.job, receipt);
+    }
+};
+
 fn streamFailure(result: runtime_gateway_step.StreamResult) ?agent_stream_provider.Failure {
     return switch (result) {
         .completed => null,
@@ -14198,9 +14215,11 @@ fn processQueuedPromptLoop(
                         .trace_ctx = step_ctx,
                     };
                     var turn_model_calls: TurnModelCalls = .{ .deps = deps, .finalization = finalization, .rows = &call_rows };
+                    var turn_compaction_usage: TurnCompactionUsage = .{ .agent = agent, .deps = deps, .job = &job };
                     var summary_model: runtime_text_completion.CompactorCaller = .{
                         .observer = deps.observer,
                         .model_calls = turn_model_calls.sink(&job.provider),
+                        .usage_sink = turn_compaction_usage.sink(),
                         .last_taken_bytes = agent.lastTakenRequestBytes(job.provider.label(), gateway_model),
                         .stream_provider = deps.agent_stream_provider,
                         .cooperative_transport_pulse = deps.cooperative_transport_pulse,
