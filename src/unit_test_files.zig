@@ -3,6 +3,7 @@
 //! filters by name still compiles each file's tests (scripts/unit_test_shards.py).
 
 test {
+    _ = @import("acp/acp_decode_fuzz.zig");
     _ = @import("acp/catalog_update.zig");
     _ = @import("acp/client_instructions.zig");
     _ = @import("acp/command_output_text.zig");

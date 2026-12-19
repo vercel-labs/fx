@@ -7807,6 +7807,95 @@ tmuxTest(
   60_000,
 );
 
+// Main's own sign-in waits for its code when a subagent's card covers it. The
+// card's Sign in starts no second sign-in: the open one serves the subagent's
+// wait, so the card goes back and the same code shows, and the team chosen
+// there continues main's request. The subagent still waits, so its card
+// comes back once the sign-in closes.
+tmuxTest(
+  "a card's Sign in over the sign-in main opened shows that sign-in, starts no second one, and its team choice continues main's request",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-card-sign-in-over-open-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let releaseRefusal!: () => void;
+    const refusalHeld = new Promise<void>((resolve) => {
+      releaseRefusal = resolve;
+    });
+    let triggers = 0;
+    // Main hands a task to a subagent, whose request is refused once the test
+    // lets it. Main's next prompt is refused for its token once, and then
+    // answered.
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+      if (body.includes("ADOPT_SIGN_IN_TRIGGER")) {
+        triggers += 1;
+        if (triggers === 1) return Response.json({ error: { message: "token expired" } }, { status: 401 });
+        return fakeGatewayFinalText("ADOPT_TRIGGER_DONE");
+      }
+      if (!body.includes("ADOPT_MAIN_TASK")) {
+        await refusalHeld;
+        return Response.json({ error: { message: "bad request from test", type: "invalid_request_error" } }, { status: 400 });
+      }
+      if (!body.includes('"main_call_1"')) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "signer", message: "ADOPT_CHILD_TASK" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      return fakeGatewayFinalText("ADOPT_MAIN_DONE");
+    }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+    let approved = false;
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+      rejectRefreshGrant: true,
+      approveDeviceCode: () => approved,
+      teams: [
+        { id: "team_123", slug: "vercel-labs", name: "Vercel Labs" },
+        { id: "team_456", slug: "other-team", name: "Other Team" },
+      ],
+    });
+    const deviceCodesIssued = () => oauth!.requests.filter((request) => request.path === "/oauth/device").length;
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+      AI_GATEWAY_API_KEY: undefined,
+      FX_TRACE_SCOPES: "input,auth,host",
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("ADOPT_MAIN_TASK");
+    await session.waitForText("ADOPT_MAIN_DONE", TIMEOUT);
+
+    // Main's request waits for the sign-in it opened, on its code screen.
+    await session.sendText("ADOPT_SIGN_IN_TRIGGER");
+    await session.waitForText("TEST-CODE", TIMEOUT);
+    expect(deviceCodesIssued()).toBe(1);
+
+    releaseRefusal();
+    const card = await session.waitForPane((pane) => pane.includes(cardOf("signer")) && pane.includes("Sign in"), TIMEOUT);
+    const signIn = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      .find((match) => match?.[2].includes("Sign in"));
+    if (!signIn) throw new Error(`no Sign in option in:\n${card}`);
+    await session.sendKeys(signIn[1]);
+    await session.waitForPane((pane) => !pane.includes(cardOf("signer")) && pane.includes("TEST-CODE"), TIMEOUT);
+    expect(deviceCodesIssued()).toBe(1);
+
+    approved = true;
+    await session.waitForText("Vercel team · Search:", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("ADOPT_TRIGGER_DONE", TIMEOUT);
+    await session.waitForPane((pane) => pane.includes(cardOf("signer")) && !pane.includes("Vercel team · Search:"), TIMEOUT);
+    expect(deviceCodesIssued()).toBe(1);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 tmuxTest(
   "a Codex sign-in that opens over a card's Change model gives the draft back, and the next key is kept",
   async () => {

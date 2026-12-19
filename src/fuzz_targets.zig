@@ -5,6 +5,7 @@
 //! file imported here and an entry in the registry.
 
 test {
+    _ = @import("acp/acp_decode_fuzz.zig");
     _ = @import("acp/command_output_text.zig");
     _ = @import("acp/history_pages.zig");
     _ = @import("acp/jsonrpc.zig");

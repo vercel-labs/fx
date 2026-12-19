@@ -56,6 +56,7 @@ pub const models_path = "/coding-agent/v1/models";
 const credits_path = usage.token_pass.credits_path;
 pub const retry_count: usize = 3;
 const chat_url_env = "FX_GATEWAY_CHAT_URL";
+const web_search_backend_env = "FX_WEB_SEARCH_BACKEND";
 pub const default_model_catalog_base_url = gateway_endpoint.public_origin;
 const e2e_gateway_models_url_env = "FX_TEST_GATEWAY_MODELS_URL";
 const oauth_request_timeout_ms = oauth_transport.default_request_timeout_ms;
@@ -69,6 +70,7 @@ const default_web_search_backend_order = [_]web_search_contract.SearchBackendId{
     exa_search_backend_id,
     parallel_search_backend_id,
 };
+const disabled_web_search_backends = [_]web_search_contract.SearchBackendId{};
 const exa_search_backend = [_]web_search_contract.SearchBackendId{exa_search_backend_id};
 const perplexity_search_backend = [_]web_search_contract.SearchBackendId{perplexity_search_backend_id};
 const parallel_search_backend = [_]web_search_contract.SearchBackendId{parallel_search_backend_id};
@@ -1575,23 +1577,38 @@ test "API key validator preserves Gateway status mapping" {
 }
 
 fn preferredWebSearchBackendsOverride(raw: ?[]const u8) !?[]const web_search_contract.SearchBackendId {
-    const value = raw orelse return null;
-    if (value.len == 0) return null;
+    const value = io_mod.overrideText(raw orelse return null) orelse return null;
+    if (std.mem.eql(u8, value, "none")) return &disabled_web_search_backends;
     if (std.mem.eql(u8, value, "ai_gateway_exa_search")) return &exa_search_backend;
     if (std.mem.eql(u8, value, "ai_gateway_perplexity_search")) return &perplexity_search_backend;
     if (std.mem.eql(u8, value, "ai_gateway_parallel_search")) return &parallel_search_backend;
     return error.InvalidWebSearchBackend;
 }
 
-pub fn selectedWebSearchBackend() !web_search_contract.SearchBackendId {
-    if (try preferredWebSearchBackendsOverride(io_mod.getenv("FX_WEB_SEARCH_BACKEND"))) |backends| {
+fn selectedWebSearchBackendFrom(raw: ?[]const u8) !web_search_contract.SearchBackendId {
+    if (try preferredWebSearchBackendsOverride(raw)) |backends| {
+        if (backends.len == 0) return error.WebSearchDisabled;
         return backends[0];
     }
     return default_web_search_backend_order[0];
 }
 
+fn webSearchDisabledFrom(raw: ?[]const u8) bool {
+    // Unknown values still surface as InvalidWebSearchBackend when a request selects a backend.
+    const backends = (preferredWebSearchBackendsOverride(raw) catch return false) orelse return false;
+    return backends.len == 0;
+}
+
+pub fn webSearchDisabled() bool {
+    return webSearchDisabledFrom(io_mod.envOverrideText(web_search_backend_env));
+}
+
+pub fn selectedWebSearchBackend() !web_search_contract.SearchBackendId {
+    return selectedWebSearchBackendFrom(io_mod.envOverrideText(web_search_backend_env));
+}
+
 fn resolvePreferredWebSearchBackends(_: ?*anyopaque) !?[]const web_search_contract.SearchBackendId {
-    return preferredWebSearchBackendsOverride(io_mod.getenv("FX_WEB_SEARCH_BACKEND"));
+    return preferredWebSearchBackendsOverride(io_mod.envOverrideText(web_search_backend_env));
 }
 
 fn executeWebSearchProvider(
@@ -3211,6 +3228,16 @@ test "built-in gateway web search override selects one backend and rejects unkno
     try std.testing.expectEqualStrings("ai_gateway_exa_search", (try preferredWebSearchBackendsOverride("ai_gateway_exa_search")).?[0].value);
     try std.testing.expect(perplexity_search_backend_id.eql((try preferredWebSearchBackendsOverride("ai_gateway_perplexity_search")).?[0]));
     try std.testing.expect(parallel_search_backend_id.eql((try preferredWebSearchBackendsOverride("ai_gateway_parallel_search")).?[0]));
+    try std.testing.expect((try preferredWebSearchBackendsOverride("   ")) == null);
+    try std.testing.expectEqual(@as(usize, 0), (try preferredWebSearchBackendsOverride("none")).?.len);
+    try std.testing.expectEqual(@as(usize, 0), (try preferredWebSearchBackendsOverride(" none ")).?.len);
+    try std.testing.expectError(error.WebSearchDisabled, selectedWebSearchBackendFrom("none"));
+    try std.testing.expect(webSearchDisabledFrom("none"));
+    try std.testing.expect(webSearchDisabledFrom(" none "));
+    try std.testing.expect(!webSearchDisabledFrom(null));
+    try std.testing.expect(!webSearchDisabledFrom("   "));
+    try std.testing.expect(!webSearchDisabledFrom("ai_gateway_exa_search"));
+    try std.testing.expect(!webSearchDisabledFrom("parallel_search"));
     try std.testing.expectError(error.InvalidWebSearchBackend, preferredWebSearchBackendsOverride("parallel_search"));
 }
 
