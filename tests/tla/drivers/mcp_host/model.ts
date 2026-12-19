@@ -27,6 +27,10 @@ export interface GateResult {
 
 const catalog = () => JSON.parse(readFileSync(join(tlaDir, "catalog.json"), "utf8")) as Entry[];
 
+// The longest run, SignIn's stress config, checks the same 27.7M states each
+// time but took from 11 to more than 20 minutes on different CI runners.
+const TLC_CONFIG_TIMEOUT_MS = 30 * 60_000;
+
 function verdictOf(run: TlcRun, expect?: { invariant?: string; property?: string }): "PASS" | "CAUGHT" | "FAIL" {
   if (!expect) return run.exit === 0 && run.completed && run.queued === 0 ? "PASS" : "FAIL";
   if (expect.invariant) return run.exit === 12 && run.violated === expect.invariant ? "CAUGHT" : "FAIL";
@@ -63,7 +67,7 @@ export async function runModels(outDir: string, only?: string): Promise<GateResu
     for (const [kind, cfg] of [["smoke", entry.smoke], ["stress", entry.stress]] as const) {
       if (!cfg) continue;
       const cfgText = readFileSync(join(tlaDir, cfg), "utf8");
-      const run = await runTlc({ outDir, label: `${entry.module}-${kind}`, module: entry.module, cfgText, timeoutMs: 1_200_000 });
+      const run = await runTlc({ outDir, label: `${entry.module}-${kind}`, module: entry.module, cfgText, timeoutMs: TLC_CONFIG_TIMEOUT_MS });
       record(kind, run, verdictOf(run), cfgText);
     }
     const mutants = JSON.parse(readFileSync(join(tlaDir, `${entry.module}.mutants.json`), "utf8")) as Mutant[];
