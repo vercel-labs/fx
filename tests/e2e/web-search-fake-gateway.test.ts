@@ -1351,6 +1351,48 @@ describe("web_search Gateway fixture", () => {
   );
 
   test(
+    "FX_WEB_SEARCH_BACKEND=none omits direct provider search in full-access mode",
+    async () => {
+      for (const value of ["none", " none "] as const) {
+        const root = createIsolatedRoot();
+        const gateway = startFakeGateway([outerText("answered without search")]);
+        try {
+          const result = await runFx(
+            ["ask", "--full-access", "--json", "--no-save", "Answer from local knowledge only."],
+            {
+              cwd: root.workspace,
+              env: fakeGatewayEnv(root, gateway, {
+                FX_WEB_SEARCH_BACKEND: value,
+              }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+
+          const json = parseFxJson(result);
+          expect(json.output).toContain("answered without search");
+          expect(json.tool_calls).toHaveLength(0);
+          expect(gateway.requests).toHaveLength(1);
+          const body = gateway.requests[0]!.body;
+          expect(body).not.toContain("gateway.exa_search");
+          expect(body).not.toContain("gateway.perplexity_search");
+          expect(body).not.toContain("gateway.parallel_search");
+          expect(body).not.toContain('"name":"web_search"');
+          const request = parseGatewayRequest(body);
+          expect(serializedToolNames(request)).not.toContain("exa_search");
+          expect(customProviderGuidanceState(request)).toEqual({
+            providerToolIndices: [],
+            guidanceMessageIndices: [],
+          });
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "direct provider may return zero results without a worker retry",
     async () => {
       const root = createIsolatedRoot();
