@@ -1415,6 +1415,11 @@ pub fn Runtime(comptime App: type) type {
             const context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
             // Only a byte that admission let in is the late rest's.
             if (app.input_runtime.late_paste.active()) app.input_runtime.late_paste.noteByte(io_mod.milliTimestamp());
+            if (context.paste_active) {
+                const routed = try routeActivePasteIngressByteWithLimits(app, byte, input_limits, max_prompt_history);
+                std.debug.assert(routed);
+                return;
+            }
             const ingress = app.terminal_input_runtime.decodeTerminalByte(byte, context);
             try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
         }
@@ -6134,6 +6139,7 @@ const RoutingFakeApp = struct {
     usage_reload_count: usize = 0,
     file_completions_depend_on_index: bool = true,
     file_index_refresh_count: usize = 0,
+    file_picker_reconcile_count: usize = 0,
     file_index_loading: bool = false,
     file_index_failed: bool = false,
     submitted_prompt_count: usize = 0,
@@ -6363,6 +6369,10 @@ const RoutingFakeApp = struct {
 
     pub fn refreshFileIndex(self: *RoutingFakeApp) void {
         self.file_index_refresh_count += 1;
+    }
+
+    pub fn reconcileDirectoryCompletion(self: *RoutingFakeApp, _: bool) void {
+        self.file_picker_reconcile_count += 1;
     }
 
     pub fn fileCompletionsDependOnIndex(self: *const RoutingFakeApp, _: []const u8) bool {
@@ -29658,5 +29668,124 @@ test "a legacy mouse report at column or row 251, whose byte wraps to Esc, leave
         try feedRoutingBytes(&app, case.bytes);
         try std.testing.expectEqualStrings(case.draft, app.input_runtime.edit_state.input.items);
         try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
+    }
+}
+
+test "active paste skips per-byte file picker reconciliation and reconciles once when settled" {
+    const alloc = std.testing.allocator;
+    const rt = Runtime(RoutingFakeApp);
+    const limits = paste_framing.default_input_limits;
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    // Begin bracketed paste via the normal decoder path.
+    for ("\x1b[200~") |byte| try rt.handleTerminalByteWithLimits(&app, byte, limits, 100);
+    try std.testing.expect(rt.terminalPasteActive(&app));
+
+    const reconciles_after_start = app.file_picker_reconcile_count;
+    const body = text_utils.repeat("p", 256);
+    const payload = body ++ "\x1b[201~";
+    for (payload) |byte| {
+        try std.testing.expect(try rt.routeActivePasteIngressByteWithLimits(&app, byte, limits, 100));
+    }
+    // Fast path must not reconcile the file picker on every buffered byte.
+    try std.testing.expectEqual(reconciles_after_start, app.file_picker_reconcile_count);
+
+    try rt.settleTerminalPasteDeliveryEpochWithLimits(&app, app.agent(), limits);
+    try std.testing.expect(!rt.terminalPasteActive(&app));
+    try std.testing.expectEqual(reconciles_after_start + 1, app.file_picker_reconcile_count);
+    try std.testing.expectEqualStrings(body, app.input_runtime.edit_state.input.items);
+}
+
+test "deferred session input replay skips per-byte file picker reconciliation during active paste" {
+    const alloc = std.testing.allocator;
+    const rt = Runtime(RoutingFakeApp);
+    const limits = paste_framing.default_input_limits;
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    const body = text_utils.repeat("d", 64);
+    app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
+    for ("\x1b[200~" ++ body ++ "\x1b[201~") |byte| {
+        try rt.handleTerminalByteAcrossSessionTransition(&app, byte, limits, 100);
+    }
+    try app.terminal_input_runtime.markDeferredSessionDeliveryEpoch(alloc);
+    try std.testing.expectEqual(@as(usize, 0), app.file_picker_reconcile_count);
+
+    app.main_agent.session_persistence.pending_live_session_policy = null;
+    try std.testing.expect(try rt.flushDeferredSessionInput(&app, limits, 100));
+    try std.testing.expect(!rt.terminalPasteActive(&app));
+    try std.testing.expectEqualStrings(body, app.input_runtime.edit_state.input.items);
+    // 6 start-marker bytes plus 1 settlement reconcile (none for the 70 active-paste bytes).
+    try std.testing.expectEqual(@as(usize, 7), app.file_picker_reconcile_count);
+}
+
+test "active paste fast path reconciles file picker, model picker, and restored draft after settlement" {
+    const alloc = std.testing.allocator;
+    const rt = Runtime(RoutingFakeApp);
+    const limits = paste_framing.default_input_limits;
+
+    const pasteFastPath = struct {
+        fn run(app: *RoutingFakeApp, bytes: []const u8) !void {
+            for ("\x1b[200~") |byte| try rt.handleTerminalByteWithLimits(app, byte, limits, 100);
+            try std.testing.expect(rt.terminalPasteActive(app));
+            const before = app.file_picker_reconcile_count;
+            for (bytes) |byte| {
+                try std.testing.expect(try rt.routeActivePasteIngressByteWithLimits(app, byte, limits, 100));
+            }
+            for ("\x1b[201~") |byte| {
+                try std.testing.expect(try rt.routeActivePasteIngressByteWithLimits(app, byte, limits, 100));
+            }
+            try std.testing.expectEqual(before, app.file_picker_reconcile_count);
+            try rt.settleTerminalPasteDeliveryEpochWithLimits(app, app.agent(), limits);
+            try std.testing.expect(!rt.terminalPasteActive(app));
+            try std.testing.expectEqual(before + 1, app.file_picker_reconcile_count);
+        }
+    }.run;
+
+    // 1. @query opens file picker on settlement and a trailing space closes it.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+
+        try pasteFastPath(&app, "@src/ma");
+        const fc = &app.input_runtime.picker.draft.file_completion;
+        try std.testing.expect(fc.active);
+        try std.testing.expectEqualStrings("src/ma", fc.raw_query[0..fc.raw_len]);
+
+        try pasteFastPath(&app, "in.zig ");
+        try std.testing.expect(!fc.active);
+    }
+
+    // 2. /model paste keeps file picker closed and activates model picker query.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.model_completion_values = &.{"anthropic/claude-sonnet"};
+
+        try pasteFastPath(&app, "/model claude");
+        try std.testing.expect(!app.input_runtime.picker.draft.file_completion.active);
+        const cmd = app.input_runtime.picker.activeModelCommand(&app.input_runtime.edit_state) orelse
+            return error.TestExpectedModelCommand;
+        try std.testing.expectEqualStrings("claude", app.input_runtime.edit_state.input.items[cmd.args_start..]);
+        try std.testing.expect(input_completion_runtime.CompletionRuntime(RoutingFakeApp).hasModelQuery(&app));
+    }
+
+    // 3. Restored 10 KiB inline draft followed by an @query paste skips per-byte
+    //    reconciliation and reconciles the file picker once on settlement.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const restored_draft = try alloc.alloc(u8, 10 * 1024);
+        defer alloc.free(restored_draft);
+        @memset(restored_draft, 'x');
+        try app.input_runtime.textReplacementState().replace(alloc, restored_draft);
+
+        try pasteFastPath(&app, " @src/main");
+        const fc = &app.input_runtime.picker.draft.file_completion;
+        try std.testing.expect(fc.active);
+        try std.testing.expectEqualStrings("src/main", fc.raw_query[0..fc.raw_len]);
     }
 }

@@ -986,6 +986,6 @@ test "event loop reads up to 4 KiB per terminal read call" {
         .commit_frame = Trace.commit,
     });
     try std.testing.expectEqual(@as(usize, 1), term.reads);
-    try std.testing.expectEqual(input_read_buffer_bytes, term.last_len);
-    try std.testing.expectEqual(input_read_buffer_bytes, trace.handled);
+    try std.testing.expectEqual(@as(usize, 4096), term.last_len);
+    try std.testing.expectEqual(@as(usize, 4096), trace.handled);
 }
