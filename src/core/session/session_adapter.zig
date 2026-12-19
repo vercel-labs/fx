@@ -23032,6 +23032,16 @@ test "a model call record keeps its request estimate through the session log" {
     const older = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"input_tokens\":12}")) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?types.RequestEstimate, null), older.request_estimate);
     try testing.expectEqual(@as(?u64, 12), older.input_tokens);
+    try testing.expectEqual(@as(?bool, null), older.provider_executed_tools);
+
+    for ([_]?bool{ true, false, null }) |ran_provider| {
+        var flagged = record;
+        flagged.provider_executed_tools = ran_provider;
+        var encoded: std.Io.Writer.Allocating = .init(a);
+        try std.json.Stringify.value(flagged, .{}, &encoded.writer);
+        const round_tripped = (try decodeModelCall(a, encoded.written())) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(ran_provider, round_tripped.provider_executed_tools);
+    }
 }
 
 test "replay keeps a model call record a newer fx wrote and leaves out one it can't show" {

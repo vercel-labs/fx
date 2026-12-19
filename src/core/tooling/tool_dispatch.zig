@@ -462,6 +462,7 @@ const IrreversibleFn = *const fn (ToolInput) bool;
 
 pub const ProviderAdvertisementError = std.mem.Allocator.Error || std.Io.Writer.Error || error{
     InvalidWebSearchBackend,
+    WebSearchDisabled,
     ConflictingDomainFilters,
     InvalidGatewayAdvertisement,
 };

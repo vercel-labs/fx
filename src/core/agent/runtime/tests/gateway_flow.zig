@@ -5044,6 +5044,242 @@ test "compaction remeasures its rebuilt continuation after calibrated preflight"
     try std.testing.expectEqual(@as(usize, 4), hooks.successful_effect_count.load(.seq_cst));
 }
 
+test "provider-executed tool calls do not poison calibration or trigger compaction live or on resume" {
+    const alloc = std.testing.allocator;
+    const model = "fixture/provider-tool-calibration";
+    const route = "gateway\x00" ++ model;
+    const provider_calls = [_]ToolCall{.{
+        .id = "provider_search_cal_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"zig\"}",
+        .provider_result = "{\"results\":[{\"title\":\"Zig\",\"url\":\"https://example.com\"}]}",
+        .provenance = .provider_executed,
+    }};
+    const local_calls = [_]ToolCall{toolCall("local_read_cal_1", "read_file", "{\"path\":\"notes.md\"}")};
+    const mixed_calls = [_]ToolCall{
+        .{
+            .id = "provider_search_cal_2",
+            .name = "exa_search",
+            .arguments_json = "{\"query\":\"docs\"}",
+            .provider_result = "{\"results\":[]}",
+            .provenance = .provider_executed,
+        },
+        toolCall("local_read_cal_2", "read_file", "{\"path\":\"notes.md\"}"),
+    };
+    const start_only_calls = [_]ToolCall{.{
+        .id = "provider_search_start_only",
+        .name = "exa_search",
+        .arguments_json = "{}",
+    }};
+    const completions = [_]FakeCompletion{
+        // Turn 1: clean baseline calibration.
+        .{ .content = "baseline reply", .usage = .{ .input_tokens = 120 } },
+        // Turn 2: terminal provider-executed stop with cumulative input tokens.
+        .{
+            .streamed_tool_starts = &provider_calls,
+            .streamed_provider_results = &provider_calls,
+            .content = "search reply",
+            .tool_calls = &provider_calls,
+            .finish_reason = .stop,
+            .usage = .{ .input_tokens = 800_000 },
+        },
+        // Turn 3: small follow-up must not compact, and updates calibration.
+        .{ .content = "follow-up reply", .usage = .{ .input_tokens = 180 } },
+        // Turn 4: mixed provider_executed + local tool_calls with cumulative input tokens, then clean stop.
+        .{
+            .streamed_tool_starts = &mixed_calls,
+            .streamed_provider_results = mixed_calls[0..1],
+            .tool_calls = &mixed_calls,
+            .finish_reason = .tool_calls,
+            .usage = .{ .input_tokens = 900_000 },
+        },
+        .{ .content = "after mixed reply", .usage = .{ .input_tokens = 240 } },
+        // Turn 5: local-only tool_calls DOES update calibration.
+        .{ .tool_calls = &local_calls, .finish_reason = .tool_calls, .usage = .{ .input_tokens = 260 } },
+        .{ .content = "after local reply", .usage = .{ .input_tokens = 290 } },
+        // Turn 6: streamed provider tool start without a returned provider_executed call still skips calibration.
+        .{
+            .streamed_tool_starts = &start_only_calls,
+            .content = "start-only reply",
+            .finish_reason = .stop,
+            .usage = .{ .input_tokens = 850_000 },
+        },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 200_000 } }};
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    hooks.permission_decisions = &.{ .once, .once };
+    hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "notes content" } },
+        .{ .result = .{ .model_output = "notes content" } },
+    };
+    var fixture = PromptFixture{};
+    const config = fixture.config();
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+
+    var job = fixture.job();
+    job.model = @constCast(model);
+
+    // Turn 1: baseline.
+    job.prompt = @constCast("turn one");
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 120), agent.request_token_calibration.?.cost.exact_input_tokens);
+
+    // Turn 2: provider-executed stop preserves 120 live and on resume (including when append_turn_piece is null).
+    job.prompt = @constCast("turn two");
+    job.history = hooks.history_turns.items;
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 120), agent.request_token_calibration.?.cost.exact_input_tokens);
+    {
+        var resumed: runtime_agent.Agent = .{};
+        defer resumed.deinit(alloc);
+        resumed.restoreRequestTokenCalibration(hooks.history_turns.items, route);
+        try std.testing.expectEqual(@as(usize, 120), resumed.request_token_calibration.?.cost.exact_input_tokens);
+    }
+
+    // Turn 3: small follow-up sends directly without compacting and updates calibration to 180.
+    job.prompt = @constCast("turn three");
+    job.history = hooks.history_turns.items;
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyNotContains(&gateway, 2, "compacted_conversation");
+    try expectBodyNotContains(&gateway, 2, "\"toolChoice\":{\"type\":\"none\"}");
+    try std.testing.expectEqual(@as(usize, 180), agent.request_token_calibration.?.cost.exact_input_tokens);
+
+    // Turn 4: mixed provider_executed + local tool_calls does not compact before its second step.
+    job.prompt = @constCast("turn four");
+    job.history = hooks.history_turns.items;
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 5), gateway.request_bodies.items.len);
+    try expectBodyNotContains(&gateway, 4, "compacted_conversation");
+    try std.testing.expectEqual(@as(usize, 240), agent.request_token_calibration.?.cost.exact_input_tokens);
+
+    // Turn 5: local-only tool_calls updates calibration normally.
+    job.prompt = @constCast("turn five");
+    job.history = hooks.history_turns.items;
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 7), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 290), agent.request_token_calibration.?.cost.exact_input_tokens);
+
+    // Turn 6: streamed provider tool start without returned provider_executed call preserves 290 live and on resume.
+    job.prompt = @constCast("turn six");
+    job.history = hooks.history_turns.items;
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 8), gateway.request_bodies.items.len);
+    try std.testing.expectEqual(@as(usize, 290), agent.request_token_calibration.?.cost.exact_input_tokens);
+    {
+        var resumed: runtime_agent.Agent = .{};
+        defer resumed.deinit(alloc);
+        resumed.restoreRequestTokenCalibration(hooks.history_turns.items, route);
+        try std.testing.expectEqual(@as(usize, 290), resumed.request_token_calibration.?.cost.exact_input_tokens);
+    }
+
+    // Check provider_executed-only tool_calls and first-turn provider_executed with no prior calibration.
+    const first_completions = [_]FakeCompletion{
+        .{
+            .tool_calls = &provider_calls,
+            .finish_reason = .tool_calls,
+            .usage = .{ .input_tokens = 800_000 },
+        },
+        .{ .content = "after provider-only tool_calls", .usage = .{ .input_tokens = 150 } },
+    };
+    var first_gateway = FakeGateway.init(alloc, &first_completions);
+    defer first_gateway.deinit();
+    var first_hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer first_hooks.deinit();
+    first_hooks.available_capability_overrides = &overrides;
+    first_hooks.capability_overrides = &overrides;
+    var first_agent: runtime_agent.Agent = .{};
+    defer first_agent.deinit(alloc);
+    var first_job = fixture.job();
+    first_job.model = @constCast(model);
+    first_job.prompt = @constCast("first provider search");
+    try test_support.runFakePromptOnAgent(&first_agent, &first_gateway, &first_hooks, config, first_job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 2), first_gateway.request_bodies.items.len);
+    try expectBodyNotContains(&first_gateway, 1, "compacted_conversation");
+    try std.testing.expectEqual(@as(usize, 150), first_agent.request_token_calibration.?.cost.exact_input_tokens);
+    const first_saved_calls = first_hooks.history_turns.items[0].assistant.execution.model_calls;
+    try std.testing.expectEqual(@as(?bool, true), first_saved_calls[0].provider_executed_tools);
+    try std.testing.expectEqual(@as(?bool, false), first_saved_calls[1].provider_executed_tools);
+}
+
+test "filtered duplicate provider-executed call after recovery does not poison calibration" {
+    const alloc = std.testing.allocator;
+    const model = "fixture/provider-tool-dup-calibration";
+    const route = "gateway\x00" ++ model;
+    const provider_calls = [_]ToolCall{.{
+        .id = "provider_dup_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"zig\"}",
+        .provider_result = "{\"results\":[]}",
+        .provenance = .provider_executed,
+    }};
+    const completions = [_]FakeCompletion{
+        // Interrupted attempt that already carries an admitted provider-executed result (materialized before retry).
+        .{
+            .tool_calls = &provider_calls,
+            .omit_finish = true,
+            .usage = .{ .input_tokens = 100 },
+        },
+        // Retry echoes the same provider-executed call (filtered out before step handling) with cumulative usage.
+        .{
+            .content = "recovered reply",
+            .tool_calls = &provider_calls,
+            .finish_reason = .stop,
+            .usage = .{ .input_tokens = 800_000 },
+        },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.gateway_retry_count = 2;
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    var prior_calls = [_]types.ModelCallRecord{.{
+        .at_ms = 1,
+        .provider = "gateway",
+        .model = model,
+        .finish = "stop",
+        .input_tokens = 120,
+        .provider_executed_tools = false,
+        .request_estimate = prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 }),
+    }};
+    var prior_history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("prior") },
+        .assistant = @constCast("ok"),
+        .execution = .{ .model_calls = &prior_calls },
+    } }};
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &prior_history;
+
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqualStrings("recovered reply", hooks.finish_assistant_text.?);
+    try std.testing.expectEqual(@as(usize, 120), agent.request_token_calibration.?.cost.exact_input_tokens);
+    const saved = hooks.history_turns.items[0].assistant.execution;
+    try std.testing.expectEqual(@as(usize, 1), saved.tool_steps.len);
+    try std.testing.expectEqual(@as(?bool, true), saved.model_calls[saved.model_calls.len - 1].provider_executed_tools);
+
+    var resumed: runtime_agent.Agent = .{};
+    defer resumed.deinit(alloc);
+    resumed.restoreRequestTokenCalibration(hooks.history_turns.items, route);
+    try std.testing.expect(resumed.request_token_calibration == null);
+
+    var full_history = [_]HistoryTurn{ prior_history[0], hooks.history_turns.items[0] };
+    resumed.restoreRequestTokenCalibration(&full_history, route);
+    try std.testing.expectEqual(@as(usize, 120), resumed.request_token_calibration.?.cost.exact_input_tokens);
+}
+
 test "compaction can summarize the newest exchange when fixed context prevents retaining it" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_older_history| {
