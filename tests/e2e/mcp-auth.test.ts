@@ -5139,6 +5139,111 @@ describe("MCP login", () => {
     expect(shown).toMatch(/\becho\b/);
   }, 120_000);
 
+  /** The prompt, as JSON text, of the first model request whose body holds `text`, so a menu line is matched with its `\n`. */
+  const promptWith = (text: string) => {
+    const request = gateway!.requests.find((entry) => entry.body.includes(text));
+    if (!request) throw new Error(`no model request holds ${text}`);
+    return JSON.stringify((JSON.parse(request.body) as { prompt: unknown }).prompt);
+  };
+  /** Starts a new conversation in the shell and sends `Say <word>.`, whose reply is `reply`. */
+  const newConversation = async (word: string, reply: string) => {
+    await tui!.waitForComposer(10_000);
+    await tui!.sendText("/new");
+    await tui!.waitForStableComposer(10_000);
+    await tui!.sendText(`Say ${word}.`);
+    await tui!.waitForReplyAndTurnEnd(reply, 20_000);
+  };
+  /** The files fx keeps the servers' tool names in for the next launch (`saved_tool_names.zig`). */
+  const keptToolNames = (root: ReturnType<typeof createRoot>) => {
+    const dir = join(root.home, ".fx", "mcp-tools");
+    return existsSync(dir) ? readdirSync(dir) : [];
+  };
+  /** A model that makes `callScript(calls)`'s calls, then says each of `replies`, one for each prompt. */
+  const shellWithReplies = async (root: ReturnType<typeof createRoot>, env: ReturnType<typeof v2Env>, calls: number, replies: string[]) => {
+    gateway = startFakeGateway([...callScript(calls), ...replies.map((reply) => fakeGatewayFinalText(reply))], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true, cwd: root.workspace, width: 200, height: 50,
+      env: { ...env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: MODEL },
+    });
+    await tui.waitForComposer(15_000);
+  };
+  const NAMED_ALONE = "- fixture\\n";
+  const NAMED_WITH_TOOLS = "- fixture (1 tool): echo\\n";
+
+  // A logout ends the login that read the server's list, and that list may hold tools the next login, maybe of
+  // another account, can't see. A conversation that starts after it names the server alone, and the names kept for
+  // the next launch stay gone (`Runtime.knownTools`, `Runtime.keepToolNames`). A new login's check reads the list
+  // again, and the next conversation names its tools.
+  test.skipIf(!tmuxAvailable())("after /mcp logout a new conversation's menu names the server alone, and after a new login its tools again", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    await shellWithReplies(root, env, 1, ["Signed in done.", "Signed out done.", "Signed in again done."]);
+    // The call loads the list into the runtime and the catalog.
+    await callNumber(1);
+    await newConversation("SIGNED_IN", "Signed in done.");
+    expect(promptWith("SIGNED_IN")).toContain(NAMED_WITH_TOOLS);
+    await tui!.waitForComposer(10_000);
+    await tui!.sendText("/mcp logout fixture");
+    await tui!.waitForText("Signed out of fixture.", 15_000);
+    await newConversation("SIGNED_OUT", "Signed out done.");
+    expect(promptWith("SIGNED_OUT")).toContain(NAMED_ALONE);
+    expect(promptWith("SIGNED_OUT")).not.toContain("- fixture (1 tool)");
+    expect(keptToolNames(root)).toEqual([]);
+    await tui!.waitForComposer(10_000);
+    await tui!.sendText("/mcp login fixture");
+    await tui!.waitForText("Signed in to fixture.", 20_000);
+    await newConversation("SIGNED_IN_AGAIN", "Signed in again done.");
+    expect(promptWith("SIGNED_IN_AGAIN")).toContain(NAMED_WITH_TOOLS);
+  }, 120_000);
+
+  // The server refuses the login after a call loaded its list into the catalog. A conversation that starts after
+  // the refusal names the server alone, not the list the catalog loaded for the login it no longer has.
+  test.skipIf(!tmuxAvailable())("a login the server refuses after the catalog loaded its list leaves a new conversation's menu naming the server alone", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    const options: { rejectRefresh?: boolean } = {};
+    auth = startAuthFixture(upstream.url, options);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    await shellWithReplies(root, env, 2, ["Refused done."]);
+    await callNumber(1);
+    // The token stops working and its refresh is refused: the login drops.
+    auth.validTokens.clear();
+    options.rejectRefresh = true;
+    await callNumber(2);
+    await tui!.waitForText("fixture needs login · renewal refused · /mcp", 10_000);
+    await newConversation("REFUSED", "Refused done.");
+    expect(promptWith("REFUSED")).toContain(NAMED_ALONE);
+    expect(promptWith("REFUSED")).not.toContain("- fixture (1 tool)");
+  }, 120_000);
+
+  // Another fx logs out of a login that asked for more access. The shell signs out too once it finds the login gone
+  // (`Runtime.signOutAfterLoginGone`), and needs no login it knows of, but the list it holds is the old login's: a
+  // conversation that starts after it names the server alone.
+  test.skipIf(!tmuxAvailable())("a login another fx logged out of leaves a new conversation's menu naming the server alone", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const env = v2Env(root);
+    expectExit0(await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    await shellWithReplies(root, env, 2, ["Logged out elsewhere done."]);
+    await callNumber(1);
+    auth.askForMoreScopes("tools.write");
+    await callNumber(2);
+    await tui!.waitForText("fixture needs login · more access needed · /mcp", 10_000);
+    expectExit0(await runFx(["mcp", "logout", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 }));
+    // `/mcp show` reads the saved logins first, finds this one gone, and signs out.
+    await tui!.waitForComposer(5_000);
+    await tui!.sendText("/mcp show fixture");
+    await tui!.waitForText(/status +ready/, 15_000);
+    await newConversation("LOGGED_OUT_ELSEWHERE", "Logged out elsewhere done.");
+    expect(promptWith("LOGGED_OUT_ELSEWHERE")).toContain(NAMED_ALONE);
+    expect(promptWith("LOGGED_OUT_ELSEWHERE")).not.toContain("- fixture (1 tool)");
+  }, 120_000);
+
   // A login that drops while the shell runs: one notice in the transcript, a status line hint that
   // stays until the login is fixed, and `/mcp`, Enter, Enter to log in again. No browser opens unasked.
   test.skipIf(!tmuxAvailable())("a login dropped mid-session says so once, keeps its hint, and is first in /mcp", async () => {
