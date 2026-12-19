@@ -2251,10 +2251,16 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
 
         await session.sendText(`/workspace remove ${savedRoots[0]}`);
         await session.waitForText("remove ", TIMEOUT);
-        await session.waitForText("saved-14 saved=true", TIMEOUT);
+        await session.waitForPane(
+          (pane) => pane.replace(/\s+/g, "").includes(`${savedRoots[14]}saved=true`),
+          TIMEOUT,
+        );
         await secondSession.sendText(`/workspace add ${addedRoot}`);
         await secondSession.waitForText("add ", TIMEOUT);
-        await secondSession.waitForText("launch saved=false", TIMEOUT);
+        await secondSession.waitForPane(
+          (pane) => pane.replace(/\s+/g, "").includes(`${launchRoot}saved=false`),
+          TIMEOUT,
+        );
 
         await Promise.all([
           session.sendText("/quit"),
