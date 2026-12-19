@@ -13633,6 +13633,65 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 20_000);
 
+  // A subagent writes a file, then fails partway through a reply longer than
+  // the report limit. The report names the file before that reply, so the
+  // part of the report main reads still says what the work changed
+  // (FXC-4562).
+  test("a failed subagent's report names the files it changed before its long partial reply", async () => {
+    const root = createFixtureRoot("subagent-effects-before-partial");
+    const task = "EFFECTS_TASK: write the prepared file once.";
+    // 78,000 bytes, past the 64 KiB a report keeps.
+    const partial = "PARTIAL_LINE ".repeat(6_000);
+    let failed: Record<string, unknown> | null = null;
+    let childCalls = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (hasCurrentToolResult(body, "effects_start")) return fakeGatewayFinalText("EFFECTS_SENT");
+      const report = latestReport(body);
+      if (report) {
+        failed = report;
+        return fakeGatewayFinalText("EFFECTS_OBSERVED");
+      }
+      if (body.includes('"name":"subagent"')) {
+        return fakeGatewayToolCall("effects_start", "subagent", { request: { action: "message", agent: "writer", message: task } });
+      }
+      if (body.includes(task)) {
+        childCalls += 1;
+        if (childCalls === 1) return fakeGatewayToolCall("effects_write", "write_file", { path: "effect.txt", content: "EFFECT_ONCE\n" });
+        return sse(
+          `data: ${JSON.stringify({ type: "text-delta", id: "t1", delta: partial })}\n\n` +
+            `data: ${JSON.stringify({ type: "error", error: { code: "invalid_request_error", message: "EFFECTS_FIXTURE_REJECTED" } })}\n\n` +
+            'data: {"type":"finish","finishReason":{"unified":"error"}}\n\n' +
+            "data: [DONE]\n\n",
+        );
+      }
+      return fakeGatewayFinalText("UNEXPECTED_CHILD_REQUEST");
+    }, { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const run = await runFx(["ask", "--json", "--auto", "Observe a subagent that fails after a write."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, ""), FX_TRACE_LOG: undefined, FX_TRACE: undefined, FX_TRACE_SCOPES: undefined },
+        timeoutMs: 15_000,
+      });
+      expect(run.code).toBe(0);
+      expect(readFileSync(join(root.workspace, "effect.txt"), "utf8")).toBe("EFFECT_ONCE\n");
+      expect(failed).not.toBeNull();
+      expect(failed!.outcome).toBe("failed");
+      const output = String(failed!.output);
+      // The report kept the start of the reply and cut the rest. Only its
+      // start is checked, so a failure prints a short text.
+      expect(output.length).toBeLessThan(partial.length);
+      const head = output.slice(0, 600);
+      expect(head).toContain("Files it changed before it ended: effect.txt");
+      expect(head).toContain("PARTIAL_LINE");
+      expect(head.indexOf("effect.txt")).toBeLessThan(head.indexOf("PARTIAL_LINE"));
+      expect(parseAskJson(run.stdout).output).toContain("EFFECTS_OBSERVED");
+      expect(run.stderr).not.toMatch(/panic:|error:|unreachable/);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   // A refused call reaches main as its code with one sentence that says what
   // happened and what to try next. Main starts `worker`, which the gateway
   // holds, then sends it instructions while it works, stops a name no

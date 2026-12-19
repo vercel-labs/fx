@@ -2507,7 +2507,7 @@ pub const Runtime = struct {
     }
 
     /// What a report says about the work: the child's reply, or how it
-    /// ended, with any text it had written.
+    /// ended, what it changed, and any text it had written.
     fn reportOutput(self: *Runtime, a: Allocator, end: managed_owner.WorkEnd) ![]const u8 {
         // A work that never began has no reply, and nothing it changed.
         if (end.startFailure()) |cause| return startFailedReport(a, startCauseText(cause), end.startMessages(), end.start_held);
@@ -2517,21 +2517,21 @@ pub const Runtime = struct {
             self.managedResultText(a, end.child_id, end.work_id) catch null;
         // An empty reply says nothing, so the report reads as if it had none.
         const text = if (saved) |value| (if (value.len > 0) value else null) else null;
-        const output = switch (end.outcome) {
+        const how: EarlyEnd = switch (end.outcome) {
             .completed => return text orelse "The subagent ended its turn without a reply.",
             .lost => return lost_result,
-            .failed => try formatFailedResult(a, if (end.failure) |*failure| failure.view() else null, text),
-            .cancelled => try withPartial(a, cancelledSentence(end.end.cause), text),
-            .interrupted => try withPartial(a, "fx stopped before it finished.", text),
+            .failed => .{ .note = try failedNote(a, if (end.failure) |*failure| failure.view() else null), .heading = "Partial result:" },
+            .cancelled => .{ .note = cancelledSentence(end.end.cause), .heading = "What it had written:" },
+            .interrupted => .{ .note = "fx stopped before it finished.", .heading = "What it had written:" },
         };
         // Work that ended early says what it already changed, so its parent
         // neither redoes it nor misses it. The list is extra: without it the
         // report still goes.
-        const changed = (self.changedFiles(a, end.child_id, end.work_id) catch |err| unread: {
+        const changed = self.changedFiles(a, end.child_id, end.work_id) catch |err| unread: {
             debug_trace.eventf("mailbox", "report_files_unavailable", .{}, "child={s} work_id={s} err={s}", .{ end.child_id, end.work_id, @errorName(err) });
             break :unread null;
-        }) orelse return output;
-        return a.print("{s}\n\nFiles it changed before it ended: {s}", .{ output, changed });
+        };
+        return earlyEndReport(a, how, changed, text);
     }
 
     /// The files work `work_id` changed, from its saved turn
@@ -9757,6 +9757,26 @@ test "an early-ended work names each file it changed once, without reads or fail
     try std.testing.expectEqualStrings("b.zig, d.zig", listed);
 }
 
+test "FXC-4562: a long list of changed files names what fits and counts the rest" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var files: std.ArrayList(types.FileEvidence) = .empty;
+    for (0..200) |index| {
+        try files.append(a, .{ .path = try a.print("src/file-{d:0>3}.zig", .{index}), .tool_call_id = @constCast("call"), .tool_name = @constCast("write_file"), .action = .write, .status = .success });
+    }
+    const listed = (try listChangedFiles(a, files.items)).?;
+    try std.testing.expect(std.mem.startsWith(u8, listed, "src/file-000.zig, src/file-001.zig"));
+    const tail = ", and ";
+    const more_at = std.mem.find(u8, listed, tail).?;
+    try std.testing.expect(more_at <= max_changed_files_bytes);
+    const named = std.mem.count(u8, listed[0..more_at], ", ") + 1;
+    try std.testing.expectEqualStrings(try a.print("{d} more", .{200 - named}), listed[more_at + tail.len ..]);
+    // A list that fits names every file and counts none.
+    const short = (try listChangedFiles(a, files.items[0..3])).?;
+    try std.testing.expectEqualStrings("src/file-000.zig, src/file-001.zig, src/file-002.zig", short);
+}
+
 test "after the user closes a subagent, main's status and the message that starts a new one under its name say so, once" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -12513,26 +12533,72 @@ test "queuing a message after the parent changes model keeps the child's startup
     try std.testing.expect(std.mem.find(u8, fixture.began_contents.items[1], "third") != null);
 }
 
-fn formatFailedResult(alloc: Allocator, failure: ?[]const u8, partial: ?[]const u8) ![]u8 {
+/// How a work that ended early ended, as its report says it: the `note`,
+/// and the `heading` over the text it had written.
+const EarlyEnd = struct {
+    note: []const u8,
+    heading: []const u8,
+};
+
+/// A failed work's note: why it failed, and that what it did stays done.
+/// Allocated in `a`.
+fn failedNote(a: Allocator, failure: ?[]const u8) ![]const u8 {
     const reason = failure orelse "failure reason unavailable";
-    const text = partial orelse "";
-    return alloc.print("Subagent failed: {s}. Earlier tool calls may have completed; their effects are not rolled back.{s}{s}", .{
-        reason,
-        if (text.len > 0) "\n\nPartial result:\n" else "",
-        text,
-    });
+    return a.print("Subagent failed: {s}. Earlier tool calls may have completed; their effects are not rolled back.", .{reason});
+}
+
+/// A report's text for a work that ended early: how it ended, the files it
+/// `changed`, then the text it had written, when it wrote any. The files come
+/// before that text, which can be long, so a report cut to the parent's
+/// limit still names what the work changed (FXC-4562). Allocated in `a`.
+fn earlyEndReport(a: Allocator, how: EarlyEnd, changed: ?[]const u8, partial: ?[]const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    // An allocating writer fails only when it cannot grow.
+    writeEarlyEnd(&out.writer, how, changed, partial) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn writeEarlyEnd(writer: *std.Io.Writer, how: EarlyEnd, changed: ?[]const u8, partial: ?[]const u8) std.Io.Writer.Error!void {
+    try writer.writeAll(how.note);
+    if (changed) |files| try writer.print("\n\nFiles it changed before it ended: {s}", .{files});
+    const text = partial orelse return;
+    if (text.len > 0) try writer.print("\n\n{s}\n{s}", .{ how.heading, text });
 }
 
 test "subagent failure result distinguishes runtime cause from retained partial text" {
-    const alloc = std.testing.allocator;
-    const text = try formatFailedResult(alloc, "agent_turn_failed: SessionCommitFailed", "one edit completed");
-    defer alloc.free(text);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const failed: EarlyEnd = .{ .note = try failedNote(a, "agent_turn_failed: SessionCommitFailed"), .heading = "Partial result:" };
+    const text = try earlyEndReport(a, failed, null, "one edit completed");
     try std.testing.expect(std.mem.find(u8, text, "SessionCommitFailed") != null);
     try std.testing.expect(std.mem.endsWith(u8, text, "Partial result:\none edit completed"));
-    const legacy = try formatFailedResult(alloc, null, "");
-    defer alloc.free(legacy);
+    const legacy = try earlyEndReport(a, .{ .note = try failedNote(a, null), .heading = "Partial result:" }, null, "");
     try std.testing.expect(std.mem.find(u8, legacy, "failure reason unavailable") != null);
     try std.testing.expect(std.mem.find(u8, legacy, "Partial result:") == null);
+}
+
+test "FXC-4562: an early-ended work's report names the files it changed before its long partial text, so a cut report keeps them" {
+    const tool_result_limits = @import("../tooling/tool_result_limits.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Longer than the most of a report the parent reads.
+    const long = try a.alloc(u8, tool_result_limits.default_max_tool_result_bytes + 4096);
+    @memset(long, 'x');
+    const ends = [_]EarlyEnd{
+        .{ .note = try failedNote(a, "agent_turn_failed: ModelError"), .heading = "Partial result:" },
+        .{ .note = cancelledSentence(.user_stop), .heading = "What it had written:" },
+        .{ .note = "fx stopped before it finished.", .heading = "What it had written:" },
+    };
+    for (ends) |how| {
+        const output = try earlyEndReport(a, how, "effect.txt", long);
+        const message = try reports.message(a, .{ .agent = "writer", .child_id = "c1", .work_id = "w1", .outcome = .failed, .output = output }, tool_result_limits.default_max_tool_result_bytes);
+        try std.testing.expect(message.len < output.len);
+        try std.testing.expect(std.mem.find(u8, message, "Files it changed before it ended: effect.txt") != null);
+        const files = std.mem.find(u8, output, "effect.txt").?;
+        try std.testing.expect(files < std.mem.find(u8, output, how.heading).?);
+    }
 }
 
 fn terminalResult(
@@ -12962,12 +13028,6 @@ fn cancelledSentence(cause: ?child_state.Cause) []const u8 {
     };
 }
 
-/// `note`, then the text the subagent had written, when it wrote any.
-fn withPartial(a: Allocator, note: []const u8, partial: ?[]const u8) ![]const u8 {
-    const text = partial orelse return note;
-    return a.print("{s}\n\nWhat it had written:\n{s}", .{ note, text });
-}
-
 /// A crash lost the work before the child started it (D33).
 const lost_result = "fx stopped before this message reached the subagent, so it never ran. Send it again if it is still needed.";
 
@@ -13083,8 +13143,14 @@ fn turnForWork(history: []const types.HistoryTurn, work_id: []const u8) ?types.H
     return null;
 }
 
+/// The most bytes of paths a report's list of changed files names past its
+/// first path; it counts the rest, so a work that changed many files leaves
+/// the rest of its report in view.
+const max_changed_files_bytes: usize = 1024;
+
 /// The files `files` changed, each path once, as one list; null when none.
-/// Only the file tools record changes, so a shell command's are not in it.
+/// Past `max_changed_files_bytes` it counts the paths it leaves out. Only
+/// the file tools record changes, so a shell command's are not in it.
 fn listChangedFiles(a: Allocator, files: []const types.FileEvidence) !?[]const u8 {
     var paths: std.ArrayList([]const u8) = .empty;
     for (files) |file| {
@@ -13094,7 +13160,17 @@ fn listChangedFiles(a: Allocator, files: []const types.FileEvidence) !?[]const u
         } else try paths.append(a, file.path);
     }
     if (paths.items.len == 0) return null;
-    return try std.mem.join(a, ", ", paths.items);
+    var out: std.Io.Writer.Allocating = .init(a);
+    var listed: usize = 0;
+    // An allocating writer fails only when it cannot grow.
+    for (paths.items) |path| {
+        if (listed > 0 and out.written().len + ", ".len + path.len > max_changed_files_bytes) break;
+        if (listed > 0) out.writer.writeAll(", ") catch return error.OutOfMemory;
+        out.writer.writeAll(path) catch return error.OutOfMemory;
+        listed += 1;
+    }
+    if (listed < paths.items.len) out.writer.print(", and {d} more", .{paths.items.len - listed}) catch return error.OutOfMemory;
+    return out.written();
 }
 
 /// Builds the parent-facing guidance for a rejected model override.
