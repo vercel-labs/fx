@@ -2816,6 +2816,11 @@ pub fn Runtime(comptime App: type) type {
             app.installCooperativePulse(agent);
         }
 
+        fn installShellExitWake(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasDecl(App, "installShellExitWake")) return;
+            app.installShellExitWake(agent);
+        }
+
         /// Asks the running turns of main, the other instances, and the
         /// subagents to stop at their next step boundary, and holds their
         /// queued work, for an upgrade's restart: the app's restart phase
@@ -5285,6 +5290,7 @@ pub fn Runtime(comptime App: type) type {
             errdefer app.alloc.free(child.id);
             shareRestartPhase(app, &child.agent);
             installCooperativePulse(app, &child.agent);
+            installShellExitWake(app, &child.agent);
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
             try app.child_agents.append(app.alloc, child);

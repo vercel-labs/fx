@@ -112,6 +112,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
     .{ .name = "chars", .json_type = .string, .description = "For interact: text to type into a tty session. End with a real newline to press Enter, not a backslash and n." },
     .{ .name = "force", .json_type = .boolean, .description = "For stop: kill immediately." },
+    .{ .name = "notify_on_exit", .json_type = .boolean, .description = "For run and interact: notify this agent once when a captured command exits after returning running." },
 };
 
 // Sessions that cannot keep a terminal open drop the tty fields.
@@ -124,6 +125,7 @@ const shell_process_properties = [_]model_tool_schema.Property{
     shell_properties[7],
     shell_properties[9],
     shell_properties[11],
+    shell_properties[12],
 };
 
 const packed_schemas = model_tool_schema.packMany(.{

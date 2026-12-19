@@ -2982,34 +2982,51 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         defer alloc.free(line);
         try ctx.emitStreamEventLine(line);
     }
+    // `AskContext.deinit` joins `managed_executions` workers before destroying `worker`.
+    ctx.managed_executions.setExitWake(.{ .ctx = @ptrCast(&ctx.worker), .wake = wakeAskWorkerForShellExit });
+    defer ctx.managed_executions.setExitWake(null);
     if (try runAskTurn(&ctx, alloc, options, &deps, semantic_presentation, turn_config, job, false)) |early| return early;
-    // The ask ends once its whole tree is quiet: mail that waits when a turn
-    // ends runs as the ask's next turn, as one wakes an idle main.
+    // The ask ends once its whole tree and any `notify_on_exit` shell runs are
+    // quiet: mail that waits when a turn ends runs as the ask's next turn, as
+    // one wakes an idle main.
     // When fx ask's own turn ended because its retry budget ran out, stop
-    // waiting and let `ctx.deinit()` cancel and join any running subagents.
-    while (ctx.subagent_host) |tree| {
-        try stopTreeOnTerminalHangUp(&ctx, tree, .none);
+    // waiting and let `ctx.deinit()` cancel and join any running work.
+    const exit_drain: subagent_tool_host.Runtime.ExternalDrain = .{
+        .ctx = @ptrCast(&ctx),
+        .drain = drainAskShellExitNotificationsOpaque,
+    };
+    while (true) {
+        drainAskShellExitNotifications(&ctx);
+        const tree_opt = ctx.subagent_host;
+        if (tree_opt) |tree| try stopTreeOnTerminalHangUp(&ctx, tree, .none);
+        if (ctx.terminalHungUp()) return error.TerminalHungUp;
         if (ctx.retry_budget_exhausted) {
-            tree.closeTree();
+            if (tree_opt) |tree| tree.closeTree();
             break;
         }
-        switch (tree.awaitMailOrQuiet(&ctx.worker, ctx.cancelFlag())) {
-            .quiet, .stopped => break,
-            .mail => {},
-            // fx ask cannot show an approval, and main had its turn: refuse
-            // what it left unanswered, so the subagents resume, report, and
-            // their reports wake main again (`ParentApproval.tla` `Fallback`).
-            .approvals_unanswered => {
-                const refused = tree.refuseUnansweredApprovals();
-                if (refused == 0) {
-                    // Nothing could be refused, so the next check would see the
-                    // same state at once: wait one poll first (RULES.md R3.8).
-                    debug_trace.eventf("mailbox", "approvals_refusal_empty", .{}, "reason=nothing_refused", .{});
-                    if (ctx.cancelFlag().load(.seq_cst)) break;
-                    _ = ctx.worker.waitForPostOrNudgeTimeout(subagent_tool_host.Runtime.cancel_poll);
-                }
-                continue;
-            },
+        if (tree_opt) |tree| {
+            switch (tree.awaitMailOrQuietWith(&ctx.worker, ctx.cancelFlag(), exit_drain)) {
+                .stopped => break,
+                .quiet => if (!waitForPendingAskShellExit(&ctx)) break else continue,
+                .mail => {},
+                // fx ask cannot show an approval, and main had its turn: refuse
+                // what it left unanswered, so the subagents resume, report, and
+                // their reports wake main again (`ParentApproval.tla` `Fallback`).
+                .approvals_unanswered => {
+                    const refused = tree.refuseUnansweredApprovals();
+                    if (refused == 0) {
+                        // Nothing could be refused, so the next check would see the
+                        // same state at once: wait one poll first (RULES.md R3.8).
+                        debug_trace.eventf("mailbox", "approvals_refusal_empty", .{}, "reason=nothing_refused", .{});
+                        if (ctx.cancelFlag().load(.seq_cst)) break;
+                        _ = ctx.worker.waitForPostOrNudgeTimeout(subagent_tool_host.Runtime.cancel_poll);
+                    }
+                    continue;
+                },
+            }
+        } else if (ctx.worker.queuedPromptCount() == 0) {
+            if (!waitForPendingAskShellExit(&ctx)) break;
+            continue;
         }
         // The take marks the turn, so mail posted from then on joins it.
         const turn_id = debug_trace.nextTurnId();
@@ -3034,7 +3051,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.authorized_image_catalog = image_catalog;
         follow.history = history;
         follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
-        try stopTreeOnTerminalHangUp(&ctx, tree, .dropped);
+        if (tree_opt) |tree| try stopTreeOnTerminalHangUp(&ctx, tree, .dropped);
+        if (ctx.terminalHungUp()) return error.TerminalHungUp;
         debug_trace.eventf("mailbox", "ask_next_turn", .{ .turn_id = ctx.active_turn_id }, "author={s}", .{@tagName(next.author)});
         // runAskTurn ends the turn the take marked.
         turn_marked = false;
@@ -3050,6 +3068,51 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
 
     return takePromptRunResult(&ctx, alloc);
+}
+
+fn wakeAskWorkerForShellExit(raw: ?*anyopaque) void {
+    const worker: *worker_runtime.WorkerRuntime = @ptrCast(@alignCast(raw.?));
+    worker.nudgeWaiter();
+}
+
+fn drainAskShellExitNotificationsOpaque(raw: *anyopaque) void {
+    drainAskShellExitNotifications(@ptrCast(@alignCast(raw)));
+}
+
+fn drainAskShellExitNotifications(ctx: *AskContext) void {
+    const alloc = std.heap.c_allocator;
+    const items = ctx.managed_executions.takeReadyExitNotifications(alloc) catch |err| {
+        debug_trace.logf("cli_ask", "shell exit notification drain failed err={s}", .{@errorName(err)});
+        return;
+    };
+    if (items.len == 0) return;
+    defer alloc.free(items);
+    for (items) |item| {
+        defer alloc.free(item.execution_id);
+        ctx.worker.postMail(alloc, .{
+            .prompt = item.frame,
+            .images = &.{},
+            .model = &.{},
+            .api_key = &.{},
+            .permission_mode = ctx.permission_mode,
+            .history = &.{},
+            .grants = &.{},
+            .author = .child,
+            .mail = .report,
+        }) catch |err| {
+            alloc.free(item.frame);
+            debug_trace.logf("cli_ask", "shell exit notification post failed session_id={s} err={s}", .{ item.execution_id, @errorName(err) });
+        };
+    }
+}
+
+fn waitForPendingAskShellExit(ctx: *AskContext) bool {
+    drainAskShellExitNotifications(ctx);
+    if (ctx.worker.queuedPromptCount() > 0) return true;
+    if (ctx.cancelFlag().load(.seq_cst)) return false;
+    if (!ctx.managed_executions.hasPendingExitNotify()) return false;
+    const wake = ctx.worker.waitForPostOrNudgeTimeout(subagent_tool_host.Runtime.cancel_poll) orelse return true;
+    return wake != .stopped;
 }
 
 /// Whether the mail loop had already taken a queued prompt when the terminal
@@ -3085,7 +3148,7 @@ fn runAskTurn(
     // Mail that arrives while the turn runs joins it at its next boundary, as
     // in the app; what the turn leaves waits and runs as the ask's next turn
     // (`tests/tla/subagent/MainMail.tla` JoinsOpenTurn).
-    const processing = marked or (ctx.subagent_host != null and ctx.worker.beginDirectProcessing(job.turn_id));
+    const processing = marked or ctx.worker.beginDirectProcessing(job.turn_id);
     defer if (processing) ctx.worker.finishProcessing();
     ctx.retry_budget_exhausted = false;
     ctx.turn_failure_told = false;

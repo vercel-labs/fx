@@ -1031,6 +1031,7 @@ describe("fx ask presentation", () => {
       "timeout_ms",
       "session_id",
       "force",
+      "notify_on_exit",
     ]);
     expect(shellSchema?.required).toEqual(["action"]);
     expect(shellSchema?.additionalProperties).toBe(false);
