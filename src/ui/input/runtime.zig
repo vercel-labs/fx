@@ -2415,6 +2415,30 @@ test "input escape parser keeps keypad Enter, navigation, and Delete contracts" 
     try expectEscapeAction("[57427u", .ignore);
 }
 
+test "input escape parser reads Caps Lock and Num Lock as no modifier on tilde and arrow keys" {
+    // Under the kitty protocol, foot and Ghostty add Caps Lock (64) and Num
+    // Lock (128) to the modifiers of keys that send no text.
+    try expectEscapeAction("[3;129~", .delete_next);
+    try expectEscapeAction("[3;65~", .delete_next);
+    try expectEscapeAction("[3;193~", .delete_next);
+    try expectEscapeAction("[3;130~", .ignore);
+    try expectEscapeAction("[3;133~", .delete_word_right);
+    try expectEscapeAction("[3;67~", .delete_word_right);
+    try expectEscapeAction("[3;137~", .delete_to_line_end);
+    try expectEscapeAction("[1;129~", .home);
+    try expectEscapeAction("[7;129~", .home);
+    try expectEscapeAction("[4;129~", .end);
+    try expectEscapeAction("[8;129~", .end);
+    try expectEscapeAction("[5;129~", .page_up);
+    try expectEscapeAction("[6;65~", .page_down);
+    try expectEscapeAction("[5;130~", moveEscape(.page_up, true));
+    try expectEscapeAction("[7;133~", moveEscape(.draft_start, false));
+    try expectEscapeAction("[1;129H", .home);
+    try expectEscapeAction("[1;129A", .cursor_up);
+    try expectEscapeAction("[1;130C", moveEscape(.character_right, true));
+    try expectEscapeAction("[1;133D", moveEscape(.word_left, false));
+}
+
 test "input escape parser resolves keypad keys reported with an event type" {
     // Ghostty can append the Kitty event type as a colon-qualified modifier.
     try expectEscapeAction("[57412;1:1u", .{ .remapped_byte = '-' });
