@@ -18,6 +18,7 @@
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const trace = @import("trace.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -161,12 +162,12 @@ pub const max_number: usize = 1 << 30;
 /// none.
 pub const Highest = struct { turns: usize = 0, tools: usize = 0, ledgers: usize = 0, parts: usize = 0 };
 
-pub fn highestSaved(arena: Allocator, store: Store) Store.Error!Highest {
+pub fn highestSaved(arena: Allocator, store: Store, trace_ctx: debug_trace.TraceContext) Store.Error!Highest {
     var highest: Highest = .{};
     for (try store.list(arena)) |name| {
         const id = parseFileName(name) orelse continue;
         if (id.number > max_number) {
-            trace.log(true, "a saved record numbered past every session is left out of the numbering name={s}", .{name});
+            trace.log(trace_ctx, true, "a saved record numbered past every session is left out of the numbering name={s}", .{name});
             continue;
         }
         switch (id.kind) {
@@ -181,7 +182,7 @@ pub fn highestSaved(arena: Allocator, store: Store) Store.Error!Highest {
 
 /// The whole of file `name` when it is exactly `bytes` long and no larger
 /// than a searched file, else null. `arena` owns the bytes.
-pub fn readExact(arena: Allocator, store: Store, name: []const u8, bytes: usize) Allocator.Error!?[]const u8 {
+pub fn readExact(arena: Allocator, store: Store, name: []const u8, bytes: usize, trace_ctx: debug_trace.TraceContext) Allocator.Error!?[]const u8 {
     const problem: []const u8 = problem: {
         if (bytes > max_file_bytes) break :problem "ResultSizeUnsupported";
         // One byte more than expected shows a file that grew.
@@ -192,7 +193,7 @@ pub fn readExact(arena: Allocator, store: Store, name: []const u8, bytes: usize)
         if (content.len == bytes) return content;
         break :problem "ResultSizeMismatch";
     };
-    trace.log(true, "earlier state file unavailable handle={s} err={s}", .{ name, problem });
+    trace.log(trace_ctx, true, "earlier state file unavailable handle={s} err={s}", .{ name, problem });
     return null;
 }
 
@@ -698,11 +699,11 @@ test "a file is read back only when it has exactly the expected size" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expectEqualStrings("twelve bytes", (try readExact(arena, store, "result-state.txt", 12)).?);
-    try testing.expect(try readExact(arena, store, "result-state.txt", 11) == null);
-    try testing.expect(try readExact(arena, store, "result-state.txt", 13) == null);
-    try testing.expect(try readExact(arena, store, "result-missing.txt", 12) == null);
-    try testing.expect(try readExact(arena, store, "result-state.txt", max_file_bytes + 1) == null);
+    try testing.expectEqualStrings("twelve bytes", (try readExact(arena, store, "result-state.txt", 12, .{})).?);
+    try testing.expect(try readExact(arena, store, "result-state.txt", 11, .{}) == null);
+    try testing.expect(try readExact(arena, store, "result-state.txt", 13, .{}) == null);
+    try testing.expect(try readExact(arena, store, "result-missing.txt", 12, .{}) == null);
+    try testing.expect(try readExact(arena, store, "result-state.txt", max_file_bytes + 1, .{}) == null);
 }
 
 test "IDs map to one file name each" {

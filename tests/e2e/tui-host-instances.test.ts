@@ -11,6 +11,7 @@ import { runTrace, type TraceReport } from "./trace-report";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
@@ -1481,6 +1482,82 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           for (const turn of turnsA) expect(turnsB.has(turn)).toBe(false);
           expect(traceA.one("network").session).toMatchObject({ calls: traceA.all("network_call").length });
           expect(traceB.one("network").session).toMatchObject({ calls: traceB.all("network_call").length });
+        });
+      } finally {
+        rmSync(traces, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a /compact in one chat, failed and then done, leaves no compaction record or problem in the other chat's trace",
+    async () => {
+      // A's turns each read a note and answer at length, so /compact has tool
+      // work for the model to summarize. The provider refuses the summary
+      // until `summaryText` is set, so A's first /compact fails and its
+      // second one is saved.
+      let summaryText = "";
+      const summaryRefused = () => Response.json({ error: { message: "Synthetic summary rejection" } }, { status: 400 });
+      const answers = new Map<string, number>();
+      const respond = (body: string): Response => {
+        const request = JSON.parse(body) as { toolChoice?: { type?: string }; tools?: unknown[] };
+        const summary = request.toolChoice?.type === "none" && request.tools?.length === 0;
+        if (summary) return summaryText ? fakeGatewayFinalText(summaryText) : summaryRefused();
+        const letter = letterOf(body);
+        const turn = (answers.get(letter) ?? 0) + 1;
+        const read = `seed_read_${turn}`;
+        if (letter === "A" && !body.includes(`"${read}"`)) return fakeGatewayToolCall(read, "read_file", { path: "seed-notes.txt" });
+        answers.set(letter, turn);
+        const history = letter === "A" ? "history alpha beta gamma delta sample line\n".repeat(400) : "";
+        return text(`answer_${letter}_${turn}`, `${history}HOST_ANSWER_${letter}_${turn}`);
+      };
+      const traces = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-traces-")));
+      // A window small enough that fx sends A's older turns to the model.
+      const models = [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }];
+      try {
+        await withHost(respond, { instances: 2, models, env: { TMPDIR: traces } }, async ({ session, workspace }) => {
+          writeFileSync(join(workspace, "seed-notes.txt"), "seed notes\n");
+          await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+          for (const turn of [1, 2, 3]) {
+            await session.sendText(`HOST_A turn ${turn}`);
+            await session.waitForReplyAndTurnEnd(`HOST_ANSWER_A_${turn}`, 30_000);
+          }
+          // B starts its chat before A compacts, so a record that named no
+          // chat would count in B's totals too.
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("HOST_B say hello");
+          await session.waitForReplyAndTurnEnd("HOST_ANSWER_B_1", 30_000);
+
+          await switchAgent(session, 1);
+          await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+          await session.waitForComposer(15_000);
+          await session.sendText("/compact");
+          await session.waitForPane((pane) => pane.includes("Compaction failed. Try /compact again.") && hasEmptyComposer(pane), 30_000);
+          summaryText = "HOST_A_SUMMARY of the earlier turns";
+          await session.sendText("/compact");
+          await session.waitForPane((pane) => pane.includes("Context compacted") && hasEmptyComposer(pane), 30_000);
+
+          // B never compacted: its trace holds none of A's compaction.
+          await switchAgent(session, 2);
+          await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+          const traceB = await runTrace(session, traces);
+          expect(traceB.all("compaction_event")).toEqual([]);
+          expect(traceB.all("failed_compaction_event")).toEqual([]);
+          expect(traceB.problems("compaction")).toEqual([]);
+          expect(traceB.one("compaction")).toMatchObject({ retained: 0, failed: 0, kept_failures: 0, session_failures: 0 });
+
+          // A's trace keeps its whole compaction: the notes, and the failure
+          // as a problem.
+          await switchAgent(session, 1);
+          await session.waitForPane((pane) => pane.includes("fx 1/2"), 15_000);
+          const traceA = await runTrace(session, traces);
+          const details = traceA.all("compaction_event").map((event) => String(event.detail));
+          expect(details.filter((detail) => detail.startsWith("room after compaction")).length).toBe(2);
+          expect(traceA.problems("compaction").map((problem) => problem.detail)).toContain("interactive error retained err=ModelFailed");
+          expect(traceA.one("compaction").session_failures).toBeGreaterThan(0);
         });
       } finally {
         rmSync(traces, { recursive: true, force: true });

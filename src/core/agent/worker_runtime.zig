@@ -1533,7 +1533,10 @@ pub const WorkerRuntime = struct {
     fn finishCompactionActivityLocked(self: *WorkerRuntime, turn_id: u64) void {
         const op = self.compaction_presentation.snapshot.operation orelse return;
         if (op.turn_id != turn_id or !op.active()) return;
-        compactor.traceLog(true, "unsettled operation at worker finish turn_id={d}", .{turn_id});
+        // The worker cannot name the chat, and a note without one would show
+        // in every chat's `/trace`; the settled failure below is what the
+        // chat sees.
+        debug_trace.eventf("context_compaction", "unsettled_operation", .{ .turn_id = turn_id }, "at worker finish", .{});
         var feedback = compaction_activity.failure(
             if (self.isCancelRequested()) error.Cancelled else error.CompactionInterrupted,
             op.stage(),

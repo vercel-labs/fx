@@ -2501,7 +2501,8 @@ fn handleManualCompact(
 
     const deps = agentRuntimeDeps(&ctx);
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
-    const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, session.model);
+    const trace_ctx: debug_trace.TraceContext = .{ .turn_id = ctx.user_turn_id };
+    const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, session.model, trace_ctx);
     // The summary request takes the session's turn settings, as its prompts
     // do, so it sends their routing too.
     const turn_config = buildAgentConfig(state, session, .{ .custom_tool_guidance = "" });
@@ -2575,7 +2576,7 @@ fn handleManualCompact(
         } };
     }
 
-    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
+    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history, trace_ctx);
     const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
     // Restores the conversation's calibration, which tells the size of the
     // last request its model took.
@@ -2594,7 +2595,7 @@ fn handleManualCompact(
             .caller = summary_model.caller(),
             .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
             .cancel_flag = &session.cancel_flag,
-            .trace_ctx = .{ .turn_id = ctx.user_turn_id },
+            .trace_ctx = trace_ctx,
             .toolbox_menu = toolbox_menu,
             .toolbox_name = toolbox.call_name,
             .fold_every_turn = refold != null,

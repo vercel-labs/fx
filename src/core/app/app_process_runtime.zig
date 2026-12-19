@@ -9,6 +9,7 @@ const config_runtime = @import("../config/config_runtime.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const compactor = @import("../compactor/compactor.zig");
+const app_agent_runtime = @import("app_agent_runtime.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const credentials = @import("../auth/credentials.zig");
 
@@ -177,7 +178,7 @@ pub fn Runtime(comptime App: type) type {
             app.processQueuedWork(agent, work, &failure_provenance) catch |err| {
                 settleCompactionWorkFailure(&agent.worker, work, err);
                 if (compactionErrorHandled(work, failure_provenance, err)) {
-                    compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
+                    compactor.traceLog(compactionFailureTrace(app, agent, failure_provenance), true, "interactive error retained err={s}", .{@errorName(err)});
                 } else if (err == error.TurnYielded) {
                     try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = turnLeftNotice(agent) });
                 } else if (!isNoticeOnlyError(err) and !takeTurnFailureTold(agent)) {
@@ -283,6 +284,15 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// The chat and turn of the compaction whose failure `agent`'s work
+        /// kept, so its note shows only in that chat's trace.
+        fn compactionFailureTrace(app: *App, agent: *AppAgent, provenance: ?compaction_activity.ErrorProvenance) debug_trace.TraceContext {
+            return .{
+                .turn_id = if (provenance) |known| known.turn_id orelse 0 else 0,
+                .chat = app_agent_runtime.Runtime(App).traceChat(app, agent),
+            };
+        }
+
         fn markWorkerEnded(agent: anytype) void {
             if (comptime @hasField(@TypeOf(agent.*), "worker_ended")) agent.worker_ended.set(io_mod.getIo());
         }
@@ -298,7 +308,7 @@ pub fn Runtime(comptime App: type) type {
                 app.processQueuedWork(agent, work, &failure_provenance) catch |err| {
                     settleCompactionWorkFailure(&agent.worker, work, err);
                     if (compactionErrorHandled(work, failure_provenance, err)) {
-                        compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
+                        compactor.traceLog(compactionFailureTrace(app, agent, failure_provenance), true, "interactive error retained err={s}", .{@errorName(err)});
                     } else if (err == error.TurnYielded) {
                         try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = turnLeftNotice(agent) });
                     } else if (!isNoticeOnlyError(err) and !takeTurnFailureTold(agent)) {

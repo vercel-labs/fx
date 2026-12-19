@@ -37,10 +37,11 @@ pub fn infoIf(recorded: bool, ctx: debug_trace.TraceContext, comptime kind: Kind
     debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
 }
 
-/// Records a free-form compaction note (no turn context available at the
-/// call site) and forwards it to the debug-trace log unchanged.
-pub fn log(failed: bool, comptime fmt: []const u8, args: anytype) void {
-    record(.log, .{}, failed, fmt, args);
+/// Records a free-form compaction note of the compaction `ctx` names, so it
+/// shows only in that chat's trace, and forwards it to the debug-trace log
+/// unchanged.
+pub fn log(ctx: debug_trace.TraceContext, failed: bool, comptime fmt: []const u8, args: anytype) void {
+    record(.log, ctx, failed, fmt, args);
     debug_trace.logf(trace_scope, fmt, args);
 }
 
@@ -328,12 +329,26 @@ test "an event recorded as information is not kept as a failure" {
     defer reset();
     // A cancelled compaction records transaction_failed through `info`.
     info(.{ .turn_id = 2 }, .transaction_failed, "stage={s} err={s}", .{ "preparation", "Cancelled" });
-    log(false, "room after compaction after_tokens={d}", .{10});
-    log(true, "unsettled operation at worker finish turn_id={d}", .{2});
+    log(.{ .turn_id = 2 }, false, "room after compaction after_tokens={d}", .{10});
+    log(.{ .turn_id = 2 }, true, "record store write failed name={s}", .{"compacted-T1.txt"});
     var kept: [failure_ring_capacity]Event = undefined;
     try std.testing.expectEqual(@as(usize, 1), snapshotFailures(&kept));
     try std.testing.expectEqualStrings("log", kept[0].name());
     try std.testing.expectEqual(@as(u64, 3), kept[0].sequence);
+}
+
+test "a free-form compaction note names its chat and counts only in that chat's failures" {
+    reset();
+    defer reset();
+    openChat(1);
+    openChat(2);
+    log(.{ .turn_id = 4, .chat = 1 }, true, "compaction notes follow-up failed err={s}", .{"ModelFailed"});
+    var events: [1]Event = undefined;
+    try std.testing.expectEqual(@as(usize, 1), snapshot(&events));
+    try std.testing.expectEqual(@as(u64, 1), events[0].chat);
+    try std.testing.expectEqual(@as(u64, 4), events[0].turn_id);
+    try std.testing.expectEqual(@as(?u64, 1), chatFailureCount(1));
+    try std.testing.expectEqual(@as(?u64, 0), chatFailureCount(2));
 }
 
 test "the compaction failure ring keeps the newest failures in order and a reset clears it" {

@@ -1929,7 +1929,8 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
                 return;
             }
-            const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, job.model);
+            const trace_ctx: debug_trace.TraceContext = .{ .turn_id = job.turn_id, .chat = traceChat(app, agent) };
+            const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, job.model, trace_ctx);
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
             provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
@@ -1981,7 +1982,7 @@ pub fn Runtime(comptime App: type) type {
             // Raw turns fx's own summary kept with reasoning this route binds
             // go into a new summary with every other turn, however small, as
             // the next turn would compact them.
-            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
+            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history, trace_ctx);
             var note: ManualCompactionNote = .{ .arena = arena, .deps = &deps, .model = job.model };
             // Restores the conversation's calibration, which tells the size
             // of the last request its model took.
@@ -2001,7 +2002,7 @@ pub fn Runtime(comptime App: type) type {
                     .caller = summary_model.caller(),
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
                     .cancel_flag = &agent.worker.worker_cancel_requested,
-                    .trace_ctx = .{ .turn_id = job.turn_id, .chat = traceChat(app, agent) },
+                    .trace_ctx = trace_ctx,
                     .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
                     .toolbox_name = toolbox.call_name,
                     .fold_every_turn = refold != null,
