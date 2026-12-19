@@ -664,6 +664,82 @@ test("a follow-up over its room keeps the ID and both ends of a long entry the f
   }
 }, 120_000);
 
+// A notes reply with none of the parts notes have, such as a refusal, is not
+// saved as notes (FXC-2040). fx tells the model what its reply lacked and
+// asks once more; when that reply has no notes either, or fails, the turns
+// stay exact without notes. The person sees nothing of it.
+const REFUSAL = "I cannot provide these notes.";
+const formlessAsk = "Your last reply to this request held none of the parts these notes must have:";
+for (const retry of ["notes", "refusal", "error"] as const) test(`a notes reply with no notes is asked once more and never saved as notes (retry: ${retry})`, async () => {
+  let reads = 0, compactions = 0, compacting = false;
+  const followUps: string[] = [];
+  const after: string[] = [];
+  const session = followUpSession(`formless-${retry}`, (request) => {
+    const text = lastUserText(request);
+    // The request asked again repeats the first, so it is matched first.
+    if (text.includes(formlessAsk) || text.includes(followUpAsk)) {
+      followUps.push(text);
+      if (retry === "notes") return fakeGatewayFinalText(`${turnNotes(turnHeadings(text), "Read the note.")}\n\nFacts:\nF1 (T1): the note says a short note`);
+      if (retry === "refusal") return fakeGatewayFinalText(REFUSAL);
+      return Response.json({ error: { type: "invalid_request_error", message: "Synthetic follow-up rejection." } }, { status: 400 });
+    }
+    if (text.includes("Write the compaction notes")) {
+      compactions += 1;
+      compacting = true;
+      return fakeGatewayFinalText(REFUSAL);
+    }
+    if (compacting) after.push(JSON.stringify(request));
+    if (request.prompt.at(-1)?.role === "tool") return finalTextWithoutUsage(Array.from({ length: 1200 }, (_, n) => `TURN_${reads} line ${n}: earlier work kept only by the summary.\n`).join(""));
+    reads += 1;
+    return fakeGatewayToolCall(`read_${reads}`, "read_file", { path: "note.txt" });
+  });
+  let passed = false;
+  try {
+    const id = (await session.ask([], "Read note.txt.")).session_id;
+    let compacted: any;
+    for (let turn = 2; turn <= 30 && compactions === 0; turn++) {
+      const result: any = await session.ask(["--resume", id], `Turn ${turn}: read note.txt.`);
+      if (compactions > 0) compacted = result;
+    }
+    expect(compactions).toBe(1);
+    const latest = session.latestCheckpoint(id);
+    expect(JSON.stringify(latest).includes(REFUSAL)).toBe(false);
+    // One more request, which says what the reply lacked and lists the turns.
+    // A refused one may go once more to another model family, as any notes
+    // request does.
+    if (retry === "error") expect(followUps.length).toBeGreaterThanOrEqual(1);
+    else expect(followUps.length).toBe(1);
+    for (const followUp of followUps) {
+      expect(followUp.includes(formlessAsk)).toBe(true);
+      expect(turnHeadings(followUp).length).toBeGreaterThan(1);
+    }
+    // Nothing on screen or in the JSON says it happened.
+    expect(compacted.notices).toEqual([]);
+    const worked = latest.turns.filter((turn: { tools: unknown[] }) => turn.tools.length > 0);
+    expect(worked.length).toBeGreaterThan(1);
+    if (retry === "notes") {
+      for (const turn of worked) expect(turn.work).toBe("Read the note.");
+      expect(latest.entries.map((entry: { id: string }) => entry.id)).toEqual(["F1"]);
+    } else {
+      // The exact summary: the user's messages, the final replies, and a
+      // line for each tool call, with no notes.
+      for (const turn of worked) {
+        expect(turn.work).toBe("");
+        expect(turn.users.length).toBeGreaterThan(0);
+        expect(turn.final).toContain("earlier work kept only by the summary");
+        for (const tool of turn.tools) expect(tool.why).toBe("");
+      }
+      expect(latest.entries).toEqual([]);
+    }
+    // The turn's own request after the compaction never carries the refusal.
+    expect(after.length).toBeGreaterThan(0);
+    expect(after.filter((body) => body.includes(REFUSAL)).length).toBe(0);
+    passed = true;
+  } finally {
+    session.done(passed);
+  }
+}, 180_000);
+
 /// The rule entry an automatic compaction saves when the summary quotes
 /// `quoted` as the user's rule, after a saved question's result is rewritten
 /// to `answers`.

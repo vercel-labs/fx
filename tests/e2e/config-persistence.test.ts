@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { compactionNotes } from "./fixtures/compaction-notes";
 import { createConfiguredProviderFixture, completion as configuredCompletion, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import {
   chmodSync,
@@ -282,7 +283,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
     let replies = 0;
     let read = false;
     const fixture = createConfiguredProviderFixture(body => {
-      if (!body.tools?.length) return configuredCompletion(body.model, "provider summary");
+      if (!body.tools?.length) return configuredCompletion(body.model, compactionNotes("provider summary"));
       // The first turn reads a file, so compaction has work to summarize.
       if (!read) {
         read = true;

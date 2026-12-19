@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { compactionNotes } from "./fixtures/compaction-notes";
 import { execFileSync, spawnSync } from "node:child_process";
 import { processAlive as isProcessAlive } from "./process-alive";
 import { createServer, type AddressInfo, type Socket } from "node:net";
@@ -10268,8 +10269,12 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(body).toContain("REPLAY_RESULT_SENTINEL");
         // The manual compaction folds the first one away, and these notes
         // leave out its summary, so the summary is asked for once more.
-        if (summaries === 3) expect(body).toContain("Your notes left out the summary of the earlier compacted conversation.");
-        return fakeGatewayFinalText("The prior reads completed. Preserve REPLAY_RESULT_SENTINEL and continue without repeating completed reads.");
+        const notes = "The prior reads completed. Preserve REPLAY_RESULT_SENTINEL and continue without repeating completed reads.";
+        if (summaries === 3) {
+          expect(body).toContain("Your notes left out the summary of the earlier compacted conversation.");
+          return fakeGatewayFinalText(`Earlier:\n${notes}`);
+        }
+        return fakeGatewayFinalText(compactionNotes(notes));
       }
       ordinary++;
       if (ordinary === 6) {
@@ -10321,7 +10326,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       const latest = await runFx(["session", "last", "--json"], { cwd: root.workspace, env });
       expect(latest.code).toBe(0);
       const id = JSON.parse(latest.stdout).id;
-      // Asked for only the summary, the reply without its heading is the
+      // Asked for only the summary, the reply under its heading is the
       // summary of the folded compaction.
       const compacted = await runFx(["session", "--id", id, "--json"], { cwd: root.workspace, env });
       expect(compacted.code).toBe(0);
@@ -10663,7 +10668,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             expect(sourceHandle).not.toBe("");
             expect(body).toContain(sourceHandle);
             if (compactions === 1) return fakeGatewayFinalText("");
-            return fakeGatewayFinalText(`The command ran once. Read ${sourceHandle} at byte 65300 to recover the clipped tail. Do not repeat the command.`);
+            return fakeGatewayFinalText(compactionNotes(`The command ran once. Read ${sourceHandle} at byte 65300 to recover the clipped tail. Do not repeat the command.`));
           }
           switch (step++) {
             case 0:
@@ -10806,7 +10811,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         }),
         fakeGatewayFinalText("SECOND_REPLY_COMPACTION_SENTINEL"),
         fakeGatewayFinalText(
-          "Continue the compacted session. Preserve FIRST_PROMPT_COMPACTION_SENTINEL and SECOND_PROMPT_COMPACTION_SENTINEL.",
+          compactionNotes("Continue the compacted session. Preserve FIRST_PROMPT_COMPACTION_SENTINEL and SECOND_PROMPT_COMPACTION_SENTINEL."),
         ),
         fakeGatewayFinalText("compaction restart complete"),
         fakeGatewayFinalText("Turn 2\nIn between: Second compaction preserved the restored session.\n\nEarlier:\nThe user sent two sentinel prompts and restarted fx."),
@@ -11059,7 +11064,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             expect(body).toContain("[Tool result T2: subagent]");
             expect(body).toContain("aborted by user");
             diagnosticHandle = "T2";
-            return fakeGatewayFinalText(`The subagent wait was cancelled, not completed. Its diagnostic is ${diagnosticHandle}. Continue without repeating it.`);
+            return fakeGatewayFinalText(compactionNotes(`The subagent wait was cancelled, not completed. Its diagnostic is ${diagnosticHandle}. Continue without repeating it.`));
           }
           // A subagent never carries main's first prompt.
           if (!body.includes("Run the requested subagent.")) return held.response;
@@ -11365,7 +11370,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         switch (index) {
           case 1: return fakeGatewayFinalText("SKILL_BEFORE_COMPACTION_COMPLETE");
           case 2: return fakeGatewayFinalText("SECOND_COMPACTION_TURN_COMPLETE");
-          case 3: return fakeGatewayFinalText("Continue the explicit skill workflow when the user asks.");
+          case 3: return fakeGatewayFinalText(compactionNotes("Continue the explicit skill workflow when the user asks."));
           case 5: return fakeGatewayFinalText("SKILL_AFTER_COMPACTION_COMPLETE");
           default: return new Response("unexpected request", { status: 500 });
         }

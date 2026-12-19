@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "./e2e-part";
+import { compactionNotes } from "./fixtures/compaction-notes";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -14291,7 +14292,7 @@ tmuxTest(
       fakeGatewayToolCall("compact-auth-read", "read_file", { path: "compact-auth-notes.txt" }),
       fakeGatewayFinalText("COMPACT_AUTH_FIRST_REPLY"),
       fakeGatewayFinalText("COMPACT_AUTH_SECOND_REPLY"),
-      fakeGatewayFinalText("The conversation established COMPACT_AUTH_FIRST and COMPACT_AUTH_SECOND."),
+      fakeGatewayFinalText(compactionNotes("The conversation established COMPACT_AUTH_FIRST and COMPACT_AUTH_SECOND.")),
       fakeGatewayFinalText("COMPACT_AUTH_CONTINUED"),
     ]);
     oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, { tokenDelayMs: 2_000 });
