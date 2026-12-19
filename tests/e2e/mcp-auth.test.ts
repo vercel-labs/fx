@@ -4244,6 +4244,7 @@ describe("MCP login", () => {
     // fx adds offline_access when the authorization server lists it, as
     // the stand-in does; Slack doesn't list it.
     expect(opened.searchParams.get("scope")!.split(" ").filter((x) => x !== "offline_access").sort()).toEqual([
+      "canvases:read", "canvases:write",
       "channels:history", "channels:read", "channels:write", "chat:write", "emoji:read", "files:write",
       "groups:history", "groups:read", "im:history", "im:read", "mpim:history", "mpim:read",
       "search:read.im", "search:read.mpim", "search:read.private", "search:read.public", "search:read.users", "users:read",
@@ -4263,6 +4264,47 @@ describe("MCP login", () => {
     expect(auth.refreshes).toBe(1);
     const refresh = auth.requests.find((r) => r.path === "/token" && new URLSearchParams(r.body).get("grant_type") === "refresh_token");
     expect(new URLSearchParams(refresh!.body).get("client_secret")).toBeNull();
+  }, 60_000);
+
+  // fx's Slack app gained the canvas scopes after people had signed in.
+  test("a Slack login from before the canvas scopes stays ready, and signing in again asks for them with the scopes it holds", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url, { slackBridgeClientId: FX_SLACK_CLIENT_ID, slackLocalhostRedirect: true, challengeScope: "chat:write" });
+    const root = createRoot(auth, true, "http", auth.url, true, FX_SLACK_CLIENT_ID);
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = probe.port;
+    probe.stop(true);
+    const before = [
+      "channels:history", "channels:read", "channels:write", "chat:write", "emoji:read", "files:write",
+      "groups:history", "groups:read", "im:history", "im:read", "mpim:history", "mpim:read",
+      "search:read.im", "search:read.mpim", "search:read.private", "search:read.public", "search:read.users", "users:read",
+    ];
+    const profilePath = join(root.home, ".fx", "mcp.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    const setOauth = (oauth: Record<string, unknown>) => {
+      profile.mcp.fixture.oauth = { client_id: FX_SLACK_CLIENT_ID, callback_port: port, ...oauth };
+      writeFileSync(profilePath, JSON.stringify(profile));
+    };
+    const env = { ...v2Env(root), FX_TEST_SLACK_ORIGIN: new URL(auth.url).origin };
+    const askedScopes = () =>
+      new URL(readFileSync(root.openLog, "utf8").trim()).searchParams.get("scope")!.split(" ").filter((x) => x !== "offline_access").sort();
+    // The login an older fx made, with the app's scopes of that time.
+    setOauth({ scopes: before });
+    const first = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(first.stderr).toBe("");
+    expectExit0(first);
+    expect(askedScopes()).toEqual(before);
+    // This fx asks for the app's scopes of today; the old login still works.
+    setOauth({});
+    const show = await runFx(["mcp", "show", "fixture", "--json"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(show.stderr).toBe("");
+    expect(JSON.parse(show.stdout).status).toBe("ready");
+    const again = await runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
+    expect(again.stderr).toBe("");
+    expectExit0(again);
+    expect(again.stdout).toContain("Signed in to fixture.");
+    expect(askedScopes()).toEqual(["canvases:read", "canvases:write", ...before].sort());
+    expect(auth.tokenExchanges).toBe(2);
   }, 60_000);
 
   test("a sign-in whose fixed callback port is taken says so, and sends nothing", async () => {

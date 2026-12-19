@@ -20,7 +20,7 @@ pub const client_id = "12364000946.12017137861236";
 pub const callback_port: u16 = 3118;
 
 /// The user scopes fx's Slack app has; it may ask for no others.
-pub const scopes = "channels:history channels:read channels:write chat:write emoji:read files:write groups:history groups:read im:history im:read mpim:history mpim:read search:read.im search:read.mpim search:read.private search:read.public search:read.users users:read";
+pub const scopes = "canvases:read canvases:write channels:history channels:read channels:write chat:write emoji:read files:write groups:history groups:read im:history im:read mpim:history mpim:read search:read.im search:read.mpim search:read.private search:read.public search:read.users users:read";
 
 /// Whether `url` is Slack's MCP server.
 pub fn isSlack(url: ?[]const u8) bool {
@@ -69,6 +69,18 @@ test "only Slack's MCP server, and only a loopback test stand-in" {
     try testing.expect(!loopbackOrigin("http://127.0.0.1:80"));
     try testing.expect(!loopbackOrigin("https://evil.example"));
     try testing.expect(!loopbackOrigin("http://127.0.0.1:8080/x"));
+}
+
+test "fx's Slack app asks for the canvas scopes, so Slack's server lists its canvas tools" {
+    var names = std.mem.tokenizeScalar(u8, scopes, ' ');
+    var read = false;
+    var write = false;
+    while (names.next()) |name| {
+        if (std.mem.eql(u8, name, "canvases:read")) read = true;
+        if (std.mem.eql(u8, name, "canvases:write")) write = true;
+    }
+    try testing.expect(read);
+    try testing.expect(write);
 }
 
 test "fx's Slack app signs in only to Slack's MCP server, or a test stand-in's own" {

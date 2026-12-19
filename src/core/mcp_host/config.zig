@@ -498,6 +498,8 @@ test "Slack signs in as fx's Slack app on port 3118 with the app's scopes, unles
     try testing.expect(r.servers[0].slack_app);
     try testing.expectEqual(@as(?u16, 3118), r.servers[0].callback_port);
     try testing.expectEqualStrings(slack.scopes, r.engine[0].auth.scopes.?);
+    // The engine keeps no more scope names than this and drops the rest, and a challenge adds its own.
+    try testing.expect(std.mem.count(u8, slack.scopes, " ") + 1 < mcp.auth.oauth.max_scopes);
     try testing.expectEqualStrings("https://mcp.slack.com/", r.engine[0].auth.resource.?);
     try testing.expectEqualStrings("my-app", r.engine[1].auth.client_id.?);
     try testing.expect(!r.servers[1].slack_app);
