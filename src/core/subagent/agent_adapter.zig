@@ -1393,14 +1393,10 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
             const metrics = context.turn.live_metrics orelse return;
             var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
             defer arena.deinit();
-            const call: types.ToolCall = .{
-                .id = started.id.call_id,
-                .name = started.tool_name,
-                .arguments_json = started.arguments_json orelse "{}",
-                .mcp_tool = started.mcp_tool,
-                .toolbox_entry = started.toolbox_entry,
-                .mcp_server_hint = started.mcp_server_hint,
-            };
+            var call = started.shownCall();
+            call.mcp_tool = started.mcp_tool;
+            call.toolbox_entry = started.toolbox_entry;
+            call.mcp_server_hint = started.mcp_server_hint;
             const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
             const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;
             metrics.callStarted(started.id.call_id, label, io_mod.milliTimestamp());

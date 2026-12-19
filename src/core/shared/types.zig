@@ -496,6 +496,18 @@ pub const ToolLifecycleEvent = union(enum) {
         /// once, and nothing writes the row again. Borrowed for this push
         /// only.
         cancelled_summary: ?[]const u8 = null,
+
+        /// The call a host names from this start: its id, its tool, its
+        /// masked arguments, and whether its own arguments read, so a label
+        /// built from it follows the rule its own row follows.
+        pub fn shownCall(self: @This()) ToolCall {
+            return .{
+                .id = self.id.call_id,
+                .name = self.tool_name,
+                .arguments_json = self.arguments_json orelse "{}",
+                .argument_integrity = self.argument_integrity,
+            };
+        }
     },
     progress: struct {
         id: ToolLifecycleId,
@@ -6102,4 +6114,19 @@ test "copying permission grants keeps each shell epoch" {
     const copy = try dupePermissionGrantSlice(alloc, &grants);
     defer freePermissionGrantSlice(alloc, copy);
     try std.testing.expectEqual(@as(u64, 3), copy[0].shell_epoch);
+}
+
+test "a start's shown call keeps whether the call's own arguments read" {
+    const event: ToolLifecycleEvent = .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "call_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .argument_integrity = .malformed_json,
+    } };
+    const call = event.authoritative_started.shownCall();
+    try std.testing.expectEqualStrings("call_1", call.id);
+    try std.testing.expectEqualStrings("shell", call.name);
+    try std.testing.expectEqualStrings("{}", call.arguments_json);
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, call.argument_integrity);
 }

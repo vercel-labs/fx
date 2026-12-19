@@ -61,8 +61,7 @@ const YoloWarning = struct {
     pub fn tick(self: *YoloWarning, now_ms: i64) bool {
         if (!self.active) return false;
         const started = self.visible_since_ms orelse return false;
-        const elapsed = @max(@as(i64, 0), now_ms - started);
-        if (elapsed < self.remaining_visible_ms) return false;
+        if (io_mod.elapsedMs(started, now_ms) < self.remaining_visible_ms) return false;
         self.active = false;
         self.remaining_visible_ms = 0;
         self.visible_since_ms = null;
@@ -71,8 +70,8 @@ const YoloWarning = struct {
 
     fn pause(self: *YoloWarning, now_ms: i64) void {
         const started = self.visible_since_ms orelse return;
-        const elapsed = @max(@as(i64, 0), now_ms - started);
-        self.remaining_visible_ms = @max(@as(i64, 0), self.remaining_visible_ms - elapsed);
+        const elapsed = io_mod.elapsedMs(started, now_ms);
+        self.remaining_visible_ms = if (elapsed >= self.remaining_visible_ms) 0 else self.remaining_visible_ms - @as(i64, @intCast(elapsed));
         self.visible_since_ms = null;
         if (self.remaining_visible_ms == 0) self.active = false;
     }
@@ -845,6 +844,20 @@ test "yolo warning counts only committed visible intervals" {
     warning.frameCommitted(12_000, true);
     try std.testing.expect(!warning.tick(14_999));
     try std.testing.expect(warning.tick(15_000));
+}
+
+test "yolo warning never overflows on clocks at the ends of i64" {
+    var shown = YoloWarning{};
+    shown.arm();
+    shown.frameCommitted(std.math.minInt(i64), true);
+    try std.testing.expect(shown.tick(std.math.maxInt(i64)));
+
+    var paused = YoloWarning{};
+    paused.arm();
+    paused.frameCommitted(std.math.minInt(i64), true);
+    paused.frameCommitted(std.math.maxInt(i64), false);
+    try std.testing.expectEqual(@as(i64, 0), paused.remaining_visible_ms);
+    try std.testing.expect(!paused.active);
 }
 
 test "failed yolo acknowledgment is attempted at most once per process" {

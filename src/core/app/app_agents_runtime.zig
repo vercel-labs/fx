@@ -5855,14 +5855,10 @@ pub fn Runtime(comptime App: type) type {
                     const arena = arena_state.allocator();
                     // The start carries the names of the MCP tool it runs,
                     // so the label names it in words as the child's rows do.
-                    const call: types.ToolCall = .{
-                        .id = started.id.call_id,
-                        .name = started.tool_name,
-                        .arguments_json = started.arguments_json orelse "{}",
-                        .mcp_tool = started.mcp_tool,
-                        .toolbox_entry = started.toolbox_entry,
-                        .mcp_server_hint = started.mcp_server_hint,
-                    };
+                    var call = started.shownCall();
+                    call.mcp_tool = started.mcp_tool;
+                    call.toolbox_entry = started.toolbox_entry;
+                    call.mcp_server_hint = started.mcp_server_hint;
                     // The plain label, as fx ask names the call; the screen's
                     // own rows are styled.
                     const label = if (comptime @hasDecl(App, "toolRegistry") and @hasDecl(App, "resolveToolActionDisplayTarget")) label: {

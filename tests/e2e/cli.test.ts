@@ -18580,6 +18580,119 @@ describe("cli: ask stream events", () => {
   );
 
   test(
+    "fx ask JSON stderr holds no secret across a long line, between stdout and stderr, or after a line continuation",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const opaque = ["OPAQUE_LONG_LINE_991", "OPAQUE_MIXED_STREAMS_992", "OpaqueMysqlVal993", "OpaqueQuoteVal994"];
+      // Each command writes its value with printf, so the command's own text never holds it.
+      // The secret word ends a line past the held line's cap, split where the runner flushes.
+      const longLine = `head -c 65536 /dev/zero | tr '\\0' a; sleep 0.3; printf '%sapi_' "$(head -c 4092 /dev/zero | tr '\\0' a)"; sleep 0.3; printf 'key=OPAQUE_%s\\n' LONG_LINE_991; echo after-long-line`;
+      // A stdout line that ends in part of a secret word, a stderr line, then the rest of the stdout line.
+      const mixedStreams = `head -c 4092 /dev/zero | tr '\\0' a; printf 'api_'; sleep 0.3; printf 'x\\n' >&2; sleep 0.3; printf 'key=OPAQUE_%s\\n' MIXED_STREAMS_992`;
+      // Passwords that a mask finds only with the line before.
+      const runOn = `printf 'mysql \\\\\\n  -pOpaque%s\\nmysql -p%sabc\\nOpaque%s%s\\nplain after\\n' MysqlVal993 "'" QuoteVal994 "'"`;
+      const commands = [longLine, mixedStreams, runOn];
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        const command = commands[step - 1];
+        if (command === undefined) return fakeGatewayFinalText("DONE_HELD_OUTPUT");
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: `call_${step}`, toolName: "shell", input: { command } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-held-output-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        for (const mode of ["--json", "--stream-events"]) {
+          step = 0;
+          const run = await runFx(["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run the commands"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+          expect(run.code, run.stderr).toBe(0);
+          expect(opaque.filter((value) => run.stdout.includes(value)), `${mode} stdout`).toEqual([]);
+          expect(opaque.filter((value) => run.stderr.includes(value)), `${mode} stderr`).toEqual([]);
+          // Nothing of a command shows after a line past the cap.
+          expect(run.stderr, mode).toContain("…[cut at a line longer than 65536 bytes]");
+          expect(run.stderr, mode).not.toContain("after-long-line");
+          // The stderr line still shows on its own line, and the stdout line is cut whole.
+          expect(run.stderr, mode).toMatch(/^x$/m);
+          expect(run.stderr, mode).toContain(SECRET_CUT_MARKER);
+          // A password after a line continuation is masked with the line before it.
+          expect(run.stderr, mode).toContain("mysql \\\n  -p[redacted]\n");
+          // A quote the password leaves open could cover the next lines, so nothing after it shows.
+          expect(run.stderr, mode).toContain(`mysql -p'[redacted]\n${SECRET_CUT_MARKER}`);
+          expect(run.stderr, mode).not.toContain("\nplain after\n");
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask JSON stderr masks a cookie header and its value when they end on two streams",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      mkdirSync(workspace, { recursive: true });
+      const opaque = ["OPAQUE_COOKIE_997", "OPAQUE_COOKIE_998"];
+      // Each command writes its value with printf, so the command's own text never holds it.
+      // The header on stdout and the value on stderr, neither line ended when the command ends.
+      const headerFirst = `printf 'plain\\nCookie: '; sleep 0.3; printf 'sid=OPAQUE_%s' COOKIE_997 >&2`;
+      // The value on stdout and the header on stderr.
+      const valueFirst = `printf 'plain\\nsid=OPAQUE_%s' COOKIE_998; sleep 0.3; printf 'Cookie: ' >&2`;
+      const commands = [headerFirst, valueFirst];
+      let step = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        step += 1;
+        const command = commands[step - 1];
+        if (command === undefined) return fakeGatewayFinalText("DONE_SPLIT_COOKIE");
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: `call_${step}`, toolName: "shell", input: { command } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-ask-split-cookie-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        for (const mode of ["--json", "--stream-events"]) {
+          step = 0;
+          const run = await runFx(["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run the commands"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+          expect(run.code, run.stderr).toBe(0);
+          expect(opaque.filter((value) => run.stderr.includes(value)), `${mode} stderr`).toEqual([]);
+          // The line before each split still shows.
+          expect(run.stderr, mode).toMatch(/^plain$/m);
+          expect(run.stderr, mode).toContain(SECRET_CUT_MARKER);
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx ask JSON keeps a secret masked when the tool-result budget cuts its key away, in both modes",
     async () => {
       const home = createIsolatedTestHome();
