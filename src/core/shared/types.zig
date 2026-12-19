@@ -2163,6 +2163,8 @@ pub const ModelCallRecord = struct {
     /// The model the request asked for: a model ID of up to
     /// `durable_model.max_bytes` (`validModelCallModel`).
     model: []const u8,
+    /// The reasoning effort the request sent, when it sent one.
+    effort: ?[]const u8 = null,
     served_by: ?[]const u8 = null,
     /// The model that answered in place of the requested one, when a custom
     /// connection's reply named a different model. Null otherwise.
@@ -2289,6 +2291,8 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     errdefer alloc.free(copy.provider);
     copy.model = try alloc.dupe(u8, record.model);
     errdefer alloc.free(copy.model);
+    copy.effort = try dupeOptionalText(alloc, record.effort);
+    errdefer if (copy.effort) |text| alloc.free(text);
     copy.served_by = try dupeOptionalText(alloc, record.served_by);
     errdefer if (copy.served_by) |text| alloc.free(text);
     copy.served_model = try dupeOptionalText(alloc, record.served_model);
@@ -2316,7 +2320,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.failure_detail, record.retry_cause, record.resent_cause }) |text| {
+    inline for (.{ record.effort, record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.failure_detail, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| alloc.free(value);
     }
 }

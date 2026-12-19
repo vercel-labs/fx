@@ -10985,6 +10985,9 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "{\"at_ms\":1,\"outcome\":\"failed\",\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"provider_error\",\"failure_detail\":\"cyber_policy: flagged\"}",
             "{\"at_ms\":1,\"outcome\":\"failed\",\"provider\":\"gateway\",\"model\":\"m\",\"failure\":\"provider_error\",\"failure_detail\":\"x\\u001b[2J\"}",
             "{\"at_ms\":-5,\"provider\":\"\",\"model\":\"m\",\"outcome\":\"exploded\"}",
+            "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\"}",
+            "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"\\u001b[2J\"}",
+            "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"\"}",
             // A subagent start (D101).
             "{\"call_id\":\"call-start\"}",
             // A cancelled wait (D102), with names and with names to refuse.
@@ -11220,7 +11223,7 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
     if (try decodeModelCall(arena_state.allocator(), buffer[0..len])) |record| {
         try std.testing.expect(types.validModelCallText(record.provider));
         try session_event.validateConversationEventShape(.{ .model_call = record }, session_event.conversation_schema_version);
-        inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.failure_detail, record.retry_cause, record.resent_cause }) |text| {
+        inline for (.{ record.effort, record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.failure_detail, record.retry_cause, record.resent_cause }) |text| {
             if (text) |value| try std.testing.expect(types.validModelCallText(value));
         }
     }
@@ -13455,6 +13458,32 @@ test "a model call record keeps its retry causes through the session log, and an
     // A save never holds such words: the write check refuses them.
     try testing.expect(!session_event.modelCallRecordReadable(.{ .at_ms = 1, .provider = "gateway", .model = "m", .resent_cause = "x\x1b[2J" }));
     try testing.expect(session_event.modelCallRecordReadable(types.withShowableFailureWords(.{ .at_ms = 1, .provider = "gateway", .model = "m", .resent_cause = "x\x1b[2J" })));
+}
+
+test "a model call record keeps its sent effort through the session log, and an older one without it reads" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const decoded = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\"}")) orelse return error.TestUnexpectedResult;
+    var out: std.Io.Writer.Allocating = .init(a);
+    try std.json.Stringify.value(decoded, .{}, &out.writer);
+    try testing.expect(std.mem.find(u8, out.written(), "\"effort\":\"high\"") != null);
+    try testing.expectEqualStrings("high", decoded.effort.?);
+
+    const older = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\"}")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?[]const u8, null), older.effort);
+    const none = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"effort\":null}")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?[]const u8, null), none.effort);
+
+    for ([_][]const u8{
+        "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"\"}",
+        "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"x\\u001b[2J\"}",
+        "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"effort\":[104]}",
+    }) |bad| {
+        try testing.expect((try decodeModelCall(a, bad)) == null);
+    }
+    try testing.expect(!session_event.modelCallRecordReadable(.{ .at_ms = 1, .provider = "gateway", .model = "m", .effort = "" }));
+    try testing.expect(!session_event.modelCallRecordReadable(.{ .at_ms = 1, .provider = "gateway", .model = "m", .effort = "x\x1b[2J" }));
 }
 
 test "a resume keeps the tries of calls whose saved retry cause Ctrl+O may not show" {
