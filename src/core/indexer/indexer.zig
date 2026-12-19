@@ -20,11 +20,13 @@ const Allocator = std.mem.Allocator;
 
 pub const Kind = scan_mod.Kind;
 pub const Entry = scan_mod.Entry;
+pub const FileFilter = scan_mod.FileFilter;
 pub const ScanResult = scan_mod.Result;
 pub const ScanError = scan_mod.Error;
 pub const ImmediateOptions = scan_mod.ImmediateOptions;
 pub const ImmediateFiles = scan_mod.ImmediateFiles;
 pub const default_skipped_names = scan_mod.default_skipped_names;
+pub const default_max_visited_files = scan_mod.default_max_visited_files;
 /// The environment variables that locate git config. A saved listing is valid
 /// only under the values it was built with.
 pub const config_environment_names = git_config.environment_names;

@@ -900,6 +900,10 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Set, and the question cancelled, at the first capability question only.
     cancel_first_capability_resolution: ?*std.atomic.Value(bool) = null,
     cancel_after_capability_resolution: ?*std.atomic.Value(bool) = null,
+    /// The catalog goes down as the turn asks about this model, as an
+    /// outage that starts after the turn began: `catalog_failure` reads
+    /// `.gateway_unavailable` from then on.
+    catalog_down_on_resolving: ?[]const u8 = null,
     credential_refresh_tokens: []const []const u8 = &.{},
     /// The team each refreshed token comes with, by index; past its end, or
     /// null, the refresh keeps the request's team.
@@ -1429,6 +1433,9 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.cancel_on_capability_resolution) |cancel_flag| {
             cancel_flag.store(true, .seq_cst);
             return error.Cancelled;
+        }
+        if (self.catalog_down_on_resolving) |down_model| {
+            if (std.mem.eql(u8, down_model, model)) self.catalog_failure = .gateway_unavailable;
         }
         const capabilities = blk: {
             for (self.capability_overrides) |override| {

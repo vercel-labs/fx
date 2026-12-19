@@ -1877,6 +1877,18 @@ pub fn Runtime(comptime App: type) type {
             app.sign_in_target = if (subagent) agent else null;
         }
 
+        /// `agent`'s wait waits for the sign-in already open, such as one
+        /// main opened: a subagent takes it as the sign-in for its wait, as
+        /// if it had opened it, so its card goes back and the sign-in shows
+        /// (`viewSignInHoldsItem`). A sign-in that already serves a
+        /// subagent's wait stays that subagent's, and main's or an
+        /// instance's wait changes nothing.
+        pub fn adoptSignInTarget(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "sign_in_target")) return;
+            if (app.sign_in_target != null) return;
+            noteSignInTarget(app, agent);
+        }
+
         /// Forgets the subagent once its sign-in has closed, so its card
         /// comes back and a later sign-in main opens is main's own.
         pub fn settleSignInTarget(app: *App) void {

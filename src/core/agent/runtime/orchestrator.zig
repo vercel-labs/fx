@@ -6605,7 +6605,7 @@ fn settledAttemptToolEvidence(
     if (disposition != .interrupted and disposition != .provider_failure) return evidence;
     if (evidence != .uncertain) return evidence;
     const calls: []const types.ToolCall = if (completion) |value| value.tool_calls else &.{};
-    if (!stream_ctx.saw_provider_tool_start and !hasProviderExecutedCall(calls)) {
+    if (!stream_ctx.saw_provider_tool_start and !types.hasProviderExecutedCall(calls)) {
         return if (calls.len == 0) evidence else .proven_unexecuted;
     }
     if (stream_ctx.saw_unrepeatable_provider_tool_start) return .uncertain;
@@ -7780,8 +7780,12 @@ fn settledCallRecord(
     cancel_flag: *const std.atomic.Value(bool),
     request_cost: ?runtime_prompt_context.RequestCost,
     history: []const HistoryTurn,
+    saw_provider_tool_start: bool,
 ) types.ModelCallRecord {
     var record = model_call_record.ofResult(provider.label(), model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
+    if (streamSucceeded(result.*)) {
+        record.provider_executed_tools = completionRanProviderTools(streamCompletion(result.*), saw_provider_tool_start);
+    }
     if (record.outcome == .completed) if (unansweredReply(streamCompletion(result.*))) |failure| {
         record.outcome = .failed;
         record.failure = failure;
@@ -7842,7 +7846,7 @@ test "a failed call's record keeps the provider's words on one line, with the ca
         .detail = @constCast("{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"Invalid prompt: flagged as potentially violating our usage policy.\"}}"),
     } };
     for ([_]runtime_gateway_step.StreamResult{ refused, rejected }, [_][]const u8{ "cyber_policy: This content was flagged", "invalid_prompt" }) |result, start| {
-        const record = settledCallRecord(arena, key, &gateway, "test/model", 0, &result, &not_cancelled, null, &.{});
+        const record = settledCallRecord(arena, key, &gateway, "test/model", 0, &result, &not_cancelled, null, &.{}, false);
         try std.testing.expectEqual(types.ModelCallOutcome.failed, record.outcome);
         const detail = record.failure_detail orelse return error.TestUnexpectedResult;
         try std.testing.expect(std.mem.find(u8, detail, start) != null);
@@ -7851,7 +7855,7 @@ test "a failed call's record keeps the provider's words on one line, with the ca
     }
     // A reply that answered keeps no words.
     const answered: runtime_gateway_step.StreamResult = .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
-    try std.testing.expectEqual(@as(?[]const u8, null), settledCallRecord(arena, key, &gateway, "m", 0, &answered, &not_cancelled, null, &.{}).failure_detail);
+    try std.testing.expectEqual(@as(?[]const u8, null), settledCallRecord(arena, key, &gateway, "m", 0, &answered, &not_cancelled, null, &.{}, false).failure_detail);
 }
 
 test "a failed call's record masks a password field in an error object it saves as JSON" {
@@ -7868,7 +7872,7 @@ test "a failed call's record masks a password field in an error object it saves 
         .provider_failure_cause = .non_retryable,
         .provider_failure_detail = "{\"type\":\"upstream_auth\",\"password\":\"" ++ password ++ "\"}",
     } } };
-    const record = settledCallRecord(arena, "fixture-secret-key", &gateway, "test/model", 0, &refused, &not_cancelled, null, &.{});
+    const record = settledCallRecord(arena, "fixture-secret-key", &gateway, "test/model", 0, &refused, &not_cancelled, null, &.{}, false);
     const detail = record.failure_detail orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.find(u8, detail, "upstream_auth") != null);
     try std.testing.expect(std.mem.find(u8, detail, password) == null);
@@ -8430,15 +8434,6 @@ fn applyContinuedSelection(
     capabilities.* = deps.available_model_capabilities(deps.ctx, job.model);
     picked_settings.* = selection.settings;
     return true;
-}
-
-/// The effort and speed picked with a replacement model become the job's, so
-/// the continued request and the rest of its turn run with them.
-fn applyPickedSettings(job: *QueuedPrompt, settings: runtime_deps.PickedSettings) void {
-    job.agent_settings.effort = settings.effort;
-    job.agent_settings.effort_if_unlisted = null;
-    job.agent_settings.fast_mode = settings.fast_mode;
-    job.agent_settings.ultrafast_mode = settings.ultrafast_mode;
 }
 
 /// Tells the image route that the turn goes on with a picked model, so the
@@ -9150,11 +9145,8 @@ fn replayForProviderReply(
     return try deps.agent_stream_provider.projectReplay(arena, replay, &.{}, false, true);
 }
 
-fn hasProviderExecutedCall(tool_calls: []const types.ToolCall) bool {
-    for (tool_calls) |call| {
-        if (call.provenance == .provider_executed) return true;
-    }
-    return false;
+fn completionRanProviderTools(completion: types.ModelCompletion, saw_provider_tool_start: bool) bool {
+    return saw_provider_tool_start or types.hasProviderExecutedCall(completion.tool_calls);
 }
 
 noinline fn settle_deferred_tool_starts(
@@ -11558,6 +11550,14 @@ fn buildToolExecutionRootUserContext(
     );
 }
 
+/// Whether a request's images can go through the vision tool: the provider
+/// offers it, it is registered, and the model takes tools, since the fallback
+/// asks the model to call it.
+fn visionToolReachable(deps: *const AgentRuntimeDeps, config: Config, capabilities: model_capabilities.Capabilities) bool {
+    return config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null and
+        !capabilities.refuses_tools;
+}
+
 /// The vision tool mode the request offers, for the mode the image route chose.
 fn visionToolMode(mode: image_route.VisionMode) runtime_gateway_step.VisionToolMode {
     return switch (mode) {
@@ -12062,6 +12062,21 @@ test "a /compact takes the calibration its history saved for its own provider an
     // A provider and model with no saved call of their own get none.
     const elsewhere = try manualCompactionSize(arena, &agent, &history, .{}, 80, .gateway, "other/model");
     try std.testing.expect(elsewhere.correction == null);
+
+    // A later provider-executed call is skipped so its cumulative usage does not skew /compact sizing.
+    var poisoned = [_]types.ModelCallRecord{
+        calls[0],
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 800_000, .provider_executed_tools = true, .request_estimate = runtime_prompt_context.estimateOf(measured) },
+    };
+    const poisoned_history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .model_calls = &poisoned },
+    } }};
+    var fresh: runtime_agent.Agent = .{};
+    defer fresh.deinit(std.testing.allocator);
+    const sized = try manualCompactionSize(arena, &fresh, &poisoned_history, .{}, 80, .gateway, "fixture/model");
+    try std.testing.expectEqual(@as(usize, 90), sized.correction.?.measured);
 }
 
 test "compaction stays below a learned context window only where the catalog gives none" {
@@ -13190,7 +13205,9 @@ fn processQueuedPromptLoop(
     var pending_image_ids: []const usize = initial_pending_image_ids;
     var configured_first_tool_choice_pending = true;
     var active_presentation_group_id: ?types.ToolPresentationGroupId = null;
-    const selected_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
+    // The person's speed for this request: every save of the turn names it,
+    // and a model picked with another speed changes it below.
+    var selected_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
     const selected_ultrafast_mode = job.agent_settings.ultrafast_mode;
     const selection_changed = if (job.resumed.checkpoint) |checkpoint|
         recoverySelectionChanged(
@@ -13286,7 +13303,7 @@ fn processQueuedPromptLoop(
             pending_context_notes.clearRetainingCapacity();
         }
         current_step_index = step + 1;
-        const resend_effort = length_resend_effort;
+        var resend_effort = length_resend_effort;
         length_resend_effort = null;
         var step_effort = resend_effort orelse job.agent_settings.effort;
         if (deps.observer) |observer| if (!joined_by_steering) observer.beginStep(current_step_index);
@@ -13642,23 +13659,60 @@ fn processQueuedPromptLoop(
             }
             if (picked_settings) |settings| {
                 // The effort and speed picked with the model apply from this
-                // request on, as the line that announced the pick says.
-                applyPickedSettings(&job, settings);
-                step_effort = resend_effort orelse job.agent_settings.effort;
+                // request on, as the line that announced the pick says, and
+                // every later save of the turn names that speed as the
+                // person's. A lower effort that a cut reply of the old model
+                // asked for was that model's, so it goes with it.
+                settings.applyTo(&job.agent_settings);
+                resend_effort = null;
+                step_effort = job.agent_settings.effort;
                 route_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
-                // A turn whose model takes effort changes as messages asks
-                // for the picked effort with its update, which can change
-                // only while no step of the turn has a reply (D106), as after
-                // a compaction.
-                if (finalization.turn_effort != null and !hasAssistantStep(within_turn_suffix.items[compacted_suffix_len..])) {
-                    const asked = job.agent_settings.effort;
-                    const history = if (active_compaction_handoff != null) compaction_history else sentHistory(initial_job);
-                    const decision = try effort_anchor_state.decide(arena, history, request_capabilities.reasoning_efforts.slice(), asked);
-                    finalization.turn_effort = asked;
-                    effort_anchor = decision.anchor;
-                    finalization.effort_update = decision.update;
-                    current_user_effective.effort_update = decision.update;
+                selected_fast_mode = route_fast_mode;
+                // The picked model's levels and Fast support decide this
+                // request, as they decide a turn's first one: a model the
+                // held catalog does not describe is read once now. Images
+                // keep their own question (`image_route`).
+                var read_cancelled = false;
+                if (job.agent_settings.ultrafast_mode or requiresResolvedRequestCapabilities(
+                    false,
+                    false,
+                    job.agent_settings.effort,
+                    job.agent_settings.fast_mode,
+                    deps.agent_stream_provider.effortUpdates(job.model),
+                    request_capabilities,
+                )) {
+                    if (deps.resolve_model_capabilities(deps.ctx, arena, job.model)) |resolved| {
+                        request_capabilities = resolved;
+                    } else |err| {
+                        if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                        read_cancelled = true;
+                    }
                 }
+                // While no step of the turn has a reply, the turn decides its
+                // effort again for the picked model, as after a compaction
+                // (D106). A model that takes effort changes as messages gets
+                // the anchor and the picked effort as an update; any other
+                // gets the picked effort itself, and the turn saves no effort
+                // state, as any turn on such a model.
+                if (!hasAssistantStep(within_turn_suffix.items[compacted_suffix_len..])) {
+                    if (deps.agent_stream_provider.effortUpdates(job.model)) {
+                        const asked = job.agent_settings.effort;
+                        const history = if (active_compaction_handoff != null) compaction_history else sentHistory(initial_job);
+                        const decision = try effort_anchor_state.decide(arena, history, request_capabilities.reasoning_efforts.slice(), asked);
+                        finalization.turn_effort = asked;
+                        effort_anchor = decision.anchor;
+                        finalization.effort_update = decision.update;
+                    } else {
+                        finalization.turn_effort = null;
+                        effort_anchor = null;
+                        finalization.effort_update = null;
+                    }
+                    current_user_effective.effort_update = finalization.effort_update;
+                }
+                // A cancel during the read ends where every attempt starts,
+                // with the turn's effort state already the picked model's, so
+                // steering that joins there keeps none of the refused one's.
+                if (read_cancelled) continue :attempt;
             }
             gateway_model = job.model;
             // A resend without Fast keeps it off for the rest of this request.
@@ -13733,19 +13787,16 @@ fn processQueuedPromptLoop(
             // decision it returns (`tests/tla/image_route/spec/ImageRoute.tla`
             // OneSnapshot).
             const user_images = requestUserImages(recovery_source_messages, current_user_message_index);
-            const request_catalog_failure = if (deps.model_catalog_failure) |failure| failure(deps.ctx) else null;
-            // The fallback asks the model to call the vision tool, which a
-            // model that takes no tools cannot do.
-            const vision_fallback = config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null and
-                !request_capabilities.refuses_tools;
-            var image_event: image_route.Event = .{ .request_ready = .{
+            var request_catalog_failure = if (deps.model_catalog_failure) |failure| failure(deps.ctx) else null;
+            var image_request: image_route.Request = .{
                 .user_images = job.images.len > 0 or user_images.this_turn,
                 .earlier_images = user_images.earlier,
                 .pending_images = pending_image_ids.len > 0,
                 .tool_images = requestHasToolImages(recovery_source_messages),
-                .fallback = vision_fallback,
+                .fallback = visionToolReachable(deps, config, request_capabilities),
                 .catalog_down = request_catalog_failure != null,
-            } };
+            };
+            var image_event: image_route.Event = .{ .request_ready = image_request };
             var image_decision: ?image_route.Decision = null;
             var image_failure: ?image_route.FailReason = null;
             var notify_catalog_down = false;
@@ -13774,6 +13825,21 @@ fn processQueuedPromptLoop(
                     .fail => |reason| image_failure = reason,
                 };
                 image_event = reply orelse break;
+                // The reply can change the request's other facts too, as for
+                // a picked model the catalog fx held did not list: whether
+                // the model takes tools, and so can call the vision tool, and
+                // whether the catalog is down, which asking may have found
+                // out first. The core gets the request again with both, and
+                // the reply answers that newest request
+                // (`tests/tla/image_route/spec/ImageRoute.tla` RequestReady).
+                request_catalog_failure = if (deps.model_catalog_failure) |failure| failure(deps.ctx) else null;
+                image_request.fallback = visionToolReachable(deps, config, request_capabilities);
+                image_request.catalog_down = request_catalog_failure != null;
+                const refreshed = image_route.step(image_route_state, .{ .request_ready = image_request });
+                // A request delivered while a reply is owed runs nothing
+                // (ImageRoute.tla DuplicateRequestIsQuiet).
+                std.debug.assert(refreshed.effects().len == 0);
+                image_route_state = refreshed.state;
             }
             if (image_failure) |reason| switch (reason) {
                 .capability_unknown => {
@@ -14843,7 +14909,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start), &request_recovery));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -14879,7 +14945,7 @@ fn processQueuedPromptLoop(
                         if (config.cancel_flag.load(.seq_cst)) recordStoppedReply(deps, &job, &replay_evidence);
                         return err;
                     };
-                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start), &request_recovery));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",
@@ -15942,13 +16008,15 @@ fn processQueuedPromptLoop(
             if (completion.usage.input_tokens) |exact_input_tokens| {
                 if (trace_count_after_compaction) compactor.traceLog(false, "request after compaction exact_input_tokens={d} estimated_tokens={d}", .{ exact_input_tokens, request_cost.estimated_input_tokens });
                 trace_count_after_compaction = false;
-                agent.storeRequestTokenCalibration(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
-                    .request = request_cost,
-                    .exact_input_tokens = @intCast(@min(
-                        exact_input_tokens,
-                        std.math.maxInt(usize),
-                    )),
-                });
+                if (!completionRanProviderTools(completion, stream_ctx.saw_provider_tool_start)) {
+                    agent.storeRequestTokenCalibration(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
+                        .request = request_cost,
+                        .exact_input_tokens = @intCast(@min(
+                            exact_input_tokens,
+                            std.math.maxInt(usize),
+                        )),
+                    });
+                }
             }
         }
         const tool_admission = types.authoritativeToolAdmission(completion);
@@ -16255,7 +16323,7 @@ fn processQueuedPromptLoop(
             .complete_calls_admitted = completeCallsAdmitted(completion, calls.complete),
             .cut_calls = calls.cut,
             .text = reply_text,
-            .provider_executed = hasProviderExecutedCall(completion.tool_calls),
+            .provider_executed = types.hasProviderExecutedCall(completion.tool_calls),
             .step_left = agent_steps.allowsStep(config.agent_step_limit, step + 1),
         }) else null;
         if (disposition == .completed) try stream_ctx.start_response();

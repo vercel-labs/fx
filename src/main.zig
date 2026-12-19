@@ -2096,11 +2096,16 @@ const App = struct {
         try InputSubmitRuntime.resumePromptAfterAuth(self, agent, max_prompt_history);
     }
 
-    /// Opens the sign-in `agent`'s wait needs. Only a sign-in that opened
-    /// is `agent`'s: one that opened none leaves the picker on screen, and
-    /// whose it is, as they were.
+    /// Opens the sign-in `agent`'s wait needs, or lets it wait for the one
+    /// of its source already open, which a subagent's wait takes as its
+    /// own. One that opened none leaves the picker on screen, and whose it
+    /// is, as they were.
     pub fn beginRecoverySignIn(self: *App, agent: *agents.Agent) !void {
-        if (try AuthAppRuntime.beginRecoverySignIn(self, agent)) AgentsAppRuntime.noteSignInTarget(self, agent);
+        switch (try AuthAppRuntime.beginRecoverySignIn(self, agent)) {
+            .opened => AgentsAppRuntime.noteSignInTarget(self, agent),
+            .already_open => AgentsAppRuntime.adoptSignInTarget(self, agent),
+            .none => {},
+        }
     }
 
     pub fn closeRecoverySignInForStoredLogin(self: *App, source: credentials.Source) !void {
@@ -23940,6 +23945,132 @@ test "a card's Sign in that opens no sign-in leaves the card over main's picker,
     App.AgentsAppRuntime.noteSignInTarget(&app, &payer.agent);
     try app.beginRecoverySignIn(&app.main_agent);
     try std.testing.expectEqual(@as(?*agents.Agent, &payer.agent), app.sign_in_target);
+}
+
+/// What of an open fx login sign-in is on screen: its code screen, or the
+/// team list it opened when it completed.
+const TestOpenSignIn = enum { code_screen, team_list };
+
+/// Opens an fx login sign-in that serves no subagent, such as main's own,
+/// on `open`. The login in use is an fx login, so a request that waits for
+/// a sign-in waits for this one.
+fn openTestSignIn(app: *App, open: TestOpenSignIn, teams: *@import("core/auth/login_flow.zig").TeamSelection) void {
+    app.auth.selected_credential = .{ .token = @constCast("test-token"), .source = .fx_login };
+    app.auth.openPicker(app.alloc);
+    switch (open) {
+        .code_screen => {
+            app.auth.picker_stage = .sign_in;
+            app.auth.sign_in_source = .fx_login;
+        },
+        .team_list => app.auth.openSignedInTeamPicker(app.alloc, teams),
+    }
+}
+
+fn testSignInStillOpen(app: *App, open: TestOpenSignIn) bool {
+    return switch (open) {
+        .code_screen => app.auth.signInEntryActive(),
+        .team_list => app.auth.signedInTeamPickerActive(),
+    };
+}
+
+test "a card's Sign in while main's own sign-in is open makes that sign-in the subagent's, so the card goes back and the same sign-in shows" {
+    const alloc = std.testing.allocator;
+    // A refused request's card, and an expired login's, as for a subagent
+    // whose request got a 401 while it was hidden.
+    const cards = [_]types.RouteRecoveryStatus{
+        testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"),
+        testWaitStatus(.sign_in, "Sign-in expired \u{b7} press Esc"),
+    };
+    for (cards) |card| {
+        for (std.enums.values(TestOpenSignIn)) |open| {
+            errdefer std.debug.print("card={s} open={t}\n", .{ card.text.bytes[0..card.text.len], open });
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.auth.deinit(alloc);
+            defer app.auth.selected_credential = null;
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            const payer = try addTestChildAgent(&app, "payer-id");
+            payer.name = try alloc.dupe(u8, "payer");
+            defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
+                agent.approval_prompt.deinit(alloc);
+                agent.question_prompt.deinit(alloc);
+            };
+            var teams: @import("core/auth/login_flow.zig").TeamSelection = .{};
+            defer teams.deinit(alloc);
+
+            // Main's own sign-in is open, and the subagent's card covers it.
+            openTestSignIn(&app, open, &teams);
+            testLiveWait(&app, payer, card);
+            App.AgentsAppRuntime.lendPrompt(&app);
+            try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+
+            // The card's Sign in starts no second sign-in: the open one
+            // serves the subagent's wait, so the card goes back and stays
+            // back while that sign-in shows, and its choices act for the
+            // subagent.
+            try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .sign_in));
+            try std.testing.expectEqual(@as(?*agents.Agent, &payer.agent), app.sign_in_target);
+            App.AgentsAppRuntime.settleLentWaitCard(&app);
+            App.AgentsAppRuntime.lendPrompt(&app);
+            try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+            try std.testing.expect(testSignInStillOpen(&app, open));
+            try std.testing.expectEqual(&payer.agent, app.signInAgentFor(&app.main_agent));
+
+            // Main's own request that then waits for it leaves it the
+            // subagent's.
+            try app.beginRecoverySignIn(&app.main_agent);
+            try std.testing.expectEqual(@as(?*agents.Agent, &payer.agent), app.sign_in_target);
+            try std.testing.expect(testSignInStillOpen(&app, open));
+        }
+    }
+}
+
+test "a subagent on its own screen whose request starts waiting for the sign-in already open there takes it, and starts no second one" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(TestOpenSignIn)) |open| {
+        errdefer std.debug.print("open={t}\n", .{open});
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.auth.deinit(alloc);
+        defer app.auth.selected_credential = null;
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        app.rebindAfterInit(&app.main_agent);
+        const expired = try addTestChildAgent(&app, "expired-id");
+        expired.name = try alloc.dupe(u8, "expired");
+        defer for ([_]*agents.Agent{ &app.main_agent, &expired.agent }) |agent| {
+            agent.approval_prompt.deinit(alloc);
+            agent.question_prompt.deinit(alloc);
+        };
+        var teams: @import("core/auth/login_flow.zig").TeamSelection = .{};
+        defer teams.deinit(alloc);
+
+        // The subagent is on screen, and a sign-in that serves no subagent
+        // opened there, as a hidden instance's expired login opens one over
+        // the screen. Then the subagent's own request starts waiting for a
+        // sign-in (`app_worker_runtime.zig` `route_recovery_status`).
+        testLiveWait(&app, expired, testWaitStatus(.sign_in, "Sign-in expired \u{b7} press Esc"));
+        try App.AgentsAppRuntime.show(&app, expired);
+        defer App.AgentsAppRuntime.show(&app, null) catch {}; // Test cleanup; the checks already ran.
+        openTestSignIn(&app, open, &teams);
+        try std.testing.expectEqual(@as(?*agents.Agent, null), app.sign_in_target);
+        try app.beginRecoverySignIn(&expired.agent);
+
+        // The open sign-in serves the subagent's wait, as one opened for it
+        // does, and stays as it was.
+        try std.testing.expectEqual(@as(?*agents.Agent, &expired.agent), app.sign_in_target);
+        try std.testing.expect(app.signInShowsForSubagent());
+        try std.testing.expect(testSignInStillOpen(&app, open));
+    }
 }
 
 test "the sign-in a view opens for a subagent shows over main's running turn, and Esc closes it and leaves that turn running" {
