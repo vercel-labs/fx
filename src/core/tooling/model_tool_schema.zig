@@ -528,11 +528,8 @@ test "static property representation stays within the measured size budget" {
 fn cappedDescriptionAlloc(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
     if (text.len <= description_max_bytes) return alloc.dupe(u8, text);
 
-    const prefix_len = description_max_bytes - truncation_marker.len;
-    var out = try alloc.alloc(u8, description_max_bytes);
-    @memcpy(out[0..prefix_len], text[0..prefix_len]);
-    @memcpy(out[prefix_len..], truncation_marker);
-    return out;
+    const prefix = text_utils.utf8PrefixByBytes(text, description_max_bytes - truncation_marker.len);
+    return std.mem.concat(alloc, u8, &.{ prefix, truncation_marker });
 }
 
 pub fn writeCappedDescriptionJsonString(
@@ -869,6 +866,20 @@ test "cappedDescriptionAlloc appends explicit truncation marker" {
 
     try std.testing.expectEqual(description_max_bytes, capped.len);
     try std.testing.expect(std.mem.endsWith(u8, capped, truncation_marker));
+}
+
+test "cappedDescriptionAlloc keeps only whole UTF-8 characters before the marker" {
+    const alloc = std.testing.allocator;
+    const prefix = text_utils.repeat("x", description_max_bytes - truncation_marker.len - 2);
+    const tail = text_utils.repeat("y", truncation_marker.len + 1);
+
+    const split = try cappedDescriptionAlloc(alloc, prefix ++ "\u{2014}" ++ tail);
+    defer alloc.free(split);
+    try std.testing.expectEqualStrings(prefix ++ truncation_marker, split);
+
+    const exact = try cappedDescriptionAlloc(alloc, prefix ++ "é" ++ tail);
+    defer alloc.free(exact);
+    try std.testing.expectEqualStrings(prefix ++ "é" ++ truncation_marker, exact);
 }
 
 test "builtinFunctionSchemaJsonAlloc serializes strings and object schema" {
