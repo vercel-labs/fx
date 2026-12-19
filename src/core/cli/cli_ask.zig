@@ -2882,7 +2882,16 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 
     try ctx.checkCancellation();
     if (options.deps.load_mcp_host) |load_host| {
-        ctx.mcp_host = try load_host(alloc, startup.workspace_root, ctx.toolRegistry(), .{ .questions = ctx.mcp_elicitation_capabilities });
+        ctx.mcp_host = load_host(alloc, startup.workspace_root, ctx.toolRegistry(), .{ .questions = ctx.mcp_elicitation_capabilities }) catch |err| blk: {
+            if (!mcp_verbs.startsWithoutMcp(err)) return err;
+            // A broken MCP config stops no prompt that needs no server: the
+            // run goes on with no host and says why.
+            debug_trace.logf("mcp", "fx ask runs without MCP err={s}", .{@errorName(err)});
+            const notice = try mcp_verbs.startedWithoutMcpNotice(alloc, err);
+            defer alloc.free(notice);
+            try pushMcpWarning(&ctx, notice);
+            break :blk null;
+        };
         if (ctx.mcp_host) |h| try reportUnapprovedMcpServers(&ctx, h);
     }
     try ctx.checkCancellation();
@@ -5362,6 +5371,14 @@ fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text:
         .body = text,
     });
     // fx's text output has no warning prefix, so both tones print `[notice]`.
+    try writeNoticeLine(ctx, text);
+}
+
+/// An MCP warning, such as a run that started without MCP: in `--json`'s
+/// notices, and on stderr or the terminal's transcript.
+fn pushMcpWarning(ctx: *AskContext, text: []const u8) !void {
+    recordNotice(ctx, "mcp", "warning", text);
+    if (ctx.presenter) |presenter| return presenter.pushNotice(.{ .topic = "mcp", .tone = .warning, .body = text });
     try writeNoticeLine(ctx, text);
 }
 
