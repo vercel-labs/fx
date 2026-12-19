@@ -6,6 +6,7 @@ const command_environment = @import("../execution/command_environment.zig");
 const cold_blob = @import("../shared/cold_blob.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
+const model_call_record = @import("../agent/runtime/model_call_record.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const io_mod = @import("../shared/io.zig");
@@ -455,6 +456,9 @@ pub const ReviewTurnContext = struct {
     /// Where the review shows that it waits to try again, or null when no
     /// one sees it.
     wait_status: ?WaitStatus = null,
+    /// Optional sink receiving one sanitized `.permission_review` record per
+    /// settled send.
+    model_calls: ?model_call_record.Sink = null,
     credential: types.CredentialLease = .{ .direct = .{} },
     /// Canonical root-user context for contextual security review. Assistant,
     /// tool, repository, attachment, and permission-feedback text never become
@@ -595,6 +599,56 @@ const SendReport = struct {
         });
     }
 };
+
+/// Builds a sanitized record for one settled reviewer send, leaving routing
+/// labels, request estimates, and provider or retry text null (RULES.md R4.8).
+fn reviewCallRecord(
+    provider: []const u8,
+    model: []const u8,
+    started_ms: i64,
+    settled_ms: i64,
+    outcome: *const TransportOutcome,
+    stop_requested: bool,
+) types.ModelCallRecord {
+    const elapsed_ms: u64 = @intCast(@max(settled_ms -| started_ms, 0));
+    return switch (outcome.*) {
+        .completion => |owned| .{
+            .at_ms = settled_ms,
+            .elapsed_ms = elapsed_ms,
+            .purpose = .permission_review,
+            .outcome = if (stop_requested) .cancelled else .completed,
+            .provider = provider,
+            .model = model,
+            .generation_id = checkedGenerationId(owned.completion.generation_id),
+            .finish = if (owned.completion.finish_reason) |reason| @tagName(reason) else null,
+            .input_tokens = owned.completion.usage.input_tokens,
+            .output_tokens = owned.completion.usage.output_tokens,
+        },
+        .failed => |failure| .{
+            .at_ms = settled_ms,
+            .elapsed_ms = elapsed_ms,
+            .purpose = .permission_review,
+            .outcome = .failed,
+            .provider = provider,
+            .model = model,
+            .failure = @tagName(failure.kind),
+            .retry_after_s = if (failure.retry_after_ms) |ms| @divCeil(ms, std.time.ms_per_s) else null,
+        },
+        .cancelled => .{
+            .at_ms = settled_ms,
+            .elapsed_ms = elapsed_ms,
+            .purpose = .permission_review,
+            .outcome = .cancelled,
+            .provider = provider,
+            .model = model,
+        },
+    };
+}
+
+fn checkedGenerationId(id: ?[]const u8) ?[]const u8 {
+    const value = id orelse return null;
+    return if (types.validModelCallText(value)) value else null;
+}
 
 /// The reviewer's answer in a completion: the first tool call's arguments,
 /// else the text content, else empty. Borrowed from `completion`, so it
@@ -1117,6 +1171,15 @@ pub const Reviewer = struct {
                 cancel_flag,
             ) catch |err| failed: {
                 if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled } });
+                if (review_turn.model_calls) |sink| sink.record(model_call_record.ofError(
+                    sink.provider,
+                    self.model,
+                    .permission_review,
+                    send_started_ms,
+                    io_mod.milliTimestamp(),
+                    err == error.Cancelled,
+                    err,
+                ));
                 break :failed switch (err) {
                     error.OutOfMemory, error.Cancelled => return err,
                     // A transport that cannot say how its send failed: the
@@ -1127,11 +1190,20 @@ pub const Reviewer = struct {
                     },
                 };
             };
+            const stop_requested = cancel_flag.load(.seq_cst);
             if (observed) |call| call.emit(.{ .model_end = switch (transport_outcome) {
-                .completion => |owned| .{ .id = call.id, .completion = owned.completion, .cancelled = cancel_flag.load(.seq_cst) },
+                .completion => |owned| .{ .id = call.id, .completion = owned.completion, .cancelled = stop_requested },
                 .failed => |failure| .{ .id = call.id, .error_name = if (failure.error_name.len > 0) failure.error_name else @tagName(failure.kind) },
                 .cancelled => .{ .id = call.id, .error_name = "cancelled", .cancelled = true },
             } });
+            if (review_turn.model_calls) |sink| sink.record(reviewCallRecord(
+                sink.provider,
+                self.model,
+                send_started_ms,
+                io_mod.milliTimestamp(),
+                &transport_outcome,
+                stop_requested,
+            ));
             switch (transport_outcome) {
                 .cancelled => {
                     report.finish(attempt, .cancelled, send_started_ms, "", null);
@@ -7208,4 +7280,138 @@ test "command environment evidence keeps its lines on fuzzed shells" {
             "\x00/\xff\xfe/zsh",
         }) ++ @import("fuzz_corpus").command_environment_evidence.*),
     });
+}
+
+test "Reviewer.decide emits one sanitized permission_review record per settled send" {
+    const alloc = std.testing.allocator;
+    const Recorder = struct {
+        items: std.ArrayList(types.ModelCallRecord) = .empty,
+        alloc: std.mem.Allocator,
+
+        fn deinit(self: *@This()) void {
+            for (self.items.items) |record| types.freeModelCallRecordStrings(self.alloc, record);
+            self.items.deinit(self.alloc);
+        }
+
+        fn sink(self: *@This()) model_call_record.Sink {
+            return .{ .context = self, .record_fn = recordFn, .provider = "gateway", .custom_connection = true };
+        }
+
+        fn recordFn(raw: *anyopaque, value: types.ModelCallRecord) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const owned = types.dupeModelCallRecord(self.alloc, value) catch unreachable;
+            self.items.append(self.alloc, owned) catch unreachable;
+        }
+    };
+    const Fixture = struct {
+        const Mode = enum { clear, clear_bad_gen, caution, retry_then_clear, send_error, cancelled_outcome, cancelled_error, stopped_completion };
+        mode: Mode,
+        sends: usize = 0,
+        cancel: std.atomic.Value(bool) = .init(false),
+
+        fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) !TransportOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.sends += 1;
+            switch (self.mode) {
+                .send_error => return error.ConnectionResetByPeer,
+                .cancelled_error => return error.Cancelled,
+                .cancelled_outcome => return .cancelled,
+                .retry_then_clear => if (self.sends == 1) return .{ .failed = .{
+                    .kind = .server,
+                    .http_status = 500,
+                    .retry_after_ms = 1500,
+                    .gateway_reason = review_retry.GatewayReason.init("SECRET_BODY_CANARY"),
+                } },
+                .stopped_completion => self.cancel.store(true, .seq_cst),
+                else => {},
+            }
+            return .{ .completion = .{ .completion = .{
+                .content = "SECRET_RATIONALE_CANARY",
+                .generation_id = if (self.mode == .clear_bad_gen) "gen_\x1b[2Jbad" else "gen_rev_ok",
+                .resolved_provider = "SECRET_SERVED_BY",
+                .served_model = "SECRET_SERVED_MODEL",
+                .routed_model = "SECRET_ROUTED_MODEL",
+                .finish_reason = .tool_calls,
+                .usage = .{ .input_tokens = 777, .output_tokens = 33 },
+                .tool_calls = if (self.mode == .caution)
+                    &.{.{ .id = "review", .name = tool_name, .arguments_json = "{\"decision\":\"caution\",\"category\":\"system_harm\",\"evidence\":\"printf SECRET_CMD_CANARY\"}" }}
+                else
+                    &.{.{ .id = "review", .name = tool_name, .arguments_json = "{\"decision\":\"clear\"}" }},
+            } } };
+        }
+    };
+    const base_request: ReviewRequest = .{
+        .review_turn = .{
+            .model = "test/main",
+            .target_call_id = "pending",
+            .origin = .root,
+            .trusted_root_context = "current_request: Run SECRET_PROMPT_CANARY.\n",
+            .pending_assistant = .{ .role = .assistant, .tool_calls = &.{.{ .id = "pending", .name = "shell", .arguments_json = "{}" }} },
+        },
+        .targets = &.{},
+        .action = .{ .command = .{ .command = "printf SECRET_CMD_CANARY", .resolved_cwd = "/tmp", .background = false, .target_os = .macos, .environment = .legacy } },
+    };
+
+    for (std.enums.values(Fixture.Mode)) |mode| {
+        var fixture: Fixture = .{ .mode = mode };
+        var recorder: Recorder = .{ .alloc = alloc };
+        defer recorder.deinit();
+        var request = base_request;
+        request.review_turn.model_calls = recorder.sink();
+        const reviewer = Reviewer.withTransportModel(.{ .context = &fixture, .send_fn = Fixture.send, .build_fn = buildTestReviewPayload }, &fixture.cancel, 1000, "openai/gpt-5.6-luna");
+        if (mode == .cancelled_outcome or mode == .cancelled_error or mode == .stopped_completion) {
+            try std.testing.expectError(error.Cancelled, reviewer.review(alloc, request));
+        } else {
+            var outcome = try reviewer.review(alloc, request);
+            defer outcome.deinit(alloc);
+        }
+
+        const expected_count: usize = switch (mode) {
+            .caution, .retry_then_clear => 2,
+            else => 1,
+        };
+        try std.testing.expectEqual(expected_count, recorder.items.items.len);
+        for (recorder.items.items) |record| {
+            try std.testing.expectEqual(types.ModelCallPurpose.permission_review, record.purpose);
+            try std.testing.expectEqualStrings("gateway", record.provider);
+            try std.testing.expectEqualStrings("openai/gpt-5.6-luna", record.model);
+            try std.testing.expectEqual(@as(?[]const u8, null), record.served_by);
+            try std.testing.expectEqual(@as(?[]const u8, null), record.served_model);
+            try std.testing.expectEqual(@as(?[]const u8, null), record.routed_model);
+            try std.testing.expectEqual(@as(?types.RequestEstimate, null), record.request_estimate);
+            try std.testing.expectEqual(@as(?[]const u8, null), record.failure_detail);
+            try std.testing.expectEqual(@as(?[]const u8, null), record.retry_cause);
+            try std.testing.expectEqual(@as(?[]const u8, null), record.resent_cause);
+        }
+
+        const first = recorder.items.items[0];
+        switch (mode) {
+            .clear => {
+                try std.testing.expectEqual(types.ModelCallOutcome.completed, first.outcome);
+                try std.testing.expectEqualStrings("gen_rev_ok", first.generation_id.?);
+                try std.testing.expectEqualStrings("tool_calls", first.finish.?);
+                try std.testing.expectEqual(@as(?u64, 777), first.input_tokens);
+                try std.testing.expectEqual(@as(?u64, 33), first.output_tokens);
+            },
+            .clear_bad_gen => try std.testing.expectEqual(@as(?[]const u8, null), first.generation_id),
+            .caution => {
+                try std.testing.expectEqual(types.ModelCallOutcome.completed, first.outcome);
+                try std.testing.expectEqual(types.ModelCallOutcome.completed, recorder.items.items[1].outcome);
+            },
+            .retry_then_clear => {
+                try std.testing.expectEqual(types.ModelCallOutcome.failed, first.outcome);
+                try std.testing.expectEqualStrings("server", first.failure.?);
+                try std.testing.expectEqual(@as(?u32, 2), first.retry_after_s);
+                try std.testing.expectEqual(types.ModelCallOutcome.completed, recorder.items.items[1].outcome);
+            },
+            .send_error => {
+                try std.testing.expectEqual(types.ModelCallOutcome.failed, first.outcome);
+                try std.testing.expectEqualStrings("ConnectionResetByPeer", first.failure.?);
+            },
+            .cancelled_outcome, .cancelled_error, .stopped_completion => {
+                try std.testing.expectEqual(types.ModelCallOutcome.cancelled, first.outcome);
+                try std.testing.expectEqual(@as(?[]const u8, null), first.failure);
+            },
+        }
+    }
 }

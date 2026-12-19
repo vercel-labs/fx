@@ -17510,6 +17510,8 @@ fn processQueuedPromptLoop(
                     parallel_review_context.hook_permission = hook_permissions[tool_call_index + group_index];
                     parallel_review_context.permission_request_hook = user_hooks.permissionRequestHook();
                     parallel_review_context.wait_status = review_wait_line.status();
+                    var parallel_review_model_calls: TurnModelCalls = .{ .deps = deps, .finalization = finalization, .rows = &call_rows };
+                    parallel_review_context.model_calls = parallel_review_model_calls.sink(&job.provider);
                     if (parallel_preserved_review_hold) |hold| {
                         debug_trace.eventf(
                             "permission",
@@ -18579,6 +18581,8 @@ fn processQueuedPromptLoop(
             review_context.hook_permission = hook_permissions[tool_call_index];
             review_context.permission_request_hook = user_hooks.permissionRequestHook();
             review_context.wait_status = review_wait_line.status();
+            var review_model_calls: TurnModelCalls = .{ .deps = deps, .finalization = finalization, .rows = &call_rows };
+            review_context.model_calls = review_model_calls.sink(&job.provider);
             const tool_execution_root_user_context = try buildToolExecutionRootUserContext(
                 call_allocator,
                 root_user_intent_context,

@@ -149,6 +149,7 @@ fn purposeLabel(purpose: types.ModelCallPurpose) []const u8 {
     return switch (purpose) {
         .turn => "turn",
         .compaction => "compaction",
+        .permission_review => "permission review",
     };
 }
 
@@ -544,4 +545,31 @@ test "a step's text goes above the last call that showed text, even one that fai
     const answered = stepModelCalls(&.{ call(.failed, false), call(.completed, true) }, 0);
     try std.testing.expectEqual(@as(usize, 1), answered.before.len);
     try std.testing.expectEqual(@as(usize, 1), answered.after.len);
+}
+
+test "permission_review call label renders permission review" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeModelCallText(&out.writer, .{
+        .at_ms = 1,
+        .elapsed_ms = 250,
+        .purpose = .permission_review,
+        .provider = "gateway",
+        .model = "openai/gpt-5.6-luna",
+        .input_tokens = 120,
+        .output_tokens = 18,
+        .generation_id = "gen_rev_1",
+    });
+    try std.testing.expectEqualStrings(
+        "gpt-5.6-luna · 0.2 s · in 120 · out 18 · gen_rev_1 (permission review)",
+        out.written(),
+    );
+
+    const records = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "m", .outcome = .failed },
+        .{ .at_ms = 2, .provider = "gateway", .model = "openai/gpt-5.6-luna", .purpose = .permission_review },
+        .{ .at_ms = 3, .provider = "gateway", .model = "m", .resent_as_try = 2, .resent_cause = "Gateway error" },
+    };
+    try std.testing.expectEqual(@as(?u32, 2), savedNextTry(&records, 0));
+    try std.testing.expectEqualStrings("Gateway error", savedRetryCause(&records, 0).?);
 }
