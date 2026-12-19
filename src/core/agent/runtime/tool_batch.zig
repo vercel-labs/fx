@@ -231,15 +231,11 @@ pub fn prepareParallelResult(
         &prepared.memory,
         execution.tool_result_memory,
     );
-    // Persist images before copying into the turn arena so saved payloads drop
-    // to a handle instead of being duplicated into turn storage.
-    try runtime_execution_memory.retainToolImages(arena, config, max_tool_result_bytes, call, &prepared);
-    // The parallel run's attempts are deinitialized when this scope exits,
-    // but history keeps prepared.memory. ArenaAllocator.free genuinely
-    // reclaims most-recent and dedicated-chunk allocations, so the
-    // attempt-owned slices must be transferred into the history arena
-    // before that deinit runs.
+    // ParallelBatchScope releases `parallel_run_arena` when the parallel group
+    // exits, while history keeps `prepared.memory` on the turn arena. Transfer
+    // attempt-owned slices into `arena` before that batch arena is freed.
     prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
+    try runtime_execution_memory.retainToolImages(arena, config, max_tool_result_bytes, call, &prepared);
     return prepared;
 }
 
@@ -897,7 +893,7 @@ test "malformed argument rejections never escalate through the identical failure
     try std.testing.expectEqual(@as(usize, 0), escalation.counts.items.len);
 }
 
-test "prepareParallelResult persists tool images before copying memory into the turn arena" {
+test "prepareParallelResult copies tool images once and keeps store scratch off the turn arena" {
     const TurnArena = @import("../../shared/testing_allocator.zig").TurnArena;
     const session_child_store = @import("../../session/session_child_store.zig");
     const tool_image_display = @import("../../images/tool_image_display.zig");
@@ -943,8 +939,12 @@ test "prepareParallelResult persists tool images before copying memory into the 
         execution,
     );
     try std.testing.expect(saved.memory.tool_image_handle != null);
-    try std.testing.expectEqual(@as(usize, 0), saved.memory.tool_images.len);
-    try std.testing.expect(saved_turn.requested_bytes < encoded.len);
+    try std.testing.expectEqual(@as(usize, 1), saved.memory.tool_images.len);
+    try std.testing.expect(saved.memory.tool_images[0].data.ptr != encoded.ptr);
+    try std.testing.expectEqualStrings(encoded, saved.memory.tool_images[0].data);
+    // Only the single arena copy of the image lands on the turn arena; store
+    // serialization scratch stays off the turn arena.
+    try std.testing.expect(saved_turn.requested_bytes < encoded.len + 4096);
 
     // Without a session store, the inline image is still copied into the turn arena.
     var unsaved_turn = TurnArena.init();

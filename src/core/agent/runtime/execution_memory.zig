@@ -1287,8 +1287,11 @@ fn prepareCapturedOutputIn(
 }
 
 /// Retains the original tool images so later requests can project a safe view.
-/// Once persisted to the session store, keeps only the handle in `arena` and
-/// clears `memory.tool_images`; encoding scratch stays off the turn arena.
+/// Persists to the session store using scratch off the turn arena and records
+/// the handle while keeping `memory.tool_images` inline for the current turn:
+/// tool execution already placed them on the turn arena, so keeping them avoids
+/// reloading and re-parsing from disk on every remaining step of the turn, and
+/// `makePersistedToolResult` drops inline copies once the turn persists.
 pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes: usize, call: ToolCall, prepared: *result_store.PreparedResult) !void {
     const memory = &prepared.memory;
     if (memory.tool_images.len == 0 or memory.tool_image_handle != null) return;
@@ -1312,7 +1315,6 @@ pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes:
     const model_output = try std.mem.concat(arena, u8, &.{ notice, prepared.model_output[0..keep] });
     if (keep < prepared.model_output.len) memory.truncated = true;
     memory.tool_image_handle = handle;
-    memory.tool_images = &.{};
     prepared.model_output = model_output;
 }
 
@@ -1487,7 +1489,7 @@ test "a host that draws images gets a view of each tool image, saved session or 
     try std.testing.expectEqual(@as(usize, 1), shown.memory.tool_images.len);
 }
 
-test "retainToolImages clears inline images and keeps store scratch off the turn arena once saved" {
+test "retainToolImages keeps store scratch off the turn arena and leaves images inline for the turn" {
     const TurnArena = @import("../../shared/testing_allocator.zig").TurnArena;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1531,18 +1533,24 @@ test "retainToolImages clears inline images and keeps store scratch off the turn
 
     const handle = prepared.memory.tool_image_handle orelse return error.TestExpectedStoredImageHandle;
     try std.testing.expect(result_store.isImageHandle(handle));
-    try std.testing.expectEqual(@as(usize, 0), prepared.memory.tool_images.len);
+    // Inline images stay available for remaining steps in the current turn so
+    // materializeToolImages does not reload them from disk on every step.
+    try std.testing.expectEqual(@as(usize, 1), prepared.memory.tool_images.len);
     if (comptime experiment_build.included) {
         try std.testing.expectEqual(@as(usize, 1), prepared.memory.tool_image_views.len);
     }
     try std.testing.expect(turn.requested_bytes < encoded.len / 2);
 
-    var request_arena = std.heap.ArenaAllocator.init(alloc);
+    // Persisted / resumed messages carry only the handle; materialization reloads
+    // them using off-arena read/parse scratch.
+    var request_arena = TurnArena.init();
     defer request_arena.deinit();
+    var persisted_memory = prepared.memory;
+    persisted_memory.tool_images = &.{};
     const messages = [_]ChatMessage{.{
         .role = .tool,
         .content = prepared.model_output,
-        .tool_result_memory = prepared.memory,
+        .tool_result_memory = persisted_memory,
     }};
     const materialized = try materializeToolImages(
         request_arena.allocator(),
@@ -1554,6 +1562,7 @@ test "retainToolImages clears inline images and keeps store scratch off the turn
     try std.testing.expectEqualStrings(encoded, materialized[0].tool_result_memory.?.tool_images[0].data);
     try std.testing.expectEqualStrings("image/png", materialized[0].tool_result_memory.?.tool_images[0].mime_type);
     try std.testing.expectEqual(@as(usize, 0), messages[0].tool_result_memory.?.tool_images.len);
+    try std.testing.expect(request_arena.requested_bytes < encoded.len + 4096);
 
     // Storage failure keeps the inline image intact without publishing a handle.
     var failed_config = testImageConfig(&cancel);

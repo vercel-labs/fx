@@ -12939,6 +12939,7 @@ const StepExitScope = struct {
 /// Resources owned by one parallel tool-batch execution inside `processQueuedPromptLoop`.
 const ParallelBatchScope = struct {
     arena: Allocator,
+    parallel_run_arena: ?std.heap.ArenaAllocator = null,
     executable_calls: std.ArrayList(ToolCall) = .empty,
     executable_calls_live: bool = false,
     executable_classification_complete: std.ArrayList(bool) = .empty,
@@ -12946,7 +12947,14 @@ const ParallelBatchScope = struct {
     parallel_run: ?runtime_parallel_execution.ParallelRunResult = null,
 
     noinline fn release(self: *ParallelBatchScope) void {
-        if (self.parallel_run) |*run| run.deinit(self.arena);
+        if (self.parallel_run) |*run| {
+            const run_alloc = if (self.parallel_run_arena) |*run_arena|
+                run_arena.allocator()
+            else
+                self.arena;
+            run.deinit(run_alloc);
+        }
+        if (self.parallel_run_arena) |a| mem_utils.deinit_arena(a);
         if (self.executable_classification_complete_live) {
             mem_utils.deinitList(self.arena, &self.executable_classification_complete);
         }
@@ -17755,8 +17763,13 @@ fn processQueuedPromptLoop(
                         .{ .ctx = &completion_publisher, .notify = ParallelSubagentCompletionPublisher.notify }
                     else
                         null;
+                    // Keep parallel attempt copies on a batch-scoped arena so
+                    // large results (such as tool images) are released when the
+                    // batch scope exits instead of lingering on the turn arena.
+                    parallel_scope.parallel_run_arena = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+                    const parallel_run_alloc = parallel_scope.parallel_run_arena.?.allocator();
                     if (comptime host_target.is_wasm) {
-                        parallel_run.* = try runtime_parallel_execution.runSequentialCalls(arena, executable_calls.items, .{
+                        parallel_run.* = try runtime_parallel_execution.runSequentialCalls(parallel_run_alloc, executable_calls.items, .{
                             .exec_ctx = &parallel_exec_ctx,
                             .execute = runtime_parallel_execution.parallelHookExecute,
                             .format_ctx = &parallel_exec_ctx,
@@ -17766,7 +17779,7 @@ fn processQueuedPromptLoop(
                             .attempt_observer = attempt_observer,
                         });
                     } else {
-                        parallel_run.* = try runtime_parallel_execution.runParallelCalls(arena, executable_calls.items, .{
+                        parallel_run.* = try runtime_parallel_execution.runParallelCalls(parallel_run_alloc, executable_calls.items, .{
                             .exec_ctx = &parallel_exec_ctx,
                             .execute = runtime_parallel_execution.parallelHookExecute,
                             .format_ctx = &parallel_exec_ctx,
@@ -20871,6 +20884,8 @@ test "ParallelBatchScope and ToolCallScope release resources in reverse order an
         fn run(alloc: Allocator) !void {
             var pscope: ParallelBatchScope = .{ .arena = alloc };
             defer pscope.release();
+            pscope.parallel_run_arena = std.heap.ArenaAllocator.init(alloc);
+            _ = try pscope.parallel_run_arena.?.allocator().dupe(u8, "parallel-attempt");
             pscope.executable_calls_live = true;
             try pscope.executable_calls.append(alloc, .{
                 .id = "c1",
