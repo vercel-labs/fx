@@ -27,15 +27,13 @@ const path_rows: u16 = 0;
 const item_gap_rows: u16 = 0;
 
 const compact_retry_text = " · retry";
-const compact_busy_text = " · busy, f fork";
 const compact_question_text = " · restart there?";
 
-/// The keys the busy row takes, widest first: the row of a session another
-/// fx has open.
-pub const busy_row_hint_variants = [_][]const u8{
-    "enter retry     f fork     esc back",
-    "enter retry  f fork  esc back",
-    "enter f esc",
+pub const busy_hint_variants = [_][]const u8{
+    "↑↓ navigate     tab scope     f fork     enter retry",
+    "↑↓ navigate  tab scope  f fork  enter retry",
+    "↑↓ navigate tab scope f fork enter retry",
+    "↑↓ tab f enter",
 };
 
 /// The keys the folder question takes, widest first (D112).
@@ -87,7 +85,22 @@ const SessionMenuLayout = struct {
                 .row_count = 1,
             };
         }
-        if (projection.hasFeedback() and row_budget == 2) {
+        const failure = projection.feedbackFailure();
+        const has_feedback = failure != null or projection.folder_question != null;
+        if (failure == .open_elsewhere and projection.folder_question == null and row_budget <= 3) {
+            return .{
+                .session_count = session_count,
+                .navigation_count = navigation_count,
+                .selected = selected,
+                .visible_items = 1,
+                .visible_session_items = 1,
+                .first_item_row = row_budget - 1,
+                .feedback_row = row_budget - 2,
+                .show_header = row_budget == 3,
+                .row_count = row_budget,
+            };
+        }
+        if (has_feedback and row_budget == 2) {
             return .{
                 .session_count = session_count,
                 .navigation_count = navigation_count,
@@ -99,7 +112,7 @@ const SessionMenuLayout = struct {
                 .row_count = 2,
             };
         }
-        if (projection.hasFeedback() and row_budget == 3) {
+        if (has_feedback and row_budget == 3) {
             return .{
                 .session_count = session_count,
                 .navigation_count = navigation_count,
@@ -111,7 +124,7 @@ const SessionMenuLayout = struct {
                 .row_count = 3,
             };
         }
-        if (projection.hasFeedback() and projection.has_more and row_budget <= 5) {
+        if (has_feedback and projection.has_more and row_budget <= 5) {
             const compact_item_stride: u16 = if (row_budget == 4)
                 title_rows
             else
@@ -131,7 +144,7 @@ const SessionMenuLayout = struct {
         }
         if (projection.has_more) {
             var layout = buildPaged(session_count, navigation_count, selected, row_budget);
-            if (projection.hasFeedback()) layout.feedback_row = 1;
+            if (has_feedback) layout.feedback_row = 1;
             return layout;
         }
         if (row_budget == 2) {
@@ -170,7 +183,7 @@ const SessionMenuLayout = struct {
             .visible_session_items = visible_items,
             .first_item_row = first_item_row,
             .item_stride = item_stride,
-            .feedback_row = if (projection.hasFeedback()) 1 else null,
+            .feedback_row = if (has_feedback) 1 else null,
             .row_count = first_item_row + visible_items * item_stride - item_gap_rows,
         };
     }
@@ -238,7 +251,7 @@ pub fn composeSessionMenuRow(
     if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, projection, width);
     if (layout.feedback_row == row_index) {
         if (projection.folder_question) |question| return composeFolderQuestionRow(alloc, question, width);
-        return composeSelectionFailureRow(alloc, projection.selection_failure.?, width);
+        if (projection.feedbackFailure()) |failure| return composeSelectionFailureRow(alloc, failure, width);
     }
     if (projection.load_state != .ready or layout.navigation_count == 0) {
         if (row_index < layout.row_count -| 1) return row;
@@ -260,14 +273,14 @@ pub fn composeSessionMenuRow(
     if (visible_offset >= layout.visible_session_items) return row;
     const window_start = sessionWindowStart(projection, layout);
     const display_index = window_start + visible_offset;
-    const summary = projection.itemAt(display_index) orelse return row;
+    const summary = (projection.itemAt(display_index) orelse return row).*;
 
     // item_stride is 1: every session is a single row.
     const columns = matchingColumns(projection);
     if (layout.feedback_inline) {
         return composeCompactFailureTitleRow(
             alloc,
-            summary.*,
+            summary,
             display_index == layout.selected,
             projection.now_ms,
             columns,
@@ -275,13 +288,12 @@ pub fn composeSessionMenuRow(
             compactFeedbackText(projection),
         );
     }
-    const opening: ?OpeningMark = if (projection.isOpening(summary.*)) .{ .marker_phase = projection.marker_phase } else null;
-    return composeTitleRowOpening(alloc, summary.*, display_index == layout.selected, projection.now_ms, columns, width, opening);
+    const opening: ?OpeningMark = if (projection.isOpening(summary)) .{ .marker_phase = projection.marker_phase } else null;
+    return composeTitleRowOpening(alloc, summary, display_index == layout.selected, projection.now_ms, columns, width, opening);
 }
 
 fn compactFeedbackText(projection: SessionMenuProjection) []const u8 {
     if (projection.folder_question != null) return compact_question_text;
-    if (projection.selection_failure == .open_elsewhere) return compact_busy_text;
     return compact_retry_text;
 }
 
@@ -362,6 +374,10 @@ const MetadataColumns = struct {
     const separator_width: usize = 3; // " · "
 };
 
+fn titleWidth(summary: session_store.SessionSummary) usize {
+    return row_text.terminalSafeSingleLineWidth(session_catalog.displayTitle(summary));
+}
+
 fn sessionWorkspaceLabel(summary: session_store.SessionSummary) []const u8 {
     return std.Io.Dir.path.basename(session_catalog.workspacePath(summary));
 }
@@ -383,7 +399,7 @@ fn matchingColumns(projection: SessionMenuProjection) MetadataColumns {
         const age = session_catalog.relativeActivityAgeCompact(&age_buf, summary.updated_at_ms, projection.now_ms);
         var turns_buf: [32]u8 = undefined;
         const turns = sessionTurnsText(&turns_buf, summary.history_len);
-        cols.title = @max(cols.title, row_text.terminalSafeSingleLineWidth(session_catalog.displayTitle(summary)));
+        cols.title = @max(cols.title, titleWidth(summary));
         cols.workspace = @max(cols.workspace, row_text.terminalSafeSingleLineWidth(sessionWorkspaceLabel(summary)));
         cols.age = @max(cols.age, display_width.visibleWidth(age));
         cols.turns = @max(cols.turns, display_width.visibleWidth(turns));
@@ -440,7 +456,7 @@ fn composeTitleRowOpening(
     const available_title_width = content_width -| metadata_overhead;
     const show_metadata = metadata_width > 0 and available_title_width >= minimum_title_column_width;
     const measured_title_width = @min(
-        @max(columns.title, row_text.terminalSafeSingleLineWidth(session_catalog.displayTitle(summary))),
+        @max(columns.title, titleWidth(summary)),
         maximum_title_column_width,
     );
     const title_col = if (show_metadata)
@@ -459,7 +475,7 @@ fn composeTitleRowOpening(
         @as(usize, width) -| prefix_width;
 
     // Selection is signaled by brightness: bold bright white when selected,
-    // dim gray otherwise, so the two are clearly distinct. No marker glyph.
+    // dim gray otherwise, so the two are clearly distinct.
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
     try row_text.appendTerminalSafeSingleLine(alloc, &row, session_catalog.displayTitle(summary), title_budget);
     try row.appendSlice(alloc, ui_render.reset_style);
@@ -690,6 +706,144 @@ test "resume menu renders each session on one line with a right metadata cluster
     try std.testing.expect(std.mem.find(u8, title.items, "○") == null);
 }
 
+/// `bytes` without its CSI sequences, for tests that read a row as a person
+/// sees it. Caller owns the result.
+fn testPlainText(alloc: Allocator, bytes: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var index: usize = 0;
+    while (index < bytes.len) {
+        if (bytes[index] == 0x1b and index + 1 < bytes.len and bytes[index + 1] == '[') {
+            index += 2;
+            while (index < bytes.len and (bytes[index] < 0x40 or bytes[index] > 0x7e)) index += 1;
+            index += 1;
+            continue;
+        }
+        try out.append(alloc, bytes[index]);
+        index += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+const test_busy_summaries = [_]session_store.SessionSummary{
+    .{
+        .id = @constCast("held"),
+        .workspace_root = @constCast("/Users/example/resume-catalog"),
+        .title = @constCast("Held elsewhere"),
+        .created_at_ms = 1,
+        .updated_at_ms = 1_000,
+        .conversation_language = .literal("en"),
+        .history_len = 3,
+        .busy = true,
+    },
+    .{
+        .id = @constCast("free"),
+        .workspace_root = @constCast("/Users/example/resume-catalog"),
+        .title = @constCast("Free session"),
+        .created_at_ms = 1,
+        .updated_at_ms = 1_000,
+        .conversation_language = .literal("en"),
+        .history_len = 12,
+    },
+};
+
+test "resume menu signals a busy session only while highlighted without marking its title" {
+    const alloc = std.testing.allocator;
+    var projection: SessionMenuProjection = .{
+        .active = true,
+        .load_state = .ready,
+        .summaries = &test_busy_summaries,
+        .scope = .current_workspace,
+        .selected_index = 1,
+        .now_ms = 1_000 + 8 * std.time.ms_per_min,
+    };
+
+    try std.testing.expect(!projection.selectionIsBusy());
+    var held = try composeSessionMenuRow(alloc, projection, 2, 120, 5);
+    defer held.deinit(alloc);
+    var free = try composeSessionMenuRow(alloc, projection, 3, 120, 5);
+    defer free.deinit(alloc);
+    const held_text = try testPlainText(alloc, held.items);
+    defer alloc.free(held_text);
+    const free_text = try testPlainText(alloc, free.items);
+    defer alloc.free(free_text);
+    try std.testing.expect(std.mem.startsWith(u8, held_text, "  Held elsewhere"));
+    try std.testing.expect(std.mem.startsWith(u8, free_text, "  Free session"));
+    const held_title = std.mem.find(u8, held.items, "Held elsewhere") orelse return error.TestMissingTitle;
+    try std.testing.expect(std.mem.endsWith(u8, held.items[0..held_title], ui_render.dim_style));
+    const held_turns = std.mem.find(u8, held_text, "3 turns") orelse return error.TestMissingTurnCount;
+    const free_turns = std.mem.find(u8, free_text, "12 turns") orelse return error.TestMissingTurnCount;
+    try std.testing.expectEqual(
+        display_width.visibleWidth(held_text[0..held_turns]),
+        display_width.visibleWidth(free_text[0..free_turns]),
+    );
+    try std.testing.expect(std.mem.endsWith(u8, held_text, "3 turns"));
+
+    projection.selected_index = 0;
+    try std.testing.expect(projection.selectionIsBusy());
+    projection.query = "Free";
+    try std.testing.expect(!projection.selectionIsBusy());
+    projection.query = "";
+    projection.opening_id = "held";
+    try std.testing.expect(!projection.selectionIsBusy());
+    projection.opening_id = null;
+    var selected = try composeSessionMenuRow(alloc, projection, 2, 120, 5);
+    defer selected.deinit(alloc);
+    const selected_title = std.mem.find(u8, selected.items, "Held elsewhere") orelse return error.TestMissingTitle;
+    try std.testing.expect(std.mem.endsWith(u8, selected.items[0..selected_title], ui_render.selected_completion_style));
+
+    var narrow = try composeSessionMenuRow(alloc, projection, 2, 20, 5);
+    defer narrow.deinit(alloc);
+    const narrow_text = try testPlainText(alloc, narrow.items);
+    defer alloc.free(narrow_text);
+    try std.testing.expect(std.mem.startsWith(u8, narrow_text, "  Held"));
+    try std.testing.expect(display_width.visibleWidth(narrow_text) <= 20);
+}
+
+test "resume menu puts the busy warning above the selected session even in a compact picker" {
+    const alloc = std.testing.allocator;
+    const message = "Session open elsewhere. Fork it, or close it and retry.";
+    for ([_]?session_catalog.ResumeFailure{ null, .open_elsewhere }) |failure| {
+        const projection: SessionMenuProjection = .{
+            .active = true,
+            .load_state = .ready,
+            .summaries = &test_busy_summaries,
+            .selected_index = if (failure == null) 0 else 1,
+            .selection_failure = failure,
+        };
+        for ([_]u16{ 2, 3, 4, 5 }) |row_budget| {
+            const warning_index: u16 = if (row_budget == 2) 0 else 1;
+            var warning = try composeSessionMenuRow(alloc, projection, warning_index, 57, row_budget);
+            defer warning.deinit(alloc);
+            const warning_text = try testPlainText(alloc, warning.items);
+            defer alloc.free(warning_text);
+            try std.testing.expectEqualStrings("  " ++ message, warning_text);
+            const start = std.mem.find(u8, warning.items, message) orelse return error.TestMissingWarning;
+            try std.testing.expect(std.mem.endsWith(u8, warning.items[0..start], ui_render.red_style));
+
+            const selected_title = if (failure == null) "Held elsewhere" else "Free session";
+            var saw_selected = false;
+            var row_index = warning_index + 1;
+            while (row_index < row_budget) : (row_index += 1) {
+                var title = try composeSessionMenuRow(alloc, projection, row_index, 52, row_budget);
+                defer title.deinit(alloc);
+                if (std.mem.find(u8, title.items, selected_title) != null) {
+                    saw_selected = true;
+                    break;
+                }
+            }
+            try std.testing.expect(saw_selected);
+        }
+        var clipped = try composeSessionMenuRow(alloc, projection, 1, 28, 4);
+        defer clipped.deinit(alloc);
+        const clipped_text = try testPlainText(alloc, clipped.items);
+        defer alloc.free(clipped_text);
+        try std.testing.expect(std.mem.startsWith(u8, clipped_text, "  Session open elsewhere."));
+        try std.testing.expect(std.mem.endsWith(u8, clipped_text, "…"));
+        try std.testing.expectEqual(@as(usize, 28), display_width.visibleWidth(clipped_text));
+    }
+}
+
 test "resume menu renders loading empty and failure states" {
     const alloc = std.testing.allocator;
     const states = [_]struct { state: session_catalog.LoadState, text: []const u8 }{
@@ -720,10 +874,6 @@ test "resume menu explains retryable selected session contention" {
         message: []const u8,
     }{
         .{
-            .failure = .open_elsewhere,
-            .message = "This session is open in another fx. Fork it, or close it there and retry.",
-        },
-        .{
             .failure = .being_updated,
             .message = "This session is being updated. Wait a moment, then press enter to retry.",
         },
@@ -745,28 +895,6 @@ test "resume menu explains retryable selected session contention" {
         try std.testing.expect(std.mem.find(u8, row.items, case.message) != null);
         try std.testing.expect(std.mem.find(u8, row.items, "SessionCommitBoundaryUnavailable") == null);
     }
-}
-
-test "resume menu's compact busy row names the fork key" {
-    const alloc = std.testing.allocator;
-    const summaries = [_]session_store.SessionSummary{.{
-        .id = @constCast("one"),
-        .title = @constCast("Selected session"),
-        .created_at_ms = 1,
-        .updated_at_ms = 1,
-        .conversation_language = .literal("en"),
-        .history_len = 1,
-    }};
-    const projection: SessionMenuProjection = .{
-        .active = true,
-        .load_state = .ready,
-        .summaries = &summaries,
-        .selection_failure = .open_elsewhere,
-    };
-    var row = try composeSessionMenuRow(alloc, projection, 1, 100, 2);
-    defer row.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, row.items, "Selected session") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "busy, f fork") != null);
 }
 
 test "resume menu keeps selected title and retry feedback in compact layouts" {
