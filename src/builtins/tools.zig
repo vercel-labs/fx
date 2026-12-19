@@ -112,7 +112,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
     .{ .name = "chars", .json_type = .string, .description = "For interact: text to type into a tty session. End with a real newline to press Enter, not a backslash and n." },
     .{ .name = "force", .json_type = .boolean, .description = "For stop: kill immediately." },
-    .{ .name = "notify_on_exit", .json_type = .boolean, .description = "For run and interact: notify this agent once when a captured command exits after returning running." },
+    .{ .name = "notify_on_exit", .json_type = .boolean, .description = "For run/interact (non-TTY, CLI/TUI): status-only wake on exit; read output with interact." },
 };
 
 // Sessions that cannot keep a terminal open drop the tty fields.
@@ -1004,9 +1004,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "1d59373e8de994cd6bae4297ec2c4a8fa6174d4278f9a1d2640039f0ecf78429"
+            "a6f6b8b1592b02b76546ce875f6458b82768608304b147fb043930de2655aec3"
         else
-            "5539b39c918c35e7096e76526d610e87f5e07b760197977f495938e35d081f6b",
+            "8a2334765bafdb867f251769dc056fe1747657d095e0bb3e3aee6cc4b5274b6d",
         &actual_hex,
     );
 }

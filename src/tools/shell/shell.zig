@@ -736,12 +736,18 @@ fn correction_json(
 
 const exit_notify_tty_error = "notify_on_exit is supported only for captured commands (tty=false).";
 
+fn exitNotifyTtyFailure(ctx: tool_dispatch.DispatchContext) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    if (comptime !managed_execution.exit_notify_supported) return unavailable(ctx);
+    return .{ .failure = try ctx.allocator.dupe(u8, exit_notify_tty_error) };
+}
+
 fn exitNotifyProblem(
     ctx: tool_dispatch.DispatchContext,
     runtime: *managed_execution.Runtime,
     notify_on_exit: bool,
-) Allocator.Error!?tool_dispatch.ToolResult {
+) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     if (!notify_on_exit) return null;
+    if (comptime !managed_execution.exit_notify_supported) return try unavailable(ctx);
     if (ctx.questions_go_to_parent) {
         return .{ .failure = try ctx.allocator.dupe(u8, "notify_on_exit is not supported inside a subagent; wait with action=interact instead.") };
     }
@@ -749,6 +755,13 @@ fn exitNotifyProblem(
         return .{ .failure = try ctx.allocator.dupe(u8, "notify_on_exit is unavailable on this host; wait with action=interact instead.") };
     }
     return null;
+}
+
+fn armExitNotifyOrTrace(runtime: *managed_execution.Runtime, execution_id: []const u8) void {
+    if (comptime !managed_execution.exit_notify_supported) return;
+    if (!runtime.armExitNotify(execution_id)) {
+        debug_trace.logf("shell", "notify_on_exit not armed session_id={s}", .{execution_id});
+    }
 }
 
 fn argument_problem(input: Input) ?[]const u8 {
@@ -759,7 +772,9 @@ fn argument_problem(input: Input) ?[]const u8 {
             if (input.timeout_ms == 0) return "timeout_ms must be at least 1; choose the intended deadline.";
             if (input.profile != null and input.shell != null) return "Choose either profile or shell.";
             if (!input.tty and input.shell != null) return "shell applies only with tty=true; remove shell for an ordinary command, or set tty=true for an interactive terminal.";
-            if (input.tty and input.notify_on_exit) return exit_notify_tty_error;
+            if (comptime managed_execution.exit_notify_supported) {
+                if (input.tty and input.notify_on_exit) return exit_notify_tty_error;
+            }
         },
         .interact => {
             if (input.chars) |chars| {
@@ -932,7 +947,7 @@ fn callRun(
     runner: ?sandbox_runner.Request,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.tty) {
-        if (input.notify_on_exit) return .{ .failure = try ctx.allocator.dupe(u8, exit_notify_tty_error) };
+        if (input.notify_on_exit) return exitNotifyTtyFailure(ctx);
         return callTtyRun(ctx, input, runner);
     }
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
@@ -1034,13 +1049,16 @@ fn callRun(
     else
         null;
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
-    if (input.notify_on_exit and prepared.snapshot.state == .running and result == .success) {
-        _ = runtime.armExitNotify(execution_id);
-    }
-    return attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
+    const attached = attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
         result.deinit(ctx.allocator);
         return err;
     };
+    if (comptime managed_execution.exit_notify_supported) {
+        if (input.notify_on_exit and prepared.snapshot.state == .running and attached == .success) {
+            armExitNotifyOrTrace(runtime, execution_id);
+        }
+    }
+    return attached;
 }
 
 /// Whether fx's own timeout ended the command (the snapshot's error is `TimeoutExpired`).
@@ -1821,6 +1839,10 @@ fn callInteract(
     }
     const chars = input.chars orelse "";
     const yield_time_ms = effective_interact_yield_time(chars.len != 0, input.yield_time_ms);
+    if (input.notify_on_exit) {
+        if (runtime.backendFor(session_id) == .tty) return exitNotifyTtyFailure(ctx);
+        if (try exitNotifyProblem(ctx, runtime, true)) |refusal| return refusal;
+    }
     if (runtime.isTombstone(session_id)) {
         if (chars.len != 0) return runtimeFailure(ctx, error.ExecutionTerminal);
         if (runtime.retainedTerminalSnapshot(ctx.allocator, session_id) catch |err|
@@ -1832,11 +1854,9 @@ fn callInteract(
         }
     }
     if (runtime.backendFor(session_id) == .tty) {
-        if (input.notify_on_exit) return .{ .failure = try ctx.allocator.dupe(u8, exit_notify_tty_error) };
         return callTtyInteract(ctx, input, yield_time_ms);
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
-    if (try exitNotifyProblem(ctx, runtime, input.notify_on_exit)) |refusal| return refusal;
     // While this call waits, the rows of the command's `fx mcp call` requests
     // show in its group. They run whether or not it follows the command.
     const follower = followCommand(ctx, runtime.endNoticeId(session_id));
@@ -1850,8 +1870,10 @@ fn callInteract(
     ) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
     const result = try finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
-    if (input.notify_on_exit and prepared.snapshot.state == .running and result == .success) {
-        _ = runtime.armExitNotify(session_id);
+    if (comptime managed_execution.exit_notify_supported) {
+        if (input.notify_on_exit and prepared.snapshot.state == .running and result == .success) {
+            armExitNotifyOrTrace(runtime, session_id);
+        }
     }
     return result;
 }
@@ -3658,6 +3680,11 @@ test "shell notify_on_exit rejects stop, tty, subagent, and unwired host" {
     defer tty_direct.deinit(alloc);
     try std.testing.expect(tty_direct == .failure);
     try std.testing.expect(std.mem.find(u8, tty_direct.failure, "tty=false") != null);
+
+    var tomb_sub = try callInteract(sub_ctx, .{ .action = .interact, .session_id = "missing", .notify_on_exit = true });
+    defer tomb_sub.deinit(alloc);
+    try std.testing.expect(tomb_sub == .failure);
+    try std.testing.expect(std.mem.find(u8, tomb_sub.failure, "subagent") != null);
 }
 
 fn decodeFailureText(alloc: Allocator, ctx: tool_dispatch.DispatchContext, args: []const u8) ![]u8 {

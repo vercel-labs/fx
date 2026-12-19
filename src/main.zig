@@ -3436,6 +3436,7 @@ const App = struct {
     }
 
     fn drainAgentShellExitNotifications(self: *App, agent: *agents.Agent) void {
+        if (agent.worker.stopsForRestart()) return;
         const alloc = std.heap.c_allocator;
         const items = agent.managed_executions.takeReadyExitNotifications(alloc) catch |err| {
             debug_trace.logf("shell", "exit notification drain failed err={s}", .{@errorName(err)});

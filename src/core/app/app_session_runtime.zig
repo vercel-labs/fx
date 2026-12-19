@@ -8642,6 +8642,9 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.title_generation.dropRename("session_closed");
             // Clear worker hooks before taking write_mutex to keep lock order worker_mutex -> write_mutex.
             clearAcceptedInputHooks(agent);
+            if (comptime !build_options.libfx and agents.hasAgentField(App, "managed_executions")) {
+                agent.managed_executions.suppressAllExitNotifications();
+            }
             const handoff_intent = agent.session_persistence.resume_handoff_intent;
             agent.session_persistence.resume_handoff_intent = .none;
             agent.session_persistence.resumed_archive_boundary = null;

@@ -658,8 +658,20 @@ fn postAskReport(
         // Its children share this host, so their parent is the ask's own agent.
         .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, ctx.turn_settings.max_tool_result_bytes, null, message.user_typed),
     };
+    postAskChildMail(ctx, text, if (delivery == .report) .report else .message) catch |err| {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.QueueFull => error.QueueFull,
+            else => error.AgentGone,
+        };
+    };
+}
+
+/// Posts an owned child-authored mail frame to `ctx.worker`, freeing `prompt` on error.
+fn postAskChildMail(ctx: *AskContext, prompt: []u8, mail: @FieldType(worker_runtime.QueuedPrompt, "mail")) !void {
+    const alloc = std.heap.c_allocator;
     ctx.worker.postMail(alloc, .{
-        .prompt = text,
+        .prompt = prompt,
         .images = &.{},
         .model = &.{},
         .api_key = &.{},
@@ -667,14 +679,10 @@ fn postAskReport(
         .history = &.{},
         .grants = &.{},
         .author = .child,
-        .mail = if (delivery == .report) .report else .message,
+        .mail = mail,
     }) catch |err| {
-        alloc.free(text);
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.QueueFull => error.QueueFull,
-            else => error.AgentGone,
-        };
+        alloc.free(prompt);
+        return err;
     };
 }
 
@@ -3089,18 +3097,7 @@ fn drainAskShellExitNotifications(ctx: *AskContext) void {
     defer alloc.free(items);
     for (items) |item| {
         defer alloc.free(item.execution_id);
-        ctx.worker.postMail(alloc, .{
-            .prompt = item.frame,
-            .images = &.{},
-            .model = &.{},
-            .api_key = &.{},
-            .permission_mode = ctx.permission_mode,
-            .history = &.{},
-            .grants = &.{},
-            .author = .child,
-            .mail = .report,
-        }) catch |err| {
-            alloc.free(item.frame);
+        postAskChildMail(ctx, item.frame, .report) catch |err| {
             debug_trace.logf("cli_ask", "shell exit notification post failed session_id={s} err={s}", .{ item.execution_id, @errorName(err) });
         };
     }
