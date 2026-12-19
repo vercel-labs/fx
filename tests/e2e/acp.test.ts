@@ -8465,6 +8465,60 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
+  // A subagent's answer longer than the report limit reaches main as its
+  // start and end and a line that names a handle. fx saved the whole answer
+  // in the ACP session under that handle, so main reads the cut middle with
+  // read_tool_result (FXC-4565).
+  test(
+    "ACP saves a subagent's answer past the report limit, and main reads its cut middle by the report's handle",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-report-copy-");
+      const lines = Array.from({ length: 1400 }, (_, i) =>
+        i === 700 ? "ACP_MIDDLE: the cache key ignores the locale." : `Line ${i + 1} of the review: the tokenizer keeps its state between calls.`);
+      // About 97,000 bytes, past the 64 KiB a report keeps.
+      const answer = ["ACP_COPY_START", ...lines, "ACP_COPY_END"].join("\n");
+      let reportOutput = "";
+      let readResult = "";
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Report copy");
+        // The child has no subagent tool of its own.
+        if (!body.includes('"name":"subagent"')) return finalText(answer);
+        if (acpHasCurrentToolResult(body, "acp_copy_read")) {
+          readResult = acpToolResultText(body, "acp_copy_read");
+          return finalText("ACP_COPY_READ");
+        }
+        const report = acpLatestReport(body);
+        if (report) {
+          reportOutput = String(report.output);
+          const handle = /handle (result-[0-9a-z-]+\.txt)\.$/.exec(reportOutput)?.[1] ?? "NO_HANDLE";
+          return fakeGatewayToolCall("acp_copy_read", "read_tool_result", { handle, query: "ACP_MIDDLE" });
+        }
+        if (acpHasCurrentToolResult(body, "acp_copy_start")) return finalText("ACP_COPY_SENT");
+        return fakeGatewayToolCall("acp_copy_start", "subagent", {
+          request: { action: "message", agent: "reviewer", message: "ACP_COPY_TASK" },
+        });
+      });
+      let client: AcpClient | null = null;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        sendPrompt(client, 40, "Read a subagent's long review.");
+        await waitForCondition("main to read the saved copy", () => readResult !== "", TIMEOUT);
+        // Only the end is checked, so a failure prints a short text.
+        expect(reportOutput.slice(-300)).toMatch(new RegExp(`ACP_COPY_END\\n\\nThe full answer is ${answer.length} bytes, saved in this session\\. Read the rest with read_tool_result, handle result-[0-9a-z-]+\\.txt\\.$`));
+        expect(reportOutput.startsWith("ACP_COPY_START")).toBe(true);
+        expect(reportOutput.includes("ACP_MIDDLE")).toBe(false);
+        expect(readResult).toContain("ACP_MIDDLE: the cache key ignores the locale.");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   // Starts an fx session over ACP, sends `prompt`, and kills fx with SIGKILL
   // once the gateway has `requests` more requests, as a crash stops the turn.
   async function crashAcpTurn(

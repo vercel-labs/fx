@@ -1327,13 +1327,13 @@ fn holdStoreNotice(context: ?*anyopaque, text: []const u8) void {
 /// which runs it as the session's next turn once its own turn ends.
 fn postAcpReport(
     raw: ?*anyopaque,
-    _: *subagent_tool_host.Runtime,
+    tool_host: *subagent_tool_host.Runtime,
     delivery: subagent_tool_host.Delivery,
 ) subagent_tool_host.PostReportError!void {
     const state: *ServerState = @ptrCast(@alignCast(raw.?));
     const alloc = std.heap.c_allocator;
     const text = switch (delivery) {
-        .report => |report| try subagent_reports.message(alloc, report, state.turn_settings.max_tool_result_bytes),
+        .report => |report| try tool_host.reportMessage(alloc, report, state.turn_settings.max_tool_result_bytes),
         .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, state.turn_settings.max_tool_result_bytes, null, message.user_typed),
     };
     var owns_text = true;
