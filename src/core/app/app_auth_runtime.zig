@@ -4155,26 +4155,37 @@ pub fn Runtime(comptime App: type) type {
             return waiters.next() != null;
         }
 
+        /// What `beginRecoverySignIn` did for the request that waits.
+        const RecoverySignIn = enum {
+            /// A sign-in opened for the request.
+            opened,
+            /// A sign-in of the source was already open (`signInOpenFor`),
+            /// and the request waits for it: it stays on screen as it was.
+            already_open,
+            /// None opened: the source takes none, or the start was refused
+            /// or failed. The picker on screen stays as it was.
+            none,
+        };
+
         /// A request waits for the user to sign in again: opens the sign-in
-        /// for the selected source. Signing in continues the request
-        /// (`resumePromptAfterAuth`), and Esc ends it. Returns whether a
-        /// sign-in opened: a source that takes none, a refusal, or a failed
-        /// start leaves the picker on screen as it was, and so does a
-        /// sign-in of the source already open (`signInOpenFor`).
-        pub fn beginRecoverySignIn(app: *App, agent: *AppAgent) !bool {
-            const source = app.auth.credentialSource() orelse return false;
+        /// for the selected source, or lets the request wait for the one
+        /// already open. Signing in continues the request
+        /// (`resumePromptAfterAuth`), and Esc ends it.
+        pub fn beginRecoverySignIn(app: *App, agent: *AppAgent) !RecoverySignIn {
+            const source = app.auth.credentialSource() orelse return .none;
             debug_trace.logf("auth", "request waits for sign-in source={t}", .{source});
             if (signInOpenFor(app, source)) {
                 debug_trace.logf("auth", "sign-in already open; the request waits for it source={t}", .{source});
-                return false;
+                return .already_open;
             }
-            return switch (source) {
+            const opened = switch (source) {
                 .fx_login => try beginSignIn(app, agent, false),
                 .chatgpt_subscription => try beginChatGptSignIn(app, agent),
                 .grok_subscription => try beginGrokSignIn(app, agent),
                 .google_subscription => try beginGoogleSignIn(app, agent),
                 .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => false,
             };
+            return if (opened) .opened else .none;
         }
 
         /// Whether a sign-in of `source` is open: on its sign-in screen, or,
