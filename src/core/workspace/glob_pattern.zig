@@ -65,6 +65,18 @@ pub const Pattern = struct {
         if (self.has_path_separator) return false;
         return matchSegment(self.raw, basename);
     }
+
+    /// Returns the maximum 1-based path depth (segment count) this pattern can
+    /// match, or null when it can match at arbitrary depth (a slash-free
+    /// basename pattern, an empty segmented pattern, or one containing a `**`
+    /// segment).
+    pub fn maxDepth(self: Pattern) ?usize {
+        if (!self.has_path_separator or self.segments.len == 0) return null;
+        for (self.segments) |segment| {
+            if (isDoubleStar(segment)) return null;
+        }
+        return self.segments.len;
+    }
 };
 
 fn appendSegments(alloc: Allocator, path: []const u8, segments: *std.ArrayList([]const u8)) Allocator.Error!void {
@@ -247,4 +259,42 @@ test "glob pattern rejects patterns beyond the maximum accepted length" {
     defer alloc.free(rejected);
     @memset(rejected, 'a');
     try std.testing.expectError(error.PatternTooLong, Pattern.compile(alloc, rejected));
+}
+
+fn expectMaxDepth(raw: []const u8, expected: ?usize) !void {
+    var compiled = try Pattern.compile(std.testing.allocator, raw);
+    defer compiled.deinit(std.testing.allocator);
+    try std.testing.expectEqual(expected, compiled.maxDepth());
+}
+
+test "glob pattern maxDepth bounds non-recursive segmented patterns only" {
+    try expectMaxDepth("", null);
+    try expectMaxDepth("*", null);
+    try expectMaxDepth("*.zig", null);
+    try expectMaxDepth("foo.zig", null);
+    try expectMaxDepth("**", null);
+    try expectMaxDepth("**/", null);
+    try expectMaxDepth("**/*.zig", null);
+    try expectMaxDepth("src/**", null);
+    try expectMaxDepth("src/**/main.zig", null);
+    try expectMaxDepth("a\\b\\c", null);
+    const empty_segmented: Pattern = .{ .raw = "/", .segments = &.{}, .has_path_separator = true };
+    try std.testing.expectEqual(@as(?usize, null), empty_segmented.maxDepth());
+
+    try expectMaxDepth("src/", 1);
+    try expectMaxDepth("/", 1);
+    try expectMaxDepth("a/*.zig", 2);
+    try expectMaxDepth("a/b.zig", 2);
+    try expectMaxDepth("a**b/c.zig", 2);
+    try expectMaxDepth("***/c.zig", 2);
+    try expectMaxDepth("a\\b/*.zig", 2);
+    try expectMaxDepth("a//b", 3);
+    try expectMaxDepth("*/fx*/build.zig", 3);
+    try expectMaxDepth("*/*/fx/build.zig", 4);
+
+    // Pin that embedded `**` and `***` stay single-segment in matchesPath.
+    try expectCompiledMatch("a**b/c.zig", "axb/c.zig", true);
+    try expectCompiledMatch("a**b/c.zig", "a/b/c.zig", false);
+    try expectCompiledMatch("***/c.zig", "xyz/c.zig", true);
+    try expectCompiledMatch("***/c.zig", "x/y/c.zig", false);
 }

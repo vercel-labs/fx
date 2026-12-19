@@ -2,8 +2,8 @@
 //! native indexer and current at the time of the call. A search of the
 //! workspace or of an ordinary folder in it reuses the saved `@`-completion
 //! snapshot when the folders and rule files it depended on are unchanged; a
-//! folder search never reuses a snapshot cut at the candidate cap. Any other
-//! search scans its root.
+//! folder or depth-bounded search never reuses a snapshot cut at the candidate
+//! cap. Any other search scans its root.
 //! Nothing here saves a snapshot, so searches outside the workspace leave no
 //! trace under `file-index/` under the fx profile folder.
 
@@ -23,6 +23,9 @@ pub const default_skipped_names: []const []const u8 = &indexer.default_skipped_n
 
 pub const Options = struct {
     candidate_cap: usize = default_candidate_cap,
+    /// Maximum 1-based file depth relative to `absolute_root`, or null for
+    /// unbounded traversal. Files directly inside `absolute_root` are depth 1.
+    max_depth: ?usize = null,
     /// Folder and file names skipped outside repositories and below an
     /// ignored root. Never applied inside a repository.
     skipped_names: []const []const u8 = default_skipped_names,
@@ -62,6 +65,7 @@ pub fn list(alloc: Allocator, arena: Allocator, workspace_root: []const u8, abso
     }
     var result = indexer.scan(alloc, absolute_root, .{
         .candidate_cap = options.candidate_cap,
+        .max_depth = options.max_depth,
         .max_path_bytes = max_relative_path_bytes,
         .skipped_names = options.skipped_names,
     }, null) catch |err| switch (err) {
@@ -93,15 +97,19 @@ fn subtreeFromSnapshot(tree: *const indexer.Tree, subtree: []const u8) bool {
     return false;
 }
 
+const DepthScope = enum { unbounded, bounded };
+
 /// Whether the cap lets `tree` answer a search of `subtree`. A tree cut at
 /// the cap holds only the sorted prefix with its first files: a folder past
-/// the cut lost its files, and another cap would cut elsewhere. Only a search
-/// of the whole workspace with the same cap gets that list from a new scan.
-fn capAllowsReuse(tree: *const indexer.Tree, subtree: []const u8, candidate_cap: usize) bool {
+/// the cut lost its files, a depth-bounded search may have had shallow files
+/// displaced by deeper ones, and another cap would cut elsewhere. Only an
+/// unbounded search of the whole workspace with the same cap gets that list
+/// from a new scan.
+fn capAllowsReuse(tree: *const indexer.Tree, subtree: []const u8, candidate_cap: usize, depth_scope: DepthScope) bool {
     var files: usize = 0;
     for (tree.entries) |entry| files += @intFromBool(entry.kind == .file);
     if (files > candidate_cap) return false;
-    return !tree.cap_reached or (subtree.len == 0 and files == candidate_cap);
+    return !tree.cap_reached or (depth_scope == .unbounded and subtree.len == 0 and files == candidate_cap);
 }
 
 fn listFromSnapshot(alloc: Allocator, arena: Allocator, workspace_root: []const u8, subtree: []const u8, options: Options) Allocator.Error!?Listing {
@@ -110,8 +118,10 @@ fn listFromSnapshot(alloc: Allocator, arena: Allocator, workspace_root: []const 
     var snapshot = (try indexer.loadSnapshot(alloc, path, &roots)) orelse return null;
     defer snapshot.deinit();
     const tree = &snapshot.trees[0];
-    if (!capAllowsReuse(tree, subtree, options.candidate_cap)) return null;
+    const depth_scope: DepthScope = if (options.max_depth == null) .unbounded else .bounded;
+    if (!capAllowsReuse(tree, subtree, options.candidate_cap, depth_scope)) return null;
     if (!subtreeFromSnapshot(tree, subtree)) return null;
+    if (!depthAllowsReuse(tree, subtree, options)) return null;
     if (!indexer.isCurrent(tree, workspace_root, options.skipped_names, if (subtree.len == 0) null else subtree)) return null;
     debug_trace.logf("core", "tool files reused snapshot entries={d} subtree_bytes={d}", .{ tree.entries.len, subtree.len });
     return try collect(arena, tree, subtree, options);
@@ -131,20 +141,39 @@ fn belowSubtree(path: []const u8, subtree: []const u8) ?[]const u8 {
     return path[subtree.len + 1 ..];
 }
 
+/// 1-based depth of a non-empty root-relative path (direct children are 1).
+fn pathDepth(path: []const u8) usize {
+    return std.mem.count(u8, path, "/") + 1;
+}
+
+/// Whether a non-empty root-relative path has 1-based depth at most `max_depth`.
+fn pathWithinDepth(path: []const u8, max_depth: ?usize) bool {
+    const limit = max_depth orelse return true;
+    return pathDepth(path) <= limit;
+}
+
+/// Returns the entry's basename when a skipped path belongs in the listing's
+/// skipped-by-name note, or null when unconfigured or filtered out as hidden.
+fn skippedNoteName(path: []const u8, skipped_names: []const []const u8, keep_hidden: bool) ?[]const u8 {
+    const name = std.Io.Dir.path.basename(path);
+    if (!isSkippedName(skipped_names, name)) return null;
+    if (!keep_hidden and (pathContainsHiddenDirectoryComponent(path) or isHiddenName(name))) return null;
+    return name;
+}
+
 /// The entries `tree` skipped by name below `subtree` whose files the listing
 /// would otherwise have shown. Unless hidden folders are kept, that leaves out
 /// a skip below a hidden folder and a hidden name such as `.next`, whose files
 /// the hidden filter drops anyway (`tests/tla/indexer/SkipNote.tla`
 /// NoteHonest). Only names in `skipped_names` count, so a snapshot can never
 /// put other text in the note.
-fn skippedByName(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, skipped_names: []const []const u8, keep_hidden: bool) Allocator.Error!SkippedByName {
+fn skippedByName(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, skipped_names: []const []const u8, keep_hidden: bool, max_depth: ?usize) Allocator.Error!SkippedByName {
     var count: usize = 0;
     var names: std.ArrayList([]const u8) = .empty;
     for (tree.skipped) |entry| {
         const path = belowSubtree(entry, subtree) orelse continue;
-        const name = std.Io.Dir.path.basename(path);
-        if (!isSkippedName(skipped_names, name)) continue;
-        if (!keep_hidden and (pathContainsHiddenDirectoryComponent(path) or isHiddenName(name))) continue;
+        if (!pathWithinDepth(path, max_depth)) continue;
+        const name = skippedNoteName(path, skipped_names, keep_hidden) orelse continue;
         count += 1;
         if (!isSkippedName(names.items, name)) try names.append(arena, try arena.dupe(u8, name));
     }
@@ -165,16 +194,42 @@ fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
+fn keepHidden(tree: *const indexer.Tree, options: Options) bool {
+    return options.include_hidden or (options.include_hidden_in_repository and tree.repository);
+}
+
+/// Whether a cached snapshot can answer a depth-bounded listing with the same
+/// warnings and `skipped_by_name` note as a fresh bounded scan. Whole-tree
+/// `incomplete` / `skipped_overlong` counts may originate deeper than
+/// `max_depth`, and `tree.skipped` omits entry kind so a skipped directory at
+/// `max_depth` cannot be distinguished from a skipped file.
+fn depthAllowsReuse(tree: *const indexer.Tree, subtree: []const u8, options: Options) bool {
+    const limit = options.max_depth orelse return true;
+    if (tree.incomplete or tree.skipped_overlong > 0) return false;
+    if (limit == 0) return true;
+    const keep_hidden = keepHidden(tree, options);
+    for (tree.skipped) |entry| {
+        const path = belowSubtree(entry, subtree) orelse continue;
+        if (pathDepth(path) != limit) continue;
+        if (skippedNoteName(path, options.skipped_names, keep_hidden) != null) return false;
+    }
+    return true;
+}
+
 fn collect(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, options: Options) Allocator.Error!Listing {
-    const keep_hidden = options.include_hidden or (options.include_hidden_in_repository and tree.repository);
+    const keep_hidden = keepHidden(tree, options);
     // Reserve once for every file in the subtree, so the list never grows.
     // Only the cheap checks run here; hidden paths are left out while filling.
     var upper: usize = 0;
-    for (tree.entries) |entry| upper += @intFromBool(subtreePath(entry, subtree) != null);
+    for (tree.entries) |entry| {
+        const path = subtreePath(entry, subtree) orelse continue;
+        if (pathWithinDepth(path, options.max_depth)) upper += 1;
+    }
     const files = try arena.alloc([]const u8, upper);
     var count: usize = 0;
     for (tree.entries) |entry| {
         const path = subtreePath(entry, subtree) orelse continue;
+        if (!pathWithinDepth(path, options.max_depth)) continue;
         if (!keep_hidden and pathContainsHiddenDirectoryComponent(path)) continue;
         files[count] = try arena.dupe(u8, path);
         count += 1;
@@ -186,7 +241,7 @@ fn collect(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, opt
         .incomplete = tree.incomplete or tree.cap_reached,
         .cap_reached = tree.cap_reached,
         .skipped_overlong = tree.skipped_overlong,
-        .skipped_by_name = try skippedByName(arena, tree, subtree, options.skipped_names, keep_hidden),
+        .skipped_by_name = try skippedByName(arena, tree, subtree, options.skipped_names, keep_hidden, options.max_depth),
     };
 }
 
@@ -479,13 +534,133 @@ test "a tree cut at the cap answers only a whole-workspace search with the same 
     };
     var tree: indexer.Tree = .{ .root = "/w", .root_inode = 1, .scan_started_ns = 0, .repository = true, .incomplete = false, .cap_reached = false, .skipped_overlong = 0, .skipped_names = &.{}, .entries = &entries, .folders = &.{}, .sources = &.{} };
     // Folder rows do not count: two files fit a cap of two.
-    try std.testing.expect(capAllowsReuse(&tree, "", 2));
-    try std.testing.expect(capAllowsReuse(&tree, "src", 2));
-    try std.testing.expect(!capAllowsReuse(&tree, "", 1));
+    try std.testing.expect(capAllowsReuse(&tree, "", 2, .unbounded));
+    try std.testing.expect(capAllowsReuse(&tree, "src", 2, .unbounded));
+    try std.testing.expect(!capAllowsReuse(&tree, "", 1, .unbounded));
 
     tree.cap_reached = true;
-    try std.testing.expect(capAllowsReuse(&tree, "", 2));
-    try std.testing.expect(!capAllowsReuse(&tree, "", 3));
-    try std.testing.expect(!capAllowsReuse(&tree, "src", 2));
-    try std.testing.expect(!capAllowsReuse(&tree, "tools", 2));
+    try std.testing.expect(capAllowsReuse(&tree, "", 2, .unbounded));
+    try std.testing.expect(!capAllowsReuse(&tree, "", 3, .unbounded));
+    try std.testing.expect(!capAllowsReuse(&tree, "src", 2, .unbounded));
+    try std.testing.expect(!capAllowsReuse(&tree, "tools", 2, .unbounded));
+}
+
+test "depth-bounded searches reject capped snapshots and filter reused listings by depth" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = [_]indexer.Entry{
+        .{ .path = "src", .kind = .directory },
+        .{ .path = "src/a.zig", .kind = .file },
+        .{ .path = "src/deep", .kind = .directory },
+        .{ .path = "src/deep/b.zig", .kind = .file },
+        .{ .path = "top.zig", .kind = .file },
+    };
+    const skipped = [_][]const u8{ "build", "src/dist", "src/deep/node_modules" };
+    const names = [_][]const u8{ "build", "dist", "node_modules" };
+    var tree: indexer.Tree = .{
+        .root = "/w",
+        .root_inode = 1,
+        .scan_started_ns = 0,
+        .repository = false,
+        .incomplete = false,
+        .cap_reached = false,
+        .skipped_overlong = 0,
+        .skipped_names = &names,
+        .skipped = &skipped,
+        .entries = &entries,
+        .folders = &.{},
+        .sources = &.{},
+    };
+
+    try std.testing.expect(capAllowsReuse(&tree, "", 3, .bounded));
+    try std.testing.expect(capAllowsReuse(&tree, "src", 3, .bounded));
+    try std.testing.expect(!capAllowsReuse(&tree, "", 2, .bounded));
+
+    tree.cap_reached = true;
+    try std.testing.expect(!capAllowsReuse(&tree, "", 3, .bounded));
+    try std.testing.expect(!capAllowsReuse(&tree, "src", 3, .bounded));
+    try std.testing.expect(!capAllowsReuse(&tree, "", 4, .bounded));
+
+    tree.cap_reached = false;
+    const depth0 = try collect(arena, &tree, "", .{ .skipped_names = &names, .max_depth = 0 });
+    try std.testing.expectEqual(@as(usize, 0), depth0.files.len);
+    try std.testing.expectEqual(@as(usize, 0), depth0.skipped_by_name.count);
+
+    const depth1 = try collect(arena, &tree, "", .{ .skipped_names = &names, .max_depth = 1 });
+    try std.testing.expectEqual(@as(usize, 1), depth1.files.len);
+    try std.testing.expectEqualStrings("top.zig", depth1.files[0]);
+    try std.testing.expectEqual(@as(usize, 1), depth1.skipped_by_name.count);
+    try std.testing.expectEqualStrings("build", depth1.skipped_by_name.names[0]);
+
+    const depth2 = try collect(arena, &tree, "", .{ .skipped_names = &names, .max_depth = 2 });
+    try std.testing.expectEqual(@as(usize, 2), depth2.files.len);
+    try std.testing.expectEqualStrings("src/a.zig", depth2.files[0]);
+    try std.testing.expectEqualStrings("top.zig", depth2.files[1]);
+    try std.testing.expectEqual(@as(usize, 2), depth2.skipped_by_name.count);
+
+    const sub_depth1 = try collect(arena, &tree, "src", .{ .skipped_names = &names, .max_depth = 1 });
+    try std.testing.expectEqual(@as(usize, 1), sub_depth1.files.len);
+    try std.testing.expectEqualStrings("a.zig", sub_depth1.files[0]);
+    try std.testing.expectEqual(@as(usize, 1), sub_depth1.skipped_by_name.count);
+    try std.testing.expectEqualStrings("dist", sub_depth1.skipped_by_name.names[0]);
+
+    const unbounded = try collect(arena, &tree, "", .{ .skipped_names = &names });
+    try std.testing.expectEqual(@as(usize, 3), unbounded.files.len);
+    try std.testing.expectEqual(@as(usize, 3), unbounded.skipped_by_name.count);
+
+    // Snapshot reuse must fall back to a fresh scan whenever the snapshot is
+    // incomplete, has skipped overlong paths (which may lie past `max_depth`),
+    // or has a visible skipped entry right on `max_depth` (omits entry kind).
+    try std.testing.expect(depthAllowsReuse(&tree, "", .{ .skipped_names = &names }));
+    try std.testing.expect(depthAllowsReuse(&tree, "", .{ .skipped_names = &names, .max_depth = 0 }));
+    try std.testing.expect(!depthAllowsReuse(&tree, "", .{ .skipped_names = &names, .max_depth = 1 }));
+    try std.testing.expect(!depthAllowsReuse(&tree, "", .{ .skipped_names = &names, .max_depth = 2 }));
+    try std.testing.expect(!depthAllowsReuse(&tree, "", .{ .skipped_names = &names, .max_depth = 3 }));
+    try std.testing.expect(depthAllowsReuse(&tree, "", .{ .skipped_names = &names, .max_depth = 4 }));
+    try std.testing.expect(!depthAllowsReuse(&tree, "src", .{ .skipped_names = &names, .max_depth = 1 }));
+    try std.testing.expect(depthAllowsReuse(&tree, "src", .{ .skipped_names = &names, .max_depth = 3 }));
+
+    tree.incomplete = true;
+    try std.testing.expect(depthAllowsReuse(&tree, "", .{ .skipped_names = &names }));
+    try std.testing.expect(!depthAllowsReuse(&tree, "", .{ .skipped_names = &names, .max_depth = 4 }));
+    tree.incomplete = false;
+    tree.skipped_overlong = 1;
+    try std.testing.expect(depthAllowsReuse(&tree, "", .{ .skipped_names = &names }));
+    try std.testing.expect(!depthAllowsReuse(&tree, "", .{ .skipped_names = &names, .max_depth = 4 }));
+    tree.skipped_overlong = 0;
+
+    const hidden_skipped = [_][]const u8{ ".next", "src/.next/build" };
+    const hidden_names = [_][]const u8{ ".next", "build" };
+    tree.skipped = &hidden_skipped;
+    try std.testing.expect(depthAllowsReuse(&tree, "", .{ .skipped_names = &hidden_names, .max_depth = 1 }));
+    try std.testing.expect(!depthAllowsReuse(&tree, "", .{ .skipped_names = &hidden_names, .max_depth = 1, .include_hidden = true }));
+    try std.testing.expect(depthAllowsReuse(&tree, "", .{ .skipped_names = &hidden_names, .max_depth = 3 }));
+    try std.testing.expect(!depthAllowsReuse(&tree, "", .{ .skipped_names = &hidden_names, .max_depth = 3, .include_hidden = true }));
+}
+
+test "tool_files.list with max_depth omits boundary skipped directories and keeps skipped files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    for ([_][]const u8{ "root/node_modules/pkg/index.js", "root/build", "root/top.zig" }) |sub_path| {
+        try tmp.dir.createDirPath(io, std.Io.Dir.path.dirname(sub_path).?);
+        try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "x" });
+    }
+    const root = try @import("../shared/io.zig").dirRealpathAlloc(arena, tmp.dir, "root");
+    const names = [_][]const u8{ "node_modules", "build" };
+
+    const d1 = try list(std.testing.allocator, arena, root, root, .{ .max_depth = 1, .skipped_names = &names });
+    try std.testing.expectEqual(@as(usize, 1), d1.files.len);
+    try std.testing.expectEqualStrings("top.zig", d1.files[0]);
+    try std.testing.expectEqual(@as(usize, 1), d1.skipped_by_name.count);
+    try std.testing.expectEqualStrings("build", d1.skipped_by_name.names[0]);
+
+    const d2 = try list(std.testing.allocator, arena, root, root, .{ .max_depth = 2, .skipped_names = &names });
+    try std.testing.expectEqual(@as(usize, 2), d2.skipped_by_name.count);
+    try std.testing.expectEqualStrings("build", d2.skipped_by_name.names[0]);
+    try std.testing.expectEqualStrings("node_modules", d2.skipped_by_name.names[1]);
 }
