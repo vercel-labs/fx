@@ -1,11 +1,11 @@
 {
   "ticket": "FXC-5251",
-  "state": "pending",
+  "state": "enforced",
   "checks": [
     {
       "name": "the acp_decode fuzz target builds and a bounded Debug fuzz search of it passes: it replays the target's saved inputs, then tries 20,000 new ones, each decoded into every ACP v1 message type and, when it decodes, encoded, decoded again and encoded to the same bytes (scripts/fuzz_nightly.py check)",
       "argv": ["python3", "-m", "scripts.fuzz_nightly", "check", "--target", "acp_decode", "--iterations", "20000"],
-      "passes": false
+      "passes": true
     }
   ]
 }
