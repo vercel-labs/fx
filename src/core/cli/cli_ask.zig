@@ -2820,7 +2820,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         if (token_pass_start) {
             ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer ctx.session_write_mutex.unlock(io_mod.getIo());
-            try saveStartModel(alloc, v2, ctx.model);
+            try saveStartModel(alloc, v2, ctx.model, ctx.turn_settings.fast_mode);
         }
         if (run_choices.provider_not_kept) |not_kept| {
             const line = try not_kept.text(alloc);
@@ -3606,11 +3606,13 @@ fn saveRunChoices(alloc: Allocator, v2: *session_adapter.Session, choices: sessi
     try v2.setPreferences(current.withRunChoices(choices));
 }
 
-/// Saves the Token Pass start model as the new session's model: a resume
-/// runs the saved model and never the start model, so it goes on with the
-/// model the session ran, as `fx acp` saves it (`session_pair.savedModel`).
-fn saveStartModel(alloc: Allocator, v2: *session_adapter.Session, model: []const u8) !void {
-    try saveRunChoices(alloc, v2, .{ .pair = .{ .provider = .gateway, .model = model } });
+/// Saves the Token Pass start model and the fast mode it runs at into the
+/// new session's AI Gateway pair, which a resume goes on with, and leaves a
+/// pair of another provider as it is (`withStartModel`).
+fn saveStartModel(alloc: Allocator, v2: *session_adapter.Session, model: []const u8, fast_mode: bool) !void {
+    var current = try v2.currentPreferences(alloc);
+    defer current.deinit(alloc);
+    if (current.withStartModel(model, fast_mode)) |started| try v2.setPreferences(started);
 }
 
 /// Why `--effort` names a level the run's model does not list, or null, by

@@ -1109,23 +1109,27 @@ pub fn Runtime(comptime App: type) type {
             v2.setPreferences(saved.withRunChoices(.{ .pair = pair })) catch |err| warnPreferenceSaveFailed(app, agent, err);
         }
 
-        /// Makes the Token Pass start model the model of `agent`'s open
-        /// session and saves it there, never in the settings: a resume runs
-        /// the saved model and never the start model, so it goes on with the
-        /// model the session ran, as `fx acp` saves it (`session_pair.savedModel`).
-        pub fn saveStartModel(app: *App, agent: *AppAgent, model: []const u8) void {
+        /// Makes the Token Pass start model and the fast mode it runs at the
+        /// preferences of `agent`'s open session and saves them there, never
+        /// in the settings, as `fx ask` and `fx acp` save them
+        /// (`DurableSessionPreferences.withStartModel`): a resume goes on
+        /// with what the session ran. A pair of another provider stays.
+        pub fn saveStartModel(app: *App, agent: *AppAgent, model: []const u8, fast_mode: bool) void {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
             const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            // `model` may be the session's own model, which the swap frees.
             const owned = app.alloc.dupe(u8, model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            const started = preferences.withStartModel(owned, fast_mode) orelse return app.alloc.free(owned);
             app.alloc.free(preferences.model);
-            preferences.model = owned;
+            preferences.* = started;
             commitJsHostSnapshot(app, agent, "preferences", .keep);
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = agent.session_persistence.v2 orelse return;
             var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
             defer saved.deinit(app.alloc);
-            v2.setPreferences(saved.withRunChoices(.{ .pair = .{ .provider = preferences.provider, .model = model } })) catch |err| warnPreferenceSaveFailed(app, agent, err);
+            const saved_started = saved.withStartModel(owned, fast_mode) orelse return;
+            v2.setPreferences(saved_started) catch |err| warnPreferenceSaveFailed(app, agent, err);
         }
 
         /// Saves `preferences` into `agent`'s open session.

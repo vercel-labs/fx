@@ -41,7 +41,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
-import { savedSessionIds } from "./saved-sessions";
+import { endedLogLines, savedSessionIds } from "./saved-sessions";
 import { waitForCondition, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 import { execFxSync } from "./fx-spawn";
@@ -6863,6 +6863,74 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForStableComposer();
       expect(sent()).toEqual([tokenPassDefault]);
       expect(await session.capturePane()).toContain("deepseek-v4.1-flash");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  // Token Pass credit pays only for standard speed, so a session that starts
+  // on the Token Pass default saves standard speed over the settings' fast
+  // mode, as `fx acp` saves it, and a resume goes on at that speed.
+  test(
+    "a session that started on the Token Pass default saves the speed it ran at",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+      const usage = (url: URL) => url.pathname === "/coding-agent/v1/credits"
+        ? Response.json({ balance: "12.50", token_pass: { remaining: "79.92906" } })
+        : null;
+      const models = [
+        { id: "provider/plain-model", type: "language", released: 200, tags: ["tool-use"], fast_options: [{ type: "toggle" }] },
+        { id: tokenPassDefault, type: "language", released: 100, tags: ["tool-use"], token_pass: true, context_window: 1_000_000, fast_options: [{ type: "toggle" }] },
+      ];
+      writeFileSync(fixture.settingsPath, JSON.stringify({ fast_mode: true }));
+      const launch = (cmd: string | undefined) => TmuxSession.create({
+        ...(cmd ? { cmd } : {}),
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-token-pass-start-speed-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_GATEWAY_BASE_URL: gateway!.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway!.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway!.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway!.baseUrl}/coding-agent/v1/credits`,
+        },
+        width: 140,
+        height: 32,
+        startupWaitMs: 0,
+      });
+      const sent = () => gateway!.requests.map((request) => `${request.headers.get("ai-language-model-id")} ${JSON.parse(request.body).providerOptions?.gateway?.speed ?? "standard"}`);
+
+      gateway = startFakeGateway([fakeGatewayFinalText("START_SPEED_REPLY")], { models, usage });
+      session = await launch(undefined);
+      await session.waitForComposer(10_000);
+      await session.waitForText("Token Pass is active", 10_000);
+      await session.sendText("which speed");
+      await session.waitForReplyAndTurnEnd("START_SPEED_REPLY", 15_000);
+      await session.waitForStableComposer();
+      expect(sent()).toEqual([`${tokenPassDefault} standard`]);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+      const sessionIds = savedSessionIds(fixture.home);
+      expect(sessionIds).toHaveLength(1);
+      const prefs = (endedLogLines(fixture.home, sessionIds[0]!).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any).value;
+      expect({ model: prefs.model, fast_mode: prefs.fast_mode }).toEqual({ model: tokenPassDefault, fast_mode: false });
+      gateway.stop();
+
+      gateway = startFakeGateway([fakeGatewayFinalText("RESUMED_SPEED_REPLY")], { models, usage });
+      session = await launch(`${shellQuote(FX_BIN)} --resume ${sessionIds[0]}`);
+      await session.waitForComposer(10_000);
+      await session.sendText("which speed now");
+      await session.waitForReplyAndTurnEnd("RESUMED_SPEED_REPLY", 15_000);
+      await session.waitForStableComposer();
+      expect(sent()).toEqual([`${tokenPassDefault} standard`]);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
