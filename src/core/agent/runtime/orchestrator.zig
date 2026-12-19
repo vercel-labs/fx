@@ -74,6 +74,7 @@ const effort_anchor_state = @import("effort_anchor.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const runtime_text_completion = @import("text_completion.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
+const full_transcript_metadata = @import("../../output/full_transcript_metadata.zig");
 const runtime_telemetry = @import("telemetry.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const runtime_gateway_step = @import("gateway_step.zig");
@@ -7893,7 +7894,7 @@ const TurnModelCalls = struct {
     fn record(context: *anyopaque, value: types.ModelCallRecord) void {
         const self: *TurnModelCalls = @ptrCast(@alignCast(context));
         self.finalization.recordModelCall(value);
-        self.rows.showOther(value);
+        if (full_transcript_metadata.isVisibleInFullTranscript(value)) self.rows.showOther(value);
     }
 };
 

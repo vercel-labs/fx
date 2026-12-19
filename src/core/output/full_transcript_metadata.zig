@@ -178,19 +178,31 @@ pub fn stepModelCalls(records: []const types.ModelCallRecord, step: usize) StepC
     return .{ .before = own[0..writer], .after = own[writer..], .all = own };
 }
 
-/// The call whose text a step kept: the last one that showed text, since an
-/// attempt's text gives way only to the text of a later one
-/// (`StreamChunkContext.interruption_source_or`). With none, the last call,
-/// unless it failed and so wrote nothing. A failed call that showed text,
+/// Whether Ctrl+O shows `record`. Automatic permission reviews stay in the
+/// local session log only, never in live or resumed Ctrl+O.
+pub fn isVisibleInFullTranscript(record: types.ModelCallRecord) bool {
+    return record.purpose != .permission_review;
+}
+
+/// The call whose text a step kept: the last visible one that showed text,
+/// since an attempt's text gives way only to the text of a later one
+/// (`StreamChunkContext.interruption_source_or`). With none, the last visible
+/// call, unless it failed and so wrote nothing. A failed call that showed text,
 /// such as a blocked reply, shows under its text like any other.
 fn textWriter(own: []const types.ModelCallRecord) ?usize {
     var index = own.len;
     while (index > 0) {
         index -= 1;
+        if (!isVisibleInFullTranscript(own[index])) continue;
         if (own[index].showed_text) return index;
     }
-    if (own.len == 0 or own[own.len - 1].outcome == .failed) return null;
-    return own.len - 1;
+    var last = own.len;
+    while (last > 0) {
+        last -= 1;
+        if (!isVisibleInFullTranscript(own[last])) continue;
+        return if (own[last].outcome == .failed) null else last;
+    }
+    return null;
 }
 
 /// The try a saved failed turn call's request was sent again as: the next
@@ -572,4 +584,42 @@ test "permission_review call label renders permission review" {
     };
     try std.testing.expectEqual(@as(?u32, 2), savedNextTry(&records, 0));
     try std.testing.expectEqualStrings("Gateway error", savedRetryCause(&records, 0).?);
+}
+
+test "permission_review records are hidden from Ctrl+O and skipped by textWriter" {
+    const turn_ok: types.ModelCallRecord = .{ .at_ms = 1, .provider = "gateway", .model = "m", .showed_text = false };
+    const turn_failed: types.ModelCallRecord = .{ .at_ms = 1, .provider = "gateway", .model = "m", .outcome = .failed, .showed_text = false };
+    const compaction: types.ModelCallRecord = .{ .at_ms = 1, .provider = "gateway", .model = "m", .purpose = .compaction };
+    const review_ok: types.ModelCallRecord = .{ .at_ms = 2, .provider = "gateway", .model = "r", .purpose = .permission_review };
+    const review_failed: types.ModelCallRecord = .{ .at_ms = 2, .provider = "gateway", .model = "r", .purpose = .permission_review, .outcome = .failed, .failure = "server" };
+    const review_text: types.ModelCallRecord = .{ .at_ms = 2, .provider = "gateway", .model = "r", .purpose = .permission_review, .showed_text = true };
+
+    try std.testing.expect(isVisibleInFullTranscript(turn_ok));
+    try std.testing.expect(isVisibleInFullTranscript(compaction));
+    try std.testing.expect(!isVisibleInFullTranscript(review_ok));
+    try std.testing.expect(!isVisibleInFullTranscript(review_failed));
+
+    // A trailing failed review must not push a legacy completed turn (showed_text = false) into `before`.
+    const trailing_failed = stepModelCalls(&.{ turn_ok, review_failed }, 0);
+    try std.testing.expectEqual(@as(usize, 0), trailing_failed.before.len);
+    try std.testing.expectEqual(@as(usize, 2), trailing_failed.after.len);
+    try std.testing.expectEqual(types.ModelCallPurpose.turn, trailing_failed.after[0].purpose);
+
+    const trailing_text = stepModelCalls(&.{ turn_ok, review_text }, 0);
+    try std.testing.expectEqual(@as(usize, 0), trailing_text.before.len);
+    try std.testing.expectEqual(types.ModelCallPurpose.turn, trailing_text.after[0].purpose);
+
+    const after_failed_turn = stepModelCalls(&.{ turn_failed, review_ok }, 0);
+    try std.testing.expectEqual(@as(usize, 2), after_failed_turn.before.len);
+    try std.testing.expectEqual(@as(usize, 0), after_failed_turn.after.len);
+
+    const retried_then_failed_review = stepModelCalls(&.{ turn_failed, turn_ok, review_failed }, 0);
+    try std.testing.expectEqual(@as(usize, 1), retried_then_failed_review.before.len);
+    try std.testing.expectEqual(@as(usize, 2), retried_then_failed_review.after.len);
+    try std.testing.expectEqual(types.ModelCallPurpose.turn, retried_then_failed_review.after[0].purpose);
+
+    const only_review = stepModelCalls(&.{review_ok}, 0);
+    try std.testing.expectEqual(@as(usize, 1), only_review.before.len);
+    try std.testing.expectEqual(@as(usize, 0), only_review.after.len);
+    try std.testing.expect(!isVisibleInFullTranscript(only_review.before[0]));
 }

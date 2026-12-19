@@ -7415,3 +7415,77 @@ test "Reviewer.decide emits one sanitized permission_review record per settled s
         }
     }
 }
+
+test "permission_review record helper handles backward clocks, retry_after_ms bounds, and OutOfMemory" {
+    const alloc = std.testing.allocator;
+    const ok: TransportOutcome = .{ .completion = .{ .completion = .{} } };
+    const clock_cases = [_]struct { started: i64, settled: i64, expected: u64 }{
+        .{ .started = 500, .settled = 400, .expected = 0 },
+        .{ .started = 0, .settled = std.math.minInt(i64), .expected = 0 },
+        .{ .started = std.math.maxInt(i64), .settled = std.math.minInt(i64), .expected = 0 },
+        .{ .started = std.math.minInt(i64), .settled = 0, .expected = @intCast(std.math.maxInt(i64)) },
+    };
+    for (clock_cases) |case| {
+        const record = reviewCallRecord("gateway", "openai/gpt-5.6-luna", case.started, case.settled, &ok, false);
+        try std.testing.expectEqual(case.expected, record.elapsed_ms);
+    }
+
+    const retry_cases = [_]struct { ms: u32, expected_s: u32 }{
+        .{ .ms = 0, .expected_s = 0 },
+        .{ .ms = 1_000, .expected_s = 1 },
+        .{ .ms = 1_001, .expected_s = 2 },
+        .{ .ms = std.math.maxInt(u32), .expected_s = 4_294_968 },
+    };
+    for (retry_cases) |case| {
+        const failed: TransportOutcome = .{ .failed = .{ .kind = .rate_limited, .retry_after_ms = case.ms } };
+        const record = reviewCallRecord("gateway", "openai/gpt-5.6-luna", 10, 20, &failed, false);
+        try std.testing.expectEqual(types.ModelCallOutcome.failed, record.outcome);
+        try std.testing.expectEqual(@as(?u32, case.expected_s), record.retry_after_s);
+    }
+
+    const failed_stopped_outcome: TransportOutcome = .{ .failed = .{ .kind = .rate_limited, .retry_after_ms = 2_000 } };
+    const failed_stopped = reviewCallRecord("gateway", "openai/gpt-5.6-luna", 10, 20, &failed_stopped_outcome, true);
+    try std.testing.expectEqual(types.ModelCallOutcome.failed, failed_stopped.outcome);
+    try std.testing.expectEqualStrings("rate_limited", failed_stopped.failure.?);
+
+    const Recorder = struct {
+        count: usize = 0,
+        last_outcome: types.ModelCallOutcome = .completed,
+        last_failure: ?[]const u8 = null,
+        last_purpose: types.ModelCallPurpose = .turn,
+
+        fn recordFn(raw: *anyopaque, value: types.ModelCallRecord) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.count += 1;
+            self.last_outcome = value.outcome;
+            self.last_failure = value.failure;
+            self.last_purpose = value.purpose;
+        }
+    };
+    const OomTransport = struct {
+        fn send(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) !TransportOutcome {
+            return error.OutOfMemory;
+        }
+    };
+    var recorder: Recorder = .{};
+    var cancel = std.atomic.Value(bool).init(false);
+    var dummy: u8 = 0;
+    const reviewer = Reviewer.withTransportModel(.{ .context = &dummy, .send_fn = OomTransport.send, .build_fn = buildTestReviewPayload }, &cancel, 1000, "openai/gpt-5.6-luna");
+    const request: ReviewRequest = .{
+        .review_turn = .{
+            .model = "test/main",
+            .target_call_id = "pending",
+            .origin = .root,
+            .trusted_root_context = "current_request: Run check.\n",
+            .pending_assistant = .{ .role = .assistant, .tool_calls = &.{.{ .id = "pending", .name = "shell", .arguments_json = "{}" }} },
+            .model_calls = .{ .context = &recorder, .record_fn = Recorder.recordFn, .provider = "gateway" },
+        },
+        .targets = &.{},
+        .action = .{ .command = .{ .command = "printf ok", .resolved_cwd = "/tmp", .background = false, .target_os = .macos, .environment = .legacy } },
+    };
+    try std.testing.expectError(error.OutOfMemory, reviewer.review(alloc, request));
+    try std.testing.expectEqual(@as(usize, 1), recorder.count);
+    try std.testing.expectEqual(types.ModelCallPurpose.permission_review, recorder.last_purpose);
+    try std.testing.expectEqual(types.ModelCallOutcome.failed, recorder.last_outcome);
+    try std.testing.expectEqualStrings("OutOfMemory", recorder.last_failure.?);
+}
