@@ -6605,7 +6605,7 @@ fn settledAttemptToolEvidence(
     if (disposition != .interrupted and disposition != .provider_failure) return evidence;
     if (evidence != .uncertain) return evidence;
     const calls: []const types.ToolCall = if (completion) |value| value.tool_calls else &.{};
-    if (!stream_ctx.saw_provider_tool_start and !hasProviderExecutedCall(calls)) {
+    if (!stream_ctx.saw_provider_tool_start and !types.hasProviderExecutedCall(calls)) {
         return if (calls.len == 0) evidence else .proven_unexecuted;
     }
     if (stream_ctx.saw_unrepeatable_provider_tool_start) return .uncertain;
@@ -7780,8 +7780,12 @@ fn settledCallRecord(
     cancel_flag: *const std.atomic.Value(bool),
     request_cost: ?runtime_prompt_context.RequestCost,
     history: []const HistoryTurn,
+    saw_provider_tool_start: bool,
 ) types.ModelCallRecord {
     var record = model_call_record.ofResult(provider.label(), model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
+    if (streamSucceeded(result.*)) {
+        record.provider_executed_tools = completionRanProviderTools(streamCompletion(result.*), saw_provider_tool_start);
+    }
     if (record.outcome == .completed) if (unansweredReply(streamCompletion(result.*))) |failure| {
         record.outcome = .failed;
         record.failure = failure;
@@ -7842,7 +7846,7 @@ test "a failed call's record keeps the provider's words on one line, with the ca
         .detail = @constCast("{\"error\":{\"code\":\"invalid_prompt\",\"message\":\"Invalid prompt: flagged as potentially violating our usage policy.\"}}"),
     } };
     for ([_]runtime_gateway_step.StreamResult{ refused, rejected }, [_][]const u8{ "cyber_policy: This content was flagged", "invalid_prompt" }) |result, start| {
-        const record = settledCallRecord(arena, key, &gateway, "test/model", 0, &result, &not_cancelled, null, &.{});
+        const record = settledCallRecord(arena, key, &gateway, "test/model", 0, &result, &not_cancelled, null, &.{}, false);
         try std.testing.expectEqual(types.ModelCallOutcome.failed, record.outcome);
         const detail = record.failure_detail orelse return error.TestUnexpectedResult;
         try std.testing.expect(std.mem.find(u8, detail, start) != null);
@@ -7851,7 +7855,7 @@ test "a failed call's record keeps the provider's words on one line, with the ca
     }
     // A reply that answered keeps no words.
     const answered: runtime_gateway_step.StreamResult = .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
-    try std.testing.expectEqual(@as(?[]const u8, null), settledCallRecord(arena, key, &gateway, "m", 0, &answered, &not_cancelled, null, &.{}).failure_detail);
+    try std.testing.expectEqual(@as(?[]const u8, null), settledCallRecord(arena, key, &gateway, "m", 0, &answered, &not_cancelled, null, &.{}, false).failure_detail);
 }
 
 test "a failed call's record masks a password field in an error object it saves as JSON" {
@@ -7868,7 +7872,7 @@ test "a failed call's record masks a password field in an error object it saves 
         .provider_failure_cause = .non_retryable,
         .provider_failure_detail = "{\"type\":\"upstream_auth\",\"password\":\"" ++ password ++ "\"}",
     } } };
-    const record = settledCallRecord(arena, "fixture-secret-key", &gateway, "test/model", 0, &refused, &not_cancelled, null, &.{});
+    const record = settledCallRecord(arena, "fixture-secret-key", &gateway, "test/model", 0, &refused, &not_cancelled, null, &.{}, false);
     const detail = record.failure_detail orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.find(u8, detail, "upstream_auth") != null);
     try std.testing.expect(std.mem.find(u8, detail, password) == null);
@@ -9158,11 +9162,8 @@ fn replayForProviderReply(
     return try deps.agent_stream_provider.projectReplay(arena, replay, &.{}, false, true);
 }
 
-fn hasProviderExecutedCall(tool_calls: []const types.ToolCall) bool {
-    for (tool_calls) |call| {
-        if (call.provenance == .provider_executed) return true;
-    }
-    return false;
+fn completionRanProviderTools(completion: types.ModelCompletion, saw_provider_tool_start: bool) bool {
+    return saw_provider_tool_start or types.hasProviderExecutedCall(completion.tool_calls);
 }
 
 noinline fn settle_deferred_tool_starts(
@@ -12078,6 +12079,21 @@ test "a /compact takes the calibration its history saved for its own provider an
     // A provider and model with no saved call of their own get none.
     const elsewhere = try manualCompactionSize(arena, &agent, &history, .{}, 80, .gateway, "other/model");
     try std.testing.expect(elsewhere.correction == null);
+
+    // A later provider-executed call is skipped so its cumulative usage does not skew /compact sizing.
+    var poisoned = [_]types.ModelCallRecord{
+        calls[0],
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 800_000, .provider_executed_tools = true, .request_estimate = runtime_prompt_context.estimateOf(measured) },
+    };
+    const poisoned_history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .model_calls = &poisoned },
+    } }};
+    var fresh: runtime_agent.Agent = .{};
+    defer fresh.deinit(std.testing.allocator);
+    const sized = try manualCompactionSize(arena, &fresh, &poisoned_history, .{}, 80, .gateway, "fixture/model");
+    try std.testing.expectEqual(@as(usize, 90), sized.correction.?.measured);
 }
 
 test "compaction stays below a learned context window only where the catalog gives none" {
@@ -14912,7 +14928,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start), &request_recovery));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -14948,7 +14964,7 @@ fn processQueuedPromptLoop(
                         if (config.cancel_flag.load(.seq_cst)) recordStoppedReply(deps, &job, &replay_evidence);
                         return err;
                     };
-                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start), &request_recovery));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",
@@ -16011,13 +16027,15 @@ fn processQueuedPromptLoop(
             if (completion.usage.input_tokens) |exact_input_tokens| {
                 if (trace_count_after_compaction) compactor.traceLog(false, "request after compaction exact_input_tokens={d} estimated_tokens={d}", .{ exact_input_tokens, request_cost.estimated_input_tokens });
                 trace_count_after_compaction = false;
-                agent.storeRequestTokenCalibration(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
-                    .request = request_cost,
-                    .exact_input_tokens = @intCast(@min(
-                        exact_input_tokens,
-                        std.math.maxInt(usize),
-                    )),
-                });
+                if (!completionRanProviderTools(completion, stream_ctx.saw_provider_tool_start)) {
+                    agent.storeRequestTokenCalibration(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
+                        .request = request_cost,
+                        .exact_input_tokens = @intCast(@min(
+                            exact_input_tokens,
+                            std.math.maxInt(usize),
+                        )),
+                    });
+                }
             }
         }
         const tool_admission = types.authoritativeToolAdmission(completion);
@@ -16324,7 +16342,7 @@ fn processQueuedPromptLoop(
             .complete_calls_admitted = completeCallsAdmitted(completion, calls.complete),
             .cut_calls = calls.cut,
             .text = reply_text,
-            .provider_executed = hasProviderExecutedCall(completion.tool_calls),
+            .provider_executed = types.hasProviderExecutedCall(completion.tool_calls),
             .step_left = agent_steps.allowsStep(config.agent_step_limit, step + 1),
         }) else null;
         if (disposition == .completed) try stream_ctx.start_response();

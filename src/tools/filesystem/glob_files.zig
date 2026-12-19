@@ -149,6 +149,7 @@ fn callWithList(
     var options = list_options;
     options.skipped_names = ctx.ignored_list_entries;
     options.include_hidden = options.include_hidden or shouldIncludeHidden(root_relative, input.pattern);
+    if (options.file_filter == null) options.file_filter = tool_files.patternFilter(&compiled_pattern);
 
     if (root.is_directory) {
         const listing = list_files(ctx.scratch_allocator, arena, ctx.workspace_root, root.absolute, options) catch |err| switch (err) {
@@ -865,6 +866,85 @@ test "glob_files formatter uses active truncation wording" {
     defer alloc.free(body);
 
     try std.testing.expectEqualStrings("[glob] 2 matches for *.txt\n - a.txt\n - b.txt\n... truncated to first 2 matches\n", body);
+}
+
+test "glob_files pattern filter applies before candidate cap" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const b1 = try writeTempFile(alloc, &tmp, "aaa/blob1.bin", "x\n");
+    defer alloc.free(b1);
+    const b2 = try writeTempFile(alloc, &tmp, "aaa/blob2.bin", "x\n");
+    defer alloc.free(b2);
+    const target = try writeTempFile(alloc, &tmp, "zzz/log.jsonl", "x\n");
+    defer alloc.free(target);
+
+    var input = Input{
+        .pattern = try alloc.dupe(u8, "log.jsonl"),
+        .path = try alloc.dupe(u8, "."),
+    };
+    defer input.deinit(alloc);
+
+    const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+    var result = try callWithWorkspaceOptions(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .workspace_root = workspace,
+        .max_list_entries = 10,
+    }, erased, .{
+        .candidate_cap = 1,
+    });
+    defer result.deinit(alloc);
+
+    switch (result) {
+        .rich => return error.TestUnexpectedRichResult,
+        .success => |body| try std.testing.expectEqualStrings("[glob] 1 matches for log.jsonl\n - zzz/log.jsonl\n", body),
+        .failure => try std.testing.expect(false),
+    }
+
+    const cases_uncapped = [_]struct { pattern: []const u8, mode: OutputMode, want: []const u8 }{
+        .{ .pattern = "log.jsonl", .mode = .count, .want = "[glob] count 1 matches for log.jsonl\n" },
+    };
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .workspace_root = workspace,
+        .max_list_entries = 10,
+    };
+    const runCase = struct {
+        fn run(allocator: Allocator, dispatch_ctx: tool_dispatch.DispatchContext, pattern: []const u8, mode: OutputMode, want: []const u8) !void {
+            const owned_pattern = try allocator.dupe(u8, pattern);
+            errdefer allocator.free(owned_pattern);
+            const owned_path = try allocator.dupe(u8, ".");
+            var case_input: Input = .{ .pattern = owned_pattern, .path = owned_path, .mode = mode };
+            defer case_input.deinit(allocator);
+            var case_res = try callWithWorkspaceOptions(dispatch_ctx, .{ .ptr = &case_input, .deinit_fn = noopInputDeinit }, .{ .candidate_cap = 1 });
+            defer case_res.deinit(allocator);
+            switch (case_res) {
+                .rich => return error.TestUnexpectedRichResult,
+                .success => |body| try std.testing.expectEqualStrings(want, body),
+                .failure => try std.testing.expect(false),
+            }
+        }
+    }.run;
+    for (cases_uncapped) |case| try runCase(alloc, ctx, case.pattern, case.mode, case.want);
+
+    // Matching files exceeding the cap still trigger the cap, while slash-containing
+    // patterns (both with a static base and a wildcard prefix) stay uncapped.
+    const extra = try writeTempFile(alloc, &tmp, "mmm/log.jsonl", "x\n");
+    defer alloc.free(extra);
+    const cases_after = [_]struct { pattern: []const u8, mode: OutputMode, want: []const u8 }{
+        .{ .pattern = "log.jsonl", .mode = .matches, .want = "[glob] 1 matches for log.jsonl\n - mmm/log.jsonl\n... candidate list may be incomplete; candidate cap 1 reached before all files were discovered\n" },
+        .{ .pattern = "log.jsonl", .mode = .count, .want = "[glob] count 1 matches for log.jsonl\n... candidate list may be incomplete; candidate cap 1 reached before all files were discovered\n" },
+        .{ .pattern = "zzz/*.jsonl", .mode = .matches, .want = "[glob] 1 matches for zzz/*.jsonl\n - zzz/log.jsonl\n" },
+        .{ .pattern = "z*/*.jsonl", .mode = .matches, .want = "[glob] 1 matches for z*/*.jsonl\n - zzz/log.jsonl\n" },
+    };
+    for (cases_after) |case| try runCase(alloc, ctx, case.pattern, case.mode, case.want);
 }
 
 test "glob_files path narrowing applies before candidate cap" {

@@ -473,6 +473,7 @@ pub fn processCommittedFileResult(
     var prepared_memory = result_memory;
     prepared_memory.committed_file_presentation = runtime_execution_memory.captureCommittedFilePresentation(
         history_allocator,
+        presentation_allocator,
         handoff,
     ) catch |err| blk: {
         debug_trace.logf(

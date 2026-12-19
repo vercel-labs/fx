@@ -523,8 +523,8 @@ pub const Agent = struct {
                 compactions = entry.compaction_count;
                 kept_left = entry.kept_turns;
             },
-            .assistant => |entry| self.restoreCalibrationFromCalls(entry.execution.model_calls, route, nextCallPlace(compactions, &kept_left)),
-            .interrupted => |entry| self.restoreCalibrationFromCalls(entry.execution.model_calls, route, nextCallPlace(compactions, &kept_left)),
+            .assistant => |entry| self.restoreCalibrationFromCalls(entry.execution, route, nextCallPlace(compactions, &kept_left)),
+            .interrupted => |entry| self.restoreCalibrationFromCalls(entry.execution, route, nextCallPlace(compactions, &kept_left)),
         };
     }
 
@@ -552,13 +552,13 @@ pub const Agent = struct {
         return !place.kept;
     }
 
-    fn restoreCalibrationFromCalls(self: *Agent, calls: []const types.ModelCallRecord, route: []const u8, place: CallPlace) void {
-        for (calls) |call| {
+    fn restoreCalibrationFromCalls(self: *Agent, execution: types.ExecutionMemory, route: []const u8, place: CallPlace) void {
+        for (execution.model_calls) |call| {
             if (call.purpose == .compaction) {
                 if (call.outcome == .completed) self.request_token_calibration = null;
                 continue;
             }
-            if (!liveStoresCalibration(call, route)) continue;
+            if (!liveStoresCalibration(call, execution.tool_steps, route)) continue;
             const exact_input_tokens = call.input_tokens orelse continue;
             const estimate = call.request_estimate orelse continue;
             if (!measuredAfterNewestCompaction(estimate, place)) continue;
@@ -570,14 +570,21 @@ pub const Agent = struct {
         }
     }
 
+    fn callRanProviderTools(call: types.ModelCallRecord, tool_steps: []const types.ToolExecutionStep) bool {
+        if (call.provider_executed_tools) |ran| return ran;
+        if (call.after_tool_step_count >= tool_steps.len) return false;
+        return types.hasProviderExecutedCall(tool_steps[call.after_tool_step_count].tool_calls);
+    }
+
     /// Whether the live path stores a calibration after this call settled: a
-    /// turn request to `route` that completed with usage. The finish reason
-    /// gives the rest. No reason means the reply was interrupted, and a
-    /// provider error or content filter fails the request; the live path
-    /// stores neither. A reply with tool calls that the provider did not run
-    /// is stored live as well, so the missing tool-call count does not matter.
-    fn liveStoresCalibration(call: types.ModelCallRecord, route: []const u8) bool {
+    /// turn request to `route` that completed with usage and ran no
+    /// provider-executed tool. The finish reason gives the rest. No reason
+    /// means the reply was interrupted, and a provider error or content filter
+    /// fails the request; the live path stores neither. A reply with only local
+    /// tool calls is stored live as well.
+    fn liveStoresCalibration(call: types.ModelCallRecord, tool_steps: []const types.ToolExecutionStep, route: []const u8) bool {
         if (call.purpose != .turn or call.outcome != .completed) return false;
+        if (callRanProviderTools(call, tool_steps)) return false;
         if (!model_provider.routeKeyMatches(route, call.provider, call.model)) return false;
         if (call.input_tokens == null or call.request_estimate == null) return false;
         const reason = std.meta.stringToEnum(types.ProviderFinishReason, call.finish orelse return false) orelse return false;
@@ -1121,6 +1128,109 @@ test "a resumed Agent calibrates from a call an older fx saved after the newest 
     agent.restoreRequestTokenCalibration(&history, fixture_route);
     const restored = agent.request_token_calibration orelse return error.TestExpectedCalibration;
     try std.testing.expectEqual(@as(usize, 90), restored.cost.exact_input_tokens);
+}
+
+test "a resumed Agent skips provider-executed tool calls saved by an older fx and keeps prior clean calibration" {
+    const alloc = std.testing.allocator;
+    const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    for ([_][]const u8{ "tool_calls", "stop" }) |finish| {
+        var clean_calls = [_]types.ModelCallRecord{
+            .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate },
+        };
+        var provider_tool_calls = [_]types.ToolCall{.{
+            .id = "call_provider_1",
+            .name = "exa_search",
+            .arguments_json = "{}",
+            .provider_result = "{\"results\":[]}",
+            .provenance = .provider_executed,
+        }};
+        var provider_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &provider_tool_calls }};
+        var provider_calls = [_]types.ModelCallRecord{
+            .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .finish = finish, .input_tokens = 800_000, .request_estimate = estimate, .after_tool_step_count = 0 },
+        };
+        var history = [_]types.HistoryTurn{
+            calibratedHistory(&clean_calls)[0],
+            .{ .assistant = .{
+                .user = .{ .text = @constCast("search") },
+                .assistant = @constCast("found"),
+                .execution = .{ .tool_steps = &provider_steps, .model_calls = &provider_calls },
+            } },
+        };
+        var agent: Agent = .{};
+        defer agent.deinit(alloc);
+        agent.restoreRequestTokenCalibration(&history, fixture_route);
+        const restored = agent.request_token_calibration orelse return error.TestExpectedCalibration;
+        try std.testing.expectEqual(@as(usize, 90), restored.cost.exact_input_tokens);
+    }
+
+    // A local-only tool step still calibrates, and a later clean call supersedes it.
+    var local_tool_calls = [_]types.ToolCall{.{ .id = "call_local_1", .name = "read_file", .arguments_json = "{}" }};
+    var provider_tool_calls = [_]types.ToolCall{.{ .id = "call_provider_2", .name = "exa_search", .arguments_json = "{}", .provenance = .provider_executed }};
+    var steps = [_]types.ToolExecutionStep{
+        .{ .tool_calls = &local_tool_calls },
+        .{ .tool_calls = &provider_tool_calls },
+    };
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "tool_calls", .input_tokens = 110, .request_estimate = estimate, .after_tool_step_count = 0 },
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .finish = "tool_calls", .input_tokens = 800_000, .request_estimate = estimate, .after_tool_step_count = 1 },
+        .{ .at_ms = 3, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 140, .request_estimate = estimate, .after_tool_step_count = 2 },
+    };
+    var mixed_history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .tool_steps = &steps, .model_calls = &calls },
+    } }};
+    var before_clean = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .tool_steps = &steps, .model_calls = calls[0..2] },
+    } }};
+    var before_agent: Agent = .{};
+    defer before_agent.deinit(alloc);
+    before_agent.restoreRequestTokenCalibration(&before_clean, fixture_route);
+    try std.testing.expectEqual(@as(usize, 110), before_agent.request_token_calibration.?.cost.exact_input_tokens);
+
+    var after_agent: Agent = .{};
+    defer after_agent.deinit(alloc);
+    after_agent.restoreRequestTokenCalibration(&mixed_history, fixture_route);
+    try std.testing.expectEqual(@as(usize, 140), after_agent.request_token_calibration.?.cost.exact_input_tokens);
+}
+
+test "a resumed Agent trusts saved provider_executed_tools over step lookup" {
+    const alloc = std.testing.allocator;
+    const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    var provider_tool_calls = [_]types.ToolCall{.{ .id = "call_p", .name = "exa_search", .arguments_json = "{}", .provenance = .provider_executed }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &provider_tool_calls }};
+
+    // An earlier clean call sharing after_tool_step_count = 0 stays usable when
+    // explicitly marked false, while the later call marked true is skipped even
+    // when its after_tool_step_count is past tool_steps.
+    var shared_step_calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "length", .input_tokens = 95, .provider_executed_tools = false, .request_estimate = estimate, .after_tool_step_count = 0 },
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 800_000, .provider_executed_tools = true, .request_estimate = estimate, .after_tool_step_count = 1 },
+    };
+    var shared_history = [_]types.HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .tool_steps = &steps, .model_calls = &shared_step_calls },
+    } }};
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.restoreRequestTokenCalibration(&shared_history, fixture_route);
+    try std.testing.expectEqual(@as(usize, 95), agent.request_token_calibration.?.cost.exact_input_tokens);
+
+    // An interrupted turn whose only completed call ran provider tools leaves no calibration.
+    var interrupted_calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "tool_calls", .input_tokens = 800_000, .provider_executed_tools = true, .request_estimate = estimate },
+    };
+    var interrupted_history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("question") },
+        .execution = .{ .model_calls = &interrupted_calls },
+    } }};
+    var interrupted_agent: Agent = .{};
+    defer interrupted_agent.deinit(alloc);
+    interrupted_agent.restoreRequestTokenCalibration(&interrupted_history, fixture_route);
+    try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), interrupted_agent.request_token_calibration);
 }
 
 test "Agent keeps its toolbox menu when compaction drops the history and loses it when the history is cleared" {
