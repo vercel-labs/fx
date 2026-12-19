@@ -41,6 +41,7 @@ pub const Result = struct {
     candidate_cap: usize = tool_files.default_candidate_cap,
     candidate_incomplete: bool = false,
     candidate_cap_reached: bool = false,
+    candidate_visit_limit_reached: bool = false,
     skipped_overlong: usize = 0,
     skipped_by_name: tool_files.SkippedByName = .{},
 };
@@ -53,6 +54,7 @@ pub const CountResult = struct {
     candidate_cap: usize = tool_files.default_candidate_cap,
     candidate_incomplete: bool = false,
     candidate_cap_reached: bool = false,
+    candidate_visit_limit_reached: bool = false,
     skipped_overlong: usize = 0,
     skipped_by_name: tool_files.SkippedByName = .{},
 };
@@ -111,7 +113,7 @@ fn collectDirectoryMatchesWithOptions(
     include: ?glob_pattern.Pattern,
     list_options: tool_files.Options,
 ) !Result {
-    const listing = try listCandidates(scratch, arena, workspace_root, absolute_root, ignored_names, list_options);
+    const listing = try listCandidates(scratch, arena, workspace_root, absolute_root, ignored_names, include, list_options);
     var matches: std.ArrayList(Match) = .empty;
     errdefer matches.deinit(arena);
     const truncated_reason = try scanCandidateList(scratch, arena, workspace_root, absolute_root, listing.files, pattern, case_insensitive, include, &matches);
@@ -129,7 +131,7 @@ fn countDirectoryMatchesWithOptions(
     include: ?glob_pattern.Pattern,
     list_options: tool_files.Options,
 ) !CountResult {
-    const listing = try listCandidates(scratch, arena, workspace_root, absolute_root, ignored_names, list_options);
+    const listing = try listCandidates(scratch, arena, workspace_root, absolute_root, ignored_names, include, list_options);
     var count_result: CountResult = .{ .candidate_cap = listing.candidate_cap };
     try countCandidateList(scratch, workspace_root, absolute_root, listing.files, pattern, case_insensitive, include, &count_result);
     return finishCount(count_result, .fromListing(listing));
@@ -141,11 +143,15 @@ fn listCandidates(
     workspace_root: []const u8,
     absolute_root: []const u8,
     ignored_names: []const []const u8,
+    include: ?glob_pattern.Pattern,
     list_options: tool_files.Options,
 ) !tool_files.Listing {
     var options = list_options;
     options.skipped_names = ignored_names;
     options.include_hidden_in_repository = true;
+    if (options.file_filter == null) {
+        if (include) |*pattern| options.file_filter = tool_files.patternFilter(pattern);
+    }
     return tool_files.list(scratch, arena, workspace_root, absolute_root, options);
 }
 
@@ -222,6 +228,7 @@ const CandidateStats = struct {
     cap: usize = tool_files.default_candidate_cap,
     incomplete: bool = false,
     cap_reached: bool = false,
+    visit_limit_reached: bool = false,
     skipped_overlong: usize = 0,
     skipped_by_name: tool_files.SkippedByName = .{},
 
@@ -231,6 +238,7 @@ const CandidateStats = struct {
             .cap = listing.candidate_cap,
             .incomplete = listing.incomplete,
             .cap_reached = listing.cap_reached,
+            .visit_limit_reached = listing.visit_limit_reached,
             .skipped_overlong = listing.skipped_overlong,
             .skipped_by_name = listing.skipped_by_name,
         };
@@ -245,6 +253,7 @@ fn finishMatches(arena: Allocator, matches: *std.ArrayList(Match), truncated_rea
         .candidate_cap = stats.cap,
         .candidate_incomplete = stats.incomplete,
         .candidate_cap_reached = stats.cap_reached,
+        .candidate_visit_limit_reached = stats.visit_limit_reached,
         .skipped_overlong = stats.skipped_overlong,
         .skipped_by_name = stats.skipped_by_name,
     };
@@ -256,6 +265,7 @@ fn finishCount(result: CountResult, stats: CandidateStats) CountResult {
     out.candidate_cap = stats.cap;
     out.candidate_incomplete = stats.incomplete;
     out.candidate_cap_reached = stats.cap_reached;
+    out.candidate_visit_limit_reached = stats.visit_limit_reached;
     out.skipped_overlong += stats.skipped_overlong;
     out.skipped_by_name = stats.skipped_by_name;
     return out;
@@ -1483,6 +1493,126 @@ test "grep search finds match beyond former traversal cap" {
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(result.truncated_reason == null);
     try std.testing.expect(std.mem.endsWith(u8, result.matches[0].absolute_path, "zzzz/match.txt"));
+}
+
+test "grep_files include filter applies before candidate cap" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const b1 = try writeTempFile(alloc, &tmp, "aaa/blob1.bin", "needle ignored\n");
+    defer alloc.free(b1);
+    const b2 = try writeTempFile(alloc, &tmp, "aaa/blob2.bin", "needle ignored\n");
+    defer alloc.free(b2);
+    const target = try writeTempFile(alloc, &tmp, "zzz/log.jsonl", "needle target\n");
+    defer alloc.free(target);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var include = try glob_pattern.Pattern.compile(arena_state.allocator(), "log.jsonl");
+    defer include.deinit(arena_state.allocator());
+
+    const result = try collectDirectoryMatchesWithOptions(
+        std.testing.allocator,
+        arena_state.allocator(),
+        workspace,
+        workspace,
+        "needle",
+        false,
+        tool_files.default_skipped_names,
+        include,
+        .{ .candidate_cap = 1 },
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), result.candidate_count);
+    try std.testing.expect(!result.candidate_cap_reached);
+    try std.testing.expectEqual(@as(usize, 1), result.matches.len);
+    try std.testing.expect(std.mem.endsWith(u8, result.matches[0].absolute_path, "zzz/log.jsonl"));
+
+    const count_res = try countDirectoryMatchesWithOptions(
+        std.testing.allocator,
+        arena_state.allocator(),
+        workspace,
+        workspace,
+        "needle",
+        false,
+        tool_files.default_skipped_names,
+        include,
+        .{ .candidate_cap = 1 },
+    );
+    try std.testing.expectEqual(@as(usize, 1), count_res.matching_files);
+    try std.testing.expect(!count_res.candidate_cap_reached);
+
+    // Matching files still trigger the cap once they exceed it.
+    const extra = try writeTempFile(alloc, &tmp, "mmm/log.jsonl", "needle earlier\n");
+    defer alloc.free(extra);
+    const capped = try collectDirectoryMatchesWithOptions(
+        std.testing.allocator,
+        arena_state.allocator(),
+        workspace,
+        workspace,
+        "needle",
+        false,
+        tool_files.default_skipped_names,
+        include,
+        .{ .candidate_cap = 1 },
+    );
+    try std.testing.expectEqual(@as(usize, 1), capped.candidate_count);
+    try std.testing.expect(capped.candidate_cap_reached);
+    try std.testing.expectEqual(@as(usize, 1), capped.matches.len);
+    try std.testing.expect(std.mem.endsWith(u8, capped.matches[0].absolute_path, "mmm/log.jsonl"));
+
+    const count_capped = try countDirectoryMatchesWithOptions(
+        std.testing.allocator,
+        arena_state.allocator(),
+        workspace,
+        workspace,
+        "needle",
+        false,
+        tool_files.default_skipped_names,
+        include,
+        .{ .candidate_cap = 1 },
+    );
+    try std.testing.expectEqual(@as(usize, 1), count_capped.candidate_count);
+    try std.testing.expectEqual(@as(usize, 1), count_capped.matching_files);
+    try std.testing.expectEqual(@as(usize, 1), count_capped.matching_lines);
+    try std.testing.expect(count_capped.candidate_cap_reached);
+
+    // A slash-containing include matches relative paths and avoids capping on sibling matches.
+    var slash_include = try glob_pattern.Pattern.compile(arena_state.allocator(), "zzz/*.jsonl");
+    defer slash_include.deinit(arena_state.allocator());
+    const slash_res = try collectDirectoryMatchesWithOptions(
+        std.testing.allocator,
+        arena_state.allocator(),
+        workspace,
+        workspace,
+        "needle",
+        false,
+        tool_files.default_skipped_names,
+        slash_include,
+        .{ .candidate_cap = 1 },
+    );
+    try std.testing.expectEqual(@as(usize, 1), slash_res.candidate_count);
+    try std.testing.expect(!slash_res.candidate_cap_reached);
+    try std.testing.expectEqual(@as(usize, 1), slash_res.matches.len);
+    try std.testing.expect(std.mem.endsWith(u8, slash_res.matches[0].absolute_path, "zzz/log.jsonl"));
+
+    const slash_count = try countDirectoryMatchesWithOptions(
+        std.testing.allocator,
+        arena_state.allocator(),
+        workspace,
+        workspace,
+        "needle",
+        false,
+        tool_files.default_skipped_names,
+        slash_include,
+        .{ .candidate_cap = 1 },
+    );
+    try std.testing.expectEqual(@as(usize, 1), slash_count.candidate_count);
+    try std.testing.expectEqual(@as(usize, 1), slash_count.matching_files);
+    try std.testing.expect(!slash_count.candidate_cap_reached);
 }
 
 test "grep_files path narrowing applies before candidate cap" {
