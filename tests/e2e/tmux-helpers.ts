@@ -970,6 +970,7 @@ function serveFakeGateway(
     return nextCompletion(body);
   };
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     idleTimeout: 0,
     fetch: (req) => untilStopped(pending, handle(req), "fake gateway stopped"),
