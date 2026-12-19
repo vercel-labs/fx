@@ -152,6 +152,9 @@ fn listCandidates(
     if (options.file_filter == null) {
         if (include) |*pattern| options.file_filter = tool_files.patternFilter(pattern);
     }
+    if (options.max_depth == null) {
+        options.max_depth = if (include) |pattern| pattern.maxDepth() else null;
+    }
     return tool_files.list(scratch, arena, workspace_root, absolute_root, options);
 }
 
@@ -1648,6 +1651,75 @@ test "grep_files path narrowing applies before candidate cap" {
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(std.mem.endsWith(u8, result.matches[0].absolute_path, "src/core/target.txt"));
     try std.testing.expectEqualStrings("needle target", result.matches[0].line);
+}
+
+test "grep_files prunes recursion by include pattern depth before candidate cap" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    for ([_][]const u8{
+        "aaa/b/c/d/e/f0.zig",
+        "aaa/b/c/d/e/f1.zig",
+        "aaa/b/c/d/e/f2.zig",
+        "aaa/b/c/d/e/f3.zig",
+        "aaa/b/c/d/e/f4.zig",
+        "dev/fx/build.zig",
+    }) |sub_path| {
+        alloc.free(try writeTempFile(alloc, &tmp, sub_path, "needle\n"));
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const shallow = try glob_pattern.Pattern.compile(arena, "*/fx*/build.zig");
+
+    const collected = try collectDirectoryMatchesWithOptions(
+        alloc,
+        arena,
+        workspace,
+        workspace,
+        "needle",
+        false,
+        tool_files.default_skipped_names,
+        shallow,
+        .{ .candidate_cap = 2 },
+    );
+    try std.testing.expectEqual(@as(usize, 1), collected.candidate_count);
+    try std.testing.expect(!collected.candidate_incomplete);
+    try std.testing.expect(!collected.candidate_cap_reached);
+    try std.testing.expectEqual(@as(usize, 1), collected.matches.len);
+    try std.testing.expect(std.mem.endsWith(u8, collected.matches[0].absolute_path, "dev/fx/build.zig"));
+
+    const counted = try countDirectoryMatchesWithOptions(
+        alloc,
+        arena,
+        workspace,
+        workspace,
+        "needle",
+        false,
+        tool_files.default_skipped_names,
+        shallow,
+        .{ .candidate_cap = 2 },
+    );
+    try std.testing.expectEqual(@as(usize, 1), counted.candidate_count);
+    try std.testing.expect(!counted.candidate_incomplete);
+    try std.testing.expect(!counted.candidate_cap_reached);
+    try std.testing.expectEqual(@as(usize, 1), counted.matching_files);
+    try std.testing.expectEqual(@as(usize, 1), counted.matching_lines);
+
+    // Recursive `**` and slash-free includes remain unbounded.
+    for ([_][]const u8{ "**/*.zig", "*.zig" }) |raw| {
+        const include = try glob_pattern.Pattern.compile(arena, raw);
+        const all = try countDirectoryMatchesWithOptions(alloc, arena, workspace, workspace, "needle", false, tool_files.default_skipped_names, include, .{});
+        try std.testing.expectEqual(@as(usize, 6), all.matching_files);
+    }
+
+    // Caller-supplied `max_depth` in `list_options` is preserved.
+    const explicit = try countDirectoryMatchesWithOptions(alloc, arena, workspace, workspace, "needle", false, tool_files.default_skipped_names, null, .{ .max_depth = 3 });
+    try std.testing.expectEqual(@as(usize, 1), explicit.matching_files);
 }
 
 test "grep search collection cap saturation reports metadata" {

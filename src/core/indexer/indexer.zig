@@ -55,6 +55,9 @@ pub const Snapshot = snapshot_mod.Snapshot;
 /// caller chose, or null when missing or not admissible.
 pub const loadSnapshot = snapshot_mod.load;
 /// Saves trees atomically to the absolute path; an all-empty save deletes it.
+/// Pass only full (unfiltered, unbounded) scans; a tree from `scan` with
+/// `file_filter` or `max_depth` set is partial and must not be saved as a
+/// snapshot.
 pub const saveSnapshot = snapshot_mod.save;
 
 const RepoFilters = struct {
