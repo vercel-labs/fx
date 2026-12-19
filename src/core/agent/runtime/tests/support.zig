@@ -1616,6 +1616,8 @@ pub const FakeAgentRuntimeDeps = struct {
             return error.SessionCommitFailed;
         }
         self.session_log_pieces += 1;
+        // A piece opens the turn on disk, so a record saved after it lands.
+        self.recovery_turn_written = true;
         self.noteSendOrder('T');
         if (progress.recovery_record == .save) {
             self.session_log_record_saves += 1;
