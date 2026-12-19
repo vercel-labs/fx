@@ -13741,6 +13741,7 @@ pub const TranscriptRuntime = struct {
         const cell = prepared.frame_proof orelse
             return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save, self.frame_checkpoint);
         if (!cell.measured) try self.measureFrameProof(prepared, cell);
+        if (cell.interrupted) return 0;
         const measured = cell.proof orelse
             return self.measureScreenProofRun(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save, self.frame_checkpoint);
         const kept_run = measured.runFor(flow, first_row, area_top, max_rows, self.layout.cols) orelse
@@ -13774,9 +13775,30 @@ pub const TranscriptRuntime = struct {
         return run;
     }
 
-    /// `screenProofRun`, measured from the shadow. The feed stops when
-    /// `checkpoint` finds a key waiting (`screenProofWire`).
+    /// `screenProofRun`, measured from the shadow; 0 when `checkpoint` finds
+    /// a key waiting during the feed (`screenProofWire`).
     fn measureScreenProofRun(
+        self: *const TranscriptRuntime,
+        alloc: Allocator,
+        prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
+        flow: []const u8,
+        total_visual_rows: u32,
+        first_row: u32,
+        area_top: u16,
+        max_rows: u16,
+        kept: ?ProofKeptStates,
+        save: ?*?FlowBoundary,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !u16 {
+        return self.measureScreenProofRunInterruptible(alloc, prepared, flow, total_visual_rows, first_row, area_top, max_rows, kept, save, checkpoint) catch |err| switch (err) {
+            error.InputPending => 0,
+            else => |other| other,
+        };
+    }
+
+    /// `measureScreenProofRun`, or `error.InputPending` when `checkpoint`
+    /// finds a key waiting during the feed.
+    fn measureScreenProofRunInterruptible(
         self: *const TranscriptRuntime,
         alloc: Allocator,
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
@@ -13802,7 +13824,8 @@ pub const TranscriptRuntime = struct {
     /// its committed view; a recovery's is the run from its accepted
     /// progress down to the screen's last row, which every shorter run
     /// starts with. Measures nothing for a reset frame, which replays every
-    /// row and proves none.
+    /// row and proves none. A key that waits stops the measure and leaves
+    /// the frame proving nothing (`FrameProofCell.interrupted`).
     fn measureFrameProof(
         self: *const TranscriptRuntime,
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
@@ -13837,7 +13860,13 @@ pub const TranscriptRuntime = struct {
         }
         var state: ?FlowBoundary = null;
         defer if (state) |*value| value.deinit(alloc);
-        const run = try self.measureScreenProofRun(alloc, prepared, flow, total, first, committed.top, max_rows, kept, &state, self.frame_checkpoint);
+        const run = self.measureScreenProofRunInterruptible(alloc, prepared, flow, total, first, committed.top, max_rows, kept, &state, self.frame_checkpoint) catch |err| switch (err) {
+            error.InputPending => {
+                cell.interrupted = true;
+                return;
+            },
+            else => |other| return other,
+        };
         cell.proof = .{
             .flow = flow,
             .first_row = first,
@@ -13859,8 +13888,9 @@ pub const TranscriptRuntime = struct {
     /// The bytes an append writes for the flow's visual rows from
     /// `first_row`, at most `max_rows` and down to the screen's last row:
     /// what the screen shows there if the proof holds (`screenProofRun`).
-    /// Null when the shadow cannot be read at this frame's size, or when
-    /// `checkpoint` finds a key waiting during the feed.
+    /// Null when the shadow cannot be read at this frame's size;
+    /// `error.InputPending` when `checkpoint` finds a key waiting during
+    /// the feed.
     fn screenProofWire(
         self: *const TranscriptRuntime,
         alloc: Allocator,
@@ -13902,10 +13932,7 @@ pub const TranscriptRuntime = struct {
         else
             proof_feed_bytes;
         if (feed_bytes > feed_budget) return null;
-        var at_start = transcript_painter.controlBoundaryAtInterruptible(alloc, flow, cols, start, cached, checkpoint) catch |err| switch (err) {
-            error.InputPending => return null,
-            else => |other| return other,
-        };
+        var at_start = try transcript_painter.controlBoundaryAtInterruptible(alloc, flow, cols, start, cached, checkpoint);
         defer at_start.deinit(alloc);
         const append = try transcript_painter.prepareResumeDocumentAppend(alloc, flow, cols, start, end, false, .{
             .resume_bytes = at_start.resume_bytes,
@@ -13971,7 +13998,10 @@ pub const TranscriptRuntime = struct {
         var metrics: Metrics = .{};
         var prepared = try self.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, source, area);
         defer prepared.deinit(alloc);
-        var proof_wire = (try self.screenProofWire(alloc, &prepared, prepared.bytes, prepared.sourceTotalVisualRows(), receipt.accepted_visual_offset, area.top, std.math.maxInt(u16), null, null, self.frame_checkpoint)) orelse return null;
+        var proof_wire = (self.screenProofWire(alloc, &prepared, prepared.bytes, prepared.sourceTotalVisualRows(), receipt.accepted_visual_offset, area.top, std.math.maxInt(u16), null, null, self.frame_checkpoint) catch |err| switch (err) {
+            error.InputPending => return null,
+            else => |other| return other,
+        }) orelse return null;
         defer proof_wire.deinit(alloc);
         return try screen_proof.expectedGrid(alloc, self.layout.cols, proof_wire.expected(self.frame_presentation));
     }
@@ -14048,8 +14078,10 @@ pub const TranscriptRuntime = struct {
         const cursor_row_kept = screen.cursor_col > lastCharacterCol(screen, screen.cursor_row);
         const rows_to_cursor = (screen.cursor_row + @intFromBool(cursor_row_kept)) -| start.screen_row;
         if (rows_to_cursor == 0) return @min(start.flow_row, view.written);
-        var wire = (try self.screenProofWire(alloc, prepared, prepared.bytes, prepared.sourceTotalVisualRows(), start.flow_row, start.screen_row, rows_to_cursor, null, null, self.frame_checkpoint)) orelse
-            return @min(start.flow_row, view.written);
+        var wire = (self.screenProofWire(alloc, prepared, prepared.bytes, prepared.sourceTotalVisualRows(), start.flow_row, start.screen_row, rows_to_cursor, null, null, self.frame_checkpoint) catch |err| switch (err) {
+            error.InputPending => return @min(start.flow_row, view.written),
+            else => |other| return other,
+        }) orelse return @min(start.flow_row, view.written);
         defer wire.deinit(alloc);
         const run = try screen_proof.run(alloc, screen, wire.expected(self.frame_presentation), start.screen_row, stale_from);
         debug_trace.logf("terminal", "first row the terminal lacks row={d} from={d} at_screen_row={d} run={d} behind={d} held={}", .{ @min(start.flow_row + run, view.written), start.flow_row, start.screen_row, run, behind, held != null });
@@ -20404,38 +20436,39 @@ fn recoveringAppendBaseForShownWith(
     return base;
 }
 
-test "a key that waits between two reads of a frame's kept proof leaves the test-build check to the screen" {
-    // Test builds measure the kept proof again on each read, to check that
-    // nothing wrote to the screen since. A key that waits stops the frame's
-    // own feed, but not that check: stopped, it proved nothing and called the
-    // kept proof stale.
-    const alloc = std.testing.allocator;
-    const committed_flow = recovering_rows_1_to_4 ++ recovering_rows_5_to_8 ++ "\n";
-    const area: render_engine.frame_layout.FrameRect = .{ .top = 1, .bottom = 4 };
-    var runtime = TranscriptRuntime{
+const frame_proof_test_flow = recovering_rows_1_to_4 ++ recovering_rows_5_to_8 ++ "\n";
+const frame_proof_test_area: render_engine.frame_layout.FrameRect = .{ .top = 1, .bottom = 4 };
+
+/// An 8-row screen whose transcript area is rows 1 to 4, with no shadow yet.
+fn frameProofRuntimeForTest() TranscriptRuntime {
+    return .{
         .layout = .{ .rows = 8, .cols = 40, .content_bottom = 4, .divider_top_row = 5, .input_row = 6, .divider_bottom_row = 7, .hint_row = 8 },
         .owned_top_row = 1,
         .committed_frame_layout = .{
             .layout_id = 17,
             .owned_top = 1,
             .owned_band = .{ .top = 1, .bottom = 8 },
-            .body_area = area,
-            .transcript_area = area,
+            .body_area = frame_proof_test_area,
+            .transcript_area = frame_proof_test_area,
             .footer_area = .{ .top = 5, .bottom = 8 },
             .solved_frame_height = 8,
             .terminal_rows = 8,
             .terminal_cols = 40,
         },
     };
-    defer runtime.deinit(alloc);
-    try paintFlowIntoShadowForTest(&runtime, recovering_rows_5_to_8, area);
+}
+
+/// Shows rows 5 to 8 of `frame_proof_test_flow` in the shadow and recovers
+/// from row 4 on, so a frame over that flow proves those four rows.
+fn recoverFromRowFourForTest(alloc: Allocator, runtime: *TranscriptRuntime) !void {
+    try paintFlowIntoShadowForTest(runtime, recovering_rows_5_to_8, frame_proof_test_area);
     runtime.transcript_commit_state = .{ .recovering = .{
         .accepted_visual_offset = 4,
         .accepted_history_visual_offset = 4,
         .attempt_total_visual_rows = 8,
         .materialized_visual_offset = 4,
         .materialized_visual_rows = 4,
-        .materialized_flow_len = committed_flow.len,
+        .materialized_flow_len = frame_proof_test_flow.len,
         .remaining_resize_reflow_rows = 0,
         .remaining_semantic_rows = 0,
         .remaining_semantic_progress_rows = 0,
@@ -20444,13 +20477,44 @@ test "a key that waits between two reads of a frame's kept proof leaves the test
         .attempt_cols = 40,
         .projection_rebase_pending = false,
         .tracks_semantic_progress = true,
-        .flow = try alloc.dupe(u8, committed_flow),
+        .flow = try alloc.dupe(u8, frame_proof_test_flow),
         .normal_buffer_recovery_pending = false,
         .history_catchup_pending = false,
         .history_behind_live_view = false,
     } };
+}
 
-    var source = try runtime.prepareFullTranscriptViewportSource(alloc, try alloc.dupe(u8, committed_flow));
+/// A key that waits from the start: each poll of a frame's checkpoint finds it.
+const WaitingKeyForTest = struct {
+    polls: usize = 0,
+
+    fn pending(context: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.polls += 1;
+        return true;
+    }
+
+    /// A checkpoint whose next unit of work polls, as after a frame that
+    /// did almost a quota of work.
+    fn checkpointAboutToPoll(self: *WaitingKeyForTest) !build_checkpoint.BuildCheckpoint {
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(self, pending);
+        try build_checkpoint.consume(&checkpoint, build_checkpoint.work_quota - 1);
+        return checkpoint;
+    }
+};
+
+test "a key that waits between two reads of a frame's kept proof leaves the test-build check to the screen" {
+    // Test builds measure the kept proof again on each read, to check that
+    // nothing wrote to the screen since. A key that waits stops the frame's
+    // own feed, but not that check: stopped, it proved nothing and called the
+    // kept proof stale.
+    const alloc = std.testing.allocator;
+    const area = frame_proof_test_area;
+    var runtime = frameProofRuntimeForTest();
+    defer runtime.deinit(alloc);
+    try recoverFromRowFourForTest(alloc, &runtime);
+
+    var source = try runtime.prepareFullTranscriptViewportSource(alloc, try alloc.dupe(u8, frame_proof_test_flow));
     defer source.deinit(alloc);
     var metrics: Metrics = .{};
     var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &source, area);
@@ -20462,19 +20526,8 @@ test "a key that waits between two reads of a frame's kept proof leaves the test
     const first = try runtime.frameProof(alloc, &prepared, source.bytes, area, &first_save);
     try std.testing.expect(first.run > 0);
 
-    const WaitingKey = struct {
-        polls: usize = 0,
-
-        fn pending(context: *anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.polls += 1;
-            return true;
-        }
-    };
-    var key: WaitingKey = .{};
-    var checkpoint = build_checkpoint.BuildCheckpoint.init(&key, WaitingKey.pending);
-    // The frame did almost a quota of work before, so the next fed byte polls.
-    try build_checkpoint.consume(&checkpoint, build_checkpoint.work_quota - 1);
+    var key: WaitingKeyForTest = .{};
+    var checkpoint = try key.checkpointAboutToPoll();
     runtime.frame_checkpoint = &checkpoint;
 
     var second_save: ?FlowBoundary = null;
@@ -20482,6 +20535,43 @@ test "a key that waits between two reads of a frame's kept proof leaves the test
     const second = try runtime.frameProof(alloc, &prepared, source.bytes, area, &second_save);
     try std.testing.expectEqual(first.run, second.run);
     try std.testing.expectEqual(@as(usize, 0), key.polls);
+}
+
+test "a key that waits during the first read of a frame's proof leaves the whole frame proving nothing" {
+    // A key that stops the first read's feed leaves the frame no proof, so
+    // it paints the view. Every later read of the same frame gives that
+    // empty proof, also the test-build check, which measures the screen
+    // again without the key.
+    const alloc = std.testing.allocator;
+    const area = frame_proof_test_area;
+    var runtime = frameProofRuntimeForTest();
+    defer runtime.deinit(alloc);
+    try recoverFromRowFourForTest(alloc, &runtime);
+
+    var source = try runtime.prepareFullTranscriptViewportSource(alloc, try alloc.dupe(u8, frame_proof_test_flow));
+    defer source.deinit(alloc);
+    var metrics: Metrics = .{};
+    var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForArea(alloc, &metrics, &source, area);
+    defer prepared.deinit(alloc);
+    prepared.frame_proof = try transcript_painter.FrameProofCell.create(alloc);
+
+    var key: WaitingKeyForTest = .{};
+    var checkpoint = try key.checkpointAboutToPoll();
+    runtime.frame_checkpoint = &checkpoint;
+
+    var first_save: ?FlowBoundary = null;
+    defer if (first_save) |*boundary| boundary.deinit(alloc);
+    const first = try runtime.frameProof(alloc, &prepared, source.bytes, area, &first_save);
+    try std.testing.expectEqual(@as(u16, 0), first.run);
+    try std.testing.expectEqual(@as(usize, 1), key.polls);
+    try std.testing.expect(first_save == null);
+
+    runtime.frame_checkpoint = null;
+    var second_save: ?FlowBoundary = null;
+    defer if (second_save) |*boundary| boundary.deinit(alloc);
+    const second = try runtime.frameProof(alloc, &prepared, source.bytes, area, &second_save);
+    try std.testing.expectEqual(@as(u16, 0), second.run);
+    try std.testing.expect(second_save == null);
 }
 
 const recovering_rows_1_to_4 =
