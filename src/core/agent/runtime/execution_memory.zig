@@ -1712,11 +1712,13 @@ const max_captured_review_bytes: usize = 4 * 1024 * 1024;
 /// the rows.
 fn captureReviewLines(
     alloc: Allocator,
+    scratch_alloc: Allocator,
     handoff: file_mutation.CommittedFileHandoff,
 ) Allocator.Error!?[]types.CommittedFilePresentationLine {
     const full_view = handoff.full_view orelse return null;
     const captured = diff_mod.captureReviewLines(
         alloc,
+        scratch_alloc,
         handoff.tracker.previous_content,
         full_view.after_content,
         max_captured_review_bytes,
@@ -1745,6 +1747,7 @@ fn captureReviewLines(
 /// kept as its rendered rows, never as the file snapshots behind them.
 pub fn captureCommittedFilePresentation(
     alloc: Allocator,
+    scratch_alloc: Allocator,
     handoff: file_mutation.CommittedFileHandoff,
 ) !types.CommittedFilePresentation {
     const path = try alloc.dupe(u8, handoff.preview.path);
@@ -1765,7 +1768,7 @@ pub fn captureCommittedFilePresentation(
         };
         copied_lines += 1;
     }
-    const review_lines = try captureReviewLines(alloc, handoff);
+    const review_lines = try captureReviewLines(alloc, scratch_alloc, handoff);
     errdefer if (review_lines) |rows| types.freeCommittedFilePresentationLines(alloc, rows);
     // The lifecycle id names the full diff, so it exists only with the rows.
     const lifecycle_id: ?types.ToolLifecycleId = if (review_lines != null) .{
@@ -1839,6 +1842,7 @@ test "committed file presentation keeps the full diff as rows, never file snapsh
 
     const presentation = try captureCommittedFilePresentation(
         alloc,
+        alloc,
         testCommittedEditHandoff(previous, after),
     );
     defer types.freeCommittedFilePresentation(alloc, presentation);
@@ -1869,7 +1873,7 @@ test "committed file presentation without a full view keeps only its preview" {
     var handoff = testCommittedEditHandoff("before\n", "after\n");
     handoff.full_view = null;
 
-    const presentation = try captureCommittedFilePresentation(alloc, handoff);
+    const presentation = try captureCommittedFilePresentation(alloc, alloc, handoff);
     defer types.freeCommittedFilePresentation(alloc, presentation);
 
     try std.testing.expect(presentation.review_lines == null);
@@ -1889,7 +1893,7 @@ test "committed file presentation saves a file's invalid UTF-8 as visible escape
     };
     handoff.preview.lines = &preview_lines;
 
-    const presentation = try captureCommittedFilePresentation(alloc, handoff);
+    const presentation = try captureCommittedFilePresentation(alloc, alloc, handoff);
     defer types.freeCommittedFilePresentation(alloc, presentation);
 
     // The session store accepts only valid UTF-8; the tab stays for the
@@ -1901,6 +1905,53 @@ test "committed file presentation saves a file's invalid UTF-8 as visible escape
         if (std.mem.eql(u8, row.text, "\\xff\\xfe\tx")) escaped_row = true;
     }
     try std.testing.expect(escaped_row);
+}
+
+test "committed file presentation keeps diff scratch off the history arena" {
+    const alloc = std.testing.allocator;
+    const previous = try testLockfile(alloc, 900, null);
+    defer alloc.free(previous);
+    const after = try testLockfile(alloc, 900, 450);
+    defer alloc.free(after);
+
+    var backing: [64 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    var history_arena = std.heap.ArenaAllocator.init(fba.allocator());
+    defer history_arena.deinit();
+
+    const presentation = try captureCommittedFilePresentation(
+        history_arena.allocator(),
+        alloc,
+        testCommittedEditHandoff(previous, after),
+    );
+    try std.testing.expectEqual(@as(usize, 14), presentation.review_lines.?.len);
+}
+
+test "committed file presentation keeps full-rewrite diff scratch off the history arena" {
+    const alloc = std.testing.allocator;
+    var prev_buf: std.ArrayList(u8) = .empty;
+    defer prev_buf.deinit(alloc);
+    var next_buf: std.ArrayList(u8) = .empty;
+    defer next_buf.deinit(alloc);
+    for (0..900) |i| {
+        try prev_buf.print(alloc, "old line {d}\n", .{i});
+        try next_buf.print(alloc, "new line {d}\n", .{i});
+    }
+
+    // Full rewrite leaves no common prefix or suffix (901x901 u32 table > 3.2 MiB).
+    // History arena still fits well under 1 MiB (only captured review rows + arena growth).
+    const backing = try alloc.alloc(u8, 1024 * 1024);
+    defer alloc.free(backing);
+    var fba = std.heap.FixedBufferAllocator.init(backing);
+    var history_arena = std.heap.ArenaAllocator.init(fba.allocator());
+    defer history_arena.deinit();
+
+    const presentation = try captureCommittedFilePresentation(
+        history_arena.allocator(),
+        alloc,
+        testCommittedEditHandoff(prev_buf.items, next_buf.items),
+    );
+    try std.testing.expect(presentation.review_lines.?.len > 0);
 }
 
 fn toolCall(id: []const u8, name: []const u8, args: []const u8) ToolCall {
