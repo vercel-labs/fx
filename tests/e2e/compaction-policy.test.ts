@@ -553,7 +553,7 @@ function followUpSession(label: string, reply: (request: any) => Response) {
     FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
   };
   let asks = 0;
-  async function ask(args: string[], prompt: string): Promise<{ session_id: string; output: string }> {
+  async function ask(args: string[], prompt: string): Promise<{ session_id: string; output: string; usage?: Record<string, number | null> }> {
     const name = `ask-${++asks}`, stdout = join(root, `${name}.stdout`), stderr = join(root, `${name}.stderr`);
     const child = bunSpawnFx(["ask", "--json", ...args, prompt], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
     const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
@@ -573,7 +573,7 @@ function followUpSession(label: string, reply: (request: any) => Response) {
     if (passed) rmSync(root, { recursive: true, force: true });
     else console.error(`follow-up evidence retained: ${root}`);
   }
-  return { ask, latestCheckpoint, done };
+  return { home, ask, latestCheckpoint, done };
 }
 
 test("a follow-up for a turn a folding compaction's notes skipped leaves out the compaction it folded", async () => {
@@ -754,4 +754,54 @@ test("automatic compaction takes a saved question's answer as the user's words o
   expect(await compactedRuleAfterAnswers('[{"question":"Ship?","answer":[121,101,115]}]', "yes")).toBe(`R1 (T1): "yes" ${notTheirs}`);
   expect(await compactedRuleAfterAnswers('[{"question":[83,104,105,112,63],"answer":"deploy now"}]', "deploy now")).toBe(`R1 (T1): "deploy now" ${notTheirs}`);
   expect(await compactedRuleAfterAnswers('[{"answer":[255]}]', "no answer")).toBe(`R1 (T1): "no answer" ${notTheirs}`);
+}, 180_000);
+
+test("fx ask --json usage and saved set usage include automatic compaction tokens once", async () => {
+  const replyWithUsage = (text: string, input: number, cacheRead: number, output: number, id: string) =>
+    fakeGatewaySse([
+      { type: "text-delta", id, delta: text },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: input, cacheRead }, outputTokens: { total: output } } },
+    ]);
+  let reads = 0, compactions = 0, sawCompaction = false;
+  const longReply = (tag: string) => Array.from({ length: 1200 }, (_, n) => `${tag} line ${n}: earlier work kept only by the summary.\n`).join("");
+  const session = followUpSession("usage", (request) => {
+    const text = lastUserText(request);
+    if (text.includes("Write the compaction notes")) {
+      compactions += 1;
+      sawCompaction = true;
+      return replyWithUsage(turnNotes(turnHeadings(text), "Read the note."), 4_000, 2_500, 300, "compact_1");
+    }
+    if (sawCompaction) return replyWithUsage("AFTER_COMPACT", 1_000, 400, 50, "after_1");
+    if (request.prompt.at(-1)?.role === "tool") return finalTextWithoutUsage(longReply(`TURN_${reads}`));
+    reads += 1;
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: `read_${reads}`, toolName: "read_file", input: { path: "note.txt" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  });
+  let passed = false;
+  try {
+    const first = await session.ask([], "Turn 1: read note.txt.");
+    let compacted = first;
+    for (let turn = 2; turn <= 15 && !sawCompaction; turn++) {
+      compacted = await session.ask(["--resume", first.session_id], `Turn ${turn}: read note.txt.`);
+    }
+    expect(compactions).toBe(1);
+    expect(compacted.output).toBe("AFTER_COMPACT");
+    expect(compacted.usage).toEqual({ input_tokens: 5_000, output_tokens: 350, cache_read_tokens: 2_900 });
+    const savedUsage = (logLines(session.home, first.session_id) as Array<{ kind: string; key?: string; value?: unknown }>)
+      .filter((line) => line.kind === "set" && line.key === "usage")
+      .map((line) => line.value)
+      .at(-1);
+    expect(savedUsage).toEqual({
+      input_tokens: 5_000,
+      output_tokens: 350,
+      cache_read_tokens: 2_900,
+      cache_write_tokens: null,
+      reasoning_tokens: null,
+    });
+    passed = true;
+  } finally {
+    session.done(passed);
+  }
 }, 180_000);

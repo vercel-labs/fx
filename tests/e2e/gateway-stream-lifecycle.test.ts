@@ -11314,7 +11314,22 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(JSON.parse(gateway.requests[6]!.body).prompt).toEqual(JSON.parse(gateway.requests[5]!.body).prompt);
         expect(gateway.requests[5]!.headers.get("ai-language-model-id")).toBe(MODEL);
         expect(gateway.requests[6]!.headers.get("ai-language-model-id")).toBe("anthropic/claude-sonnet-5");
-        expect(readFileSync(eventsPath, "utf8")).toBe(beforeFailure);
+        // Both empty-summary replies completed on the gateway, so the session
+        // records their usage (and flushes any pending compaction records per
+        // D50) without writing a checkpoint or history item.
+        const afterFailureLog = readFileSync(eventsPath, "utf8");
+        expect(afterFailureLog.startsWith(beforeFailure)).toBe(true);
+        expect(compactionCount(afterFailureLog)).toBe(0);
+        const addedLines = afterFailureLog
+          .slice(beforeFailure.length)
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { kind: string; key?: string; value?: { input_tokens?: number; output_tokens?: number } });
+        expect(addedLines.every((line) => line.kind === "set" && (line.key === "usage" || line.key === "compaction_records"))).toBe(true);
+        const usageLines = addedLines.filter((line) => line.key === "usage");
+        expect(usageLines).toHaveLength(2);
+        expect(usageLines.at(-1)?.value).toMatchObject({ input_tokens: 15, output_tokens: 25 });
         const afterFailure = await runFx(["session", "--id", sessionId, "--json"], {
           cwd: root.workspace, env: { HOME: root.home },
         });
