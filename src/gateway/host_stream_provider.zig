@@ -376,17 +376,42 @@ pub fn readErrorBody(
     return readBody(alloc, transport, handle, max_error_body_bytes, request.cancel_flag, request.deadline, request.cooperative_pulse);
 }
 
+const RefusalScope = enum { general, subscription };
+
 /// The failure for a request the provider refused, from the `body` that
 /// `readErrorBody` read, which this takes over. The body can quote the
 /// credential the request sent, so the detail masks it as the direct paths'
 /// details do, and the raw body goes back wiped. The result owns the detail.
 pub fn refusedFailure(alloc: Allocator, opened: OpenedPost, request: stream_provider.ModelRequest, body: []u8) Allocator.Error!stream_provider.Result {
+    return buildRefusedFailure(alloc, opened, request, body, .general);
+}
+
+/// As `refusedFailure`, for a direct subscription adapter (Codex, Grok): a 429
+/// naming a plan's usage limit reports a healing `daily_limit` and its reset
+/// delay instead of a plain rate limit (`gateway_client.httpPlanLimit`).
+pub fn subscriptionRefusedFailure(alloc: Allocator, opened: OpenedPost, request: stream_provider.ModelRequest, body: []u8) Allocator.Error!stream_provider.Result {
+    return buildRefusedFailure(alloc, opened, request, body, .subscription);
+}
+
+fn buildRefusedFailure(
+    alloc: Allocator,
+    opened: OpenedPost,
+    request: stream_provider.ModelRequest,
+    body: []u8,
+    scope: RefusalScope,
+) Allocator.Error!stream_provider.Result {
     const kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(opened.status), body);
+    const plan_limit = switch (scope) {
+        .general => null,
+        .subscription => gateway_client.httpPlanLimit(alloc, kind, body, opened.retry_after_seconds),
+    };
     return .{ .failed = .{
-        .kind = kind,
+        .kind = if (plan_limit != null) .quota_exhausted else kind,
+        .daily_limit = plan_limit != null,
+        .heals = plan_limit != null,
         .http_status = opened.status,
         .detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()),
-        .retry_after_seconds = opened.retry_after_seconds,
+        .retry_after_seconds = if (plan_limit) |limit| limit.reset_seconds else opened.retry_after_seconds,
         .ownership = .owned,
     } };
 }
@@ -536,6 +561,13 @@ test "a refusal keeps the response's Retry-After" {
     try std.testing.expectEqual(stream_provider.FailureKind.rate_limited, result.failed.kind);
     try std.testing.expectEqual(@as(?u64, 30), result.failed.retry_after_seconds);
     try std.testing.expectEqual(@as(?std.http.Status, .too_many_requests), result.failed.http_status);
+
+    var plan_like = try refusedFailure(alloc, opened, fake.request(.host_managed), try alloc.dupe(u8, "{\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":7200}}"));
+    defer plan_like.deinit(alloc);
+    try std.testing.expectEqual(stream_provider.FailureKind.rate_limited, plan_like.failed.kind);
+    try std.testing.expect(!plan_like.failed.daily_limit);
+    try std.testing.expect(!plan_like.failed.heals);
+    try std.testing.expectEqual(@as(?u64, 30), plan_like.failed.retry_after_seconds);
 }
 
 const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };

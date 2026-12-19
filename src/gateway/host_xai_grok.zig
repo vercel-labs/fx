@@ -120,7 +120,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     const opened = try host_stream.openPost(alloc, transport, request, endpoint, headers_buf[0 .. extra.len + 1], payload);
     defer transport.close(opened.handle);
     if (opened.status != .ok) {
-        return host_stream.refusedFailure(alloc, opened, request, try host_stream.readErrorBody(alloc, transport, opened.handle, request));
+        return host_stream.subscriptionRefusedFailure(alloc, opened, request, try host_stream.readErrorBody(alloc, transport, opened.handle, request));
     }
 
     var reader: host_stream.HostStreamReader = undefined;
@@ -235,6 +235,83 @@ test "host Grok stream wipes every block that held a refusal's body" {
         // The detail keeps the body's own text; every other block went back wiped.
         try scan.expectWiped();
     }
+}
+
+test "host Grok stream classifies plan-limit 429s as healing daily limits" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const Case = struct {
+        status: u16 = 429,
+        body: []const u8,
+        retry_after: i32 = -1,
+        kind: stream_provider.FailureKind,
+        daily_limit: bool,
+        heals: bool,
+        reset: ?u64,
+    };
+    const cases = [_]Case{
+        .{
+            .body = "{\"code\":\"subscription:free-usage-exhausted\",\"error\":\"You've used all the included free usage for a rolling 24-hour window.\"}",
+            .kind = .quota_exhausted,
+            .daily_limit = true,
+            .heals = true,
+            .reset = null,
+        },
+        .{
+            .body = "{\"code\":\"subscription:free-usage-exhausted\",\"error\":\"free usage exhausted\"}",
+            .retry_after = 90,
+            .kind = .quota_exhausted,
+            .daily_limit = true,
+            .heals = true,
+            .reset = 90,
+        },
+        .{
+            .body = "{\"code\":\"rate_limit\",\"error\":\"slow down\"}",
+            .retry_after = 15,
+            .kind = .rate_limited,
+            .daily_limit = false,
+            .heals = false,
+            .reset = 15,
+        },
+        .{
+            .status = 403,
+            .body = "{\"code\":\"subscription:free-usage-exhausted\",\"error\":\"forbidden\"}",
+            .kind = .forbidden,
+            .daily_limit = false,
+            .heals = false,
+            .reset = null,
+        },
+    };
+    for (cases) |case| {
+        var fake = FakeTransport{
+            .model = "grok-4.5",
+            .responses = &.{.{ .status = case.status, .body = case.body, .retry_after = case.retry_after }},
+        };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport() };
+        var result = try provider(&context).stream(std.testing.allocator, fake.request(.host_managed));
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.kind, result.failed.kind);
+        try std.testing.expectEqual(case.daily_limit, result.failed.daily_limit);
+        try std.testing.expectEqual(case.heals, result.failed.heals);
+        try std.testing.expectEqual(case.reset, result.failed.retry_after_seconds);
+        try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(case.status)), result.failed.http_status);
+    }
+
+    var fake = FakeTransport{
+        .model = "grok-4.5",
+        .responses = &.{.{
+            .status = 429,
+            .body = "{\"code\":\"subscription:free-usage-exhausted\",\"error\":\"refused \\u0053ECRET_MARK\"}",
+        }},
+    };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var result = try provider(&context).stream(alloc, fake.request(.host_managed));
+    defer result.deinit(alloc);
+    try std.testing.expect(result.failed.daily_limit and result.failed.heals);
+    try scan.expectWiped();
 }
 
 test "host Grok stream refuses a Gateway credential and a header-unsafe model without sending" {
