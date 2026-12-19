@@ -347,7 +347,7 @@ export function holdChildAnswer(home: string, waitMs?: number) {
 }
 
 /// `holdChildAnswer` for a test whose child's report must start main's next
-/// turn, with the checks that show the hold held (#5609, #5681). Main's turn
+/// turn, with the checks that show the hold held. Main's turn
 /// that sent a message ends only once the child has asked to answer it, so
 /// an answer that does not wait for that turn's save always comes too early,
 /// not only when main happens to be slow; and `check` fails unless each

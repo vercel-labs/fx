@@ -8,13 +8,13 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 const sidecar_file = "display.json";
-pub const max_sidecar_bytes: usize = 16 * 1024;
+const max_sidecar_bytes: usize = 16 * 1024;
 const max_title_words: usize = 8;
 pub const max_title_bytes: usize = 240;
 const max_preview_lines: usize = 2;
 const max_preview_bytes: usize = 240;
 pub const fallback_title = "Untitled session";
-pub const image_title = "Image session";
+const image_title = "Image session";
 
 pub const DisplayMetadata = struct {
     present: bool = false,
@@ -64,7 +64,7 @@ fn withoutWrappingQuotes(text: []const u8) []const u8 {
     return inner;
 }
 
-pub fn missingFallback(alloc: Allocator) !DisplayMetadata {
+fn missingFallback(alloc: Allocator) !DisplayMetadata {
     return .{
         .present = false,
         .title = try alloc.dupe(u8, fallback_title),
@@ -216,7 +216,7 @@ fn validUtf8PrefixLen(text: []const u8, max_bytes: usize) usize {
     return end;
 }
 
-pub fn encodeSidecar(alloc: Allocator, metadata: DisplayMetadata) ![]u8 {
+fn encodeSidecar(alloc: Allocator, metadata: DisplayMetadata) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
@@ -240,7 +240,7 @@ pub fn encodeSidecar(alloc: Allocator, metadata: DisplayMetadata) ![]u8 {
     return try out.toOwnedSlice();
 }
 
-pub fn decodeSidecar(alloc: Allocator, bytes: []const u8) !DisplayMetadata {
+fn decodeSidecar(alloc: Allocator, bytes: []const u8) !DisplayMetadata {
     if (bytes.len == 0 or bytes.len > max_sidecar_bytes) return error.InvalidDisplayMetadata;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -270,7 +270,7 @@ pub fn decodeSidecar(alloc: Allocator, bytes: []const u8) !DisplayMetadata {
     };
 }
 
-pub fn decodeSidecarOrFallback(alloc: Allocator, bytes: []const u8) !DisplayMetadata {
+fn decodeSidecarOrFallback(alloc: Allocator, bytes: []const u8) !DisplayMetadata {
     return decodeSidecar(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -291,7 +291,7 @@ pub fn readSidecarOrFallback(
         else => return err,
     };
     defer file.close(io_mod.getIo());
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_sidecar_bytes) catch |err| switch (err) {
+    const bytes = io_mod.readFileToEnd(alloc, &file, max_sidecar_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("session", "event=display_sidecar_unreadable err={s}", .{@errorName(err)});
@@ -460,6 +460,35 @@ test "display metadata sidecar round trips and invalid sidecar falls back" {
     try std.testing.expect(!fallback.present);
     try std.testing.expectEqualStrings("Untitled session", fallback.title);
     try std.testing.expect(fallback.preview == null);
+}
+
+test "a display sidecar of exactly max_sidecar_bytes, the most fx writes, reads back" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var session_dir: io_mod.VerifiedDir = .{ .dir = tmp.dir };
+    const root = try alloc.alloc(u8, max_sidecar_bytes);
+    defer alloc.free(root);
+    @memset(root, 'r');
+    root[0] = '/';
+    var metadata: DisplayMetadata = .{ .present = true, .title = @constCast("Full"), .origin_workspace_root = root[0..1] };
+    const short = try encodeSidecar(alloc, metadata);
+    const root_len = 1 + max_sidecar_bytes - short.len;
+    alloc.free(short);
+    metadata.origin_workspace_root = root[0..root_len];
+    const full = try encodeSidecar(alloc, metadata);
+    defer alloc.free(full);
+    try std.testing.expectEqual(max_sidecar_bytes, full.len);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = sidecar_file, .data = full });
+
+    var read = try readSidecarOrFallback(alloc, &session_dir);
+    defer read.deinit(alloc);
+    try std.testing.expect(read.present);
+    try std.testing.expectEqualStrings("Full", read.title);
+    try std.testing.expectEqual(root_len, read.origin_workspace_root.?.len);
+
+    metadata.origin_workspace_root = root[0 .. root_len + 1];
+    try std.testing.expectError(error.DisplayMetadataTooLarge, encodeSidecar(alloc, metadata));
 }
 
 fn makeAssistantTurn(text: []const u8) session.HistoryTurn {

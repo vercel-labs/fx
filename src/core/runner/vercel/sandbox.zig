@@ -24,11 +24,11 @@ const test_server = @import("test_server.zig");
 const Allocator = std.mem.Allocator;
 
 /// The session timeout a created sandbox asks for, in milliseconds (V3).
-pub const session_timeout_ms: i64 = 2_700_000;
+const session_timeout_ms: i64 = 2_700_000;
 /// Memory per vCPU in a size PATCH, in MiB (V3: M = N x 2048).
-pub const memory_mib_per_vcpu: u32 = 2048;
+const memory_mib_per_vcpu: u32 = 2048;
 /// The largest vCPU count a reply or a size PATCH may carry.
-pub const max_vcpus: u32 = 1024;
+const max_vcpus: u32 = 1024;
 /// The largest `sandbox.json` read, in bytes.
 pub const max_state_bytes: usize = 16 * 1024;
 /// The largest `manifest.json` read, and the largest one written, in bytes (V5).
@@ -38,11 +38,11 @@ pub const max_output_bytes: usize = 4 * 1024;
 /// The longest failure detail, in bytes.
 pub const max_detail_bytes: usize = 256;
 /// The longest user name `id -un` may answer, in bytes.
-pub const max_user_bytes: usize = 64;
+const max_user_bytes: usize = 64;
 /// Random bytes in a new generation, before hex encoding.
-pub const generation_random_bytes: usize = 16;
+const generation_random_bytes: usize = 16;
 /// The longest generation marker read back, in bytes.
-pub const max_generation_bytes: usize = 128;
+const max_generation_bytes: usize = 128;
 
 const state_file = "sandbox.json";
 const manifest_file = "manifest.json";
@@ -161,7 +161,7 @@ pub fn ensure(ctx: *Context) Outcome(Session) {
 
 /// Runs one command as the session step `kind`. The plan in `attempt.zig` decides whether a 404 or
 /// 410 recovers the session and runs the command again.
-pub fn runCommand(ctx: *Context, session: *Session, command: Command, kind: attempt.Step) Outcome(Output) {
+fn runCommand(ctx: *Context, session: *Session, command: Command, kind: attempt.Step) Outcome(Output) {
     return settle(Output, ctx, runCommandInner(ctx, session, command, kind));
 }
 
@@ -513,7 +513,7 @@ pub const manifest_temp_prefix = ".manifest.json.tmp.";
 /// V12: an exec or a push extends the session when less than this remains (30 minutes).
 pub const extend_below_ms: i64 = 30 * 60 * 1000;
 /// V12: the time one extend call adds (1,800,000 ms).
-pub const extend_duration_ms: i64 = 30 * 60 * 1000;
+const extend_duration_ms: i64 = 30 * 60 * 1000;
 
 const ExtendBody = struct {
     duration: i64,
@@ -997,7 +997,7 @@ fn saveState(ctx: *Context, state: State) Error!void {
     io_mod.durableReplaceVerified(ctx.alloc, ctx.state_dir, state_file, bytes) catch |err| return refuseError(ctx, "state", err);
 }
 
-pub const FileRecord = struct {
+const FileRecord = struct {
     size: u64,
     mtime_ns: i64,
     sha256: []const u8,
@@ -1035,7 +1035,7 @@ pub const Manifest = struct {
     spent_stamps: []const []const u8 = &.{},
 };
 
-pub const max_manifest_files: usize = 100_000;
+const max_manifest_files: usize = 100_000;
 /// The most files one bring-back streams and writes (V9). The script applies it before it streams,
 /// and files past it are deferred to the next run.
 pub const max_back_files: usize = 2_000;
@@ -1052,7 +1052,7 @@ pub const max_brought_entries: usize = 20_000;
 /// The longest repository path the manifest and the bring-back accept, in bytes.
 pub const max_repo_path_bytes: usize = 1024;
 /// The most files one bring-back baseline holds: the same limit as an `include` walk (V9).
-pub const max_baseline_files: usize = 10_000;
+const max_baseline_files: usize = 10_000;
 const max_skipped_text_bytes: usize = 128;
 const sha256_hex_bytes: usize = 64;
 
@@ -1351,12 +1351,12 @@ fn writeRecords(w: *std.Io.Writer, files: *const FileMap) !void {
 }
 
 /// The prefix of a run's stamp file in `R/.git` (V6): `fx-stamp-` and the run id.
-pub const stamp_prefix = "fx-stamp-";
+const stamp_prefix = "fx-stamp-";
 const run_id_hex_bytes: usize = 16;
 const max_pending_bytes: usize = 4 * 1024 * 1024;
 
 /// A run id is 16 lowercase hex digits, so its stamp is one plain file name.
-pub fn validRunIdHex(run_id: []const u8) bool {
+fn validRunIdHex(run_id: []const u8) bool {
     if (run_id.len != run_id_hex_bytes) return false;
     for (run_id) |byte| switch (byte) {
         '0'...'9', 'a'...'f' => {},
@@ -1556,14 +1556,14 @@ fn setJournalAside(ctx: *Context) Error!void {
     ctx.journal_set_aside = true;
 }
 
-/// Reads a file of the state folder without following a link. A missing file is null.
+/// Reads a file of the state folder, of at most `max` bytes, without following a link. A missing file is null.
 fn readVerified(alloc: Allocator, dir: *io_mod.VerifiedDir, name: []const u8, max: usize) !?[]u8 {
     var file = io_mod.openExistingReadOnlyRegularFile(dir.dir, name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     defer file.close(io_mod.getIo());
-    return try io_mod.readFileToEnd(alloc, &file, max);
+    return try io_mod.readFileToEnd(alloc, &file, max + 1);
 }
 
 const token_text = "fx-test-token";
@@ -3352,4 +3352,22 @@ test "a failure that is no HTTP answer is refused with its error in words" {
     try testing.expectEqualStrings("the connection was refused", ctx.failure.detail);
     try testing.expectEqual(error.Refused, refuseError(&ctx, "create", error.Canceled));
     try testing.expectEqualStrings("cancelled", ctx.failure.detail);
+}
+
+test "a state folder file of exactly its limit reads, and one byte more is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    const text = try arena.alloc(u8, max_state_bytes + 1);
+    @memset(text, ' ');
+    try io_mod.durableReplaceVerified(arena, &state_dir, state_file, text[0..max_state_bytes]);
+    const bytes = (try readVerified(arena, &state_dir, state_file, max_state_bytes)).?;
+    try std.testing.expectEqual(max_state_bytes, bytes.len);
+
+    try io_mod.durableReplaceVerified(arena, &state_dir, state_file, text);
+    try std.testing.expectError(error.StreamTooLong, readVerified(arena, &state_dir, state_file, max_state_bytes));
 }

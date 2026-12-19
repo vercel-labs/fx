@@ -254,8 +254,9 @@ pub const ResumeProjection = struct {
         entry_id: u32,
         call: types.ToolCall,
         result: types.PersistedToolResult,
+        from_monitor: bool,
     ) !void {
-        try self.runtime.attachSubagentReportDetail(self.alloc, entry_id, call, result);
+        try self.runtime.attachSubagentReportDetail(self.alloc, entry_id, call, result, from_monitor);
     }
 
     pub fn setHistoricalToolCommandMetadata(
@@ -932,8 +933,8 @@ test "live resume projection releases every failed detached build" {
 }
 
 test "a resumed reply's text that fails an allocation leaves the reply and the dirty floor as they were" {
-    // #6571's deep review: the projection noted the reply as changed before
-    // the append that can fail.
+    // The projection notes the reply as changed only after the append that
+    // can fail.
     const derived = @import("derived/derived.zig");
     const alloc = testing_allocator.no_resize;
     var source: TranscriptRuntime = .{};

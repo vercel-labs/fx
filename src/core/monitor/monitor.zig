@@ -7,9 +7,12 @@
 //! (`src/core/app/app_monitor_runtime.zig`).
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const child_env = @import("../child_env/child_env.zig");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -18,6 +21,7 @@ const command_environment = @import("../execution/command_environment.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const regex = @import("../regex/regex.zig");
 const sandbox_runner = @import("../runner/runner.zig");
+const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 
 const event_mod = @import("event.zig");
 const schedule_mod = @import("schedule.zig");
@@ -28,34 +32,74 @@ pub const event = event_mod;
 pub const schedule = schedule_mod;
 pub const saved = @import("saved.zig");
 pub const output_log = @import("output_log.zig");
+const capture = @import("capture.zig");
+pub const CaptureConfig = capture.Config;
 pub const menu = @import("menu.zig");
 
+/// Stable omits monitors. The browser shell cannot keep a process running.
+pub const supported = @import("../config/experiment_build.zig").included and !@import("../hosts/target.zig").is_wasm;
+
 /// The most monitors one agent runs at once.
-pub const max_monitors: usize = 16;
+pub const max_monitors = saved.max_entries;
 
 /// The most events one monitor emits before ending itself.
 pub const max_events: u32 = event_mod.max_events;
+
+/// Remaining events at which a monitor emits its one-time low-events warning.
+pub const low_events_warning_remaining: u32 = 10;
+
+/// Maximum bytes of bounded, terminal-safe latest output kept in memory per monitor (R3.7, R4.6).
+const max_latest_output_bytes = saved.max_preview_bytes;
+
+/// Maximum trailing bytes inspected when building `Item.latest_output` so a
+/// multi-MiB burst never causes a full scan for a 1 KiB preview.
+const latest_output_scan_bytes: usize = max_latest_output_bytes * 4;
+
+/// Maximum trailing lines kept in `Item.latest_output`.
+const max_latest_output_lines: usize = 6;
+
+/// Maximum unposted monitor warning notices buffered per registry (R3.7).
+const max_pending_notices: usize = 32;
+/// Bounded synchronous save attempts before confirming a stop or pre-launch transition.
+pub const stop_save_max_attempts: u8 = 3;
+
+/// Bounded periodic background save retries per registry version.
+const periodic_save_max_retries: u8 = 5;
+
+/// A backing execution to reconcile on pause or stop on close.
+const ActiveExec = struct {
+    id: []u8,
+    kind: SourceKind,
+    exec_id: []u8,
+
+    pub fn deinit(self: ActiveExec, alloc: Allocator) void {
+        mem_utils.free(alloc, self.id);
+        mem_utils.free(alloc, self.exec_id);
+    }
+};
+
+/// Result of a synchronous snapshot save (`Registry.persistNow`).
+/// Distinguishes confirmed saves from unsaved conversations, read-only
+/// records, skipped/mismatched/released sessions, and I/O failures.
+pub const PersistResult = union(enum) {
+    saved: usize,
+    unsaved_session,
+    read_only,
+    skipped,
+    failed: anyerror,
+};
 
 /// A monitor's or its backing execution's id as a trace writes it. A trace
 /// (`debug_trace`: `FX_TRACE_LOG`, `FX_TRACE_STDERR`) can leave the machine in
 /// a person's report, so it holds no label, command, or prompt text: `mon-N`
 /// and `shell-N` show as they are, and any other id, such as one an older fx
 /// made from a label and a saved session still holds, shows as `mon-?`.
-pub fn traceId(id: []const u8) TraceId {
-    return .{ .id = id };
+pub noinline fn traceId(id: []const u8) []const u8 {
+    return if (isNumberedId(id, "mon-") or isNumberedId(id, "shell-")) id else masked_trace_id;
 }
 
-pub const TraceId = struct {
-    id: []const u8,
-
-    pub fn format(self: TraceId, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        const shown = if (isNumberedId(self.id, "mon-") or isNumberedId(self.id, "shell-")) self.id else masked_trace_id;
-        try writer.writeAll(shown);
-    }
-};
-
 /// What a trace writes for an id that is not `mon-N` or `shell-N`.
-pub const masked_trace_id = "mon-?";
+const masked_trace_id = "mon-?";
 
 /// Whether `id` is `prefix` and then 1 to 20 decimal digits.
 fn isNumberedId(id: []const u8, prefix: []const u8) bool {
@@ -66,10 +110,8 @@ fn isNumberedId(id: []const u8, prefix: []const u8) bool {
     return true;
 }
 
-/// The output of a monitor's command that the loop has not read yet, at most.
-/// The loop reads about once a second, and a read can come two seconds late
-/// near an event, so this bounds how fast a command can print and still reach
-/// the file whole. A burst past it keeps its first and last halves.
+/// Only the preview and ordinary notifications use this bounded window.
+/// Logging and stop rules consume the original bytes on the command worker.
 pub const max_unread_output_bytes: usize = 1024 * 1024;
 
 /// What a monitor keeps of its command's output between two events. The file
@@ -77,8 +119,8 @@ pub const max_unread_output_bytes: usize = 1024 * 1024;
 /// next event's words.
 pub const max_pending_bytes: usize = 64 * 1024;
 
-/// The longest incomplete line buffered for `until` matching across reads.
-pub const max_until_line_bytes: usize = 64 * 1024;
+/// The longest incomplete stream line held between reads.
+const max_until_line_bytes: usize = 64 * 1024;
 
 /// The least time between two events of one monitor. `FX_TEST_MONITOR_GAP_MS`
 /// shortens it, to 100 ms at least, so a test need not wait ten seconds.
@@ -91,7 +133,7 @@ pub fn gapMs() i64 {
 /// Effective schedule interval in milliseconds. `FX_TEST_MONITOR_EVERY_MS`
 /// overrides parsed valid intervals (down to 100 ms) so E2E tests validate
 /// real `30s`..`30d` inputs without waiting 30 seconds per tick.
-pub fn effectiveIntervalMs(parsed_ms: i64) i64 {
+fn effectiveIntervalMs(parsed_ms: i64) i64 {
     const text = io_mod.getenv("FX_TEST_MONITOR_EVERY_MS") orelse return parsed_ms;
     const ms = std.fmt.parseInt(i64, text, 10) catch return parsed_ms;
     return if (ms < 100) parsed_ms else ms;
@@ -107,7 +149,7 @@ pub fn runTimeoutMs() usize {
 
 /// How often the loop looks at its monitors: once a second, or faster when a
 /// test shortens the event gap, schedule interval, or run timeout.
-pub fn pollGapMs() i64 {
+fn pollGapMs() i64 {
     var poll = @min(event_mod.poll_gap_ms, gapMs());
     poll = @min(poll, effectiveIntervalMs(poll));
     const timeout_i64: i64 = @intCast(@min(runTimeoutMs(), @as(usize, @intCast(event_mod.poll_gap_ms))));
@@ -115,8 +157,148 @@ pub fn pollGapMs() i64 {
     return @max(poll, 100);
 }
 
-/// Which kind of subscription a monitor holds.
-pub const SourceKind = enum { stream, scheduled_command, reminder };
+pub const SourceKind = saved.EntryKind;
+
+pub const Status = enum { running, stopping, paused };
+
+pub const QueueResumeResult = enum { queued, already_queued, not_found, not_paused, stopping };
+
+/// Typed deferred control request queued on the owning monitor registry during
+/// input and executed on that owner's main-loop tick (R2.1).
+const DeferredAction = union(enum) {
+    admission: AdmissionRequest,
+    check_now: []const u8,
+    confirm_stop: []const u8,
+
+    pub fn deinit(self: DeferredAction, alloc: Allocator) void {
+        switch (self) {
+            .admission => |req| req.deinit(alloc),
+            .check_now, .confirm_stop => |id| mem_utils.free(alloc, id),
+        }
+    }
+
+    pub fn monitorId(self: DeferredAction) []const u8 {
+        return switch (self) {
+            .admission => |req| req.monitor_id,
+            .check_now, .confirm_stop => |id| id,
+        };
+    }
+
+    pub fn clone(self: DeferredAction, alloc: Allocator) Allocator.Error!DeferredAction {
+        return switch (self) {
+            .admission => |req| .{ .admission = try req.clone(alloc) },
+            .check_now => |id| .{ .check_now = try dupeText(alloc, id) },
+            .confirm_stop => |id| .{ .confirm_stop = try dupeText(alloc, id) },
+        };
+    }
+};
+
+/// Typed request for control actions that require a fresh permission check.
+/// Carries only the monitor definition. The caller must obtain fresh authority.
+/// Caller owns all slices and frees with `deinit(alloc)`.
+pub const AdmissionRequest = struct {
+    monitor_id: []const u8,
+    kind: SourceKind,
+    label: []const u8,
+    body: []const u8,
+    start_args_json: ?[]const u8 = null,
+    current_every: ?[]const u8 = null,
+    until_pattern: ?[]const u8 = null,
+    /// Where the command ran, so Resume holds when the placement changed.
+    placement: ?saved.Placement = null,
+    placement_profile: ?[]const u8 = null,
+
+    pub fn definition(self: AdmissionRequest) saved.Entry {
+        return .{
+            .id = self.monitor_id,
+            .kind = self.kind,
+            .label = self.label,
+            .command = if (self.kind == .reminder) "" else self.body,
+            .prompt = if (self.kind == .reminder) self.body else null,
+            .every = self.current_every,
+            .until = self.until_pattern,
+            .start_args_json = self.start_args_json,
+            .placement = self.placement,
+            .placement_profile = self.placement_profile,
+        };
+    }
+
+    fn matches(self: AdmissionRequest, other: AdmissionRequest) bool {
+        return self.kind == other.kind and std.mem.eql(u8, self.body, other.body) and
+            std.mem.eql(u8, self.label, other.label) and optionalSliceEql(self.current_every, other.current_every) and
+            optionalSliceEql(self.until_pattern, other.until_pattern) and optionalSliceEql(self.start_args_json, other.start_args_json) and
+            self.placement == other.placement and optionalSliceEql(self.placement_profile, other.placement_profile);
+    }
+
+    pub fn deinit(self: AdmissionRequest, alloc: Allocator) void {
+        freeRecordText(alloc, self);
+    }
+
+    pub fn clone(self: AdmissionRequest, alloc: Allocator) Allocator.Error!AdmissionRequest {
+        return cloneRecord(alloc, self);
+    }
+};
+
+const PauseOutcome = struct {
+    id: []u8,
+    err_name: ?[]u8 = null,
+
+    pub fn deinit(self: PauseOutcome, alloc: Allocator) void {
+        mem_utils.free(alloc, self.id);
+        if (self.err_name) |err| mem_utils.free(alloc, err);
+    }
+};
+
+pub const PauseResult = union(enum) {
+    not_found,
+    already_paused,
+    already_stopping,
+    paused,
+    stopping: struct {
+        kind: SourceKind,
+        stop_exec_id: []u8,
+    },
+
+    pub fn deinit(self: PauseResult, alloc: Allocator) void {
+        switch (self) {
+            .stopping => |s| mem_utils.free(alloc, s.stop_exec_id),
+            .not_found, .already_paused, .already_stopping, .paused => {},
+        }
+    }
+};
+
+const CheckNowResult = union(enum) {
+    not_found,
+    not_scheduled,
+    paused,
+    stopping,
+    already_running,
+    missing_run_config,
+    launch: ScheduledLaunch,
+
+    pub fn deinit(self: *CheckNowResult, alloc: Allocator) void {
+        switch (self.*) {
+            .launch => |*l| l.deinit(alloc),
+            else => {},
+        }
+    }
+};
+
+/// Ownership-transferred batch of deferred actions drained with the registry's
+/// own allocator (no clone, no allocation on drain).
+const DrainedActions = struct {
+    list: collections.List(DeferredAction) = .empty,
+    alloc: Allocator,
+
+    pub fn items(self: *const DrainedActions) []const DeferredAction {
+        return self.list.items;
+    }
+
+    pub fn deinit(self: *DrainedActions) void {
+        for (self.list.items) |act| act.deinit(self.alloc);
+        self.list.deinit(self.alloc);
+    }
+};
 
 /// Borrowed execution settings captured at `start` for a scheduled command.
 pub const RunConfigInput = struct {
@@ -127,7 +309,139 @@ pub const RunConfigInput = struct {
     identity: child_env.Identity = .{},
     command_artifact_dir: ?[]const u8 = null,
     shell_grant_epoch: u64 = 0,
+    /// Only the authority for this command and cadence may supply a runner.
+    /// The returned configuration borrows the caller's arena and authority.
+    pub fn fromAuthority(
+        arena: Allocator,
+        authority: command_admission.CommandExecutionAuthority,
+        command: []const u8,
+        every: ?[]const u8,
+        workspace: []const u8,
+        policy: ?*const sandbox_runner.Policy,
+        identity: child_env.Identity,
+        artifact_dir: ?[]const u8,
+    ) !RunConfigInput {
+        const fp = managed_execution.admittedFingerprint(authority);
+        const kind: command_environment.MonitorKind = if (every == null) .stream else .scheduled;
+        if (fp.monitor_kind != kind or !std.mem.eql(u8, fp.command, command) or
+            !optionalSliceEql(fp.monitor_every, every)) return error.AuthorityMismatch;
+
+        var sandbox: ?*const sandbox_runner.Launch = null;
+        if (fp.placement != .local) {
+            const current = policy orelse return error.MissingPlacement;
+            const placed = try current.place(arena, workspace, command, null, null);
+            if (!command_admission.keepsPlacement(fp, placed.placement, placed.profile)) return error.PlacementChanged;
+            if (placed.launch) |launch| {
+                const owned = try arena.create(sandbox_runner.Launch);
+                owned.* = try sandbox_runner.duplicateLaunch(launch, arena);
+                sandbox = owned;
+            }
+        }
+        return .{
+            .cwd = fp.resolved_cwd,
+            .environment = fp.environment,
+            .authority = authority,
+            .sandbox = sandbox,
+            .identity = identity,
+            .command_artifact_dir = artifact_dir,
+            .shell_grant_epoch = shell_snapshot.processOwner().approvalEpoch(),
+        };
+    }
 };
+
+const LaunchOptions = struct {
+    output: ?CaptureConfig = null,
+    timeout_ms: ?usize = null,
+    replay_capability: @FieldType(managed_execution.StartCapturedInput, "replay_capability") = null,
+    cancel_flag: ?*std.atomic.Value(bool) = null,
+};
+
+/// Generates a fresh execution ID in `exec_id_buf`, starts `command` on
+/// `runtime` with `yield_time_ms = 0`, and cancels the initial delivery
+/// reservation so the monitor loop observes all output from byte 0.
+/// Returns the generated ID slice backed by `exec_id_buf`.
+pub fn launchCommand(
+    runtime: *managed_execution.Runtime,
+    alloc: Allocator,
+    exec_id_buf: []u8,
+    command: []const u8,
+    run_cfg: RunConfigInput,
+    options: LaunchOptions,
+) ![]const u8 {
+    const exec_id = try runtime.generatedId(exec_id_buf);
+    var prepared = try runtime.startCaptured(alloc, .{
+        .execution_id = exec_id,
+        .command = command,
+        .cwd = run_cfg.cwd,
+        .environment = run_cfg.environment,
+        .authority = run_cfg.authority,
+        .sandbox = run_cfg.sandbox,
+        .identity = run_cfg.identity,
+        .max_output_bytes = max_unread_output_bytes,
+        .monitor_output = options.output,
+        .timeout_ms = options.timeout_ms,
+        .command_artifact_dir = run_cfg.command_artifact_dir,
+        .replay_capability = options.replay_capability,
+        .yield_time_ms = 0,
+        .cancel_flag = options.cancel_flag,
+    });
+    defer prepared.deinit(alloc);
+    runtime.cancelDelivery(exec_id, prepared.reservation_id) catch |err|
+        debug_trace.logf("monitor", "event=cancel_failed exec_id={s} err={s}", .{ traceId(exec_id), @errorName(err) });
+    return exec_id;
+}
+
+test "monitor.launchCommand generates id, preserves byte-0 output via cancelDelivery, and propagates errors" {
+    const builtin = @import("builtin");
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    const cmd = "printf 'hello-launch\\n'";
+    const command_ctx: command_admission.CommandContext = .{
+        .command = cmd,
+        .resolved_cwd = "/tmp",
+        .target_os = builtin.target.os.tag,
+        .environment = .legacy,
+        .monitor_kind = .scheduled,
+        .monitor_every = "1m",
+    };
+    const run_cfg: RunConfigInput = .{
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = .{ .shell_allowed = .{
+            .fingerprint = .init(command_ctx),
+            .source = .yolo,
+        } },
+        .identity = .{ .session_id = "sess-launch" },
+    };
+
+    // Tiny ID buffer fails cleanly in generatedId with no execution started.
+    var tiny: [2]u8 = undefined;
+    try std.testing.expectError(error.NoSpaceLeft, launchCommand(&runtime, alloc, &tiny, cmd, run_cfg, .{ .timeout_ms = 5_000 }));
+    try std.testing.expect(!runtime.hasRunningExecution());
+
+    // The same authority cannot start a stream or a different schedule.
+    for ([_]?[]const u8{ null, "5m" }) |every| {
+        try std.testing.expectError(error.AuthorityMismatch, RunConfigInput.fromAuthority(alloc, run_cfg.authority, cmd, every, "/tmp", null, .{}, null));
+    }
+    try std.testing.expectError(error.AuthorityMismatch, RunConfigInput.fromAuthority(alloc, run_cfg.authority, "echo other", "1m", "/tmp", null, .{}, null));
+    try std.testing.expect(!runtime.hasRunningExecution());
+
+    // Successful launch cancels the initial reservation so the next wait reads from byte 0.
+    var exec_id_buf: [64]u8 = undefined;
+    const exec_id = try launchCommand(&runtime, alloc, &exec_id_buf, cmd, run_cfg, .{
+        .timeout_ms = 5_000,
+    });
+    try std.testing.expect(std.mem.startsWith(u8, exec_id, "shell-"));
+
+    var finished = try runtime.wait(alloc, exec_id, 5_000, null);
+    defer finished.deinit(alloc);
+    try runtime.commitDelivery(exec_id, finished.reservation_id);
+    try std.testing.expectEqualStrings("hello-launch\n", finished.snapshot.output_delta);
+    try std.testing.expect(finished.snapshot.state != .running);
+}
 
 /// Owned copy of the `start`-time approval, runner, sandbox, and shell epoch
 /// reused on every subsequent run of a scheduled command monitor.
@@ -145,12 +459,12 @@ pub const StoredRunConfig = struct {
         var arena = std.heap.ArenaAllocator.init(backing);
         errdefer arena.deinit();
         const a = arena.allocator();
-        const cwd = try a.dupe(u8, src.cwd);
+        const cwd = try dupeText(a, src.cwd);
         const environment = try cloneEnvironment(a, src.environment);
         const authority = try cloneAuthority(a, src.authority);
         const sandbox = if (src.sandbox) |sb| try sandbox_runner.duplicateLaunch(sb, a) else null;
         const identity = try cloneIdentity(a, src.identity);
-        const command_artifact_dir = if (src.command_artifact_dir) |dir| try a.dupe(u8, dir) else null;
+        const command_artifact_dir = if (src.command_artifact_dir) |dir| try dupeText(a, dir) else null;
         return .{
             .arena = arena,
             .cwd = cwd,
@@ -184,22 +498,22 @@ fn cloneEnvironment(alloc: Allocator, env: command_environment.Environment) Allo
     return switch (env) {
         .legacy => .legacy,
         .workspace_clean => .workspace_clean,
-        .clean => |path| .{ .clean = try alloc.dupe(u8, path) },
-        .user => |path| .{ .user = try alloc.dupe(u8, path) },
+        .clean => |path| .{ .clean = try dupeText(alloc, path) },
+        .user => |path| .{ .user = try dupeText(alloc, path) },
     };
 }
 
 fn cloneFingerprint(alloc: Allocator, fp: command_admission.AdmissionFingerprint) Allocator.Error!command_admission.AdmissionFingerprint {
     return .{
-        .command = try alloc.dupe(u8, fp.command),
-        .resolved_cwd = try alloc.dupe(u8, fp.resolved_cwd),
+        .command = try dupeText(alloc, fp.command),
+        .resolved_cwd = try dupeText(alloc, fp.resolved_cwd),
         .target_os = fp.target_os,
         .environment = try cloneEnvironment(alloc, fp.environment),
         .execution_mode = fp.execution_mode,
         .placement = fp.placement,
-        .placement_profile = if (fp.placement_profile) |prof| try alloc.dupe(u8, prof) else null,
+        .placement_profile = if (fp.placement_profile) |prof| try dupeText(alloc, prof) else null,
         .monitor_kind = fp.monitor_kind,
-        .monitor_every = if (fp.monitor_every) |every| try alloc.dupe(u8, every) else null,
+        .monitor_every = if (fp.monitor_every) |every| try dupeText(alloc, every) else null,
     };
 }
 
@@ -216,9 +530,9 @@ fn cloneAuthority(alloc: Allocator, auth: command_admission.CommandExecutionAuth
 
 fn cloneIdentity(alloc: Allocator, id: child_env.Identity) Allocator.Error!child_env.Identity {
     return .{
-        .session_id = if (id.session_id) |value| try alloc.dupe(u8, value) else null,
-        .agent = if (id.agent) |value| try alloc.dupe(u8, value) else null,
-        .parent_session_id = if (id.parent_session_id) |value| try alloc.dupe(u8, value) else null,
+        .session_id = if (id.session_id) |value| try dupeText(alloc, value) else null,
+        .agent = if (id.agent) |value| try dupeText(alloc, value) else null,
+        .parent_session_id = if (id.parent_session_id) |value| try dupeText(alloc, value) else null,
     };
 }
 
@@ -239,18 +553,38 @@ pub const Item = struct {
     /// Schedule interval string (`5m`, `1d`) and effective interval in ms.
     every_text: ?[]u8 = null,
     every_ms: i64 = 0,
+    /// Wall-clock epoch ms when this monitor was originally started.
+    started_at_ms: i64 = 0,
     /// Wall-clock epoch ms of the next scheduled launch or reminder firing.
     next_run_ms: ?i64 = null,
     /// Reminder prompt text (non-null only for `.reminder`).
     prompt: ?[]u8 = null,
     /// Raw start arguments JSON for `.reminder`, used to re-check live
-    /// saved-session permission rules on each firing.
+    /// saved-session permission rules on each firing and readmission.
     start_args_json: ?[]u8 = null,
     /// Baseline of the last completed non-timeout scheduled command run.
     baseline: ?schedule_mod.RunFingerprint = null,
     first_run_done: bool = false,
     /// Reused approval, runner, sandbox, and shell epoch for scheduled runs.
     run_config: ?StoredRunConfig = null,
+    /// Workspace root where the monitor was created.
+    workspace_root: ?[]u8 = null,
+    /// Original sandbox placement and profile for command monitors.
+    placement: ?command_environment.Placement = null,
+    placement_profile: ?[]u8 = null,
+    /// Whether this monitor is paused (kept in registry/snapshot, never polled).
+    paused: bool = false,
+    /// Paused by fx on reopen (a deny rule, a changed placement, hooks), not
+    /// by the person: it is saved as running, so the next reopen checks again.
+    held: bool = false,
+    /// fx admitted this exact monitor's start: the agent's start passed its
+    /// permission check, or a reopen found fx's approval of it. Only an
+    /// approved monitor restarts on reopen or Resume (finding /284).
+    approved: bool = false,
+    pause_reason: ?[]u8 = null,
+    /// True while a scheduled run is launching or running, so no second run
+    /// overlaps it. Not saved: a run cut short runs again on schedule.
+    in_flight: bool = false,
     last_event_ms: ?i64 = null,
     last_hash: ?u64 = null,
     /// Events emitted by this monitor (each posted immediately to the worker).
@@ -258,46 +592,171 @@ pub const Item = struct {
     /// Output read since the last event, up to `max_pending_bytes`, for the
     /// next event to carry (streaming monitors only).
     pending: std.ArrayList(u8) = .empty,
-    /// Trailing incomplete line buffered across reads for `until` matching.
+    /// The matcher and ordinary events share a single unfinished line.
     partial_line: std.ArrayList(u8) = .empty,
-    /// Set when an unterminated line exceeds `max_until_line_bytes`.
+    /// The current line lost bytes at the read boundary or exceeded `max_until_line_bytes`.
     partial_overflow: bool = false,
+    /// True while a pause-initiated stop waits on the active `exec_id` to exit.
+    stopping: bool = false,
+    stop_error: ?[]u8 = null,
+    /// Wall-clock epoch ms of the latest completed check, stream output read, or reminder firing.
+    last_check_ms: ?i64 = null,
+    /// Exit code of the latest completed non-timeout scheduled command run.
+    last_exit_code: ?i64 = null,
+    /// Whether the latest completed scheduled command run timed out.
+    last_timed_out: bool = false,
+    /// Raw suffix of this stream execution only. Only the safe preview is saved.
+    preview_tail: std.ArrayList(u8) = .empty,
+    /// Bounded, terminal-safe preview of the latest command output retained in memory (R3.7, R4.6).
+    latest_output: ?[]u8 = null,
+    /// Whether `mon-N.log` has been written for this monitor in the active session.
+    has_log_file: bool = false,
+    log_failure_reported: bool = false,
+    /// Whether the one-time 10/100 remaining events warning has been emitted.
+    low_events_warned: bool = false,
+    /// Fingerprint of the latest failure/timeout notice emitted, cleared on exit 0.
+    last_notice_fingerprint: ?u64 = null,
 };
+
+const NoticePriority = enum(u8) {
+    low_events = 1,
+    failed = 2,
+    timed_out = 3,
+    unexpected_stop = 4,
+};
+
+const UnexpectedStop = union(enum) {
+    exit_code: i64,
+    signal: u32,
+    unknown,
+    event_limit,
+    policy_denied: []u8,
+
+    pub fn deinit(self: UnexpectedStop, alloc: Allocator) void {
+        switch (self) {
+            .policy_denied => |reason| mem_utils.free(alloc, reason),
+            else => {},
+        }
+    }
+};
+
+pub const NoticeKind = union(enum) {
+    low_events: u32,
+    failed: i64,
+    timed_out: usize,
+    unexpected_stop: UnexpectedStop,
+
+    pub fn priority(self: NoticeKind) NoticePriority {
+        return switch (self) {
+            .low_events => .low_events,
+            .failed => .failed,
+            .timed_out => .timed_out,
+            .unexpected_stop => .unexpected_stop,
+        };
+    }
+
+    pub fn deinit(self: NoticeKind, alloc: Allocator) void {
+        switch (self) {
+            .unexpected_stop => |stop| stop.deinit(alloc),
+            else => {},
+        }
+    }
+};
+
+/// Visible warning notice produced by a monitor transition. Owned by the
+/// registry allocator and transferred to the caller via `Registry.takeNotices`.
+pub const Notice = struct {
+    monitor_id: []u8,
+    label: []u8,
+    kind: NoticeKind,
+    fingerprint: u64,
+
+    pub fn deinit(self: Notice, alloc: Allocator) void {
+        mem_utils.free(alloc, self.monitor_id);
+        mem_utils.free(alloc, self.label);
+        self.kind.deinit(alloc);
+    }
+};
+
+/// Owned batch transferred out of `Registry.takeNotices` without cloning.
+/// Free with `deinit(registry.alloc)`.
+const NoticeBatch = struct {
+    list: std.ArrayList(Notice) = .empty,
+
+    pub fn items(self: NoticeBatch) []const Notice {
+        return self.list.items;
+    }
+
+    pub fn deinit(self: *NoticeBatch, alloc: Allocator) void {
+        for (self.list.items) |notice| notice.deinit(alloc);
+        self.list.deinit(alloc);
+        self.list = .empty;
+    }
+};
+
+/// Formats a terminal-safe visible transcript warning body for `notice`.
+/// Failed/timed-out scheduled checks explicitly state they retry on schedule so
+/// they stay distinct from stopped watches. Caller owns the returned slice.
+pub fn formatNoticeBody(alloc: Allocator, notice: Notice) Allocator.Error![]u8 {
+    var safe_label = try text_utils.encodeTerminalSafeInline(alloc, notice.label, 64);
+    defer safe_label.deinit(alloc);
+    return switch (notice.kind) {
+        .low_events => |rem| fmt_rt.allocPrint(alloc, "Monitor {s} ({s}) has {d}/{d} events remaining.", .{ notice.monitor_id, safe_label.bytes, rem, max_events }),
+        .failed => |code| fmt_rt.allocPrint(alloc, "Monitor {s} ({s}) check failed (exit {d}); retrying on schedule.", .{ notice.monitor_id, safe_label.bytes, code }),
+        .timed_out => |timeout_ms| blk: {
+            var dur_buf: [32]u8 = undefined;
+            const dur = if (timeout_ms >= 1000 and timeout_ms % 1000 == 0)
+                std.mem.print(&dur_buf, "{d}s", .{timeout_ms / 1000}) catch "60s"
+            else
+                std.mem.print(&dur_buf, "{d}ms", .{timeout_ms}) catch "60000ms";
+            break :blk fmt_rt.allocPrint(alloc, "Monitor {s} ({s}) check timed out after {s}; retrying on schedule.", .{ notice.monitor_id, safe_label.bytes, dur });
+        },
+        .unexpected_stop => |stop| switch (stop) {
+            .exit_code => |code| fmt_rt.allocPrint(alloc, "Monitor {s} ({s}) stopped unexpectedly (exit {d}).", .{ notice.monitor_id, safe_label.bytes, code }),
+            .signal => |sig| fmt_rt.allocPrint(alloc, "Monitor {s} ({s}) stopped unexpectedly (signal {d}).", .{ notice.monitor_id, safe_label.bytes, sig }),
+            .unknown => fmt_rt.allocPrint(alloc, "Monitor {s} ({s}) stopped unexpectedly.", .{ notice.monitor_id, safe_label.bytes }),
+            .event_limit => fmt_rt.allocPrint(alloc, "Monitor {s} ({s}) stopped after reaching {d} events.", .{ notice.monitor_id, safe_label.bytes, max_events }),
+            .policy_denied => |reason| blk: {
+                var safe_reason = try text_utils.encodeTerminalSafeInline(alloc, reason, 128);
+                defer safe_reason.deinit(alloc);
+                break :blk fmt_rt.allocPrint(alloc, "Monitor {s} ({s}) stopped: {s}.", .{ notice.monitor_id, safe_label.bytes, safe_reason.bytes });
+            },
+        },
+    };
+}
 
 /// A copy of what the loop needs about one monitor.
 pub const Seen = struct {
     kind: SourceKind,
     id: []u8,
     exec_id: []u8,
-    label: []u8,
     last_event_ms: ?i64,
     next_run_ms: ?i64,
     start_args_json: ?[]u8 = null,
 
     pub fn deinit(self: Seen, alloc: Allocator) void {
-        alloc.free(self.id);
-        alloc.free(self.exec_id);
-        alloc.free(self.label);
-        if (self.start_args_json) |args| alloc.free(args);
+        mem_utils.free(alloc, self.id);
+        mem_utils.free(alloc, self.exec_id);
+        if (self.start_args_json) |args| mem_utils.free(alloc, args);
     }
 };
 
 /// Owned plan returned by `Registry.beginScheduledLaunch` so the app loop can
 /// verify policy and spawn a fresh 60s `managed_execution` outside the lock.
-pub const ScheduledLaunch = struct {
+const ScheduledLaunch = struct {
     command: []u8,
-    label: []u8,
+    until: ?[]u8,
     run_config: StoredRunConfig,
 
     pub fn deinit(self: *ScheduledLaunch, alloc: Allocator) void {
-        alloc.free(self.command);
-        alloc.free(self.label);
+        mem_utils.free(alloc, self.command);
+        if (self.until) |pattern| mem_utils.free(alloc, pattern);
         self.run_config.deinit();
     }
 };
 
 /// Why a read produced no event.
-pub const SkipReason = enum { blank, repeat, queue_full, baseline_ok, unchanged };
+const SkipReason = enum { blank, repeat, queue_full, baseline_ok, unchanged };
 
 /// Why a monitor ended during `ingest`, `completeScheduledRun`, or `fireReminder`.
 pub const EndReason = enum { until, event_limit, command_ended, policy_denied };
@@ -331,26 +790,28 @@ pub const IngestResult = union(enum) {
         switch (self) {
             .gone, .buffered, .skipped => {},
             .post_event => |ev| {
-                alloc.free(ev.label);
-                alloc.free(ev.body);
+                mem_utils.free(alloc, ev.label);
+                mem_utils.free(alloc, ev.body);
             },
             .post_final => |ev| {
-                alloc.free(ev.label);
-                alloc.free(ev.body);
-                if (ev.stop_exec_id) |exec_id| alloc.free(exec_id);
+                mem_utils.free(alloc, ev.label);
+                mem_utils.free(alloc, ev.body);
+                if (ev.stop_exec_id) |exec_id| mem_utils.free(alloc, exec_id);
             },
         }
     }
 };
 
-/// A snapshot of active monitors and the monotonic counter to save to disk.
+/// All fields of one save live until the write finishes, including retries.
 pub const Change = struct {
+    storage: std.heap.ArenaAllocator.State,
     next_id: u64,
     entries: []saved.Entry,
+    /// Whether fx approved each entry, so its approval is saved beside it.
+    approved: []bool,
 
     pub fn deinit(self: Change, alloc: Allocator) void {
-        freeEntries(alloc, self.entries);
-        alloc.free(self.entries);
+        mem_utils.deinit_arena(self.storage.promote(alloc));
     }
 };
 
@@ -360,7 +821,15 @@ pub const Change = struct {
 pub const Registry = struct {
     alloc: Allocator = std.heap.c_allocator,
     mutex: std.Io.Mutex = .init,
-    items: std.ArrayList(Item) = .empty,
+    /// Serializes snapshot disk writes across worker tool stops and main-loop
+    /// saves without holding `mutex` across file I/O. Lock order: `save_mutex`
+    /// outer, `mutex` inner.
+    save_mutex: std.Io.Mutex = .init,
+    items: collections.List(Item) = .empty,
+    /// Settled pause-stop outcomes waiting for the main loop to report.
+    pause_outcomes: collections.List(PauseOutcome) = .empty,
+    /// Owner-bound deferred control actions queued on input and drained on tick.
+    pending_actions: collections.List(DeferredAction) = .empty,
     /// Monotonic counter for `mon-N` IDs within the active session.
     next_id: u64 = 1,
     last_poll_ms: i64 = 0,
@@ -368,10 +837,6 @@ pub const Registry = struct {
     /// changed (`takeChange`).
     version: u64 = 0,
     saved_version: u64 = 0,
-    /// What the agent reads after a restart that ended its monitors, until the
-    /// loop posts it. Owned.
-    restart_note: ?[]u8 = null,
-    last_note_ms: i64 = 0,
     last_save_ms: i64 = 0,
     /// How many monitors the footer last showed (`takeCountChange`).
     shown_count: usize = 0,
@@ -385,14 +850,41 @@ pub const Registry = struct {
     /// The conversation whose monitors these are, so a `/new` or `/clear`
     /// between two conversations that save no session is noticed too.
     conversation: u64 = 0,
+    /// Bounded queue of visible monitor warning notices waiting for the loop to emit.
+    pending_notices: std.ArrayList(Notice) = .empty,
+    /// Set when the opened session's monitor record uses a newer or malformed
+    /// schema we must not rewrite or delete (RULES.md R3.5).
+    read_only_record: bool = false,
+    /// Set with `read_only_record` when the record is an older one fx keeps
+    /// but never starts: the first monitor fx starts replaces it, so that
+    /// monitor survives the next reopen.
+    legacy_record: bool = false,
+    /// Set once `releaseSession` runs right before `closeV2Session` drops the
+    /// session's exclusive writer lock, preventing late writes after unlock (R3.6).
+    session_released: bool = false,
+    /// Latched after the first save failure in a streak so the user sees one
+    /// warning notice rather than one every second until saves recover.
+    save_failure_reported: bool = false,
+    /// Counts failed periodic background saves for `periodic_save_failed_version`.
+    periodic_save_failures: u8 = 0,
+    periodic_save_failed_version: u64 = 0,
 
-    pub const AddError = error{ TooManyMonitors, InvalidUntil, UntilTooLong, OutOfMemory };
+    pub const AddError = error{ TooManyMonitors, InvalidSchedule, InvalidUntil, UntilTooLong, OutOfMemory };
+    pub const RestoreError = error{ TooManyMonitors, DuplicateId, InvalidId, InvalidSchedule, InvalidUntil, UntilTooLong, EventLimitReached, MissingRunConfig, UnexpectedRunConfig, OutOfMemory };
 
     pub fn deinit(self: *Registry) void {
-        for (self.items.items) |item| freeItem(self.alloc, item);
+        for (self.items.items) |*item| freeItem(self.alloc, item);
         self.items.deinit(self.alloc);
-        if (self.restart_note) |text| self.alloc.free(text);
-        if (self.session) |id| self.alloc.free(id);
+        for (self.pause_outcomes.items) |outcome| outcome.deinit(self.alloc);
+        self.pause_outcomes.deinit(self.alloc);
+        if (self.pending_actions.items.len > 0) {
+            debug_trace.logf("monitor", "event=control_dropped count={d} reason=shutdown", .{self.pending_actions.items.len});
+            for (self.pending_actions.items) |action| action.deinit(self.alloc);
+        }
+        self.pending_actions.deinit(self.alloc);
+        for (self.pending_notices.items) |notice| notice.deinit(self.alloc);
+        self.pending_notices.deinit(self.alloc);
+        if (self.session) |id| mem_utils.free(self.alloc, id);
     }
 
     /// Raises the next minted `mon-N` number to at least `min_next`, so a
@@ -402,6 +894,17 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (min_next > self.next_id) self.next_id = min_next;
+    }
+
+    /// The worker needs a unique log name before the first byte arrives.
+    /// Do not put a watch in the picker until its initial shell check succeeds.
+    pub fn reserveStreamId(self: *Registry, buf: *[32]u8) []const u8 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const number = @max(self.next_id, 1);
+        self.next_id = number +| 1;
+        return std.mem.print(buf, "mon-{d}", .{number}) catch unreachable;
     }
 
     /// Registers a running command under a newly minted `mon-N` ID. An empty
@@ -415,51 +918,12 @@ pub const Registry = struct {
         command: []const u8,
         until_pattern: ?[]const u8,
     ) AddError![]u8 {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
-
-        const clean_until: ?[]const u8 = if (until_pattern) |pattern|
-            (if (pattern.len > 0) pattern else null)
-        else
-            null;
-        var compiled_until: ?regex.Regex = null;
-        errdefer if (compiled_until) |*re| re.deinit(self.alloc);
-        var owned_until: ?[]u8 = null;
-        errdefer if (owned_until) |pat| self.alloc.free(pat);
-        if (clean_until) |pattern| {
-            compiled_until = regex.compile(self.alloc, pattern) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidPattern => return error.InvalidUntil,
-                error.PatternTooLong => return error.UntilTooLong,
-            };
-            owned_until = try self.alloc.dupe(u8, pattern);
-        }
-
-        const minted_num = if (self.next_id == 0) 1 else self.next_id;
-        const owned_id = try fmt_rt.allocPrint(self.alloc, "mon-{d}", .{minted_num});
-        errdefer self.alloc.free(owned_id);
-        const owned_exec_id = try self.alloc.dupe(u8, exec_id);
-        errdefer self.alloc.free(owned_exec_id);
-        const owned_label = try self.alloc.dupe(u8, label);
-        errdefer self.alloc.free(owned_label);
-        const owned_command = try self.alloc.dupe(u8, command);
-        errdefer self.alloc.free(owned_command);
-        const caller_id = try alloc.dupe(u8, owned_id);
-        errdefer alloc.free(caller_id);
-
-        try self.items.append(self.alloc, .{
-            .id = owned_id,
-            .exec_id = owned_exec_id,
-            .label = owned_label,
-            .command = owned_command,
-            .until_pattern = owned_until,
-            .until_regex = compiled_until,
-        });
-        self.next_id = minted_num +| 1;
-        self.version += 1;
-        return caller_id;
+        return self.addItem(alloc, .{
+            .kind = .stream,
+            .label = label,
+            .command = command,
+            .until = until_pattern,
+        }, exec_id, 0, null, false);
     }
 
     /// Registers a scheduled command monitor whose first run (`initial_exec_id`)
@@ -478,60 +942,18 @@ pub const Registry = struct {
         until_pattern: ?[]const u8,
         run_config: RunConfigInput,
     ) AddError![]u8 {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
-
-        const clean_until: ?[]const u8 = if (until_pattern) |pattern|
-            (if (pattern.len > 0) pattern else null)
-        else
-            null;
-        var compiled_until: ?regex.Regex = null;
-        errdefer if (compiled_until) |*re| re.deinit(self.alloc);
-        var owned_until: ?[]u8 = null;
-        errdefer if (owned_until) |pat| self.alloc.free(pat);
-        if (clean_until) |pattern| {
-            compiled_until = regex.compile(self.alloc, pattern) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidPattern => return error.InvalidUntil,
-                error.PatternTooLong => return error.UntilTooLong,
-            };
-            owned_until = try self.alloc.dupe(u8, pattern);
-        }
-
-        const minted_num = if (self.next_id == 0) 1 else self.next_id;
-        const owned_id = try fmt_rt.allocPrint(self.alloc, "mon-{d}", .{minted_num});
-        errdefer self.alloc.free(owned_id);
-        const owned_exec_id = try self.alloc.dupe(u8, initial_exec_id);
-        errdefer self.alloc.free(owned_exec_id);
-        const owned_label = try self.alloc.dupe(u8, label);
-        errdefer self.alloc.free(owned_label);
-        const owned_command = try self.alloc.dupe(u8, command);
-        errdefer self.alloc.free(owned_command);
-        const owned_every = try self.alloc.dupe(u8, every_text);
-        errdefer self.alloc.free(owned_every);
-        var stored = try StoredRunConfig.cloneFrom(self.alloc, run_config);
-        errdefer stored.deinit();
-        const caller_id = try alloc.dupe(u8, owned_id);
-        errdefer alloc.free(caller_id);
-
-        try self.items.append(self.alloc, .{
+        const fp = managed_execution.admittedFingerprint(run_config.authority);
+        return self.addItem(alloc, .{
             .kind = .scheduled_command,
-            .id = owned_id,
-            .exec_id = owned_exec_id,
-            .label = owned_label,
-            .command = owned_command,
-            .until_pattern = owned_until,
-            .until_regex = compiled_until,
-            .every_text = owned_every,
-            .every_ms = every_ms,
+            .label = label,
+            .command = command,
+            .until = until_pattern,
+            .every = every_text,
             .next_run_ms = next_run_ms,
-            .run_config = stored,
-        });
-        self.next_id = minted_num +| 1;
-        self.version += 1;
-        return caller_id;
+            .workspace_root = fp.resolved_cwd,
+            .placement = toSavedPlacement(fp.placement),
+            .placement_profile = fp.placement_profile,
+        }, initial_exec_id, every_ms, run_config, initial_exec_id.len > 0);
     }
 
     /// Registers a recurring reminder (`every` + `prompt`, no command). First
@@ -547,44 +969,181 @@ pub const Registry = struct {
         next_run_ms: i64,
         start_args_json: ?[]const u8,
     ) AddError![]u8 {
+        return self.addItem(alloc, .{
+            .kind = .reminder,
+            .label = label,
+            .prompt = prompt,
+            .every = every_text,
+            .next_run_ms = next_run_ms,
+            .start_args_json = start_args_json,
+        }, "", every_ms, null, false);
+    }
+
+    /// A fresh start mints a new ID. Only a schedule
+    /// retains its authority for later checks. No restored progress carries over.
+    pub fn start(self: *Registry, alloc: Allocator, definition: saved.Entry, input: StartInput, now_ms: i64) AddError![]u8 {
+        const kind = std.meta.activeTag(input);
+        const interval_ms = if (kind == .stream) 0 else effectiveIntervalMs(
+            schedule_mod.parseEvery(definition.every orelse "") catch return error.InvalidSchedule,
+        );
+        var entry: saved.Entry = .{
+            .id = if (kind == .stream) definition.id else "",
+            .kind = kind,
+            .label = definition.label,
+            .command = definition.command,
+            .until = definition.until,
+            .every = definition.every,
+            .prompt = definition.prompt,
+            .started_at_ms = now_ms,
+            .next_run_ms = if (kind == .stream) null else now_ms +| interval_ms,
+            .workspace_root = definition.workspace_root,
+            .placement = definition.placement,
+            .placement_profile = definition.placement_profile,
+        };
+        switch (input) {
+            .stream => |exec_id| return self.addItem(alloc, entry, exec_id, 0, null, false),
+            .reminder => |args| {
+                entry.start_args_json = args;
+                return self.addItem(alloc, entry, "", interval_ms, null, false);
+            },
+            .scheduled_command => |cfg| {
+                const fp = managed_execution.admittedFingerprint(cfg.authority);
+                entry.workspace_root = entry.workspace_root orelse fp.resolved_cwd;
+                entry.placement = toSavedPlacement(fp.placement);
+                entry.placement_profile = fp.placement_profile;
+                // The caller launches the first run right after.
+                return self.addItem(alloc, entry, "", interval_ms, cfg, true);
+            },
+        }
+    }
+
+    fn addItem(self: *Registry, alloc: Allocator, definition: saved.Entry, exec_id: []const u8, every_ms: i64, config: ?RunConfigInput, in_flight: bool) AddError![]u8 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
 
         const minted_num = if (self.next_id == 0) 1 else self.next_id;
-        const owned_id = try fmt_rt.allocPrint(self.alloc, "mon-{d}", .{minted_num});
-        errdefer self.alloc.free(owned_id);
-        const owned_exec_id = try self.alloc.dupe(u8, "");
-        errdefer self.alloc.free(owned_exec_id);
-        const owned_label = try self.alloc.dupe(u8, label);
-        errdefer self.alloc.free(owned_label);
-        const owned_command = try self.alloc.dupe(u8, "");
-        errdefer self.alloc.free(owned_command);
-        const owned_every = try self.alloc.dupe(u8, every_text);
-        errdefer self.alloc.free(owned_every);
-        const owned_prompt = try self.alloc.dupe(u8, prompt);
-        errdefer self.alloc.free(owned_prompt);
-        const owned_args: ?[]u8 = if (start_args_json) |raw| try self.alloc.dupe(u8, raw) else null;
-        errdefer if (owned_args) |raw| self.alloc.free(raw);
-        const caller_id = try alloc.dupe(u8, owned_id);
-        errdefer alloc.free(caller_id);
+        var id_buf: [32]u8 = undefined;
+        const minted_id = if (definition.id.len != 0) definition.id else std.mem.print(&id_buf, "mon-{d}", .{minted_num}) catch unreachable;
+        var spec = definition;
+        spec.id = minted_id;
+        if (spec.started_at_ms <= 0) spec.started_at_ms = io_mod.milliTimestamp();
 
-        try self.items.append(self.alloc, .{
-            .kind = .reminder,
-            .id = owned_id,
-            .exec_id = owned_exec_id,
-            .label = owned_label,
-            .command = owned_command,
-            .every_text = owned_every,
-            .every_ms = every_ms,
-            .next_run_ms = next_run_ms,
-            .prompt = owned_prompt,
-            .start_args_json = owned_args,
-        });
-        self.next_id = minted_num +| 1;
+        var item = try buildItem(self.alloc, spec, exec_id, every_ms, config, false);
+        errdefer freeItem(self.alloc, &item);
+        item.in_flight = in_flight;
+        // Every start reaches here only after its permission check passed.
+        item.approved = true;
+        const caller_id = try dupeText(alloc, minted_id);
+        errdefer mem_utils.free(alloc, caller_id);
+
+        try self.items.append(self.alloc, item);
+        if (definition.id.len == 0) self.next_id = minted_num +| 1;
+        if (self.legacy_record) {
+            debug_trace.logf("monitor", "event=record_replaced reason=legacy id={s}", .{traceId(minted_id)});
+            self.legacy_record = false;
+            self.read_only_record = false;
+        }
         self.version += 1;
         return caller_id;
+    }
+
+    /// Restore the complete entry before publishing it. Streams get their
+    /// execution ID only after the whole session snapshot has been saved.
+    pub fn restoreEntry(self: *Registry, entry: saved.Entry, config: ?RunConfigInput, pause_reason: ?[]const u8) RestoreError!void {
+        const number = saved.parseMonitorNumber(entry.id) orelse return error.InvalidId;
+        const kind = entry.kind orelse return error.InvalidId;
+        if (entry.events_emitted >= max_events) return error.EventLimitReached;
+        const paused = pause_reason != null;
+        if (config != null and (paused or kind != .scheduled_command)) return error.UnexpectedRunConfig;
+        if (!paused and kind == .scheduled_command and config == null) return error.MissingRunConfig;
+        if (!paused and kind != .reminder and entry.command.len == 0) return error.InvalidSchedule;
+        if (!paused and kind == .reminder and (entry.prompt == null or entry.prompt.?.len == 0)) return error.InvalidSchedule;
+        var every_ms: i64 = 0;
+        if (kind != .stream) {
+            const parsed = schedule_mod.parseEvery(entry.every orelse "") catch blk: {
+                if (!paused) return error.InvalidSchedule;
+                break :blk 0;
+            };
+            if (!paused and (entry.next_run_ms orelse 0) <= 0) return error.InvalidSchedule;
+            if (parsed > 0) every_ms = effectiveIntervalMs(parsed);
+        }
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
+        if (self.indexOfLocked(entry.id) != null) return error.DuplicateId;
+        var spec = entry;
+        spec.paused = paused;
+        spec.pause_reason = pause_reason;
+        // An entry of an older record saved no placement: it takes the one
+        // its restart was admitted with, so the next reopen checks it.
+        if (spec.placement == null) if (config) |cfg| {
+            const fp = managed_execution.admittedFingerprint(cfg.authority);
+            spec.placement = toSavedPlacement(fp.placement);
+            spec.placement_profile = fp.placement_profile;
+        };
+        const active_stream = !paused and kind == .stream;
+        var item = try buildItem(self.alloc, spec, "", every_ms, config, true);
+        errdefer freeItem(self.alloc, &item);
+        item.held = paused and !entry.paused;
+
+        try self.items.append(self.alloc, item);
+        if (number +| 1 > self.next_id) self.next_id = number +| 1;
+        if (active_stream) self.version += 1;
+        self.menu_revision +%= 1;
+    }
+
+    /// Marks restored monitor `id` as one fx approved, once its saved
+    /// approval covers the exact entry.
+    pub fn markApproved(self: *Registry, id: []const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return;
+        // Its approval is already saved, so nothing changed on disk.
+        self.items.items[index].approved = true;
+    }
+
+    pub fn isApproved(self: *Registry, id: []const u8) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return false;
+        return self.items.items[index].approved;
+    }
+
+    /// Attaches a restarted backing `exec_id` to a restored stream monitor.
+    pub fn attachStreamExec(self: *Registry, id: []const u8, exec_id: []const u8) Allocator.Error!bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return false;
+        const item = &self.items.items[index];
+        if (item.kind != .stream or item.paused) return false;
+        const owned = try dupeText(self.alloc, exec_id);
+        mem_utils.free(self.alloc, item.exec_id);
+        item.exec_id = owned;
+        return true;
+    }
+
+    /// Marks monitor `id` paused with `reason` (keeping it in the registry and
+    /// snapshot without polling it).
+    pub fn pauseItem(self: *Registry, id: []const u8, reason: []const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return;
+        const item = &self.items.items[index];
+        item.paused = true;
+        item.held = true;
+        if (dupeText(self.alloc, reason)) |owned| {
+            if (item.pause_reason) |old| mem_utils.free(self.alloc, old);
+            item.pause_reason = owned;
+        } else |_| {}
+        self.version += 1;
+        self.menu_revision +%= 1;
     }
 
     /// Takes `id` out. Returns false when it is not a monitor.
@@ -594,11 +1153,94 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         for (self.items.items, 0..) |item, index| {
             if (!std.mem.eql(u8, item.id, id)) continue;
-            freeItem(self.alloc, self.items.orderedRemove(index));
+            const removed = self.items.orderedRemove(index);
+            freeItem(self.alloc, &removed);
             self.version += 1;
             return true;
         }
         return false;
+    }
+
+    /// Removes `id` because its backing execution disappeared unexpectedly,
+    /// and queues one unexpected-stop notice.
+    /// Returns false if already removed.
+    pub fn removeUnexpected(self: *Registry, id: []const u8) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.items.items, 0..) |item, index| {
+            if (!std.mem.eql(u8, item.id, id)) continue;
+            self.queueNoticeLocked(item.id, item.label, .{ .unexpected_stop = .unknown }, noticeFingerprint(.unexpected_stop, 0)) catch |err|
+                debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
+            const removed = self.items.orderedRemove(index);
+            freeItem(self.alloc, &removed);
+            self.version += 1;
+            return true;
+        }
+        return false;
+    }
+
+    /// Paused and stopping monitors still own their logs. Copy IDs before doing file I/O.
+    pub fn protectedLogIds(self: *Registry, session: []const u8) ?[max_monitors]u64 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.session) |known| if (!std.mem.eql(u8, known, session)) return null;
+        var ids: [max_monitors]u64 = @splat(0);
+        for (self.items.items, 0..) |item, i| ids[i] = saved.parseMonitorNumber(item.id) orelse 0;
+        return ids;
+    }
+
+    pub fn noteLogFailure(self: *Registry, id: []const u8) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return false;
+        const item = &self.items.items[index];
+        if (item.log_failure_reported) return false;
+        item.log_failure_reported = true;
+        return true;
+    }
+
+    /// Notes that `mon-N.log` now exists on disk so an open menu refreshes once.
+    pub fn noteLogWritten(self: *Registry, id: []const u8) void {
+        self.noteSessionLogWritten(null, id);
+    }
+
+    pub fn noteSessionLogWritten(self: *Registry, session: ?[]const u8, id: []const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (session) |sid| {
+            if (self.session) |known| if (!std.mem.eql(u8, sid, known)) return;
+        }
+        if (self.indexOfLocked(id)) |index| {
+            const item = &self.items.items[index];
+            item.log_failure_reported = false;
+            if (!item.has_log_file) {
+                item.has_log_file = true;
+                self.version += 1;
+                self.menu_revision +%= 1;
+            }
+        }
+    }
+
+    pub fn hasPendingNotices(self: *Registry) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.pending_notices.items.len > 0;
+    }
+
+    /// Transfers ownership of all queued warning notices without cloning or
+    /// reallocating. Free the returned batch with `batch.deinit(registry.alloc)`.
+    pub fn takeNotices(self: *Registry) NoticeBatch {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const batch: NoticeBatch = .{ .list = self.pending_notices };
+        self.pending_notices = .empty;
+        return batch;
     }
 
     /// Moves `id` out whole, preserving its execution ID, `until` regex,
@@ -623,15 +1265,15 @@ pub const Registry = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.items.append(self.alloc, kept) catch |err| {
-            debug_trace.logf("monitor", "event=restore_failed id={f} err={s}", .{ traceId(kept.id), @errorName(err) });
-            freeItem(self.alloc, kept);
+            debug_trace.logf("monitor", "event=restore_failed id={s} err={s}", .{ traceId(kept.id), @errorName(err) });
+            freeItem(self.alloc, &kept);
             return;
         };
         self.version += 1;
     }
 
     pub fn freeKept(self: *Registry, kept: Item) void {
-        freeItem(self.alloc, kept);
+        freeItem(self.alloc, &kept);
     }
 
     pub fn contains(self: *Registry, id: []const u8) bool {
@@ -651,32 +1293,94 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         for (self.items.items) |item| {
             if (std.mem.eql(u8, item.id, exec_or_mon_id) or (item.exec_id.len > 0 and std.mem.eql(u8, item.exec_id, exec_or_mon_id))) {
-                return try alloc.dupe(u8, item.id);
+                return try dupeText(alloc, item.id);
             }
         }
         return null;
     }
 
+    /// Live non-reminder watch activity on one registry: count of active
+    /// stream and scheduled-command monitors and the earliest registration
+    /// timestamp among them (0 when none or untimed).
+    pub const Activity = struct {
+        count: usize = 0,
+        earliest_started_at_ms: i64 = 0,
+        reminders: usize = 0,
+    };
+
+    fn isActive(item: Item) bool {
+        return !item.paused and !item.stopping;
+    }
+
+    fn activeCountLocked(self: *const Registry) usize {
+        var active: usize = 0;
+        for (self.items.items) |item| {
+            if (isActive(item)) active += 1;
+        }
+        return active;
+    }
+
+    /// Number of active (running) monitors.
     pub fn count(self: *Registry) usize {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.activeCountLocked();
+    }
+
+    /// Total monitors held in the registry, including paused entries.
+    pub fn totalCount(self: *Registry) usize {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         return self.items.items.len;
     }
 
-    /// Whether the number of monitors changed since the last call, so the
+    fn pausedCount(self: *Registry) usize {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var paused: usize = 0;
+        for (self.items.items) |item| {
+            if (item.paused) paused += 1;
+        }
+        return paused;
+    }
+
+    /// Counts live non-reminder watches (stream and scheduled commands) and
+    /// finds their earliest registration timestamp under the registry lock.
+    pub fn activity(self: *Registry) Activity {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var result: Activity = .{};
+        for (self.items.items) |item| {
+            if (!isActive(item)) continue;
+            if (item.kind == .reminder) {
+                result.reminders += 1;
+                continue;
+            }
+            result.count += 1;
+            if (item.started_at_ms > 0 and (result.earliest_started_at_ms == 0 or item.started_at_ms < result.earliest_started_at_ms)) {
+                result.earliest_started_at_ms = item.started_at_ms;
+            }
+        }
+        return result;
+    }
+
+    /// Whether the number of active monitors changed since the last call, so the
     /// footer that shows it is drawn again.
     pub fn takeCountChange(self: *Registry) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.items.items.len == self.shown_count) return false;
-        self.shown_count = self.items.items.len;
+        const active = self.activeCountLocked();
+        if (active == self.shown_count) return false;
+        self.shown_count = active;
         return true;
     }
 
-    /// Whether any monitor started, ended, or emitted an event since the last
-    /// call, so an open `/monitor` menu refreshes without redrawing on idle ticks.
+    /// Whether any monitor state changed since the last call.
     pub fn takeMenuChange(self: *Registry) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -687,31 +1391,291 @@ pub const Registry = struct {
         return true;
     }
 
-    /// Copies every monitor's loop facts. Caller frees each with `deinit`
+    /// Pauses monitor `id`. When an execution is active, keeps `exec_id` bound
+    /// in `.stopping` state until `finishPauseStop` confirms it exited so
+    /// Resume and Check now cannot overlap the old command.
+    pub fn pause(self: *Registry, alloc: Allocator, id: []const u8) Allocator.Error!PauseResult {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        const index = self.indexOfLocked(id) orelse return .not_found;
+        const item = &self.items.items[index];
+        if (item.stopping) return .already_stopping;
+        if (item.paused) return .already_paused;
+
+        const stop_id = if (item.exec_id.len > 0) try dupeText(alloc, item.exec_id) else null;
+
+        // Trace discarded buffered output counts without content (R3.8).
+        if (item.pending.items.len > 0 or item.partial_line.items.len > 0) {
+            debug_trace.logf(
+                "monitor",
+                "event=buffer_dropped id={s} reason=pause pending_bytes={d} partial_bytes={d}",
+                .{ traceId(item.id), item.pending.items.len, item.partial_line.items.len },
+            );
+        }
+        item.pending.clearRetainingCapacity();
+        item.partial_line.clearRetainingCapacity();
+        item.partial_overflow = false;
+        if (item.stop_error) |old| {
+            mem_utils.free(self.alloc, old);
+            item.stop_error = null;
+        }
+
+        if (stop_id) |stop_exec_id| {
+            item.stopping = true;
+            item.paused = false;
+            self.version += 1;
+            self.menu_revision +%= 1;
+            return .{ .stopping = .{
+                .kind = item.kind,
+                .stop_exec_id = stop_exec_id,
+            } };
+        }
+
+        item.paused = true;
+        item.held = false;
+        item.in_flight = false;
+        item.stopping = false;
+        self.version += 1;
+        self.menu_revision +%= 1;
+        return .paused;
+    }
+
+    /// Settles a pause-initiated stop for `(id, exec_id)`. When `err_name` is
+    /// null, clears `exec_id` and enters `.paused`; on failure, keeps
+    /// `.stopping` bound to `exec_id` with `stop_error` so no overlap occurs.
+    pub fn finishPauseStop(self: *Registry, id: []const u8, exec_id: []const u8, err_name: ?[]const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        const index = self.indexOfLocked(id) orelse return;
+        const item = &self.items.items[index];
+        if (!item.stopping or !std.mem.eql(u8, item.exec_id, exec_id)) return;
+
+        if (err_name) |err_text| {
+            if (item.stop_error) |old| mem_utils.free(self.alloc, old);
+            item.stop_error = dupeText(self.alloc, err_text) catch null;
+            self.pushPauseOutcomeLocked(id, err_text);
+            self.menu_revision +%= 1;
+            return;
+        }
+
+        mem_utils.free(self.alloc, item.exec_id);
+        item.exec_id = &.{};
+        if (item.stop_error) |old| {
+            mem_utils.free(self.alloc, old);
+            item.stop_error = null;
+        }
+        item.stopping = false;
+        item.paused = true;
+        item.held = false;
+        item.in_flight = false;
+        self.pushPauseOutcomeLocked(id, null);
+        self.version += 1;
+        self.menu_revision +%= 1;
+    }
+
+    fn pushPauseOutcomeLocked(self: *Registry, id: []const u8, err_name: ?[]const u8) void {
+        self.queuePauseOutcomeLocked(id, err_name) catch |err| {
+            debug_trace.logf("monitor", "event=pause_notice_dropped id={s} reason={s}", .{ traceId(id), @errorName(err) });
+        };
+    }
+
+    fn queuePauseOutcomeLocked(self: *Registry, id: []const u8, err_name: ?[]const u8) Allocator.Error!void {
+        const owned_id = try dupeText(self.alloc, id);
+        errdefer mem_utils.free(self.alloc, owned_id);
+        const owned_err: ?[]u8 = if (err_name) |e| try dupeText(self.alloc, e) else null;
+        errdefer if (owned_err) |e| mem_utils.free(self.alloc, e);
+        if (self.pause_outcomes.items.len >= max_monitors) {
+            self.pause_outcomes.orderedRemove(0).deinit(self.alloc);
+        }
+        try self.pause_outcomes.append(self.alloc, .{ .id = owned_id, .err_name = owned_err });
+    }
+
+    /// Returns all currently `.stopping` monitor/exec pairs for reconciliation.
+    /// Caller frees each entry with `deinit(alloc)` and the slice with `alloc`.
+    pub fn stoppingExecs(self: *Registry, alloc: Allocator) Allocator.Error![]ActiveExec {
+        return self.snapshotExecs(alloc, .stopping);
+    }
+
+    /// Transfer the queued strings without copying. The caller frees the
+    /// entries and their slice with the registry allocator.
+    pub fn drainPauseOutcomes(self: *Registry) Allocator.Error![]PauseOutcome {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.pause_outcomes.toOwnedSlice(self.alloc);
+    }
+
+    fn hasPendingActionLocked(self: *const Registry, id: []const u8) bool {
+        for (self.pending_actions.items) |existing| {
+            if (std.mem.eql(u8, existing.monitorId(), id)) return true;
+        }
+        return false;
+    }
+
+    /// Enqueues a typed deferred control action bound to this owner's registry.
+    /// Returns false if the queue is full or an action for the same monitor ID
+    /// is already queued.
+    pub fn enqueueDeferredAction(self: *Registry, action: DeferredAction) Allocator.Error!bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.enqueueLocked(action);
+    }
+
+    fn enqueueLocked(self: *Registry, action: DeferredAction) Allocator.Error!bool {
+        if (action == .confirm_stop) {
+            for (self.pending_actions.items, 0..) |pending, i| {
+                if (!std.mem.eql(u8, pending.monitorId(), action.monitorId())) continue;
+                debug_trace.logf("monitor", "event=control_dropped id={s} reason=user_stop", .{traceId(action.monitorId())});
+                self.pending_actions.orderedRemove(i).deinit(self.alloc);
+                break;
+            }
+        }
+        if (self.pending_actions.items.len >= max_monitors) return false;
+        if (self.hasPendingActionLocked(action.monitorId())) return false;
+        const owned = try action.clone(self.alloc);
+        errdefer owned.deinit(self.alloc);
+        try self.pending_actions.append(self.alloc, owned);
+        return true;
+    }
+
+    /// Moves all queued deferred actions out of this registry without cloning
+    /// or allocating. Caller frees with `drained.deinit()`.
+    pub fn drainDeferredActions(self: *Registry) DrainedActions {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const moved = self.pending_actions;
+        self.pending_actions = .empty;
+        return .{ .list = moved, .alloc = self.alloc };
+    }
+
+    /// Capture the paused definition once under the lock. The queue owns
+    /// the only copy until the owner rechecks it before launch and attach.
+    pub fn queueResume(self: *Registry, id: []const u8) Allocator.Error!QueueResumeResult {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return .not_found;
+        const item = &self.items.items[index];
+        if (item.stopping) return .stopping;
+        if (!item.paused) return .not_paused;
+        return if (try self.enqueueLocked(.{ .admission = requestForItem(item) })) .queued else .already_queued;
+    }
+
+    fn pausedForRequestLocked(self: *Registry, req: AdmissionRequest) ?*Item {
+        const index = self.indexOfLocked(req.monitor_id) orelse return null;
+        const item = &self.items.items[index];
+        if (!item.paused or item.stopping or item.exec_id.len != 0) return null;
+        return if (req.matches(requestForItem(item))) item else null;
+    }
+
+    pub fn canResume(self: *Registry, req: AdmissionRequest) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.pausedForRequestLocked(req) != null;
+    }
+
+    pub const StartInput = union(SourceKind) {
+        stream: []const u8,
+        scheduled_command: RunConfigInput,
+        reminder: []const u8,
+    };
+
+    /// Recheck the paused definition under the lock after permission and launch.
+    /// If the entry changed, the caller still owns any new stream process.
+    pub fn completeResume(self: *Registry, req: AdmissionRequest, input: StartInput, now_ms: i64) Allocator.Error!bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const item = self.pausedForRequestLocked(req) orelse return false;
+        if (item.kind != std.meta.activeTag(input)) return false;
+        switch (input) {
+            .stream => |exec_id| {
+                const owned = try dupeText(self.alloc, exec_id);
+                mem_utils.free(self.alloc, item.exec_id);
+                item.exec_id = owned;
+                item.preview_tail.clearRetainingCapacity();
+                item.pending.clearRetainingCapacity();
+                item.partial_line.clearRetainingCapacity();
+                item.partial_overflow = false;
+                if (item.stop_error) |old| mem_utils.free(self.alloc, old);
+                item.stop_error = null;
+            },
+            .scheduled_command => |config| {
+                const fresh = try StoredRunConfig.cloneFrom(self.alloc, config);
+                if (item.run_config) |*old| old.deinit();
+                item.run_config = fresh;
+            },
+            .reminder => |args| {
+                const owned = try dupeText(self.alloc, args);
+                if (item.start_args_json) |old| mem_utils.free(self.alloc, old);
+                item.start_args_json = owned;
+            },
+        }
+        if (item.pause_reason) |reason| mem_utils.free(self.alloc, reason);
+        item.pause_reason = null;
+        item.paused = false;
+        item.held = false;
+        if (item.kind != .stream) {
+            if (item.next_run_ms) |next_ms| {
+                item.next_run_ms = schedule_mod.advanceNext(now_ms, next_ms, item.every_ms);
+            } else if (item.every_ms > 0) {
+                item.next_run_ms = now_ms +| item.every_ms;
+            }
+        }
+        self.version += 1;
+        self.menu_revision +%= 1;
+        return true;
+    }
+
+    /// Prepares an immediate run for a running scheduled command without
+    /// overlapping an active, stopping, or queued-control run and without
+    /// modifying `next_run_ms`.
+    pub fn beginCheckNow(self: *Registry, alloc: Allocator, id: []const u8) Allocator.Error!CheckNowResult {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        const index = self.indexOfLocked(id) orelse return .not_found;
+        const item = &self.items.items[index];
+        if (item.kind != .scheduled_command) return .not_scheduled;
+        if (item.stopping) return .stopping;
+        if (item.paused) return .paused;
+        if (item.exec_id.len > 0 or item.in_flight or self.hasPendingActionLocked(id)) return .already_running;
+        const launch = try prepareLaunch(alloc, item) orelse return .missing_run_config;
+        self.version += 1;
+        return .{ .launch = launch };
+    }
+
+    /// Copies every running monitor's loop facts. Caller frees each with `deinit`
     /// and the slice with `alloc`.
     pub fn seen(self: *Registry, alloc: Allocator) Allocator.Error![]Seen {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        var out: std.ArrayList(Seen) = .empty;
+        var out: collections.List(Seen) = .empty;
         errdefer {
             for (out.items) |copy| copy.deinit(alloc);
             out.deinit(alloc);
         }
         for (self.items.items) |item| {
-            const id = try alloc.dupe(u8, item.id);
-            errdefer alloc.free(id);
-            const exec_id = try alloc.dupe(u8, item.exec_id);
-            errdefer alloc.free(exec_id);
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
-            const start_args: ?[]u8 = if (item.start_args_json) |raw| try alloc.dupe(u8, raw) else null;
-            errdefer if (start_args) |raw| alloc.free(raw);
+            if (!isActive(item)) continue;
+            const id = try dupeText(alloc, item.id);
+            errdefer mem_utils.free(alloc, id);
+            const exec_id = try dupeText(alloc, item.exec_id);
+            errdefer mem_utils.free(alloc, exec_id);
+            const start_args: ?[]u8 = if (item.start_args_json) |raw| try dupeText(alloc, raw) else null;
+            errdefer if (start_args) |raw| mem_utils.free(alloc, raw);
             try out.append(alloc, .{
                 .kind = item.kind,
                 .id = id,
                 .exec_id = exec_id,
-                .label = label,
                 .last_event_ms = item.last_event_ms,
                 .next_run_ms = item.next_run_ms,
                 .start_args_json = start_args,
@@ -731,20 +1695,24 @@ pub const Registry = struct {
         return false;
     }
 
+    pub fn ingest(self: *Registry, alloc: Allocator, id: []const u8, bytes: []const u8, state: managed_execution.SnapshotState, now_ms: i64, due: bool, reserved: bool) Allocator.Error!IngestResult {
+        return self.ingestRead(alloc, id, .{ .bytes = bytes }, state, now_ms, due, reserved);
+    }
+
     /// Evaluates one read of monitor `id` atomically under the registry lock:
     /// 1. `until` on whole lines (reassembling split lines and flushing at EOF);
     ///    the first matching line ends the monitor immediately, bypassing the
     ///    gap, repeat check, and 100-event tie.
-    /// 2. If still running and not due, buffers `output_delta` in `pending`.
-    /// 3. Composes `pending + output_delta`; suppresses blank and repeat runs.
+    /// 2. Keep a partial line for the next read. During the gap, queue complete lines.
+    /// 3. Compose the queued and newly completed lines; suppress blanks and repeats.
     /// 4. Ends on command exit or on the 100th event (posting as `.report` and
     ///    removing the monitor); otherwise drops on queue full without counting
     ///    against the 100-event cap, or emits one ordinary `.message` event.
-    pub fn ingest(
+    pub fn ingestRead(
         self: *Registry,
         alloc: Allocator,
         id: []const u8,
-        output_delta: []const u8,
+        read: Output,
         state: managed_execution.SnapshotState,
         now_ms: i64,
         due: bool,
@@ -756,31 +1724,87 @@ pub const Registry = struct {
 
         const index = self.indexOfLocked(id) orelse return .gone;
         const item = &self.items.items[index];
-        const running = state == .running;
+        if (!isActive(item.*)) return .gone;
+        const output_delta = read.bytes;
+        const result = try self.evaluateStreamReadLocked(alloc, item, read, state, now_ms, due, queue_slot_available);
+        // Only accepted reads advance the preview. A failed read can be retried.
+        if (output_delta.len > 0) {
+            item.last_check_ms = now_ms;
+            updateStreamPreview(self.alloc, item, output_delta, state == .running and result != .post_final) catch |err|
+                debug_trace.logf("monitor", "event=latest_output_dropped id={s} reason={s}", .{ traceId(id), @errorName(err) });
+            self.menu_revision +%= 1;
+        }
+        if (result == .post_final) {
+            const removed = self.items.orderedRemove(index);
+            freeItem(self.alloc, &removed);
+            self.version += 1;
+        }
+        return result;
+    }
 
-        // Step 1: `until` runs before the 10-second gap, repeat check, and 100-event tie.
-        if (item.until_regex) |*re| {
-            if (try self.scanUntilLocked(alloc, item, re, output_delta, !running)) |matched_line| {
-                defer alloc.free(matched_line);
-                const composed = try event_mod.compose(alloc, matched_line);
-                defer composed.deinit(alloc);
-                const body = try appendEnding(alloc, composed.text, .until);
-                errdefer alloc.free(body);
-                const label = try alloc.dupe(u8, item.label);
-                errdefer alloc.free(label);
-                const stop_exec_id: ?[]u8 = if (running) try alloc.dupe(u8, item.exec_id) else null;
-                freeItem(self.alloc, self.items.orderedRemove(index));
-                self.version += 1;
-                return .{ .post_final = .{
-                    .label = label,
-                    .body = body,
-                    .more_lines = composed.more_lines,
-                    .reason = .until,
-                    .stop_exec_id = stop_exec_id,
-                } };
+    fn evaluateStreamReadLocked(
+        self: *Registry,
+        alloc: Allocator,
+        item: *Item,
+        read: Output,
+        state: managed_execution.SnapshotState,
+        now_ms: i64,
+        due: bool,
+        queue_slot_available: bool,
+    ) Allocator.Error!IngestResult {
+        const running = state == .running;
+        if (read.captured) |result| {
+            if (result.matched) |line| return untilResult(alloc, item, line, running);
+        }
+        const output_delta = read.bytes;
+        const end = if (!running) output_delta.len else if (std.mem.findScalarLast(u8, output_delta, '\n')) |nl| nl + 1 else 0;
+        const tail = output_delta[end..];
+        if (running and end == 0) {
+            // A due batch can be delivered while the next line is incomplete.
+            const old_len = item.partial_line.items.len;
+            const overflow = item.partial_overflow;
+            errdefer {
+                item.partial_line.items.len = old_len;
+                item.partial_overflow = overflow;
             }
+            try appendPartial(item, self.alloc, tail);
+            if (!due or item.pending.items.len == 0) return .buffered;
+            return self.emitStreamLocked(alloc, item, "", state, now_ms, due, queue_slot_available);
         }
 
+        // Retain the old prefix until the read succeeds. The caller retries a
+        // failed reservation, so a failed allocation must not advance the line.
+        try item.partial_line.ensureTotalCapacity(self.alloc, @min(tail.len, max_until_line_bytes));
+        const prefix = item.partial_line.items;
+        const joined = if (prefix.len > 0) try std.mem.concat(alloc, u8, &.{ prefix, output_delta[0..end] }) else null;
+        defer if (joined) |bytes| mem_utils.free(alloc, bytes);
+        const complete = joined orelse output_delta[0..end];
+        if (item.until_regex) |*re| {
+            if (read.matchingLine(re, complete, prefix.len, item.partial_overflow)) |line| {
+                return untilResult(alloc, item, line, running);
+            }
+        }
+        const result = try self.emitStreamLocked(alloc, item, complete, state, now_ms, due, queue_slot_available);
+        item.partial_line.clearRetainingCapacity();
+        item.partial_line.appendSliceAssumeCapacity(tail[0..@min(tail.len, max_until_line_bytes)]);
+        item.partial_overflow = tail.len > max_until_line_bytes or if (read.gap) |gap|
+            running and end == gap.tail_start and !gap.tail_starts_line
+        else
+            false;
+        return result;
+    }
+
+    fn emitStreamLocked(
+        self: *Registry,
+        alloc: Allocator,
+        item: *Item,
+        output_delta: []const u8,
+        state: managed_execution.SnapshotState,
+        now_ms: i64,
+        due: bool,
+        queue_slot_available: bool,
+    ) Allocator.Error!IngestResult {
+        const running = state == .running;
         // Step 2: still running inside the 10-second gap.
         if (running and !due) {
             try appendCapped(&item.pending, self.alloc, output_delta, max_pending_bytes);
@@ -789,14 +1813,13 @@ pub const Registry = struct {
 
         // Step 3: compose pending + output_delta.
         var joined: ?[]u8 = null;
-        defer if (joined) |bytes| alloc.free(bytes);
+        defer if (joined) |bytes| mem_utils.free(alloc, bytes);
         const combined = if (item.pending.items.len > 0) blk: {
             joined = try std.mem.concat(alloc, u8, &.{ item.pending.items, output_delta });
             break :blk joined.?;
         } else output_delta;
 
         const composed = try event_mod.compose(alloc, combined);
-        errdefer composed.deinit(alloc);
 
         if (running and composed.text.len == 0) {
             composed.deinit(alloc);
@@ -815,11 +1838,12 @@ pub const Registry = struct {
         // Step 4: command exit, 100-event cap, queue full, or ordinary event.
         if (!running) {
             defer composed.deinit(alloc);
-            const body = try appendEnding(alloc, composed.text, endedOf(state));
-            errdefer alloc.free(body);
-            const label = try alloc.dupe(u8, item.label);
-            freeItem(self.alloc, self.items.orderedRemove(index));
-            self.version += 1;
+            const ended = endedOf(state);
+            const body = try appendEnding(alloc, composed.text, ended);
+            errdefer mem_utils.free(alloc, body);
+            const label = try dupeText(alloc, item.label);
+            errdefer mem_utils.free(alloc, label);
+            self.maybeQueueUnexpectedStopLocked(item, ended);
             return .{ .post_final = .{
                 .label = label,
                 .body = body,
@@ -832,12 +1856,12 @@ pub const Registry = struct {
         if (item.events_emitted + 1 >= max_events) {
             defer composed.deinit(alloc);
             const body = try appendEnding(alloc, composed.text, .event_limit);
-            errdefer alloc.free(body);
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
-            const stop_exec_id = try alloc.dupe(u8, item.exec_id);
-            freeItem(self.alloc, self.items.orderedRemove(index));
-            self.version += 1;
+            errdefer mem_utils.free(alloc, body);
+            const label = try dupeText(alloc, item.label);
+            errdefer mem_utils.free(alloc, label);
+            const stop_exec_id = try dupeText(alloc, item.exec_id);
+            errdefer mem_utils.free(alloc, stop_exec_id);
+            self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
             return .{ .post_final = .{
                 .label = label,
                 .body = body,
@@ -854,12 +1878,16 @@ pub const Registry = struct {
             return .{ .skipped = .queue_full };
         }
 
-        const label = try alloc.dupe(u8, item.label);
+        errdefer composed.deinit(alloc);
+        const label = try dupeText(alloc, item.label);
         item.events_emitted += 1;
+        self.version += 1;
         self.menu_revision +%= 1;
         item.last_event_ms = now_ms;
+        item.last_check_ms = now_ms;
         item.last_hash = hash;
         item.pending.clearRetainingCapacity();
+        self.maybeWarnLowEventsLocked(item);
         return .{ .post_event = .{
             .label = label,
             .body = composed.text,
@@ -869,10 +1897,11 @@ pub const Registry = struct {
 
     /// Checks whether a scheduled command monitor `id` is due at `now_ms`.
     /// Clamps backward clock jumps; skips launching if a prior run is still
-    /// active (`active_exec_id.len > 0`) while advancing `next_run_ms` strictly
-    /// past `now_ms` (`tests/tla/monitor/MonitorSchedule.tla`
+    /// active (`active_exec_id.len > 0` or `in_flight`) while advancing
+    /// `next_run_ms` strictly past `now_ms` (`tests/tla/monitor/MonitorSchedule.tla`
     /// NoOverlapAndNoReminderProcess, SingleCatchUpAfterSleep). When ready to
-    /// launch, returns an owned `ScheduledLaunch` and advances `next_run_ms`.
+    /// launch, marks `in_flight = true`, advances `next_run_ms`, and returns an
+    /// owned `ScheduledLaunch` for the caller to spawn.
     pub fn beginScheduledLaunch(self: *Registry, alloc: Allocator, id: []const u8, now_ms: i64) Allocator.Error!?ScheduledLaunch {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -880,7 +1909,7 @@ pub const Registry = struct {
 
         const index = self.indexOfLocked(id) orelse return null;
         const item = &self.items.items[index];
-        if (item.kind != .scheduled_command) return null;
+        if (item.kind != .scheduled_command or !isActive(item.*)) return null;
         const next_ms = item.next_run_ms orelse return null;
         const advanced = schedule_mod.advanceNext(now_ms, next_ms, item.every_ms);
         if (now_ms < next_ms) {
@@ -894,32 +1923,57 @@ pub const Registry = struct {
         // Always advance strictly past `now_ms` (coalescing sleep/wake gaps).
         item.next_run_ms = advanced;
         self.version += 1;
-        // Skip overlapping tick while the previous run is still active.
-        if (item.exec_id.len > 0) return null;
+        // Skip overlapping tick while the previous run or a pending control action is active.
+        if (item.exec_id.len > 0 or item.in_flight or self.hasPendingActionLocked(id)) return null;
+        return prepareLaunch(alloc, item);
+    }
+
+    fn prepareLaunch(alloc: Allocator, item: *Item) Allocator.Error!?ScheduledLaunch {
         const run_cfg = if (item.run_config) |*cfg| cfg else return null;
-        const cmd = try alloc.dupe(u8, item.command);
-        errdefer alloc.free(cmd);
-        const label = try alloc.dupe(u8, item.label);
-        errdefer alloc.free(label);
-        var cloned = try StoredRunConfig.cloneFrom(alloc, run_cfg.toInput());
-        errdefer cloned.deinit();
-        return .{ .command = cmd, .label = label, .run_config = cloned };
+        const cmd = try dupeText(alloc, item.command);
+        errdefer mem_utils.free(alloc, cmd);
+        const until = try dupeOptional(alloc, item.until_pattern);
+        errdefer if (until) |pattern| mem_utils.free(alloc, pattern);
+        const cloned = try StoredRunConfig.cloneFrom(alloc, run_cfg.toInput());
+        item.in_flight = true;
+        return .{ .command = cmd, .until = until, .run_config = cloned };
+    }
+
+    /// Clears `in_flight` on a scheduled command whose process spawn failed
+    /// before any child started.
+    pub fn cancelScheduledInFlight(self: *Registry, id: []const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return;
+        const item = &self.items.items[index];
+        if (item.kind != .scheduled_command or item.exec_id.len > 0) return;
+        if (item.in_flight) {
+            item.in_flight = false;
+            self.version += 1;
+        }
     }
 
     /// Records the newly started `exec_id` on scheduled command monitor `id`.
-    /// Returns false if the monitor was removed concurrently (caller should stop
-    /// `exec_id`).
+    /// Returns false if the monitor was removed, paused, or already has an
+    /// active execution (caller should stop `exec_id`).
     pub fn attachScheduledExec(self: *Registry, id: []const u8, exec_id: []const u8) Allocator.Error!bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const index = self.indexOfLocked(id) orelse return false;
         const item = &self.items.items[index];
-        if (item.kind != .scheduled_command) return false;
-        const owned = try self.alloc.dupe(u8, exec_id);
-        self.alloc.free(item.exec_id);
+        if (item.kind != .scheduled_command or !isActive(item.*) or item.exec_id.len > 0) return false;
+        const owned = try dupeText(self.alloc, exec_id);
+        mem_utils.free(self.alloc, item.exec_id);
         item.exec_id = owned;
+        self.menu_revision +%= 1;
+        item.in_flight = exec_id.len > 0;
         return true;
+    }
+
+    pub fn completeScheduledRun(self: *Registry, alloc: Allocator, id: []const u8, bytes: []const u8, exit_code: i64, timed_out: bool, now_ms: i64, reserved: bool) Allocator.Error!IngestResult {
+        return self.completeScheduledRead(alloc, id, .{ .bytes = bytes }, exit_code, timed_out, now_ms, reserved);
     }
 
     /// Evaluates one completed or timed-out run of scheduled command monitor
@@ -934,45 +1988,64 @@ pub const Registry = struct {
     /// 4. Subsequent runs wake only when output hash or exit code differs from
     ///    `baseline`; queue full leaves `baseline` unchanged.
     /// 5. The 100th delivered event removes the monitor and posts as `.report`.
-    pub fn completeScheduledRun(
+    pub fn completeScheduledRead(
         self: *Registry,
         alloc: Allocator,
         id: []const u8,
-        output: []const u8,
+        read: Output,
         exit_code: i64,
         timed_out: bool,
         now_ms: i64,
         queue_slot_available: bool,
     ) Allocator.Error!IngestResult {
+        const output = read.bytes;
+        // Compute bounded 1 KiB preview outside the lock and best-effort so OOM
+        // or multi-MiB output never delays or aborts run completion.
+        var preview: ?[]u8 = composeLatestOutputBestEffort(self.alloc, id, output);
+        defer if (preview) |bytes| mem_utils.free(self.alloc, bytes);
+
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
         const index = self.indexOfLocked(id) orelse return .gone;
         const item = &self.items.items[index];
-        if (item.kind != .scheduled_command) return .gone;
+        if (item.kind != .scheduled_command or !isActive(item.*)) return .gone;
 
-        // Clear active execution slot now that the run has settled.
+        // Clear active execution slot and mark settled now that the run finished.
         if (item.exec_id.len > 0) {
-            const empty_id = try self.alloc.dupe(u8, "");
-            self.alloc.free(item.exec_id);
-            item.exec_id = empty_id;
+            mem_utils.free(self.alloc, item.exec_id);
+            item.exec_id = &.{};
+            self.menu_revision +%= 1;
         }
+        item.in_flight = false;
+        self.version += 1;
         item.partial_line.clearRetainingCapacity();
         item.partial_overflow = false;
+        item.last_check_ms = now_ms;
+        item.last_timed_out = timed_out;
+        item.last_exit_code = if (timed_out) null else exit_code;
+        if (item.latest_output) |old| mem_utils.free(self.alloc, old);
+        item.latest_output = preview;
+        preview = null;
+        self.menu_revision +%= 1;
 
         // 1. Timeout: emits one event, NEVER becomes baseline.
         if (timed_out) {
             const composed = try event_mod.compose(alloc, output);
             defer composed.deinit(alloc);
-            const raw_body = try event_mod.timeoutBody(alloc, composed.text, runTimeoutMs());
-            errdefer alloc.free(raw_body);
+            const timeout_ms = runTimeoutMs();
+            const raw_body = try event_mod.timeoutBody(alloc, composed.text, timeout_ms);
+            errdefer mem_utils.free(alloc, raw_body);
             if (item.events_emitted + 1 >= max_events) {
-                defer alloc.free(raw_body);
+                defer mem_utils.free(alloc, raw_body);
                 const body = try appendEnding(alloc, raw_body, .event_limit);
-                errdefer alloc.free(body);
-                const label = try alloc.dupe(u8, item.label);
-                freeItem(self.alloc, self.items.orderedRemove(index));
+                errdefer mem_utils.free(alloc, body);
+                const label = try dupeText(alloc, item.label);
+                errdefer mem_utils.free(alloc, label);
+                self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
+                const removed = self.items.orderedRemove(index);
+                freeItem(self.alloc, &removed);
                 self.version += 1;
                 return .{ .post_final = .{
                     .label = label,
@@ -982,14 +2055,16 @@ pub const Registry = struct {
                     .stop_exec_id = null,
                 } };
             }
+            self.maybeQueueTimeoutNoticeLocked(item, timeout_ms);
             if (!queue_slot_available) {
-                alloc.free(raw_body);
+                mem_utils.free(alloc, raw_body);
                 return .{ .skipped = .queue_full };
             }
-            const label = try alloc.dupe(u8, item.label);
+            const label = try dupeText(alloc, item.label);
+            errdefer mem_utils.free(alloc, label);
             item.events_emitted += 1;
-            self.menu_revision +%= 1;
             item.last_event_ms = now_ms;
+            self.maybeWarnLowEventsLocked(item);
             return .{ .post_event = .{
                 .label = label,
                 .body = raw_body,
@@ -999,22 +2074,12 @@ pub const Registry = struct {
 
         // 2. `until` checked on every completed non-timeout run, including run 1.
         if (item.until_regex) |*re| {
-            if (try self.scanUntilLocked(alloc, item, re, output, true)) |matched_line| {
-                defer alloc.free(matched_line);
-                const composed = try event_mod.compose(alloc, matched_line);
-                defer composed.deinit(alloc);
-                const body = try appendEnding(alloc, composed.text, .until);
-                errdefer alloc.free(body);
-                const label = try alloc.dupe(u8, item.label);
-                freeItem(self.alloc, self.items.orderedRemove(index));
+            if (read.matchingLine(re, output, 0, false)) |line| {
+                const result = try untilResult(alloc, item, line, false);
+                const removed = self.items.orderedRemove(index);
+                freeItem(self.alloc, &removed);
                 self.version += 1;
-                return .{ .post_final = .{
-                    .label = label,
-                    .body = body,
-                    .more_lines = composed.more_lines,
-                    .reason = .until,
-                    .stop_exec_id = null,
-                } };
+                return result;
             }
         }
 
@@ -1031,16 +2096,20 @@ pub const Registry = struct {
             if (exit_code == 0) {
                 item.first_run_done = true;
                 item.baseline = fp;
+                item.last_notice_fingerprint = null;
                 return .{ .skipped = .baseline_ok };
             }
             const raw_body = try event_mod.scheduledRunBody(alloc, composed.text, exit_code);
-            errdefer alloc.free(raw_body);
+            errdefer mem_utils.free(alloc, raw_body);
             if (item.events_emitted + 1 >= max_events) {
-                defer alloc.free(raw_body);
+                defer mem_utils.free(alloc, raw_body);
                 const body = try appendEnding(alloc, raw_body, .event_limit);
-                errdefer alloc.free(body);
-                const label = try alloc.dupe(u8, item.label);
-                freeItem(self.alloc, self.items.orderedRemove(index));
+                errdefer mem_utils.free(alloc, body);
+                const label = try dupeText(alloc, item.label);
+                errdefer mem_utils.free(alloc, label);
+                self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
+                const removed = self.items.orderedRemove(index);
+                freeItem(self.alloc, &removed);
                 self.version += 1;
                 return .{ .post_final = .{
                     .label = label,
@@ -1050,16 +2119,18 @@ pub const Registry = struct {
                     .stop_exec_id = null,
                 } };
             }
+            self.maybeQueueFailureNoticeLocked(item, exit_code);
             if (!queue_slot_available) {
-                alloc.free(raw_body);
+                mem_utils.free(alloc, raw_body);
                 return .{ .skipped = .queue_full };
             }
-            const label = try alloc.dupe(u8, item.label);
+            const label = try dupeText(alloc, item.label);
+            errdefer mem_utils.free(alloc, label);
             item.first_run_done = true;
             item.baseline = fp;
             item.events_emitted += 1;
-            self.menu_revision +%= 1;
             item.last_event_ms = now_ms;
+            self.maybeWarnLowEventsLocked(item);
             return .{ .post_event = .{
                 .label = label,
                 .body = raw_body,
@@ -1068,18 +2139,25 @@ pub const Registry = struct {
         }
 
         // 4. Subsequent runs: wake only when output or exit code changed.
+        if (exit_code == 0) item.last_notice_fingerprint = null;
         if (item.baseline) |prev| {
-            if (prev.eql(fp)) return .{ .skipped = .unchanged };
+            if (prev.eql(fp)) {
+                if (exit_code != 0) self.maybeQueueFailureNoticeLocked(item, exit_code);
+                return .{ .skipped = .unchanged };
+            }
         }
 
         const raw_body = try event_mod.scheduledRunBody(alloc, composed.text, exit_code);
-        errdefer alloc.free(raw_body);
+        errdefer mem_utils.free(alloc, raw_body);
         if (item.events_emitted + 1 >= max_events) {
-            defer alloc.free(raw_body);
+            defer mem_utils.free(alloc, raw_body);
             const body = try appendEnding(alloc, raw_body, .event_limit);
-            errdefer alloc.free(body);
-            const label = try alloc.dupe(u8, item.label);
-            freeItem(self.alloc, self.items.orderedRemove(index));
+            errdefer mem_utils.free(alloc, body);
+            const label = try dupeText(alloc, item.label);
+            errdefer mem_utils.free(alloc, label);
+            self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
+            const removed = self.items.orderedRemove(index);
+            freeItem(self.alloc, &removed);
             self.version += 1;
             return .{ .post_final = .{
                 .label = label,
@@ -1089,15 +2167,17 @@ pub const Registry = struct {
                 .stop_exec_id = null,
             } };
         }
+        if (exit_code != 0) self.maybeQueueFailureNoticeLocked(item, exit_code);
         if (!queue_slot_available) {
-            alloc.free(raw_body);
+            mem_utils.free(alloc, raw_body);
             return .{ .skipped = .queue_full };
         }
-        const label = try alloc.dupe(u8, item.label);
+        const label = try dupeText(alloc, item.label);
+        errdefer mem_utils.free(alloc, label);
         item.baseline = fp;
         item.events_emitted += 1;
-        self.menu_revision +%= 1;
         item.last_event_ms = now_ms;
+        self.maybeWarnLowEventsLocked(item);
         return .{ .post_event = .{
             .label = label,
             .body = raw_body,
@@ -1121,7 +2201,7 @@ pub const Registry = struct {
 
         const index = self.indexOfLocked(id) orelse return .gone;
         const item = &self.items.items[index];
-        if (item.kind != .reminder) return .gone;
+        if (item.kind != .reminder or !isActive(item.*)) return .gone;
         const next_ms = item.next_run_ms orelse return .gone;
         const advanced = schedule_mod.advanceNext(now_ms, next_ms, item.every_ms);
         if (now_ms < next_ms) {
@@ -1140,9 +2220,12 @@ pub const Registry = struct {
 
         if (item.events_emitted + 1 >= max_events) {
             const body = try appendEnding(alloc, safe.bytes, .event_limit);
-            errdefer alloc.free(body);
-            const label = try alloc.dupe(u8, item.label);
-            freeItem(self.alloc, self.items.orderedRemove(index));
+            errdefer mem_utils.free(alloc, body);
+            const label = try dupeText(alloc, item.label);
+            errdefer mem_utils.free(alloc, label);
+            self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = .event_limit }, noticeFingerprint(.unexpected_stop, 1));
+            const removed = self.items.orderedRemove(index);
+            freeItem(self.alloc, &removed);
             self.version += 1;
             return .{ .post_final = .{
                 .label = label,
@@ -1154,12 +2237,15 @@ pub const Registry = struct {
         }
         if (!queue_slot_available) return .{ .skipped = .queue_full };
 
-        const label = try alloc.dupe(u8, item.label);
-        errdefer alloc.free(label);
-        const body = try alloc.dupe(u8, safe.bytes);
+        const label = try dupeText(alloc, item.label);
+        errdefer mem_utils.free(alloc, label);
+        const body = try dupeText(alloc, safe.bytes);
+        errdefer mem_utils.free(alloc, body);
         item.events_emitted += 1;
         self.menu_revision +%= 1;
         item.last_event_ms = now_ms;
+        item.last_check_ms = now_ms;
+        self.maybeWarnLowEventsLocked(item);
         return .{ .post_event = .{
             .label = label,
             .body = body,
@@ -1178,11 +2264,23 @@ pub const Registry = struct {
         const index = self.indexOfLocked(id) orelse return .gone;
         const item = &self.items.items[index];
         const body = try event_mod.endedText(alloc, .{ .policy_denied = reason });
-        errdefer alloc.free(body);
-        const label = try alloc.dupe(u8, item.label);
-        errdefer alloc.free(label);
-        const stop_exec_id: ?[]u8 = if (item.exec_id.len > 0) try alloc.dupe(u8, item.exec_id) else null;
-        freeItem(self.alloc, self.items.orderedRemove(index));
+        errdefer mem_utils.free(alloc, body);
+        const label = try dupeText(alloc, item.label);
+        errdefer mem_utils.free(alloc, label);
+        const stop_exec_id: ?[]u8 = if (item.exec_id.len > 0) try dupeText(alloc, item.exec_id) else null;
+        errdefer if (stop_exec_id) |exec_id| mem_utils.free(alloc, exec_id);
+        if (dupeText(self.alloc, reason)) |owned_reason| {
+            self.queueNoticeBestEffortLocked(
+                item.id,
+                item.label,
+                .{ .unexpected_stop = .{ .policy_denied = owned_reason } },
+                noticeFingerprint(.unexpected_stop, event_mod.textHash(reason)),
+            );
+        } else |err| {
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
+        }
+        const removed = self.items.orderedRemove(index);
+        freeItem(self.alloc, &removed);
         self.version += 1;
         return .{ .post_final = .{
             .label = label,
@@ -1200,56 +2298,113 @@ pub const Registry = struct {
         return null;
     }
 
-    /// Scans `output_delta` line-by-line against `re`, reassembling lines split
-    /// across reads in `item.partial_line`. Returns an owned copy of the first
-    /// matching whole line (trailing `\r` stripped), or null if none matched.
-    fn scanUntilLocked(
-        self: *Registry,
-        alloc: Allocator,
-        item: *Item,
-        re: *const regex.Regex,
-        output_delta: []const u8,
-        eof: bool,
-    ) Allocator.Error!?[]u8 {
-        var pos: usize = 0;
-        while (pos < output_delta.len) {
-            const newline = std.mem.findScalarPos(u8, output_delta, pos, '\n');
-            const chunk = output_delta[pos .. newline orelse output_delta.len];
-            if (newline == null) {
-                try appendPartial(item, self.alloc, chunk);
+    fn maybeQueueUnexpectedStopLocked(self: *Registry, item: *const Item, ended: event_mod.Ended) void {
+        const stop: UnexpectedStop = switch (ended) {
+            .exit_code => |code| if (code == 0) return else .{ .exit_code = code },
+            .signal => |sig| .{ .signal = sig },
+            .unknown => .unknown,
+            .event_limit => .event_limit,
+            .until, .policy_denied => return,
+        };
+        const detail: u64 = switch (stop) {
+            .exit_code => |code| @bitCast(code),
+            .signal => |sig| sig,
+            .unknown => 0,
+            .event_limit => 1,
+            .policy_denied => 2,
+        };
+        self.queueNoticeBestEffortLocked(item.id, item.label, .{ .unexpected_stop = stop }, noticeFingerprint(.unexpected_stop, detail));
+    }
+
+    fn maybeQueueTimeoutNoticeLocked(self: *Registry, item: *Item, timeout_ms: usize) void {
+        const fp = noticeFingerprint(.timed_out, @intCast(timeout_ms));
+        if (item.last_notice_fingerprint == fp) return;
+        if (self.queueNoticeLocked(item.id, item.label, .{ .timed_out = timeout_ms }, fp)) |_| {
+            item.last_notice_fingerprint = fp;
+        } else |err| {
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
+        }
+    }
+
+    fn maybeQueueFailureNoticeLocked(self: *Registry, item: *Item, exit_code: i64) void {
+        const fp = noticeFingerprint(.failed, @bitCast(exit_code));
+        if (item.last_notice_fingerprint == fp) return;
+        if (self.queueNoticeLocked(item.id, item.label, .{ .failed = exit_code }, fp)) |_| {
+            item.last_notice_fingerprint = fp;
+        } else |err| {
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
+        }
+    }
+
+    fn maybeWarnLowEventsLocked(self: *Registry, item: *Item) void {
+        if (item.low_events_warned) return;
+        const remaining = max_events -| item.events_emitted;
+        if (remaining == 0 or remaining > low_events_warning_remaining) return;
+        if (self.queueNoticeLocked(item.id, item.label, .{ .low_events = remaining }, noticeFingerprint(.low_events, remaining))) |_| {
+            item.low_events_warned = true;
+        } else |err| {
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(item.id), @errorName(err) });
+        }
+    }
+
+    fn queueNoticeBestEffortLocked(self: *Registry, mon_id: []const u8, label: []const u8, kind: NoticeKind, fingerprint: u64) void {
+        self.queueNoticeLocked(mon_id, label, kind, fingerprint) catch |err| {
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason={s}", .{ traceId(mon_id), @errorName(err) });
+        };
+    }
+
+    /// Takes ownership of `kind` on both success and failure (freeing it if dropped or on OOM).
+    /// Priority rules per monitor:
+    /// - `unexpected_stop` supersedes every lower-priority pending notice for the monitor.
+    /// - `timed_out` supersedes `failed` (and drops duplicate identical notices).
+    /// - `low_events` is orthogonal to retrying `timed_out`/`failed` so hitting 10/100
+    ///   remaining on a failing or timing-out run still surfaces the one-time budget
+    ///   warning, ordered after any higher-priority notice for the same monitor.
+    fn queueNoticeLocked(self: *Registry, mon_id: []const u8, label: []const u8, kind: NoticeKind, fingerprint: u64) Allocator.Error!void {
+        errdefer kind.deinit(self.alloc);
+        const new_prio = @backingInt(kind.priority());
+
+        var replace: ?usize = null;
+        var before_budget: ?usize = null;
+        var i: usize = 0;
+        while (i < self.pending_notices.items.len) {
+            const existing = self.pending_notices.items[i];
+            if (!std.mem.eql(u8, existing.monitor_id, mon_id)) {
+                i += 1;
+                continue;
+            }
+            if (kind == .unexpected_stop) {
+                if (existing.kind == .unexpected_stop and existing.fingerprint == fingerprint) return kind.deinit(self.alloc);
+                self.pending_notices.orderedRemove(i).deinit(self.alloc);
+                continue;
+            }
+            if (kind == .low_events) {
+                if (existing.kind == .unexpected_stop or existing.kind == .low_events) return kind.deinit(self.alloc);
+            } else if (existing.kind == .low_events) {
+                before_budget = i;
+            } else {
+                const priority = @backingInt(existing.kind.priority());
+                if (new_prio < priority or (new_prio == priority and existing.fingerprint == fingerprint)) return kind.deinit(self.alloc);
+                replace = i;
                 break;
             }
-            if (item.partial_line.items.len == 0 and !item.partial_overflow) {
-                const line = std.mem.trimEnd(u8, chunk, "\r");
-                if (re.matches(line)) return try alloc.dupe(u8, line);
-            } else {
-                try appendPartial(item, self.alloc, chunk);
-                const line = std.mem.trimEnd(u8, item.partial_line.items, "\r");
-                const matched = re.matches(line);
-                if (matched) {
-                    const owned = try alloc.dupe(u8, line);
-                    item.partial_line.clearRetainingCapacity();
-                    item.partial_overflow = false;
-                    return owned;
-                }
-                item.partial_line.clearRetainingCapacity();
-                item.partial_overflow = false;
-            }
-            pos = newline.? + 1;
+            i += 1;
         }
-        if (eof and item.partial_line.items.len > 0) {
-            const line = std.mem.trimEnd(u8, item.partial_line.items, "\r");
-            const matched = re.matches(line);
-            if (matched) {
-                const owned = try alloc.dupe(u8, line);
-                item.partial_line.clearRetainingCapacity();
-                item.partial_overflow = false;
-                return owned;
-            }
-            item.partial_line.clearRetainingCapacity();
-            item.partial_overflow = false;
+        if (replace == null and self.pending_notices.items.len >= max_pending_notices) {
+            debug_trace.logf("monitor", "event=notice_dropped id={s} reason=queue_full", .{traceId(mon_id)});
+            return kind.deinit(self.alloc);
         }
-        return null;
+        const owned_id = try dupeText(self.alloc, mon_id);
+        errdefer mem_utils.free(self.alloc, owned_id);
+        const owned_label = try dupeText(self.alloc, label);
+        errdefer mem_utils.free(self.alloc, owned_label);
+        const entry: Notice = .{ .monitor_id = owned_id, .label = owned_label, .kind = kind, .fingerprint = fingerprint };
+        if (replace) |index| {
+            self.pending_notices.items[index].deinit(self.alloc);
+            self.pending_notices.items[index] = entry;
+        } else {
+            try self.pending_notices.insert(self.alloc, before_budget orelse self.pending_notices.items.len, entry);
+        }
     }
 
     /// What happens to a session's log folder when that session closes.
@@ -1266,11 +2421,6 @@ pub const Registry = struct {
         }
     };
 
-    /// Pure rule for whether a closing session keeps its log folder.
-    pub fn closeLogAction(has_live: bool, has_pending_note: bool) CloseLogAction {
-        return if (has_live or has_pending_note) .keep else .remove_logs;
-    }
-
     /// Captures any unsaved monitor record change for `session_id` (bypassing
     /// `saveDue`) and decides whether to keep or remove its log folder. Returns
     /// null when the registry currently belongs to a different session.
@@ -1281,17 +2431,39 @@ pub const Registry = struct {
         if (self.session) |known| {
             if (!std.mem.eql(u8, known, session_id)) return null;
         }
-        const log_action = closeLogAction(self.items.items.len > 0, self.restart_note != null);
+        if (self.read_only_record) {
+            return .{ .change = null, .log_action = .keep };
+        }
+        const log_action: CloseLogAction = if (self.items.items.len > 0) .keep else .remove_logs;
         const change = try self.takeChangeLocked(alloc);
         return .{ .change = change, .log_action = log_action };
     }
 
-    /// Whether a restart note is loaded in memory and has not yet posted.
-    pub fn hasRestartNote(self: *Registry) bool {
+    /// Marks the current session's on-disk record read-only (e.g. a newer
+    /// schema version), preventing any overwrite or delete until session switch.
+    pub fn setReadOnlyRecord(self: *Registry, value: bool) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        return self.restart_note != null;
+        self.read_only_record = value;
+        self.legacy_record = false;
+    }
+
+    /// Keeps the opened session's older record untouched until fx starts a
+    /// monitor of its own, which then replaces it (finding /284).
+    pub fn keepLegacyRecord(self: *Registry) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.read_only_record = true;
+        self.legacy_record = true;
+    }
+
+    pub fn isReadOnlyRecord(self: *Registry) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.read_only_record;
     }
 
     /// The monitors and next ID to save when they changed since the last save,
@@ -1304,41 +2476,143 @@ pub const Registry = struct {
         return self.takeChangeLocked(alloc);
     }
 
-    fn takeChangeLocked(self: *Registry, alloc: Allocator) Allocator.Error!?Change {
-        if (self.version == self.saved_version) return null;
-        // Keep the on-disk record intact while an unposted restart note still
-        // depends on it (`tests/tla/monitor/MonitorRecords.tla` NoteNotLostBeforePost).
-        if (self.restart_note != null and self.items.items.len == 0) return null;
-        var out: std.ArrayList(saved.Entry) = .empty;
+    /// Copies active backing executions (`exec_id.len > 0`) for clean shutdown
+    /// to stop synchronously and drain final output before flushing the record.
+    pub fn snapshotActiveExecsForClose(self: *Registry, alloc: Allocator) Allocator.Error![]ActiveExec {
+        return self.snapshotExecs(alloc, .all);
+    }
+
+    noinline fn snapshotExecs(self: *Registry, alloc: Allocator, which: enum { all, stopping }) Allocator.Error![]ActiveExec {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var out: collections.List(ActiveExec) = .empty;
         errdefer {
-            freeEntries(alloc, out.items);
+            for (out.items) |entry| entry.deinit(alloc);
             out.deinit(alloc);
         }
         for (self.items.items) |item| {
-            const id = try alloc.dupe(u8, item.id);
-            errdefer alloc.free(id);
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
-            const command = try alloc.dupe(u8, item.command);
-            errdefer alloc.free(command);
-            const until: ?[]u8 = if (item.until_pattern) |pattern| try alloc.dupe(u8, pattern) else null;
-            errdefer if (until) |pattern| alloc.free(pattern);
-            const every: ?[]u8 = if (item.every_text) |value| try alloc.dupe(u8, value) else null;
-            errdefer if (every) |value| alloc.free(value);
-            const prompt: ?[]u8 = if (item.prompt) |value| try alloc.dupe(u8, value) else null;
-            errdefer if (prompt) |value| alloc.free(value);
-            try out.append(alloc, .{
-                .id = id,
-                .label = label,
-                .command = command,
-                .until = until,
-                .every = every,
-                .prompt = prompt,
-                .next_run_ms = item.next_run_ms,
-            });
+            if (item.exec_id.len == 0 or (which == .stopping and !item.stopping)) continue;
+            const id = try dupeText(alloc, item.id);
+            errdefer mem_utils.free(alloc, id);
+            const exec_id = try dupeText(alloc, item.exec_id);
+            errdefer mem_utils.free(alloc, exec_id);
+            try out.append(alloc, .{ .id = id, .kind = item.kind, .exec_id = exec_id });
         }
+        return out.toOwnedSlice(alloc);
+    }
+
+    /// Clears `exec_id` once clean shutdown stopped monitor `id`'s command.
+    /// The monitor starts again on reopen; a run cut short runs on schedule.
+    pub fn clearExecForClose(self: *Registry, id: []const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const index = self.indexOfLocked(id) orelse return;
+        const item = &self.items.items[index];
+        mem_utils.free(self.alloc, item.exec_id);
+        item.exec_id = &.{};
+        item.in_flight = false;
+        self.version += 1;
+    }
+
+    /// Marks `session_id` released right before `v2.close()` drops the session's
+    /// exclusive writer lock so no worker or late callback writes after release (R3.6).
+    pub fn releaseSession(self: *Registry, session_id: []const u8) void {
+        const io = io_mod.getIo();
+        self.save_mutex.lockUncancelable(io);
+        defer self.save_mutex.unlock(io);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.session) |known| {
+            if (!std.mem.eql(u8, known, session_id)) return;
+        }
+        self.session_released = true;
+    }
+
+    /// Synchronously persists the current registry snapshot under `save_mutex`
+    /// with up to `max_attempts` bounded tries. Guards against mismatched known
+    /// session IDs, post-release writes (R3.6), and read-only records (R3.5).
+    pub fn persistNow(
+        self: *Registry,
+        alloc: Allocator,
+        home_opt: ?[]const u8,
+        session_override: ?[]const u8,
+        max_attempts: u8,
+    ) PersistResult {
+        const io = io_mod.getIo();
+        self.save_mutex.lockUncancelable(io);
+        defer self.save_mutex.unlock(io);
+
+        var sid_buf: [64]u8 = undefined;
+        var sid_len: usize = 0;
+        var snap_version: u64 = 0;
+        var change: Change = undefined;
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.read_only_record) return .read_only;
+            if (self.session_released) return .skipped;
+            const sid: []const u8 = if (session_override) |req| blk: {
+                if (self.session) |known| {
+                    if (!std.mem.eql(u8, known, req)) return .skipped;
+                }
+                break :blk req;
+            } else (self.session orelse return .unsaved_session);
+            if (sid.len == 0 or sid.len > sid_buf.len) return .skipped;
+            if (home_opt == null) return .skipped;
+            @memcpy(sid_buf[0..sid.len], sid);
+            sid_len = sid.len;
+            snap_version = self.version;
+            change = self.snapshotEntriesLocked(alloc) catch |err| return .{ .failed = err };
+        }
+        defer change.deinit(alloc);
+        const home = home_opt.?;
+        const sid = sid_buf[0..sid_len];
+
+        const attempts = @max(max_attempts, 1);
+        var last_err: anyerror = error.Unexpected;
+        var attempt: u8 = 0;
+        while (attempt < attempts) : (attempt += 1) {
+            if (saved.save(alloc, home, sid, change.next_id, change.entries, change.approved)) |_| {
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+                if (self.version == snap_version) {
+                    self.saved_version = snap_version;
+                }
+                self.save_failure_reported = false;
+                self.periodic_save_failures = 0;
+                return .{ .saved = change.entries.len };
+            } else |err| {
+                last_err = err;
+                if (err == error.RecordTooLarge or err == error.InvalidSessionId) break;
+            }
+        }
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.saved_version = self.version -% 1;
+        return .{ .failed = last_err };
+    }
+
+    fn takeChangeLocked(self: *Registry, alloc: Allocator) Allocator.Error!?Change {
+        if (self.read_only_record) return null;
+        if (self.version == self.saved_version) return null;
+        const change = try self.snapshotEntriesLocked(alloc);
         self.saved_version = self.version;
-        return .{ .next_id = self.next_id, .entries = try out.toOwnedSlice(alloc) };
+        return change;
+    }
+
+    fn snapshotEntriesLocked(self: *Registry, alloc: Allocator) Allocator.Error!Change {
+        var storage = std.heap.ArenaAllocator.init(alloc);
+        errdefer mem_utils.deinit_arena(storage);
+        const arena = storage.allocator();
+        const entries = try arena.alloc(saved.Entry, self.items.items.len);
+        const approved = try arena.alloc(bool, self.items.items.len);
+        for (self.items.items, entries, approved) |*item, *entry, *ok| {
+            entry.* = try snapshotEntry(arena, item);
+            ok.* = item.approved;
+        }
+        return .{ .storage = storage.state, .next_id = self.next_id, .entries = entries, .approved = approved };
     }
 
     /// Whether the record is out of date, read without copying anything.
@@ -1346,29 +2620,58 @@ pub const Registry = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        if (self.read_only_record) return false;
         return self.version != self.saved_version;
     }
 
-    /// Keeps `text` for the loop to post, and frees the one it replaces.
-    pub fn setRestartNote(self: *Registry, text: []u8) void {
+    /// Whether periodic background saving still has retry budget for the
+    /// current `version` (resets automatically on any new mutation or success).
+    pub fn canRetryPeriodicSave(self: *Registry) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.restart_note) |old| self.alloc.free(old);
-        self.restart_note = text;
+        if (self.read_only_record or self.version == self.saved_version) return false;
+        if (self.periodic_save_failed_version != self.version) return true;
+        return self.periodic_save_failures < periodic_save_max_retries;
     }
 
-    /// The restart note, once, and at most one try a poll gap, so a post that
-    /// keeps failing does not spin the loop. Caller frees it with `alloc`.
-    pub fn takeRestartNote(self: *Registry, now_ms: i64) ?[]u8 {
+    /// Records a periodic background save failure under the bounded retry cap.
+    /// Returns true only on the first failure in a streak so the UI warns once.
+    pub fn notePeriodicSaveFailed(self: *Registry) bool {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const text = self.restart_note orelse return null;
-        if (!event_mod.pollDue(now_ms, self.last_note_ms, event_mod.poll_gap_ms)) return null;
-        self.last_note_ms = now_ms;
-        self.restart_note = null;
-        return text;
+        self.saved_version = self.version -% 1;
+        if (self.periodic_save_failed_version != self.version) {
+            self.periodic_save_failed_version = self.version;
+            self.periodic_save_failures = 1;
+        } else {
+            self.periodic_save_failures +|= 1;
+        }
+        if (self.save_failure_reported) return false;
+        self.save_failure_reported = true;
+        return true;
+    }
+
+    /// Records a save failure, marking the registry unsaved again. Returns
+    /// true only on the first failure in a streak so the UI notifies once.
+    pub fn noteSaveFailed(self: *Registry) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.saved_version = self.version -% 1;
+        if (self.save_failure_reported) return false;
+        self.save_failure_reported = true;
+        return true;
+    }
+
+    /// Clears the save-failure latch and retry count once a snapshot save succeeds.
+    pub fn noteSaveSucceeded(self: *Registry) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.save_failure_reported = false;
+        self.periodic_save_failures = 0;
     }
 
     /// Whether a save may be tried now: at most once a poll gap, so a record
@@ -1400,9 +2703,9 @@ pub const Registry = struct {
     pub const Followed = struct { departed: ?Departed = null, opened: bool = false };
 
     pub fn freeDeparted(self: *Registry, departed: Departed) void {
-        if (departed.session) |session| self.alloc.free(session);
-        for (departed.exec_ids) |id| self.alloc.free(id);
-        self.alloc.free(departed.exec_ids);
+        if (departed.session) |session| mem_utils.free(self.alloc, session);
+        for (departed.exec_ids) |id| mem_utils.free(self.alloc, id);
+        mem_utils.free(self.alloc, departed.exec_ids);
     }
 
     /// Records `id` as the open session. When monitors of another session
@@ -1416,25 +2719,37 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         const same_session = if (self.session) |known| (id != null and std.mem.eql(u8, known, id.?)) else id == null;
         if (same_session and self.conversation == conversation) return .{};
-        const replacement: ?[]u8 = if (same_session) null else if (id) |open| try self.alloc.dupe(u8, open) else null;
-        errdefer if (replacement) |value| self.alloc.free(value);
+        const replacement: ?[]u8 = if (same_session) null else if (id) |open| try dupeText(self.alloc, open) else null;
+        errdefer if (replacement) |value| mem_utils.free(self.alloc, value);
         const departed = try self.takeDeparted();
+        for (self.pause_outcomes.items) |outcome| outcome.deinit(self.alloc);
+        self.pause_outcomes.clearRetainingCapacity();
+        if (self.pending_actions.items.len > 0) {
+            debug_trace.logf("monitor", "event=control_dropped count={d} reason=session_changed", .{self.pending_actions.items.len});
+            for (self.pending_actions.items) |action| action.deinit(self.alloc);
+            self.pending_actions.clearRetainingCapacity();
+        }
+        self.menu_revision +%= 1;
         self.conversation = conversation;
         self.next_id = 1;
+        self.read_only_record = false;
+        self.legacy_record = false;
+        self.session_released = false;
+        self.save_failure_reported = false;
+        self.periodic_save_failures = 0;
+        self.periodic_save_failed_version = 0;
         // The departing session's record was already flushed before its writer
         // lock closed; start the newly opened session with no pending save so
         // `saveChange` never overwrites its saved record before resume loads it.
         self.saved_version = self.version;
         if (!same_session) {
-            if (self.session) |old| self.alloc.free(old);
+            if (self.session) |old| mem_utils.free(self.alloc, old);
             self.session = replacement;
         }
-        // A restart note not yet posted belongs to the conversation that closed;
-        // its on-disk record stays intact for the next time that session opens.
-        if (self.restart_note) |note| {
-            self.alloc.free(note);
-            self.restart_note = null;
-            debug_trace.logf("monitor", "event=restart_note_dropped reason=session_changed", .{});
+        if (self.pending_notices.items.len > 0) {
+            debug_trace.logf("monitor", "event=notices_dropped count={d} reason=session_changed", .{self.pending_notices.items.len});
+            for (self.pending_notices.items) |notice| notice.deinit(self.alloc);
+            self.pending_notices.clearRetainingCapacity();
         }
         return .{ .departed = departed, .opened = replacement != null };
     }
@@ -1443,21 +2758,21 @@ pub const Registry = struct {
     /// loop to stop. Null when none is listed.
     fn takeDeparted(self: *Registry) Allocator.Error!?Departed {
         if (self.items.items.len == 0) return null;
-        const old: ?[]u8 = if (self.session) |known| try self.alloc.dupe(u8, known) else null;
-        errdefer if (old) |value| self.alloc.free(value);
-        var exec_list: std.ArrayList([]u8) = .empty;
+        const old: ?[]u8 = if (self.session) |known| try dupeText(self.alloc, known) else null;
+        errdefer if (old) |value| mem_utils.free(self.alloc, value);
+        var exec_list: collections.List([]u8) = .empty;
         errdefer {
-            for (exec_list.items) |copy| self.alloc.free(copy);
+            for (exec_list.items) |copy| mem_utils.free(self.alloc, copy);
             exec_list.deinit(self.alloc);
         }
         for (self.items.items) |item| {
             if (item.exec_id.len == 0) continue;
-            const copy = try self.alloc.dupe(u8, item.exec_id);
-            errdefer self.alloc.free(copy);
+            const copy = try dupeText(self.alloc, item.exec_id);
+            errdefer mem_utils.free(self.alloc, copy);
             try exec_list.append(self.alloc, copy);
         }
         const exec_ids = try exec_list.toOwnedSlice(self.alloc);
-        for (self.items.items) |item| freeItem(self.alloc, item);
+        for (self.items.items) |*item| freeItem(self.alloc, item);
         self.items.clearRetainingCapacity();
         return .{ .session = old, .exec_ids = exec_ids };
     }
@@ -1467,14 +2782,16 @@ pub const Registry = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.items.items.len == 0) return false;
+        if (self.activeCountLocked() == 0) return false;
         if (!event_mod.pollDue(now_ms, self.last_poll_ms, pollGapMs())) return false;
         self.last_poll_ms = now_ms;
         return true;
     }
 
-    /// Snapshots all running monitors for the inline `/monitor` menu. Caller
-    /// owns the slice and each row (`row.deinit(alloc)`).
+    /// Snapshots all running, paused, and stopping monitors for the inline
+    /// `/monitor` menu and the picker without performing disk I/O (derives log
+    /// paths purely from `has_log_file`, `home`, `session_id`, and `mon-N` ID).
+    /// Caller owns the slice and each row (`row.deinit(alloc)`).
     pub fn snapshotMenuRows(
         self: *Registry,
         alloc: Allocator,
@@ -1488,46 +2805,29 @@ pub const Registry = struct {
         var built: usize = 0;
         errdefer {
             for (out[0..built]) |row| row.deinit(alloc);
-            alloc.free(out);
+            mem_utils.free(alloc, out);
         }
-        for (self.items.items) |item| {
-            const id = try alloc.dupe(u8, item.id);
-            errdefer alloc.free(id);
-            const label = try alloc.dupe(u8, item.label);
-            errdefer alloc.free(label);
-            const raw_body = if (item.kind == .reminder) (item.prompt orelse "") else item.command;
-            const body = try alloc.dupe(u8, raw_body);
-            errdefer alloc.free(body);
-            const every: ?[]u8 = if (item.every_text) |e| try alloc.dupe(u8, e) else null;
-            errdefer if (every) |e| alloc.free(e);
-            const until: ?[]u8 = if (item.until_pattern) |u| try alloc.dupe(u8, u) else null;
-            errdefer if (until) |u| alloc.free(u);
-            const log_path: ?[]u8 = blk: {
-                if (item.kind == .reminder) break :blk null;
-                const h = home orelse break :blk null;
-                const sid = session_id orelse break :blk null;
-                const path = output_log.filePath(alloc, h, sid, item.id) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => break :blk null,
-                };
-                if (std.Io.Dir.accessAbsolute(io, path, .{})) |_| {
-                    break :blk path;
-                } else |_| {
-                    alloc.free(path);
-                    break :blk null;
-                }
-            };
-            errdefer if (log_path) |p| alloc.free(p);
-            out[built] = .{
-                .id = id,
-                .label = label,
+        for (self.items.items) |*item| {
+            out[built] = try snapshotRow(alloc, home, session_id, .{
+                .id = item.id,
+                .label = item.label,
                 .kind = item.kind,
-                .body = body,
-                .every = every,
-                .until = until,
+                .live_state = liveStateOf(item.*),
+                .body = if (item.kind == .reminder) item.prompt orelse "" else item.command,
+                .every = item.every_text,
+                .until = item.until_pattern,
                 .events_emitted = item.events_emitted,
-                .log_path = log_path,
-            };
+                .started_at_ms = item.started_at_ms,
+                .last_check_ms = item.last_check_ms,
+                .last_exit_code = item.last_exit_code,
+                .last_timed_out = item.last_timed_out,
+                .next_run_ms = item.next_run_ms,
+                .latest_output = item.latest_output,
+                .has_log_file = item.has_log_file,
+                .status = if (item.stopping) .stopping else if (item.paused) .paused else .running,
+                .stop_detail = if (item.paused) item.pause_reason else item.stop_error,
+                .run_active = isActive(item.*) and item.kind == .scheduled_command and item.exec_id.len > 0,
+            });
             built += 1;
         }
         return out;
@@ -1540,7 +2840,7 @@ pub const Registry = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.items.items.len == 0) return alloc.dupe(u8, "No monitors are running.");
+        if (self.items.items.len == 0) return dupeText(alloc, "No monitors are running.");
         var out: std.Io.Writer.Allocating = .init(alloc);
         errdefer out.deinit();
         for (self.items.items) |item| {
@@ -1559,9 +2859,22 @@ pub const Registry = struct {
             if (item.until_pattern) |pattern| {
                 var safe_until = try text_utils.encodeTerminalSafeInline(alloc, pattern, 128);
                 defer safe_until.deinit(alloc);
-                fmt_rt.print(&out.writer, "\tuntil: {s} ({d}/{d} events)\n", .{ safe_until.bytes, item.events_emitted, max_events }) catch return error.OutOfMemory;
+                fmt_rt.print(&out.writer, "\tuntil: {s} ({d}/{d} events)", .{ safe_until.bytes, item.events_emitted, max_events }) catch return error.OutOfMemory;
             } else {
-                fmt_rt.print(&out.writer, "\t{d}/{d} events\n", .{ item.events_emitted, max_events }) catch return error.OutOfMemory;
+                fmt_rt.print(&out.writer, "\t{d}/{d} events", .{ item.events_emitted, max_events }) catch return error.OutOfMemory;
+            }
+            if (item.stopping) {
+                out.writer.writeAll("\t[stopping]\n") catch return error.OutOfMemory;
+            } else if (item.paused) {
+                if (item.pause_reason) |reason| {
+                    var safe_reason = try text_utils.encodeTerminalSafeInline(alloc, reason, 128);
+                    defer safe_reason.deinit(alloc);
+                    fmt_rt.print(&out.writer, "\t[paused: {s}]\n", .{safe_reason.bytes}) catch return error.OutOfMemory;
+                } else {
+                    out.writer.writeAll("\t[paused]\n") catch return error.OutOfMemory;
+                }
+            } else {
+                out.writer.writeByte('\n') catch return error.OutOfMemory;
             }
         }
         return out.toOwnedSlice();
@@ -1572,6 +2885,56 @@ fn appendCapped(list: *std.ArrayList(u8), alloc: Allocator, bytes: []const u8, l
     const room = limit -| list.items.len;
     if (room == 0) return;
     try list.appendSlice(alloc, bytes[0..@min(bytes.len, room)]);
+}
+
+pub const Output = struct {
+    bytes: []const u8,
+    gap: ?managed_execution.OutputGap = null,
+    captured: ?capture.Result = null,
+
+    pub fn fromSnapshot(snapshot: *const managed_execution.Snapshot) Output {
+        return .{ .bytes = snapshot.output_delta, .gap = snapshot.output_gap, .captured = snapshot.monitor_result };
+    }
+
+    // The marker and any clipped lines stay visible in the log, but only
+    // whole lines from the command may satisfy the stop rule.
+    fn matchingLine(self: Output, re: *const regex.Regex, complete: []const u8, prefix_len: usize, truncated: bool) ?[]const u8 {
+        if (self.captured) |result| return result.matched;
+        const gap = self.gap orelse return matchLines(re, complete, truncated);
+        const head = complete[0 .. prefix_len + gap.head_len];
+        if (std.mem.findScalarLast(u8, head, '\n')) |nl| {
+            if (matchLines(re, head[0 .. nl + 1], truncated)) |line| return line;
+        }
+        return matchLines(re, complete[prefix_len + gap.tail_start ..], !gap.tail_starts_line);
+    }
+};
+
+fn matchLines(re: *const regex.Regex, complete: []const u8, truncated: bool) ?[]const u8 {
+    var start: usize = 0;
+    while (start < complete.len) {
+        const end = std.mem.findScalarPos(u8, complete, start, '\n') orelse complete.len;
+        const line = std.mem.trimEnd(u8, complete[start..end], "\r");
+        if ((start != 0 or !truncated) and re.matches(line)) return line;
+        start = end + 1;
+    }
+    return null;
+}
+
+fn untilResult(alloc: Allocator, item: *const Item, line: []const u8, running: bool) Allocator.Error!IngestResult {
+    const composed = try event_mod.compose(alloc, line);
+    defer composed.deinit(alloc);
+    const body = try appendEnding(alloc, composed.text, .until);
+    errdefer mem_utils.free(alloc, body);
+    const label = try dupeText(alloc, item.label);
+    errdefer mem_utils.free(alloc, label);
+    const stop_exec_id = if (running) try dupeText(alloc, item.exec_id) else null;
+    return .{ .post_final = .{
+        .label = label,
+        .body = body,
+        .more_lines = composed.more_lines,
+        .reason = .until,
+        .stop_exec_id = stop_exec_id,
+    } };
 }
 
 fn appendPartial(item: *Item, alloc: Allocator, bytes: []const u8) Allocator.Error!void {
@@ -1587,8 +2950,8 @@ fn appendPartial(item: *Item, alloc: Allocator, bytes: []const u8) Allocator.Err
 
 fn appendEnding(alloc: Allocator, composed_text: []const u8, how: event_mod.Ended) Allocator.Error![]u8 {
     const ending = try event_mod.endedText(alloc, how);
-    defer alloc.free(ending);
-    if (composed_text.len == 0) return alloc.dupe(u8, ending);
+    defer mem_utils.free(alloc, ending);
+    if (composed_text.len == 0) return dupeText(alloc, ending);
     return fmt_rt.allocPrint(alloc, "{s}\n{s}", .{ composed_text, ending });
 }
 
@@ -1610,39 +2973,375 @@ fn endedFromStatus(status: command_contract.CommandStatus) event_mod.Ended {
     };
 }
 
-/// Frees the strings of entries `takeChange` copied, not the slice.
-pub fn freeEntries(alloc: Allocator, entries: []const saved.Entry) void {
-    for (entries) |entry| {
-        if (entry.id.len > 0) alloc.free(entry.id);
-        alloc.free(entry.label);
-        alloc.free(entry.command);
-        if (entry.until) |pattern| alloc.free(pattern);
-        if (entry.every) |value| alloc.free(value);
-        if (entry.prompt) |value| alloc.free(value);
+pub fn toSavedPlacement(placement: command_environment.Placement) saved.Placement {
+    return switch (placement) {
+        .local => .local,
+        .isolated => .isolated,
+        .remote => .remote,
+    };
+}
+
+pub fn fromSavedPlacement(placement: saved.Placement) command_environment.Placement {
+    return switch (placement) {
+        .local => .local,
+        .isolated => .isolated,
+        .remote => .remote,
+    };
+}
+
+fn snapshotDefinition(arena: Allocator, item: *const Item) Allocator.Error!saved.Entry {
+    return .{
+        .id = try dupeText(arena, item.id),
+        .label = try dupeText(arena, item.label),
+        .kind = item.kind,
+        .command = try dupeText(arena, item.command),
+        .until = try dupeOptional(arena, item.until_pattern),
+        .workspace_root = try dupeOptional(arena, item.workspace_root),
+        .placement = if (item.placement) |p| toSavedPlacement(p) else null,
+        .placement_profile = try dupeOptional(arena, item.placement_profile),
+        .events_emitted = item.events_emitted,
+    };
+}
+
+fn snapshotEntry(arena: Allocator, item: *const Item) Allocator.Error!saved.Entry {
+    var entry = try snapshotDefinition(arena, item);
+    entry.every = try dupeOptional(arena, item.every_text);
+    entry.prompt = try dupeOptional(arena, item.prompt);
+    entry.started_at_ms = item.started_at_ms;
+    entry.next_run_ms = item.next_run_ms;
+    entry.first_run_done = item.first_run_done;
+    entry.baseline = if (item.baseline) |b| .{ .output_hash = b.output_hash, .exit_code = b.exit_code } else null;
+    entry.last_hash = item.last_hash;
+    entry.start_args_json = try dupeOptional(arena, item.start_args_json);
+    entry.paused = (item.paused and !item.held) or item.stopping;
+    entry.pause_reason = if (item.held) null else try dupeOptional(arena, item.pause_reason);
+    entry.details = .{
+        .last_check_ms = item.last_check_ms,
+        .last_event_ms = item.last_event_ms,
+        .last_exit_code = item.last_exit_code,
+        .last_timed_out = item.last_timed_out,
+        .latest_output = try dupeOptional(arena, item.latest_output),
+        .has_log_file = item.has_log_file,
+        .low_events_warned = item.low_events_warned,
+        .last_notice_fingerprint = item.last_notice_fingerprint,
+    };
+    return entry;
+}
+
+fn snapshotRow(alloc: Allocator, home: ?[]const u8, session_id: ?[]const u8, source: menu.Row) Allocator.Error!menu.Row {
+    var row = try cloneRecord(alloc, source);
+    errdefer row.deinit(alloc);
+    row.log_path = try derivedLogPath(alloc, row.kind, row.has_log_file, row.id, home, session_id);
+    row.has_log_file = row.log_path != null;
+    return row;
+}
+
+fn derivedLogPath(
+    alloc: Allocator,
+    kind: SourceKind,
+    has_log_file: bool,
+    id: []const u8,
+    home: ?[]const u8,
+    session_id: ?[]const u8,
+) Allocator.Error!?[]u8 {
+    if (kind == .reminder or !has_log_file) return null;
+    if (saved.parseMonitorNumber(id) == null) return null;
+    const h = home orelse return null;
+    const sid = session_id orelse return null;
+    return output_log.filePath(alloc, h, sid, id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+}
+
+fn requestForItem(item: *const Item) AdmissionRequest {
+    return .{
+        .monitor_id = item.id,
+        .kind = item.kind,
+        .label = item.label,
+        .body = if (item.kind == .reminder) item.prompt orelse "" else item.command,
+        .start_args_json = item.start_args_json,
+        .current_every = item.every_text,
+        .until_pattern = item.until_pattern,
+        .placement = if (item.placement) |placement| toSavedPlacement(placement) else null,
+        .placement_profile = item.placement_profile,
+    };
+}
+
+fn optionalSliceEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+fn liveStateOf(item: Item) menu.LiveState {
+    return switch (item.kind) {
+        .stream => .watching,
+        .scheduled_command => if (item.exec_id.len > 0) .checking else .waiting,
+        .reminder => .reminder,
+    };
+}
+
+fn noticeFingerprint(prio: NoticePriority, detail: u64) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    const tag_byte: [1]u8 = .{@backingInt(prio)};
+    hasher.update(&tag_byte);
+    hasher.update(std.mem.asBytes(&detail));
+    return hasher.final();
+}
+
+fn updateStreamPreview(alloc: Allocator, item: *Item, delta: []const u8, running: bool) Allocator.Error!void {
+    const tail = &item.preview_tail;
+    try tail.ensureTotalCapacityPrecise(alloc, latest_output_scan_bytes);
+    const fresh = delta[delta.len -| latest_output_scan_bytes..];
+    const keep = @min(tail.items.len, latest_output_scan_bytes - fresh.len);
+    if (keep < tail.items.len) {
+        @memmove(tail.items[0..keep], tail.items[tail.items.len - keep ..]);
+        tail.items.len = keep;
+    }
+    tail.appendSliceAssumeCapacity(fresh);
+
+    // Keep incomplete code points in the raw tail for the next read.
+    const raw = tail.items;
+    const start = if (raw.len == latest_output_scan_bytes) utf8StartAtOrAfter(raw, 0) else 0;
+    const end = if (running) raw.len - text_utils.incompleteUtf8Tail(raw) else raw.len;
+    const preview = try composeLatestOutput(alloc, raw[start..end]);
+    if (item.latest_output) |old| mem_utils.free(alloc, old);
+    item.latest_output = preview;
+}
+
+fn composeLatestOutputBestEffort(alloc: Allocator, mon_id: []const u8, output: []const u8) ?[]u8 {
+    return composeLatestOutput(alloc, output) catch |err| {
+        debug_trace.logf("monitor", "event=latest_output_dropped id={s} reason={s}", .{ traceId(mon_id), @errorName(err) });
+        return null;
+    };
+}
+
+fn utf8StartAtOrAfter(bytes: []const u8, start: usize) usize {
+    var i = @min(start, bytes.len);
+    while (i < bytes.len and (bytes[i] & 0xC0) == 0x80) i += 1;
+    return i;
+}
+
+/// Returns the start offset of the last `<= max_bytes` of `encoded` on a UTF-8
+/// codepoint boundary without splitting a `\xHH` escape sequence.
+fn safeEncodedTailStart(encoded: []const u8, max_bytes: usize) usize {
+    if (encoded.len <= max_bytes) return 0;
+    var start = utf8StartAtOrAfter(encoded, encoded.len - max_bytes);
+    // Avoid starting inside a 4-byte `\xHH` escape emitted by `encodeTerminalSafe`.
+    if (start >= 1 and start + 3 <= encoded.len and encoded[start - 1] == '\\' and encoded[start] == 'x') {
+        start += 3;
+    } else if (start >= 2 and start + 2 <= encoded.len and encoded[start - 2] == '\\' and encoded[start - 1] == 'x') {
+        start += 2;
+    } else if (start >= 3 and start + 1 <= encoded.len and encoded[start - 3] == '\\' and encoded[start - 2] == 'x') {
+        start += 1;
+    }
+    return utf8StartAtOrAfter(encoded, start);
+}
+
+/// Retains a bounded, terminal-safe preview of the newest trailing lines/bytes
+/// of `output` in memory (at most `max_latest_output_lines` lines and
+/// `max_latest_output_bytes` bytes; R3.7, R4.6). Only inspects the trailing
+/// `latest_output_scan_bytes` window so multi-MiB output never triggers a full
+/// scan. Preserves the newest bytes/lines on UTF-8 boundaries when an earlier
+/// line is oversized. Returns null when blank.
+fn composeLatestOutput(alloc: Allocator, output: []const u8) Allocator.Error!?[]u8 {
+    if (output.len == 0) return null;
+    const scan_start = if (output.len > latest_output_scan_bytes)
+        utf8StartAtOrAfter(output, output.len - latest_output_scan_bytes)
+    else
+        0;
+    const tail = std.mem.trimEnd(u8, output[scan_start..], "\r\n");
+    if (std.mem.trim(u8, tail, " \t\r\n").len == 0) return null;
+
+    // Fill backwards so the newest complete bytes win. Only the result escapes.
+    var buf: [max_latest_output_bytes]u8 = undefined;
+    var pos = buf.len;
+    var lines = std.mem.splitBackwardsScalar(u8, tail, '\n');
+    for (0..max_latest_output_lines) |_| {
+        const sep: usize = @intFromBool(pos != buf.len);
+        if (pos <= sep) break;
+        const raw = std.mem.trimEnd(u8, lines.next() orelse break, "\r");
+        var safe = try text_utils.encodeTerminalSafe(alloc, raw, latest_output_scan_bytes * 4);
+        defer safe.deinit(alloc);
+        const start = safeEncodedTailStart(safe.bytes, pos - sep);
+        const part = safe.bytes[start..];
+        if (part.len == 0 and sep != 0) break;
+        if (sep != 0) {
+            pos -= 1;
+            buf[pos] = '\n';
+        }
+        pos -= part.len;
+        @memcpy(buf[pos..][0..part.len], part);
+        if (start > 0) break;
+    }
+    if (std.mem.trim(u8, buf[pos..], " \t\r\n").len == 0) return null;
+    return try dupeText(alloc, buf[pos..]);
+}
+
+// These flat records own every string. Share one copy loop and one failure
+// path instead of emitting a cleanup ladder for each field of each record.
+fn cloneRecord(alloc: Allocator, value: anytype) Allocator.Error!@TypeOf(value) {
+    const fields = @typeInfo(@TypeOf(value)).@"struct";
+    var texts: [fields.field_names.len]?[]const u8 = undefined;
+    comptime var count = 0;
+    inline for (fields.field_names, fields.field_types) |name, T| {
+        if (T == []const u8 or T == ?[]const u8) {
+            texts[count] = @field(value, name);
+            count += 1;
+        }
+    }
+    try duplicateStrings(alloc, texts[0..count]);
+    var result = value;
+    comptime var i = 0;
+    inline for (fields.field_names, fields.field_types) |name, T| {
+        if (T == []const u8 or T == ?[]const u8) {
+            @field(result, name) = if (T == []const u8) texts[i].? else texts[i];
+            i += 1;
+        }
+    }
+    return result;
+}
+
+noinline fn duplicateStrings(alloc: Allocator, texts: []?[]const u8) Allocator.Error!void {
+    for (texts, 0..) |*text, i| {
+        const src = text.* orelse continue;
+        errdefer for (texts[0..i]) |owned| if (owned) |bytes| mem_utils.free(alloc, bytes);
+        text.* = try dupeText(alloc, src);
     }
 }
 
-fn freeItem(alloc: Allocator, item: Item) void {
-    alloc.free(item.id);
-    alloc.free(item.exec_id);
-    alloc.free(item.label);
-    alloc.free(item.command);
-    if (item.until_pattern) |pattern| alloc.free(pattern);
+pub fn freeRecordText(alloc: Allocator, value: anytype) void {
+    comptime std.debug.assert(@TypeOf(value) == menu.Row or @TypeOf(value) == AdmissionRequest);
+    const fields = @typeInfo(@TypeOf(value)).@"struct";
+    inline for (fields.field_names, fields.field_types) |name, T| {
+        if (T == []const u8 or T == ?[]const u8) {
+            const text: ?[]const u8 = @field(value, name);
+            if (text) |bytes| mem_utils.free(alloc, bytes);
+        }
+    }
+}
+
+noinline fn dupeText(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
+    return alloc.dupe(u8, text);
+}
+
+noinline fn dupeOptional(alloc: Allocator, text: ?[]const u8) Allocator.Error!?[]u8 {
+    return try dupeText(alloc, text orelse return null);
+}
+
+noinline fn dupeNonEmpty(alloc: Allocator, text: ?[]const u8) Allocator.Error!?[]u8 {
+    const value = text orelse return null;
+    if (value.len == 0) return null;
+    return try dupeText(alloc, value);
+}
+
+const BuildError = error{ InvalidUntil, UntilTooLong, OutOfMemory };
+
+/// `spec` is a validated definition. Never copy live authority from disk.
+fn buildItem(alloc: Allocator, spec: saved.Entry, exec_id: []const u8, every_ms: i64, config: ?RunConfigInput, restoring: bool) BuildError!Item {
+    const kind = spec.kind.?;
+    var item: Item = .{
+        .kind = kind,
+        .id = &.{},
+        .exec_id = &.{},
+        .label = &.{},
+        .command = &.{},
+        .every_ms = every_ms,
+        .started_at_ms = spec.started_at_ms,
+        .next_run_ms = spec.next_run_ms,
+        .baseline = if (spec.baseline) |v| .{ .output_hash = v.output_hash, .exit_code = v.exit_code } else null,
+        .first_run_done = spec.first_run_done,
+        .placement = if (spec.placement) |v| fromSavedPlacement(v) else null,
+        .paused = spec.paused,
+        .last_hash = spec.last_hash,
+        .events_emitted = spec.events_emitted,
+        .has_log_file = spec.details.has_log_file,
+        .last_event_ms = spec.details.last_event_ms,
+        .last_check_ms = spec.details.last_check_ms,
+        .last_exit_code = spec.details.last_exit_code,
+        .last_timed_out = spec.details.last_timed_out,
+        .low_events_warned = spec.details.low_events_warned,
+        .last_notice_fingerprint = spec.details.last_notice_fingerprint,
+    };
+    errdefer freeItem(alloc, &item);
+    try initItemFields(alloc, &item, &spec, exec_id, config, restoring);
+    return item;
+}
+
+// Keep one cleanup site for the partially initialized item, not one large
+// value copy at every allocation failure.
+noinline fn initItemFields(alloc: Allocator, item: *Item, spec: *const saved.Entry, exec_id: []const u8, config: ?RunConfigInput, restoring: bool) BuildError!void {
+    if (spec.until) |pattern| {
+        if (pattern.len > 0) {
+            item.until_regex = regex.compile(alloc, pattern) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidPattern => return error.InvalidUntil,
+                error.PatternTooLong => return error.UntilTooLong,
+            };
+            item.until_pattern = try dupeText(alloc, pattern);
+        }
+    }
+    item.id = try dupeText(alloc, spec.id);
+    item.exec_id = try dupeText(alloc, exec_id);
+    if (restoring) {
+        const raw_label = if (spec.label.len > 0)
+            spec.label
+        else if (spec.command.len > 0)
+            spec.command
+        else
+            (spec.prompt orelse spec.id);
+        var safe_label = try text_utils.encodeTerminalSafeInline(alloc, raw_label, 48);
+        defer safe_label.deinit(alloc);
+        item.label = try dupeText(alloc, safe_label.bytes);
+    } else {
+        item.label = try dupeText(alloc, spec.label);
+    }
+    item.command = try dupeText(alloc, spec.command);
+    item.every_text = try dupeNonEmpty(alloc, spec.every);
+    item.prompt = try dupeNonEmpty(alloc, spec.prompt);
+    item.start_args_json = try dupeNonEmpty(alloc, spec.start_args_json);
+    item.workspace_root = try dupeNonEmpty(alloc, spec.workspace_root);
+    item.placement_profile = try dupeNonEmpty(alloc, spec.placement_profile);
+    if (spec.pause_reason) |reason| {
+        var safe_reason = try text_utils.encodeTerminalSafeInline(alloc, reason, 256);
+        defer safe_reason.deinit(alloc);
+        item.pause_reason = try dupeNonEmpty(alloc, safe_reason.bytes);
+    }
+    if (config) |cfg| {
+        item.run_config = try StoredRunConfig.cloneFrom(alloc, cfg);
+    }
+    item.latest_output = try dupeOptional(alloc, spec.details.latest_output);
+}
+
+fn freeItem(alloc: Allocator, item: *const Item) void {
+    mem_utils.free(alloc, item.id);
+    mem_utils.free(alloc, item.exec_id);
+    mem_utils.free(alloc, item.label);
+    mem_utils.free(alloc, item.command);
+    if (item.until_pattern) |pattern| mem_utils.free(alloc, pattern);
     if (item.until_regex) |re_val| {
         var re = re_val;
         re.deinit(alloc);
     }
-    if (item.every_text) |value| alloc.free(value);
-    if (item.prompt) |value| alloc.free(value);
-    if (item.start_args_json) |value| alloc.free(value);
+    if (item.every_text) |value| mem_utils.free(alloc, value);
+    if (item.prompt) |value| mem_utils.free(alloc, value);
+    if (item.start_args_json) |value| mem_utils.free(alloc, value);
+    if (item.latest_output) |value| mem_utils.free(alloc, value);
+    if (item.workspace_root) |value| mem_utils.free(alloc, value);
+    if (item.placement_profile) |value| mem_utils.free(alloc, value);
+    if (item.pause_reason) |value| mem_utils.free(alloc, value);
     if (item.run_config) |cfg_val| {
         var cfg = cfg_val;
         cfg.deinit();
     }
     var pending = item.pending;
     pending.deinit(alloc);
+    var tail = item.preview_tail;
+    tail.deinit(alloc);
     var partial = item.partial_line;
     partial.deinit(alloc);
+    if (item.stop_error) |err_text| mem_utils.free(alloc, err_text);
 }
 
 test "the footer is drawn again only when the number of monitors changes" {
@@ -1679,14 +3378,14 @@ test "a monitor's trace id holds no text of its label, command, or prompt" {
 
     var line: std.Io.Writer.Allocating = .init(alloc);
     defer line.deinit();
-    try line.writer.print("event=start id={f} event=start id={f} exec_id={f}", .{ traceId(reminder), traceId(stream), traceId("shell-4") });
+    try line.writer.print("event=start id={s} event=start id={s} exec_id={s}", .{ traceId(reminder), traceId(stream), traceId("shell-4") });
     try std.testing.expectEqualStrings("event=start id=mon-1 event=start id=mon-2 exec_id=shell-4", line.written());
 
     // An id an older fx made from a label, as a saved session may still hold
     // one, or any other text an id field can carry, shows only as mon-?.
     for ([_][]const u8{ "1-415-867-5309-call-back", "secret-token-sk-live", "fx-main-ci", "mon-", "mon-1x", "shell-", "mon-123456789012345678901", "", "mon-1\x1b[31m" }) |id| {
         line.clearRetainingCapacity();
-        try line.writer.print("{f}", .{traceId(id)});
+        try line.writer.print("{s}", .{traceId(id)});
         try std.testing.expectEqualStrings(masked_trace_id, line.written());
     }
 
@@ -1768,6 +3467,205 @@ test "removeKeeping and restore preserve exec_id, until, pending, and event coun
     try std.testing.expectEqualStrings("mon-1\tci\tgh pr checks 9 --watch\tuntil: merged (1/100 events)\n", list);
 }
 
+test "monitor preview: every split of a stream has the same terminal-safe preview" {
+    const alloc = std.testing.allocator;
+    const output = "old\n1\n2\n3\n4\ncafé\x1b[31m\r\nNOT DONE\n";
+    const expected = (try composeLatestOutput(alloc, output)).?;
+    defer alloc.free(expected);
+    try std.testing.expect(std.mem.endsWith(u8, expected, "\nNOT DONE"));
+    try std.testing.expect(std.mem.findScalar(u8, expected, 0x1b) == null);
+    for (0..output.len + 1) |split| {
+        var registry: Registry = .{ .alloc = alloc };
+        defer registry.deinit();
+        const id = try registry.add(alloc, "shell-1", "log", "tail -f status.txt", null);
+        defer alloc.free(id);
+        const first = try registry.ingest(alloc, id, output[0..split], .running, 1000, true, true);
+        defer first.deinit(alloc);
+        const second = try registry.ingest(alloc, id, output[split..], .running, 1100, false, true);
+        defer second.deinit(alloc);
+        const snapshot = (try registry.takeChange(alloc)).?;
+        defer snapshot.deinit(alloc);
+        try std.testing.expectEqualStrings(expected, snapshot.entries[0].details.latest_output.?);
+    }
+}
+
+test "monitor delivery never turns NOT DONE into a standalone DONE" {
+    const alloc = std.testing.allocator;
+    for ([_]?[]const u8{ null, "^DONE$" }) |until| {
+        var registry: Registry = .{ .alloc = alloc };
+        defer registry.deinit();
+        const id = try registry.add(alloc, "shell-1", "build", "tail -f status", until);
+        defer alloc.free(id);
+        const prefix = try registry.ingest(alloc, id, "NOT ", .running, 1000, true, true);
+        defer prefix.deinit(alloc);
+        try std.testing.expectEqual(IngestResult.buffered, prefix);
+        try std.testing.expectEqual(0, registry.items.items[0].events_emitted);
+        try std.testing.expectEqualStrings("NOT ", registry.items.items[0].latest_output.?);
+        const joined = try registry.ingest(alloc, id, "DONE\r\ncaf\xc3", .running, 12000, true, true);
+        defer joined.deinit(alloc);
+        try std.testing.expectEqualStrings("NOT DONE", joined.post_event.body);
+        const gap = try registry.ingest(alloc, id, "\xa9\nnext", .running, 13000, false, false);
+        defer gap.deinit(alloc);
+        try std.testing.expectEqual(IngestResult.buffered, gap);
+        const due = try registry.ingest(alloc, id, "", .running, 23000, true, true);
+        defer due.deinit(alloc);
+        try std.testing.expectEqualStrings("café", due.post_event.body);
+        try std.testing.expect(!registry.hasPending(id));
+        const eof = try registry.ingest(alloc, id, " step", .{ .completed = .{ .exit_code = 0 } }, 24000, false, false);
+        defer eof.deinit(alloc);
+        try std.testing.expectEqual(EndReason.command_ended, eof.post_final.reason);
+        try std.testing.expect(std.mem.startsWith(u8, eof.post_final.body, "next step\n"));
+    }
+}
+
+test "monitor delivery preserves the partial line across a failed read and stops only on an intact match" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const id = try registry.add(alloc, "shell-1", "build", "tail -f status", "^DONE$");
+    defer alloc.free(id);
+    try std.testing.expectEqual(IngestResult.buffered, try registry.ingest(alloc, id, "NOT ", .running, 1, true, true));
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, registry.ingest(failing.allocator(), id, "DONE\n", .running, 2, true, true));
+    const replay = try registry.ingest(alloc, id, "DONE\n", .running, 3, true, true);
+    defer replay.deinit(alloc);
+    try std.testing.expectEqualStrings("NOT DONE", replay.post_event.body);
+    const long = try alloc.alloc(u8, max_until_line_bytes + 1);
+    defer alloc.free(long);
+    @memset(long, 'x');
+    try std.testing.expectEqual(IngestResult.buffered, try registry.ingest(alloc, id, long, .running, 4, false, false));
+    try std.testing.expectEqual(max_until_line_bytes, registry.items.items[0].partial_line.items.len);
+    const last = try registry.ingest(alloc, id, "DONE\nDONE\n", .running, 5, false, false);
+    defer last.deinit(alloc);
+    try std.testing.expectEqual(EndReason.until, last.post_final.reason);
+    try std.testing.expectEqualStrings("DONE\nmonitor ended: until matched", last.post_final.body);
+}
+
+test "monitor delivery ignores clipped lines and synthetic markers but matches intact command output" {
+    const alloc = std.testing.allocator;
+    const marker = "[... 123 bytes truncated ...]\n";
+    const start = "DONE\n" ++ marker;
+    const clipped: Output = .{
+        .bytes = start ++ "DO",
+        .gap = .{ .head_len = 4, .tail_start = start.len, .tail_starts_line = false },
+    };
+    for ([_][]const u8{ "^DONE$", "bytes truncated" }) |pattern| {
+        var registry: Registry = .{ .alloc = alloc };
+        defer registry.deinit();
+        const id = try registry.add(alloc, "shell-1", "build", "tail status", pattern);
+        defer alloc.free(id);
+        const cut = try registry.ingestRead(alloc, id, clipped, .running, 1, false, true);
+        defer cut.deinit(alloc);
+        try std.testing.expect(cut == .buffered);
+        const more = try registry.ingest(alloc, id, "NE\n", .running, 2, false, true);
+        defer more.deinit(alloc);
+        try std.testing.expect(more == .buffered);
+        const real = try registry.ingest(alloc, id, "DONE\n" ++ marker, .running, 3, false, false);
+        defer real.deinit(alloc);
+        try std.testing.expect(real == .post_final);
+        try std.testing.expectEqual(EndReason.until, real.post_final.reason);
+    }
+}
+
+test "monitor delivery matches the first real line on either side of a gap" {
+    const alloc = std.testing.allocator;
+    const head = "NE first\npart";
+    const start = head ++ "\n[... 11 bytes truncated ...]\n";
+    const read: Output = .{
+        .bytes = start ++ "DONE clipped\nDONE second\n",
+        .gap = .{ .head_len = head.len, .tail_start = start.len, .tail_starts_line = false },
+    };
+    for ([_][]const u8{ "DO", "NOT DO" }) |prefix| {
+        var registry: Registry = .{ .alloc = alloc };
+        defer registry.deinit();
+        const id = try registry.add(alloc, "shell-1", "build", "tail status", "^DONE ");
+        defer alloc.free(id);
+        const first = try registry.ingest(alloc, id, prefix, .running, 1, false, true);
+        defer first.deinit(alloc);
+        const result = try registry.ingestRead(alloc, id, read, .running, 2, false, false);
+        defer result.deinit(alloc);
+        try std.testing.expect(result == .post_final);
+        const expected = if (prefix.len == 2) "DONE first\nmonitor ended: until matched" else "DONE second\nmonitor ended: until matched";
+        try std.testing.expectEqualStrings(expected, result.post_final.body);
+    }
+}
+
+test "monitor delivery keeps buffered lines and the stop rule if Pause fails" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const id = try registry.add(alloc, "shell-1", "build", "tail status", "^DONE$");
+    defer alloc.free(id);
+    const first = try registry.ingest(alloc, id, "checking\nNOT ", .running, 1, false, true);
+    defer first.deinit(alloc);
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, registry.pause(failing.allocator(), id));
+    const next = try registry.ingest(alloc, id, "DONE\n", .running, 2, true, true);
+    defer next.deinit(alloc);
+    try std.testing.expect(next == .post_event);
+    try std.testing.expectEqualStrings("checking\nNOT DONE", next.post_event.body);
+    const done = try registry.ingest(alloc, id, "DONE\n", .running, 3, false, false);
+    defer done.deinit(alloc);
+    try std.testing.expectEqual(EndReason.until, done.post_final.reason);
+}
+
+test "monitor delivery releases the final line exactly once on allocation failure" {
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            const owner = std.testing.allocator;
+            var registry: Registry = .{ .alloc = owner };
+            defer registry.deinit();
+            const id = try registry.add(owner, "shell-1", "build", "tail -f status", null);
+            defer owner.free(id);
+            try std.testing.expectEqual(IngestResult.buffered, try registry.ingest(owner, id, "NOT ", .running, 1, true, true));
+            const result = try registry.ingest(alloc, id, "DONE", .{ .completed = .{ .exit_code = 0 } }, 2, true, true);
+            defer result.deinit(alloc);
+            try std.testing.expect(std.mem.startsWith(u8, result.post_final.body, "NOT DONE\n"));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
+test "monitor preview: a split line keeps its meaning" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const id = try registry.add(alloc, "shell-1", "log", "tail -f status.txt", "^DONE$");
+    defer alloc.free(id);
+    for ([_][]const u8{ "NOT ", "DONE\n", "DO", "NE\n" }, 0..) |chunk, i| {
+        const result = try registry.ingest(alloc, id, chunk, .running, @intCast(1000 + i), i == 0, true);
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(i == 3, result == .post_final);
+        if (i == 1) try std.testing.expectEqualStrings("NOT DONE", registry.items.items[0].latest_output.?);
+    }
+    try std.testing.expectEqual(@as(usize, 0), registry.items.items.len);
+}
+
+test "monitor preview: rolling past the cap and resuming never splice unrelated bytes" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const id = try registry.add(alloc, "shell-1", "log", "tail -f status.txt", null);
+    defer alloc.free(id);
+    const item = &registry.items.items[0];
+    try updateStreamPreview(alloc, item, text_utils.repeat("a", latest_output_scan_bytes + 1) ++ "\ncaf\xc3", true);
+    try std.testing.expect(std.mem.endsWith(u8, item.latest_output.?, "\ncaf"));
+    try updateStreamPreview(alloc, item, "\xa9\nNOT ", true);
+    try std.testing.expect(std.mem.endsWith(u8, item.latest_output.?, "\ncafé\nNOT "));
+    try std.testing.expect(item.preview_tail.capacity <= latest_output_scan_bytes);
+    try std.testing.expect(item.latest_output.?.len <= max_latest_output_bytes);
+
+    const paused = try registry.pause(alloc, id);
+    defer paused.deinit(alloc);
+    registry.finishPauseStop(id, "shell-1", null);
+    try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume(id));
+    var req = registry.drainDeferredActions();
+    defer req.deinit();
+    try std.testing.expect(try registry.completeResume(req.items()[0].admission, .{ .stream = "shell-2" }, 2000));
+    try updateStreamPreview(alloc, item, "DONE\n", true);
+    try std.testing.expectEqualStrings("DONE", item.latest_output.?);
+}
+
 test "ingest: until matches a line split across two reads and on the first line" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
@@ -1816,7 +3714,7 @@ test "ingest: until wins tie on 100th event and 100th event without until ends m
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
 
-    // Case 1: 99 ordinary events, then `until` matches on event #100 -> `until` wins.
+    // Case 1: 99 ordinary events, then `until` matches on the 100th event -> `until` wins.
     const id1 = try registry.add(alloc, "shell-1", "tie", "cmd", "merged");
     defer alloc.free(id1);
     var line_buf: [32]u8 = undefined;
@@ -1980,7 +3878,7 @@ test "the list names each monitor with its end conditions, and says so when none
     try std.testing.expectEqualStrings("mon-1\tci\tgh pr checks 9 --watch\t0/100 events\n", one);
 }
 
-test "flushForSession flushes unsaved changes immediately, respects session ownership, and keeps logs while monitors or pending notes exist" {
+test "flushForSession flushes unsaved changes immediately, respects session ownership, and keeps logs while monitors exist" {
     const alloc = std.testing.allocator;
     var registry: Registry = .{ .alloc = alloc };
     defer registry.deinit();
@@ -2011,28 +3909,20 @@ test "flushForSession flushes unsaved changes immediately, respects session owne
     try std.testing.expect(switched.opened);
     try std.testing.expect(!registry.hasUnsaved());
 
-    // A pending unposted restart note keeps logs on close even with 0 live monitors,
-    // and starting then stopping a monitor before the note posts does not wipe the record.
-    registry.setRestartNote(try alloc.dupe(u8, "pending note"));
-    const temp_id = try registry.add(alloc, "shell-tmp", "tmp", "sleep 60", null);
-    defer alloc.free(temp_id);
-    try std.testing.expect(registry.remove(temp_id));
-    const plan2 = (try registry.flushForSession(alloc, "sess-b")) orelse return error.ExpectedPlan;
-    defer plan2.deinit(alloc);
-    try std.testing.expectEqual(Registry.CloseLogAction.keep, plan2.log_action);
-    try std.testing.expect(plan2.change == null);
-
-    // Once the note posts and no monitors run, closing removes logs.
-    const posted = registry.takeRestartNote(20_000).?;
-    alloc.free(posted);
+    // Once the last monitor stops, the record goes and so do the logs.
     const id2 = try registry.add(alloc, "shell-2", "build", "sleep 60", null);
     defer alloc.free(id2);
     try std.testing.expect(registry.remove(id2));
-    const plan3 = (try registry.flushForSession(alloc, "sess-b")) orelse return error.ExpectedPlan;
-    defer plan3.deinit(alloc);
-    try std.testing.expectEqual(Registry.CloseLogAction.remove_logs, plan3.log_action);
-    try std.testing.expect(plan3.change != null);
-    try std.testing.expectEqual(@as(usize, 0), plan3.change.?.entries.len);
+    const plan2 = (try registry.flushForSession(alloc, "sess-b")) orelse return error.ExpectedPlan;
+    defer plan2.deinit(alloc);
+    try std.testing.expectEqual(Registry.CloseLogAction.remove_logs, plan2.log_action);
+    try std.testing.expect(plan2.change != null);
+    try std.testing.expectEqual(@as(usize, 0), plan2.change.?.entries.len);
+
+    _ = try registry.followSession("sess-c", 3);
+    const empty = (try registry.flushForSession(alloc, "sess-c")).?;
+    defer empty.deinit(alloc);
+    try std.testing.expectEqual(Registry.CloseLogAction.remove_logs, empty.log_action);
 }
 
 fn testRunConfig() RunConfigInput {
@@ -2165,6 +4055,1032 @@ test "reminder: fires every interval without repeat suppression, skips on queue 
     try std.testing.expect(last == .post_final);
     try std.testing.expectEqual(EndReason.event_limit, last.post_final.reason);
     try std.testing.expect(!registry.contains(id));
+}
+
+test "restoreEntry restores reminder with id, started_at_ms, next_run_ms, events_emitted, start_args_json, details, and 100-event cap without marking unsaved" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    const args = "{\"action\":\"start\",\"every\":\"30d\",\"prompt\":\"Rotate keys\",\"label\":\"keys\"}";
+    const base_entry: saved.Entry = .{
+        .id = "mon-4",
+        .kind = .reminder,
+        .label = "keys",
+        .every = "30d",
+        .prompt = "Rotate keys",
+        .started_at_ms = 1_799_000_000_000,
+        .next_run_ms = 1_800_000_000_000,
+        .events_emitted = 99,
+        .workspace_root = "/tmp/ws",
+        .start_args_json = args,
+        .details = .{
+            .last_event_ms = 1_799_500_000_000,
+            .last_check_ms = 1_799_500_000_000,
+            .latest_output = "prior preview",
+            .low_events_warned = true,
+        },
+    };
+    try registry.restoreEntry(base_entry, null, null);
+    try std.testing.expect(!registry.hasUnsaved());
+    try std.testing.expectEqual(@as(usize, 1), registry.count());
+    try std.testing.expect(registry.takeCountChange());
+
+    var dup_entry = base_entry;
+    dup_entry.events_emitted = 0;
+    try std.testing.expectError(error.DuplicateId, registry.restoreEntry(dup_entry, null, null));
+
+    var bad_id = base_entry;
+    bad_id.id = "shell-4";
+    bad_id.events_emitted = 0;
+    try std.testing.expectError(error.InvalidId, registry.restoreEntry(bad_id, null, null));
+
+    var maxed = base_entry;
+    maxed.id = "mon-5";
+    maxed.events_emitted = max_events;
+    try std.testing.expectError(error.EventLimitReached, registry.restoreEntry(maxed, null, null));
+
+    var rem_with_cfg = base_entry;
+    rem_with_cfg.id = "mon-6";
+    rem_with_cfg.events_emitted = 0;
+    try std.testing.expectError(error.UnexpectedRunConfig, registry.restoreEntry(rem_with_cfg, testRunConfig(), null));
+
+    // Next minted monitor starts after mon-4.
+    const next_id = try registry.addReminder(alloc, "fresh", "Fresh", "1d", 86_400_000, 1_800_000_000_000, null);
+    defer alloc.free(next_id);
+    try std.testing.expectEqualStrings("mon-5", next_id);
+
+    // takeChange preserves kind, started_at_ms, events_emitted, workspace_root, start_args_json, and atomic details.
+    const change = (try registry.takeChange(alloc)).?;
+    defer change.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), change.entries.len);
+    try std.testing.expectEqualStrings("mon-4", change.entries[0].id);
+    try std.testing.expectEqual(saved.EntryKind.reminder, change.entries[0].kind.?);
+    try std.testing.expectEqual(@as(i64, 1_799_000_000_000), change.entries[0].started_at_ms);
+    try std.testing.expectEqual(@as(u32, 99), change.entries[0].events_emitted);
+    try std.testing.expectEqualStrings("/tmp/ws", change.entries[0].workspace_root.?);
+    try std.testing.expectEqualStrings(args, change.entries[0].start_args_json.?);
+    try std.testing.expectEqualStrings("prior preview", change.entries[0].details.latest_output.?);
+    try std.testing.expectEqual(@as(?i64, 1_799_500_000_000), change.entries[0].details.last_event_ms);
+    try std.testing.expect(change.entries[0].details.low_events_warned);
+
+    // Restored at 99/100: its very next due tick is the final 100th event and removes it.
+    const final_ev = try registry.fireReminder(alloc, "mon-4", 1_800_000_000_000, false);
+    defer final_ev.deinit(alloc);
+    try std.testing.expect(final_ev == .post_final);
+    try std.testing.expectEqual(EndReason.event_limit, final_ev.post_final.reason);
+    try std.testing.expect(!registry.contains("mon-4"));
+}
+
+test "restoreEntry handles active scheduled, active stream, config rules, and paused entries" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    const sched_entry: saved.Entry = .{
+        .id = "mon-2",
+        .kind = .scheduled_command,
+        .label = "green",
+        .command = "echo green",
+        .every = "5m",
+        .started_at_ms = 1_799_000_000_000,
+        .next_run_ms = 1_800_000_000_000,
+        .first_run_done = true,
+        .baseline = .{
+            .output_hash = event_mod.textHash("green\n"),
+            .exit_code = 0,
+        },
+        .workspace_root = "/tmp",
+        .placement = .local,
+        .details = .{
+            .last_check_ms = 1_799_900_000_000,
+            .last_exit_code = 0,
+            .has_log_file = true,
+        },
+    };
+    // Active scheduled command requires run config.
+    try std.testing.expectError(error.MissingRunConfig, registry.restoreEntry(sched_entry, null, null));
+    try registry.restoreEntry(sched_entry, testRunConfig(), null);
+
+    const paused_entry: saved.Entry = .{
+        .id = "mon-3",
+        .kind = .stream,
+        .label = "watch",
+        .command = "sleep 60",
+        .started_at_ms = 1_799_000_000_500,
+        .workspace_root = "/tmp",
+        .placement = .local,
+        .paused = true,
+    };
+    // Paused restore rejects config.
+    try std.testing.expectError(error.UnexpectedRunConfig, registry.restoreEntry(paused_entry, testRunConfig(), "paused"));
+    try registry.restoreEntry(paused_entry, null, "paused by you");
+
+    // Active stream restore rejects config, starts with an empty exec_id, compiles until, and bumps version.
+    const stream_entry: saved.Entry = .{
+        .id = "mon-4",
+        .kind = .stream,
+        .label = "tail",
+        .command = "tail -f app.log",
+        .until = "READY",
+        .started_at_ms = 1_799_000_001_000,
+        .workspace_root = "/tmp",
+        .placement = .local,
+        .details = .{ .has_log_file = true, .latest_output = "booting" },
+    };
+    try std.testing.expectError(error.UnexpectedRunConfig, registry.restoreEntry(stream_entry, testRunConfig(), null));
+    try std.testing.expect(!registry.hasUnsaved());
+    try registry.restoreEntry(stream_entry, null, null);
+    try std.testing.expect(registry.hasUnsaved());
+
+    // Active mon-2 and mon-4 count as running and appear in seen(); paused mon-3 stays in totalCount() and snapshot.
+    try std.testing.expectEqual(@as(usize, 2), registry.count());
+    try std.testing.expectEqual(@as(usize, 3), registry.totalCount());
+    const active = try registry.seen(alloc);
+    defer {
+        for (active) |s| s.deinit(alloc);
+        alloc.free(active);
+    }
+    try std.testing.expectEqual(@as(usize, 2), active.len);
+    try std.testing.expectEqualStrings("mon-2", active[0].id);
+    try std.testing.expectEqualStrings("mon-4", active[1].id);
+    try std.testing.expectEqualStrings("", active[1].exec_id);
+
+    const change = (try registry.takeChange(alloc)).?;
+    defer change.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 3), change.entries.len);
+    try std.testing.expect(change.entries[0].details.has_log_file);
+    try std.testing.expectEqual(@as(?i64, 0), change.entries[0].details.last_exit_code);
+    try std.testing.expectEqualStrings("booting", change.entries[2].details.latest_output.?);
+
+    // An overdue tick launches once, then unchanged output stays silent.
+    var launch = (try registry.beginScheduledLaunch(alloc, "mon-2", 1_800_000_060_000)).?;
+    defer launch.deinit(alloc);
+    try std.testing.expect((try registry.beginScheduledLaunch(alloc, "mon-2", 1_800_000_061_000)) == null);
+    const done = try registry.completeScheduledRun(alloc, "mon-2", "green\n", 0, false, 1_800_000_062_000, true);
+    defer done.deinit(alloc);
+    try std.testing.expectEqual(IngestResult{ .skipped = .unchanged }, done);
+
+    const listed = try registry.listText(alloc);
+    defer alloc.free(listed);
+    try std.testing.expect(std.mem.find(u8, listed, "[paused: paused by you]") != null);
+}
+
+test "monitor recovery: only a monitor fx started, or one whose approval a reopen found, is saved as approved" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const started = try registry.addReminder(alloc, "daily", "Check PRs", "1d", 86_400_000, 900_000, null);
+    defer alloc.free(started);
+    try registry.restoreEntry(.{ .id = "mon-7", .kind = .reminder, .label = "r", .every = "1d", .prompt = "Check", .next_run_ms = 5 }, null, null);
+    try std.testing.expect(registry.isApproved(started));
+    try std.testing.expect(!registry.isApproved("mon-7"));
+    {
+        const change = (try registry.takeChange(alloc)).?;
+        defer change.deinit(alloc);
+        try std.testing.expectEqualSlices(bool, &.{ true, false }, change.approved);
+    }
+    registry.markApproved("mon-7");
+    registry.markUnsaved();
+    const change = (try registry.takeChange(alloc)).?;
+    defer change.deinit(alloc);
+    try std.testing.expectEqualSlices(bool, &.{ true, true }, change.approved);
+}
+
+test "monitor recovery: a monitor fx holds on reopen is saved as running, and one the person paused stays paused" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const base: saved.Entry = .{ .id = "mon-1", .kind = .stream, .label = "watch", .command = "sleep 60", .workspace_root = "/tmp", .placement = .local };
+    // A deny rule held mon-1; the person paused mon-2.
+    try registry.restoreEntry(base, null, "permission policy denies this monitor");
+    var by_person = base;
+    by_person.id = "mon-2";
+    by_person.paused = true;
+    try registry.restoreEntry(by_person, null, "paused");
+    try std.testing.expectEqual(@as(usize, 0), registry.count());
+    registry.markUnsaved();
+    {
+        const change = (try registry.takeChange(alloc)).?;
+        defer change.deinit(alloc);
+        try std.testing.expect(!change.entries[0].paused);
+        try std.testing.expect(change.entries[0].pause_reason == null);
+        try std.testing.expect(change.entries[1].paused);
+        try std.testing.expectEqualStrings("paused", change.entries[1].pause_reason.?);
+    }
+    // Once the person resumes and pauses the held one, it stays paused.
+    try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume("mon-1"));
+    var req = registry.drainDeferredActions();
+    defer req.deinit();
+    try std.testing.expect(try registry.completeResume(req.items()[0].admission, .{ .stream = "" }, 1000));
+    const paused = try registry.pause(alloc, "mon-1");
+    defer paused.deinit(alloc);
+    try std.testing.expectEqual(PauseResult.paused, paused);
+    const change = (try registry.takeChange(alloc)).?;
+    defer change.deinit(alloc);
+    try std.testing.expect(change.entries[0].paused);
+}
+
+test "monitor recovery: a paused stream keeps its until rule across an interrupted run" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    try registry.restoreEntry(.{
+        .id = "mon-1",
+        .kind = .stream,
+        .label = "build",
+        .command = "tail -f status.txt",
+        .until = "^DONE$",
+    }, null, "interrupted");
+    try std.testing.expectEqual(0, registry.count());
+    try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume("mon-1"));
+    var req = registry.drainDeferredActions();
+    defer req.deinit();
+    try std.testing.expect(try registry.completeResume(req.items()[0].admission, .{ .stream = "shell-2" }, 1000));
+    const result = try registry.ingest(alloc, "mon-1", "NOT DONE\nDONE\n", .running, 2000, true, true);
+    defer result.deinit(alloc);
+    try std.testing.expect(result == .post_final);
+    try std.testing.expectEqual(EndReason.until, result.post_final.reason);
+    try std.testing.expectEqualStrings("shell-2", result.post_final.stop_exec_id.?);
+}
+
+test "monitor recovery: an invalid until rule cannot leave a resumable monitor" {
+    var registry: Registry = .{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    try std.testing.expectError(error.InvalidUntil, registry.restoreEntry(.{
+        .id = "mon-1",
+        .kind = .stream,
+        .label = "build",
+        .command = "tail -f status.txt",
+        .until = "(",
+        .paused = true,
+    }, null, "paused"));
+    try std.testing.expectEqual(0, registry.totalCount());
+}
+
+test "monitor save snapshot shares storage across fields and outlives the registry" {
+    const alloc = std.testing.allocator;
+    var counted = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    const snapshot = blk: {
+        var registry: Registry = .{ .alloc = alloc };
+        defer registry.deinit();
+        for (0..4) |_| {
+            const id = try registry.addReminder(alloc, "status", "check the build", "5m", 300_000, 400_000, "{}");
+            defer alloc.free(id);
+        }
+        try std.testing.expect(registry.remove("mon-4"));
+        break :blk (try registry.takeChange(counted.allocator())).?;
+    };
+    defer snapshot.deinit(counted.allocator());
+    try std.testing.expectEqual(3, snapshot.entries.len);
+    try std.testing.expectEqualStrings("check the build", snapshot.entries[2].prompt.?);
+    try std.testing.expectEqualStrings("{}", snapshot.entries[0].start_args_json.?);
+    try std.testing.expect(counted.alloc_index <= snapshot.entries.len);
+}
+
+test "monitor snapshots release partial copies on allocation failure" {
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            const owner = std.testing.allocator;
+            var registry: Registry = .{ .alloc = owner };
+            defer registry.deinit();
+            const id = try registry.add(owner, "shell-1", "stream", "echo status", "ready");
+            defer owner.free(id);
+            registry.noteLogWritten(id);
+            const reminder = try registry.addReminder(owner, "build", "check it", "5m", 300_000, 400_000, "{}");
+            defer owner.free(reminder);
+
+            const rows = try registry.snapshotMenuRows(alloc, "/tmp", "session-1");
+            defer {
+                for (rows) |row| row.deinit(alloc);
+                alloc.free(rows);
+            }
+            try std.testing.expectEqual(2, rows.len);
+            try std.testing.expect(rows[0].log_path != null);
+            const snapshot = (try registry.takeChange(alloc)).?;
+            defer snapshot.deinit(alloc);
+            try std.testing.expectEqualStrings("ready", snapshot.entries[0].until.?);
+            try std.testing.expectEqualStrings("5m", snapshot.entries[1].every.?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
+test "restoreEntry leaves no leaks across allocation failure sweep" {
+    const entry: saved.Entry = .{
+        .id = "mon-9",
+        .kind = .scheduled_command,
+        .label = "ci",
+        .command = "echo green",
+        .until = "^GREEN$",
+        .every = "5m",
+        .started_at_ms = 1_000,
+        .next_run_ms = 2_000,
+        .first_run_done = true,
+        .baseline = .{ .output_hash = 42, .exit_code = 0 },
+        .workspace_root = "/tmp/ws",
+        .placement = .local,
+        .placement_profile = "prof",
+        .details = .{ .latest_output = "last line", .has_log_file = true },
+    };
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        var registry: Registry = .{ .alloc = failing.allocator() };
+        defer registry.deinit();
+        if (registry.restoreEntry(entry, testRunConfig(), null)) |_| {
+            try std.testing.expectEqual(@as(usize, 1), registry.count());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 0), registry.totalCount());
+        }
+    }
+}
+
+test "read-only record prevents flush and save changes until session switches, and periodic retries stay bounded" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    _ = try registry.followSession("sess-newer", 1);
+    registry.setReadOnlyRecord(true);
+    registry.markUnsaved();
+    try std.testing.expect(!registry.hasUnsaved());
+    try std.testing.expect(!registry.canRetryPeriodicSave());
+    try std.testing.expect((try registry.takeChange(alloc)) == null);
+    const ro_plan = (try registry.flushForSession(alloc, "sess-newer")).?;
+    defer ro_plan.deinit(alloc);
+    try std.testing.expect(ro_plan.change == null);
+    try std.testing.expectEqual(Registry.CloseLogAction.keep, ro_plan.log_action);
+
+    // Switching sessions clears read-only state and bounded periodic retry cap applies per version.
+    _ = try registry.followSession("sess-normal", 2);
+    try std.testing.expect(!registry.isReadOnlyRecord());
+    registry.markUnsaved();
+    for (0..periodic_save_max_retries) |attempt| {
+        try std.testing.expect(registry.canRetryPeriodicSave());
+        const should_notify = registry.notePeriodicSaveFailed();
+        try std.testing.expectEqual(attempt == 0, should_notify);
+    }
+    try std.testing.expect(!registry.canRetryPeriodicSave());
+    registry.noteSaveSucceeded();
+    try std.testing.expect(registry.noteSaveFailed());
+}
+
+test "a kept older record stays untouched until fx starts a monitor, which replaces it; a newer record stays read-only" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const followed = try registry.followSession("sess-old", 1);
+    if (followed.departed) |d| registry.freeDeparted(d);
+
+    registry.keepLegacyRecord();
+    try std.testing.expectEqual(PersistResult.read_only, registry.persistNow(alloc, home, "sess-old", 1));
+    const plan = (try registry.flushForSession(alloc, "sess-old")).?;
+    defer plan.deinit(alloc);
+    try std.testing.expect(plan.change == null);
+    try std.testing.expectEqual(Registry.CloseLogAction.keep, plan.log_action);
+
+    const id = try registry.addReminder(alloc, "rem", "Check", "30d", 30 * 86_400_000, 1_800_000_000_000, null);
+    defer alloc.free(id);
+    try std.testing.expect(!registry.isReadOnlyRecord());
+    try std.testing.expectEqual(PersistResult{ .saved = 1 }, registry.persistNow(alloc, home, "sess-old", 1));
+    var loaded = saved.load(alloc, home, "sess-old").?;
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 1), loaded.entries.len);
+    const approvals = saved.loadApprovals(alloc, home, "sess-old");
+    try std.testing.expect(approvals.covers("sess-old", loaded.entries[0]));
+
+    // A record of a newer fx never yields to a new start.
+    const switched = try registry.followSession("sess-newer", 2);
+    if (switched.departed) |d| registry.freeDeparted(d);
+    registry.setReadOnlyRecord(true);
+    const id2 = try registry.addReminder(alloc, "rem2", "Check 2", "30d", 30 * 86_400_000, 1_800_000_000_000, null);
+    defer alloc.free(id2);
+    try std.testing.expect(registry.isReadOnlyRecord());
+    try std.testing.expectEqual(PersistResult.read_only, registry.persistNow(alloc, home, "sess-newer", 2));
+}
+
+test "persistNow guards mismatched session IDs, post-release writes, read-only records, and unsaved conversations" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    // Unsaved conversation (no session) returns .unsaved_session without touching disk.
+    const id1 = try registry.addReminder(alloc, "rem", "Check", "30d", 30 * 86_400_000, 1_800_000_000_000, null);
+    defer alloc.free(id1);
+    try std.testing.expectEqual(PersistResult.unsaved_session, registry.persistNow(alloc, home, null, 1));
+
+    // Attach to sess-a: mismatched override sess-b is refused (.skipped) and writes nothing for sess-b.
+    const followed = try registry.followSession("sess-a", 1);
+    if (followed.departed) |d| registry.freeDeparted(d);
+    const id2 = try registry.addReminder(alloc, "rem2", "Check 2", "30d", 30 * 86_400_000, 1_800_000_000_000, null);
+    defer alloc.free(id2);
+    try std.testing.expectEqual(PersistResult.skipped, registry.persistNow(alloc, home, "sess-b", 1));
+    try std.testing.expect(saved.load(alloc, home, "sess-b") == null);
+
+    // Matching session saves cleanly.
+    try std.testing.expectEqual(PersistResult{ .saved = 1 }, registry.persistNow(alloc, home, "sess-a", 1));
+    var loaded = saved.load(alloc, home, "sess-a").?;
+    loaded.deinit();
+
+    // Read-only record returns .read_only (never .saved or .skipped).
+    registry.setReadOnlyRecord(true);
+    try std.testing.expectEqual(PersistResult.read_only, registry.persistNow(alloc, home, "sess-a", 1));
+    registry.setReadOnlyRecord(false);
+
+    // Releasing sess-a blocks all subsequent writes to sess-a until another session opens.
+    registry.releaseSession("sess-a");
+    try std.testing.expectEqual(PersistResult.skipped, registry.persistNow(alloc, home, "sess-a", 1));
+    try std.testing.expectEqual(PersistResult.skipped, registry.persistNow(alloc, home, null, 1));
+}
+
+test "monitor activity: Item records started_at_ms and Registry.activity excludes reminders and tracks earliest live watch" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    // Empty registry reports no live watch activity.
+    try std.testing.expectEqual(Registry.Activity{}, registry.activity());
+
+    // A reminder alone is excluded from live watch activity even though it has started_at_ms.
+    const rem_id = try registry.addReminder(alloc, "daily", "Check CI", "1d", 86_400_000, 999_000, null);
+    defer alloc.free(rem_id);
+    try std.testing.expectEqual(@as(usize, 1), registry.count());
+    try std.testing.expect(registry.items.items[0].started_at_ms > 0);
+    registry.items.items[0].started_at_ms = 1_000;
+    try std.testing.expectEqual(Registry.Activity{ .reminders = 1 }, registry.activity());
+
+    // Stream and scheduled command both count; earliest start ignores the earlier reminder.
+    const stream_id = try registry.add(alloc, "shell-1", "logs", "tail -f app.log", null);
+    defer alloc.free(stream_id);
+    try std.testing.expect(registry.items.items[1].started_at_ms > 0);
+    registry.items.items[1].started_at_ms = 5_000;
+
+    const run_config: RunConfigInput = .{
+        .cwd = "/Users/example/work",
+        .environment = .workspace_clean,
+        .authority = .{ .direct_only = .{
+            .command = "echo ok",
+            .resolved_cwd = "/Users/example/work",
+            .target_os = .linux,
+            .environment = .workspace_clean,
+            .execution_mode = .captured,
+            .placement = .local,
+        } },
+    };
+    const sched_id = try registry.addScheduledCommand(alloc, "shell-2", "poll", "echo ok", "5m", 300_000, 500_000, null, run_config);
+    defer alloc.free(sched_id);
+    try std.testing.expect(registry.items.items[2].started_at_ms > 0);
+    registry.items.items[2].started_at_ms = 3_000;
+
+    const both = registry.activity();
+    try std.testing.expectEqual(@as(usize, 2), both.count);
+    try std.testing.expectEqual(@as(i64, 3_000), both.earliest_started_at_ms);
+
+    // Removing and restoring preserves started_at_ms; removing earliest advances to remaining watch.
+    const kept = registry.removeKeeping(sched_id).?;
+    try std.testing.expectEqual(@as(i64, 3_000), kept.started_at_ms);
+    try std.testing.expectEqual(Registry.Activity{ .reminders = 1, .count = 1, .earliest_started_at_ms = 5_000 }, registry.activity());
+    registry.restore(kept);
+    try std.testing.expectEqual(Registry.Activity{ .reminders = 1, .count = 2, .earliest_started_at_ms = 3_000 }, registry.activity());
+
+    try std.testing.expect(registry.remove(stream_id));
+    try std.testing.expect(registry.remove(sched_id));
+    try std.testing.expectEqual(Registry.Activity{ .reminders = 1 }, registry.activity());
+    try std.testing.expectEqual(@as(usize, 1), registry.count());
+}
+
+test "monitor controls: pause binds stopping state to active exec, blocks overlap until settled, retains error on failure, and drops buffered bytes" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    const stream_id = try registry.add(alloc, "shell-1", "watch", "tail -f log", "DONE");
+    defer alloc.free(stream_id);
+    const sched_id = try registry.addScheduledCommand(alloc, "shell-2", "sched", "echo ok", "5m", 300_000, 500_000, null, testRunConfig());
+    defer alloc.free(sched_id);
+
+    // Buffer pending and partial-line bytes before pausing to exercise R3.8 discard path.
+    const buf_res = try registry.ingest(alloc, stream_id, "line1\npartial", .running, 1000, false, true);
+    defer buf_res.deinit(alloc);
+    try std.testing.expectEqual(IngestResult.buffered, buf_res);
+    try std.testing.expect(registry.hasPending(stream_id));
+
+    try std.testing.expectEqual(@as(usize, 2), registry.count());
+    try std.testing.expect(registry.takeCountChange());
+
+    // Pause active stream watch -> enters `.stopping` bound to `shell-1`, excluded from active count & seen.
+    const p1 = try registry.pause(alloc, stream_id);
+    defer p1.deinit(alloc);
+    try std.testing.expect(p1 == .stopping);
+    try std.testing.expectEqualStrings("shell-1", p1.stopping.stop_exec_id);
+    try std.testing.expectEqual(2, registry.totalCount());
+    try std.testing.expectEqual(1, registry.activity().count);
+    try std.testing.expect(!registry.hasPending(stream_id));
+    try std.testing.expectEqual(@as(usize, 1), registry.count());
+    try std.testing.expectEqual(@as(usize, 0), registry.pausedCount());
+    try std.testing.expect(registry.takeCountChange());
+
+    // While stopping: bound to shell-1, late ingest returns `.gone`, resume is blocked with `.stopping`.
+    const owner = (try registry.monitorIdForExecution(alloc, "shell-1")).?;
+    defer alloc.free(owner);
+    try std.testing.expectEqualStrings(stream_id, owner);
+
+    const late_stream = try registry.ingest(alloc, stream_id, "late\n", .running, 10_000, true, true);
+    defer late_stream.deinit(alloc);
+    try std.testing.expectEqual(IngestResult.gone, late_stream);
+
+    try std.testing.expectEqual(QueueResumeResult.stopping, try registry.queueResume(stream_id));
+
+    // Stop failure keeps `.stopping` bound to `shell-1` and records the failure outcome.
+    registry.finishPauseStop(stream_id, "shell-1", "StopTimedOut");
+    try std.testing.expectEqual(@as(usize, 0), registry.pausedCount());
+    const fail_outcomes = try registry.drainPauseOutcomes();
+    defer {
+        for (fail_outcomes) |o| o.deinit(alloc);
+        alloc.free(fail_outcomes);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fail_outcomes.len);
+    try std.testing.expectEqualStrings("StopTimedOut", fail_outcomes[0].err_name.?);
+
+    // Once the execution stops cleanly, `.stopping` settles into `.paused`, then Resume queues a permission check.
+    registry.finishPauseStop(stream_id, "shell-1", null);
+    try std.testing.expectEqual(@as(usize, 1), registry.pausedCount());
+    try std.testing.expect((try registry.monitorIdForExecution(alloc, "shell-1")) == null);
+    const ok_outcomes = try registry.drainPauseOutcomes();
+    defer {
+        for (ok_outcomes) |o| o.deinit(alloc);
+        alloc.free(ok_outcomes);
+    }
+    try std.testing.expectEqual(@as(usize, 1), ok_outcomes.len);
+    try std.testing.expect(ok_outcomes[0].err_name == null);
+
+    try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume(stream_id));
+    var r_stream = registry.drainDeferredActions();
+    defer r_stream.deinit();
+    try std.testing.expectEqual(1, r_stream.items().len);
+    try std.testing.expectEqualStrings(stream_id, r_stream.items()[0].admission.monitor_id);
+    try std.testing.expectEqual(SourceKind.stream, r_stream.items()[0].admission.kind);
+    try std.testing.expect(try registry.completeResume(r_stream.items()[0].admission, .{ .stream = "shell-1-new" }, 600_000));
+    try std.testing.expectEqual(@as(usize, 2), registry.count());
+    // Re-pause stream so count test below matches expected values.
+    const p1b = try registry.pause(alloc, stream_id);
+    defer p1b.deinit(alloc);
+    registry.finishPauseStop(stream_id, "shell-1-new", null);
+    const drained_b = try registry.drainPauseOutcomes();
+    for (drained_b) |o| o.deinit(alloc);
+    alloc.free(drained_b);
+
+    // Pause active scheduled command: blocks resume, check_now, attach, and late complete while stopping.
+    const p2 = try registry.pause(alloc, sched_id);
+    defer p2.deinit(alloc);
+    try std.testing.expect(p2 == .stopping);
+    try std.testing.expectEqualStrings("shell-2", p2.stopping.stop_exec_id);
+    try std.testing.expectEqual(@as(usize, 0), registry.count());
+    try std.testing.expect(!registry.takePoll(600_000));
+    try std.testing.expect((try registry.beginScheduledLaunch(alloc, sched_id, 600_000)) == null);
+    try std.testing.expect(!(try registry.attachScheduledExec(sched_id, "shell-late")));
+    var blocked_check = try registry.beginCheckNow(alloc, sched_id);
+    defer blocked_check.deinit(alloc);
+    try std.testing.expect(blocked_check == .stopping);
+    try std.testing.expectEqual(QueueResumeResult.stopping, try registry.queueResume(sched_id));
+
+    const late_sched = try registry.completeScheduledRun(alloc, sched_id, "boom\n", 1, false, 600_000, true);
+    defer late_sched.deinit(alloc);
+    try std.testing.expectEqual(IngestResult.gone, late_sched);
+
+    // Resume restores polling only after the scheduled process stops.
+    registry.finishPauseStop(sched_id, "shell-2", null);
+    try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume(sched_id));
+    var r_sched = registry.drainDeferredActions();
+    defer r_sched.deinit();
+    try std.testing.expectEqual(1, r_sched.items().len);
+    try std.testing.expectEqualStrings(sched_id, r_sched.items()[0].admission.monitor_id);
+    try std.testing.expectEqual(SourceKind.scheduled_command, r_sched.items()[0].admission.kind);
+    try std.testing.expect(try registry.completeResume(r_sched.items()[0].admission, .{ .scheduled_command = testRunConfig() }, 600_000));
+    try std.testing.expectEqual(@as(usize, 1), registry.count());
+    try std.testing.expect(registry.takePoll(600_000));
+
+    // Pausing when no exec is active settles immediately to `.paused`.
+    const p3 = try registry.pause(alloc, sched_id);
+    defer p3.deinit(alloc);
+    try std.testing.expectEqual(PauseResult.paused, p3);
+    try std.testing.expectEqual(@as(usize, 2), registry.pausedCount());
+}
+
+test "monitor controls: check now prevents overlap and preserves next_run_ms" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    const id = try registry.addScheduledCommand(alloc, "shell-1", "health", "echo ok", "5m", 300_000, 500_000, null, testRunConfig());
+    defer alloc.free(id);
+
+    // While initial run is active, Check now refuses overlap.
+    var busy = try registry.beginCheckNow(alloc, id);
+    defer busy.deinit(alloc);
+    try std.testing.expect(busy == .already_running);
+
+    // Settle initial run -> exec_id is cleared.
+    const r1 = try registry.completeScheduledRun(alloc, id, "ok\n", 0, false, 200_000, true);
+    defer r1.deinit(alloc);
+
+    // Check now launches and preserves next_run_ms = 500_000!
+    var check = try registry.beginCheckNow(alloc, id);
+    defer check.deinit(alloc);
+    try std.testing.expect(check == .launch);
+    try std.testing.expect(try registry.attachScheduledExec(id, "shell-check"));
+    // Overlapping attach is rejected.
+    try std.testing.expect(!(try registry.attachScheduledExec(id, "shell-overlap")));
+
+    const seen_after = try registry.seen(alloc);
+    defer {
+        for (seen_after) |s| s.deinit(alloc);
+        alloc.free(seen_after);
+    }
+    try std.testing.expectEqual(@as(?i64, 500_000), seen_after[0].next_run_ms);
+    try std.testing.expectEqualStrings("shell-check", seen_after[0].exec_id);
+}
+
+test "monitor controls: capacity includes paused monitors" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    // Fill registry to max_monitors with running + paused items -> total capacity reached even though active count < max_monitors.
+    var buf: [32]u8 = undefined;
+    for (0..max_monitors) |i| {
+        const exec = try std.mem.print(&buf, "shell-cap-{d}", .{i});
+        const id = try registry.add(alloc, exec, "cap", "true", null);
+        defer alloc.free(id);
+        if (i == 0) {
+            const p = try registry.pause(alloc, id);
+            defer p.deinit(alloc);
+            registry.finishPauseStop(id, exec, null);
+        }
+    }
+    try std.testing.expect(registry.count() < max_monitors);
+    try std.testing.expectError(error.TooManyMonitors, registry.add(alloc, "shell-extra", "cap", "true", null));
+}
+
+test "monitor controls: deferred action enqueue and transfer drain handle allocation failures without leaking" {
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            var registry: Registry = .{ .alloc = alloc };
+            defer registry.deinit();
+            const id = try registry.addReminder(alloc, "ci", "check it", "5m", 300_000, 400_000, "{}");
+            defer alloc.free(id);
+            const held = try registry.pause(alloc, id);
+            defer held.deinit(alloc);
+            try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume(id));
+            try std.testing.expectEqual(QueueResumeResult.already_queued, try registry.queueResume(id));
+            var drained = registry.drainDeferredActions();
+            defer drained.deinit();
+            try std.testing.expectEqual(@as(usize, 1), drained.items().len);
+            try std.testing.expectEqualStrings("mon-1", drained.items()[0].monitorId());
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
+test "monitor details: snapshot captures live states, timing, bounded safe latest output, and retained log path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    const s_id = try registry.addScheduledCommand(alloc, "shell-1", "ci", "echo ok", "5m", 300_000, 500_000, "^GREEN$", testRunConfig());
+    defer alloc.free(s_id);
+    const w_id = try registry.add(alloc, "shell-2", "logs", "tail -f app.log", null);
+    defer alloc.free(w_id);
+    const r_id = try registry.addReminder(alloc, "daily", "Check PRs", "1d", 86_400_000, 900_000, null);
+    defer alloc.free(r_id);
+
+    // Initial snapshot: scheduled is checking, stream is watching, reminder is reminder; no log files yet.
+    const rows0 = try registry.snapshotMenuRows(alloc, home, "sess-1");
+    defer {
+        for (rows0) |row| row.deinit(alloc);
+        alloc.free(rows0);
+    }
+    try std.testing.expectEqual(@as(usize, 3), rows0.len);
+    try std.testing.expect(rows0[0].started_at_ms > 0);
+    try std.testing.expectEqual(menu.LiveState.checking, rows0[0].live_state.?);
+    try std.testing.expectEqual(menu.LiveState.watching, rows0[1].live_state.?);
+    try std.testing.expectEqual(menu.LiveState.reminder, rows0[2].live_state.?);
+    try std.testing.expect(rows0[0].log_path == null);
+    try std.testing.expect(rows0[2].next_run_ms == 900_000);
+
+    // Complete run 1 silently with ANSI escape + >6 lines: state flips to waiting,
+    // latest_output keeps bounded terminal-safe tail, and menu_revision bumps.
+    _ = registry.takeMenuChange();
+    const done1 = try registry.completeScheduledRun(alloc, s_id, "l1\nl2\nl3\nl4\nl5\nl6\nl7 \x1b[31mred\x1b[0m\n", 0, false, 120_000, true);
+    defer done1.deinit(alloc);
+    try std.testing.expectEqual(IngestResult{ .skipped = .baseline_ok }, done1);
+    try std.testing.expect(registry.takeMenuChange());
+
+    // Create the log file on disk for mon-1 and notify registry.
+    try output_log.append(alloc, home, "sess-1", s_id, "logged line\n");
+    registry.noteLogWritten(s_id);
+    try std.testing.expect(registry.takeMenuChange());
+
+    const rows1 = try registry.snapshotMenuRows(alloc, home, "sess-1");
+    defer {
+        for (rows1) |row| row.deinit(alloc);
+        alloc.free(rows1);
+    }
+    try std.testing.expectEqual(menu.LiveState.waiting, rows1[0].live_state.?);
+    try std.testing.expectEqual(@as(?i64, 120_000), rows1[0].last_check_ms);
+    try std.testing.expectEqual(@as(?i64, 0), rows1[0].last_exit_code);
+    try std.testing.expect(!rows1[0].last_timed_out);
+    try std.testing.expect(rows1[0].log_path != null);
+    try std.testing.expect(std.mem.endsWith(u8, rows1[0].log_path.?, "mon-1.log"));
+    const latest = rows1[0].latest_output.?;
+    try std.testing.expect(latest.len <= max_latest_output_bytes);
+    try std.testing.expect(std.mem.findScalar(u8, latest, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, latest, "l1") == null);
+    try std.testing.expect(std.mem.find(u8, latest, "l7") != null);
+    try std.testing.expect(rows1[1].log_path == null);
+    try std.testing.expect(rows1[2].log_path == null);
+
+    // Oversized single-line UTF-8 output keeps its newest bytes on a valid UTF-8 boundary.
+    var long_utf8: std.ArrayList(u8) = .empty;
+    defer long_utf8.deinit(alloc);
+    for (0..1000) |_| try long_utf8.appendSlice(alloc, "é");
+    try long_utf8.appendSlice(alloc, "TAIL_UTF8_OK");
+    const bounded = (try composeLatestOutput(alloc, long_utf8.items)).?;
+    defer alloc.free(bounded);
+    try std.testing.expect(bounded.len <= max_latest_output_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(bounded));
+    try std.testing.expect(std.mem.endsWith(u8, bounded, "TAIL_UTF8_OK"));
+
+    // A long first line followed by a final status line MUST keep the final status line.
+    var long_then_final: std.ArrayList(u8) = .empty;
+    defer long_then_final.deinit(alloc);
+    try long_then_final.appendNTimes(alloc, 'x', max_latest_output_bytes * 2);
+    try long_then_final.appendSlice(alloc, "\nFINAL_STATUS_OK\n");
+    const kept_final = (try composeLatestOutput(alloc, long_then_final.items)).?;
+    defer alloc.free(kept_final);
+    try std.testing.expect(kept_final.len <= max_latest_output_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, kept_final, "\nFINAL_STATUS_OK"));
+
+    // Multi-MiB burst only inspects its trailing window and keeps the final result.
+    const big = try alloc.alloc(u8, 2 * 1024 * 1024);
+    defer alloc.free(big);
+    @memset(big, 'a');
+    const suffix = "\nMULTI_MIB_FINAL_OK\n";
+    @memcpy(big[big.len - suffix.len ..], suffix);
+    const kept_big = (try composeLatestOutput(alloc, big)).?;
+    defer alloc.free(kept_big);
+    try std.testing.expect(kept_big.len <= max_latest_output_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, kept_big, "MULTI_MIB_FINAL_OK"));
+}
+
+test "monitor details: warnings fire once at 10/100 remaining, dedupe identical failures/timeouts, and respect priority" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    // 1. Stream monitor: warns once at 10/100 remaining (event 90), never at 91..99, then unexpected stop at 100.
+    const stream_id = try registry.add(alloc, "shell-1", "noisy", "cmd", null);
+    defer alloc.free(stream_id);
+    var line_buf: [32]u8 = undefined;
+    var low_count: usize = 0;
+    for (1..max_events) |idx| {
+        const line = try std.mem.print(&line_buf, "t-{d}\n", .{idx});
+        const res = try registry.ingest(alloc, stream_id, line, .running, @intCast(idx * 10_000), true, true);
+        defer res.deinit(alloc);
+        try std.testing.expect(res == .post_event);
+        var drained = registry.takeNotices();
+        defer drained.deinit(alloc);
+        if (idx == max_events - low_events_warning_remaining) {
+            try std.testing.expectEqual(@as(usize, 1), drained.items().len);
+            try std.testing.expectEqual(NoticeKind{ .low_events = 10 }, drained.items()[0].kind);
+            const body = try formatNoticeBody(alloc, drained.items()[0]);
+            defer alloc.free(body);
+            try std.testing.expectEqualStrings("Monitor mon-1 (noisy) has 10/100 events remaining.", body);
+            low_count += 1;
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), drained.items().len);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), low_count);
+    const end100 = try registry.ingest(alloc, stream_id, "t-100\n", .running, 1_000_000, true, true);
+    defer end100.deinit(alloc);
+    var end_notices = registry.takeNotices();
+    defer end_notices.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), end_notices.items().len);
+    try std.testing.expectEqual(NoticePriority.unexpected_stop, end_notices.items()[0].kind.priority());
+
+    // 2. Scheduled command: duplicate identical exit-7 failures emit once; recovery clears dedup;
+    //    timeout beats pending failure in priority; retrying wording stays distinct from stopped.
+    const sched_id = try registry.addScheduledCommand(alloc, "shell-2", "flaky", "false", "1m", 60_000, 100_000, null, testRunConfig());
+    defer alloc.free(sched_id);
+
+    const f1 = try registry.completeScheduledRun(alloc, sched_id, "err\n", 7, false, 101_000, true);
+    defer f1.deinit(alloc);
+    const f2 = try registry.completeScheduledRun(alloc, sched_id, "err\n", 7, false, 161_000, true);
+    defer f2.deinit(alloc);
+    var fail_notices = registry.takeNotices();
+    defer fail_notices.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), fail_notices.items().len);
+    try std.testing.expectEqual(NoticeKind{ .failed = 7 }, fail_notices.items()[0].kind);
+    const fail_body = try formatNoticeBody(alloc, fail_notices.items()[0]);
+    defer alloc.free(fail_body);
+    try std.testing.expectEqualStrings("Monitor mon-2 (flaky) check failed (exit 7); retrying on schedule.", fail_body);
+
+    // Recovery (exit 0) clears dedup so a later exit 7 warns again, and a queued timeout replaces lower-priority failure.
+    const ok1 = try registry.completeScheduledRun(alloc, sched_id, "ok\n", 0, false, 221_000, true);
+    defer ok1.deinit(alloc);
+    try std.testing.expect(!registry.hasPendingNotices());
+
+    const f3 = try registry.completeScheduledRun(alloc, sched_id, "err2\n", 7, false, 281_000, true);
+    defer f3.deinit(alloc);
+    const to1 = try registry.completeScheduledRun(alloc, sched_id, "", 1, true, 341_000, true);
+    defer to1.deinit(alloc);
+    const to2 = try registry.completeScheduledRun(alloc, sched_id, "", 1, true, 401_000, true);
+    defer to2.deinit(alloc);
+    var prio_notices = registry.takeNotices();
+    defer prio_notices.deinit(alloc);
+    // Timeout replaced pending failure (priority 3 > 2), and second identical timeout was deduped.
+    try std.testing.expectEqual(@as(usize, 1), prio_notices.items().len);
+    try std.testing.expectEqual(NoticePriority.timed_out, prio_notices.items()[0].kind.priority());
+    const to_body = try formatNoticeBody(alloc, prio_notices.items()[0]);
+    defer alloc.free(to_body);
+    try std.testing.expect(std.mem.find(u8, to_body, "check timed out after") != null);
+    try std.testing.expect(std.mem.find(u8, to_body, "retrying on schedule") != null);
+
+    // Revoking monitor produces an unexpected_stop notice (highest priority).
+    const rev = try registry.revokeMonitor(alloc, sched_id, "permission rule now denies this monitor");
+    defer rev.deinit(alloc);
+    var rev_notices = registry.takeNotices();
+    defer rev_notices.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), rev_notices.items().len);
+    try std.testing.expectEqual(NoticePriority.unexpected_stop, rev_notices.items()[0].kind.priority());
+
+    // 3. Stream unexpected stop (non-zero exit) warns, while clean exit 0 and `until` do not.
+    const crash_id = try registry.add(alloc, "shell-3", "crasher", "cmd", null);
+    defer alloc.free(crash_id);
+    const crashed = try registry.ingest(alloc, crash_id, "boom\n", .{ .completed = .{ .exit_code = 3 } }, 1000, true, true);
+    defer crashed.deinit(alloc);
+    var crash_notices = registry.takeNotices();
+    defer crash_notices.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), crash_notices.items().len);
+    const crash_body = try formatNoticeBody(alloc, crash_notices.items()[0]);
+    defer alloc.free(crash_body);
+    try std.testing.expectEqualStrings("Monitor mon-3 (crasher) stopped unexpectedly (exit 3).", crash_body);
+
+    const clean_id = try registry.add(alloc, "shell-4", "clean", "cmd", null);
+    defer alloc.free(clean_id);
+    const clean = try registry.ingest(alloc, clean_id, "done\n", .{ .completed = .{ .exit_code = 0 } }, 2000, true, true);
+    defer clean.deinit(alloc);
+    try std.testing.expect(!registry.hasPendingNotices());
+}
+
+test "monitor details: event 90 coinciding with a new failure or timeout still surfaces 10-left once in priority order" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    // Case A: event 90 is a brand-new failure (exit 9).
+    const id_fail = try registry.addScheduledCommand(alloc, "shell-1", "fail90", "cmd", "1m", 60_000, 100_000, null, testRunConfig());
+    defer alloc.free(id_fail);
+    var buf: [32]u8 = undefined;
+    for (1..90) |idx| {
+        const out = try std.mem.print(&buf, "ok-{d}\n", .{idx});
+        const r = try registry.completeScheduledRun(alloc, id_fail, out, 0, false, @intCast(idx * 60_000), true);
+        defer r.deinit(alloc);
+        if (idx == 1) {
+            try std.testing.expectEqual(IngestResult{ .skipped = .baseline_ok }, r);
+        } else {
+            try std.testing.expect(r == .post_event);
+        }
+    }
+    // Now at 88 emitted; emit #89 (ok, distinct output) then #90 (new exit 9 failure).
+    const r89 = try registry.completeScheduledRun(alloc, id_fail, "ok-90\n", 0, false, 6_000_000, true);
+    defer r89.deinit(alloc);
+    try std.testing.expect(r89 == .post_event);
+    try std.testing.expect(!registry.hasPendingNotices());
+
+    const r90 = try registry.completeScheduledRun(alloc, id_fail, "boom\n", 9, false, 6_060_000, true);
+    defer r90.deinit(alloc);
+    try std.testing.expect(r90 == .post_event);
+    var b90 = registry.takeNotices();
+    defer b90.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), b90.items().len);
+    // Higher-priority failure notice comes first, followed by one-time 10-left warning.
+    try std.testing.expectEqual(NoticeKind{ .failed = 9 }, b90.items()[0].kind);
+    try std.testing.expectEqual(NoticeKind{ .low_events = 10 }, b90.items()[1].kind);
+
+    // Event 91 with a different failure does NOT repeat low_events.
+    const r91 = try registry.completeScheduledRun(alloc, id_fail, "boom2\n", 11, false, 6_120_000, true);
+    defer r91.deinit(alloc);
+    var b91 = registry.takeNotices();
+    defer b91.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), b91.items().len);
+    try std.testing.expectEqual(NoticeKind{ .failed = 11 }, b91.items()[0].kind);
+
+    // Case B: event 90 is a brand-new timeout.
+    const id_to = try registry.addScheduledCommand(alloc, "shell-2", "to90", "cmd", "1m", 60_000, 100_000, null, testRunConfig());
+    defer alloc.free(id_to);
+    for (1..91) |idx| {
+        const out = try std.mem.print(&buf, "s-{d}\n", .{idx});
+        const r = try registry.completeScheduledRun(alloc, id_to, out, 0, false, @intCast(idx * 60_000), true);
+        defer r.deinit(alloc);
+    }
+    try std.testing.expect(!registry.hasPendingNotices());
+    const to90 = try registry.completeScheduledRun(alloc, id_to, "partial\n", 1, true, 7_000_000, true);
+    defer to90.deinit(alloc);
+    try std.testing.expect(to90 == .post_event);
+    var b_to = registry.takeNotices();
+    defer b_to.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), b_to.items().len);
+    try std.testing.expectEqual(NoticePriority.timed_out, b_to.items()[0].kind.priority());
+    try std.testing.expectEqual(NoticeKind{ .low_events = 10 }, b_to.items()[1].kind);
+}
+
+test "monitor details: optional preview and notice OOM never drops core delivery or blocks revocation" {
+    const alloc = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(alloc, .{});
+    var registry: Registry = .{ .alloc = failing.allocator() };
+    defer registry.deinit();
+
+    const s_id = try registry.add(alloc, "shell-1", "stream", "cmd", null);
+    defer alloc.free(s_id);
+    const c_id = try registry.addScheduledCommand(alloc, "", "sched", "cmd", "1m", 60_000, 100_000, null, testRunConfig());
+    defer alloc.free(c_id);
+
+    // Force every future registry-owned allocation (preview + notices) to fail with OOM.
+    failing.fail_index = failing.alloc_index;
+
+    // Stream event delivery succeeds even when preview & notice allocations fail.
+    const ev = try registry.ingest(alloc, s_id, "hello\n", .running, 1000, true, true);
+    defer ev.deinit(alloc);
+    try std.testing.expect(ev == .post_event);
+    try std.testing.expectEqualStrings("hello", ev.post_event.body);
+
+    // Scheduled failure delivery succeeds even when preview & failure notice allocations fail.
+    const sev = try registry.completeScheduledRun(alloc, c_id, "err\n", 7, false, 2000, true);
+    defer sev.deinit(alloc);
+    try std.testing.expect(sev == .post_event);
+
+    // Revocation succeeds and removes the monitor even when notice allocation fails.
+    const rev = try registry.revokeMonitor(alloc, c_id, "permission rule now denies this monitor");
+    defer rev.deinit(alloc);
+    try std.testing.expect(rev == .post_final);
+    try std.testing.expectEqual(EndReason.policy_denied, rev.post_final.reason);
+    try std.testing.expect(!registry.contains(c_id));
+}
+
+test "monitor log: snapshot derives the retained path without disk access" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    const id = try registry.add(alloc, "shell-1", "watch", "tail -f app.log", null);
+    defer alloc.free(id);
+
+    // Without noteLogWritten, snapshot sets has_log_file=false and log_path=null even with a valid home/session.
+    const rows0 = try registry.snapshotMenuRows(alloc, "/Users/example", "sess-1");
+    defer {
+        for (rows0) |row| row.deinit(alloc);
+        alloc.free(rows0);
+    }
+    try std.testing.expect(!rows0[0].has_log_file);
+    try std.testing.expect(rows0[0].log_path == null);
+
+    // After noteLogWritten, snapshot derives log_path purely in memory (even for a non-existent path: zero disk I/O).
+    registry.noteLogWritten(id);
+    const rows1 = try registry.snapshotMenuRows(alloc, "/nonexistent-home-no-disk-io", "sess-1");
+    defer {
+        for (rows1) |row| row.deinit(alloc);
+        alloc.free(rows1);
+    }
+    try std.testing.expect(rows1[0].has_log_file);
+    try std.testing.expect(std.mem.endsWith(u8, rows1[0].log_path.?, "mon-1.log"));
+
+    // A stopped monitor leaves the list.
+    const kept = registry.removeKeeping(id).?;
+    registry.freeKept(kept);
+    const rows2 = try registry.snapshotMenuRows(alloc, "/nonexistent-home-no-disk-io", "sess-1");
+    defer alloc.free(rows2);
+    try std.testing.expectEqual(@as(usize, 0), rows2.len);
 }
 
 test {

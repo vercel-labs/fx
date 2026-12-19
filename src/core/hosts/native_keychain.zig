@@ -78,24 +78,24 @@ const FindGenericPasswordFn = *const fn (
     item_ref: ?*?*anyopaque,
 ) callconv(.c) i32;
 
-pub const service_name = "FX_AI_GATEWAY_API_KEY";
-pub const gemini_api_key_service_name = "FX_GEMINI_API_KEY";
+const service_name = "FX_AI_GATEWAY_API_KEY";
+const gemini_api_key_service_name = "FX_GEMINI_API_KEY";
 /// The sign-in credentials the MCP engine hands fx to keep, a different format.
 /// Not `FX_MCP_OAUTH_CREDENTIALS_V2`: fx builds that still run read and
 /// rewrite that item (`mcp_host/credentials.zig` says why).
 pub const mcp_host_credentials_service_name = "FX_MCP_OAUTH_CREDENTIALS_V3";
-pub const oauth_session_service_name = "FX_OAUTH_SESSION_V1";
-pub const google_session_service_name = "FX_GOOGLE_SESSION_V1";
+const oauth_session_service_name = "FX_OAUTH_SESSION_V1";
+const google_session_service_name = "FX_GOOGLE_SESSION_V1";
 /// The fx login's sign-outs that its issuer did not confirm, kept to revoke
 /// later (`auth/pending_revocation.zig`).
-pub const oauth_pending_revocations_service_name = "FX_OAUTH_PENDING_REVOCATIONS_V1";
+const oauth_pending_revocations_service_name = "FX_OAUTH_PENDING_REVOCATIONS_V1";
 /// Google logins' sign-outs that Google did not confirm, kept the same way.
-pub const google_pending_revocations_service_name = "FX_GOOGLE_PENDING_REVOCATIONS_V1";
+const google_pending_revocations_service_name = "FX_GOOGLE_PENDING_REVOCATIONS_V1";
 /// MCP logins' sign-outs that their server did not confirm, kept the same way.
-pub const mcp_pending_revocations_service_name = "FX_MCP_PENDING_REVOCATIONS_V1";
+const mcp_pending_revocations_service_name = "FX_MCP_PENDING_REVOCATIONS_V1";
 
 /// Backing store for a resolved account name. Must outlive any argv built from it.
-pub const AccountBuffer = [256]u8;
+const AccountBuffer = [256]u8;
 
 const passwd_scratch_bytes = 2048;
 const max_mcp_credentials_bytes: usize = 1024 * 1024;
@@ -106,7 +106,7 @@ const max_oauth_pending_revocations_bytes: usize = 256 * 1024;
 /// How long one Keychain call may take, in milliseconds; leased locks held
 /// across Keychain calls allow each call this much (`shared/leased_lock.zig`).
 pub const keychain_call_ms: i64 = 10_000;
-pub const keychain_process_timeout: std.Io.Timeout = .{
+const keychain_process_timeout: std.Io.Timeout = .{
     .duration = .{
         .raw = .{ .nanoseconds = keychain_call_ms * std.time.ns_per_ms },
         .clock = .awake,
@@ -124,7 +124,7 @@ pub const max_prompt_value_bytes: usize = 128;
 pub const max_stored_key_bytes: usize = 8 * 1024;
 /// Largest stdout accepted from `security find-generic-password -w`: the
 /// largest stored value plus its trailing newline.
-pub const max_key_reply_bytes: usize = max_stored_key_bytes + 2;
+const max_key_reply_bytes: usize = max_stored_key_bytes + 2;
 const max_key_stderr_bytes: usize = 4 * 1024;
 
 pub const Error = error{
@@ -144,7 +144,7 @@ pub const Error = error{
 /// Pure check for the `security add-generic-password -w` prompt transport:
 /// empty values fail the write, while values longer than `max_prompt_value_bytes`
 /// or containing CR, LF, or NUL are refused before any process starts.
-pub fn validatePromptValue(value: []const u8) Error!void {
+fn validatePromptValue(value: []const u8) Error!void {
     if (value.len == 0) return error.KeychainWriteFailed;
     if (value.len > max_prompt_value_bytes) return error.KeychainValueUnsupported;
     for (value) |byte| {
@@ -153,7 +153,7 @@ pub fn validatePromptValue(value: []const u8) Error!void {
 }
 
 /// Pure decision: whether a raw `FX_DISABLE_KEYCHAIN` value turns off Keychain use.
-pub fn switchDisablesKeychain(env_value: ?[]const u8) bool {
+fn switchDisablesKeychain(env_value: ?[]const u8) bool {
     const value = env_value orelse return false;
     return std.mem.eql(u8, value, "1") or std.ascii.eqlIgnoreCase(value, "true");
 }
@@ -190,7 +190,7 @@ pub fn userDefaultKeychainAvailable(alloc: std.mem.Allocator) Error!bool {
     return userDefaultKeychainAvailableControlled(alloc, null);
 }
 
-pub fn userDefaultKeychainAvailableCancellable(
+fn userDefaultKeychainAvailableCancellable(
     alloc: std.mem.Allocator,
     cancel_flag: *const std.atomic.Value(bool),
 ) Error!bool {
@@ -526,7 +526,7 @@ fn storeValueArgv() [3][]const u8 {
 }
 
 /// The returned argv borrows `account_buf`, which must outlive it.
-pub fn storeInteractiveArgv(account_buf: *AccountBuffer) Error![8][]const u8 {
+fn storeInteractiveArgv(account_buf: *AccountBuffer) Error![8][]const u8 {
     try requireKeychainAllowed();
     return storeArgv(try accountName(account_buf));
 }
@@ -596,6 +596,55 @@ pub fn storeOAuthSession(value: []const u8) Error!void {
 
 pub fn deleteOAuthSession(alloc: std.mem.Allocator) Error!bool {
     return deleteMcpValueMac(alloc, effectiveServiceName(oauth_session_service_name));
+}
+
+/// One fx login per login key, each its own item: this prefix, then the key
+/// (`src/core/auth/login_store.zig` `validKey`). Old fx reads only
+/// `oauth_session_service_name`, so it never sees or overwrites these.
+const login_entry_service_prefix = "FX_OAUTH_LOGIN_V2.";
+const test_login_entry_service_prefix = "FX_TEST_OAUTH_LOGIN_V2.";
+/// The prefix and the longest key (`login_store.max_key_bytes`).
+const max_login_entry_service_bytes = 32 + 2 * 128 + 1;
+
+const LoginEntryService = struct {
+    bytes: [max_login_entry_service_bytes]u8 = undefined,
+    len: usize = 0,
+
+    fn of(key: []const u8) Error!LoginEntryService {
+        const prefix = if (builtin.is_test) test_login_entry_service_prefix else login_entry_service_prefix;
+        var service: LoginEntryService = .{};
+        if (key.len == 0 or prefix.len + key.len > service.bytes.len) return error.KeychainWriteFailed;
+        @memcpy(service.bytes[0..prefix.len], prefix);
+        @memcpy(service.bytes[prefix.len..][0..key.len], key);
+        service.len = prefix.len + key.len;
+        return service;
+    }
+
+    fn slice(self: *const LoginEntryService) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+pub fn loadLoginEntry(alloc: std.mem.Allocator, key: []const u8) Error!?[]u8 {
+    const service = try LoginEntryService.of(key);
+    return loadMcpValueMacControlled(alloc, service.slice(), null);
+}
+
+pub fn storeLoginEntry(key: []const u8, value: []const u8) Error!void {
+    try requireKeychainAllowed();
+    if (value.len == 0 or value.len > max_oauth_session_bytes) return error.KeychainWriteFailed;
+    const service = try LoginEntryService.of(key);
+    return storeMcpValueMac(service.slice(), value);
+}
+
+pub fn deleteLoginEntry(alloc: std.mem.Allocator, key: []const u8) Error!bool {
+    const service = try LoginEntryService.of(key);
+    return deleteMcpValueMac(alloc, service.slice());
+}
+
+pub fn loginEntryPresence(key: []const u8) Error!host.SecretStorePresence {
+    const service = try LoginEntryService.of(key);
+    return containsService(service.slice());
 }
 
 pub fn storeGoogleSession(value: []const u8) Error!void {
@@ -688,7 +737,7 @@ pub fn storeMcpHostCredentials(value: []const u8) Error!void {
     return error.UnsupportedPlatform;
 }
 
-pub fn deleteMcpHostCredentials(alloc: std.mem.Allocator) Error!bool {
+fn deleteMcpHostCredentials(alloc: std.mem.Allocator) Error!bool {
     return deleteMcpValueMac(alloc, effectiveServiceName(mcp_host_credentials_service_name));
 }
 

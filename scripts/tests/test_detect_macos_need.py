@@ -1449,15 +1449,15 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         return [line for line in block.splitlines() if line.strip() and not line.lstrip().startswith("#")]
 
     def test_a_concurrency_reader_reads_a_header_with_a_comment(self) -> None:
-        # The deep review of #6524: `code.index("concurrency:")` failed on a
-        # header with a comment after it, which GitHub reads well.
+        # GitHub reads a header with a comment after it, which a plain
+        # `code.index("concurrency:")` would miss.
         workflow = "on:\n  pull_request:\nconcurrency: # one\n  # group: decoy\n  group: g # why\n  cancel-in-progress: true\njobs:\n"
         self.assertEqual(["  group: g # why", "  cancel-in-progress: true"], self._concurrency_lines(workflow))
         self.assertEqual(("g", "true"), concurrency(workflow))
 
     def test_a_job_field_reader_reads_the_value_without_its_comment(self) -> None:
-        # The deep review of #6760: a comment after `name:` or `if:` read as
-        # part of the value, so the check name could never match.
+        # A comment after `name:` or `if:` is not part of the value, or the
+        # check name could never match.
         lines = ["jobs:", "  macos:", "    name: macOS arm64 # required", "    if:\talways()\t# tab", "    steps:", "      - name: deeper"]
         self.assertEqual("macOS arm64", self._job_field(lines, "macos", "name"))
         self.assertEqual("always()", self._job_field(lines, "macos", "if"))
@@ -1674,8 +1674,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             _workflow_triggers("on: [push]\n")
 
-    # FXC-2555: workflow shapes and events that the label guard once read wrong
-    # and passed without a word.
+    # Workflow shapes and events that the label guard must not read wrong
+    # and pass without a word.
     LABEL_FIXTURE_HEAD = (
         "name: Fixture\n"
         "on:\n"
@@ -1753,7 +1753,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "on:\n  pull_request:\n      types: [labeled]\n",
             "on:\n  pull_request:\n   types: [labeled]\n",
             "on:\n  - push\n",
-            # The deep review of #6161: a `#` glued to the colon or to `{}`
+            # A `#` glued to the colon or to `{}`
             # is no comment, as YAML reads it.
             "on:\n  pull_request:#labeled\n    types: [labeled]\n",
             "on:\n  workflow_dispatch: {}#manual\n",
@@ -1763,8 +1763,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 _workflow_triggers(bad)
 
     def test_f2_label_guard_refuses_a_setting_under_an_empty_trigger(self) -> None:
-        # The deep review of #6524: YAML refuses a block under `{}`, but the
-        # guard read its settings as the trigger's.
+        # YAML refuses a block under `{}`, so the guard does not read its
+        # settings as the trigger's.
         for bad in (
             "on:\n  pull_request: {}\n    types: [labeled]\n",
             "on:\n  workflow_dispatch: {} # none\n      inputs: x\n",
@@ -1774,8 +1774,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         self.assertEqual({"workflow_dispatch": set()}, _workflow_triggers("on:\n  workflow_dispatch: {}\n    # inputs:\n"))
 
     def test_f2_label_guard_refuses_a_tab_in_an_indent(self) -> None:
-        # The deep review of #6524: a tab-indented line ended a types list or
-        # an if: value, so its later lines dropped out of the check unseen.
+        # A tab-indented line fails the read, so it never ends a types list or
+        # an if: value and drops its later lines out of the check unseen.
         with self.assertRaisesRegex(AssertionError, "a tab in the indent"):
             _types_value("", ["      - opened", "      \t- labeled"])
         for bad in (
@@ -1813,10 +1813,10 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 _job_if(bad, "j")
 
     def test_f2_label_guard_reads_headers_with_the_shared_patterns(self) -> None:
-        # The deep review of #6193 (R1.8): the trigger and job header patterns
-        # were copies of workflow_text's. The guard now reads triggers with
-        # TRIGGER_HEADER_LINE, whose group 2 is `{}`, and jobs only through
-        # workflow_jobs, so a refusal names the workflow and the line.
+        # The guard shares workflow_text's trigger and job header patterns
+        # (R1.8): it reads triggers with TRIGGER_HEADER_LINE, whose group 2 is
+        # `{}`, and jobs only through workflow_jobs, so a refusal names the
+        # workflow and the line.
         self.assertIs(workflow_text.TRIGGER_HEADER_LINE, TRIGGER_HEADER_LINE)
         self.assertEqual("{}", TRIGGER_HEADER_LINE.fullmatch("  workflow_dispatch: {} # manual").group(2))
         self.assertIsNone(TRIGGER_HEADER_LINE.fullmatch("  pull_request: # labels").group(2))
@@ -1840,7 +1840,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "  model:\n" + guarded + "  evil: {runs-on: ubuntu-latest}\n",
             "  model:\n" + guarded + "  evil :\n    runs-on: ubuntu-latest\n",
             "  model:\n" + guarded + "   evil:\n    runs-on: ubuntu-latest\n",
-            # The deep review of #6161: a `#` glued to the colon makes no job
+            # A `#` glued to the colon makes no job
             # header, so the job would join the one above it.
             "  model:\n" + guarded + "  evil:#note\n    runs-on: ubuntu-latest\n",
         ):
@@ -1884,7 +1884,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         self.assertEqual(["tla-mods.yml is in LABEL_WORKFLOW_LABELS but has no label trigger"], problems)
 
     def test_f2_label_guard_reads_explicit_indent_block_ifs(self) -> None:
-        # FXC-2587: with an indentation indicator, a block if: may hold a line
+        # With an indentation indicator, a block if: may hold a line
         # less deep than its first one, and that line is part of the value.
         for header in (">1", ">-1", ">1-", "|1", "|-1", "|1-"):
             body = (
@@ -1911,7 +1911,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 _job_if(bad, "j")
 
     def test_f2_label_guard_refuses_a_job_key_it_cannot_read(self) -> None:
-        # FXC-2587: a quoted or spaced key, such as "needs" or "if", would hide
+        # A quoted or spaced key, such as "needs" or "if", would hide
         # the setting from the check, so every 4-space key in a job is a plain word.
         guarded = "    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'\n"
         for key in ('"needs": [setup]', "'needs': [setup]", "needs : [setup]", "\"if\": github.event_name == 'push'", "{runs-on: x}"):
@@ -1920,7 +1920,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 self._problems_with("tla-mods.yml", text)
 
     def test_cases_give_non_pr_events_no_pull_request(self) -> None:
-        # FXC-2594: a push, a manual dispatch, or a merge queue run has no pull
+        # A push, a manual dispatch, or a merge queue run has no pull
         # request, so its state, number, and head repository are null, as in
         # GitHub Actions; the evaluator would read a missing state as open.
         for case in self.CASES:

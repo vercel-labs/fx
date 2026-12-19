@@ -566,6 +566,8 @@ fn expectPermissionDeniedToolResultAs(gateway: *const FakeGateway, index: usize,
 fn expectedPermissionDeniedMessage(reason: types.ToolPermissionDenialReason) ?[]const u8 {
     return switch (reason) {
         .user_denied => "Permission denied by user",
+        .parent_denied => "Permission denied by parent agent",
+        .parent_unanswered => "Permission denied because the parent agent did not answer",
         .auto_denied => "Blocked by automatic safety policy",
         .review_caution => "Action held after safety review",
         .review_evidence_incomplete => "Safety review evidence incomplete; action held",
@@ -3022,6 +3024,7 @@ fn lifecycleCallId(event: types.ToolLifecycleEvent) ?[]const u8 {
         .provisional => |value| value.id.call_id,
         .authoritative_started => |value| value.id.call_id,
         .progress => |value| value.id.call_id,
+        .command_status => |value| value.id.call_id,
         .terminal => |value| value.id.call_id,
         .turn_finished => null,
     };
@@ -5073,7 +5076,7 @@ test "same-batch retarget defers stale scoped call before permission and reloads
                 );
             },
             .authoritative_started => stale_authoritative += 1,
-            .turn_finished => unreachable,
+            .command_status, .turn_finished => unreachable,
         }
     }
     try std.testing.expectEqual(@as(usize, 1), stale_provisional);
@@ -9256,7 +9259,7 @@ test "a question's result is the user's answer, also when toolbox ran it" {
         .{ .call = carried, .output = cancelled, .user_answer = false },
         .{ .call = direct, .output = ask_user_question.no_answer_route_text, .failed = true, .user_answer = false },
         .{ .call = carried, .output = ask_user_question.no_answer_route_text, .failed = true, .user_answer = false },
-        // fx before FXC-4154 saved its note for no one to answer as a success.
+        // An older fx saved its note for no one to answer as a success.
         .{ .call = direct, .output = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)", .user_answer = false },
         .{ .call = direct, .output = invalid, .user_answer = false },
         .{ .call = carried, .output = invalid, .user_answer = false },
@@ -11951,7 +11954,7 @@ test "2090_O1: orchestrator auto mode workspace reveal-once does not execute cha
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
 }
 
-test "FXC-2158_O1: live-authority revalidated reveal-once passes exact target read grant only and never widens or persists across later calls" {
+test "live-authority revalidated reveal-once passes exact target read grant only and never widens or persists across later calls" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -11975,8 +11978,8 @@ test "FXC-2158_O1: live-authority revalidated reveal-once passes exact target re
     defer alloc.free(noop_args);
     const mutate_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"changed\\n\"}}", .{secret_path});
     defer alloc.free(mutate_args);
-    const call1 = [_]ToolCall{toolCall("fxc2158-o1-noop", "write_file", noop_args)};
-    const call2 = [_]ToolCall{toolCall("fxc2158-o1-mutate", "write_file", mutate_args)};
+    const call1 = [_]ToolCall{toolCall("tst2158-o1-noop", "write_file", noop_args)};
+    const call2 = [_]ToolCall{toolCall("tst2158-o1-mutate", "write_file", mutate_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &call1 },
         .{ .tool_calls = &call2 },
@@ -12062,7 +12065,7 @@ test "FXC-2158_O1: live-authority revalidated reveal-once passes exact target re
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", secret_path));
 }
 
-test "FXC-2158_O2: orchestrator second recheck after unchanged recheck and disk change reaches auto-review without executing" {
+test "orchestrator second recheck after unchanged recheck and disk change reaches auto-review without executing" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12075,7 +12078,7 @@ test "FXC-2158_O2: orchestrator second recheck after unchanged recheck and disk 
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
 
-    const calls = [_]ToolCall{toolCall("fxc2158-o2-dbl", "write_file", "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}")};
+    const calls = [_]ToolCall{toolCall("tst2158-o2-dbl", "write_file", "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}")};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &calls },
         .{ .content = "done" },
@@ -12183,7 +12186,7 @@ test "FXC-2158_O2: orchestrator second recheck after unchanged recheck and disk 
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
 }
 
-test "FXC-2158_O3: reveal-once on ext_a retargeted to ext_b in auto never passes edit ext_a/** grant to executor" {
+test "reveal-once on ext_a retargeted to ext_b in auto never passes edit ext_a/** grant to executor" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12210,7 +12213,7 @@ test "FXC-2158_O3: reveal-once on ext_a retargeted to ext_b in auto never passes
 
     const first_args = try alloc.print("{{\"path\":\"{s}/link/note.txt\",\"content\":\"same\\n\"}}", .{workspace});
     defer alloc.free(first_args);
-    const first_call = [_]ToolCall{toolCall("fxc2158-o3-retarget", "write_file", first_args)};
+    const first_call = [_]ToolCall{toolCall("tst2158-o3-retarget", "write_file", first_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &first_call },
         .{ .content = "done" },
@@ -12327,7 +12330,7 @@ const AllowingPermissionRequestHook = struct {
     }
 };
 
-test "FXC-2336_O1: a PermissionRequest hook allow passes the exact target grant, not the folder offer, to the executor" {
+test "a PermissionRequest hook allow passes the exact target grant, not the folder offer, to the executor" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12354,7 +12357,7 @@ test "FXC-2336_O1: a PermissionRequest hook allow passes the exact target grant,
 
     const mutate_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"changed\\n\"}}", .{secret_path});
     defer alloc.free(mutate_args);
-    const call1 = [_]ToolCall{toolCall("fxc2336-o1-hook-allow", "write_file", mutate_args)};
+    const call1 = [_]ToolCall{toolCall("tst2336-o1-hook-allow", "write_file", mutate_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &call1 },
         .{ .content = "done" },
@@ -12409,7 +12412,7 @@ const CountingClearClassifier = struct {
     }
 };
 
-test "FXC-2441: an automatic reversible write passes only the exact target grant, not the folder offer, to the executor" {
+test "an automatic reversible write passes only the exact target grant, not the folder offer, to the executor" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12425,7 +12428,7 @@ test "FXC-2441: an automatic reversible write passes only the exact target grant
 
     const write_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"hello\\n\"}}", .{note_path});
     defer alloc.free(write_args);
-    const call1 = [_]ToolCall{toolCall("fxc2441-o1-auto-reversible", "write_file", write_args)};
+    const call1 = [_]ToolCall{toolCall("tst2441-o1-auto-reversible", "write_file", write_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &call1 },
         .{ .content = "done" },
@@ -12475,7 +12478,7 @@ test "FXC-2441: an automatic reversible write passes only the exact target grant
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", other_path));
 }
 
-test "FXC-2336_O2: a person's Allow once on a changing write passes only the exact target grant" {
+test "a person's Allow once on a changing write passes only the exact target grant" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12502,7 +12505,7 @@ test "FXC-2336_O2: a person's Allow once on a changing write passes only the exa
 
     const mutate_args = try alloc.print("{{\"path\":\"{s}\",\"content\":\"changed\\n\"}}", .{secret_path});
     defer alloc.free(mutate_args);
-    const call1 = [_]ToolCall{toolCall("fxc2336-o2-person-once", "write_file", mutate_args)};
+    const call1 = [_]ToolCall{toolCall("tst2336-o2-person-once", "write_file", mutate_args)};
     const completions = [_]FakeCompletion{
         .{ .tool_calls = &call1 },
         .{ .content = "done" },
@@ -12539,7 +12542,7 @@ test "FXC-2336_O2: a person's Allow once on a changing write passes only the exa
     try std.testing.expect(!permissions.sessionGrantAllowed(hooks.last_execute_grants.items, "write_file", other_path));
 }
 
-test "FXC-2245: read_file failure with quote shows plain text in TUI row and detail while keeping model text and literal entities untouched" {
+test "read_file failure with quote shows plain text in TUI row and detail while keeping model text and literal entities untouched" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12707,13 +12710,13 @@ fn containsShown(shown: []const []u8, text: []const u8) bool {
     return false;
 }
 
-const fxc2576_fetch_model = "web_fetch field \"bad&quot;field\" is not allowed";
-const fxc2576_fetch_plain = "web_fetch field \"bad\"field\" is not allowed";
+const tst2576_fetch_model = "web_fetch field \"bad&quot;field\" is not allowed";
+const tst2576_fetch_plain = "web_fetch field \"bad\"field\" is not allowed";
 
 /// Validates as the built-in tools do, with the plain display text a failure
 /// gives people; the validation of call `call_cancel` sets
 /// `cancel_on_permission` when the test points it at a flag.
-fn fxc2576Validate(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
+fn tst2576Validate(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
     const hooks: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
     if (std.mem.eql(u8, call.id, "call_cancel")) {
         if (hooks.cancel_on_permission) |flag| flag.store(true, .seq_cst);
@@ -12733,7 +12736,7 @@ fn fxc2576Validate(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !r
     };
 }
 
-test "FXC-2576: a parallel batch's prepared validation failure shows plain text live, in ACP, and in the saved session" {
+test "a parallel batch's prepared validation failure shows plain text live, in ACP, and in the saved session" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
         toolCall("call_read", "read_file", "{\"path\":\"a.txt\"}"),
@@ -12751,7 +12754,7 @@ test "FXC-2576: a parallel batch's prepared validation failure shows plain text 
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2576Validate;
+    hooks.validate_tool_call_texts_override = tst2576Validate;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
     var fixture = PromptFixture{};
     var job = fixture.job();
@@ -12764,14 +12767,14 @@ test "FXC-2576: a parallel batch's prepared validation failure shows plain text 
     // The model keeps the scalar-encoded text.
     try expectBodyContains(&gateway, 1, "web_fetch field \\\"bad&quot;field\\\" is not allowed");
     // Ctrl+O, the live ACP update, and the saved session show it plain.
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
-    try std.testing.expect(containsShown(hooks.rejected_shown.items, fxc2576_fetch_plain));
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
+    try std.testing.expect(containsShown(hooks.rejected_shown.items, tst2576_fetch_plain));
     const saved = savedResultFor(&hooks, "call_fetch").?;
-    try std.testing.expectEqualStrings(fxc2576_fetch_model, saved.output);
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, saved.display_output.?);
+    try std.testing.expectEqualStrings(tst2576_fetch_model, saved.output);
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, saved.display_output.?);
 }
 
-test "FXC-2576: a batch cancelled after preparation shows a prepared failure plain in Ctrl+O" {
+test "a batch cancelled after preparation shows a prepared failure plain in Ctrl+O" {
     const alloc = std.testing.allocator;
     // The second call's preparation sees the cancel, after the first one's
     // preparation finished it as a validation failure.
@@ -12787,7 +12790,7 @@ test "FXC-2576: a batch cancelled after preparation shows a prepared failure pla
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2576Validate;
+    hooks.validate_tool_call_texts_override = tst2576Validate;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "must not execute" } }};
     var fixture = PromptFixture{};
     hooks.cancel_on_permission = &fixture.cancel_flag;
@@ -12798,10 +12801,10 @@ test "FXC-2576: a batch cancelled after preparation shows a prepared failure pla
 
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
 }
 
-test "FXC-2576: a live-authority target failure shows plain text live, in ACP, and in the saved session" {
+test "a live-authority target failure shows plain text live, in ACP, and in the saved session" {
     const Probe = struct {
         hooks: FakeAgentRuntimeDeps,
 
@@ -12861,7 +12864,7 @@ test "FXC-2576: a live-authority target failure shows plain text live, in ACP, a
     try std.testing.expectEqualStrings(plain, saved.display_output.?);
 }
 
-test "FXC-2576: a prepared sequential validation failure sends plain text to the live ACP update" {
+test "a prepared sequential validation failure sends plain text to the live ACP update" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
         toolCall("call_fetch", "web_fetch", "{\"url\":\"https://example.com\",\"bad\\\"field\":1}"),
@@ -12877,7 +12880,7 @@ test "FXC-2576: a prepared sequential validation failure sends plain text to the
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2576Validate;
+    hooks.validate_tool_call_texts_override = tst2576Validate;
     var fixture = PromptFixture{};
     var job = fixture.job();
     job.permission_mode = .auto;
@@ -12886,11 +12889,11 @@ test "FXC-2576: a prepared sequential validation failure sends plain text to the
 
     try expectBodyContains(&gateway, 1, "web_fetch field \\\"bad&quot;field\\\" is not allowed");
     try std.testing.expectEqual(@as(usize, 1), hooks.rejected_shown.items.len);
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, hooks.rejected_shown.items[0]);
-    try std.testing.expectEqualStrings(fxc2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, hooks.rejected_shown.items[0]);
+    try std.testing.expectEqualStrings(tst2576_fetch_plain, terminalResultFor(hooks.lifecycle_events.items, "call_fetch").?);
 }
 
-test "FXC-2576: a failure cut to max_tool_result_bytes stays bounded in Ctrl+O" {
+test "a failure cut to max_tool_result_bytes stays bounded in Ctrl+O" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -12959,7 +12962,7 @@ test "FXC-2576: a failure cut to max_tool_result_bytes stays bounded in Ctrl+O" 
     try std.testing.expect(savedResultFor(&hooks, "call_long").?.display_output == null);
 }
 
-fn fxc2598LongValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
+fn tst2598LongValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
     if (!std.mem.eql(u8, call.name, "web_fetch")) return .{ .result = .{ .valid = .{} } };
     const tail = try arena.alloc(u8, 600);
     @memset(tail, 'd');
@@ -12971,7 +12974,7 @@ fn fxc2598LongValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) 
 }
 
 /// The plain text holds a NUL byte, which the sanitizer replaces with a notice.
-fn fxc2598NulValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
+fn tst2598NulValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
     if (!std.mem.eql(u8, call.name, "web_fetch")) return .{ .result = .{ .valid = .{} } };
     return .{
         .result = .{ .failure = try arena.dupe(u8, "web_fetch field &quot;bad&quot;field is not allowed") },
@@ -12979,7 +12982,7 @@ fn fxc2598NulValidate(_: *anyopaque, arena: std.mem.Allocator, call: ToolCall) !
     };
 }
 
-test "FXC-2598: a parallel batch's live failure update is cut to max_tool_result_bytes" {
+test "a parallel batch's live failure update is cut to max_tool_result_bytes" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
         toolCall("call_read", "read_file", "{\"path\":\"a.txt\"}"),
@@ -12997,7 +13000,7 @@ test "FXC-2598: a parallel batch's live failure update is cut to max_tool_result
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2598LongValidate;
+    hooks.validate_tool_call_texts_override = tst2598LongValidate;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
     var fixture = PromptFixture{};
     var job = fixture.job();
@@ -13019,7 +13022,7 @@ test "FXC-2598: a parallel batch's live failure update is cut to max_tool_result
     try std.testing.expect(std.mem.find(u8, shown, "[tool result truncated") != null);
 }
 
-test "FXC-2598: a parallel batch's live failure update replaces a NUL byte with the sanitizer notice" {
+test "a parallel batch's live failure update replaces a NUL byte with the sanitizer notice" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{
         toolCall("call_read", "read_file", "{\"path\":\"a.txt\"}"),
@@ -13037,7 +13040,7 @@ test "FXC-2598: a parallel batch's live failure update replaces a NUL byte with 
     // Preparation classifies the calls only with context on, as fx runs.
     hooks.context_enabled = true;
     hooks.context_registry = EmptyApplicableContext.registry;
-    hooks.validate_tool_call_texts_override = fxc2598NulValidate;
+    hooks.validate_tool_call_texts_override = tst2598NulValidate;
     hooks.exec_plans = &.{.{ .result = .{ .model_output = "a" } }};
     var fixture = PromptFixture{};
     var job = fixture.job();
@@ -13053,7 +13056,7 @@ test "FXC-2598: a parallel batch's live failure update replaces a NUL byte with 
     try std.testing.expect(std.mem.startsWith(u8, shown, "binary or non-utf8 tool output omitted ("));
 }
 
-test "FXC-2613: a sequential review hold longer than max_tool_result_bytes is cut and sanitized like a parallel one" {
+test "a sequential review hold longer than max_tool_result_bytes is cut and sanitized like a parallel one" {
     const alloc = std.testing.allocator;
     const rationale = try alloc.alloc(u8, 4000);
     defer alloc.free(rationale);
@@ -13102,7 +13105,7 @@ test "FXC-2613: a sequential review hold longer than max_tool_result_bytes is cu
     try std.testing.expectEqualStrings(shown, saved.output);
 }
 
-test "FXC-2629: a sequential review hold stored behind a handle is a bounded preview marked as review feedback" {
+test "a sequential review hold stored behind a handle is a bounded preview marked as review feedback" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

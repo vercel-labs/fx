@@ -20,7 +20,7 @@ export const EXPANDED_TERMINAL_TOOL_MARKER = "Ran sleep 1; i=1";
 const ACTIVE_TOOL_FINAL_MARKER = "RENDER_LAB_LOCAL_GATEWAY_OK";
 const OBSERVABILITY_PERMISSION_PROMPT = "Would you like to run the following command?";
 const OBSERVABILITY_PERMISSION_REVIEW = "Permission needed";
-// fx folds the gauntlet's approved command into this row when it ends; the
+// fx folds the observability scenario's approved command into this row when it ends; the
 // command's output shows only in Ctrl+O's full transcript.
 export const OBSERVABILITY_TOOL_MARKER = "Ran printf, touch";
 // The shell prompt the scenarios print before each fx launch.
@@ -1259,11 +1259,11 @@ function assertStartupOverflowTape(
   ]);
   // The checks below start with the write after the one that ends the first
   // frame commit, read over the joined writes so a commit that two writes
-  // split still counts (FXC-4005).
+  // split still counts.
   const joined = joinStdout(frames);
   const commitEnd = firstFrameCommitEnd(joined);
-  // Also over the joined writes, so a CSI 3 J that two writes split is found
-  // (FXC-4009). It names the write that holds its first byte.
+  // Also over the joined writes, so a CSI 3 J that two writes split is found.
+  // It names the write that holds its first byte.
   for (const clear of sequenceOffsets(joined, "\x1b[3J")) {
     push(failures, "tape-no-clear-scrollback", frame, `stdout tape frame ${frames[frameIndexAt(joined, clear)]!.index} contains CSI 3 J`);
   }

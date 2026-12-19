@@ -97,7 +97,7 @@ def _find_llvm_tools() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathli
     It looks only in the folder `FX_PGSO_TEST_LLVM_BIN` names, the Homebrew
     installs, and `PATH`, and runs `opt --version` on what it finds there.
     A shared temp folder such as /tmp is never searched, since another
-    account on the host could put an `opt` there (vercel-labs/fx/156).
+    account on the host could put an `opt` there.
     """
     candidates: list[pathlib.Path] = []
     if env_bin := os.environ.get("FX_PGSO_TEST_LLVM_BIN"):
@@ -130,7 +130,7 @@ def _find_llvm_tools() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathli
 class LlvmToolDiscoveryTests(unittest.TestCase):
     """Discovery runs `opt --version` on what it finds, so it must look only
     where the developer chose or a trusted install put LLVM, never in a
-    folder that another account on the host can write (vercel-labs/fx/156)."""
+    folder that another account on the host can write."""
 
     def _programs_discovery_runs(self, environ: dict[str, str]) -> list[str]:
         ran: list[str] = []
@@ -258,6 +258,32 @@ class ColdPreMinsizeUnitTests(unittest.TestCase):
         # Zero-count profile returns empty set.
         zero_text = ":ir\n\nfx;zero_fn\n# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n0\n\n"
         self.assertEqual(set(), mod.profile_hot_function_names(zero_text))
+
+    def test_profile_names_keep_zig_sentinel_slice_colons(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        sentinel = "array_list.Aligned([:0]const u8,null).append"
+        pointer = "mem.span__anon_1([*:0]const u8)"
+        bracket_first = "Sentinel[:0].get"
+        string_argument = 'Named("key:value").get'
+        proftext = (
+            ":ir\n"
+            f"fx;{sentinel}\n"
+            "# Func Hash:\n1\n# Num Counters:\n1\n# Counter Values:\n900\n\n"
+            f"{pointer}\n"
+            "# Func Hash:\n2\n# Num Counters:\n1\n# Counter Values:\n800\n\n"
+            "path/file.zig:hot_b\n"
+            "# Func Hash:\n3\n# Num Counters:\n1\n# Counter Values:\n700\n\n"
+            f"{bracket_first}\n"
+            "# Func Hash:\n4\n# Num Counters:\n1\n# Counter Values:\n600\n\n"
+            f"{string_argument}\n"
+            "# Func Hash:\n5\n# Num Counters:\n1\n# Counter Values:\n500\n\n"
+            "fx;cold_c\n"
+            "# Func Hash:\n6\n# Num Counters:\n1\n# Counter Values:\n1\n\n"
+        )
+        everything = {sentinel, pointer, "hot_b", bracket_first, string_argument, "cold_c"}
+        self.assertEqual(everything, mod.profiled_function_names(proftext))
+        self.assertEqual(everything - {"cold_c"}, mod.profile_hot_function_names(proftext, cutoff=990_000))
 
     def test_check_profile_summary_aborts_on_any_field_change(self) -> None:
         from scripts.pgso import ir_cold_pre_minsize as mod
@@ -955,6 +981,76 @@ elif cmd == "rename-profile":
             "warning: hot no-outline inspection failed (ui_activity): inspect tool missing",
             warn_buf.getvalue(),
         )
+
+    def test_cancelled_hot_inspection_propagates_and_removes_its_json(self) -> None:
+        from scripts.pgso.runner import PipelineCancelled
+
+        def cancel_after_partial_write(_toolchain, _paths, _bitcode, json_path, _log_name):
+            json_path.write_text("{")
+            raise PipelineCancelled("pipeline cancelled by SIGTERM")
+
+        early_calls = [0]
+
+        def fail_base_then_cancel(*args):
+            early_calls[0] += 1
+            if early_calls[0] == 1:
+                raise PgsoError("base inspect failure")
+            cancel_after_partial_write(*args)
+
+        def cancelling_unlink(original):
+            def unlink(path, *args, **kwargs):
+                if path.name.endswith(".hot-inspect.json"):
+                    original(path, *args, **kwargs)
+                    raise PipelineCancelled("pipeline cancelled by SIGINT")
+                return original(path, *args, **kwargs)
+
+            return unlink
+
+        cases = {
+            "disabled": (dict(enable_cold_pre_minsize=False), cancel_after_partial_write, None, "SIGTERM"),
+            "early-fallback": ({}, fail_base_then_cancel, None, "SIGTERM"),
+            "cancel-during-warning-cleanup": (
+                dict(enable_cold_pre_minsize=False),
+                PgsoError("inspect tool missing"),
+                cancelling_unlink,
+                "SIGINT",
+            ),
+        }
+        for name, (kwargs, inspect_effect, unlink_wrapper, signal_name) in cases.items():
+            with self.subTest(name):
+                paths = PipelinePaths.create(self.root / f"cancel-{name}", selector="ui_activity")
+                paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed")
+                paths.merged_profile.parent.mkdir(parents=True, exist_ok=True)
+                paths.merged_profile.write_bytes(b"prof")
+                actions = self.root / f"cancel-{name}.log"
+                inspect_json = paths.candidate / f"{paths.binary_name}.hot-inspect.json"
+                buf = io.StringIO()
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(contextlib.redirect_stdout(buf))
+                    stack.enter_context(
+                        mock.patch.object(pipeline, "_inspect_bitcode_functions", side_effect=inspect_effect)
+                    )
+                    if unlink_wrapper is not None:
+                        inspect_json.parent.mkdir(parents=True, exist_ok=True)
+                        inspect_json.write_text("{")
+                        stack.enter_context(
+                            mock.patch.object(
+                                pathlib.Path,
+                                "unlink",
+                                autospec=True,
+                                side_effect=unlink_wrapper(pathlib.Path.unlink),
+                            )
+                        )
+                    with self.assertRaisesRegex(PipelineCancelled, signal_name):
+                        apply_profile(
+                            self._fake_toolchain(actions=actions),
+                            paths,
+                            sha256_file(paths.bitcode),
+                            production_flags=True,
+                            **kwargs,
+                        )
+                self.assertFalse(os.path.lexists(inspect_json))
+                self.assertNotIn(" no-outline ", actions.read_text() if actions.exists() else "")
 
     def test_profile_hot_inlined_callee_is_excluded_from_initial_cold_mark(self) -> None:
         from scripts.pgso import platforms

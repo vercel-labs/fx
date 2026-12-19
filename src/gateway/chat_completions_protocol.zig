@@ -235,13 +235,28 @@ fn maskJsonSecrets(arena: Allocator, scratch: *std.heap.ArenaAllocator, value: *
         .object => |*fields| {
             var masked: std.json.ObjectMap = .empty;
             for (fields.keys(), fields.values()) |key, *field| {
-                try maskJsonSecrets(arena, scratch, field, forms);
+                if (isSecretField(key, field.*)) {
+                    field.* = .{ .string = text_utils.redaction_marker };
+                } else try maskJsonSecrets(arena, scratch, field, forms);
                 try masked.put(arena, try maskSecretText(arena, scratch, key, forms), field.*);
             }
             value.* = .{ .object = masked };
         },
         else => {},
     }
+}
+
+/// Whether `value` is a secret by the name of its field alone: a string or a
+/// number under a decoded `key` that the one key rule names
+/// (`text_utils.isSecretKey`), other than a count such as `max_tokens`. Each
+/// string is masked apart from its key, so an opaque password of no known
+/// shape is found only here.
+fn isSecretField(key: []const u8, value: std.json.Value) bool {
+    switch (value) {
+        .string, .number_string, .integer, .float => {},
+        else => return false,
+    }
+    return text_utils.isSecretKey(key) and !text_utils.isCountKey(key);
 }
 
 /// `text` with each held secret, given by its `forms`, masked first, with
@@ -439,6 +454,16 @@ test "redact_error_detail masks every known token shape, in JSON strings and key
     try std.testing.expectEqualStrings("rejected [redacted] here", plain);
 }
 
+test "redact_error_detail masks the value of a secret-named JSON field" {
+    const alloc = std.testing.allocator;
+    const raw = "{\"error\":{\"type\":\"upstream_auth\",\"password\":\"opaque-pass-value-7Qm2\",\"max_tokens\":4096}}";
+    const detail = try redact_error_detail(alloc, raw, &.{"fixture-secret-key"});
+    defer alloc.free(detail);
+    try std.testing.expect(std.mem.find(u8, detail, "opaque-pass-value-7Qm2") == null);
+    try std.testing.expect(std.mem.find(u8, detail, "upstream_auth") != null);
+    try std.testing.expect(std.mem.find(u8, detail, "4096") != null);
+}
+
 test "redact_error_detail masks a key that a cut marker ends, in JSON strings and in plain text" {
     const alloc = std.testing.allocator;
     const json_detail = try redact_error_detail(alloc, "{\"error\":{\"message\":\"rejected ghp_SplitValue123456... and sk-proj-abc\\u2026\"}}", &.{"credential-not-quoted"});
@@ -460,7 +485,7 @@ test "redact_error_detail masks a key that a cut marker ends, in JSON strings an
 }
 
 test "redact_error_detail holds a bounded amount of memory for many strings and large held secrets" {
-    // vercel-labs/fx/242: a small error body of many short strings, with
+    // A small error body of many short strings, with
     // several large headers, must not make fx hold a copy of every secret
     // for each string.
     const string_count = 2000;
@@ -1233,15 +1258,16 @@ pub const Reducer = struct {
 
     /// Gives every call the id it keeps in fx (`tool_call_ids.ReplyIds`).
     fn assign_tool_ids(self: *Reducer) Error!void {
-        // Reserve every synthesized live id that will become a call's
-        // `provisional_id`, so a late wire id on another call cannot take it
-        // as a final id and collide during reconciliation.
+        // Live ids belong to the calls that published them, not to the lowest index.
         for (self.tools.items) |tool| {
             const live = tool.live_id orelse continue;
-            if (tool.id) |source| if (std.mem.eql(u8, source, live)) continue;
-            try self.call_ids.keep(live);
+            if (self.call_ids.taken.contains(live)) {
+                // A repeat may publish an earlier id only while its name and arguments still match.
+                if (!try self.call_ids.sameCallAgain(live, tool.name.items, tool.arguments.items)) return error.ConflictingIdentity;
+            } else try self.call_ids.keep(live);
         }
         for (self.tools.items) |*tool| {
+            if (tool.live_id) |live| if (tool.id) |source| if (std.mem.eql(u8, source, live)) continue;
             if (try self.call_ids.sameCallAgain(tool.id, tool.name.items, tool.arguments.items)) continue;
             const id = try self.call_ids.assign(tool.id);
             if (tool.id) |source| if (std.mem.eql(u8, source, id)) continue;
@@ -3952,6 +3978,73 @@ test "chat completions reports each identifiable tool request once before finish
     try std.testing.expectEqualStrings("c4", calls[4].id);
     try std.testing.expect(calls[4].provisional_id == null);
     try std.testing.expectEqual(types.AuthoritativeToolAdmission.admitted, types.authoritativeToolAdmission(result.completed.completion));
+}
+
+fn test_live_id_owner(comptime scenario: enum { duplicate, late, repeated, generated }) !void {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    if (scenario == .repeated) request.messages = &.{
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "c1", .name = "read_file", .arguments_json = "{}" }} },
+        .{ .role = .tool, .tool_call_id = "c1", .tool_name = "read_file", .content = "old" },
+    };
+    var reducer = try Reducer.init(alloc, request, .{});
+    defer reducer.deinit();
+    const owner_id = if (scenario == .generated) "fx_call_1" else "c1";
+    if (scenario == .late) try test_accept(&reducer, test_tool_delta("0", ""));
+    try test_accept(&reducer, test_tool_delta("1", ",\"id\":\"" ++ owner_id ++ "\""));
+    try test_accept(&reducer, switch (scenario) {
+        .duplicate, .repeated => test_tool_delta("0", ",\"id\":\"c1\""),
+        .generated => test_tool_delta("0", ""),
+        .late =>
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1"}]}}]}
+        ,
+    });
+    try std.testing.expectEqualStrings("fx_stream_1", reducer.tools.items[0].live_id.?);
+    try std.testing.expectEqualStrings(owner_id, reducer.tools.items[1].live_id.?);
+
+    var result = try test_finish(&reducer, test_tools_finish);
+    defer result.deinit(alloc);
+    const completion = result.completed.completion;
+    const calls = completion.tool_calls;
+    try std.testing.expectEqual(2, calls.len);
+    try std.testing.expectEqualStrings(owner_id, calls[1].id);
+    try std.testing.expect(calls[1].provisional_id == null);
+    try std.testing.expectEqualStrings(if (scenario == .generated) "fx_call_2" else "fx_call_1", calls[0].id);
+    try std.testing.expectEqualStrings("fx_stream_1", calls[0].provisional_id.?);
+    try std.testing.expectEqual(types.AuthoritativeToolAdmission.admitted, types.authoritativeToolAdmission(completion));
+}
+
+test "chat completions preserves live id ownership for out-of-order duplicate ids" {
+    try test_live_id_owner(.duplicate);
+}
+
+test "chat completions preserves live id ownership for a late duplicate id" {
+    try test_live_id_owner(.late);
+}
+
+test "chat completions preserves live id ownership for out-of-order repeats of an earlier call" {
+    try test_live_id_owner(.repeated);
+}
+
+test "chat completions preserves live id ownership when generating a missing id" {
+    try test_live_id_owner(.generated);
+}
+
+test "chat completions rejects a repeated id when the published call changes identity" {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    request.messages = &.{
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "c1", .name = "read_file", .arguments_json = "{}" }} },
+        .{ .role = .tool, .tool_call_id = "c1", .tool_name = "read_file", .content = "old" },
+    };
+    var reducer = try Reducer.init(alloc, request, .{});
+    defer reducer.deinit();
+    try test_accept(&reducer, test_tool_delta("1", ",\"id\":\"c1\""));
+    try test_accept(&reducer,
+        \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"name":"_changed"}}]}}]}
+    );
+    try test_accept(&reducer, test_tool_delta("0", ",\"id\":\"c1\""));
+    try std.testing.expectError(error.ConflictingIdentity, test_finish(&reducer, test_tools_finish));
 }
 
 test "chat completions waits for unambiguous split tool names and avoids late wire id collisions" {

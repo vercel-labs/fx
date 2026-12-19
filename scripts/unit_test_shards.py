@@ -46,6 +46,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 
 from scripts import child_process, zig_facts, zig_text
+from scripts.named_modules import module_of, present
 from scripts.zig_imports import WHITESPACE, display, show_error, string_value
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -101,6 +102,14 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
             "test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = fuzz_seed })).step);",
         ),
     ),
+    "the protocol module's own tests in zig build test": (
+        "protocol/protocol.zig",
+        (
+            'root_source_file = b.path("src/protocol/protocol.zig")',
+            'const protocol_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/protocol/protocol.zig"),',
+            "test_step.dependOn(&runTests(b, protocol_tests).step);",
+        ),
+    ),
     "zig build test-flight-recorder-lab": (
         "core/flight_recorder/lab.zig",
         (
@@ -125,7 +134,8 @@ TEST_OTHER_SNIPPETS = (
 )
 
 # Files with named tests that fx's own test binary does not build, each with
-# the build that runs them.
+# the build that runs them. The files of a named module come from
+# scripts/named_modules.py instead (module_tests).
 OUTSIDE_FX_TESTS = {
     "core/session_manager/api": "zig build test-session-manager",
     "core/session_manager/catalog": "zig build test-session-manager",
@@ -245,10 +255,11 @@ def test_names(src: pathlib.Path = SRC, line_breaks: list[str] | None = None) ->
     character Python takes as a line break and Zig does not, in the same one
     read of each file."""
     names = {}
+    modules = _modules_in(src)
     for path in sorted(src.rglob("*.zig")):
         namespace = path.relative_to(src).with_suffix("").as_posix()
         shown = f"src/{path.relative_to(src).as_posix()}"
-        if namespace in OUTSIDE_FX_TESTS:
+        if namespace in OUTSIDE_FX_TESTS or module_of(shown, modules) is not None:
             if line_breaks is not None:
                 line_breaks += _line_breaks(shown, zig_text.read(path))
             continue
@@ -256,6 +267,57 @@ def test_names(src: pathlib.Path = SRC, line_breaks: list[str] | None = None) ->
         if found:
             names[namespace] = found
     return names
+
+
+def _modules_in(src: pathlib.Path):
+    """The named modules whose front door `src`, a tree's src/, holds."""
+    return present(lambda door: door.startswith("src/") and (src / door[len("src/") :]).is_file())
+
+
+def module_tests(src: pathlib.Path = SRC) -> dict[str, str]:
+    """Each file with named tests in the folder of a named module, as its
+    path from src/ without `.zig`, with the build in TEST_STEP_BUILDS whose
+    root is the module's door, which runs its tests. A module without such a
+    build gets a name that is none, so outside_problems names it."""
+    found = {}
+    for module in _modules_in(src):
+        door = module.door[len("src/") :]
+        build = next((name for name, (root, _) in TEST_STEP_BUILDS.items() if root == door), f"no build: none in TEST_STEP_BUILDS has the root {door}")
+        for path in sorted((src / module.folder[len("src/") :]).rglob("*.zig")):
+            if _named_tests(path):
+                found[path.relative_to(src).with_suffix("").as_posix()] = build
+    return found
+
+
+# A line of a door's top-level `test {` block that imports a file, as
+# scripts/arch-move.py writes it for a file it moves into the module.
+_DOOR_TEST_IMPORT = re.compile(r'^[ \t]*_ = @import\("([^"]+)"\);[ \t]*$')
+
+
+def module_door_problems(src: pathlib.Path = SRC) -> list[str]:
+    """Each file with named tests in a named module's folder that the door's
+    top-level `test {` block does not import. Zig runs a file's tests only
+    when a test reaches it, so a file the door merely exports runs none,
+    and fx's own test list leaves these files out (test_names)."""
+    found = []
+    for module in _modules_in(src):
+        folder = src / module.folder[len("src/") :]
+        door = src / module.door[len("src/") :]
+        lines = zig_text.lines(zig_text.read(door))
+        start = next((n for n, line in enumerate(lines) if line == "test {"), None)
+        block: list[str] = []
+        if start is not None:
+            end = next((n for n in range(start + 1, len(lines)) if lines[n] == "}"), len(lines))
+            block = lines[start + 1 : end]
+        tested = {(door.parent / match.group(1)).resolve() for line in block if (match := _DOOR_TEST_IMPORT.match(line)) is not None}
+        for path in sorted(folder.rglob("*.zig")):
+            if path != door and _named_tests(path) and path.resolve() not in tested:
+                relative = path.relative_to(door.parent).as_posix()
+                found.append(
+                    f"src/{path.relative_to(src).as_posix()} has named tests, but the `test {{` block of {module.door} "
+                    f'does not import it, so the module\'s test build skips them: add `_ = @import("{relative}");` to it'
+                )
+    return found
 
 
 def test_files(src: pathlib.Path = SRC) -> dict[str, int]:
@@ -573,7 +635,7 @@ _OTHER_ENTRY = re.compile(r'^[ \t]*- shard: other[ \t]*\n[ \t]+label: "other bui
 
 
 def outside_problems(
-    outside: dict[str, str] = OUTSIDE_FX_TESTS,
+    outside: dict[str, str] | None = None,
     *,
     src: pathlib.Path = SRC,
     build_zig_text: str | None = None,
@@ -583,7 +645,9 @@ def outside_problems(
     test` runs and that reaches that file, and that CI runs those builds:
     ci.yml's unit job has its `other` matrix entry, whose branch runs `zig build
     test-other`, and build.zig makes that step from every build of `test` that
-    `test-fx` lacks."""
+    `test-fx` lacks. By default it proves OUTSIDE_FX_TESTS and module_tests."""
+    if outside is None:
+        outside = OUTSIDE_FX_TESTS | module_tests(src)
     build_text = zig_text.read(BUILD_ZIG) if build_zig_text is None else build_zig_text
     ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
     normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())
@@ -732,7 +796,7 @@ def run(argv: list[str]) -> int:
             show_error("error", error)
             return 2
         run_seconds = read_weights()
-        found = line_breaks + imports_problems(SRC, files) + outside + timeout_problems() + weights_problems(files, run_seconds) + problems(files, int(argv[2]), names, run_seconds)
+        found = line_breaks + imports_problems(SRC, files) + outside + module_door_problems(SRC) + timeout_problems() + weights_problems(files, run_seconds) + problems(files, int(argv[2]), names, run_seconds)
         # A problem names paths and imports from the repository.
         for line in found:
             print(display(line), file=sys.stderr)

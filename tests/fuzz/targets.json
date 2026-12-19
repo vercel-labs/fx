@@ -12,6 +12,7 @@
     {"name": "google_session_parse", "module": "fx", "test": "a Google session record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "slack_installation", "module": "fx", "test": "a saved Slack installation loads or is refused on fuzzed bytes, and what loads writes back the same", "iterations": 400000},
     {"name": "usage_cache", "module": "fx", "test": "a usage cache file decodes or reads as absent on fuzzed bytes, and what decodes encodes back the same", "iterations": 400000},
+    {"name": "token_pass_usage", "module": "fx", "test": "a Token Pass credits reply parses or is refused on fuzzed bytes, and what parses round-trips", "iterations": 200000},
     {"name": "google_usage", "module": "fx", "test": "google usage response parses or is refused on fuzzed bytes, and what parses round-trips", "iterations": 400000},
     {"name": "google_http_date", "module": "fx", "test": "HTTP-date parser handles fuzzed bytes and round-trips formatted dates", "iterations": 100000},
     {"name": "google_oauth_callback", "module": "fx", "test": "Google OAuth callback parsers handle fuzzed URLs and targets cleanly", "iterations": 100000},
@@ -86,6 +87,7 @@
     {"name": "schema_diagnostic", "module": "fx", "test": "a schema diagnostic is safe tokens or nothing on fuzzed Gateway error bodies", "iterations": 400000},
     {"name": "http_error_notice", "module": "fx", "test": "an HTTP error notice stays bounded and terminal-safe on fuzzed error bodies", "iterations": 6000},
     {"name": "out_of_credits", "module": "fx", "test": "an out-of-credits code is read or refused on fuzzed Gateway error bodies", "iterations": 400000},
+    {"name": "no_cause", "module": "fx", "test": "a refusal that gives no reason is read or refused on fuzzed Gateway error bodies", "iterations": 400000},
     {"name": "http_diagnostic", "module": "fx", "test": "an HTTP diagnostic stays bounded and terminal-safe on fuzzed error bodies", "iterations": 4000},
     {"name": "network_call_text", "module": "fx", "test": "fuzzed network call text stays a bounded prefix that keeps UTF-8 whole", "iterations": 2000000},
     {"name": "fuzzy_match", "module": "fx", "test": "fuzzy match keeps the model's laws on arbitrary bytes", "iterations": 300000},
@@ -153,6 +155,7 @@
     {"name": "stored_answer_reads", "module": "fx", "test": "stored answer reads stay inside their limits and their text on fuzzed reviewer calls", "iterations": 250000},
     {"name": "request_wrapper_text", "module": "fx", "test": "request wrappers sent as JSON text unwrap as tool_args reads them", "iterations": 250000},
     {"name": "transcript_window", "module": "fx", "test": "the transcript window keeps the model's laws on arbitrary event sequences", "iterations": 2000000},
+    {"name": "live_tool_rows", "module": "fx", "test": "a live tool group never shows fewer lines than a frame painted, for fuzzed calls and orders", "iterations": 3000},
     {"name": "tool_story_rows", "module": "fx", "test": "story rows fit the width and stay plain text for fuzzed arguments and output", "iterations": 12000},
     {"name": "tool_streamed_arguments", "module": "fx", "test": "a streaming call's row shows only a value the whole call will have, for fuzzed arguments", "iterations": 5000},
     {"name": "frozen_prefix", "module": "fx", "test": "a runtime resuming after its frozen prefix matches a full render on arbitrary edits", "iterations": 1500},
@@ -170,6 +173,9 @@
     {"name": "session_address", "module": "fx", "test": "an agent address parses or is refused on fuzzed bytes", "iterations": 5000000},
     {"name": "gateway_team_display", "module": "fx", "test": "fuzzed team slugs and ids show only a valid team name", "iterations": 2000000},
     {"name": "kept_team_file", "module": "fx", "test": "a kept team file reads as valid team names or is refused on fuzzed bytes", "iterations": 990000},
+    {"name": "login_index", "module": "fx", "test": "a login index parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 1000000},
+    {"name": "login_entry", "module": "fx", "test": "a login store entry parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 1000000},
+    {"name": "login_credential", "module": "fx", "test": "a login store credential parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "teams_page", "module": "fx", "test": "a teams page gives teams with valid names and a positive cursor, or an error, on fuzzed bytes", "iterations": 300000},
     {"name": "trace_cuts", "module": "fx", "test": "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes", "iterations": 120000},
     {"name": "snapshot_alias_lines", "module": "fx", "test": "alias line reading stays bounded on fuzzed bytes", "iterations": 3000000},
@@ -235,6 +241,7 @@
     {"name": "owed_replies", "module": "fx", "test": "the owed reply match counts each owed reply at most once and only whole, in one paste's suffix, and nothing after its end, on fuzzed bytes", "iterations": 200000},
     {"name": "response_language_expectation", "module": "fx", "test": "response language expectation stays conservative on fuzzed prompts", "iterations": 100000},
     {"name": "cert_der_check", "module": "fx", "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes", "iterations": 100000},
+    {"name": "termux_dns", "module": "fx", "test": "Termux DNS accepts only bounded complete address lists on fuzzed bytes", "iterations": 100000},
     {"name": "proxy_url", "module": "fx", "test": "a proxy URL parses into a route or is refused on fuzzed bytes", "iterations": 100000},
     {"name": "gateway_base_url", "module": "fx", "test": "decide and warningText keep their rules on fuzzed bytes", "iterations": 500000},
     {"name": "mcp_saved_tool_names", "module": "fx", "test": "saved MCP tool names decode or are refused on fuzzed bytes, and what decodes writes back the same", "iterations": 200000},
@@ -252,6 +259,7 @@
     {"name": "prose_wrap", "module": "fx", "test": "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links", "iterations": 50000},
     {"name": "jev_decision", "module": "fx", "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes", "iterations": 400000},
     {"name": "draft_file", "module": "fx", "test": "a draft file reads on fuzzed bytes without trusting them", "iterations": 200000},
-    {"name": "control_file_settings", "module": "fx", "test": "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person", "iterations": 120000}
+    {"name": "control_file_settings", "module": "fx", "test": "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person", "iterations": 120000},
+    {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000}
   ]
 }

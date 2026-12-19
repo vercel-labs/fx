@@ -4,6 +4,8 @@ const browser_callback = @import("browser_callback.zig");
 const io_mod = @import("../shared/io.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
+const jwt_claims = @import("jwt_claims.zig");
+const types = @import("../shared/types.zig");
 const url_authority = @import("../shared/url_authority.zig");
 
 const Allocator = std.mem.Allocator;
@@ -44,12 +46,15 @@ pub const Metadata = struct {
     device_authorization_endpoint: []u8,
     token_endpoint: []u8,
     revocation_endpoint: ?[]u8 = null,
+    /// Where an access token names its account (`accountOfAccessToken`).
+    userinfo_endpoint: ?[]u8 = null,
 
     pub fn deinit(self: *Metadata, alloc: Allocator) void {
         alloc.free(self.issuer);
         alloc.free(self.device_authorization_endpoint);
         alloc.free(self.token_endpoint);
         if (self.revocation_endpoint) |value| alloc.free(value);
+        if (self.userinfo_endpoint) |value| alloc.free(value);
         self.* = undefined;
     }
 };
@@ -77,10 +82,13 @@ pub const TokenSet = struct {
     expires_in: i64,
     scope: []u8,
     token_type: []u8,
+    /// The Vercel account the response's `id_token` names, if any.
+    account_id: ?[]u8 = null,
 
     pub fn deinit(self: *TokenSet, alloc: Allocator) void {
         secret.zeroAndFree(alloc, self.access_token);
         if (self.refresh_token) |value| secret.zeroAndFree(alloc, value);
+        if (self.account_id) |value| alloc.free(value);
         if (self.scope.len > 0) alloc.free(self.scope);
         if (self.token_type.len > 0) alloc.free(self.token_type);
         self.* = undefined;
@@ -92,16 +100,19 @@ pub const TokenSet = struct {
 /// an integer. The caller checks it with `expiryTimestampMs` after it holds
 /// the rotated refresh token, so a reply that rotated the token reaches the
 /// caller's plan whatever lifetime it gave (`plan.afterFailedRefresh`).
-pub const RefreshedTokenSet = struct {
+const RefreshedTokenSet = struct {
     access_token: []u8,
     refresh_token: ?[]u8 = null,
     expires_in: ?i64,
     scope: []u8,
     token_type: []u8,
+    /// The Vercel account the response's `id_token` names, if any.
+    account_id: ?[]u8 = null,
 
     pub fn deinit(self: *RefreshedTokenSet, alloc: Allocator) void {
         secret.zeroAndFree(alloc, self.access_token);
         if (self.refresh_token) |value| secret.zeroAndFree(alloc, value);
+        if (self.account_id) |value| alloc.free(value);
         if (self.scope.len > 0) alloc.free(self.scope);
         if (self.token_type.len > 0) alloc.free(self.token_type);
         self.* = undefined;
@@ -147,7 +158,7 @@ pub fn takeBrowserPollResult(
     } };
 }
 
-pub const TokenTypeHint = enum {
+const TokenTypeHint = enum {
     access_token,
     refresh_token,
 };
@@ -326,6 +337,39 @@ pub fn refreshToken(
     return OAuthError.OAuthRequestFailed;
 }
 
+/// The Vercel account `access_token` belongs to: the `sub` the issuer's
+/// userinfo endpoint names for it. It spends no refresh token, so another fx
+/// holding the same login is not disturbed. Null when the issuer advertises
+/// no userinfo endpoint or names no account fx can use. The issuer refusing
+/// the token, a 401 or a 403, is `error.OAuthRequestFailed`; any other answer,
+/// such as a 429, a 5xx, or a redirect, is `error.UserInfoUnavailable`, which
+/// says nothing about the token.
+pub fn accountOfAccessToken(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    metadata: Metadata,
+    access_token: []const u8,
+) !?[]u8 {
+    const endpoint = metadata.userinfo_endpoint orelse return null;
+    const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{access_token});
+    defer secret.zeroAndFree(alloc, authorization);
+    var response = try transport.execute(alloc, .{
+        .method = .get,
+        .url = endpoint,
+        .authorization = authorization,
+    });
+    defer response.deinit(alloc);
+    if (!response.redirected() and (response.status == 401 or response.status == 403)) return OAuthError.OAuthRequestFailed;
+    if (response.redirected() or response.disposition != .accepted) return error.UserInfoUnavailable;
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), response.body, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const sub = parsed.value.object.get("sub") orelse return null;
+    if (sub != .string or !types.validGatewayTeam(sub.string)) return null;
+    return try alloc.dupe(u8, sub.string);
+}
+
 /// Runs once just before a logout asks the issuer to revoke its login, so the
 /// command can say what it waits for. A logout with nothing to revoke never
 /// runs it.
@@ -382,11 +426,14 @@ pub fn parseMetadata(alloc: Allocator, bytes: []const u8) !Metadata {
     errdefer alloc.free(token_endpoint);
     const revocation_endpoint = try dupeOptionalString(alloc, object, "revocation_endpoint");
     errdefer if (revocation_endpoint) |value| alloc.free(value);
+    const userinfo_endpoint = try dupeOptionalString(alloc, object, "userinfo_endpoint");
+    errdefer if (userinfo_endpoint) |value| alloc.free(value);
     return .{
         .issuer = issuer_value,
         .device_authorization_endpoint = device_authorization_endpoint,
         .token_endpoint = token_endpoint,
         .revocation_endpoint = revocation_endpoint,
+        .userinfo_endpoint = userinfo_endpoint,
     };
 }
 
@@ -416,7 +463,7 @@ pub fn parseDeviceAuthorization(alloc: Allocator, bytes: []const u8) !DeviceAuth
     };
 }
 
-pub fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
+fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
     var reply = try parseRefreshedTokenSet(alloc, bytes);
     const expires_in = reply.expires_in orelse {
         reply.deinit(alloc);
@@ -428,6 +475,7 @@ pub fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
         .expires_in = expires_in,
         .scope = reply.scope,
         .token_type = reply.token_type,
+        .account_id = reply.account_id,
     };
 }
 
@@ -446,17 +494,40 @@ fn parseRefreshedTokenSet(alloc: Allocator, bytes: []const u8) !RefreshedTokenSe
     const access_token = try dupeRequiredString(alloc, object, "access_token");
     errdefer secret.zeroAndFree(alloc, access_token);
     const refresh_token = try dupeOptionalString(alloc, object, "refresh_token");
+    errdefer if (refresh_token) |value| secret.zeroAndFree(alloc, value);
     const expires_in: ?i64 = if (object.get("expires_in")) |value| switch (value) {
         .integer => |seconds| seconds,
         else => null,
     } else null;
+    const account_id = try accountOf(alloc, object);
     return .{
         .access_token = access_token,
         .refresh_token = refresh_token,
         .expires_in = expires_in,
         .scope = scope,
         .token_type = token_type,
+        .account_id = account_id,
     };
+}
+
+/// The Vercel account a token response names: the `sub` claim of its
+/// `id_token`, or null when it has none that fx can use as a store name. The
+/// response came straight from the token endpoint over TLS, so fx files the
+/// login under it without checking the signature (OpenID Connect Core
+/// 3.1.3.7). It never fails a sign-in: a login with no account is kept by
+/// its team alone.
+fn accountOf(alloc: Allocator, object: std.json.ObjectMap) Allocator.Error!?[]u8 {
+    const value = object.get("id_token") orelse return null;
+    if (value != .string) return null;
+    var wiping: secret.Wiping = .init(alloc);
+    var claims = jwt_claims.parse(&wiping, value.string) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidJwt => return null,
+    };
+    defer claims.deinit();
+    const sub = claims.value.object.get("sub") orelse return null;
+    if (sub != .string or !types.validGatewayTeam(sub.string)) return null;
+    return try alloc.dupe(u8, sub.string);
 }
 
 pub fn parseBrowserTokenSet(
@@ -550,7 +621,7 @@ pub const FormBody = struct {
     }
 };
 
-pub fn percentEncode(writer: *std.Io.Writer, value: []const u8) !void {
+fn percentEncode(writer: *std.Io.Writer, value: []const u8) !void {
     const hex = "0123456789ABCDEF";
     for (value) |byte| {
         const safe = std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or byte == '.' or byte == '~';
@@ -564,7 +635,7 @@ pub fn percentEncode(writer: *std.Io.Writer, value: []const u8) !void {
     }
 }
 
-pub const QueryError = std.mem.Allocator.Error || error{
+const QueryError = std.mem.Allocator.Error || error{
     MissingQueryParameter,
     InvalidPercentEncoding,
     EmptyQueryValue,
@@ -597,7 +668,7 @@ pub fn queryValueNonEmptyAlloc(
     return value;
 }
 
-pub fn percentDecodeAlloc(alloc: Allocator, value: []const u8) QueryError![]u8 {
+fn percentDecodeAlloc(alloc: Allocator, value: []const u8) QueryError![]u8 {
     return percentDecodeAllocDetailed(alloc, value) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidPercentEncoding,
@@ -1220,6 +1291,40 @@ const ReplyTransport = struct {
     }
 };
 
+test "a token reply names its Vercel account by the id_token's sub, and a reply fx cannot file by it names none" {
+    const alloc = std.testing.allocator;
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const Case = struct { claims: []const u8, account: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .claims = "{\"iss\":\"https://vercel.com\",\"sub\":\"user_X1\"}", .account = "user_X1" },
+        // A sub that is no store name, such as one with a dot or a path.
+        .{ .claims = "{\"sub\":\"a.b\"}", .account = null },
+        .{ .claims = "{\"sub\":\"../x\"}", .account = null },
+        .{ .claims = "{\"sub\":42}", .account = null },
+        .{ .claims = "{}", .account = null },
+    };
+    for (cases) |case| {
+        var payload: [256]u8 = undefined;
+        const reply = try alloc.print(
+            "{{\"access_token\":\"a\",\"refresh_token\":\"r\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"id_token\":\"eyJhbGciOiJSUzI1NiJ9.{s}.c2ln\"}}",
+            .{encoder.encode(&payload, case.claims)},
+        );
+        defer alloc.free(reply);
+        var set = try parseTokenSet(alloc, reply);
+        defer set.deinit(alloc);
+        if (case.account) |account| try std.testing.expectEqualStrings(account, set.account_id.?) else try std.testing.expect(set.account_id == null);
+    }
+    // A reply with no id_token, or one that is no JWT, still signs in.
+    for ([_][]const u8{
+        "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_in\":3600}",
+        "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"id_token\":\"not-a-jwt\"}",
+    }) |reply| {
+        var set = try parseTokenSet(alloc, reply);
+        defer set.deinit(alloc);
+        try std.testing.expect(set.account_id == null);
+    }
+}
+
 test "parsing an OAuth reply gives back no block that still holds its secrets" {
     {
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
@@ -1401,4 +1506,57 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
     // only the blocks its parse gives back count here, so the error is dropped.
     mapOAuthHttpError(scan.allocator(), bytes) catch {};
     try std.testing.expectEqual(@as(usize, 0), scan.holding);
+}
+
+const UserInfoProbe = struct {
+    status: u16 = 200,
+    body: []const u8,
+    authorization: [64]u8 = undefined,
+    authorization_len: usize = 0,
+
+    fn provider(self: *UserInfoProbe) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+        const self: *UserInfoProbe = @ptrCast(@alignCast(raw.?));
+        const authorization = request.authorization orelse return error.UnexpectedOAuthRequest;
+        @memcpy(self.authorization[0..authorization.len], authorization);
+        self.authorization_len = authorization.len;
+        return .{ .disposition = if (self.status == 200) .accepted else .rejected, .status = self.status, .body = try alloc.dupe(u8, self.body) };
+    }
+};
+
+test "an access token's account comes from the issuer's userinfo, without a refresh" {
+    const alloc = std.testing.allocator;
+    var metadata = try parseMetadata(alloc, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"d\",\"token_endpoint\":\"t\",\"userinfo_endpoint\":\"https://vercel.com/userinfo\"}");
+    defer metadata.deinit(alloc);
+    try std.testing.expectEqualStrings("https://vercel.com/userinfo", metadata.userinfo_endpoint.?);
+
+    var probe: UserInfoProbe = .{ .body = "{\"sub\":\"user_x\",\"email\":\"a@example.com\"}" };
+    const account = (try accountOfAccessToken(alloc, probe.provider(), metadata, "access")).?;
+    defer alloc.free(account);
+    try std.testing.expectEqualStrings("user_x", account);
+    try std.testing.expectEqualStrings("Bearer access", probe.authorization[0..probe.authorization_len]);
+
+    // No account fx can name, or none at all, is null; a refusal fails.
+    probe.body = "{\"sub\":\"a.b\"}";
+    try std.testing.expect((try accountOfAccessToken(alloc, probe.provider(), metadata, "access")) == null);
+    probe.body = "not json";
+    try std.testing.expect((try accountOfAccessToken(alloc, probe.provider(), metadata, "access")) == null);
+    probe.body = "{\"sub\":\"user_x\"}";
+    for ([_]u16{ 401, 403 }) |status| {
+        probe.status = status;
+        try std.testing.expectError(error.OAuthRequestFailed, accountOfAccessToken(alloc, probe.provider(), metadata, "access"));
+    }
+    // An answer that is not about the token, such as an outage, refuses
+    // nothing.
+    for ([_]u16{ 429, 500, 503 }) |status| {
+        probe.status = status;
+        try std.testing.expectError(error.UserInfoUnavailable, accountOfAccessToken(alloc, probe.provider(), metadata, "access"));
+    }
+
+    var without = try parseMetadata(alloc, "{\"issuer\":\"https://vercel.com\",\"device_authorization_endpoint\":\"d\",\"token_endpoint\":\"t\"}");
+    defer without.deinit(alloc);
+    try std.testing.expect((try accountOfAccessToken(alloc, probe.provider(), without, "access")) == null);
 }

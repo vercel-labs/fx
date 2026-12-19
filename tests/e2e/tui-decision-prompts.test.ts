@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import {
   findFooterBlocks,
   isDividerRow,
@@ -160,35 +161,52 @@ function sse(events: object[], done = true) {
   );
 }
 
-function outerToolCalls(calls: Array<{ id: string; name: string; input: object }>) {
-  return sse(
-    [
-      ...calls.map((call) => ({
-        type: "tool-call",
-        toolCallId: call.id,
-        toolName: call.name,
-        input: call.input,
-      })),
-      {
-        type: "finish",
-        finishReason: { unified: "tool-calls", raw: "tool-calls" },
-      },
-    ],
-  );
-}
+type ToolCallSpec = { id: string; name: string; input: object };
+const TOOL_CALLS_FINISH = { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } };
 
-// Each call arrives as a provider streams it: its start, its arguments, and
-// then the whole call.
-function streamedToolCalls(calls: Array<{ id: string; name: string; input: object }>) {
-  return sse([
-    ...calls.flatMap((call) => [
+function toolCallEvents(calls: ToolCallSpec[], streamed = false): object[] {
+  return streamed
+    ? calls.flatMap((call) => [
       { type: "tool-input-start", id: call.id, toolName: call.name },
       { type: "tool-input-delta", id: call.id, delta: JSON.stringify(call.input) },
       { type: "tool-input-end", id: call.id },
       { type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input },
-    ]),
-    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
-  ]);
+    ])
+    : calls.map((call) => ({
+      type: "tool-call",
+      toolCallId: call.id,
+      toolName: call.name,
+      input: call.input,
+    }));
+}
+
+function outerToolCalls(calls: ToolCallSpec[]) {
+  return sse([...toolCallEvents(calls), TOOL_CALLS_FINISH]);
+}
+
+// Each call arrives as a provider streams it: its start, its arguments, and
+// then the whole call.
+function streamedToolCalls(calls: ToolCallSpec[]) {
+  return sse([...toolCallEvents(calls, true), TOOL_CALLS_FINISH]);
+}
+
+// Holds a tool-call step open after its call events until the caller sees
+// `waitFor` painted, then releases `finish` (`commitCompactToolRows`).
+function heldToolCalls(calls: ToolCallSpec[], waitFor: string, streamed = false, beforeQuestions = false) {
+  const held = createHeldSseStream();
+  held.sendRaw(toolCallEvents(calls, streamed).map(sseData).join(""));
+  return {
+    response: held.response,
+    waitFor,
+    beforeQuestions,
+    release() {
+      held.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
+      held.close();
+    },
+    close() {
+      held.close();
+    },
+  };
 }
 
 function outerCommandCall() {
@@ -1218,18 +1236,41 @@ async function expectAnsweredQuestionOrder(
   expected: string[],
   questions = 1,
   settings: Record<string, unknown> = {},
+  heldGate?: ReturnType<typeof heldToolCalls>,
 ) {
   const ctx = await launchScenario(responses, "input", {}, "auto", undefined, {}, settings);
-  for (const name of ORDER_FILES) writeFileSync(join(ctx.root.workspace, name), `${name}\n`);
-  await ctx.session.sendText(ORDER_PROMPT);
-  await answerQuestions(ctx.session, questions);
+  try {
+    for (const name of ORDER_FILES) writeFileSync(join(ctx.root.workspace, name), `${name}\n`);
+    await ctx.session.sendText(ORDER_PROMPT);
+    if (heldGate?.beforeQuestions) {
+      await ctx.session.waitForText(heldGate.waitFor, TIMEOUT);
+      heldGate.release();
+    }
+    await answerQuestions(ctx.session, questions);
+    if (heldGate && !heldGate.beforeQuestions) {
+      await ctx.session.waitForText(heldGate.waitFor, TIMEOUT);
+      heldGate.release();
+    }
+  } finally {
+    heldGate?.close();
+  }
   const live = await waitForGridState(ctx.session, "live answered question order", hasOrderSummary, TIMEOUT);
   expect(answeredQuestionRows(live)).toEqual(expected);
+  if (questions > 1) await ctx.session.resizeWindow(120, 60);
+  const full = await fullTranscriptRows(ctx.session, ORDER_DONE);
+  expect(full.filter((row) => row.startsWith("● Read "))).toEqual(ORDER_FILES.map((name) => `● Read ${name}`));
+  await ctx.session.sendKeys("C-o");
+  await waitForGridState(
+    ctx.session,
+    "live transcript closed",
+    (grid) => !grid.some((row) => row.includes("esc close")) && hasOrderSummary(grid),
+    TIMEOUT,
+  );
   await assertProcessAliveAndClean(ctx);
 
   session = await resumeLastSession(ctx);
   const resumed = await waitForGridState(session, "resumed answered question order", hasOrderSummary, TIMEOUT);
-  expect(answeredQuestionRows(resumed)).toEqual(answeredQuestionRows(live));
+  expect(answeredQuestionRows(resumed)).toEqual(expected);
   expect(readFileSync(ctx.stderrPath, "utf8")).toBe("");
 }
 
@@ -1383,8 +1424,6 @@ function hasQuestionSelection(paneEscapes: string, ordinal: number, selectedLabe
   return false;
 }
 
-// FXC-4324: this reader left all but the ESC of an escape it did not read
-// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
 test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
   expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
 });
@@ -2285,8 +2324,6 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
-  // From #5639's deep review (FXC-4027): a mark that the wrap left alone
-  // drew a row of its own in the command rows, with only its indent.
   test(
     "command approval draws no row for a mark that the wrap leaves alone, after a resize too",
     async () => {
@@ -3012,7 +3049,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
   // The next block of a decision's paste can pause in transit too. No quiet
   // gap ends its hold, so a digit or an Enter that comes after the pause
-  // approves nothing (vercel-labs/fx/204).
+  // approves nothing.
   test(
     "a digit or an Enter after a pause in the next block of a paste that stalled over an approval runs nothing",
     async () => {
@@ -3047,7 +3084,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   // A paste that stalled over the composer, before an approval opened, can
   // pause again in its next block. That block's markers frame its bytes as
   // pasted, so with the approval open no quiet gap ends its hold, and a
-  // digit it sends after the pause approves nothing (vercel-labs/fx/224).
+  // digit it sends after the pause approves nothing.
   test(
     "a digit after a pause in the next block of a composer paste that stalled before an approval opened runs nothing",
     async () => {
@@ -3120,7 +3157,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   // A paste can pause in transit for any length of time, so no timer can
   // tell a paused paste from an ended one. A paste over an approval stays a
   // paste until its end marker, and a digit it sends after a long pause
-  // never decides (vercel-labs/fx/163).
+  // never decides.
   test(
     "a paste over an approval that pauses past every timer answers nothing when it goes on",
     async () => {
@@ -3152,8 +3189,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
   // The bytes that come in the same read as a paste's end marker came with
   // the paste: a person cannot type into a delivery already in flight. After
-  // a pause, an end marker and a digit in one delivery never decide
-  // (vercel-labs/fx/164).
+  // a pause, an end marker and a digit in one delivery never decide.
   test(
     "a digit in the same delivery as a paused paste's end marker answers nothing",
     async () => {
@@ -3181,7 +3217,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
   // A paste can carry a Ctrl+C or an Esc byte of its own, which looks the
   // same as the person's: no key ends a decision's paste quarantine, so the
-  // paste's rest never answers a later approval (vercel-labs/fx/177).
+  // paste's rest never answers a later approval.
   test(
     "a Ctrl+C byte inside a paste that stalled over an approval does not let the paste's rest answer the next approval",
     async () => {
@@ -3218,7 +3254,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   // A paste whose end marker never comes keeps its quarantine on, on every
-  // screen (vercel-labs/fx/181): Esc only cancels the approval, and typed keys,
+  // screen: Esc only cancels the approval, and typed keys,
   // the composer's included, are dropped until a new paste ends the
   // quarantine. That paste lands in the composer and sends nothing; then the
   // next approval takes a typed key.
@@ -3271,8 +3307,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
   // A paste's own Ctrl+C or Esc byte clears the approval, and from then on no
   // decision shows. The paste's rest is still a paste, so it never reaches the
-  // composer, where a slash command and an Enter would change a setting
-  // (vercel-labs/fx/181). The rest in the same delivery as the Ctrl+C, and the
+  // composer, where a slash command and an Enter would change a setting.
+  // The rest in the same delivery as the Ctrl+C, and the
   // rest in a later delivery after an Esc, are both dropped.
   for (const form of ["ctrl-c, rest in the same delivery", "esc, rest in a later delivery"] as const) {
     test(
@@ -3327,7 +3363,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   // /settings acts on keys: Left and Right change the highlighted setting,
   // the permission mode among them. A paste over its search that stalls holds
   // every key until its end marker, as over a decision, so its late keys
-  // change nothing (vercel-labs/fx#6281 review B3).
+  // change nothing.
   test(
     "a paste over /settings that pauses past every timer changes no permission mode",
     async () => {
@@ -5152,15 +5188,15 @@ sys.stdin.read()
     },
     TIMEOUT,
   );
-
   test(
     "calls after an answered question draw below it, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed");
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerQuestionCall(),
         outerToolCalls([readCall("read_2", "second.txt")]),
-        outerToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
@@ -5169,7 +5205,7 @@ sys.stdin.read()
         "     Run tests",
         "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
-      ]);
+      ], 1, {}, heldThird);
     },
     TIMEOUT * 2,
   );
@@ -5177,11 +5213,12 @@ sys.stdin.read()
   test(
     "a question asked through toolbox draws as a direct one, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed");
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerToolCalls([TOOLBOX_QUESTION_CALL]),
         outerToolCalls([readCall("read_2", "second.txt")]),
-        outerToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
@@ -5190,7 +5227,7 @@ sys.stdin.read()
         "     Run tests",
         "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
-      ], 1, TOOLBOX_QUESTION_SETTINGS);
+      ], 1, TOOLBOX_QUESTION_SETTINGS, heldThird);
       await expectResumedFullTranscriptQuestion();
     },
     TIMEOUT * 2,
@@ -5199,11 +5236,12 @@ sys.stdin.read()
   test(
     "a question streamed through toolbox draws as a direct one, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed", true);
       await expectAnsweredQuestionOrder([
         streamedToolCalls([readCall("read_1", "first.txt")]),
         streamedToolCalls([TOOLBOX_QUESTION_CALL]),
         streamedToolCalls([readCall("read_2", "second.txt")]),
-        streamedToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
@@ -5212,7 +5250,7 @@ sys.stdin.read()
         "     Run tests",
         "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
-      ], 1, TOOLBOX_QUESTION_SETTINGS);
+      ], 1, TOOLBOX_QUESTION_SETTINGS, heldThird);
       await expectResumedFullTranscriptQuestion();
     },
     TIMEOUT * 2,
@@ -5482,6 +5520,7 @@ sys.stdin.read()
   test(
     "prose before the calls after an answered question keeps them below it, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed");
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerQuestionCall(),
@@ -5490,7 +5529,7 @@ sys.stdin.read()
           { type: "tool-call", toolCallId: "read_2", toolName: "read_file", input: { path: "second.txt" } },
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
-        outerToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
@@ -5500,7 +5539,7 @@ sys.stdin.read()
         "  Reading the second file.",
         "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
-      ]);
+      ], 1, {}, heldThird);
     },
     TIMEOUT * 2,
   );
@@ -5533,11 +5572,12 @@ sys.stdin.read()
   test(
     "streamed calls after an answered question draw below it, live and after resume",
     async () => {
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed", true);
       await expectAnsweredQuestionOrder([
         streamedToolCalls([readCall("read_1", "first.txt")]),
         streamedToolCalls([QUESTION_CALL]),
         streamedToolCalls([readCall("read_2", "second.txt")]),
-        streamedToolCalls([readCall("read_3", "third.txt")]),
+        heldThird.response,
         outerText(ORDER_DONE),
       ], [
         `┃ ${ORDER_PROMPT}`,
@@ -5546,7 +5586,7 @@ sys.stdin.read()
         "     Run tests",
         "● Read second.txt, third.txt",
         `  ${ORDER_DONE}`,
-      ]);
+      ], 1, {}, heldThird);
     },
     TIMEOUT * 2,
   );
@@ -5554,9 +5594,15 @@ sys.stdin.read()
   test(
     "a call before the question in the same step stays above the answered question, live and after resume",
     async () => {
+      const heldSecond = heldToolCalls(
+        [readCall("read_2", "second.txt"), QUESTION_CALL],
+        "Preparing to read second.txt",
+        false,
+        true,
+      );
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
-        outerToolCalls([readCall("read_2", "second.txt"), QUESTION_CALL]),
+        heldSecond.response,
         outerToolCalls([readCall("read_3", "third.txt")]),
         outerText(ORDER_DONE),
       ], [
@@ -5566,12 +5612,11 @@ sys.stdin.read()
         "     Run tests",
         "● Read third.txt",
         `  ${ORDER_DONE}`,
-      ]);
+      ], 1, {}, heldSecond);
     },
     TIMEOUT * 2,
   );
 });
-
 describe("terminal status signals on a direct PTY", () => {
   test(
     "Ghostty PTY keeps the OSC 0 title plain and emits OSC 9;4 progress and OSC 7501 across approval and clears on exit",
@@ -5633,10 +5678,12 @@ describe("terminal status signals on a direct PTY", () => {
   );
 
   test(
-    "an open question box, its footer, and its status report come back after Ctrl+L and a same-size SIGWINCH",
+    "an open question box and its footer come back after Ctrl+L and a same-size SIGWINCH, and the status record stays as the terminal holds it",
     async () => {
       // A terminal attached again, as by dtach, starts blank and asks fx to
-      // draw again with Ctrl+L or a SIGWINCH at the size fx already had.
+      // draw again with Ctrl+L or a SIGWINCH at the size fx already had. A
+      // paint changes no state, so it writes no status report: a terminal
+      // stamps each report it gets, and Rex sorts sessions by that time.
       const root = createIsolatedRoot("ask");
       const gateway = startFakeGateway([
         outerToolCalls([{ id: "redraw_question", name: "ask_user_question", input: JSON.parse(VALID_QUESTION_ARGUMENTS) }]),
@@ -5659,11 +5706,12 @@ describe("terminal status signals on a direct PTY", () => {
         }),
       });
       const blocked = "\x1b]7501;state=blocked:kind=question:app=fx:msg=";
+      const statusReport = "\x1b]7501;";
       const footerHint = "enter answer";
       const paintedAgain = async (from: number) =>
         await pty.waitForOutput((out) => {
           const after = out.slice(from);
-          return after.includes(QUESTION_PROMPT) && after.includes(footerHint) && after.includes(blocked);
+          return after.includes(QUESTION_PROMPT) && after.includes(footerHint);
         }, TIMEOUT / 6);
       try {
         expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
@@ -5677,11 +5725,13 @@ describe("terminal status signals on a direct PTY", () => {
         pty.write("\x0c");
         expect(await paintedAgain(beforeCtrlL)).toBe(true);
         expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+        expect(pty.output().slice(beforeCtrlL)).not.toContain(statusReport);
 
         const beforeWinch = pty.output().length;
         process.kill(pty.pid, "SIGWINCH");
         expect(await paintedAgain(beforeWinch)).toBe(true);
         expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+        expect(pty.output().slice(beforeWinch)).not.toContain(statusReport);
 
         // The question is still open and still answers.
         pty.write("2");
@@ -5691,16 +5741,15 @@ describe("terminal status signals on a direct PTY", () => {
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.requests[1]!.body).toContain("Run tests");
 
-        // A redraw after the turn ended reports the result the user saw as
-        // idle, so a host that notifies on `done` does not notify again.
-        const idle = "\x1b]7501;state=idle:app=fx\x1b\\";
-        const done = "\x1b]7501;state=done:app=fx\x1b\\";
+        // A redraw after the turn ended writes no report either, so a host
+        // neither notifies again nor shows the session as active.
         for (const redraw of [() => pty.write("\x0c"), () => process.kill(pty.pid, "SIGWINCH")]) {
           expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
           const before = pty.output().length;
           redraw();
-          expect(await pty.waitForOutput((out) => out.slice(before).includes(idle), TIMEOUT / 6)).toBe(true);
-          expect(pty.output().slice(before)).not.toContain(done);
+          expect(await pty.waitForOutput((out) => out.length > before, TIMEOUT / 6)).toBe(true);
+          expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+          expect(pty.output().slice(before)).not.toContain(statusReport);
         }
         pty.write("/quit\r");
         expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
@@ -5914,7 +5963,7 @@ function approvalAnswersIn(tracePath: string): string[] {
 }
 
 // A pane below fx's 5-row minimum draws no frame, so an approval asked then is
-// never on screen (FXC-4491). A yes key must wait for the frame that shows it.
+// never on screen. A yes key must wait for the frame that shows it.
 describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
   for (const key of ["Enter", "1", "2"] as const) {
     test(`a command approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
@@ -6026,7 +6075,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     await ctx.session.waitForText("saved-session permission rule updated", TIMEOUT);
   }, 60_000);
 
-  // From #6337's deep review (FXC-4655): an amended yes paints "1. Yes, " and
+  // An amended yes paints "1. Yes, " and
   // the person's draft, scrolled to fit, so a narrow pane that shows that
   // prefix whole takes its Enter.
   test("an amended yes in a 36-column pane answers Enter", async () => {

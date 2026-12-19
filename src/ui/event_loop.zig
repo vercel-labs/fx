@@ -88,7 +88,7 @@ fn commitFrame(callbacks: EventLoopCallbacks) !void {
     try callbacks.commit_frame(callbacks.ctx);
 }
 
-pub const ExitCause = enum {
+const ExitCause = enum {
     requested_exit,
     input_closed,
 };

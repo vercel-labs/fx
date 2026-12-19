@@ -22,8 +22,6 @@ const startup_state = @import("../config/startup_state.zig");
 const ui_render = @import("../../ui/render.zig");
 const transcript_presentation = @import("../output/transcript_presentation.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
-const wait = @import("../wait/wait.zig");
-const terminal_env = @import("../shared/terminal_env.zig");
 const test_pty = @import("../shared/test_pty.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
@@ -31,6 +29,7 @@ const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
 const terminal_diff = @import("../../ui/render_engine/terminal_diff.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 
+pub const CloseTrace = @import("../session/session_adapter.zig").CloseTrace;
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
 const PermissionMode = types.PermissionMode;
@@ -51,10 +50,17 @@ const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?100
 const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const progress_abnormal_exit_restore = abnormal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
 const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
-const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ program_status.clear_sequence;
+const normal_exit_mode_restore = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence;
+const normal_exit_restore_prefix = normal_exit_mode_restore ++ program_status.clear_sequence;
 const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const progress_normal_exit_restore = normal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
+/// The normal exit's restore, but the root status record stays for the next
+/// fx that an update restart starts (`ExitRecords.keep_root`).
+const restart_exit_restore_prefix = normal_exit_mode_restore ++ program_status.subagent_records_clear_sequence;
+const restart_exit_restore = restart_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
+const progress_restart_exit_restore = restart_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
+const tmux_restart_exit_restore = restart_exit_restore_prefix ++ "\x1b[>4;0m";
 const alternate_screen_enter = "\x1b[?1049h";
 const alternate_mouse_tracking_enter = "\x1b[?1000h\x1b[?1006h";
 
@@ -74,6 +80,39 @@ var cut_restore: []const u8 = abnormal_exit_restore;
 /// signal during the exit restores it a second time.
 var terminal_given_back: std.atomic.Value(bool) = .init(false);
 
+/// What an exit leaves of fx's program status records in the terminal.
+pub const ExitRecords = enum {
+    /// fx quits, so every record goes.
+    clear_all,
+    /// An update restart replaces this process with the next fx, which takes
+    /// over the root record. The subagent records go, since the next fx holds
+    /// none. An end of the exit that does not start the next fx clears the
+    /// root record too (`takeKeptStatusRecord`).
+    keep_root,
+};
+
+/// Set once the exit gave the terminal back with the root status record kept
+/// for the next fx.
+var status_record_kept: std.atomic.Value(bool) = .init(false);
+
+/// True once, when the exit kept the root status record for the next fx of an
+/// update restart: the caller's end of the exit starts no next fx, so fx quits
+/// and writes `program_status.clear_sequence`. Async-signal-safe.
+pub fn takeKeptStatusRecord() bool {
+    return status_record_kept.swap(false, .acq_rel);
+}
+
+fn clearKeptStatusRecordForCut() void {
+    // Nothing is left to tell when this write fails.
+    if (takeKeptStatusRecord()) writeExitScreen(program_status.clear_sequence);
+}
+
+/// Test-only: an exit kept the root status record, as an update restart's does.
+pub fn keepStatusRecordForTest() void {
+    if (comptime !builtin.is_test) @compileError("keepStatusRecordForTest is test-only");
+    status_record_kept.store(true, .seq_cst);
+}
+
 /// The exit's last words, kept as the exit learns them so a cut can write
 /// them from the closer thread or a signal handler: the notices no frame
 /// showed (`OwedNotices`), the line that counts the prompts the exit dropped
@@ -89,33 +128,8 @@ var cut_resume_line_len: std.atomic.Value(usize) = .init(0);
 /// a host that never began one, as the unit tests' apps, writes its own.
 var exit_began: std.atomic.Value(bool) = .init(false);
 
-/// The exit's own lines on the terminal once it gave the terminal back: the
-/// line that says fx is stopping, its erase, and the last words. Each writer
-/// takes `exit_screen_lock` with the close signals blocked on its thread, so
-/// a close signal's handler never waits on a lock its own thread holds, and
-/// the line, its erase, and the words never interleave
-/// (`tests/tla/tui_close/TuiClose.tla` LineClean).
-var exit_screen_lock: std.atomic.Value(bool) = .init(false);
-/// Under the lock: taken by the first of the exit's own end, a cut, or a
-/// close signal's handler, which writes the last words, so they appear once
-/// and no stopping line comes after them.
-var exit_lines_taken = false;
-/// Under the lock: the stopping line is on the screen, so the end that takes
-/// the last words erases it first.
-var stopping_line_shown = false;
-/// Each form of the stopping line in fx's own theme, kept by `beginExit`
-/// before the closer can show one (`ui_render.stopping_line_forms`).
-var stopping_lines: [ui_render.stopping_line_forms.len][96]u8 = undefined;
-var stopping_line_lens: [ui_render.stopping_line_forms.len]usize = @splat(0);
-/// Puts the cursor back on the stopping line's first column once it is
-/// written. A terminal that rewraps the line when the pane narrows keeps the
-/// cursor there, at the start of the rows the line then takes.
-const stopping_line_park = "\r";
-/// Erases the stopping line: from the cursor, on its first column, to the end
-/// of the screen. Below it is nothing but the line, so this clears every row
-/// a rewrap gave it, and it never moves up, so no row above the line is
-/// touched on any terminal.
-const stopping_line_erase = "\r\x1b[J";
+/// Only the first of the normal exit, a cut, or a signal writes the final lines.
+var exit_lines_taken: std.atomic.Value(bool) = .init(false);
 
 /// The tty mode fx found at startup. Written once, before the close handlers
 /// are installed, and only read by them after that.
@@ -225,7 +239,7 @@ pub fn closeOnHangup(turn_running: bool) void {
 /// here comes from outside. Called before raw mode turns on, with the tty
 /// mode fx found at startup. A signal that fx's parent ignored stays ignored
 /// (`signal_disposition.zig`).
-pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
+fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
     installAbnormalExitHandlersWithProgress(tmux, false, found);
 }
 
@@ -310,11 +324,8 @@ pub fn beginExit(words: ExitLastWords) void {
     keepExitOwedNotices(words.owed_notices);
     noteExitUnsentPrompts(words.dropped_prompts);
     if (words.resume_line) |line| keepExitResumeLine(line);
-    keepStoppingLines();
     exit_began.store(true, .release);
-    // A slow exit says that fx is stopping, not stuck, once it has run as
-    // long as the activity row lets any wait run unnamed.
-    closer.beginExit(exitCutFinish, .{ .after_ms = @intCast(wait.wait_grace_ms), .show = showStoppingLine });
+    closer.beginExit(exitCutFinish);
 }
 
 /// Room for the notices an exit can still owe, with the line that counts the ones left out.
@@ -471,88 +482,6 @@ pub fn keptOwedNotices() []const u8 {
     return cut_owed_notices[0..cut_owed_notices_len.load(.acquire)];
 }
 
-/// Keeps each form of the stopping line in fx's own theme, while the theme
-/// is still fx's to read.
-fn keepStoppingLines() void {
-    for (&stopping_lines, &stopping_line_lens, 0..) |*buffer, *len, index| {
-        // Every form fits its buffer; without one the exit shows none.
-        const line_len = if (ui_render.formatOwnStoppingLine(buffer[0 .. buffer.len - stopping_line_park.len], index)) |line| line.len else |_| 0;
-        len.* = 0;
-        if (line_len == 0) continue;
-        @memcpy(buffer[line_len..][0..stopping_line_park.len], stopping_line_park);
-        len.* = line_len + stopping_line_park.len;
-    }
-}
-
-/// The closer's notice for an exit that still runs past its grace: writes
-/// the stopping line where the footer was, in the longest form narrower than
-/// the terminal is now, so it never wraps. Returns false while the exit has
-/// not given the terminal back, so the closer asks again. Writes nothing once
-/// an end took the last words, so the line never comes after them, nor when
-/// stdout is no terminal, such as one that hung up, nor when even the
-/// shortest form does not fit.
-fn showStoppingLine() bool {
-    if (!terminal_given_back.load(.acquire)) return false;
-    const shown = shown: {
-        const hold = ScreenHold.take();
-        defer hold.release();
-        if (exit_lines_taken or stopping_line_shown) break :shown false;
-        const form = ui_render.stoppingLineForm(terminal_env.stdoutColumns()) orelse break :shown false;
-        const len = stopping_line_lens[form];
-        if (len == 0) break :shown false;
-        stopping_line_shown = writeExitScreen(stopping_lines[form][0..len]);
-        break :shown stopping_line_shown;
-    };
-    if (shown) debug_trace.logf("shutdown", "event=exit_stopping_line_shown", .{});
-    return true;
-}
-
-/// The exit screen's lock, held with the close signals blocked on the
-/// holder's thread. Async-signal-safe: a signal mask change and atomics.
-const ScreenHold = struct {
-    before: if (shell_runtime.supports_resize_signal) std.posix.sigset_t else void,
-
-    fn take() ScreenHold {
-        var hold: ScreenHold = undefined;
-        if (comptime shell_runtime.supports_resize_signal) {
-            var close_signals = std.posix.sigemptyset();
-            for ([_]std.posix.SIG{ .INT, .TERM, .HUP }) |sig| std.posix.sigaddset(&close_signals, sig);
-            setThreadSignalMask(std.posix.SIG.BLOCK, &close_signals, &hold.before);
-        }
-        while (exit_screen_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-        return hold;
-    }
-
-    fn release(hold: ScreenHold) void {
-        exit_screen_lock.store(false, .release);
-        if (comptime shell_runtime.supports_resize_signal) setThreadSignalMask(std.posix.SIG.SETMASK, &hold.before, null);
-    }
-};
-
-/// Sets the calling thread's signal mask: `sigprocmask` is the thread's own
-/// on Linux, and macOS names it `pthread_sigmask`.
-fn setThreadSignalMask(how: anytype, set: *const std.posix.sigset_t, before: ?*std.posix.sigset_t) void {
-    if (comptime builtin.target.os.tag.isDarwin()) {
-        var unused: std.posix.sigset_t = undefined;
-        _ = std.c.pthread_sigmask(@intCast(how), set, before orelse &unused);
-    } else {
-        std.posix.sigprocmask(@intCast(how), set, before);
-    }
-}
-
-/// Takes the exit's last words for the caller, under the exit screen's lock:
-/// false when another end took them first. Erases the stopping line first.
-fn takeExitLinesLocked() bool {
-    if (exit_lines_taken) return false;
-    exit_lines_taken = true;
-    if (stopping_line_shown) {
-        // Nothing is left to tell when this write fails.
-        _ = writeExitScreen(stopping_line_erase);
-        stopping_line_shown = false;
-    }
-    return true;
-}
-
 /// Keeps the resume line that a cut of the exit writes as the exit would
 /// have, once the exit gave the terminal back and fx's own theme styles it.
 fn keepExitResumeLine(line: []const u8) void {
@@ -577,33 +506,26 @@ fn noteExitUnsentPrompts(prompts: ExitPrompts) void {
 /// began no exit always writes its own.
 pub fn claimExitLines() bool {
     if (!exit_began.load(.acquire)) return true;
-    const hold = ScreenHold.take();
-    defer hold.release();
-    // Once taken, no other end and no stopping line writes, so the caller's
-    // own writes after this need no lock.
-    return takeExitLinesLocked();
+    return !exit_lines_taken.swap(true, .acq_rel);
 }
 
 /// Test-only: forgets the exit's last words and their claim.
 fn resetExitLinesForTest() void {
     if (comptime !builtin.is_test) @compileError("resetExitLinesForTest is test-only");
     exit_began.store(false, .seq_cst);
-    exit_lines_taken = false;
+    exit_lines_taken.store(false, .seq_cst);
     deadline_restart = .none;
     exit_save_failed.store(false, .seq_cst);
-    stopping_line_shown = false;
-    stopping_line_lens = @splat(0);
     cut_owed_notices_len.store(0, .seq_cst);
     cut_unsent_line_len.store(0, .seq_cst);
     cut_resume_line_len.store(0, .seq_cst);
+    status_record_kept.store(false, .seq_cst);
 }
 
 /// Writes the exit's last words that it kept, unless another took them.
-/// Async-signal-safe: the exit screen's lock and `write(2)`.
+/// Async-signal-safe: one atomic exchange and `write(2)`.
 fn writeExitLines() void {
-    const hold = ScreenHold.take();
-    defer hold.release();
-    if (!takeExitLinesLocked()) return;
+    if (exit_lines_taken.swap(true, .acq_rel)) return;
     writeExitNotices();
     writeExitResumeLine();
 }
@@ -611,21 +533,19 @@ fn writeExitLines() void {
 fn writeExitNotices() void {
     // Nothing is left to tell when these writes fail.
     const owed = keptOwedNotices();
-    if (owed.len > 0) _ = writeExitScreen(owed);
+    if (owed.len > 0) writeExitScreen(owed);
     const unsent_len = cut_unsent_line_len.load(.acquire);
-    if (unsent_len > 0) _ = writeExitScreen(cut_unsent_line[0..unsent_len]);
+    if (unsent_len > 0) writeExitScreen(cut_unsent_line[0..unsent_len]);
 }
 
 fn writeExitResumeLine() void {
     const resume_len = cut_resume_line_len.load(.acquire);
-    if (resume_len > 0) _ = writeExitScreen(cut_resume_line[0..resume_len]);
+    if (resume_len > 0) writeExitScreen(cut_resume_line[0..resume_len]);
 }
 
-/// The exit screen's one writer to stdout: the stopping line, its erase, a
-/// cut's terminal give-back, and a cut's last words. Async-signal-safe: one
-/// `write(2)`. Returns whether any of `bytes` went out.
-fn writeExitScreen(bytes: []const u8) bool {
-    return std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len) > 0;
+/// A cut can run in a signal handler. Nothing can report a failed write here.
+fn writeExitScreen(bytes: []const u8) void {
+    _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
 }
 
 /// The prompts the person typed that the exit drops, by where they were, counted when the exit begins (R3.8). A
@@ -717,16 +637,16 @@ fn exitCutFinish(cause: closer.ExitCut) u8 {
     if (!terminal_given_back.load(.acquire)) {
         restoreFoundTty(std.posix.STDIN_FILENO);
         // Nothing is left to tell when this write fails.
-        _ = writeExitScreen(cut_restore);
+        writeExitScreen(cut_restore);
         // The signal's own handler then leaves the terminal as it is.
         terminal_given_back.store(true, .release);
     }
     if (cause == .signal or deadline_restart == .none) {
+        clearKeptStatusRecordForCut();
         writeExitLines();
         debug_trace.logf("shutdown", "exit_ready cause=cut", .{});
         return 0;
     }
-    // Erase the stopping line and restore the signal mask before exec.
     if (!claimExitLines()) return 1;
     writeExitNotices();
     if (deadline_restart == .ready and !exit_save_failed.load(.acquire)) {
@@ -736,6 +656,7 @@ fn exitCutFinish(cause: closer.ExitCut) u8 {
     } else {
         debug_trace.logf("upgrade", "event=relaunch_skipped reason=handoff_unavailable", .{});
     }
+    clearKeptStatusRecordForCut();
     const message = "fx: update installed, but relaunch failed after shutdown timed out.\n";
     _ = std.c.write(std.posix.STDERR_FILENO, message.ptr, message.len);
     writeExitResumeLine();
@@ -906,7 +827,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     return state;
 }
 
-pub const LaunchViewportConfig = struct {
+const LaunchViewportConfig = struct {
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
@@ -1050,7 +971,7 @@ fn writeShutdownMarker(path: []const u8) !void {
 
 // Test-only barrier holding `shutdownInteractiveShell` before `disableRawMode`
 // (`tests/e2e/tui-resume.test.ts`); compiled out of libfx and returns after one
-// getenv when unset. Move onto `test_markers.zig` after PR #2295 merges.
+// getenv when unset.
 var before_disable_raw_test_hook: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
 
 fn holdBeforeDisableRawMode() void {
@@ -1077,7 +998,7 @@ pub fn shutdownInteractiveShell(
     metrics: *Metrics,
     terminal_title: host.TerminalTitle,
 ) void {
-    shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, true);
+    shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, .clear_all, true);
 }
 
 /// Restores the terminal without removing TERM/HUP close handlers yet, so
@@ -1088,8 +1009,9 @@ pub fn shutdownInteractiveShellForProcessExit(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
     terminal_title: host.TerminalTitle,
+    records: ExitRecords,
 ) void {
-    shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, false);
+    shutdownInteractiveShellWithOptions(terminal, shell, metrics, terminal_title, records, false);
     // Also on an error path, which gives the terminal back before the exit
     // begins: a cut or a close signal then leaves it as it is.
     noteTerminalGivenBack();
@@ -1100,14 +1022,16 @@ fn shutdownInteractiveShellWithOptions(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
     terminal_title: host.TerminalTitle,
+    records: ExitRecords,
     uninstall_close_handlers: bool,
 ) void {
     leaveAlternateScreens(terminal, shell, metrics);
     _ = writeLifecycleTerminalBytes(
         shell,
         metrics,
-        normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
+        exitRestoreSequence(records, io_mod.getenv("TMUX"), terminal_progress.supported()),
     ) catch {};
+    if (records == .keep_root) status_record_kept.store(true, .release);
     terminal_title.clear();
     record_tape.shutdown();
     holdBeforeDisableRawMode();
@@ -1123,7 +1047,10 @@ fn shutdownInteractiveShellWithOptions(
 /// memory and persisted at exit, so the next session's /trace report shows
 /// the last shutdown breakdown without any flag.
 pub const ShutdownStageTrace = struct {
-    pub const max_recorded_stages = 16;
+    pub const max_recorded_stages = 24;
+    // Includes the final prompt saves, child sessions, and main session.
+    const max_close_steps = 64;
+    const CloseStep = struct { stage: usize, name: []const u8, step_ms: i64 };
 
     pub const Stage = struct {
         name: []const u8,
@@ -1137,9 +1064,51 @@ pub const ShutdownStageTrace = struct {
     open_step: ?[]const u8 = null,
     stages: [max_recorded_stages]Stage = undefined,
     stages_len: usize = 0,
+    close_steps: [max_close_steps]CloseStep = undefined,
+    close_len: usize = 0,
+    close_current: ?usize = null,
+    close_since_ms: i64 = 0,
+
+    pub fn traceSessionClose(self: *ShutdownStageTrace) CloseTrace.Scope {
+        return CloseTrace.start(.{ .context = self, .begin_fn = beginCloseStep });
+    }
+
+    pub fn beginCloseStage(self: *ShutdownStageTrace, comptime stage: []const u8, comptime first: []const u8) void {
+        self.begin(stage);
+        self.beginCloseStepAt(first, self.last_ms);
+    }
+
+    fn beginCloseStep(context: *anyopaque, name: []const u8) void {
+        const self: *ShutdownStageTrace = @ptrCast(@alignCast(context));
+        if (self.close_current == null) return;
+        self.beginCloseStepAt(name, io_mod.awakeMilliTimestamp());
+    }
+
+    // All children share a stage. Add their times by name rather than
+    // growing the report with the number of sessions being closed.
+    fn beginCloseStepAt(self: *ShutdownStageTrace, name: []const u8, now_ms: i64) void {
+        self.endCloseStepAt(now_ms);
+        self.close_since_ms = now_ms;
+        for (self.close_steps[0..self.close_len], 0..) |step, i| {
+            if (step.stage == self.stages_len and std.mem.eql(u8, step.name, name)) {
+                self.close_current = i;
+                return;
+            }
+        }
+        if (self.close_len == self.close_steps.len) return;
+        self.close_steps[self.close_len] = .{ .stage = self.stages_len, .name = name, .step_ms = 0 };
+        self.close_current = self.close_len;
+        self.close_len += 1;
+    }
+
+    fn endCloseStepAt(self: *ShutdownStageTrace, now_ms: i64) void {
+        const current = self.close_current orelse return;
+        self.close_steps[current].step_ms += now_ms - self.close_since_ms;
+        self.close_current = null;
+    }
 
     pub fn init() ShutdownStageTrace {
-        const now_ms = io_mod.milliTimestamp();
+        const now_ms = io_mod.awakeMilliTimestamp();
         return .{ .started_ms = now_ms, .last_ms = now_ms };
     }
 
@@ -1152,7 +1121,7 @@ pub const ShutdownStageTrace = struct {
         debug_trace.logf(
             "shutdown",
             "stage_begin name={s} total_ms={d}",
-            .{ step, io_mod.milliTimestamp() - self.started_ms },
+            .{ step, io_mod.awakeMilliTimestamp() - self.started_ms },
         );
         self.open_step = step;
     }
@@ -1165,7 +1134,8 @@ pub const ShutdownStageTrace = struct {
     fn endOpenStep(self: *ShutdownStageTrace) void {
         const step = self.open_step orelse return;
         self.open_step = null;
-        const now_ms = io_mod.milliTimestamp();
+        const now_ms = io_mod.awakeMilliTimestamp();
+        self.endCloseStepAt(now_ms);
         const step_ms = now_ms - self.last_ms;
         const total_ms = now_ms - self.started_ms;
         debug_trace.logf(
@@ -1196,12 +1166,12 @@ pub const ShutdownStageTrace = struct {
 /// synced to disk: a crash right after an exit may lose it.
 pub fn writeLastShutdownReport(alloc: Allocator, trace: *ShutdownStageTrace) void {
     trace.finish();
-    debug_trace.logf("shutdown", "stage_begin name=shutdown_report_write total_ms={d}", .{io_mod.milliTimestamp() - trace.started_ms});
-    const write_started_ms = io_mod.milliTimestamp();
+    debug_trace.logf("shutdown", "stage_begin name=shutdown_report_write total_ms={d}", .{io_mod.awakeMilliTimestamp() - trace.started_ms});
+    const write_started_ms = io_mod.awakeMilliTimestamp();
     writeLastShutdownReportInner(alloc, trace) catch |err| {
         debug_trace.logf("shutdown", "last shutdown report write failed err={s}", .{@errorName(err)});
     };
-    const now_ms = io_mod.milliTimestamp();
+    const now_ms = io_mod.awakeMilliTimestamp();
     debug_trace.logf("shutdown", "stage name=shutdown_report_write step_ms={d} total_ms={d}", .{ now_ms - write_started_ms, now_ms - trace.started_ms });
 }
 
@@ -1225,9 +1195,18 @@ fn writeLastShutdownReportInner(alloc: Allocator, trace: *const ShutdownStageTra
     for (trace.recordedStages(), 0..) |stage, index| {
         if (index > 0) try out.writer.writeByte(',');
         try out.writer.print(
-            "{{\"name\":\"{s}\",\"step_ms\":{d},\"total_ms\":{d}}}",
+            "{{\"name\":\"{s}\",\"step_ms\":{d},\"total_ms\":{d}",
             .{ stage.name, stage.step_ms, stage.total_ms },
         );
+        var first = true;
+        for (trace.close_steps[0..trace.close_len]) |step| {
+            if (step.stage != index) continue;
+            try out.writer.writeAll(if (first) ",\"steps\":[" else ",");
+            first = false;
+            try out.writer.print("{{\"name\":\"{s}\",\"step_ms\":{d}}}", .{ step.name, step.step_ms });
+        }
+        if (!first) try out.writer.writeByte(']');
+        try out.writer.writeByte('}');
     }
     try out.writer.writeAll("]}");
 
@@ -1263,7 +1242,7 @@ const last_shutdown_max_bytes = 64 * 1024;
 
 /// Reads the shutdown breakdown at `path`, up to `last_shutdown_max_bytes`.
 fn readLastShutdownReportAt(alloc: Allocator, path: []const u8) io_mod.FileRead {
-    return io_mod.readRegularFile(alloc, path, last_shutdown_max_bytes);
+    return io_mod.readRegularFile(alloc, path, last_shutdown_max_bytes + 1);
 }
 
 test "last shutdown report read refuses a FIFO at once and reads a regular file" {
@@ -1289,6 +1268,48 @@ test "last shutdown report read refuses a FIFO at once and reads a regular file"
         .bytes => |bytes| try std.testing.expectEqualStrings("{\"total_ms\":1}", bytes),
         else => return error.TestExpectedBytes,
     }
+}
+
+test "last shutdown report read takes a file of exactly last_shutdown_max_bytes, and one byte more is too large" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const text = try arena.alloc(u8, last_shutdown_max_bytes + 1);
+    @memset(text, ' ');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "full.json", .data = text[0..last_shutdown_max_bytes] });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "over.json", .data = text });
+
+    switch (readLastShutdownReportAt(arena, try std.Io.Dir.path.join(arena, &.{ dir, "full.json" }))) {
+        .bytes => |bytes| try std.testing.expectEqual(last_shutdown_max_bytes, bytes.len),
+        else => return error.TestExpectedBytes,
+    }
+    try std.testing.expect(std.meta.activeTag(readLastShutdownReportAt(arena, try std.Io.Dir.path.join(arena, &.{ dir, "over.json" }))) == .too_large);
+}
+
+test "shutdown stage trace sums repeated child waits and keeps the main session separate" {
+    var trace = ShutdownStageTrace.init();
+    const scope = trace.traceSessionClose();
+    defer scope.end();
+    trace.beginCloseStage("children_close", "children_release");
+    const start = trace.last_ms;
+    trace.beginCloseStepAt("index_lock_wait", start + 2);
+    trace.beginCloseStepAt("log_sync", start + 12);
+    trace.beginCloseStepAt("index_lock_wait", start + 15);
+    trace.endCloseStepAt(start + 35);
+    try std.testing.expectEqual(@as(usize, 3), trace.close_len);
+    try std.testing.expectEqual(@as(i64, 30), trace.close_steps[1].step_ms);
+    try std.testing.expectEqual(@as(i64, 3), trace.close_steps[2].step_ms);
+    trace.beginCloseStage("session_close", "draft_flush");
+    CloseTrace.begin("index_lock_wait");
+    trace.begin("persistence_finalize");
+    CloseTrace.begin("detach_hooks");
+    trace.finish();
+    try std.testing.expectEqual(@as(usize, 5), trace.close_len);
+    try std.testing.expectEqual(@as(usize, 1), trace.close_steps[4].stage);
+    try std.testing.expectEqualStrings("index_lock_wait", trace.close_steps[4].name);
 }
 
 test "shutdown stage trace advances monotonically and records each step when the next begins" {
@@ -1542,6 +1563,16 @@ fn normalExitRestoreSequenceWithProgress(tmux: ?[]const u8, progress_enabled: bo
         normal_exit_restore;
 }
 
+fn exitRestoreSequence(records: ExitRecords, tmux: ?[]const u8, progress_enabled: bool) []const u8 {
+    switch (records) {
+        .clear_all => return normalExitRestoreSequenceWithProgress(tmux, progress_enabled),
+        .keep_root => {
+            if (tmux != null) return tmux_restart_exit_restore;
+            return if (progress_enabled) progress_restart_exit_restore else restart_exit_restore;
+        },
+    }
+}
+
 /// Full transcript steady state is `active`: the terminal owns the
 /// full-transcript alternate screen and the shell projection is active.
 /// The drift states exist only while a recovery or approval handoff path
@@ -1553,7 +1584,7 @@ const FullTranscriptLifecycleState = enum {
     projection_only,
 };
 
-pub const FullTranscriptApprovalTransition = enum {
+const FullTranscriptApprovalTransition = enum {
     inactive,
     closed,
     handed_off,
@@ -1670,7 +1701,7 @@ pub fn setApprovalScreenMouseTracking(
     try setAlternateScreenMouseTracking(terminal, shell, metrics, .file_approval, enabled);
 }
 
-pub fn enterCatalogMenuScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
+fn enterCatalogMenuScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
     try enterAlternateScreen(terminal, shell, metrics, .catalog_menu);
 }
 
@@ -1722,7 +1753,7 @@ pub fn closeFullTranscript(
     }
 }
 
-pub fn handoffFullTranscriptToApproval(
+fn handoffFullTranscriptToApproval(
     alloc: Allocator,
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
@@ -1806,6 +1837,9 @@ fn setAlternateScreenOwner(
     shell: *TranscriptRuntime,
     owner: shell_runtime.AlternateScreenOwner,
 ) void {
+    if (owner != .none and terminal.alternate_screen_owner != owner) {
+        terminal.alternate_screens_opened +%= 1;
+    }
     terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
     shell.screenChanged();
@@ -1868,7 +1902,7 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
 
 /// Writes `bytes` whole after the bytes the terminal still owes, so they never
 /// go out ahead of a cut frame's cleanup (`TranscriptRuntime.writeTerminalBytes`).
-pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
+fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
     try shell.writeTerminalBytes(metrics, bytes);
     feedLifecycleShadow(shell, bytes);
 }
@@ -2630,7 +2664,7 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
         .raw_enabled = true,
     };
 
-    shutdownInteractiveShellForProcessExit(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    shutdownInteractiveShellForProcessExit(&terminal, &shell, &metrics, host.unavailable_terminal_title, .clear_all);
     shell.stdout_file.close(io_mod.getIo());
     try std.testing.expect(!terminal.raw_enabled);
 
@@ -2758,8 +2792,8 @@ test "a resume holds frames in a terminal larger than fx draws, and draws at a s
 }
 
 test "a resume into another size records it on the tape, and one fx keeps or refuses records nothing" {
-    // From #5419's review: a session recorded with FX_RECORD and resized while
-    // fx was stopped replayed the frames after `fg` at the old size.
+    // A session recorded with FX_RECORD and resized while fx is stopped
+    // replays the frames after `fg` at the new size.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2806,6 +2840,53 @@ test "exit and suspend restoration clear the program status record" {
         tmux_abnormal_exit_restore,
     }) |restore| {
         try std.testing.expect(std.mem.find(u8, restore, program_status.clear_sequence) != null);
+    }
+}
+
+test "an update restart's exit restore keeps the root status record and restores the rest as a quit does" {
+    const alloc = std.testing.allocator;
+    for ([_]?[]const u8{ null, "tmux" }) |tmux| {
+        for ([_]bool{ false, true }) |progress_enabled| {
+            const restart = exitRestoreSequence(.keep_root, tmux, progress_enabled);
+            const quit = exitRestoreSequence(.clear_all, tmux, progress_enabled);
+            try std.testing.expect(std.mem.find(u8, restart, program_status.clear_sequence) == null);
+            const expected = try std.mem.replaceOwned(u8, alloc, quit, program_status.clear_sequence, program_status.subagent_records_clear_sequence);
+            defer alloc.free(expected);
+            try std.testing.expectEqualStrings(expected, restart);
+        }
+    }
+}
+
+test "an update restart's exit gives the terminal back with the root status record kept for the next fx" {
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.master);
+    defer _ = std.c.close(pty.slave);
+    const found = try io_mod.tcgetattr(pty.slave);
+    defer terminal_given_back.store(false, .seq_cst);
+    defer status_record_kept.store(false, .seq_cst);
+
+    for ([_]ExitRecords{ .clear_all, .keep_root }) |records| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const out_path = "exit-records.out";
+        const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+        var shell = TranscriptRuntime{ .stdout_file = out_file };
+        defer shell.deinit(alloc);
+        var metrics = Metrics{};
+        var terminal = TerminalState{ .stdin_fd = pty.slave, .original_termios = found, .raw_enabled = true };
+
+        shutdownInteractiveShellForProcessExit(&terminal, &shell, &metrics, host.unavailable_terminal_title, records);
+        shell.stdout_file.close(io_mod.getIo());
+
+        var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+        defer read_file.close(io_mod.getIo());
+        const bytes = try io_mod.readFileToEnd(alloc, &read_file, 4096);
+        defer alloc.free(bytes);
+        try std.testing.expectEqual(records == .clear_all, std.mem.find(u8, bytes, program_status.clear_sequence) != null);
+        try std.testing.expectEqual(records == .keep_root, std.mem.find(u8, bytes, program_status.subagent_records_clear_sequence) != null);
+        try std.testing.expectEqual(records == .keep_root, status_record_kept.load(.acquire));
     }
 }
 
@@ -3333,6 +3414,48 @@ test "a failed save during shutdown prevents an upgrade at the deadline" {
     try std.testing.expect(!CutFinishForTest.replaced.load(.seq_cst));
 }
 
+test "a cut exit that starts no next fx clears the status record an update restart kept" {
+    resetExitLinesForTest();
+    defer resetExitLinesForTest();
+    terminal_given_back.store(true, .seq_cst);
+    defer terminal_given_back.store(false, .seq_cst);
+    defer status_record_kept.store(false, .seq_cst);
+    // The clear goes to a pipe in place of stdout, which here is the test runner's.
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    const stdout_copy = std.c.dup(std.posix.STDOUT_FILENO);
+    try std.testing.expect(stdout_copy >= 0);
+    defer _ = std.c.close(stdout_copy);
+    try std.testing.expect(std.c.dup2(pipe[1], std.posix.STDOUT_FILENO) >= 0);
+    _ = std.c.close(pipe[1]);
+    defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
+
+    // A close signal during the restart's exit quits.
+    status_record_kept.store(true, .seq_cst);
+    try std.testing.expectEqual(@as(u8, 0), exitCutFinish(.signal));
+    try std.testing.expect(!status_record_kept.load(.seq_cst));
+    // So does a restart whose exec at the deadline returns.
+    resetExitLinesForTest();
+    status_record_kept.store(true, .seq_cst);
+    CutFinishForTest.replaced.store(false, .seq_cst);
+    deadline_restart = CutFinishForTest.restart;
+    exit_began.store(true, .release);
+    try std.testing.expectEqual(@as(u8, 1), exitCutFinish(.deadline));
+    try std.testing.expect(CutFinishForTest.replaced.load(.seq_cst));
+    try std.testing.expect(!status_record_kept.load(.seq_cst));
+
+    // Stdout back, so the pipe's last writer is gone and its read ends.
+    try std.testing.expect(std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO) >= 0);
+    var buffer: [256]u8 = undefined;
+    var len: usize = 0;
+    while (len < buffer.len) {
+        const read = std.c.read(pipe[0], buffer[len..].ptr, buffer.len - len);
+        if (read <= 0) break;
+        len += @intCast(read);
+    }
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, buffer[0..len], program_status.clear_sequence));
+}
+
 test "owed notices are the ones no frame painted, and the exit counts the ones that did not fit" {
     var owed: OwedNotices = .{};
     owed.note(0, "first");
@@ -3475,203 +3598,4 @@ test "an owed notice with a style of its own ends with a reset, so the exit's ne
     owed.note(0, "plain");
     owed.note(0, "\x1b[1mbold");
     try std.testing.expectEqualStrings("plain\n\x1b[1mbold\x1b[0m\n", owed.take());
-}
-
-/// Test-only: points stdout at `fd` until `restoreStdoutForTest` with the
-/// copy this returns, so the exit's lines go where a test reads them and
-/// never to the test runner's own stdout.
-fn pointStdoutForTest(fd: std.posix.fd_t) !std.posix.fd_t {
-    if (comptime !builtin.is_test) @compileError("pointStdoutForTest is test-only");
-    const saved = std.c.dup(std.posix.STDOUT_FILENO);
-    if (saved < 0) return error.DupFailed;
-    if (std.c.dup2(fd, std.posix.STDOUT_FILENO) < 0) return error.DupFailed;
-    return saved;
-}
-
-/// Test-only: stdout back from `pointStdoutForTest`.
-fn restoreStdoutForTest(saved: std.posix.fd_t) void {
-    if (comptime !builtin.is_test) @compileError("restoreStdoutForTest is test-only");
-    // A failed restore leaves nothing a test can do.
-    _ = std.c.dup2(saved, std.posix.STDOUT_FILENO);
-    _ = std.c.close(saved);
-}
-
-/// Test-only: what `fd` holds now, waiting at most a moment for each part.
-fn drainForTest(fd: std.posix.fd_t, buffer: []u8) []u8 {
-    var len: usize = 0;
-    while (len < buffer.len) {
-        var fds = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        if (std.c.poll(&fds, 1, 100) <= 0) break;
-        const read = std.c.read(fd, buffer[len..].ptr, buffer.len - len);
-        if (read <= 0) break;
-        len += @intCast(read);
-    }
-    return buffer[0..len];
-}
-
-fn beginLinesForTest() void {
-    resetExitLinesForTest();
-    exit_began.store(true, .seq_cst);
-    terminal_given_back.store(false, .seq_cst);
-    keepStoppingLines();
-    noteExitUnsentPrompts(.{ .unsent = 1 });
-    keepExitResumeLine("Resume this session with:\nfx --resume session-123\n");
-}
-
-test "a slow exit's stopping line waits for the terminal, comes before the last words, and never after them" {
-    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
-    const pty = try test_pty.TestPty.open();
-    defer pty.close();
-    try pty.setSize(24, 80);
-    beginLinesForTest();
-    defer resetExitLinesForTest();
-    defer terminal_given_back.store(false, .seq_cst);
-    var buffer: [512]u8 = undefined;
-    const saved_stdout = try pointStdoutForTest(pty.slave);
-    // The closer asks before the exit gave the terminal back: nothing yet, ask again.
-    const before_given_back = showStoppingLine();
-    const nothing = drainForTest(pty.master, &buffer).len;
-    terminal_given_back.store(true, .seq_cst);
-    const shown = showStoppingLine();
-    const line_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
-    defer std.testing.allocator.free(line_bytes);
-    // The exit's own end takes the last words: it erases the line first.
-    const took = claimExitLines();
-    const erase_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
-    defer std.testing.allocator.free(erase_bytes);
-    // The closer's timer fires at the edge, right after the words began.
-    const late = showStoppingLine();
-    const late_bytes = drainForTest(pty.master, &buffer).len;
-    restoreStdoutForTest(saved_stdout);
-
-    try std.testing.expect(!before_given_back);
-    try std.testing.expectEqual(@as(usize, 0), nothing);
-    try std.testing.expect(shown);
-    try std.testing.expect(std.mem.find(u8, line_bytes, ui_render.stopping_line_forms[0]) != null);
-    try std.testing.expect(std.mem.find(u8, line_bytes, "\n") == null);
-    try std.testing.expect(took);
-    try std.testing.expectEqualStrings(stopping_line_erase, erase_bytes);
-    try std.testing.expect(late);
-    try std.testing.expectEqual(@as(usize, 0), late_bytes);
-    try std.testing.expect(!claimExitLines());
-}
-
-test "a cut after the stopping line erases it before it writes the last words" {
-    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
-    const pty = try test_pty.TestPty.open();
-    defer pty.close();
-    try pty.setSize(24, 80);
-    beginLinesForTest();
-    defer resetExitLinesForTest();
-    defer terminal_given_back.store(false, .seq_cst);
-    terminal_given_back.store(true, .seq_cst);
-    var buffer: [512]u8 = undefined;
-    const saved_stdout = try pointStdoutForTest(pty.slave);
-    _ = showStoppingLine();
-    writeExitLines();
-    const out = drainForTest(pty.master, &buffer);
-    restoreStdoutForTest(saved_stdout);
-
-    const line_at = std.mem.find(u8, out, ui_render.stopping_line_forms[0]) orelse return error.TestExpectedLine;
-    const erase_at = std.mem.findPos(u8, out, line_at, stopping_line_erase) orelse return error.TestExpectedErase;
-    const words_at = std.mem.find(u8, out, "1 prompt had not started") orelse return error.TestExpectedWords;
-    try std.testing.expect(line_at < erase_at and erase_at < words_at);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "Resume this session with:"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, ui_render.stopping_line_forms[0]));
-}
-
-test "a narrow pane gets the stopping line's short form, and one too narrow for it gets none" {
-    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
-    const pty = try test_pty.TestPty.open();
-    defer pty.close();
-    defer resetExitLinesForTest();
-    defer terminal_given_back.store(false, .seq_cst);
-    var buffer: [512]u8 = undefined;
-    const saved_stdout = try pointStdoutForTest(pty.slave);
-    defer restoreStdoutForTest(saved_stdout);
-
-    // 20 columns: the full form would wrap, so the short one shows, and the
-    // end's one erase clears it.
-    beginLinesForTest();
-    terminal_given_back.store(true, .seq_cst);
-    try pty.setSize(24, 20);
-    try std.testing.expect(showStoppingLine());
-    const short = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
-    defer std.testing.allocator.free(short);
-    try std.testing.expect(claimExitLines());
-    try std.testing.expectEqualStrings(stopping_line_erase, drainForTest(pty.master, &buffer));
-    try std.testing.expect(std.mem.find(u8, short, ui_render.stopping_line_forms[1]) != null);
-    try std.testing.expect(std.mem.find(u8, short, ui_render.stopping_line_forms[0]) == null);
-
-    // 11 columns: not even "Stopping fx" fits, so nothing shows and the end
-    // erases nothing.
-    beginLinesForTest();
-    terminal_given_back.store(true, .seq_cst);
-    try pty.setSize(24, 11);
-    try std.testing.expect(showStoppingLine());
-    try std.testing.expect(claimExitLines());
-    try std.testing.expectEqual(@as(usize, 0), drainForTest(pty.master, &buffer).len);
-}
-
-test "a pane narrowed while the stopping line shows keeps every row above it, and the erase leaves none of the line" {
-    if (comptime !test_pty.supports_test_pty or !shell_runtime.supports_resize_signal) return error.SkipZigTest;
-    const vt = @import("../terminal/engine.zig");
-    const pty = try test_pty.TestPty.open();
-    defer pty.close();
-    defer resetExitLinesForTest();
-    defer terminal_given_back.store(false, .seq_cst);
-    var buffer: [512]u8 = undefined;
-    const saved_stdout = try pointStdoutForTest(pty.slave);
-    defer restoreStdoutForTest(saved_stdout);
-    beginLinesForTest();
-    terminal_given_back.store(true, .seq_cst);
-    try pty.setSize(6, 80);
-    try std.testing.expect(showStoppingLine());
-    const line_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
-    defer std.testing.allocator.free(line_bytes);
-    try std.testing.expect(claimExitLines());
-    const erase_bytes = try std.testing.allocator.dupe(u8, drainForTest(pty.master, &buffer));
-    defer std.testing.allocator.free(erase_bytes);
-
-    // A terminal that clips a narrowed row, as fx's own does, in place of
-    // rewrapping it: the transcript's last rows, the line under them, the
-    // pane narrowed to 20 columns, then the erase and the last words.
-    var grid = try vt.Grid.init(std.testing.allocator, 80, 6);
-    defer grid.deinit();
-    try grid.feed("row one\r\nrow two\r\n");
-    try grid.feed(line_bytes);
-    try grid.resize(20, 6);
-    try grid.feed(erase_bytes);
-    try grid.feed("Resume this session with:");
-    var rows: [6]std.ArrayList(u8) = @splat(.empty);
-    defer for (&rows) |*row| row.deinit(std.testing.allocator);
-    for (&rows, 1..) |*row, number| try grid.rowTextTrimmed(@intCast(number), row);
-    try std.testing.expectEqualStrings("row one", rows[0].items);
-    try std.testing.expectEqualStrings("row two", rows[1].items);
-    try std.testing.expectEqualStrings("Resume this se", rows[2].items[0..@min(rows[2].items.len, 14)]);
-    for (rows) |row| try std.testing.expect(std.mem.find(u8, row.items, "Stopping") == null);
-    // The erase never moves up: it starts on the line's first column.
-    try std.testing.expect(std.mem.find(u8, erase_bytes, "A") == null);
-    try std.testing.expect(std.mem.endsWith(u8, line_bytes, stopping_line_park));
-}
-
-test "with stdout no terminal the exit writes no stopping line and so erases none" {
-    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
-    beginLinesForTest();
-    defer resetExitLinesForTest();
-    defer terminal_given_back.store(false, .seq_cst);
-    terminal_given_back.store(true, .seq_cst);
-    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    defer _ = std.c.close(pipe[0]);
-    var buffer: [256]u8 = undefined;
-    const saved_stdout = try pointStdoutForTest(pipe[1]);
-    _ = std.c.close(pipe[1]);
-    const done = showStoppingLine();
-    const took = claimExitLines();
-    restoreStdoutForTest(saved_stdout);
-    const out = drainForTest(pipe[0], &buffer);
-
-    try std.testing.expect(done);
-    try std.testing.expect(took);
-    try std.testing.expectEqual(@as(usize, 0), out.len);
 }

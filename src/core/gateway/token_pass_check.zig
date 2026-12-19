@@ -104,8 +104,17 @@ pub fn answerOf(snapshot: output_contracts.CreditsSnapshot) ?token_pass.Answer {
     return null;
 }
 
+/// The Token Pass credit a credits reply names, borrowed from `snapshot`;
+/// empty when there is no reply or it names none.
+pub fn creditOf(snapshot: ?output_contracts.CreditsSnapshot) token_pass.Credit {
+    const reply = snapshot orelse return .{};
+    if (reply.err_message != null) return .{};
+    const credit = reply.token_pass orelse return .{};
+    return .{ .remaining = credit.remaining, .resets_at = credit.resets_at };
+}
+
 /// Whether a check may save the answer it gets, or only read the saved one.
-pub const SavedAnswerUse = enum { read_and_save, read_only };
+const SavedAnswerUse = enum { read_and_save, read_only };
 
 /// For `fx ask` and ACP: the answer saved for the team, refreshed by a
 /// credits check that runs while the session works. Without a saved answer,
@@ -301,8 +310,8 @@ fn firstWaitLeftMs(started_ms: ?i64, now_ms: i64) i64 {
 
 /// Forgets the Token Pass answer saved for a credential that was signed out
 /// or deleted, by the name `name` gives it, and no other credential's. An fx
-/// login carries no account id yet, so it has no saved answer and its
-/// sign-out forgets nothing.
+/// login that names no account, such as one moved from the old record, has
+/// no saved answer, so its sign-out forgets nothing.
 pub fn forgetSignedOut(
     alloc: Allocator,
     home: []const u8,
@@ -351,6 +360,9 @@ pub const State = struct {
     fx_moved_to_default: bool = false,
     /// Whether this run's transcript says Token Pass is active.
     default_noted: bool = false,
+    /// What AI Gateway said in this run of the team's Token Pass credit; the
+    /// start notice says when it is used up.
+    credit: token_pass.CreditStatus = .{},
     /// Where `main_agent`'s own start model came from (`startup.model_source`).
     start_model_source: config_runtime.ModelSource = .compiled_default,
 
@@ -637,7 +649,7 @@ test "token pass check: the transcript says Token Pass is active only once it is
     try std.testing.expect(!state.shouldNoteDefault(false, true, true));
 }
 
-test "a sign-out forgets only the signed-out credential's saved Token Pass answer, and an fx login has none yet" {
+test "a sign-out forgets only the signed-out credential's saved Token Pass answer, and an fx login with no account has none" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -648,7 +660,7 @@ test "a sign-out forgets only the signed-out credential's saved Token Pass answe
     token_pass_memory.save(alloc, home, &stored, .has_pass) catch return error.TestUnexpectedResult;
     token_pass_memory.save(alloc, home, &env_key, .no_pass) catch return error.TestUnexpectedResult;
 
-    // An fx login carries no account id, so nothing is saved under its name.
+    // An fx login that names no account has nothing saved under its name.
     try std.testing.expect(name(alloc, .fx_login, null, null, "team_example").?.saved_as == null);
     forgetSignedOut(alloc, home, .fx_login, null, null, "team_example");
     try std.testing.expectEqual(token_pass.Answer.has_pass, token_pass_memory.load(alloc, home, &stored).?);

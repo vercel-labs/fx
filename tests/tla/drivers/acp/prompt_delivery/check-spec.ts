@@ -70,6 +70,20 @@ const MUTANTS: Mutant[] = [
     expect: "LateRunTogether",
   },
   {
+    id: "cancel-queue-first",
+    note: "a stop with no late steers starts a queued prompt before the waiting steers it hands off",
+    from: `CASE handed # <<>> ->`,
+    to: `CASE handed # <<>> /\\ (late # <<>> \\/ queue = <<>>) ->`,
+    expect: "LateRunTogether",
+  },
+  {
+    id: "cancel-splits-waiting",
+    note: "a stop with no late steers runs the first waiting steer, and the next one in a turn of its own",
+    from: `ctx |-> Range(handed), group |-> Range(handed), direct |-> FALSE]\n                        /\\ late' = <<>>`,
+    to: `ctx |-> {Head(handed)}, group |-> {Head(handed)}, direct |-> FALSE]\n                        /\\ late' = Tail(handed)`,
+    expect: "LateRunTogether",
+  },
+  {
     id: "join-without-request",
     note: "a steer joins the reply that streams while the phase stays gen, and no request holds it",
     from: `/\\ waiting' = Append(waiting, m)

@@ -28,14 +28,14 @@ pub const PathSpan = struct {
     end: usize,
 };
 
-pub const VerifiedTraversalAnchor = struct {
+const VerifiedTraversalAnchor = struct {
     scope: enum { workspace, external },
     path_end: usize,
     identity: FileIdentity,
     relative_components: []const PathSpan,
 };
 
-pub const TraversalDirectoryState = union(enum) {
+const TraversalDirectoryState = union(enum) {
     existing: FileIdentity,
     create: struct {
         permission_target_index: usize,
@@ -111,10 +111,6 @@ pub const ResolvedFileMutationTargets = struct {
         return self.canonical_target_path[span.start..span.end];
     }
 
-    pub fn traversalPath(self: ResolvedFileMutationTargets, entry: TraversalDirectory) []const u8 {
-        return self.canonical_target_path[0..entry.path_end];
-    }
-
     pub fn permissionPath(self: ResolvedFileMutationTargets, item: ResolvedPermissionTarget) []const u8 {
         return self.canonical_target_path[0..item.path_end];
     }
@@ -156,10 +152,6 @@ pub const PolicyEvaluatedFileTargets = struct {
 
     pub fn component(self: PolicyEvaluatedFileTargets, span: PathSpan) []const u8 {
         return self.canonical_target_path[span.start..span.end];
-    }
-
-    pub fn traversalPath(self: PolicyEvaluatedFileTargets, entry: TraversalDirectory) []const u8 {
-        return self.canonical_target_path[0..entry.path_end];
     }
 
     pub fn permissionPath(self: PolicyEvaluatedFileTargets, item: EvaluatedPermissionTarget) []const u8 {
@@ -551,7 +543,15 @@ pub const WriteInput = struct {
 pub const EditInput = struct {
     path: []u8,
     old_string: []u8,
+    edit_range: ?[]u8 = null,
     new_string: []u8,
+
+    pub fn deinit(self: EditInput, alloc: std.mem.Allocator) void {
+        alloc.free(self.path);
+        alloc.free(self.old_string);
+        if (self.edit_range) |range| alloc.free(range);
+        alloc.free(self.new_string);
+    }
 };
 
 pub const FileMutationInput = union(Kind) {
@@ -570,11 +570,7 @@ pub const FileMutationInput = union(Kind) {
                 alloc.free(write.path);
                 alloc.free(write.content);
             },
-            .edit => |edit| {
-                alloc.free(edit.path);
-                alloc.free(edit.old_string);
-                alloc.free(edit.new_string);
-            },
+            .edit => |edit| edit.deinit(alloc),
         }
         self.* = undefined;
     }
@@ -608,6 +604,18 @@ test "file mutation input owns write and edit fields" {
     try std.testing.expect(edit_input.edit.old_string.ptr != old_string.ptr);
     try std.testing.expect(edit_input.edit.new_string.ptr != new_string.ptr);
     edit_input.deinit(std.testing.allocator);
+
+    const edit_range_text = "v1:1:1:0000000000000000000000000000000000000000000000000000000000000000";
+    var range_input: FileMutationInput = .{ .edit = .{
+        .path = try std.testing.allocator.dupe(u8, edit_path),
+        .old_string = try std.testing.allocator.dupe(u8, old_string),
+        .edit_range = try std.testing.allocator.dupe(u8, edit_range_text),
+        .new_string = try std.testing.allocator.dupe(u8, new_string),
+    } };
+    try std.testing.expectEqualStrings(edit_path, range_input.path());
+    try std.testing.expectEqualStrings(edit_range_text, range_input.edit.edit_range.?);
+    try std.testing.expect(range_input.edit.edit_range.?.ptr != edit_range_text.ptr);
+    range_input.deinit(std.testing.allocator);
 }
 
 pub const Preimage = union(enum) {

@@ -11,7 +11,7 @@ pub const Anchor = union(enum) {
     archive: Archive,
 };
 
-pub const Archive = struct {
+const Archive = struct {
     back: u32,
     entry_index: usize,
 };

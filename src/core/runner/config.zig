@@ -187,7 +187,7 @@ pub const max_bytes: usize = 256 * 1024;
 
 pub const Fingerprint = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 
-pub const FingerprintError = error{ OutOfMemory, InvalidSandboxConfig };
+const FingerprintError = error{ OutOfMemory, InvalidSandboxConfig };
 
 /// The fingerprint of a missing config file: the fingerprint of an empty object.
 pub const absent_fingerprint: Fingerprint = blk: {

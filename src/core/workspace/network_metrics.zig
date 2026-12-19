@@ -13,18 +13,18 @@ const types = @import("../shared/types.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const max_model_len: usize = 64;
-pub const max_error_len: usize = 48;
-pub const max_stop_reason_len: usize = 48;
-pub const max_gateway_schema_diagnostic_len: usize = 160;
-pub const max_gateway_request_shape_len: usize = 512;
+const max_error_len: usize = 48;
+const max_stop_reason_len: usize = 48;
+const max_gateway_schema_diagnostic_len: usize = 160;
+const max_gateway_request_shape_len: usize = 512;
 /// The gateway's own words for a failed call, so a trace says why it failed.
-pub const max_gateway_error_message_len: usize = 200;
+const max_gateway_error_message_len: usize = 200;
 /// The gateway's generation ID and the provider that served the call, cut to
 /// the same limit a model call record uses.
-pub const max_generation_id_len: usize = types.model_call_text_max_bytes;
-pub const max_served_by_len: usize = types.model_call_text_max_bytes;
+const max_generation_id_len: usize = types.model_call_text_max_bytes;
+const max_served_by_len: usize = types.model_call_text_max_bytes;
 /// The reasoning effort the request sent, cut to the name limit.
-pub const max_effort_len: usize = types.ReasoningEffort.max_name_bytes;
+const max_effort_len: usize = types.ReasoningEffort.max_name_bytes;
 /// Fits a custom connection's id (`configured_provider.max_id_bytes`, checked
 /// where the agent runtime records a call).
 pub const max_provider_len: usize = 64;
@@ -71,6 +71,13 @@ pub const NetworkCall = struct {
     /// (`types.classifyProviderCompletion`); null for a call that returned
     /// no reply, which `status` and `error` describe.
     disposition: ?types.ProviderCompletionDisposition = null,
+    /// How the gateway classed the provider's error, such as `non_retryable`,
+    /// which decides whether fx sends the request again; null when the reply
+    /// carried no provider error.
+    failure_cause: ?types.ProviderFailureCause = null,
+    /// Steering cancelled the call and the turn went on with it
+    /// (`markReplacedBySteering`): the call was replaced, not failed.
+    replaced_by_steering: bool = false,
     model_buf: [max_model_len]u8 = @splat(0),
     model_len: u8 = 0,
     error_buf: [max_error_len]u8 = @splat(0),
@@ -223,6 +230,7 @@ pub const NetworkCall = struct {
     /// counters so the window and the session totals never disagree. A reply
     /// that did not answer its request failed, though its status was 200.
     pub fn isError(self: *const NetworkCall) bool {
+        if (self.replaced_by_steering) return false;
         return self.error_len > 0 or (self.status != 0 and self.status >= 400) or self.unanswered() != null;
     }
 
@@ -263,6 +271,8 @@ pub const LifetimeStats = struct {
     total_calls: u64 = 0,
     ok_calls: u64 = 0,
     error_calls: u64 = 0,
+    /// Calls that steering cancelled and replaced; neither ok nor errors.
+    replaced_calls: u64 = 0,
     total_duration_ms: u64 = 0,
     /// Turn buckets dropped to make room for newer ones. Zero means the
     /// rendered turns list covers every tagged turn in the session.
@@ -325,8 +335,65 @@ fn recordLifetime(call: NetworkCall) void {
 
 fn addCall(stats: *LifetimeStats, call: NetworkCall) void {
     stats.total_calls += 1;
-    if (call.isError()) stats.error_calls += 1 else stats.ok_calls += 1;
+    if (call.replaced_by_steering) {
+        stats.replaced_calls += 1;
+    } else if (call.isError()) {
+        stats.error_calls += 1;
+    } else {
+        stats.ok_calls += 1;
+    }
     stats.total_duration_ms += call.duration_ms;
+}
+
+/// Moves a counted failure to the replaced calls.
+fn moveErrorToReplaced(stats: *LifetimeStats, _: void) void {
+    stats.error_calls -|= 1;
+    stats.replaced_calls += 1;
+}
+
+/// Marks the newest call of step `step_id` in turn `turn_id`, from `subagent_id`'s agent, that a cancel ended as
+/// replaced by steering: steering cancelled it, and the turn went on with the steering. It leaves the failures,
+/// in the window, the kept failures, and the totals, since nothing failed. A call the window no longer holds, or
+/// one that ended any other way, stays as it is.
+pub fn markReplacedBySteering(turn_id: u64, step_id: u64, subagent_id: u64) void {
+    if (turn_id == 0) return;
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    var offset: usize = 0;
+    const slot = while (offset < stored) : (offset += 1) {
+        const index = (head + ring_capacity - 1 - offset) % ring_capacity;
+        const call = &ring[index];
+        if (call.turn_id == turn_id and call.step_id == step_id and call.subagent_id == subagent_id) break call;
+    } else return;
+    if (slot.replaced_by_steering or !std.mem.eql(u8, slot.errorName(), "Cancelled")) return;
+    const counted_as_error = slot.isError();
+    slot.replaced_by_steering = true;
+    if (!counted_as_error) return;
+    moveErrorToReplaced(&lifetime, {});
+    chat_lifetimes.add(slot.chat, moveErrorToReplaced, {});
+    for (turn_rollups[0..turn_rollup_count]) |*rollup| {
+        if (rollup.turn_id == turn_id) rollup.error_calls -|= 1;
+    }
+    dropKeptFailure(slot);
+}
+
+/// Removes `call`'s copy from the kept failures, keeping the others in order. It shifts the newer ones back in
+/// place: a copy of the ring would hold 32 calls, more than the WebAssembly core's memory limit leaves room for.
+fn dropKeptFailure(call: *const NetworkCall) void {
+    const oldest = (failures_head + failure_ring_capacity - failures_stored) % failure_ring_capacity;
+    var offset: usize = 0;
+    const found = while (offset < failures_stored) : (offset += 1) {
+        const entry = &failures[(oldest + offset) % failure_ring_capacity];
+        if (entry.started_at_ms == call.started_at_ms and entry.turn_id == call.turn_id and
+            entry.step_id == call.step_id and entry.subagent_id == call.subagent_id) break offset;
+    } else return;
+    var index = found;
+    while (index + 1 < failures_stored) : (index += 1) {
+        failures[(oldest + index) % failure_ring_capacity] = failures[(oldest + index + 1) % failure_ring_capacity];
+    }
+    failures_stored -= 1;
+    failures_head = (failures_head + failure_ring_capacity - 1) % failure_ring_capacity;
 }
 
 fn addEvictedTurn(stats: *LifetimeStats, _: void) void {
@@ -492,6 +559,49 @@ test "lifetime stats cover evicted calls and reset clears them" {
     const cleared = lifetimeStats();
     try std.testing.expectEqual(@as(u64, 0), cleared.total_calls);
     try std.testing.expectEqual(@as(u64, 0), cleared.total_duration_ms);
+}
+
+test "a call that steering replaced leaves the failures, the totals' errors, and its turn's errors" {
+    resetForTest();
+    defer resetForTest();
+    openChat(4);
+    defer closeChat(4);
+    var cancelled: NetworkCall = .{ .started_at_ms = 1_000, .turn_id = 3, .step_id = 1, .chat = 4 };
+    cancelled.setError("Cancelled");
+    var failed: NetworkCall = .{ .started_at_ms = 1_500, .status = 503, .turn_id = 3, .step_id = 1, .subagent_id = 9, .chat = 4 };
+    failed.setError("HttpError");
+    record(cancelled);
+    record(failed);
+    record(.{ .started_at_ms = 2_000, .status = 200, .turn_id = 3, .step_id = 2, .chat = 4 });
+    try std.testing.expectEqual(@as(u64, 2), lifetimeStats().error_calls);
+
+    // The subagent's failure in the same step stays a failure; the main agent's cancelled call is replaced.
+    markReplacedBySteering(3, 1, 0);
+    var calls: [ring_capacity]NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 3), snapshot(&calls));
+    try std.testing.expect(calls[0].replaced_by_steering);
+    try std.testing.expect(!calls[0].isError());
+    try std.testing.expect(!calls[1].replaced_by_steering);
+    var kept: [failure_ring_capacity]NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 1), snapshotFailures(&kept));
+    try std.testing.expectEqualStrings("HttpError", kept[0].errorName());
+    inline for (.{ lifetimeStats(), chatLifetimeStats(4).? }) |totals| {
+        try std.testing.expectEqual(@as(u64, 3), totals.total_calls);
+        try std.testing.expectEqual(@as(u64, 1), totals.ok_calls);
+        try std.testing.expectEqual(@as(u64, 1), totals.error_calls);
+        try std.testing.expectEqual(@as(u64, 1), totals.replaced_calls);
+    }
+    var rollups: [turn_rollup_capacity]TurnRollup = undefined;
+    try std.testing.expectEqual(@as(usize, 1), snapshotTurnRollups(&rollups));
+    try std.testing.expectEqual(@as(u32, 1), rollups[0].error_calls);
+
+    // A second mark, and a mark of a step whose newest call did not end in a cancel, change nothing.
+    markReplacedBySteering(3, 1, 0);
+    markReplacedBySteering(3, 2, 0);
+    markReplacedBySteering(3, 1, 9);
+    try std.testing.expectEqual(@as(u64, 1), lifetimeStats().error_calls);
+    try std.testing.expectEqual(@as(u64, 1), lifetimeStats().replaced_calls);
+    try std.testing.expectEqual(@as(usize, 1), snapshotFailures(&kept));
 }
 
 test "turn rollups aggregate per turn and evict the coldest turn" {

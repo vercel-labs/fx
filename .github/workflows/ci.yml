@@ -41,6 +41,7 @@ concurrency:
   cancel-in-progress: ${{ !inputs.dev_gate && (github.event_name == 'pull_request' || github.event_name == 'merge_group') }}
 
 env:
+  FX_E2E_BUILD_CHANNEL: dev
   # The number of unit test shards; each runs in its own zig_mode job.
   UNIT_SHARD_COUNT: 3
 
@@ -291,6 +292,9 @@ jobs:
 
       - name: Test the unused import check
         run: python3 -m unittest scripts.tests.test_check_unused_imports
+
+      - name: Check declaration use
+        run: ./scripts/check-declaration-use.sh
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -598,7 +602,7 @@ jobs:
   zig:
     name: Build & Test
     if: ${{ always() && !inputs.dev_gate }}
-    needs: [zig_mode, macos-compile, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-subagent-deep, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
+    needs: [zig_mode, macos-compile, checks, checks-recovery-model, checks-recovery-driver, checks-models, drivers, sdk-node-wasm, sdk-node-napi, sdk-bun, sdk-model, sdk-napi-pgso, sdk-package-guards, sdk-browser-wasm, tla-mcp, tla-mcp-host-models, tla-mcp-host, tla-transcript-window, tla-login-per-team, tla-subagent-deep, tla-subagent, tla-subagent-drivers, tla-managed-execution, tla-acp]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -607,7 +611,7 @@ jobs:
           RESULTS: ${{ toJSON(needs.*.result) }}
         run: |
           printf '%s\n' "$RESULTS"
-          jq -e 'length == 23 and all(.[]; . == "success")' <<<"$RESULTS"
+          jq -e 'length == 24 and all(.[]; . == "success")' <<<"$RESULTS"
 
   build:
     name: Build fx (ReleaseSafe)
@@ -630,13 +634,18 @@ jobs:
       # one. A native build can emit instructions such as AVX-512 that those
       # runners lack, so target the baseline CPU like the release builds do.
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
 
       - name: Smoke test fresh binary
         run: scripts/smoke-binary.sh zig-out/bin/fx
 
       - name: Check the binary's static thread-local storage
         run: python3 -m scripts.check_static_tls zig-out/bin/fx
+
+      - name: Check stable feature set
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix zig-out/stable
+          python3 -m scripts.check_stable --run zig-out/stable/bin/fx
 
       - name: Share the binary with E2E jobs
         uses: actions/upload-artifact@v4
@@ -672,6 +681,7 @@ jobs:
       subagent: ${{ steps.detect.outputs.subagent }}
       managed_execution: ${{ steps.detect.outputs.managed_execution }}
       acp: ${{ steps.detect.outputs.acp }}
+      login_per_team: ${{ steps.detect.outputs.login_per_team }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1613,6 +1623,36 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/transcript_window/check.sh --ci
 
+  # The logins kept per team (tests/tla/auth/LoginPerTeam.tla). A pull request
+  # checks the login store's configs and its planted bugs (check.sh --ci pr);
+  # a push to main or a dispatch checks every
+  # LoginPerTeam config, in three parts side by side (main-1, main-2, main-3).
+  # A pull request runs it only when scripts/detect-ci-need.sh finds a change
+  # to its code; otherwise its steps skip and the job passes. The other auth
+  # configs stay local.
+  tla-login-per-team:
+    name: TLA+ login per team model (${{ matrix.part }})
+    if: ${{ !inputs.dev_gate }}
+    needs: ci-need
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '["main-1","main-2","main-3"]' || '["pr"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        if: needs.ci-need.outputs.login_per_team == 'true'
+      - name: Model-check the logins kept per team
+        if: needs.ci-need.outputs.login_per_team == 'true'
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/auth/check.sh --ci "$PART"
+
   # The subagent models in tests/tla/subagent/ (steering, stop-then-message,
   # main-mail, wait-nudge, and the others), the turn cancel model in
   # tests/tla/turn_cancel/, the session-write, live sessions, and
@@ -2082,6 +2122,7 @@ jobs:
             scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
+            scripts/check-declaration-use.sh
             scripts/check-gateway-routing-boundary.sh
             scripts/check-hooks-boundary.sh
             scripts/check-image-fit-boundary.sh
@@ -2128,6 +2169,7 @@ jobs:
             tests/tla/acp_eof/check.sh
             tests/tla/agent_runtime/check.sh
             tests/tla/agents/check.sh
+            tests/tla/auth/check.sh
             tests/tla/cli_hangup/check.sh
             tests/tla/compaction_progress/check.sh
             tests/tla/configured_provider/check.sh
@@ -2180,7 +2222,7 @@ jobs:
           cache-key: ci-build-ReleaseSafe
 
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe
+        run: zig build -Doptimize=ReleaseSafe -Dupdate-channel=dev
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2

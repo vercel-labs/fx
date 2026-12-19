@@ -28,6 +28,9 @@ concurrency:
   group: macos-e2e-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  FX_E2E_BUILD_CHANNEL: dev
+
 jobs:
   gate:
     name: Decide whether main changed
@@ -75,7 +78,7 @@ jobs:
           cache-key: ci-sdk-napi-darwin-arm64
 
       - name: Build
-        run: zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe
+        run: zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe -Dupdate-channel=dev
 
       - name: Check the binary
         run: |

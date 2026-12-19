@@ -13,6 +13,7 @@ import { createServer, type AddressInfo, type Server } from "node:net";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import { writeFxLogin } from "./fx-login-fakes";
+import { fxLoginCredentialPath, storedKeyedFxLogin } from "./fx-login-store";
 import { fakeGatewayFinalText, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
 
@@ -40,7 +41,7 @@ class StrictGateway {
   /** The key the gateway takes; any other gets a 401. */
   accepted = KEY;
   private fileKeys = new Set([KEY]);
-  private rotation: { keyPath: string; key: string } | null = null;
+  private rotation: { keyPath: string; key: string; route: string } | null = null;
   private planned = new Set<string>();
   private server: ReturnType<typeof Bun.serve>;
 
@@ -61,7 +62,7 @@ class StrictGateway {
         }
         const agentChat = route === CHAT && !body.includes(TITLE_GENERATION_MARKER);
         if (agentChat) this.agentChatBearers.push(authorization ?? "");
-        if (agentChat && this.rotation) {
+        if (this.rotation?.route === route && (route !== CHAT || agentChat)) {
           // The gateway's owner writes a new key, and the gateway takes only
           // that one from now on.
           writeFileSync(this.rotation.keyPath, `${this.rotation.key}\n`, { mode: 0o600 });
@@ -74,6 +75,7 @@ class StrictGateway {
         }
         if (route === MODELS) return Response.json({ data: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
         if (route === CREDITS) return Response.json({ balance: "5.00", token_pass: null });
+        if (route === "GET /v1/report") return Response.json({ results: [] });
         // A title request also goes to chat; it gets the same short answer.
         return fakeGatewayFinalText(ANSWER);
       },
@@ -95,7 +97,11 @@ class StrictGateway {
 
   /** At the next agent chat request, writes `key` to the key file and refuses every other key. */
   rotateKeyAtNextChat(keyPath: string, key: string): void {
-    this.rotation = { keyPath, key };
+    this.rotation = { keyPath, key, route: CHAT };
+  }
+
+  rotateKeyAtNextGet(keyPath: string, key: string, route: string): void {
+    this.rotation = { keyPath, key, route };
   }
 
   stop(): void {
@@ -249,6 +255,82 @@ const PASTE_DRIVER = [
 ].join("\n");
 
 describe("gateway endpoint setting", () => {
+  function useBearerFile(fixture: Fixture, base_url: string) {
+    const path = settingsPath(fixture.home);
+    const settings = JSON.parse(readFileSync(path, "utf8"));
+    settings.gateway_endpoint = { base_url, auth: { type: "bearer", file: KEY_FILE } };
+    writeFileSync(path, JSON.stringify(settings));
+  }
+
+  test("bearer token file works for models and chat and rotates after a 401", async () => {
+    const { fixture, gateway } = await setUp();
+    useBearerFile(fixture, gateway.baseUrl);
+    gateway.plan(MODELS, CHAT, CREDITS);
+    const models = await fx(fixture, ["models"]);
+    expect(models.code, models.stderr).toBe(0);
+    expect(models.stdout).toContain(MODEL);
+    gateway.rotateKeyAtNextChat(join(fixture.home, ".fx", KEY_FILE), ROTATED_KEY);
+    const ask = await fx(fixture, ["ask", "--auto", "Say the answer."]);
+    expect(ask.code, ask.stderr).toBe(0);
+    expect(ask.stdout).toContain(ANSWER);
+    expect(gateway.agentChatBearers).toEqual([`Bearer ${KEY}`, `Bearer ${ROTATED_KEY}`]);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  for (const [command, route] of [["models", MODELS], ["credits", CREDITS]]) {
+    test(`bearer token file rotates once for fx ${command}`, async () => {
+      const { fixture, gateway } = await setUp();
+      useBearerFile(fixture, gateway.baseUrl);
+      gateway.plan(route);
+      gateway.rotateKeyAtNextGet(join(fixture.home, ".fx", KEY_FILE), ROTATED_KEY, route);
+      const result = await fx(fixture, [command]);
+      expect(gateway.routes).toEqual([route, route]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(result.stdout + result.stderr).not.toContain(KEY);
+      expectOnlyTheEndpoint(fixture);
+    }, TIMEOUT);
+  }
+
+  test("bearer token file rotates during an fx usage report", async () => {
+    const { fixture, gateway } = await setUp();
+    useBearerFile(fixture, gateway.baseUrl);
+    const report = "GET /v1/report";
+    gateway.plan(CREDITS, report);
+    gateway.rotateKeyAtNextGet(join(fixture.home, ".fx", KEY_FILE), ROTATED_KEY, report);
+    const result = await fx(fixture, ["usage", "--json"]);
+    // The refused report sends the fetch again with the rotated key, its
+    // Token Pass request first.
+    expect(gateway.routes.slice(0, 4)).toEqual([CREDITS, report, CREDITS, report]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout + result.stderr).not.toContain(KEY);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  test("bearer token file accepts the public Gateway without a network probe", async () => {
+    const { fixture, gateway } = await setUp();
+    useBearerFile(fixture, "https://ai-gateway.vercel.sh");
+    gateway.plan();
+    const status = await fx(fixture, ["status", "--json"]);
+    expect(status.code, status.stderr).toBe(0);
+    expect(JSON.parse(status.stdout).provider_endpoint).toBe("https://ai-gateway.vercel.sh");
+    expect(status.stdout + status.stderr).not.toContain(KEY);
+    expectOnlyTheEndpoint(fixture);
+  }, TIMEOUT);
+
+  for (const variable of ["FX_GATEWAY_BASE_URL", "FX_GATEWAY_CHAT_URL"]) {
+    test(`bearer token file refuses a conflicting ${variable}`, async () => {
+      const { fixture, gateway } = await setUp();
+      useBearerFile(fixture, gateway.baseUrl);
+      const other = new StrictGateway("127.0.0.1");
+      fixture.gateways.push(other);
+      const ask = await fx(fixture, ["ask", "answer"], { [variable]: other.baseUrl });
+      expect(ask.code).not.toBe(0);
+      expect(ask.stderr).toContain("conflict");
+      expect(gateway.routes).toEqual([]);
+      expect(other.routes).toEqual([]);
+      expectOnlyTheEndpoint(fixture);
+    }, TIMEOUT);
+  }
   test("fx status reports the endpoint as the Gateway credential and its address", async () => {
     const { fixture, gateway } = await setUp();
     gateway.plan();
@@ -421,8 +503,11 @@ describe("gateway endpoint setting", () => {
         expect(teams.stdout).toContain("Selected Vercel team: Team New (team-new).");
         expect(teams.stdout).toContain("A gateway endpoint in ~/.fx/settings.json is in use; this sign-in applies once it is removed.");
         expect(teams.stderr).not.toContain("could not reach AI Gateway");
-        const auth = JSON.parse(readFileSync(join(fixture.home, ".fx", "auth.json"), "utf8"));
-        expect(auth.team_id).toBe("team_new");
+        // The pick is the last chosen login in the login store. Its entry
+        // names the old record, which stays where an old fx reads it.
+        expect(storedKeyedFxLogin(fixture.home)?.team_id).toBe("team_new");
+        expect(fxLoginCredentialPath(fixture.home)).toBe(join(fixture.home, ".fx", "auth.json"));
+        expect(existsSync(join(fixture.home, ".fx", "auth.json"))).toBe(true);
         const settings = JSON.parse(readFileSync(settingsPath(fixture.home), "utf8"));
         expect(settings.credential_source).toBe("fx_login");
         expect(settings.provider).toBe(provider);
@@ -453,7 +538,7 @@ describe("gateway endpoint setting", () => {
     const before = readFileSync(settingsPath(fixture.home), "utf8");
     // Only the names the test sets reach fx, so a name on
     // DEFAULT_UNSET_ENV_KEYS in this shell, such as FX_AUTH_MODE, cannot
-    // change the sign-in (FXC-4179).
+    // change the sign-in.
     const env = plainEnv(fxChildEnv({ ...fxEnv(fixture), AI_GATEWAY_API_KEY: undefined }));
     const login = Bun.spawnSync(["python3", "-c", PASTE_DRIVER, "vck_saved_for_later", FX_BIN, "login", "vercel", "--api-key"], { env, cwd: fixture.home });
     const out = login.stdout.toString();

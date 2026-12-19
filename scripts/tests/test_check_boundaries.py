@@ -92,7 +92,7 @@ NAMED_FILES = (
     # The std-only regex front door that src/hooks/match.zig imports.
     "src/core/regex/regex.zig",
     # The files an own-imports rule allows besides its own, each of which
-    # must be in the tree (#6216's review).
+    # must be in the tree.
     *dict.fromkeys(path for rules in check_boundaries.RULES.values() for rule in rules if isinstance(rule, check_boundaries.OwnImports) for path in rule.paths),
 )
 # The files and folders the reach rules ban, each of which must be in the
@@ -119,7 +119,7 @@ ODD_NAMES = (
 
 # Each test runs git in a repository of its own; a GIT_DIR, GIT_INDEX_FILE or
 # other repository variable from the developer's shell or a git hook would
-# point git elsewhere (the review and the gate of #4560).
+# point git elsewhere.
 _PLAIN_GIT = PlainGitModule()
 
 
@@ -333,9 +333,8 @@ class BoundaryCheckTests(unittest.TestCase):
         self.assertIn(b"boundary check: src/locked.zig: cannot be read: AccessDenied", result.stderr)
 
     def test_a_tool_cache_that_cannot_be_made_fails_with_the_reason(self) -> None:
-        # The test-review of #4260: a file where the tool's cache folder
-        # goes ended the check with an OSError traceback and exit 1, which
-        # reads as a broken boundary.
+        # A file where the tool's cache folder goes fails the check with the
+        # reason, not an OSError traceback that reads as a broken boundary.
         cache = self.repo.path.parent / "zig-cache"
         cache.mkdir()
         (cache / "fx-zig-facts").write_text("")
@@ -354,9 +353,9 @@ class BoundaryCheckTests(unittest.TestCase):
                 self.assertIn(b"boundary check: git ls-files failed", result.stderr)
 
     def test_a_git_that_cannot_start_fails_with_the_reason(self) -> None:
-        # The deep review of #4526: with no git that can start on PATH, such
-        # as one whose interpreter is missing, the check ended with a
-        # FileNotFoundError traceback and exit 1. Python tries each PATH
+        # With no git that can start on PATH, such as one whose interpreter
+        # is missing, the check fails with the reason, not a
+        # FileNotFoundError traceback. Python tries each PATH
         # folder in turn, so PATH holds only the tools the check needs.
         tools = self.repo.path.parent / "tools"
         tools.mkdir()
@@ -373,7 +372,7 @@ class BoundaryCheckTests(unittest.TestCase):
         self.assertIn(b"boundary check: cannot run git ls-files: ", result.stderr)
 
     def test_a_git_failure_with_no_message_gives_its_status_alone(self) -> None:
-        # The deep review of #4577: an empty stderr left ": " at the end.
+        # An empty stderr leaves no ": " at the end.
         cases = {"no message": (b"", "git ls-files failed with status 128"), "a message": (b"fatal: x\n", "git ls-files failed with status 128: fatal: x")}
         for case, (stderr, message) in cases.items():
             with self.subTest(case):
@@ -384,13 +383,12 @@ class BoundaryCheckTests(unittest.TestCase):
                 self.assertEqual(message, str(raised.exception))
 
     def test_outside_a_repository_git_s_error_is_the_one_shown(self) -> None:
-        # The gate of #4220: with the module folders gone too, the check named
-        # a missing folder instead of the missing repository.
+        # With the module folders gone too, the check names the missing
+        # repository, not a missing folder.
         shutil.rmtree(self.repo.path / ".git")
         shutil.rmtree(self.repo.path / "src" / "core")
-        # The #5561 deep review: the reach, door and start rules needed their
-        # named files before git was asked. Since #6286's review the tree
-        # asks git before any rule path is checked, so every rule shows it,
+        # The tree asks git before any rule path is checked, so every rule
+        # shows git's error,
         # mods-store too, which reads the files it names without git.
         for name in sorted(check_boundaries.RULES):
             with self.subTest(name):
@@ -399,8 +397,8 @@ class BoundaryCheckTests(unittest.TestCase):
                 self.assertIn(b"boundary check: git ls-files failed", result.stderr)
 
     def test_outside_a_repository_a_file_listed_before_a_folder_shows_git_s_error(self) -> None:
-        # The #5671 deep review: in a rule's list, a missing file before a
-        # folder was named before git was asked for the folder.
+        # In a rule's list, a missing file before a folder is not named
+        # before git is asked for the folder.
         shutil.rmtree(self.repo.path / ".git")
         with self.assertRaises(check_boundaries.CheckError) as raised:
             check_boundaries.Tree(self.repo.path).sources(("src/core/gone.zig", "src"))
@@ -428,8 +426,8 @@ class BoundaryCheckTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
 
     def test_a_folder_link_loop_fails_the_check(self) -> None:
-        # The test-review and gate of #4220: Python 3.12 raised RuntimeError
-        # with a traceback, and 3.14 passed the import.
+        # Python 3.12 raises RuntimeError on a link loop, and 3.14 passes the
+        # import; the check fails on both.
         self.repo.write({"src/a.zig": 'const x = @import("loopdir/x.zig");\n'})
         try:
             (self.repo.path / "src" / "loopdir").symlink_to("loopdir")
@@ -455,8 +453,8 @@ class BoundaryCheckTests(unittest.TestCase):
         self.assertIn(b"src/core/mods/pins.zig is named in a boundary rule but is not in the tree", result.stderr)
 
     def test_a_place_a_reach_rule_bans_that_is_gone_fails_the_check(self) -> None:
-        # The #5542 deep review: a banned file or folder that moved left the
-        # rule nothing to guard, and it passed.
+        # A banned file or folder that moved leaves the rule nothing to
+        # guard, so the check fails.
         for name, gone in (("agents", "src/core/terminal"), ("agents", "src/main.zig"), ("session-store", "src/core/session/libfx_journal.zig")):
             with self.subTest(name, gone=gone):
                 repo = Repo(self)
@@ -467,8 +465,7 @@ class BoundaryCheckTests(unittest.TestCase):
                 self.assertIn(f"boundary check: {gone} is named in a boundary rule but is not in the tree".encode(), result.stderr)
 
     def test_a_module_folder_or_front_door_that_is_gone_fails_the_check(self) -> None:
-        # The test-review of #4220: a rule about a module that moved checked
-        # nothing and passed.
+        # A rule about a module that moved checks nothing, so it fails.
         for name, (folder, door) in FRONT_DOORS.items():
             for gone in (folder, f"{folder}/{door}"):
                 with self.subTest(name, gone=gone):
@@ -524,7 +521,7 @@ class FrontDoorTests(unittest.TestCase):
 
     def test_a_folder_whose_name_ends_with_the_module_s_is_not_the_module(self) -> None:
         # A pattern over the path's text took `my_recovery/plan.zig` for a file
-        # of the recovery module (the #3949 deep review).
+        # of the recovery module.
         for name, (folder, _) in FRONT_DOORS.items():
             last = folder.rsplit("/", 1)[1]
             with self.subTest(name):
@@ -534,8 +531,8 @@ class FrontDoorTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
 
     def test_a_link_to_an_inner_file_is_a_crossing(self) -> None:
-        # FXC-2862: a link whose name hides its folder passed the checks that
-        # matched names.
+        # A link whose name hides its folder must not pass the checks that
+        # match names.
         for name, (folder, _) in FRONT_DOORS.items():
             with self.subTest(name):
                 repo = Repo(self)
@@ -549,7 +546,6 @@ class FrontDoorTests(unittest.TestCase):
                 self.assertIn(f'src/app.zig:1:@import("alias.zig"), a link to {folder}/inner.zig'.encode(), result.stderr)
 
     def test_code_outside_src_reaches_only_the_front_door_too(self) -> None:
-        # The test-review of #4220: the rule read only src/.
         for name, (folder, door) in FRONT_DOORS.items():
             with self.subTest(name):
                 repo = Repo(self)
@@ -637,8 +633,8 @@ class OwnImportsTests(unittest.TestCase):
                 self.assertIn(f'{folder}/a.zig:1:@import("screen.zig")'.encode(), result.stderr)
 
     def test_a_link_to_a_file_outside_the_repository_is_an_import_from_outside(self) -> None:
-        # The test-review of #4220: a link whose file is outside the
-        # repository has no repository path, and it passed as the module's own.
+        # A link whose file is outside the repository has no repository
+        # path, so it must not pass as the module's own.
         outside = tempfile.TemporaryDirectory()
         self.addCleanup(outside.cleanup)
         (pathlib.Path(outside.name) / "outside.zig").write_text("")
@@ -711,17 +707,17 @@ class NoReachTests(unittest.TestCase):
         self.assertIn(expected.encode(), result.stderr)
 
     def test_a_folder_name_that_ends_in_a_line_break_still_leads_to_the_screen(self) -> None:
-        # The #3949 deep review: the shell's command substitution dropped the
-        # line break at the end of the folder's name, so the check looked for
-        # a file that is not there and passed.
+        # The shell's command substitution drops the line break at the end
+        # of the folder's name, so the check must not look for a file that is
+        # not there and pass.
         self.one_step(
             {"src/core/agents/a.zig": 'const util = @import("../dir\\n/util.zig");\n', "src/core/dir\n/util.zig": 'const screen = @import("../../ui/screen.zig");\n'},
             'src/core/agents/a.zig:1:@import("../dir\\x0a/util.zig") leads to src/core/dir\\x0a/util.zig:1:@import("../../ui/screen.zig")',
         )
 
     def test_a_link_into_the_folder_is_followed_from_the_folder_it_is_in(self) -> None:
-        # The gate of #4220: a link whose real file is in the folder was
-        # skipped, but Zig reads its imports from the link's own folder.
+        # A link whose real file is in the folder is not skipped: Zig reads
+        # its imports from the link's own folder.
         try:
             self.repo.write({"src/core/agents/a.zig": 'const x = @import("../x.zig");\n', "src/core/agents/y.zig": 'const z = @import("../ui/z.zig");\n', "src/ui/z.zig": "", "src/core/ui/z.zig": ""})
             (self.repo.path / "src" / "core" / "x.zig").symlink_to("agents/y.zig")
@@ -732,9 +728,8 @@ class NoReachTests(unittest.TestCase):
         self.assertIn(b'src/core/agents/a.zig:1:@import("../x.zig") leads to src/core/x.zig:1:@import("../ui/z.zig")', result.stderr)
 
     def test_an_import_that_is_not_a_regular_file_fails_the_check(self) -> None:
-        # The deep review of #4326: an import of a named pipe or a folder
-        # was skipped as a file that is not there, so its imports were never
-        # checked.
+        # An import of a named pipe or a folder is not skipped as a file
+        # that is not there.
         for case, make in {"a named pipe": os.mkfifo, "a folder": os.mkdir}.items():
             with self.subTest(case):
                 repo = Repo(self)
@@ -745,10 +740,10 @@ class NoReachTests(unittest.TestCase):
                 self.assertEqual(b"boundary check: src/core/agents/a.zig:1 imports src/core/x.zig, which is not a regular file\n", result.stderr)
 
     def test_a_file_reached_through_a_link_to_a_folder_is_followed(self) -> None:
-        # The deep review of #4220: agents/sub is a link to src/, so Zig
-        # reads agents/sub/helper.zig, which is src/helper.zig, and its
-        # imports from agents/sub. git lists no file under the link, and the
-        # check skipped the file as one of the folder's own.
+        # agents/sub is a link to src/, so Zig reads agents/sub/helper.zig,
+        # which is src/helper.zig, and its imports from agents/sub. git lists
+        # no file under the link, and the check must not skip the file as one
+        # of the folder's own.
         try:
             self.repo.write({"src/core/agents/a.zig": 'const helper = @import("sub/helper.zig");\n', "src/helper.zig": 'const screen = @import("ui/screen.zig");\n', "src/ui/screen.zig": ""})
             (self.repo.path / "src" / "core" / "agents" / "sub").symlink_to("../..")
@@ -810,7 +805,7 @@ class ScanTests(unittest.TestCase):
                 self.assertIn(f"\n{folder}/big.zig:60000: var a: u8 = 0;\n".encode(), result.stderr)
 
     def test_a_thread_local_exported_or_extern_global_is_mutable_state(self) -> None:
-        # The test-review of #4220: only `var` and `pub var` counted.
+        # Not only `var` and `pub var` count.
         for name in ACTING:
             folder, _ = FRONT_DOORS[name]
             for line in ("pub threadlocal var g: u8 = 0;", "threadlocal var g: u8 = 0;", "export var g: u8 = 0;", "pub extern var g: u8;"):
@@ -822,9 +817,8 @@ class ScanTests(unittest.TestCase):
                     self.assertIn(f"{folder}/state.zig:1: {line}".encode(), result.stderr)
 
     def test_an_extern_global_with_a_library_name_or_one_in_a_struct_is_mutable_state(self) -> None:
-        # The deep review of #4220: `extern "c" var` was missed, and so was a
-        # var declared in a struct, which a pattern for the line's start
-        # never saw.
+        # `extern "c" var` counts, and so does a var declared in a struct,
+        # which a pattern for the line's start never sees.
         for name in ACTING:
             folder, _ = FRONT_DOORS[name]
             for text, line, shown in (
@@ -880,8 +874,8 @@ class ScanTests(unittest.TestCase):
                 self.assertEqual(0, repo.check(name).returncode)
 
     def test_code_before_the_first_test_on_its_line_is_above_the_tests(self) -> None:
-        # The deep review of #4260: the scan dropped the whole line where the
-        # first top-level test starts, so the code before it went unchecked.
+        # The scan keeps the code before the first top-level test on the
+        # line where that test starts.
         for name in ACTING:
             folder, _ = FRONT_DOORS[name]
             for text, shown in (
@@ -895,9 +889,9 @@ class ScanTests(unittest.TestCase):
                     result = repo.check(name)
                     self.assertEqual(1, result.returncode, result.stderr)
                     self.assertIn(f"\n{folder}/plan.zig:{text.count(chr(10))}: {shown}\n".encode(), result.stderr)
-            # Code after the test on its last line is the module's too (the
-            # deep review of #5368: under `// zig fmt: off`, a test's span
-            # that ran to the end of its last line hid it).
+            # Code after the test on its last line is the module's too: under
+            # `// zig fmt: off`, a test's span that ran to the end of its last
+            # line would hide it.
             for text, shown in (
                 ('const std = @import("std");\ntest "t" { _ = std.Io; } const io = std.Io;\n', 'test "t" { _ = std.Io; } const io = std.Io;'),
                 ('test "t" {} var late: u8 = 0;\n', 'test "t" {} var late: u8 = 0;'),
@@ -924,9 +918,8 @@ class ScanTests(unittest.TestCase):
                     self.assertEqual(0, result.returncode, result.stderr)
 
     def test_code_after_the_first_test_outside_every_test_is_the_module_s(self) -> None:
-        # FXC-3706: these rules read only the bytes before a file's first
-        # top-level test, so code after it, outside every test, went
-        # unchecked.
+        # These rules read code after a file's first top-level test too,
+        # outside every test.
         files = [(name, f"{FRONT_DOORS[name][0]}/plan.zig") for name in ACTING] + [("hooks", "src/core/regex/regex.zig")]
         for name, path in files:
             for text, line, shown in (
@@ -953,8 +946,7 @@ class ScanTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
 
     def test_the_listing_files_start_no_process_after_their_first_test(self) -> None:
-        # FXC-3706: the rule read only the code above each file's first test.
-        # The helpers that set up a git repository for the tests are allowed
+        # The rule reads the code below each file's first test too. The helpers that set up a git repository for the tests are allowed
         # by name, each in its own file.
         helper = 'test "t" {}\nfn runGitForTest() void {\n    _ = std.process.run;\n}\n'
         repo = Repo(self)
@@ -1010,6 +1002,10 @@ class ScanTests(unittest.TestCase):
                     "        const detail = self.toolDetailPtr(id) orelse return;\n"
                     "        detail.x = 2;\n"
                     "    }\n"
+                    "    fn sealFullToolGroup(self: *T, id: u32) void {\n"
+                    "        const detail = self.toolDetailPtr(id) orelse return;\n"
+                    "        detail.compact_sealed_group = id;\n"
+                    "    }\n"
                     "};\n"
                     'test "t" {\n'
                     "    try runtime.notebook.entries.append(alloc, entry);\n"
@@ -1055,9 +1051,8 @@ class ScanTests(unittest.TestCase):
         )
 
     def test_a_write_through_a_local_name_for_a_notebook_list_fails_the_transcript_write_rule(self) -> None:
-        # The ship gate of #5047: two writes went through a local name for
-        # the entries, a pointer into them and a method that hides one, and
-        # the rule saw neither.
+        # A write through a local name for the entries, a pointer into them,
+        # or a method that hides one is a write too.
         repo = Repo(self)
         repo.write(
             {
@@ -1124,8 +1119,8 @@ class ScanTests(unittest.TestCase):
         )
 
     def test_only_the_worker_reads_or_writes_its_turn_settings_outside_tests(self) -> None:
-        # The deep review of #4531: hosts changed agent_turn_settings with no
-        # lock while the worker thread read them, also in code below a test.
+        # A host that changes agent_turn_settings with no lock races the
+        # worker thread that reads them, also in code below a test.
         repo = Repo(self)
         repo.write(
             {
@@ -1145,7 +1140,7 @@ class ScanTests(unittest.TestCase):
                     "const Fake = struct {\n"
                     "    agent_turn_settings: u8 = 0,\n"
                     "};\n"
-                    # The field named by a string (the gate of #4615).
+                    # The field named by a string.
                     "fn byName(agent: *Agent) bool {\n"
                     '    return @field(agent.worker, "agent_turn_settings").fast_mode;\n'
                     "}\n"
@@ -1159,8 +1154,8 @@ class ScanTests(unittest.TestCase):
                     "fn other(app: *App) void {\n"
                     '    _ = @field(app, "foo"); const s = "agent_turn_settings";\n'
                     "}\n"
-                    # Zig's parser reads each call whole (the deep review of
-                    # #5055): split over lines by zig fmt, with a space before
+                    # Zig's parser reads each call whole: split over lines by
+                    # zig fmt, with a space before
                     # its parenthesis, or in a labeled block, and not a name
                     # beside the call.
                     "fn wrapped(app: *App) bool {\n"
@@ -1248,8 +1243,8 @@ class ScanTests(unittest.TestCase):
             self.assertNotIn(line, result.stderr)
 
     def test_only_the_capability_resolver_reads_its_catalog_state(self) -> None:
-        # The deep review of #4553: two ACP checks read `state == .failed`
-        # where the others asked whether the catalog answered.
+        # A check that reads `state == .failed` must ask whether the catalog
+        # answered instead.
         repo = Repo(self)
         repo.write(
             {
@@ -1299,8 +1294,8 @@ class ScanTests(unittest.TestCase):
         self.assertNotIn(b"fake.zig", result.stderr)
 
     def test_a_request_or_socket_split_over_lines_is_found(self) -> None:
-        # The deep review of #4263 found a zig fmt-wrapped request and fetch,
-        # and a connectTcp, missed: the check read lines, not calls.
+        # The check reads calls, not lines, so a zig fmt-wrapped request,
+        # fetch, or connectTcp is found.
         text = (
             "fn send(client: *Client, c: *Client) !void {\n"
             "    var req = try client.request(\n"
@@ -1582,8 +1577,8 @@ class SessionStoreTests(unittest.TestCase):
                     '    _ = @field(getSink(a, b), "v2");\n'
                     "    switch (kind) { .a => keep(sink) }\n"
                     "}\n"
-                    # Zig's parser reads each call and operand whole (the deep
-                    # review of #5055): split over lines by zig fmt, with a
+                    # Zig's parser reads each call and operand whole: split
+                    # over lines by zig fmt, with a
                     # comment in it, a struct literal in its operand, a deref,
                     # or a name escaped in its string. A "v2" beside a call, a
                     # switch in a string, or a sink past the operand is not.
@@ -1734,8 +1729,8 @@ class ThreadStartTests(unittest.TestCase):
         self.assertNotIn(listed_path.encode(), result.stderr)
 
     def test_a_start_after_the_first_test_is_found_unless_a_test_holds_it(self) -> None:
-        # FXC-3695: the rule read only the code above a file's first test, so
-        # a start in a function after it, outside every test, was never seen.
+        # The rule reads the code after a file's first test too, so a start
+        # in a function after it, outside every test, is found.
         repo = Repo(self)
         repo.write(
             {
@@ -1763,8 +1758,8 @@ class ThreadStartTests(unittest.TestCase):
 
 class WorkerWaitTests(unittest.TestCase):
     def test_a_wait_on_the_worker_condition_outside_its_wait_methods_is_found(self) -> None:
-        # FXC-3456: a permission wait on worker_cond spun in the browser
-        # terminal, whose one thread no condition wait can wake.
+        # A permission wait on worker_cond spins in the browser terminal,
+        # whose one thread no condition wait can wake.
         repo = Repo(self)
         repo.write(
             {
@@ -1806,9 +1801,8 @@ class WorkerWaitTests(unittest.TestCase):
 
 
 class CallRulesBelowTheFirstTestTests(unittest.TestCase):
-    """#5335's review: request-door, session-log-writer, and worker-wait read
-    only the calls above each file's first test, so production code after it
-    was never checked."""
+    """request-door, session-log-writer, and worker-wait read the calls below
+    each file's first test too, so production code after it is checked."""
 
     def test_a_request_after_the_first_test_is_found_but_not_in_a_fixture_the_rule_lists(self) -> None:
         repo = Repo(self)
@@ -1842,9 +1836,9 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         self.assertNotIn(b"client.zig:9:", result.stderr)
 
     def test_a_call_or_a_pattern_beside_a_test_on_its_line_is_the_module_s(self) -> None:
-        # The deep review of #5368: a door scan took a test's whole first and
-        # last lines as the test's, so a call before the test on its first
-        # line, or after it on its last, went unchecked.
+        # A door scan does not take a test's whole first and last lines as
+        # the test's, so a call before the test on its first line, or after
+        # it on its last, is checked.
         request = "_ = try client.request(.GET, uri, .{});"
         for text in (
             f'fn open(client: *Client) !void {{ {request} }} test "t" {{}}\n',
@@ -1861,7 +1855,7 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         result = repo.check("request-door")
         self.assertEqual(0, result.returncode, result.stderr)
         # A rule's line patterns read the code outside the tests the same way.
-        # The deep review of #5398: `orderedRemove` is a call the rule also
+        # `orderedRemove` is a call the rule also
         # finds by its name, so a write that only a line pattern finds and one
         # through a local name, which only the alias patterns find, each check
         # the line view's test spans on their own.
@@ -1882,12 +1876,11 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
                     self.assertEqual(code, result.returncode, result.stderr)
 
     def test_each_declaration_a_door_scan_lists_is_a_private_one_that_only_tests_use(self) -> None:
-        # The deep review of #5354: a listed declaration that is gone, made
-        # pub, or used by production code would let its rule pass code it
-        # must check, and the checker itself only needs the file to exist.
-        # The deep review of #5398: a Scan's `allowed_in` names the same kind
-        # of test helper, such as the indexer rule's `runGitForTest`. The deep
-        # review of #5480: each entry must also still allow something its rule
+        # A listed declaration that is gone, made pub, or used by production
+        # code would let its rule pass code it must check, and the checker
+        # itself only needs the file to exist. A Scan's `allowed_in` names the
+        # same kind of test helper, such as the indexer rule's
+        # `runGitForTest`. Each entry must also still allow something its rule
         # finds, as a door scan's `allowed_in` entries must.
         tree = check_boundaries.Tree(ROOT)
         checked = 0
@@ -1918,7 +1911,7 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         self.assertGreater(checked, 3)
 
     def test_a_test_only_declaration_is_private_and_used_only_by_tests(self) -> None:
-        # The deep review of #5398: the real-tree check above trusts this
+        # The real-tree check above trusts this
         # helper, so each way a declaration can fail it is tested here.
         for source, expected in (
             # A helper that only a test calls, and one that only it calls.
@@ -1948,7 +1941,7 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
                 self.assertEqual(expected, test_only_declarations(zig_facts.read_text(source)))
 
     def test_each_function_a_door_scan_allows_is_in_its_file(self) -> None:
-        # The deep reviews of #5398 and #5442: a listed function that is gone,
+        # A listed function that is gone,
         # renamed, or no longer does what the rule guards leaves an entry that
         # lets a later function of that name pass. So each entry must still
         # allow something the rule finds in its file: the rule, with only that
@@ -1973,7 +1966,7 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         self.assertGreater(checked, 100)
 
     def test_each_function_the_process_door_excepts_still_starts_a_process(self) -> None:
-        # The deep review of #5442: an exception whose function is gone or no
+        # An exception whose function is gone or no
         # longer starts a process lets a later start in a function of that
         # name pass, so each one must still allow a start the rule finds. Each
         # check leaves out only its own entry, so a second copy of an entry
@@ -1993,7 +1986,7 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         self.assertGreater(checked, 0)
 
     def test_each_place_a_rule_allows_still_holds_what_the_rule_finds(self) -> None:
-        # From #5480's ship gate (FXC-3783): an `allowed` file or folder, or an
+        # An `allowed` file or folder, or an
         # import path or module name a rule allows, that holds nothing its rule
         # finds lets later code there pass. Each must be listed once, be inside
         # the rule's sources, and hold something the rule finds with only that
@@ -2049,7 +2042,7 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         self.assertEqual(doors, idle)
 
     def test_each_front_door_is_imported_from_outside_its_module(self) -> None:
-        # From #5512's ship gate (FXC-3808): a front door that no file outside
+        # A front door that no file outside
         # its module imports is stale, as an allowed place that holds nothing
         # its rule finds is: the module moved or lost its callers, and its rule
         # guards a door that nothing uses. Imports are read as the front-door
@@ -2105,8 +2098,8 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
         self.assertNotIn(b"tool_host.zig", result.stderr)
 
     def test_a_rule_that_reads_only_calls_reads_no_code_view(self) -> None:
-        # #5335's review: the thread-start check read the code view of every
-        # file of src/ and never used it, about 2 s and 175 MB on fx's tree.
+        # Reading the code view of every file of src/ for a rule that never
+        # uses it costs about 2 s and 175 MB on fx's tree.
         repo = Repo(self)
         repo.write({"src/core/worker.zig": 'const std = @import("std");\nfn f() void {}\n'})
         git(repo.path, "add", "-A")
@@ -2169,7 +2162,7 @@ class StartDoorTests(unittest.TestCase):
 
 
 class TmuxDoorTests(unittest.TestCase):
-    """No file under src/ runs tmux (FXC-3256): a unit test that ran tmux
+    """No file under src/ runs tmux: a unit test that ran tmux
     itself cleared a live pane's history on the developer's server."""
 
     def test_a_tmux_call_is_found_in_code_and_tests_in_every_file(self) -> None:
@@ -2230,8 +2223,7 @@ class TmuxDoorTests(unittest.TestCase):
 
 
     def test_more_forms_of_a_tmux_call_are_found_and_names_that_run_nothing_are_not(self) -> None:
-        # The forms the test-review of #4482 found missed, and the names it
-        # found flagged that run nothing.
+        # More forms of a tmux call, and names that run nothing.
         found = (
             'try argv.append(gpa, "tmux");',
             'argv.appendAssumeCapacity("tmux");',
@@ -2284,7 +2276,7 @@ class TmuxDoorTests(unittest.TestCase):
             'const copy = "tmux set-clipboard is off, so copy may not reach the system";',
             'const narrow = "the tmux display is narrower than fx needs";',
             'const files = "tmux ls-files is not a tmux command";',
-            # A comment after a string runs nothing (#4482 deep review F4),
+            # A comment after a string runs nothing,
             # nor does one on its own line.
             'const x = "ok"; // never runs tmux kill-server',
             '_ = .{ "a", "b" }; // "tmux", "ls"',
@@ -2305,8 +2297,8 @@ class TmuxDoorTests(unittest.TestCase):
 
     def test_the_rule_catches_the_cases_the_test_call_scan_catches(self) -> None:
         # tests/e2e/tmux-helpers.test.ts runs the same cases through
-        # tests/e2e/tmux-call-scan.ts; the #4557 deep review found the rule
-        # missed "tmux -Ldefault" and "tmux -uS" that the scan caught.
+        # tests/e2e/tmux-call-scan.ts, such as "tmux -Ldefault" and
+        # "tmux -uS".
         cases = json.loads((ROOT / "scripts" / "tmux_scan_cases.json").read_text(encoding="utf-8"))
 
         def zig_string(text: str) -> str:
@@ -2332,8 +2324,8 @@ class TmuxDoorTests(unittest.TestCase):
 
 
 class NameFrontDoorTests(unittest.TestCase):
-    """Only toolbox.zig compares a name with the toolbox tool's (the #3890
-    deep review): everyone else asks isCall or isAdvertised."""
+    """Only toolbox.zig compares a name with the toolbox tool's: everyone else
+    asks isCall or isAdvertised."""
 
     # Each case is a file Zig accepts, so it names std and std.mem first.
     PRELUDE = 'const std = @import("std");\nconst mem = std.mem;\n'
@@ -2353,7 +2345,7 @@ class NameFrontDoorTests(unittest.TestCase):
             "with the text": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "toolbox");\n}\n',
             "over lines, as zig fmt splits it": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(\n        u8,\n        n,\n        toolbox.tool_name,\n    );\n}\n',
             "after a test that holds braces in strings": 'test "x" {\n    const s = "{s}";\n    _ = s;\n}\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "toolbox");\n}\n',
-            # The test-review of #4227 found the ones below missed.
+            # More forms of a compare.
             "through a quoted name": 'const @"tb" = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, @"tb".tool_name);\n}\n',
             "through an import on the next line": 'const tb =\n    @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, tb.tool_name);\n}\n',
             "through a constant bound to the import's field": 'const own_name = @import("../tooling/toolbox.zig").tool_name;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, own_name);\n}\n',
@@ -2365,15 +2357,14 @@ class NameFrontDoorTests(unittest.TestCase):
             # Its second run found the ones below missed.
             "with the text written with a long escape": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "\\u{' + "0" * 60 + '74}oolbox");\n}\n',
             "through a constant bound to a bound constant": 'const toolbox = @import("../tooling/toolbox.zig");\nconst a = toolbox.tool_name;\nconst b = a;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, b);\n}\n',
-            # The gate of #4227 found a var missed: only const counted.
+            # A var counts, not only a const.
             "through a var": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    var own = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, n, own);\n}\n',
             # The type is not []const u8 here: with u8 the old check took u8
             # as the name, and every compare names u8, so it passed by chance.
             "through a typed var": 'const toolbox = @import("../tooling/toolbox.zig");\nconst Byte = u8;\nfn f(n: []const u8) bool {\n    var own: []const Byte = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, own, n);\n}\n',
             "through a comptime var": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    comptime var own = toolbox.tool_name;\n    _ = &own;\n    return std.mem.eql(u8, n, own);\n}\n',
             "through a var bound to the import": 'fn f(n: []const u8) bool {\n    var tb = @import("../tooling/toolbox.zig");\n    _ = &tb;\n    return std.mem.eql(u8, n, tb.tool_name);\n}\n',
-            # The deep review of #4227 found the ones below missed: the
-            # second of two imports on one line, a chained constant in a
+            # The second of two imports on one line, a chained constant in a
             # second function, quoted names, and a multiline string.
             "through the second of two imports on one line": 'const s = @import("std"); const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return s.mem.eql(u8, n, tb.tool_name);\n}\n',
             "through a field of the second import on its line": 'const s = @import("std"); const tn = @import("../tooling/toolbox.zig").tool_name;\nfn f(n: []const u8) bool {\n    return s.mem.eql(u8, n, tn);\n}\n',
@@ -2384,19 +2375,17 @@ class NameFrontDoorTests(unittest.TestCase):
             "through a quoted field": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, tb.@"tool_name");\n}\n',
             "through a name for eql read from a name for std.mem": 'const m = std.mem;\nconst e = m.eql;\nfn f(n: []const u8) bool {\n    return e(u8, n, "toolbox");\n}\n',
             "with the text as a multiline string": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n,\n        \\\\toolbox\n    );\n}\n',
-            # The deep review of #4234 found the ones below missed: a
-            # declaration after a field or a tag, and one with an alignment.
+            # A declaration after a field or a tag, and one with an
+            # alignment.
             "through a constant after a struct field": 'const toolbox = @import("../tooling/toolbox.zig");\nconst S = struct {\n    a: u8,\n    const tn = toolbox.tool_name;\n    fn f(n: []const u8) bool {\n        return std.mem.eql(u8, n, tn);\n    }\n};\n',
             "through a constant after an enum tag": 'const toolbox = @import("../tooling/toolbox.zig");\nconst E = enum {\n    a,\n    const tn = toolbox.tool_name;\n    fn f(n: []const u8) bool {\n        return std.mem.eql(u8, n, tn);\n    }\n};\n',
             "through a constant after a union field": 'const toolbox = @import("../tooling/toolbox.zig");\nconst U = union {\n    a: u8,\n    const tn = toolbox.tool_name;\n    fn f(n: []const u8) bool {\n        return std.mem.eql(u8, n, tn);\n    }\n};\n',
             "through an import after a field of the file": 'a: u8,\nconst tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, tb.tool_name);\n}\n',
             "through a var with an alignment": 'const toolbox = @import("../tooling/toolbox.zig");\nvar own align(8) = toolbox.tool_name;\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, own);\n}\n',
-            # The deep review of #4260 found the ones below missed: a
-            # destructuring declaration declared no names.
+            # Each name of a destructuring declaration.
             "through the first name of a destructuring constant": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, const b = .{ tb.tool_name, "x" };\n    _ = b;\n    return std.mem.eql(u8, n, a);\n}\n',
             "through the last name of a destructuring var": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, var b = .{ "x", tb.tool_name };\n    _ = a;\n    _ = &b;\n    return std.mem.eql(u8, n, b);\n}\n',
-            # The deep review of #4326 found the ones below missed: a list in
-            # parentheses gave each name no value.
+            # A destructuring list in parentheses gives each name its value.
             "through a destructuring list in parentheses": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, const b = (.{ tb.tool_name, "x" });\n    _ = b;\n    return std.mem.eql(u8, n, a);\n}\n',
             "through a destructuring list in two parentheses": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a, const b = ((.{ "x", tb.tool_name }));\n    _ = a;\n    return std.mem.eql(u8, n, b);\n}\n',
             "through a constant in parentheses": 'const tb = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    const a = ((tb.tool_name));\n    return std.mem.eql(u8, n, a);\n}\n',
@@ -2416,19 +2405,17 @@ class NameFrontDoorTests(unittest.TestCase):
             "another text": 'fn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, "toolbox_x");\n}\n',
             "another file's field of that name": 'fn f(call: anytype, n: []const u8) bool {\n    return std.mem.eql(u8, n, call.tool_name);\n}\n',
             "the name as data": 'const toolbox = @import("../tooling/toolbox.zig");\nconst names = [_][]const u8{toolbox.tool_name};\n',
-            # The test-review of #4227 found the ones below flagged.
+            # Text that compares nothing.
             "a comment in a call": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(a: []const u8, b: []const u8) bool {\n    return std.mem.eql(\n        u8,\n        a, // toolbox.tool_name is not compared here\n        b,\n    );\n}\n',
             "a call written in a string": 'const doc = "std.mem.eql(u8, n, toolbox.tool_name) and \\"toolbox\\"";\n',
             "a call written in a multiline string": 'const doc =\n    \\\\std.mem.eql(u8, n, "toolbox")\n;\n',
             # Its second run found the one below flagged: a constant bound in
             # one function holds only there.
             "a name bound in another function": 'const toolbox = @import("../tooling/toolbox.zig");\nfn a(n: []const u8) bool {\n    const tn = toolbox.tool_name;\n    return toolbox.isCall(n) and tn.len > 0;\n}\nfn b(tn: []const u8) bool {\n    return std.mem.eql(u8, tn, "x");\n}\n',
-            # The gate of #4227 found the ones below flagged: in `[]const u8`
-            # const qualifies the pointer, and the check took u8 as the name.
+            # In `[]const u8` const qualifies the pointer, so u8 is no name.
             "a typed constant, and a compare of other names": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(a: []const u8, b: []const u8) bool {\n    const own: []const u8 = toolbox.tool_name;\n    return toolbox.isCall(own) and std.mem.eql(u8, a, b);\n}\n',
             "a typed var, and a compare of other names": 'const toolbox = @import("../tooling/toolbox.zig");\nfn f(a: []const u8, b: []const u8) bool {\n    var own: []const u8 = toolbox.tool_name;\n    _ = &own;\n    return toolbox.isCall(own) and std.mem.eql(u8, a, b);\n}\n',
-            # The deep review of #4227 found the ones below flagged: a name
-            # bound in one function is a parameter in another.
+            # A name bound in one function is a parameter in another.
             "an import bound in another function": 'fn a(n: []const u8) bool {\n    const tb = @import("../tooling/toolbox.zig");\n    return tb.isCall(n);\n}\nfn b(tb: anytype, n: []const u8) bool {\n    const target = tb.tool_name;\n    return std.mem.eql(u8, n, target);\n}\n',
             "a constant bound in another function": 'const toolbox = @import("../tooling/toolbox.zig");\nfn a(n: []const u8) bool {\n    const tn = toolbox.tool_name;\n    return toolbox.isCall(n) and tn.len > 0;\n}\nfn b(tn: []const u8, n: []const u8) bool {\n    const copy = tn;\n    return std.mem.eql(u8, n, copy);\n}\n',
             "an eql that is not std's": 'const other = struct {\n    fn eql(comptime T: type, a: []const T, b: []const T) bool {\n        return a.len == b.len;\n    }\n};\nfn f(n: []const u8) bool {\n    return other.eql(u8, n, "toolbox");\n}\n',
@@ -2445,9 +2432,8 @@ class NameFrontDoorTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
 
     def test_hostile_text_is_read_in_linear_time(self) -> None:
-        # The deep review of #4227: a string of 28 escapes like \\xbb hung
-        # the old text search, and the one of #4234: a long string before
-        # a `++` took seconds. One generous bound catches either.
+        # A string of 28 escapes like \\xbb, or a long string before a `++`,
+        # must not hang the search. One generous bound catches either.
         for case, text in {
             "hex escapes made of the name's letters": 'const s = "' + "\\xbb" * 28 + 'z";\n',
             "a long string before a concatenation": 'const x = "' + "a" * 8_000 + '" ++ "b";\n',
@@ -2461,8 +2447,8 @@ class NameFrontDoorTests(unittest.TestCase):
                 self.assertLess(elapsed, 20.0, f"{case} took {elapsed:.2f} s")
 
     def test_a_byte_that_is_not_utf8_in_a_string_or_a_path_is_read_as_a_byte(self) -> None:
-        # The second test-review run of #4227: the decoder raised
-        # UnicodeEncodeError and the check exited with a traceback.
+        # The decoder must not raise UnicodeEncodeError and end the check
+        # with a traceback.
         for text, code in (
             (b'const toolbox = @import("../tooling/toolbox.zig");\nconst s = "a\xffb";\n', 0),
             (b'const std = @import("std");\nconst toolbox = @import("../tooling/toolbox.zig");\nfn f(n: []const u8) bool {\n    return std.mem.eql(u8, n, toolbox.tool_name) and n[0] == "\xff"[0];\n}\n', 1),
@@ -2476,10 +2462,8 @@ class NameFrontDoorTests(unittest.TestCase):
                 self.assertNotIn(b"Traceback", result.stderr)
 
     def test_the_rule_needs_the_constant_it_names(self) -> None:
-        # The #5542 deep review: a renamed constant left the rule nothing to
-        # match, and it passed.
-        # The #5561 deep review: a function of that name, or the constant
-        # with another text, passed too.
+        # A renamed constant leaves the rule nothing to match, so it fails,
+        # as does a function of that name or the constant with another text.
         for text in (
             'pub const name = "toolbox";\n',
             'const tool_name = "toolbox";\n',
@@ -2488,22 +2472,21 @@ class NameFrontDoorTests(unittest.TestCase):
             'export fn tool_name() void {}\n',
             'pub const tool_name = "other";\n',
             'pub var tool_name = "toolbox";\n',
-            # The #5671 deep review: a line match read the text in a comment
-            # or in the type, not the value Zig gives the constant.
+            # A line match would read the text in a comment or in the type,
+            # not the value Zig gives the constant.
             'pub const tool_name: // = "toolbox";\n[]const u8 = "other";\n',
             'pub const tool_name: struct {\n    const x = "toolbox";\n} = .{};\n',
             'export const tool_name = "toolbox";\n',
-            # The #5722 deep review: Zig refuses `comptime` at container
-            # level, and the rule took it.
+            # Zig refuses `comptime` at container level, so the rule does too.
             'pub const tool_name = comptime "toolbox";\n',
             'const name = comptime "toolbox";\npub const tool_name = name;\n',
-            # The #5746 deep review: names that name each other, and
+            # Names that name each other, and
             # `comptime` in or around parentheses, give no text.
             'const a = b;\nconst b = a;\npub const tool_name = a;\n',
             'pub const tool_name = (comptime "toolbox");\n',
             'pub const tool_name = comptime ("toolbox");\n',
-            # The #5722 gate: Zig rejects a constant that names a
-            # container-level var, and the rule took it.
+            # Zig rejects a constant that names a container-level var, so the
+            # rule does too.
             'var name: []const u8 = "toolbox";\npub const tool_name = name;\n',
             'var name: []const u8 = "toolbox";\nconst alias = name;\npub const tool_name = alias;\n',
         ):
@@ -2518,8 +2501,8 @@ class NameFrontDoorTests(unittest.TestCase):
         for text in (
             'pub const tool_name: []const u8 = "toolbox";\n',
             'pub const tool_name =\n    "toolbox";\n',
-            # The #5671 deep review: Zig gives each of these the value
-            # "toolbox", and a line match refused them.
+            # Zig gives each of these the value "toolbox", which a line match
+            # would refuse.
             'pub const built = true; pub const tool_name = "toolbox";\n',
             'pub const tool_name = // comment\n    "toolbox";\n',
             'pub const tool_name: []const u8 = "toolbox" // comment\n;\n',
@@ -2556,7 +2539,7 @@ class RulesTests(unittest.TestCase):
 class SameLineTestTests(unittest.TestCase):
     """A top-level test and production code on one line, which zig fmt
     keeps out of src/: FieldSwitchScan skips only what Zig's parser puts
-    inside the test (#5165)."""
+    inside the test."""
 
     def test_the_turn_settings_field_rule_skips_only_the_field_inside_a_test(self) -> None:
         repo = Repo(self)
@@ -2605,8 +2588,8 @@ def lines_of(text: str, needle: str) -> list[int]:
 
 
 class ConstantWalkTests(unittest.TestCase):
-    """The constants and ++ an @field argument names, which form a graph
-    (#5169's review): each branch is read however many constants the ones
+    """The constants and ++ an @field argument names, which form a graph:
+    each branch is read however many constants the ones
     before it name, a cycle ends, a ++ shared by many constants is read
     once, and a file whose joins grow too large is an error, not a miss."""
 
@@ -2746,7 +2729,7 @@ def decoys(count: int, last: str) -> str:
 
 class CappedJoinTests(unittest.TestCase):
     """A ++ that could give more names than zig_facts keeps fails the check
-    (vercel-labs/fx/85, RULES.md R4.2): the names past the cap could hold the
+    (RULES.md R4.2): the names past the cap could hold the
     one a rule looks for, so a capped result never reads as whole."""
 
     def cyclic_decoys(self, name: str) -> str:
@@ -2815,7 +2798,7 @@ class CappedJoinTests(unittest.TestCase):
                 if isinstance(rule, check_boundaries.FieldSwitchScan):
                     names += rule.fields
                 elif isinstance(rule, check_boundaries.TargetPickScan):
-                    # #5889's review, item 4: its names come from the same reader.
+                    # Its names come from the same reader.
                     names += [*rule.picks, *rule.store_calls, *(name for pair in rule.store_fields for name in pair)]
         self.assertTrue(names)
         for name in names:
@@ -2824,7 +2807,7 @@ class CappedJoinTests(unittest.TestCase):
 
 class ResolveWalkTests(unittest.TestCase):
     """zig_facts reads a name through the constants in scope in a loop, each
-    node once (#5169's review, follow-up 1): a chain of any length is read
+    node once: a chain of any length is read
     whole, `comptime` is read through, and a name that names itself ends."""
 
     def test_a_process_start_through_many_constants_or_comptime_is_found(self) -> None:
@@ -2855,14 +2838,14 @@ class ResolveWalkTests(unittest.TestCase):
 
 
 class ConstStringsChainTests(unittest.TestCase):
-    """zig_facts reads each constant of a chain once for the whole file
-    (#5722's deep review): reading the chain again for every constant took
-    16.6 s and 2.3 GB for 16,000 constants, in every check."""
+    """zig_facts reads each constant of a chain once for the whole file:
+    reading the chain again for every constant takes 16.6 s and 2.3 GB for
+    16,000 constants, in every check."""
 
     def test_every_constant_of_a_chain_written_last_first_gets_its_text(self) -> None:
-        # The gate of #5746: the first constant reads the whole chain in one
-        # walk, so a text written back only to the walk's first node left
-        # every other constant of the chain with none.
+        # The first constant reads the whole chain in one walk, so the text
+        # must be written back to every constant of the chain, not only the
+        # walk's first node.
         count = 50
         text = f"pub const tool_name = c{count - 1};\n" + "".join(f"const c{i} = c{i - 1};\n" for i in range(count - 1, 0, -1)) + 'const c0 = "toolbox";\n'
         found = {name: (public, value) for _line, public, name, value in zig_facts.read_text(text).const_strings}
@@ -2896,9 +2879,9 @@ class ConstStringsChainTests(unittest.TestCase):
 
 class NameChainLookupTests(unittest.TestCase):
     """zig_facts follows each name's chain of constants once for the whole
-    file, whichever fact reads it first (#5746's deep review): eql, starts,
-    and fields followed the chain again for every call that named it, so N
-    calls through a chain of N constants took N times N lookups."""
+    file, whichever fact reads it first: if eql, starts, and fields followed
+    the chain again for every call that names it, N calls through a chain of
+    N constants would take N times N lookups."""
 
     def test_calls_through_long_chains_look_each_name_up_at_most_twice(self) -> None:
         count = 1_000
@@ -2958,7 +2941,7 @@ class QuotedNameTests(unittest.TestCase):
 
 class DestructureTests(unittest.TestCase):
     """zig_facts reads a destructured value through `comptime`, as it reads
-    a constant's (#5518's review): `const a, const b = comptime .{ x, y };`
+    a constant's: `const a, const b = comptime .{ x, y };`
     binds a to x and b to y."""
 
     def test_a_field_name_and_a_process_start_through_a_comptime_destructure_are_found(self) -> None:
@@ -2987,7 +2970,7 @@ class DestructureTests(unittest.TestCase):
 
 
 class ResolveEdgeTests(unittest.TestCase):
-    """What Source.resolve reads (#5518's review): for the eql facts, a chain
+    """What Source.resolve reads: for the eql facts, a chain
     past the old limit of 64 and a comptime value give the name, and two
     constants that name each other give none; a field of a string gives no
     @field name."""
@@ -3056,7 +3039,7 @@ def facts_peak_kilobytes(folder: str, name: str, text: str, *flags: str) -> int:
     `name`.zig in `folder` with `flags`. Each fact record it writes must have
     no error: a run that stops at one of its limits, such as
     max_joined_bytes, reads less than the file, so its memory would pass a
-    test that the whole run fails (#6116's review)."""
+    test that the whole run fails."""
     path = pathlib.Path(folder) / f"{name}.zig"
     path.write_text(text)
     listing = pathlib.Path(folder) / f"{name}.list"
@@ -3075,7 +3058,7 @@ def facts_peak_kilobytes(folder: str, name: str, text: str, *flags: str) -> int:
 
 class ResolveMemoryTests(unittest.TestCase):
     """Source.resolve reuses one visited set and one field list for a file
-    (#5518's review), so a file that names one long chain many times holds
+    so a file that names one long chain many times holds
     about as much memory as one that names it once."""
 
     def test_a_long_chain_named_many_times_holds_no_more_memory(self) -> None:
@@ -3088,8 +3071,8 @@ class ResolveMemoryTests(unittest.TestCase):
         self.assertLess(peaks[1] - peaks[0], 16 * 1024, peaks)
 
 
-# The cases of the check that was session_sink.zig's targetPicksBesideStore
-# (#5215, #5704, #5812, #5814), as it read them: a pick in a function, a
+# The cases of the check that was session_sink.zig's targetPicksBesideStore,
+# as it read them: a pick in a function, a
 # member, by an alias, an architecture check, or an @field name, but not in
 # the allowed one, a test, a comment, or a string.
 TARGET_PICK_FIXTURE = (
@@ -3176,7 +3159,7 @@ TARGET_PICK_ALIASES = (
     '    if (comptime by_field) try sink.wholeSessionChanged(undefined, undefined);\n'
     '}\n'
 )
-# The forms the hand-made reader missed (#5812 review, FXC-4071): Store.open
+# The forms the hand-made reader missed: Store.open
 # named by @field four ways, an @field name as a multiline string, joined
 # with ++, through a constant, and from an if.
 TARGET_PICK_FORMS = (
@@ -3253,7 +3236,7 @@ def function_lines(text: str, names: tuple[str, ...]) -> list[int]:
 class TargetPickScanTests(unittest.TestCase):
     """The session-store rule's TargetPickScan, on zig_facts' names: no
     function in src/acp picks the build target beside store work, but the
-    session/* dispatch in server.zig (FXC-4071)."""
+    session/* dispatch in server.zig."""
 
     def found(self, files: dict[str, str]) -> dict[str, set[int]]:
         repo = Repo(self)
@@ -3308,7 +3291,7 @@ class TargetPickScanTests(unittest.TestCase):
         self.assertEqual({"src/acp/sides.zig": {3, 6}}, self.found({"src/acp/sides.zig": text}))
 
     def test_a_wrapped_value_or_an_at_field_object_that_takes_a_pick_is_no_alias(self) -> None:
-        # #5814's review: `comptime` or parentheses around @as, @TypeOf, or an
+        # `comptime` or parentheses around @as, @TypeOf, or an
         # `if` that only takes the pick, and an @field call whose object takes
         # it, are no alias; an @field call named by the pick still is.
         text = (
@@ -3368,8 +3351,8 @@ class TargetPickScanTests(unittest.TestCase):
 
     def test_a_wrapped_value_that_holds_a_pick_is_an_alias_as_in_the_old_check(self) -> None:
         # The old check took any value in parentheses or `comptime` that held
-        # a pick; so does this one, but for #5814's `if` and type-only
-        # builtins. `@as(T, x)` is read as `x`.
+        # a pick; so does this one, but for an `if` that only takes it and
+        # type-only builtins. `@as(T, x)` is read as `x`.
         text = (
             'const by_compare = comptime @intFromBool(host_target.is_wasm) > 0;\n'
             'const by_arch_order = (@intFromEnum(builtin.cpu.arch) >= @intFromEnum(Arch.wasm32));\n'
@@ -3399,11 +3382,11 @@ class TargetPickScanTests(unittest.TestCase):
         self.assertEqual({"src/acp/wrapped_picks.zig": {7, 10, 13, 16, 19, 22}}, self.found({"src/acp/wrapped_picks.zig": text}))
 
     def test_each_allowed_function_still_picks_beside_store_work(self) -> None:
-        # As for DoorScan's entries (#5889's review, item 4): an entry whose
+        # As for DoorScan's entries, an entry whose
         # function is gone, renamed, or no longer picks beside store work lets
         # a later function of that name pass. So the rule, with only that
         # entry left out, must find that function in its file, which must be
-        # one the rule reads (#5997's review).
+        # one the rule reads.
         tree = check_boundaries.Tree(ROOT)
         checked = 0
         for name, rules in check_boundaries.RULES.items():
@@ -3433,7 +3416,7 @@ class TargetPickScanTests(unittest.TestCase):
 
 
 class FieldWalkMemoryTests(unittest.TestCase):
-    """The field name walks reuse their lists for a file (#5680's review), so
+    """The field name walks reuse their lists for a file, so
     a file that names one long chain of branches in many @field calls holds
     about as much memory as one that names it once."""
 
@@ -3449,7 +3432,7 @@ class FieldWalkMemoryTests(unittest.TestCase):
 
 class ResolveReuseTests(unittest.TestCase):
     """Source.resolve clears the visited set and field list it reuses at each
-    name (#5680's review): a name read after a long chain, or after an early
+    name: a name read after a long chain, or after an early
     `other`, gets its own value, and a file that names one chain many times
     gets each of its facts."""
 
@@ -3501,8 +3484,8 @@ class ResolveReuseTests(unittest.TestCase):
 
 
 class TargetPickBypassTests(unittest.TestCase):
-    """Forms that passed TargetPickScan and the check before it (#5889's
-    review, item 3): a store opened through a branch, a wrapping inside
+    """Forms that TargetPickScan finds and the check before it missed: a
+    store opened through a branch, a wrapping inside
     @as, and an alias through `try` or `.?`."""
 
     def found(self, files: dict[str, str]) -> dict[str, set[int]]:
@@ -3563,7 +3546,7 @@ class TargetPickBypassTests(unittest.TestCase):
 
 class AllowedPickPairsTests(unittest.TestCase):
     """TargetPickScan's picks_allowed_in names (file, function) pairs, so two
-    functions of one file can both be allowed (#5889's review, item 2)."""
+    functions of one file can both be allowed."""
 
     def test_two_allowed_functions_of_one_file_are_both_allowed(self) -> None:
         repo = Repo(self)
@@ -3580,7 +3563,7 @@ class AllowedPickPairsTests(unittest.TestCase):
 
 class JoinScratchMemoryTests(unittest.TestCase):
     """The `++` walks and the const string walk reuse their lists for a file
-    too (#5866's review), so a file holds about as much memory as the same
+    too, so a file holds about as much memory as the same
     file with little or nothing for them to read."""
 
     def growth(self, small: str, large: str) -> int:
@@ -3627,7 +3610,7 @@ class JoinScratchMemoryTests(unittest.TestCase):
 
 class TreeViewTests(unittest.TestCase):
     """Tree.load reads each view of a file once and keeps the views it read
-    before (#5889's review, item 4)."""
+    before."""
 
     def test_a_later_load_reads_only_the_views_and_files_it_lacks(self) -> None:
         repo = Repo(self)
@@ -3649,7 +3632,7 @@ class TreeViewTests(unittest.TestCase):
             [
                 (["src/a.zig"], (True, False, False, False)),
                 (["src/a.zig", "src/b.zig"], (False, False, False, True)),
-                # b has names, so only its code is read (#5997's review).
+                # b has names, so only its code is read.
                 (["src/b.zig"], (True, False, False, False)),
             ],
             asked,
@@ -3664,7 +3647,7 @@ class TreeViewTests(unittest.TestCase):
 
 class FieldWalkReuseTests(unittest.TestCase):
     """The field name, `++`, switch, call text, and const string walks
-    clear the lists they reuse for a file at each use (#5867's review), so
+    clear the lists they reuse for a file at each use, so
     each fact of a file that reads many of them in turn is its own."""
 
     def assert_each_field_is_its_own(self, constants: str, calls: list[str], expected: list[set[str]]) -> None:
@@ -3723,8 +3706,8 @@ class FieldWalkReuseTests(unittest.TestCase):
 
 class AllowedPickOrderTests(unittest.TestCase):
     """TargetPickScan needs each file that picks_allowed_in names once, in
-    the rule's order, so a missing file is named the same way on every run
-    (#5988's review)."""
+    the rule's order, so a missing file is named the same way on every
+    run."""
 
     def rule(self, pairs: tuple[tuple[str, str], ...]) -> check_boundaries.TargetPickScan:
         rule = next(rule for rule in check_boundaries.RULES["session-store"] if isinstance(rule, check_boundaries.TargetPickScan))
@@ -3755,7 +3738,7 @@ class AllowedPickOrderTests(unittest.TestCase):
 
 
 class ObjectScratchMemoryTests(unittest.TestCase):
-    """objectNames reuses one work list for a file (#6008's review), so
+    """objectNames reuses one work list for a file, so
     fields whose object is a branch hold no more memory than fields whose
     object is a name, in a file of the same tokens and names."""
 
@@ -3771,7 +3754,7 @@ class ObjectScratchMemoryTests(unittest.TestCase):
 
 class TreeViewKeepTests(unittest.TestCase):
     """Tree.load keeps every view it read before when a later load asks for
-    another (#5997's review): names, fn_spans, bindings, calls, functions,
+    another: names, fn_spans, bindings, calls, functions,
     and strings, as well as code."""
 
     def test_each_view_read_before_stays(self) -> None:
@@ -3793,7 +3776,7 @@ class TreeViewKeepTests(unittest.TestCase):
 # What each list of paths in a rule may hold, as each rule's docstring says
 # and in the order the scans read them: "file", a file only, or "place", a
 # folder or a file that ends in `.zig`. The test keeps its own copy, so a
-# wrong kind in check_boundaries fails it (#6098's review).
+# wrong kind in check_boundaries fails it.
 RULE_PATH_KINDS = {
     check_boundaries.NoReach: (("banned", "place"), ("step_banned", "place")),
     check_boundaries.Scan: (("allowed", "place"), ("allowed_in", "file")),
@@ -3823,8 +3806,7 @@ def entry_path(entry: str | tuple[str, ...]) -> str:
 
 class NeedOnceTests(unittest.TestCase):
     """Every scan needs each file and folder its rule's own lists name once,
-    in the rule's order, each as its list may hold it (#6060's and #6098's
-    reviews). The files of its sources are needed by Tree.sources, which this
+    in the rule's order, each as its list may hold it. The files of its sources are needed by Tree.sources, which this
     leaves out."""
 
     def test_each_scan_needs_each_path_once_as_its_list_holds_it(self) -> None:
@@ -3877,8 +3859,7 @@ class NeedOnceTests(unittest.TestCase):
 
 class PathKindTests(unittest.TestCase):
     """A folder in a list of a rule that names files only fails the check,
-    as it did before #6098; a folder in a list that may hold folders does
-    not (#6098's review)."""
+    a folder in a list that may hold folders does not."""
 
     folder = "src/core/recovery"
     # The entries of these lists are (path, name) or (path, function,
@@ -3944,7 +3925,7 @@ class PathKindTests(unittest.TestCase):
 
 class ScratchListMemoryTests(unittest.TestCase):
     """The last lists zig_facts made for each call and dropped in the file's
-    arena (#6072's review): resolve's list of an import's parts, the `++`
+    arena: resolve's list of an import's parts, the `++`
     each visit of a join names, each pass's copy of a cycle member's names,
     and each pass's copies of the names a cycle joins again. Each file is
     compared with one of the same size that does not use the list."""
@@ -3989,8 +3970,8 @@ class ScratchListMemoryTests(unittest.TestCase):
 
 class PlainRulePathTests(unittest.TestCase):
     """A rule path written so that `inside` can never match it, such as one
-    that ends in `/`, fails the check: it guarded nothing while the folder
-    it names was there (#6145's gate, item 18)."""
+    that ends in `/`, fails the check: it guards nothing while the folder
+    it names is there."""
 
     def scan_rule(self) -> check_boundaries.Scan:
         return next(rule for rule in check_boundaries.RULES["indexer"] if isinstance(rule, check_boundaries.Scan))
@@ -4026,8 +4007,7 @@ class PlainRulePathAllowTests(unittest.TestCase):
     name other than `.` and `..`: the spelling git, import_path, and
     real_path give each file. `.`, `..`, `../x`, `/x`, and `//x` are each
     their own normal form, and each named a folder or a file that is there,
-    but no file of the tree matches them, so the rule guarded nothing
-    (#6170's review)."""
+    but no file of the tree matches them, so the rule would guard nothing."""
 
     # Each form, for a list of folders or files and for a list of files.
     place_forms = (".", "..", f"../{ROOT.name}/src/ui", str(ROOT / "src/ui"), "/" + str(ROOT / "src/ui"))
@@ -4099,8 +4079,7 @@ class PlainRulePathAllowTests(unittest.TestCase):
 
 class RulePathAsWrittenTests(unittest.TestCase):
     """git reads a rule path as written, a rule path that leads through a
-    link fails the check, and so does one with a NUL byte (#6216's
-    test-review: each passed before and guarded nothing, or crashed)."""
+    link fails the check, and so does one with a NUL byte."""
 
     def test_a_path_with_a_nul_byte_fails_the_check(self) -> None:
         with self.assertRaisesRegex(check_boundaries.CheckError, "is named in a boundary rule but no path matches it as written$"):
@@ -4128,7 +4107,7 @@ class RulePathAsWrittenTests(unittest.TestCase):
 
 class PeakHelperTests(unittest.TestCase):
     """The memory helpers fail when the run they measure fails, also under
-    `python3 -O`, which drops an `assert` statement (#6167's review)."""
+    `python3 -O`, which drops an `assert` statement."""
 
     def test_an_error_record_fails_the_measure(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -4178,7 +4157,7 @@ class PeakHelperTests(unittest.TestCase):
 
 
 class RulePathAsWrittenGapTests(unittest.TestCase):
-    """The two cases #6216's gate found untested: a folder named with a colon
+    """Two more cases: a folder named with a colon
     in a list of sources, which git lists through the other branch of
     Tree.sources, and a link that leads out of the repository, which has no
     real path a rule may name, so it gets no hint."""
@@ -4200,9 +4179,9 @@ class RulePathAsWrittenGapTests(unittest.TestCase):
 
 class PathspecDoorTests(unittest.TestCase):
     """Every git pathspec the check builds comes from `pathspec`, which reads
-    a rule path as written, to list it or to leave it out (#6216's review:
-    an exclude without `literal` read `src/a*` as a pattern and left out
-    other folders, so their crossings were not read)."""
+    a rule path as written, to list it or to leave it out: an exclude
+    without `literal` reads `src/a*` as a pattern and leaves out other
+    folders, so their crossings are not read."""
 
     def test_no_code_but_pathspec_builds_a_pathspec(self) -> None:
         source = (ROOT / "scripts" / "check_boundaries.py").read_text()
@@ -4265,8 +4244,7 @@ class PathspecDoorTests(unittest.TestCase):
 class RulePathDoorTests(unittest.TestCase):
     """Every path field of every kind of rule goes through Tree.need, which
     checks a rule path's form, a NUL byte, that it is there, and that it does
-    not lead through a link (#6216's review: OwnImports.paths skipped the
-    link check). A field that skips a check fails here."""
+    not lead through a link. A field that skips a check fails here."""
 
     # The path each check gets, for a list of folders or files and for a
     # list of files, and the message it must fail with.
@@ -4346,8 +4324,7 @@ class RulePathDoorTests(unittest.TestCase):
 class GitFirstTests(unittest.TestCase):
     """Outside a repository every rule shows git's error, whatever the order
     it checks its paths in: the tree asks git before any rule path is
-    checked (#6286's review: own_imports needed its allowed paths before it
-    asked git, so it named a missing file)."""
+    checked, so no rule names a missing file before git's error."""
 
     def test_own_imports_outside_a_repository_shows_git_s_error(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -4407,8 +4384,7 @@ class GitFirstTests(unittest.TestCase):
 
     def test_a_file_that_cannot_be_read_elsewhere_fails_only_a_rule_that_reads_it(self) -> None:
         # Asking git first reads nothing in the tree: a link loop outside a
-        # rule's files does not fail a rule that names only its files
-        # (#6321's test review).
+        # rule's files does not fail a rule that names only its files.
         repo = Repo(self)
         repo.write({"src/mod/a.zig": 'const std = @import("std");\n'})
         (repo.path / "src/loop").mkdir()
@@ -4418,9 +4394,9 @@ class GitFirstTests(unittest.TestCase):
 
 
 class CleanGitTests(unittest.TestCase):
-    """The check's git lists this tree alone, whatever the shell set
-    (#6286's review): GIT_LITERAL_PATHSPECS made git read `:(literal)` as
-    part of a name and list nothing, so a rule passed on no files, and
+    """The check's git lists this tree alone, whatever the shell set:
+    GIT_LITERAL_PATHSPECS makes git read `:(literal)` as part of a name and
+    list nothing, so a rule would pass on no files, and
     GIT_DIR or a personal ignore file would list other files than the
     tree's."""
 
@@ -4455,7 +4431,7 @@ class CleanGitTests(unittest.TestCase):
 class RepositoryExcludeTests(unittest.TestCase):
     """The check reads a file that only the clone's own .git/info/exclude
     hides: that file is personal to one clone, so a rule would pass there on
-    a file it never read (#6308's review). A committed .gitignore still
+    a file it never read. A committed .gitignore still
     applies."""
 
     def test_a_file_only_the_clone_s_own_exclude_hides_is_read(self) -> None:
@@ -4468,8 +4444,8 @@ class RepositoryExcludeTests(unittest.TestCase):
 
 class TestGitHelperTests(unittest.TestCase):
     """The tests' own git stages every file a case writes, whatever the
-    developer's config holds (#6334's review: a personal ignore file kept a
-    fixture out of `git add`)."""
+    developer's config holds: a personal ignore file must not keep a
+    fixture out of `git add`."""
 
     def test_a_file_a_personal_ignore_names_is_staged(self) -> None:
         repo = Repo(self)

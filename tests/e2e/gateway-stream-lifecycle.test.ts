@@ -63,6 +63,7 @@ import {
 } from "./fixtures/tool-stream-parity";
 import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswerInOrder, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
+import { replayGrids } from "./info-panel";
 import {
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -77,6 +78,8 @@ import {
   tmuxAvailable,
   turnSettled,
   shellQuote,
+  RUNNING_ROW,
+  toolRowLines,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { collectFiles, ipv6LoopbackAvailable, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
@@ -1268,7 +1271,7 @@ async function waitForMcpServerReady(
 }
 
 describe("gateway stream lifecycle", () => {
-  test("FXC-2612: a skill resource that is a FIFO fails at once through the built binary", async () => {
+  test("a skill resource that is a FIFO fails at once through the built binary", async () => {
     const root = createFixtureRoot("skill-fifo-resource");
     const directory = join(root.workspace, ".agents", "skills", "fifo-workflow");
     mkdirSync(directory, { recursive: true });
@@ -3794,6 +3797,50 @@ describe("gateway stream lifecycle", () => {
     }
   }, 30_000);
 
+  test.skipIf(!tmuxAvailable())("Ctrl+O escapes a control character in an absolute skill path", async () => {
+    const root = createFixtureRoot("skill-path-heading");
+    const directory = join(root.home, ".fx", "skills", "review\u0085notes");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, "SKILL.md"), "---\nname: review-notes\ndescription: Heading fixture\n---\nSKILL_HEADING_BODY\n");
+    const tape = join(root.root, "heading.fxtape");
+    const gateway = startDynamicFakeGateway((body) => {
+      if (!hasCurrentToolResult(body, "open_notes")) {
+        expect(advertisedSkillOpenKeys(body, "review-notes")).toEqual(["review-notes"]);
+        return fakeGatewayToolCall("open_notes", "toolbox", { open: directory });
+      }
+      expect(toolResultOutput(body, "open_notes")).toContain("SKILL_HEADING_BODY");
+      return fakeGatewayFinalText("SKILL_HEADING_COMPLETE");
+    });
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cmd: shellQuote(process.env.FX_TEST_PRODUCT_EXE ?? FX_BIN),
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, join(root.root, "trace.log")), FX_RECORD: tape },
+        height: 40,
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("Read the review notes skill.");
+      await tui.waitForReplyAndTurnEnd("SKILL_HEADING_COMPLETE", 15_000);
+      const heading = "Read skill review\\u{0085}notes";
+      expect(await tui.captureFullScrollback()).toContain(heading);
+      await tui.sendKeys("C-o");
+      const expanded = await tui.waitForText("esc close", 10_000);
+      await tui.sendKeys("C-o");
+      await tui.waitForComposer(10_000);
+      await tui.sendText("/quit");
+      expect(await tui.waitForSessionEnd(10_000)).toBe(true);
+      tui = null;
+      const written = Buffer.concat(stdoutFrames(tape).map((frame) => frame.payload));
+      expect(written.includes(Buffer.from("\u0085"))).toBe(false);
+      expect(expanded).toContain(heading);
+    } finally {
+      if (tui) await tui.kill();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
   test.skipIf(!tmuxAvailable())("skill location calls show names and resource paths in the transcript", async () => {
     const binary = process.env.FX_TEST_PRODUCT_EXE ?? FX_BIN;
     const root = createFixtureRoot("skill-location-labels");
@@ -3808,17 +3855,17 @@ describe("gateway stream lifecycle", () => {
       mkdirSync(directory, { recursive: true });
       writeFileSync(join(directory, "SKILL.md"), `---\nname: ${name}\ndescription: Label fixture\n---\n${name} INSTRUCTIONS\n`);
     }
+    const tape = join(root.root, "skills.fxtape");
+    const held = createHeldSseStream();
+    const skills = [skillName, ...additionalSkills].join(", ");
     let requestIndex = 0;
     const gateway = startDynamicFakeGateway((body) => {
       if (requestIndex++ === 0) {
         const locations = advertisedSkillOpenKeys(body, skillName);
         expect(locations).toHaveLength(1);
-        return fakeGatewaySse([
-          { type: "tool-call", toolCallId: "label_main", toolName: "toolbox", input: { open: locations[0]! } },
-          ...additionalSkills.map((name) => ({ type: "tool-call", toolCallId: name, toolName: "toolbox", input: { open: advertisedSkillOpenKeys(body, name)[0]! } })),
-          { type: "tool-call", toolCallId: "label_reference", toolName: "toolbox", input: { open: locations[0]!, resource: "references/rules.md" } },
-          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" } },
-        ]);
+        held.sendRaw(gatewayStreamedCall({ id: "label_main", name: "toolbox", args: { open: locations[0]! } }));
+        for (const name of additionalSkills) expect(advertisedSkillOpenKeys(body, name)).toEqual([name]);
+        return held.response;
       }
       expect(toolResultOutput(body, "label_main")).toContain("MAIN_LABEL_BODY");
       expect(toolResultOutput(body, "label_main")).toContain('complete="true"');
@@ -3834,27 +3881,51 @@ describe("gateway stream lifecycle", () => {
       tui = await TmuxSession.create({
         cmd: shellQuote(binary),
         cwd: root.workspace,
-        env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+        env: { ...fixtureEnv(root, gateway, join(root.root, "trace.log")), FX_RECORD: tape },
+        width: 120,
+        height: 16,
         stderrPath,
       });
       await tui.waitForComposer(15_000);
       await tui.sendText("Read the workflow and its supporting rules.");
+      const single = await tui.waitForText(`● Reading skill ${skillName}`, 10_000);
+      const row = single.split("\n").findIndex((line) => line.includes(`● Reading skill ${skillName}`));
+      expect(row).toBeGreaterThanOrEqual(0);
+      for (const name of additionalSkills) {
+        held.sendRaw(gatewayStreamedCall({ id: name, name: "toolbox", args: { open: name } }));
+      }
+      const batch = await tui.waitForText(`● Reading skills ${skills}`, 10_000);
+      expect(batch.split("\n")[row]?.trimEnd()).toBe(`● Reading skills ${skills}`);
+      expect(batch).not.toContain("Preparing to open");
+      expect(gateway.requestCount()).toBe(1);
+      held.sendRaw(gatewayStandaloneCall({ id: "label_reference", name: "toolbox", args: { open: skillName, resource: "references/rules.md" } }));
+      held.sendRaw(gatewayFinishToolCalls());
+      held.close();
       await tui.waitForPane((pane) => pane.includes("SKILL_LABEL_CHECK_COMPLETE") && hasEmptyComposer(pane) && turnSettled(pane), 15_000);
       const scrollback = await tui.captureFullScrollback();
-      expect(scrollback).toContain(`Loaded skill ${skillName}`);
+      expect(scrollback).toContain(`├ Read skills ${skills}`);
       expect(scrollback).toContain("Read skill resource references/rules.md");
       // The group's header counts what the calls opened as skills.
-      expect(scrollback).toContain("● Loaded skills");
+      expect(scrollback).toContain("● Read skills");
       expect(scrollback).not.toContain("loaded a tool");
       expect(scrollback).not.toContain("Opened ");
-      expect(scrollback).not.toContain("Loaded skill skill");
-      expect(scrollback).not.toContain("Loaded skill different-directory");
-      for (const name of additionalSkills) expect(scrollback).toContain(`Loaded skill ${name}`);
+      expect(scrollback).not.toContain("Read skill skill");
+      expect(scrollback).not.toContain("Read skill different-directory");
+      expect(scrollback).not.toContain("Loaded skill");
       expect(scrollback).not.toContain("Failed");
       await tui.sendText("/quit");
       expect(await tui.waitForSessionEnd(10_000)).toBe(true);
       tui = null;
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+      const frames = [...replayGrids(binary, tape, join(root.root, "replay")).values()];
+      const first = frames.findIndex((grid) => grid[row]?.trimEnd() === `● Reading skill ${skillName}`);
+      const last = frames.findIndex((grid) => grid[row]?.trimEnd() === `● Reading skills ${skills}`);
+      expect(first).toBeGreaterThanOrEqual(0);
+      expect(last).toBeGreaterThan(first);
+      for (const grid of frames.slice(first, last + 1)) {
+        expect(grid[row]).toStartWith("● Reading skill");
+        expect(grid.some((line) => /^[├└] /.test(line))).toBe(false);
+      }
       const resultsDirectory = join(sessionDir(root.home, onlySessionId(root.home)), "blobs");
       const mainArtifacts = readdirSync(resultsDirectory).filter((name) =>
         readFileSync(join(resultsDirectory, name), "utf8").includes("MAIN_LABEL_BODY"));
@@ -3871,16 +3942,17 @@ describe("gateway stream lifecycle", () => {
       await tui.waitForComposer(15_000);
       await tui.waitForText("SKILL_LABEL_CHECK_COMPLETE", 15_000);
       const restored = await tui.captureFullScrollback();
-      expect(restored).toContain(`Loaded skill ${skillName}`);
+      expect(restored).toContain(`├ Read skills ${skills}`);
       expect(restored).not.toContain("loaded a tool");
       expect(restored).toContain("Read skill resource references/rules.md");
-      expect(restored).not.toContain("Loaded skill skill");
+      expect(restored).not.toContain("Read skill skill");
       expect(gateway.requestCount()).toBe(2);
       await tui.sendText("/quit");
       expect(await tui.waitForSessionEnd(10_000)).toBe(true);
       tui = null;
       expect(readFileSync(resumeStderr, "utf8")).toBe("");
     } finally {
+      held.close();
       if (tui) await tui.kill();
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -3993,12 +4065,16 @@ describe("gateway stream lifecycle", () => {
           await tui.sendText(attached
             ? `$${skillName} read its supporting resource.`
             : "Load streamed-workflow and read its supporting resource.");
-          // Before its arguments arrive, a toolbox call may open, run, or
-          // search, so it shows no row until they name what it does: no bare
-          // "Using" that turns into another row later.
+          // An unnamed call has no row and nothing counts it: the previous
+          // skill row stays as it was, and after an attachment, which has no
+          // tool row, only the attachment's own line shows.
           await tui.waitForPane(() => stream !== undefined, 15_000);
-          await Bun.sleep(300);
-          expect(await tui.capturePane()).not.toMatch(/● Using\b/);
+          const pending = await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane) && (attached || pane.includes(`● Read skill ${skillName}`)),
+            10_000,
+          );
+          expect(toolRowLines(pending)).toEqual([attached ? `└ Loaded skill ${skillName}` : `● Read skill ${skillName}`]);
+          expect(pending).not.toContain("Preparing");
+          expect(pending).not.toMatch(/● Using\b/);
           expect(gateway.requestCount()).toBe(heldRequestCount);
 
           // Keep streamed input location-first even when final argument keys are reversed.
@@ -4008,7 +4084,7 @@ describe("gateway stream lifecycle", () => {
             type: "tool-call", toolCallId: resourceCallId, toolName: "toolbox",
             input: scenario.resourceFirst ? { resource, open: location } : { open: location, resource },
           });
-          await tui.waitForPane((pane) => pane.includes(`Reading skill resource ${resource}`), 10_000);
+          await tui.waitForPane((pane) => pane.includes(`Preparing to read skill resource ${resource}`), 10_000);
           // Observe a held interval, not just the first render, without releasing finish.
           const heldUntil = Date.now() + 250;
           while (Date.now() < heldUntil) {
@@ -4019,7 +4095,8 @@ describe("gateway stream lifecycle", () => {
           const held = await tui.captureFullScrollback();
           // A row names the skill, never an opaque skill location.
           expect(held).not.toMatch(/skill:[0-9a-f]{16}:/);
-          expect(held).toContain(`Reading skill resource ${resource}`);
+          expect(held).toContain(`Preparing to read skill resource ${resource}`);
+          expect(held).not.toContain(`Reading skill resource ${resource}`);
           expect(held).not.toContain(`Read skill resource ${resource}`);
           expect(finishReleased).toBe(false);
           expect(gateway.requestCount()).toBe(heldRequestCount);
@@ -4039,7 +4116,7 @@ describe("gateway stream lifecycle", () => {
             const completed = await tui.captureFullScrollback();
             expect(completed).toContain(`Read skill resource ${resource}`);
             expect(completed).not.toMatch(/skill:[0-9a-f]{16}:/);
-            if (!attached) expect(completed).toContain(`Loaded skill ${skillName}`);
+            if (!attached) expect(completed).toContain(`Read skill ${skillName}`);
             expect(gateway.requestCount()).toBe(heldRequestCount + 1);
           }
           await tui.sendText("Confirm later input still works.");
@@ -13192,6 +13269,68 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 20_000);
 
+  test("a subagent the provider refuses reports the provider's words to its parent", async () => {
+    const root = createFixtureRoot("subagent-refusal");
+    const task = "SUBAGENT_REFUSAL: review the prepared code once.";
+    let failed: string | undefined;
+    let failedCause = "";
+    let childRequests = 0;
+    // The child answers only once the parent has saved the turn that sent its
+    // message, so its report starts the next turn instead of joining that one.
+    const hold = holdChildAnswerInOrder(root.home);
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (hasCurrentToolResult(body, "refusal_delegate")) {
+        await hold.childAsked();
+        return fakeGatewayFinalText("SUBAGENT_REFUSAL_SENT");
+      }
+      if (latestUserIsReport(body)) {
+        failed = latestUserText(body);
+        failedCause = JSON.stringify(childLines(root.home, rootSessionIds(root.home)[0]!).at(-1).data);
+        return fakeGatewayFinalText("SUBAGENT_REFUSAL_OBSERVED");
+      }
+      if (body.includes('"name":"subagent"')) {
+        hold.message();
+        return fakeGatewayToolCall("refusal_delegate", "subagent", {
+          request: { action: "message", agent: "reviewer", message: task },
+        });
+      }
+      if (body.includes(task)) {
+        childRequests++;
+        const refused = await hold.answer();
+        if (refused) return refused;
+        // The provider refuses inside a stream that started with status 200.
+        return sse(
+          `data: ${JSON.stringify({ type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } })}\n\n` +
+            'data: {"type":"finish","finishReason":{"unified":"error"}}\n\n' +
+            "data: [DONE]\n\n",
+        );
+      }
+      return fakeGatewayFinalText("UNEXPECTED_CHILD_REQUEST");
+    }, { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const run = await runFx(["ask", "--json", "--auto", "Observe the delegated review's outcome."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, ""), FX_TRACE_LOG: undefined, FX_TRACE: undefined, FX_TRACE_SCOPES: undefined },
+        timeoutMs: 15_000,
+      });
+      hold.check(1);
+      expect(run.code).toBe(0);
+      expect(run.timedOut).toBe(false);
+      // The refused child sends one request, and its report names the refusal.
+      expect(childRequests).toBe(1);
+      expect(failed).toContain("failed");
+      expect(failed).toContain("cyber_policy: This content was flagged for possible cybersecurity risk.");
+      expect(failed).not.toContain("agent_turn_failed");
+      expect(failed).toContain("Earlier tool calls may have completed");
+      expect(failedCause).toContain("cyber_policy");
+      expect(parseAskJson(run.stdout).output).toContain("SUBAGENT_REFUSAL_OBSERVED");
+      expect(run.stderr).not.toMatch(/panic:|error:|unreachable/);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   test("subagent replay returns saved success and failure without another worker", async () => {
     const root = createFixtureRoot("subagent-completed-replay");
     const tasks = { ok: "Reply REPLAY_CHILD_DONE without tools.", failed: "Fail REPLAY_CHILD_FAILED before any output." };
@@ -16023,7 +16162,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 20_000);
 
-
   test("fx ask --json hints the shell tool when a model calls bash", async () => {
     const root = createFixtureRoot("bash-tool-hint");
     const tracePath = join(root.root, "trace.log");
@@ -17409,6 +17547,41 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 30_000);
 
+  test("a provider's refusal is saved on the failed call's record in the provider's words", async () => {
+    const root = createFixtureRoot("provider-refusal-saved");
+    const tracePath = join(root.root, "trace.log");
+    const gateway = startGateway(() =>
+      sse(
+        `data: ${JSON.stringify({ type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } })}\n\n` +
+          'data: {"type":"finish","finishReason":{"unified":"error"}}\n\n' +
+          "data: [DONE]\n\n",
+      )
+    );
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "Review this code."], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      });
+      expect(result.code).toBe(1);
+      expect(gateway.requestCount()).toBe(1);
+      const lines = parseCompleteJsonlLines<{ type?: string; data?: Record<string, unknown> }>(
+        readFileSync(join(sessionDir(root.home, onlySessionId(root.home)), "log.jsonl"), "utf8"),
+      );
+      const calls = lines.filter((line) => line.type === "model_call").map((line) => line.data!);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.outcome).toBe("failed");
+      expect(calls[0]!.failure).toBe("provider_error");
+      const detail = calls[0]!.failure_detail as string;
+      expect(detail.startsWith(`cyber_policy: ${CYBER_POLICY_REFUSAL.slice(0, 40)}`)).toBe(true);
+      expect(Buffer.byteLength(detail)).toBeLessThanOrEqual(256);
+      expect(detail).not.toContain("fake-gateway-lifecycle-key");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   test("a non-retryable error code without a finish ends fx ask after one request", async () => {
     const root = createFixtureRoot("invalid-request-no-finish");
     const tracePath = join(root.root, "trace.log");
@@ -17769,6 +17942,100 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         assistant: "RESTARTED_OVERFLOW_RECOVERED",
       }));
       expect(readFileSync(tracePath, "utf8")).toContain("provider_overflow_recovery");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a bare refusal of a grown request to a model with no context window compacts, and a resumed session compacts before it is refused", async () => {
+    const root = createFixtureRoot("unknown-window-bare-refusal");
+    const tracePath = join(root.root, "trace.log");
+    // A model fx knows nothing about, so only the catalog could give its window.
+    const model = "private/unknown-window";
+    writeFileSync(join(root.workspace, "seed-notes.txt"), "UNKNOWN_WINDOW_SEED_NOTES\n");
+    // Each prompt adds about 15 KB, so the conversation outgrows the fake's
+    // window on the second turn, and compacting a turn brings it back under.
+    const long = (word: string) => `${word} `.repeat(15_000 / (word.length + 1));
+    // Like the endpoint that prompted this, the fake refuses a turn request
+    // past its window with a bare "Bad Request" and no reason.
+    const windowBytes = 45_000;
+    let phase: "seed" | "attempt" | "resumed" = "seed";
+    // A reply that counts its request's tokens as a provider does, about one
+    // for every four bytes, so fx's estimates keep their real scale.
+    const answer = (text: string, raw: string) => fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: text },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: Math.ceil(raw.length / 4) }, outputTokens: { total: 5 } } },
+    ]);
+    const isSummary = (raw: string) => {
+      const body = JSON.parse(raw);
+      return body.toolChoice?.type === "none" && body.tools?.length === 0;
+    };
+    const gateway = startDynamicFakeGateway((raw) => {
+      if (isSummary(raw)) return answer("Facts:\nF1: UNKNOWN_WINDOW_SUMMARY: the earlier turn read seed-notes.txt.", raw);
+      if (raw.length > windowBytes) {
+        return Response.json({ error: { message: "Bad Request", type: "AI_APICallError" } }, { status: 400 });
+      }
+      if (phase === "seed") {
+        return raw.includes('"seed-read"')
+          ? answer("SEED_DONE", raw)
+          : fakeGatewayToolCall("seed-read", "read_file", { path: "seed-notes.txt" });
+      }
+      return answer(phase === "attempt" ? "UNKNOWN_WINDOW_RECOVERED" : "RESUMED_DONE", raw);
+    }, {
+      models: [{ id: model, type: "language", tags: ["tool-use"] }],
+    });
+    const env = { ...fixtureEnv(root, gateway, tracePath), FX_MODEL: model, FX_TRACE_SCOPES: "agent,core,gateway,stream,context_compaction" };
+    try {
+      const seed = await runFx(["ask", "--json", "--auto", `Read seed-notes.txt and reply. ${long("seed")}`], { cwd: root.workspace, env, timeoutMs: 15_000 });
+      expect(seed.code).toBe(0);
+      const sessionId = parseAskJson(seed.stdout).session_id;
+      const seedRequests = gateway.requests.length;
+      phase = "attempt";
+
+      const result = await runFx(["ask", "--json", "--auto", "--resume", sessionId, `Continue with more detail. ${long("detail")}`], {
+        cwd: root.workspace,
+        env,
+        timeoutMs: 15_000,
+      });
+      const json = parseAskJson(result.stdout);
+      expect(result.stderr).not.toContain("HTTP 400");
+      expect(result.code).toBe(0);
+      expect(json.error).toBeUndefined();
+      expect(json.output).toBe("UNKNOWN_WINDOW_RECOVERED");
+
+      // The refused request, the compaction's summary requests, and the
+      // request sent again over the compacted conversation.
+      const requests = gateway.requests.slice(seedRequests).map((request) => request.body);
+      expect(requests.length).toBeGreaterThanOrEqual(3);
+      expect(isSummary(requests[0]!)).toBe(false);
+      expect(requests[0]!.length).toBeGreaterThan(windowBytes);
+      expect(requests[0]).toContain("UNKNOWN_WINDOW_SEED_NOTES");
+      expect(requests.slice(1, -1).every(isSummary)).toBe(true);
+      const retry = requests.at(-1)!;
+      expect(isSummary(retry)).toBe(false);
+      expect(retry).toContain("compacted_conversation");
+      expect(retry).not.toContain("UNKNOWN_WINDOW_SEED_NOTES");
+      expect(promptText(retry)).toContain("Continue with more detail.");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("cause=outgrew_last_taken");
+      expect(trace).toMatch(/context window learned .* learned=\d+/);
+
+      // A new process reads the learned window from the saved session, and
+      // compacts before it sends instead of waiting for another refusal.
+      const attemptRequests = gateway.requests.length;
+      phase = "resumed";
+      const resumed = await runFx(["ask", "--json", "--auto", "--resume", sessionId, `One more time: ${long("again")}`], {
+        cwd: root.workspace,
+        env,
+        timeoutMs: 15_000,
+      });
+      expect(resumed.code).toBe(0);
+      expect(parseAskJson(resumed.stdout).output).toBe("RESUMED_DONE");
+      const resumedRequests = gateway.requests.slice(attemptRequests).map((request) => request.body);
+      expect(isSummary(resumedRequests[0]!)).toBe(true);
+      expect(resumedRequests.every((raw) => isSummary(raw) || raw.length <= windowBytes)).toBe(true);
+      expect(isSummary(resumedRequests.at(-1)!)).toBe(false);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -20068,7 +20335,7 @@ describe("confirmed Gateway charges", () => {
     return { root, gateway, env, setReplies: (next: typeof replies) => { replies = next; }, left: () => replies.length };
   }
 
-  test("each request saves the Gateway's confirmed debit once, never a base or malformed cost, and keeps a pending one's generation id", async () => {
+  test("[dev-experiment:provider_usage] each request saves the Gateway's confirmed debit once, never a base or malformed cost, and keeps a pending one's generation id", async () => {
     const { root, gateway, env, setReplies, left } = chargeFixture("charges", true);
     try {
       setReplies([
@@ -20105,7 +20372,7 @@ describe("confirmed Gateway charges", () => {
     }
   }, 40_000);
 
-  test("a request that a kill ends after its receipt keeps its confirmed price, and with the experiment off fx saves the totals as before", async () => {
+  test("with provider_usage off, fx saves the session totals as before", async () => {
     const off = chargeFixture("charges-off", false);
     try {
       off.setReplies([fakeGatewaySse([{ type: "text-delta", id: "a", delta: "Done." }, finish("stop", generation(9), receipt)])]);
@@ -20118,7 +20385,9 @@ describe("confirmed Gateway charges", () => {
       off.gateway.stop();
       rmSync(off.root.root, { recursive: true, force: true });
     }
+  }, 40_000);
 
+  test("[dev-experiment:provider_usage] a request that a kill ends after its receipt keeps its confirmed price", async () => {
     const { root, gateway, env, setReplies } = chargeFixture("charges-kill", true);
     let releaseHeld = (_reply: Response) => {};
     try {
@@ -20152,7 +20421,7 @@ describe("confirmed Gateway charges", () => {
     }
   }, 40_000);
 
-  test("a stop while fx drains a finished reply's open body keeps the confirmed price", async () => {
+  test("[dev-experiment:provider_usage] a stop while fx drains a finished reply's open body keeps the confirmed price", async () => {
     const { root, gateway, env, setReplies } = chargeFixture("charges-late-stop", true);
     const tracePath = join(root.root, "trace.log");
     // The finish arrives and the body stays open, so fx is still draining it
@@ -20191,7 +20460,7 @@ describe("confirmed Gateway charges", () => {
     }
   }, 40_000);
 
-  test("a reply whose frames name an earlier request's generation leaves that request's price alone and counts as a request of its own", async () => {
+  test("[dev-experiment:provider_usage] a reply whose frames name an earlier request's generation leaves that request's price alone and counts as a request of its own", async () => {
     const { root, gateway, env, setReplies, left } = chargeFixture("charges-conflict", true);
     try {
       setReplies([
@@ -20254,9 +20523,10 @@ async function runHeldThreeToolParity(options: {
     await tui.waitForStableComposer(15_000);
     await tui.sendText(options.prompt);
 
-    await tui.waitForPane((pane) => pane.includes("Reading one.txt"), 15_000);
+    await tui.waitForPane((pane) => pane.includes("Preparing to read one.txt"), 15_000);
     const afterOne = await tui.captureFullScrollback();
-    expect(afterOne).toContain("Reading one.txt");
+    expect(afterOne).toContain("Preparing to read one.txt");
+    expect(afterOne).not.toContain("Reading one.txt");
     expect(afterOne).not.toContain("two.txt");
     expect(afterOne).not.toContain(options.needle);
     expect(afterOne).not.toContain("Read one.txt");
@@ -20295,7 +20565,7 @@ async function runHeldThreeToolParity(options: {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "AI Gateway reports three requested tools separately in order before finish for standalone and streamed sequences",
+  "AI Gateway reports three requested tools in order before finish for standalone and streamed sequences",
   async () => {
     const needle = "NEEDLE_S3_TOKEN";
     const calls: ToolSpec[] = [

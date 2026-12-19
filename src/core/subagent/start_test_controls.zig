@@ -27,7 +27,7 @@ const hold_marker = @import("../shared/hold_marker.zig");
 /// How long a message waits for a starting work's turn to begin before it
 /// goes to the child's next turn. A start takes milliseconds; the limit only
 /// keeps the parent's call from waiting on a start that never comes.
-pub const default_wait_limit_ms: u64 = 10_000;
+const default_wait_limit_ms: u64 = 10_000;
 
 var holds = std.atomic.Value(u32).init(0);
 var failed_starts = std.atomic.Value(u32).init(0);

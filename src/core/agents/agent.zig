@@ -124,7 +124,7 @@ pub const TraceRestored = struct {
     saved_at_ms: i64,
 };
 
-pub const PromptTurnNote = struct {
+const PromptTurnNote = struct {
     context: *anyopaque,
     note_fn: *const fn (*anyopaque, u64) void,
 };
@@ -195,7 +195,7 @@ pub const Agent = struct {
     next_image_id: usize = 1,
     managed_executions: managed_execution.Runtime = managed_execution.Runtime.init(std.heap.c_allocator),
     /// Commands this agent started as monitors; they run in `managed_executions`.
-    monitors: monitor.Registry = .{},
+    monitors: if (monitor.supported) monitor.Registry else void = if (monitor.supported) .{} else {},
     /// What its commands' `fx mcp call` asks of this agent, which the app builds
     /// on its own thread. Ended before `managed_executions` stops.
     mcp_call: mcp_call_agent.McpCallAgent = .{},

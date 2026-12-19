@@ -374,4 +374,19 @@ SessionHold session-hold-close-current NoEndAfterMark
 SessionHold session-hold-write-current RefusedWritesNothing
 SessionHold session-hold-mutation-leave-before-mark HeldIsMarked
 SessionHold session-hold-mutation-admit-each-batch RefusedWritesNothing
+ModelRecovery model-recovery - -deadlock -coverage 1
+ModelRecovery model-recovery-current ModelPickResumesMissingModel -deadlock
+ModelRecovery model-recovery-mutation-ordinary-resends OrdinaryRejectedWaits -deadlock
+ModelRecovery model-recovery-mutation-unknown-resends UnknownNeverResends -deadlock
+ModelRecovery model-recovery-mutation-same-model OnlyDifferentValidModel -deadlock
+ModelRecovery model-recovery-mutation-replays-tool NoToolReplay -deadlock
+ModelRecovery model-recovery-mutation-stale-pick NoStaleOrCancelledSend -deadlock
+ModelRecovery model-recovery-mutation-cross-team SameAccountAndTeam -deadlock
+ModelRecovery model-recovery-mutation-double-send OneSendPerPick -deadlock
+ModelRecovery model-recovery-mutation-new-turn SameTurnNoExtraTurn -deadlock
+ModelRecovery model-recovery-mutation-subagent-blocked SubagentPreserved -deadlock
+ModelRecovery model-recovery-witness-progress NoFullProgress -deadlock
+ModelRecovery model-recovery-mutation-drops-early-pick NoStrandedPick -deadlock
+ModelRecovery model-recovery-witness-early-claim NoEarlyClaimSent -deadlock
+ModelRecovery model-recovery-simulate simulate -deadlock -simulate num=20000 -depth 20 -seed 1
 EOF

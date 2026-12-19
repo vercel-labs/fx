@@ -15,6 +15,7 @@ import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
 const { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewaySse, startDynamicFakeGateway } = await targetHelpers();
 const { startFakeIssuer } = await targetModule("fx-login-fakes.ts");
+const { fxLoginStoreSnapshot, signInKeyedFxLogin, storedKeyedFxLogin } = await targetModule("fx-login-store.ts");
 const PYTHON = Bun.which("python3");
 
 type ModelState = {
@@ -63,7 +64,7 @@ const UNREACHED_STATES: Record<string, string> = {
 // before it kills fx. fx sees a hang-up within one poll of 100 ms or less,
 // and its commands here exit at most about 120 ms after it, also on a fully
 // loaded machine, so only fx that never ends reaches this. A runner that
-// stalls fx for a few seconds must not, as the old 3 s did (FXC-3792). It
+// stalls fx for a few seconds must not, as a 3 s bound would. It
 // keeps each test, with its other work, inside its test timeout, so a real
 // hang fails here with fx killed and its wait printed.
 const CHILD_EXIT_BOUND_S = 15;
@@ -249,7 +250,7 @@ async function loadGraphKeys(): Promise<Set<string>> {
 
 // What ended a command, for its log line. Only the helper knows when it killed
 // the command, so a signal from elsewhere, such as the command's own SIGKILL,
-// is never named as the driver's kill (FXC-3856).
+// is never named as the driver's kill.
 function endNote(status: number, killed: boolean, endedAtFile: boolean, waitedForFile: boolean): string {
   if (endedAtFile) return ", ended by the driver once its check's file existed";
   if (killed && waitedForFile) return `, killed: its check's file did not appear within ${CHILD_EXIT_BOUND_S} s`;
@@ -360,25 +361,21 @@ function writeSampleTape(path: string) {
   writeFileSync(path, Buffer.concat([magic, header, ver, frames]));
 }
 
-function writeAuthJson(home: string, teamId: string, issuer: string) {
-  const fxDir = join(home, ".fx");
-  mkdirSync(fxDir, { recursive: true, mode: 0o700 });
-  writeFileSync(
-    join(fxDir, "auth.json"),
-    JSON.stringify({
-      version: 1,
-      issuer,
-      client_id: "test-client",
-      access_token: "seeded-token",
-      refresh_token: "seeded-refresh",
-      expires_at_ms: Date.now() + 3600_000,
-      scope: "openid",
-      token_type: "Bearer",
-      team_id: teamId,
-      team_slug: "team-old",
-    }),
-    { mode: 0o600 },
-  );
+/// Saves an fx login for `teamId` in the login store, as a sign-in in a new
+/// fx does, and makes it the last key, so `fx teams` starts from it with no
+/// old record to move.
+function writeKeyedLogin(home: string, teamId: string, issuer: string) {
+  signInKeyedFxLogin(home, {
+    issuer,
+    client_id: "test-client",
+    access_token: "seeded-token",
+    refresh_token: "seeded-refresh",
+    expires_at_ms: Date.now() + 3600_000,
+    scope: "openid",
+    token_type: "Bearer",
+    team_id: teamId,
+    team_slug: "team-old",
+  });
 }
 
 describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
@@ -443,7 +440,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
         },
       });
       try {
-        writeAuthJson(home, "team_old", `http://127.0.0.1:${issuer.port}`);
+        writeKeyedLogin(home, "team_old", `http://127.0.0.1:${issuer.port}`);
         mark({ termState: "open", phase: "stdin_prompt", errKind: "none", errOnOpenTerm: false, hasCatch: true, outcome: "running", msgPrinted: "none" });
         const openTeams = await runPty({
           mode: "open",
@@ -459,10 +456,14 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
           },
         });
         expect(openTeams).toEqual({ status: 0, stderr: "" });
-        expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_two");
+        // The pick is the last key now, on the same login: no new token.
+        expect(storedKeyedFxLogin(home)).toMatchObject({ team_id: "team_two", access_token: "seeded-token" });
+        // The team it left keeps its own entry.
+        expect(storedKeyedFxLogin(home, "team_old")?.team_id).toBe("team_old");
         mark({ termState: "open", phase: "done", errKind: "none", errOnOpenTerm: false, hasCatch: true, outcome: "ok_0", msgPrinted: "none" });
 
-        writeAuthJson(home, "team_old", `http://127.0.0.1:${issuer.port}`);
+        writeKeyedLogin(home, "team_old", `http://127.0.0.1:${issuer.port}`);
+        const before = fxLoginStoreSnapshot(home);
         const closedTeams = await runPty({
           mode: "wait_needle",
           argv: ["teams"],
@@ -475,7 +476,9 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
           },
         });
         expect(closedTeams).toEqual({ status: 129, stderr: "" });
-        expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_old");
+        // The hung-up pick saved nothing: every stored login file is as it was.
+        expect(fxLoginStoreSnapshot(home)).toEqual(before);
+        expect(storedKeyedFxLogin(home)?.team_id).toBe("team_old");
         mark({ termState: "hung_up", phase: "subcmd_catch", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: true, outcome: "running", msgPrinted: "none" });
         mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: true, outcome: "quiet_129", msgPrinted: "none" });
       } finally {
@@ -522,7 +525,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     }
 
     // 3c. Open -> hung_up stdin_prompt (catch=false) via fx slack install: the
-    // browser wait ends quietly (FXC-2568). Its progress lines reach stderr, a file
+    // browser wait ends quietly. Its progress lines reach stderr, a file
     // here, before the wait, so the driver reads the needle from that file, and this
     // case pins only the exit; slack-install.test.ts pins the lines.
     {
@@ -564,7 +567,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
 
     // 3d. fx slack install with stdin, stdout and stderr on a terminal that hung up
     // before it started, in text and --json modes: its first progress write finds the
-    // terminal gone, so it exits 129 quietly (FXC-2595). The config comes from a local
+    // terminal gone, so it exits 129 quietly. The config comes from a local
     // server, as in 3c.
     for (const argv of [["slack", "install"], ["slack", "install", "--json"]]) {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-slack-closed-")));
@@ -780,7 +783,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     // waits on at most one that hangs: up to the 8 s needle bound, then the
     // 15 s exit bound, then 2 s to reap it after the kill, 25 s in all. TLC's
     // graph and the other commands take about 2 s more, and 60 s is twice that
-    // sum, so the driver prints the wait even on a slow runner (FXC-3856).
+    // sum, so the driver prints the wait even on a slow runner.
   }, 60_000);
 });
 

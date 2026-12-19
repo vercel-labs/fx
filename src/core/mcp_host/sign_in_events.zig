@@ -36,7 +36,7 @@ pub const Kind = enum {
 };
 
 /// What the host itself ended a sign-in for, or could not do.
-pub const HostReason = enum {
+const HostReason = enum {
     browser_timeout,
     signed_out,
     config_changed,

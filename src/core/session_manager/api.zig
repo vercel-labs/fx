@@ -39,6 +39,7 @@ pub const Piece = fold.Piece;
 pub const State = fold.State;
 pub const Child = fold.Child;
 pub const Diagnostic = diag.Event;
+pub const CloseTrace = diag.CloseTrace;
 const DiagnosticKind = diag.Kind;
 const Diagnostics = diag.Sink;
 pub const Page = session_mod.Page;
@@ -758,6 +759,7 @@ pub const Session = struct {
     /// (D104). The whole entry comes from one read of the session, so it can
     /// never describe a log at one moment with a time from another (D107).
     fn updateIndex(s: Session) void {
+        CloseTrace.begin("index_prepare");
         const m = s.manager;
         var arena = std.heap.ArenaAllocator.init(m.gpa);
         defer arena.deinit();
@@ -3461,6 +3463,45 @@ const api_tests = struct {
         try testing.expectError(error.Busy, contender.openResume(.{ .target = .{ .id = held.id() }, .workspace = "/w", .host = .app }));
         // Each 10 ms retry sleep lasts 30 ms, which 2000 ms is no multiple of.
         try expectWaitEndsAtBudget(2000, 30);
+    }
+
+    test "shutdown tracing separates a busy index from a successful log sync and an uncontended write" {
+        const Marks = struct {
+            waits: usize = 0,
+            writes: usize = 0,
+            syncs: usize = 0,
+
+            fn note(context: *anyopaque, name: []const u8) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                if (std.mem.eql(u8, name, "index_lock_wait")) self.waits += 1;
+                if (std.mem.eql(u8, name, "index_write")) self.writes += 1;
+                if (std.mem.eql(u8, name, "log_sync")) self.syncs += 1;
+            }
+        };
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        f.manager.env.options.lock_wait_ms = 0;
+        const s = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        _ = try s.append(&.{ .turn_started, piece });
+        var root = try f.dir();
+        defer root.close(io);
+        const other = try root.openFile(io, "index.lock", .{ .mode = .read_write });
+        defer other.close(io);
+        var marks: Marks = .{};
+        const scope = api.CloseTrace.start(.{ .context = &marks, .begin_fn = Marks.note });
+        defer scope.end();
+        {
+            try testing.expect(try other.tryLock(io, .exclusive));
+            defer other.unlock(io);
+            _ = try s.append(&.{.turn_committed});
+            try testing.expectEqual(@as(usize, 1), marks.waits);
+            try testing.expectEqual(@as(usize, 0), marks.writes);
+        }
+        marks = .{};
+        try s.close();
+        try testing.expectEqual(Marks{ .syncs = 1, .writes = 1 }, marks);
     }
 
     test "an index write behind another process's index lock gives up once its wait is spent on the monotonic clock, though each sleep lasts three times as long (D38)" {

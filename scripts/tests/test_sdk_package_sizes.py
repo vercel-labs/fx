@@ -135,8 +135,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotEqual([], problems(broken, self.dev_release))
 
     def test_a_permissions_header_with_a_glued_hash_has_no_block(self) -> None:
-        # The deep review of #6161: `permissions:#note` read its lines as the
-        # job's permissions, but YAML reads no such key there.
+        # `permissions:#note` is no permissions key, as YAML reads it, so its
+        # lines are not the job's permissions.
         job = workflow_job(self.ci, JOB)
         self.assertIn("    permissions:\n", job)
         broken = self.ci.replace(job, job.replace("    permissions:\n", "    permissions:#note\n", 1))
@@ -146,8 +146,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([], problems(spaced, self.dev_release))
 
     def test_a_permissions_block_yaml_refuses_raises(self) -> None:
-        # The deep review of #6384: this reader was a copy of the shared one,
-        # so a key twice, which YAML refuses, read as both values.
+        # The shared reader raises on a key twice, which YAML refuses, instead
+        # of reading both values.
         job = workflow_job(self.ci, JOB)
         self.assertIn("      contents: read\n", job)
         twice = self.ci.replace(job, job.replace("      contents: read\n", "      contents: read\n      contents: write\n", 1))
@@ -172,8 +172,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([], problems(self.ci, wide_gate))
 
     def test_a_deeper_copy_of_a_step_line_does_not_stand_for_a_renamed_step(self) -> None:
-        # The deep review of #5976: with the real step renamed, a deeper copy
-        # of its name line, as in a block scalar, made problems() raise.
+        # With the real step renamed, a deeper copy of its name line, as in a
+        # block scalar, does not stand in for it: problems() reports the step
+        # instead of raising.
         job = workflow_job(self.ci, JOB)
         for step in (RULES_STEP, BASE_STEP, CHECK_STEP, UPLOAD_STEP):
             with self.subTest(step):
@@ -243,7 +244,7 @@ sys.stdout.write(result.stdout)
 
 # The tests run git in repositories of their own; a GIT_DIR, GIT_INDEX_FILE or
 # other repository variable from the developer's shell or a git hook would
-# point git elsewhere (the gate of #4576).
+# point git elsewhere.
 _PLAIN_GIT = PlainGitModule()
 
 

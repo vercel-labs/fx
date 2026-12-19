@@ -48,7 +48,7 @@ pub const e8_text = "fx did not run this command: the person declined copying th
 const e9_prefix = "fx did not run this command: remote setup failed: ";
 pub const e10_text = "fx did not run this command: this repository is not set up for remote commands. Set it up from the main conversation first.";
 const e14_text = "fx did not run this command: ~/.fx/sandbox/config.json changed since fx started. Restart fx to use it.";
-pub const e15_text = "fx did not run this command: the remote copy question was not answered in 15 minutes. Do not retry in this turn.";
+const e15_text = "fx did not run this command: the remote copy question was not answered in 15 minutes. Do not retry in this turn.";
 
 pub const SetupIntent = setup.Intent;
 
@@ -83,7 +83,7 @@ fn debugLine(context: ?*anyopaque, text: []const u8) void {
     debug_trace.logf("remote setup", "{s}", .{text});
 }
 
-pub const UserCheck = struct {
+const UserCheck = struct {
     slot: *remote_slot.Slot,
 
     pub fn store(self: *UserCheck, alloc: std.mem.Allocator, hash: TokenHash, user_id: []const u8) std.mem.Allocator.Error!void {
@@ -1745,7 +1745,7 @@ test "the fx command word quotes a path a shell would split, and keeps a plain p
     try testing.expect(std.mem.find(u8, proj_msg, "`'/Users/example/My Tools/fx' config set " ++ project_setting_key ++ " <name>`") != null);
 }
 
-test "FXC-2596: config_invalid refusal encodes the diagnostic for the model and escapes control bytes for display" {
+test "config_invalid refusal encodes the diagnostic for the model and escapes control bytes for display" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1761,7 +1761,7 @@ test "FXC-2596: config_invalid refusal encodes the diagnostic for the model and 
     );
 }
 
-test "FXC-2596: project_not_found refusal encodes the project and team for the model and escapes them for display" {
+test "project_not_found refusal encodes the project and team for the model and escapes them for display" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1778,7 +1778,7 @@ test "FXC-2596: project_not_found refusal encodes the project and team for the m
     try testing.expect(std.mem.findScalar(u8, display, 0x1b) == null);
 }
 
-test "FXC-2596: no-team refusal encodes the setting and listed slugs for the model and escapes them for display" {
+test "no-team refusal encodes the setting and listed slugs for the model and escapes them for display" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1792,7 +1792,7 @@ test "FXC-2596: no-team refusal encodes the setting and listed slugs for the mod
     try testing.expect(std.mem.find(u8, display, "Available teams: a\\x07\".") != null);
 }
 
-test "FXC-2596: workspace and settings refusals encode the outside values for the model and escape them for display" {
+test "workspace and settings refusals encode the outside values for the model and escape them for display" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1818,7 +1818,7 @@ test "FXC-2596: workspace and settings refusals encode the outside values for th
     );
 }
 
-test "FXC-2596: a refusal whose outside values are plain has no display text" {
+test "a refusal whose outside values are plain has no display text" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1827,7 +1827,7 @@ test "FXC-2596: a refusal whose outside values are plain has no display text" {
     try testing.expect(texts.display == null);
 }
 
-test "FXC-2596: refusal model texts keep invalid UTF-8 and C1 controls as visible escapes, as main wrote them" {
+test "refusal model texts keep invalid UTF-8 and C1 controls as visible escapes, as main wrote them" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

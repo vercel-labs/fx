@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_lex = @import("command_lex.zig");
 const env_settings = @import("../config/env_settings.zig");
+const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const packed_words = @import("../shared/packed_words.zig");
 const safe_git = @import("safe_git.zig");
@@ -120,7 +121,7 @@ fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
     if (std.mem.eql(u8, executable, "zig")) {
         return words.len > 0 and std.mem.eql(u8, words[0].value, "build");
     }
-    if (std.mem.eql(u8, executable, "fx")) return readsCurrentSession(words) or asksSessionInfo(words) or setsSessionStatus(words);
+    if (experiment_build.included and std.mem.eql(u8, executable, "fx")) return readsCurrentSession(words) or asksSessionInfo(words) or setsSessionStatus(words);
     return false;
 }
 
@@ -520,6 +521,8 @@ test "fx session info runs in auto mode without review only in its two forms, an
         "fx session info extra",
         "fx session info --tail 3",
         "FX_MCP_CALL_TOKEN=x fx session info",
+        "FX_TOKEN=x fx session info",
+        "FX_SOCKET=/tmp/s fx session info",
         "fx session info > out.json",
         "fx session info; rm -rf x",
     }) |command| {
@@ -554,6 +557,7 @@ test "fx session status runs in auto mode without review only with one literal T
         "fx session status *",
         "fx session status '(3/7)'",
         "FX_MCP_CALL_TOKEN=x fx session status hi",
+        "FX_TOKEN=x fx session status hi",
         "fx session status hi > out.txt",
         "fx session status hi; rm -rf x",
     }) |command| {

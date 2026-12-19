@@ -98,7 +98,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     const opened = try host_stream.openPost(alloc, transport, request, endpoint, headers_buf[0..count], payload);
     defer transport.close(opened.handle);
     if (opened.status != .ok) {
-        return host_stream.refusedFailure(alloc, opened, request, try host_stream.readErrorBody(alloc, transport, opened.handle, request));
+        return host_stream.subscriptionRefusedFailure(alloc, opened, request, try host_stream.readErrorBody(alloc, transport, opened.handle, request));
     }
 
     var reader: host_stream.HostStreamReader = undefined;
@@ -265,6 +265,92 @@ test "host Codex stream wipes every block that held a refusal's body" {
     }
 }
 
+test "host Codex stream classifies plan-limit 429s as healing daily limits" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const Case = struct {
+        status: u16 = 429,
+        body: []const u8,
+        retry_after: i32 = -1,
+        kind: stream_provider.FailureKind,
+        daily_limit: bool,
+        heals: bool,
+        reset: ?u64,
+    };
+    const cases = [_]Case{
+        .{
+            .body = "{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"limit\",\"resets_in_seconds\":7200}}",
+            .retry_after = 60,
+            .kind = .quota_exhausted,
+            .daily_limit = true,
+            .heals = true,
+            .reset = 7200,
+        },
+        .{
+            .body = "{\"error\":{\"type\":\"usage_limit_reached\",\"code\":\"spend_limit_reached\",\"message\":\"limit\"}}",
+            .retry_after = 60,
+            .kind = .quota_exhausted,
+            .daily_limit = true,
+            .heals = true,
+            .reset = 60,
+        },
+        .{
+            .body = "{\"error\":{\"type\":\"usage_not_included\",\"message\":\"not included\"}}",
+            .kind = .quota_exhausted,
+            .daily_limit = true,
+            .heals = true,
+            .reset = null,
+        },
+        .{
+            .body = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}",
+            .retry_after = 30,
+            .kind = .rate_limited,
+            .daily_limit = false,
+            .heals = false,
+            .reset = 30,
+        },
+        .{
+            .body = "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"out of credit\"}}",
+            .kind = .quota_exhausted,
+            .daily_limit = false,
+            .heals = false,
+            .reset = null,
+        },
+        .{
+            .status = 403,
+            .body = "{\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":7200}}",
+            .kind = .forbidden,
+            .daily_limit = false,
+            .heals = false,
+            .reset = null,
+        },
+    };
+    for (cases) |case| {
+        var fake = FakeTransport{ .responses = &.{.{ .status = case.status, .body = case.body, .retry_after = case.retry_after }} };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport() };
+        var result = try provider(&context).stream(std.testing.allocator, fake.request(.host_managed));
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.kind, result.failed.kind);
+        try std.testing.expectEqual(case.daily_limit, result.failed.daily_limit);
+        try std.testing.expectEqual(case.heals, result.failed.heals);
+        try std.testing.expectEqual(case.reset, result.failed.retry_after_seconds);
+        try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(case.status)), result.failed.http_status);
+    }
+
+    var fake = FakeTransport{ .responses = &.{.{
+        .status = 429,
+        .body = "{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"refused \\u0053ECRET_MARK\",\"resets_in_seconds\":60}}",
+    }} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    var result = try provider(&context).stream(alloc, fake.request(.host_managed));
+    defer result.deinit(alloc);
+    try std.testing.expect(result.failed.daily_limit and result.failed.heals);
+    try scan.expectWiped();
+}
+
 test "host Codex stream refuses a Gateway credential without sending" {
     var fake = FakeTransport{ .responses = &.{.{ .status = 200, .body = reply_sse }} };
     defer fake.deinit();
@@ -304,7 +390,7 @@ test "host Codex catalog sends the pinned client version through the host" {
     try std.testing.expectEqualStrings("gpt-6.1-sol", catalog.items[0].id);
 }
 
-test "FXC-4107: host Codex catalog gives back wiped every block of an answer that quotes a secret" {
+test "host Codex catalog gives back wiped every block of an answer that quotes a secret" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // The answer outgrows the 16 KiB read, and quotes the secret in a field
     // the catalog does not keep.

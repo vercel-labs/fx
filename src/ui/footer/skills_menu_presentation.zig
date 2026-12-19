@@ -12,7 +12,7 @@ const SkillsMenuProjection = render_input.SkillsMenuProjection;
 /// The title and the blank row under it.
 const header_rows: u16 = 2;
 
-pub const PreparedSkillsMenu = struct {
+const PreparedSkillsMenu = struct {
     projection: SkillsMenuProjection,
     row_budget: u16,
     layout: menu_frame.Layout,

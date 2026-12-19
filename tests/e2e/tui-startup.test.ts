@@ -20,6 +20,8 @@ import {
   runFx,
 } from "../evals/eval-helpers";
 import {
+  expectedBuild,
+  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeShellRun,
@@ -80,7 +82,7 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText("Commands 45", 5_000);
+      const pane = await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
       expect(pane).toContain("[All]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
@@ -292,8 +294,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
 
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -352,8 +353,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "session.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -412,8 +412,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FIXTURE_REPLY_OK"));
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -647,8 +646,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "resize.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -1483,9 +1481,9 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
   test(
     "a /theme switch out of a pinned theme draws the variant for the terminal's mode, as a start in that theme does",
     async () => {
-      // From FXC-3652: a launch with the theme pinned never learns the
-      // terminal's mode, so in a light terminal `/theme geist` drew geist's
-      // dark variant. tmux answers OSC 11 only with a pane background, and
+      // A launch with the theme pinned never learns the terminal's mode, so
+      // in a light terminal `/theme geist` could draw geist's dark
+      // variant. tmux answers OSC 11 only with a pane background, and
       // then it sends its color-scheme report too, which fx followed before.
       let reply = "";
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
@@ -1549,14 +1547,14 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
           // report says light before any OSC 11 reply.
           { name: "off, dark terminal", start: "off", terminal: { colorFgBg: "15;0" }, heading: true },
           { name: "off, light pane", start: "off", terminal: { paneBackground: "#ffffff" }, heading: true },
-          // From #5298's gate: a dark terminal whose COLORFGBG still says
+          // A dark terminal whose COLORFGBG still says
           // light, as a tmux or ssh session started from a light terminal
           // keeps it. The terminal's own reply wins.
           { name: "off, dark pane, light COLORFGBG", start: "off", terminal: { colorFgBg: "0;15", paneBackground: "#000000" }, heading: true },
-          // From #5573's deep review: on a dark 256-color terminal, a switch
-          // out of fx's own dark theme drew inline code in the hint color
-          // (38;5;254) and the check mark in the warning color (38;5;214),
-          // because those builtin slots shared one escape.
+          // On a dark 256-color terminal, a switch out of fx's own dark theme
+          // must not draw inline code in the hint color (38;5;254) or the
+          // check mark in the warning color (38;5;214), as it would if those
+          // builtin slots shared one escape.
           { name: "dark, dark terminal", start: "dark", terminal: { colorFgBg: "15;0" }, heading: false, task: true },
         ]) {
           const task = "task" in scenario && scenario.task === true;

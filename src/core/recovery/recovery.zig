@@ -58,7 +58,9 @@ pub const Event = union(enum) {
     /// The person picked another model for a subagent's request that waits
     /// for them, on its card or in its view. It answers every wait, a daily
     /// limit too: the limit was the old model's, and the resend goes to the
-    /// new one (`tests/tla/subagent/ViewWaits.tla` ModelChosen).
+    /// new one (`tests/tla/subagent/ViewWaits.tla` ModelChosen). So does a
+    /// Fast that the old model's gateway errors dropped: the new model may
+    /// use it again.
     model_picked,
     /// The sign-in fx opened for this request closed without a new login,
     /// for example because its code expired. The saved login may still
@@ -246,6 +248,10 @@ pub const State = struct {
     cause: ?Failure.Kind = null,
     /// Its `Failure.cause_text`, empty when it had none. Never saved.
     cause_text: Text = .{},
+    /// fx's own words for why the current sign-in wait started, such as an
+    /// older fx that changed the shared login, which its status names in
+    /// place of "Sign-in expired" through the wait's own resends. Never saved.
+    sign_in_text: Text = .{},
     /// Consecutive failures of `streak_kind`; offline never counts. A
     /// content filter's blocks count here too.
     streak: u8 = 0,
@@ -320,7 +326,7 @@ const jitter_floor_percent: u32 = 80;
 /// Consecutive same-kind failures before trying another way. Public so a
 /// host that asks a copy of `State` how it would send next can look this far
 /// ahead.
-pub const escalate_after: u8 = 3;
+const escalate_after: u8 = 3;
 /// Abrupt deaths of one turn, at any point in it, after which fx stops the
 /// turn. A close or a yield is not one (`tests/tla/recovery/Recovery.tla`
 /// CrashLoopStops).
@@ -382,7 +388,7 @@ const short_columns = 46;
 pub const max_cause_text_bytes = 160;
 /// Default retry budget for `fx ask`: 5 minutes from the request's first
 /// failure (`tests/tla/recovery/Recovery.tla` BudgetEnds).
-pub const default_retry_budget_ms: u64 = 5 * 60 * 1_000;
+const default_retry_budget_ms: u64 = 5 * 60 * 1_000;
 /// Shortest budget `FX_TEST_RECOVERY_RETRY_BUDGET_MS` may set.
 pub const min_test_retry_budget_ms: u64 = 100;
 
@@ -506,7 +512,7 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
         else if (polled)
             waitForSignInAgain(state, now_ms)
         else
-            askSignIn(state, now_ms),
+            askSignIn(state, failure.cause_text, now_ms),
         .quota => askUser(state, .quota, now_ms),
         .daily_limit => askDailyLimit(state, failure.retry_after_ms, failure.heals, now_ms),
         .content_filter => resendAfterContentFilter(state, now_ms),
@@ -525,7 +531,10 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
 /// PickAnswersPoll).
 fn answerPolledPick(state: *State, failure: Failure, now_ms: u64) Plan {
     return switch (failure.kind) {
-        .offline, .dropped, .unreadable, .server, .rate_limited, .refused => waitAfter(state, failure, now_ms),
+        .offline, .dropped, .unreadable, .server, .rate_limited, .refused => wait: {
+            fastAgainForPick(state);
+            break :wait waitAfter(state, failure, now_ms);
+        },
         .rejected => if (failure.updates_refused and !state.no_effort_updates)
             resendWithoutEffortUpdates(state, now_ms)
         else
@@ -657,10 +666,24 @@ fn answerWait(state: *State, answer: PendingAnswer, now_ms: u64) Plan {
     // blocks after it get `content_filter_resends` resends again
     // (`tests/tla/recovery/Recovery.tla` AnswerGivesResends).
     if (state.streak_kind == .content_filter) state.streak = 0;
+    if (answer == .model_picked) {
+        fastAgainForPick(state);
+        // The old model's gateway errors are not the picked one's, so it
+        // gets its own run of them before Fast drops again.
+        state.streak = 0;
+    }
     const label: RetryLabel = if (answer == .user_continue and state.need == .sign_in) .after_sign_in else .after_user;
     state.need = null;
     state.retry_label = label;
     return sendNow(state, now_ms, .{});
+}
+
+/// A picked model gets the request's next send. Fast was dropped after the
+/// old model's gateway errors, so it is an option again, and the save with
+/// that send keeps it so for a relaunch. The person's own speed choice still
+/// decides whether the send uses Fast.
+fn fastAgainForPick(state: *State) void {
+    state.flags.no_fast = false;
 }
 
 fn onUserCancel(state: *State) Plan {
@@ -818,7 +841,7 @@ fn askDailyLimit(state: *State, reset_after_ms: ?u32, heals: bool, now_ms: u64) 
 }
 
 fn askUser(state: *State, need: Status.Need, now_ms: u64) Plan {
-    if (need == .sign_in) return askSignIn(state, now_ms);
+    if (need == .sign_in) return askSignIn(state, null, now_ms);
     noteCause(state, needCause(need), null);
     state.phase = .need_user;
     state.need = need;
@@ -844,10 +867,16 @@ fn askNotSent(state: *State, cause_text: ?[]const u8, now_ms: u64) Plan {
     };
 }
 
-/// Starts a wait for a sign-in: the status counts from now, and `poll`
-/// resends once `sign_in_poll_ms` passes.
-fn askSignIn(state: *State, now_ms: u64) Plan {
+/// Starts a wait for a sign-in: the status counts from now, names fx's own
+/// words for why when it has them (`State.sign_in_text`), and `poll` resends
+/// once `sign_in_poll_ms` passes.
+fn askSignIn(state: *State, cause_text: ?[]const u8, now_ms: u64) Plan {
     state.asked_ms = now_ms;
+    state.sign_in_text = .{};
+    if (cause_text) |text| if (text.len <= max_cause_text_bytes) {
+        @memcpy(state.sign_in_text.bytes[0..text.len], text);
+        state.sign_in_text.len = @intCast(text.len);
+    };
     return waitForSignInAgain(state, now_ms);
 }
 
@@ -1094,10 +1123,12 @@ fn retryingStatus(state: *const State) Status {
 /// The wait for a sign-in, with how long it has lasted and when it resends.
 fn signInStatus(state: *const State, now_ms: u64) Status {
     const waited = Clock.of(@min((now_ms -| state.asked_ms) / 1000, max_sign_in_wait_seconds));
+    const reason = if (state.sign_in_text.len > 0) state.sign_in_text.slice() else "Sign-in expired";
     const text = if (state.polling)
-        textOf("Sign-in expired · waiting {s} · trying again", .{waited.slice()})
+        textOf("{s} · waiting {s} · trying again", .{ reason, waited.slice() })
     else
-        textOf("Sign-in expired · waiting {s} · next try in {s}", .{
+        textOf("{s} · waiting {s} · next try in {s}", .{
+            reason,
             waited.slice(),
             Clock.of(@max(1, (state.wait_until_ms -| now_ms +| 999) / 1000)).slice(),
         });
@@ -1105,7 +1136,7 @@ fn signInStatus(state: *const State, now_ms: u64) Status {
         .kind = .need_user,
         .need = .sign_in,
         .text = text,
-        .short = textOf("Sign-in expired · waiting {s}", .{waited.slice()}),
+        .short = textOf("{s} · waiting {s}", .{ reason, waited.slice() }),
     };
 }
 
@@ -1969,6 +2000,44 @@ test "a model pick during a sign-in wait's resend answers each failure that woul
         try testing.expectEqualStrings("Retrying (try 3)", resent.status.?.text.slice());
         try testing.expect(!waitsForUser(&state));
     }
+}
+
+test "a model picked after three gateway errors dropped Fast for the old model sends Fast again" {
+    for ([_]Event{ .model_picked, .user_continue }) |answer| {
+        var state: State = .{};
+        _ = startNew(&state, 0, true);
+        var now_ms: u64 = 0;
+        for (0..3) |_| {
+            _ = fail(&state, .server, now_ms);
+            now_ms = tickUntilSend(&state, now_ms).at_ms;
+        }
+        try testing.expect(state.flags.no_fast);
+        // The old model is gone, so the request waits for the person.
+        _ = fail(&state, .rejected, now_ms + 1_000);
+        const sent = step(&state, answer, now_ms + 2_000);
+        // A pick sends the request to another model, so Fast was not its
+        // problem, and the save with the send keeps that for a relaunch. A
+        // plain continue sends the same model again, still without Fast.
+        const picked = answer == .model_picked;
+        try testing.expectEqual(!picked, sent.send.?.no_fast);
+        try testing.expectEqual(!picked, decode(sent.save.?).?.flags.no_fast);
+        if (picked) {
+            // The picked model gets its own run of gateway errors: its first
+            // one keeps Fast.
+            _ = fail(&state, .server, now_ms + 3_000);
+            try testing.expect(!tickUntilSend(&state, now_ms + 3_000).plan.send.?.no_fast);
+        }
+    }
+    // A pick during a sign-in wait's own resend answers the resend's failure
+    // with a send that may use Fast as well.
+    var polled: State = .{};
+    _ = startNew(&polled, 0, true);
+    polled.flags.no_fast = true;
+    _ = fail(&polled, .sign_in, 1_000);
+    _ = step(&polled, .tick, 181_000);
+    _ = step(&polled, .model_picked, 181_500);
+    const resent = fail(&polled, .rejected, 182_000);
+    try testing.expect(!resent.send.?.no_fast);
 }
 
 test "a model picked for a sign-in wait sends at once and says nothing of a sign-in, while a continue says signed in" {
@@ -3145,4 +3214,21 @@ test "without a retry budget, transient failures never end on time" {
         try testing.expect(resend.plan.send != null);
         now_ms = resend.at_ms;
     }
+}
+
+test "a sign-in wait names fx's own words for why, through its resends, in place of sign-in expired" {
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{} }, 0);
+    const plan = step(&state, .{ .failed = .{ .kind = .sign_in, .cause_text = "An older fx changed the login" } }, 1_000);
+    try std.testing.expect(std.mem.startsWith(u8, plan.status.?.text.slice(), "An older fx changed the login · waiting 0s · next try in "));
+    try std.testing.expectEqualStrings("An older fx changed the login · waiting 0s", plan.status.?.short.slice());
+    // The wait's own resend that fails on the way keeps its words.
+    _ = step(&state, .{ .tick = {} }, 1_000 + sign_in_poll_ms);
+    const again = step(&state, .{ .failed = .{ .kind = .offline } }, 2_000 + sign_in_poll_ms);
+    if (again.status) |status| try std.testing.expect(std.mem.startsWith(u8, status.text.slice(), "An older fx changed the login · waiting"));
+    // A plain sign-in wait still says sign-in expired.
+    var plain: State = .{};
+    _ = step(&plain, .{ .start = .{} }, 0);
+    const plain_plan = step(&plain, .{ .failed = .{ .kind = .sign_in } }, 1_000);
+    try std.testing.expect(std.mem.startsWith(u8, plain_plan.status.?.text.slice(), "Sign-in expired · waiting"));
 }

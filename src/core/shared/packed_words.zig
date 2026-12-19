@@ -7,7 +7,7 @@
 
 const std = @import("std");
 
-pub fn packedLen(comptime words: anytype) usize {
+fn packedLen(comptime words: anytype) usize {
     @setEvalBranchQuota(100_000);
     comptime var total: usize = 0;
     inline for (words) |word| {
@@ -30,7 +30,7 @@ pub fn pack(comptime words: anytype) [packedLen(words)]u8 {
     return buf;
 }
 
-pub fn packedPairsLen(comptime pairs: anytype) usize {
+fn packedPairsLen(comptime pairs: anytype) usize {
     @setEvalBranchQuota(100_000);
     comptime var total: usize = 0;
     inline for (pairs) |pair| {
@@ -98,7 +98,7 @@ pub const Pair = struct {
     second: []const u8,
 };
 
-pub const PairIter = struct {
+const PairIter = struct {
     bytes: []const u8,
     offset: usize = 0,
 

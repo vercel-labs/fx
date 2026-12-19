@@ -3011,7 +3011,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   test(
     "an Enter that comes with the Enter closing the agent list over an approval waits for the frame that shows it",
     async () => {
-      // From #6337's deep review (FXC-4655): the agent list covers main's
+      // The agent list covers main's
       // approval, so the frame before it opened no longer shows it. The first
       // Enter keeps main and closes the list; the second, in the same read,
       // comes before any frame shows the approval again and grants nothing.
@@ -6181,7 +6181,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         }, async (session) => {
           await session.sendText("SWITCH_USER start the reviewer and the builder");
           // The name has arrived and the rest of the call has not.
-          await session.waitForText("Starting reviewer", 15_000);
+          const pending = await session.waitForText("Preparing a request for reviewer", 15_000);
+          expect(pending).not.toContain("Starting reviewer");
+          expect(pending).not.toContain("Started reviewer");
           nameSent.release();
           await session.waitForText("Started reviewer", 15_000);
           // Both are working when main checks on them and then waits.
@@ -6755,8 +6757,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
 
   // A paste that stalled over /fork's question can end with an Esc byte in
   // its end marker's delivery. The paste's hold covers that Esc after the
-  // escape timeout too, so it closes the question and forks nothing
-  // (vercel-labs/fx/181).
+  // escape timeout too, so it closes the question and forks nothing.
   test(
     "an Esc right after the late end marker of a paste that stalled over a /fork subagent question closes the question and forks nothing",
     async () => {
@@ -10361,7 +10362,7 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
-    "FXC-2429: Down then Enter on a subagent's card over a hidden /statusline runs its choice 2, not 1, and leaves the setting",
+    "Down then Enter on a subagent's card over a hidden /statusline runs its choice 2, not 1, and leaves the setting",
     async () => {
       const childWaits = held();
       let childCalls = 0;
@@ -10373,16 +10374,16 @@ describe("a subagent's wait shows in the view the person is on", () => {
               await childWaits.promise;
               return refused();
             }
-            return text("child_2429_retried", "FXC2429_CHILD_RETRIED");
+            return text("child_2429_retried", "TST2429_CHILD_RETRIED");
           }
           if (!body.includes('"main_2429"')) {
-            return toolCall("main_2429", "subagent", { request: { action: "message", agent: "choicekeeper", message: "FXC2429_CHILD" } });
+            return toolCall("main_2429", "subagent", { request: { action: "message", agent: "choicekeeper", message: "TST2429_CHILD" } });
           }
-          return text("main_2429_done", "FXC2429_MAIN_DONE");
+          return text("main_2429_done", "TST2429_MAIN_DONE");
         },
         async (session, context) => {
-          await session.sendText("SWITCH_USER FXC2429_TASK");
-          await session.waitForText("FXC2429_MAIN_DONE", 30_000);
+          await session.sendText("SWITCH_USER TST2429_TASK");
+          await session.waitForText("TST2429_MAIN_DONE", 30_000);
           await session.sendText("/statusline");
           const before = await session.waitForPane(
             (pane) => pane.includes("Context") && pane.includes("Workspace") && pane.includes("←→ change"),
@@ -10893,7 +10894,7 @@ test(
         // Either the prompt shows in the subagent's composer (the leak), or
         // fx keeps it with main.
         const pane = await session.waitForPane(
-          (current) => composerContains(current, "HIDDEN_FAIL_PROMPT") || traceText().includes("restore_failed_prompt_kept_with_hidden_agent"),
+          (current) => composerContains(current, "HIDDEN_FAIL_PROMPT") || traceText().includes("given_back_prompt_kept_with_hidden_agent"),
           30_000,
         );
         expect(failAttempts).toBe(2);
@@ -10951,7 +10952,7 @@ test(
         await session.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), 10_000);
         await showAgent(session, "viewer");
         mainHeld.release();
-        await until("main's prompt kept with main", () => traceText().includes("restore_failed_prompt_kept_with_hidden_agent"), 30_000);
+        await until("main's prompt kept with main", () => traceText().includes("given_back_prompt_kept_with_hidden_agent"), 30_000);
         expect(failAttempts).toBe(2);
         await showAgent(session, "main");
         await session.waitForPane((pane) => liveComposerLine(pane).includes("SWITCH_USER HIDDEN_UNDO_PROMPT"), 10_000);

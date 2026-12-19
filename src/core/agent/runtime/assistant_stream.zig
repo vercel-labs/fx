@@ -77,26 +77,35 @@ pub const StreamedToolStarts = struct {
 
     starts: [capacity]Start = undefined,
     kept: usize = 0,
+    next_ordinal: u32 = 0,
 
     fn hash(id: []const u8) u64 {
         return std.hash.Wyhash.hash(0, id);
     }
 
     pub fn record(self: *StreamedToolStarts, id: []const u8, name: []const u8) void {
+        _ = self.recordOrdinal(id, name);
+    }
+
+    pub fn recordOrdinal(self: *StreamedToolStarts, id: []const u8, name: []const u8) u32 {
         const id_hash = hash(id);
-        for (self.starts[0..self.kept]) |start| {
-            if (start.id_hash == id_hash) return;
+        for (self.starts[0..self.kept], 0..) |start, idx| {
+            if (start.id_hash == id_hash) return @intCast(idx);
         }
-        if (self.kept == capacity) return;
+        const ordinal = self.next_ordinal;
+        self.next_ordinal +|= 1;
+        if (self.kept == capacity) return ordinal;
         const kept_name = text_utils.utf8PrefixByBytes(name, max_name_bytes);
         var start: Start = .{ .id_hash = id_hash, .name_len = @intCast(kept_name.len), .name = undefined };
         @memcpy(start.name[0..kept_name.len], kept_name);
         self.starts[self.kept] = start;
         self.kept += 1;
+        return ordinal;
     }
 
     pub fn clear(self: *StreamedToolStarts) void {
         self.kept = 0;
+        self.next_ordinal = 0;
     }
 
     pub const Unfinished = struct {
@@ -569,36 +578,51 @@ pub fn beforeToolRow(stream_ctx: *StreamChunkContext, first_tool_in_step: bool) 
 pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     const first_tool_in_step = !stream_ctx.saw_tool_start;
-    recordStreamToolStart(ctx, tool_id, tool_name);
-    const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(stream_ctx.hooks.tool_registry, tool_name) orelse {
+    const ordinal = recordStreamToolStartOrdinal(ctx, tool_id, tool_name);
+    const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(
+        stream_ctx.hooks.tool_registry,
+        tool_name,
+        stream_ctx.hooks.pending_tool_headers,
+    ) orelse {
         if (stream_ctx.raw_text.items.len > 0) stream_ctx.answer_after_tool_pending = true;
         publishTurnPhase(stream_ctx, .running);
         return;
     };
     beforeToolRow(stream_ctx, first_tool_in_step);
-    switch (preflight) {
-        // Published last: the flush above can push the response's trailing
-        // newline, and any text landing after the notice reopens the response
-        // row.
-        .ineligible => {},
-        .eligible => |metadata| stream_ctx.provisional_statuses.publish(
+    // Published last: the flush above can push the response's trailing
+    // newline, and any text landing after the notice reopens the response
+    // row. Each call carries its reserved step ordinal so known calls after an
+    // unknown tool still show immediately while preserving final model order.
+    if (preflight.emit_provisional) {
+        const step_order: ?types.ToolStepOrder = if (stream_ctx.step_id != 0)
+            .{ .step_id = stream_ctx.step_id, .ordinal = ordinal }
+        else
+            null;
+        stream_ctx.provisional_statuses.publishWithOrder(
             stream_ctx.hooks,
             stream_ctx.alloc,
             stream_ctx.turn_id,
             tool_id,
             tool_name,
-            metadata.activity_kind,
-            metadata.action_label,
+            preflight.activity_kind,
+            preflight.action_label,
             label_value,
             arguments_json,
-        ) catch {},
+            step_order,
+        ) catch |err| {
+            debug_trace.logf("agent", "dropped provisional tool status publish: {s}", .{@errorName(err)});
+        };
     }
 }
 
 pub fn recordStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8) void {
+    _ = recordStreamToolStartOrdinal(ctx, tool_id, tool_name);
+}
+
+fn recordStreamToolStartOrdinal(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8) u32 {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.saw_tool_start = true;
-    stream_ctx.tool_starts.record(tool_id, tool_name);
+    const ordinal = stream_ctx.tool_starts.recordOrdinal(tool_id, tool_name);
     if (runtime_tool_presentation.streamStartMayHaveExecutedAtProvider(
         stream_ctx.hooks.tool_registry,
         tool_name,
@@ -608,6 +632,7 @@ pub fn recordStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []
             stream_ctx.saw_unrepeatable_provider_tool_start = true;
         }
     }
+    return ordinal;
 }
 
 /// How many line breaks a run of `\r` and `\n` bytes holds, with `\r\n` as one.
@@ -1104,40 +1129,218 @@ pub fn finishLengthLimitedToolCallCompletion(
     return rendered;
 }
 
+/// Returns the reply as plain text: Markdown emphasis and code span marks are
+/// removed, but only where they pair up. Text inside a code span and stars or
+/// backticks that pair with nothing stay, so `17 2 * * 1-5` or `a * b` keeps
+/// its stars. The caller owns the result.
 pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) Allocator.Error![]u8 {
-    const base = sanitizeAssistantText(raw_text);
+    var base = sanitizeAssistantText(raw_text);
+    while (base.len > 0 and isTrimmedAssistantPrefixByte(base[0])) base = base[1..];
 
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-
-    var saw_visible_text = false;
-    var pending_stars: u8 = 0;
-
-    for (base) |byte| {
-        if (!saw_visible_text and isTrimmedAssistantPrefixByte(byte)) {
-            continue;
+    // One bit per byte marks what pairs remove. A reply with no marks, or one
+    // too long for 32-bit positions, is copied as it is.
+    var removed: std.bit_set.Dynamic = .{};
+    defer removed.deinit(alloc);
+    if (base.len <= std.math.maxInt(u32) and std.mem.findAny(u8, base, "*`") != null) {
+        removed = try .initEmpty(alloc, base.len);
+        var openers: EmphasisOpeners = .{};
+        defer openers.runs.deinit(alloc);
+        // Marks pair within a paragraph, so bold can span a single line break.
+        var paragraph_start: usize = 0;
+        var line_start: usize = 0;
+        var lines = std.mem.splitScalar(u8, base, '\n');
+        while (lines.next()) |line| : (line_start += line.len + 1) {
+            if (std.mem.trim(u8, line, " \t\r").len != 0) continue;
+            try markMarkdownPairs(alloc, base, paragraph_start, line_start, &removed, &openers);
+            paragraph_start = @min(base.len, line_start + line.len + 1);
         }
-        saw_visible_text = true;
-
-        if (byte == '*') {
-            if (pending_stars < std.math.maxInt(u8)) {
-                pending_stars += 1;
-            }
-            continue;
-        }
-        pending_stars = 0;
-
-        if (byte == '`') continue;
-        out.writer.writeByte(byte) catch |err| switch (err) {
-            error.WriteFailed => return error.OutOfMemory,
-        };
+        try markMarkdownPairs(alloc, base, paragraph_start, base.len, &removed, &openers);
     }
+
+    var out: std.Io.Writer.Allocating = try .initCapacity(alloc, base.len);
+    errdefer out.deinit();
+    var kept_from: usize = 0;
+    if (removed.bit_length > 0) {
+        var bits = removed.iterator(.{});
+        while (bits.next()) |at| {
+            if (at > kept_from) try writeAllOrOom(&out.writer, base[kept_from..at]);
+            kept_from = at + 1;
+        }
+    }
+    try writeAllOrOom(&out.writer, base[kept_from..]);
 
     // Trim inside the writer, so the one owned slice is the result: no slice
     // borrows the writer's buffer across toOwnedSlice, and no second
     // allocation can fail after the writer gave its buffer away.
     out.shrinkRetainingCapacity(std.mem.trimEnd(u8, out.written(), " \t\r\n").len);
     return out.toOwnedSlice();
+}
+
+fn writeAllOrOom(writer: *std.Io.Writer, bytes: []const u8) Allocator.Error!void {
+    writer.writeAll(bytes) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+}
+
+/// The longest backtick run that can open a code span; longer runs stay text.
+const max_code_span_backticks = 255;
+
+/// Marks in `removed` the backtick runs that open and close a code span in
+/// `text[from..to]`, one paragraph, and the star runs that open and close
+/// emphasis outside them. `openers` is scratch space, reset on return.
+fn markMarkdownPairs(
+    alloc: Allocator,
+    text: []const u8,
+    from: usize,
+    to: usize,
+    removed: *std.bit_set.Dynamic,
+    openers: *EmphasisOpeners,
+) Allocator.Error!void {
+    defer openers.reset();
+    var runs: BacktickRuns = .{};
+    var segment_start = from;
+    var i = from;
+    while (std.mem.findScalarPos(u8, text[0..to], i, '`')) |at| {
+        const run = runLength(text[0..to], at, '`');
+        const close = if (run > max_code_span_backticks) null else runs.closer(text[0..to], at, run);
+        if (close) |close_at| {
+            try markEmphasisPairs(alloc, text, segment_start, at, removed, openers);
+            removed.setRangeValue(.{ .start = at, .end = at + run }, true);
+            removed.setRangeValue(.{ .start = close_at, .end = close_at + run }, true);
+            i = close_at + run;
+            segment_start = i;
+        } else i = at + run;
+    }
+    try markEmphasisPairs(alloc, text, segment_start, to, removed, openers);
+}
+
+fn runLength(text: []const u8, at: usize, byte: u8) usize {
+    var end = at;
+    while (end < text.len and text[end] == byte) end += 1;
+    return end - at;
+}
+
+/// Finds closing backtick runs as cmark does: every scan records the furthest
+/// start of each run length it passes, and once a scan reaches the end, a run
+/// with no later run of its length is known to be unclosed without scanning
+/// again. So the whole paragraph is scanned about once.
+const BacktickRuns = struct {
+    /// One past the furthest start of a run of each length seen; 0 for none.
+    last_start: [max_code_span_backticks + 1]usize = @splat(0),
+    scanned_to_end: bool = false,
+
+    fn closer(self: *BacktickRuns, text: []const u8, open_at: usize, len: usize) ?usize {
+        if (self.scanned_to_end and self.last_start[len] <= open_at + 1) return null;
+        var i = open_at + len;
+        while (std.mem.findScalarPos(u8, text, i, '`')) |at| {
+            const run = runLength(text, at, '`');
+            if (run <= max_code_span_backticks) self.last_start[run] = @max(self.last_start[run], at + 1);
+            if (run == len) return at;
+            i = at + run;
+        }
+        self.scanned_to_end = true;
+        return null;
+    }
+};
+
+/// A star run that may still open or close. Positions fit in 32 bits because
+/// longer replies skip pairing.
+const EmphasisRun = struct {
+    at: u32,
+    /// Stars not yet used by a pair.
+    len: u32,
+    /// The run's length before any pairing, modulo 3, for the rule of 3.
+    original_mod3: u8,
+    /// The run can also close.
+    both: bool,
+};
+
+/// Open star runs of one paragraph, plus cmark's openers_bottom: for each kind
+/// of closer, the stack depth below which a search already found no partner,
+/// so no search walks the same openers twice.
+const EmphasisOpeners = struct {
+    runs: std.ArrayList(EmphasisRun) = .empty,
+    bottom: [3][2]usize = @splat(@splat(0)),
+
+    fn reset(self: *EmphasisOpeners) void {
+        self.runs.clearRetainingCapacity();
+        self.bottom = @splat(@splat(0));
+    }
+
+    fn truncate(self: *EmphasisOpeners, len: usize) void {
+        self.runs.shrinkRetainingCapacity(len);
+        for (&self.bottom) |*row| {
+            for (row) |*depth| depth.* = @min(depth.*, len);
+        }
+    }
+
+    /// The nearest opener that `closer` may pair with. CommonMark's rule of 3:
+    /// when either run can both open and close, their original lengths may not
+    /// add up to a multiple of 3 unless both are multiples of 3.
+    fn match(self: *EmphasisOpeners, closer: EmphasisRun) ?usize {
+        const floor = &self.bottom[closer.original_mod3][@intFromBool(closer.both)];
+        var index = self.runs.items.len;
+        while (index > floor.*) {
+            index -= 1;
+            const opener = self.runs.items[index];
+            const forbidden = (opener.both or closer.both) and
+                (opener.original_mod3 + closer.original_mod3) % 3 == 0 and
+                !(opener.original_mod3 == 0 and closer.original_mod3 == 0);
+            if (!forbidden) return index;
+        }
+        floor.* = self.runs.items.len;
+        return null;
+    }
+};
+
+/// Pairs star runs in `text[from..to]` by CommonMark's flanking rules: a run
+/// opens when text follows it and closes when text comes before it. A closer
+/// uses as many stars as the nearest opener has, so `**a***b*` pairs fully,
+/// and skips an opener that the rule of 3 forbids. A run with spaces on both
+/// sides, or one with no partner, is literal text. `openers` carries open runs
+/// across code spans, so `**`x`**` pairs.
+fn markEmphasisPairs(
+    alloc: Allocator,
+    text: []const u8,
+    from: usize,
+    to: usize,
+    removed: *std.bit_set.Dynamic,
+    openers: *EmphasisOpeners,
+) Allocator.Error!void {
+    var i = from;
+    while (std.mem.findScalarPos(u8, text[0..to], i, '*')) |at| {
+        const len = runLength(text[0..to], at, '*');
+        const before: u8 = if (at == 0) ' ' else text[at - 1];
+        const after: u8 = if (at + len >= text.len) ' ' else text[at + len];
+        const opens = !isMarkdownSpace(after) and (!isMarkdownPunct(after) or isMarkdownSpace(before) or isMarkdownPunct(before));
+        const closes = !isMarkdownSpace(before) and (!isMarkdownPunct(before) or isMarkdownSpace(after) or isMarkdownPunct(after));
+        var rest: EmphasisRun = .{ .at = @intCast(at), .len = @intCast(len), .original_mod3 = @intCast(len % 3), .both = opens and closes };
+        if (closes) {
+            while (rest.len > 0) {
+                const index = openers.match(rest) orelse break;
+                // Openers between the pair can no longer close anything.
+                openers.truncate(index + 1);
+                const top = &openers.runs.items[index];
+                const used = @min(top.len, rest.len);
+                removed.setRangeValue(.{ .start = top.at + top.len - used, .end = top.at + top.len }, true);
+                removed.setRangeValue(.{ .start = rest.at, .end = rest.at + used }, true);
+                top.len -= used;
+                if (top.len == 0) openers.truncate(index);
+                rest.at += used;
+                rest.len -= used;
+            }
+        }
+        if (rest.len > 0 and opens) try openers.runs.append(alloc, rest);
+        i = at + len;
+    }
+}
+
+fn isMarkdownSpace(byte: u8) bool {
+    return byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n';
+}
+
+fn isMarkdownPunct(byte: u8) bool {
+    return byte > ' ' and byte < 0x7f and !std.ascii.isAlphanumeric(byte);
 }
 
 pub fn textForCompletedPresentation(raw_text: []const u8, normalized_text: []const u8) []const u8 {
@@ -1346,6 +1549,7 @@ const StreamCapture = struct {
             .push_event = captureEvent,
             .push_text = captureText,
             .push_tool_lifecycle = captureToolLifecycle,
+            .pending_tool_headers = true,
             .push_diff_block = noopPushDiff,
             .push_system_notice = noopSystemNotice,
             .push_command_output_complete = noopCommandOutputComplete,
@@ -1636,7 +1840,7 @@ fn assert_frozen_ansi_span_fixture() !void {
     try std.testing.expect(std.mem.find(u8, capture.text_spans.items[3], "\x1b]8;") == null);
 }
 
-test "streamed tool starts emit lifecycle only for identified read-only tools" {
+test "streamed tool starts emit pending lifecycle for identified tools and ignore unknown or missing ids" {
     const alloc = std.testing.allocator;
     var capture = StreamCapture{};
     defer capture.deinit(alloc);
@@ -1648,29 +1852,36 @@ test "streamed tool starts emit lifecycle only for identified read-only tools" {
     };
     defer stream_ctx.deinit();
 
-    onStreamToolStart(&stream_ctx, "write_1", "write_file", "file1.txt", null);
-    onStreamToolStart(&stream_ctx, "edit_1", "edit_file", "file2.txt", null);
-    onStreamToolStart(&stream_ctx, "ask_1", "request_user_input", null, null);
     onStreamToolStart(&stream_ctx, "", "read_file", "src/main.zig", null);
 
     try std.testing.expect(stream_ctx.first_model_output_at_ms != null);
     try std.testing.expectEqual(@as(usize, 0), capture.lifecycle_events.items.len);
 
+    onStreamToolStart(&stream_ctx, "write_1", "write_file", "file1.txt", null);
+    onStreamToolStart(&stream_ctx, "edit_1", "edit_file", "file2.txt", null);
     onStreamToolStart(&stream_ctx, "read_1", "read_file", "src/main.zig", null);
 
-    try std.testing.expectEqual(@as(usize, 2), capture.lifecycle_events.items.len);
-    try std.testing.expectEqualStrings(
-        "read_1",
-        capture.lifecycle_events.items[0].provisional.id.call_id,
-    );
-    try std.testing.expectEqualStrings(
-        "read_file",
-        capture.lifecycle_events.items[0].provisional.tool_name.?,
-    );
-    try std.testing.expectEqualStrings(
-        "read_1",
-        capture.lifecycle_events.items[1].progress.id.call_id,
-    );
+    try std.testing.expectEqual(@as(usize, 6), capture.lifecycle_events.items.len);
+    try std.testing.expectEqualStrings("write_1", capture.lifecycle_events.items[0].provisional.id.call_id);
+    try std.testing.expectEqualStrings("write_file", capture.lifecycle_events.items[0].provisional.tool_name.?);
+    try std.testing.expectEqualStrings("edit_1", capture.lifecycle_events.items[2].provisional.id.call_id);
+    try std.testing.expectEqualStrings("edit_file", capture.lifecycle_events.items[2].provisional.tool_name.?);
+    try std.testing.expectEqualStrings("read_1", capture.lifecycle_events.items[4].provisional.id.call_id);
+    try std.testing.expectEqualStrings("read_file", capture.lifecycle_events.items[4].provisional.tool_name.?);
+    try std.testing.expectEqualStrings("read_1", capture.lifecycle_events.items[5].progress.id.call_id);
+
+    // An unknown tool emits no provisional row, while a later known tool in
+    // the same step still emits immediately with its reserved step ordinal.
+    stream_ctx.step_id = 3;
+    onStreamToolStart(&stream_ctx, "ask_1", "request_user_input", null, null);
+    try std.testing.expectEqual(@as(usize, 6), capture.lifecycle_events.items.len);
+    onStreamToolStart(&stream_ctx, "shell_after_unknown", "shell", null, "{\"action\":\"run\",\"command\":\"printf ok\"}");
+    try std.testing.expectEqual(@as(usize, 8), capture.lifecycle_events.items.len);
+    try std.testing.expectEqualStrings("shell_after_unknown", capture.lifecycle_events.items[6].provisional.id.call_id);
+    const order = capture.lifecycle_events.items[6].provisional.step_order orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(u64, 3), order.step_id);
+    // ask_1 reserved ordinal 4, so shell_after_unknown gets ordinal 5 (strictly after ask_1).
+    try std.testing.expect(order.ordinal > 4);
 }
 
 test "streamed unknown tool start preserves the buffered stream boundary" {
@@ -2079,10 +2290,10 @@ test "streamed tool start flushes presentation before separator and lifecycle" {
         emits_lifecycle: bool,
     }{
         .{ .id = "read_1", .name = "read_file", .emits_lifecycle = true },
-        .{ .id = "command_1", .name = "run_command", .emits_lifecycle = false },
-        .{ .id = "write_1", .name = "write_file", .emits_lifecycle = false },
-        .{ .id = "edit_1", .name = "edit_file", .emits_lifecycle = false },
-        .{ .id = "ask_1", .name = "ask_user_question", .emits_lifecycle = false },
+        .{ .id = "command_1", .name = "run_command", .emits_lifecycle = true },
+        .{ .id = "write_1", .name = "write_file", .emits_lifecycle = true },
+        .{ .id = "edit_1", .name = "edit_file", .emits_lifecycle = true },
+        .{ .id = "ask_1", .name = "ask_user_question", .emits_lifecycle = true },
     };
 
     for (cases) |case| {
@@ -2762,7 +2973,95 @@ test "normalizeAssistantTextForDisplay removes leading blanks markdown emphasis 
     try std.testing.expectEqualStrings("Hello world", normalized);
 }
 
-test "FXC-2434: normalizeAssistantTextForDisplay returns OutOfMemory on allocation failure" {
+test "normalizeAssistantTextForDisplay keeps stars and backticks that are not Markdown pairs" {
+    const alloc = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "The nightly import runs at 17 2 * * 1-5.", "The nightly import runs at 17 2 * * 1-5." },
+        .{ "Use `17 2 * * 1-5` for weekdays.", "Use 17 2 * * 1-5 for weekdays." },
+        .{ "a * b * c", "a * b * c" },
+        .{ "Match *.ts and *.js files.", "Match *.ts and *.js files." },
+        .{ "Run `ls *.md` then **stop**.", "Run ls *.md then stop." },
+        .{ "One ` stays", "One ` stays" },
+        .{ "**Note:** keep `a*b*c` as is", "Note: keep a*b*c as is" },
+        .{ "Hello *", "Hello *" },
+        .{ "**Step 1:\nDo it**", "Step 1:\nDo it" },
+        .{ "**a***b*", "ab" },
+        .{ "*a**b***", "ab" },
+        .{ "**a*b***", "ab" },
+        .{ "Use ``` to fence; `a``b` and ``c`d``", "Use ``` to fence; a``b and c`d" },
+        .{ "*one*\n\n*two*", "one\n\ntwo" },
+        .{ "**open\n\nclose**", "**open\n\nclose**" },
+    }) |case| {
+        const normalized = try normalizeAssistantTextForDisplay(alloc, case[0]);
+        defer alloc.free(normalized);
+        try std.testing.expectEqualStrings(case[1], normalized);
+    }
+}
+
+test "normalizeAssistantTextForDisplay pairs closers that the rule of 3 sends past many openers" {
+    // Each `b**c` may not pair with a `*a` opener, so without cmark's
+    // openers_bottom every second one would walk all openers again.
+    const alloc = std.testing.allocator;
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(alloc);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    const n = 40_000;
+    for (0..n) |_| {
+        try input.appendSlice(alloc, "*a ");
+        try expected.appendSlice(alloc, "*a ");
+    }
+    for (0..n) |_| {
+        try input.appendSlice(alloc, "b**c ");
+        try expected.appendSlice(alloc, "bc ");
+    }
+    const normalized = try normalizeAssistantTextForDisplay(alloc, input.items);
+    defer alloc.free(normalized);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, expected.items, " "), normalized);
+}
+
+test "normalizeAssistantTextForDisplay pairs deeply nested runs" {
+    const alloc = std.testing.allocator;
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(alloc);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    for (0..40) |n| {
+        try input.print(alloc, "*w{d} ", .{n});
+        try expected.print(alloc, "w{d} ", .{n});
+    }
+    for (0..40) |n| {
+        try input.print(alloc, "v{d}* ", .{n});
+        try expected.print(alloc, "v{d} ", .{n});
+    }
+    const normalized = try normalizeAssistantTextForDisplay(alloc, input.items);
+    defer alloc.free(normalized);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, expected.items, " "), normalized);
+}
+
+test "normalizeAssistantTextForDisplay pairs every run in a long paragraph and keeps unclosed backticks" {
+    const alloc = std.testing.allocator;
+    var input: std.ArrayList(u8) = .empty;
+    defer input.deinit(alloc);
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(alloc);
+    for (0..1000) |_| {
+        try input.appendSlice(alloc, "*x* ");
+        try expected.appendSlice(alloc, "x ");
+    }
+    // Unclosed runs of many lengths: each stays text.
+    for (1..40) |len| {
+        for (0..len) |_| try input.append(alloc, '`');
+        try input.append(alloc, 'y');
+        for (0..len) |_| try expected.append(alloc, '`');
+        try expected.append(alloc, 'y');
+    }
+    const normalized = try normalizeAssistantTextForDisplay(alloc, input.items);
+    defer alloc.free(normalized);
+    try std.testing.expectEqualStrings(expected.items, normalized);
+}
+
+test "normalizeAssistantTextForDisplay returns OutOfMemory on allocation failure" {
     const Sweep = struct {
         fn run(alloc: std.mem.Allocator) !void {
             const normalized = normalizeAssistantTextForDisplay(alloc, "\n\n\t **`Hello`** *world*  \n") catch |err| {
@@ -2776,13 +3075,13 @@ test "FXC-2434: normalizeAssistantTextForDisplay returns OutOfMemory on allocati
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }
 
-test "FXC-2470: normalizeAssistantTextForDisplay keeps its text when the writer's buffer moves and trailing space is left after stripped markdown" {
+test "normalizeAssistantTextForDisplay keeps its text when the writer's buffer moves and trailing space is left after stripped markdown" {
     // no_resize makes toOwnedSlice move the buffer, so text read from the old
     // buffer after the move would be freed memory.
     for ([_][2][]const u8{
-        .{ "Hello *", "Hello" },
-        .{ "123456789012345 *", "123456789012345" },
-        .{ "a `b` ** \t", "a b" },
+        .{ "Hello *x*  ", "Hello x" },
+        .{ "123456789012345 **y** \t", "123456789012345 y" },
+        .{ "a `b` **c** \t", "a b c" },
     }) |case| {
         const normalized = try normalizeAssistantTextForDisplay(testing_allocator.no_resize, case[0]);
         defer testing_allocator.no_resize.free(normalized);
@@ -2790,15 +3089,15 @@ test "FXC-2470: normalizeAssistantTextForDisplay keeps its text when the writer'
     }
 }
 
-test "FXC-2470: normalizeAssistantTextForDisplay frees everything when an allocation fails after trailing space is left" {
+test "normalizeAssistantTextForDisplay frees everything when an allocation fails after trailing space is left" {
     const Sweep = struct {
         fn run(alloc: std.mem.Allocator) !void {
-            const normalized = normalizeAssistantTextForDisplay(alloc, "Hello *") catch |err| {
+            const normalized = normalizeAssistantTextForDisplay(alloc, "Hello *x*  ") catch |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
                 return err;
             };
             defer alloc.free(normalized);
-            try std.testing.expectEqualStrings("Hello", normalized);
+            try std.testing.expectEqualStrings("Hello x", normalized);
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
@@ -2940,7 +3239,7 @@ test "a chunk sends one tail to a sink that shows tails, not one per word" {
     };
     defer stream_ctx.deinit();
 
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    // Each chunk ends with a blank: an open line's last word waits for one.
     try streamAssistantChunk(&stream_ctx, "one two three ");
     try std.testing.expectEqual(@as(usize, 1), tail_calls);
 }
@@ -3024,7 +3323,7 @@ test "staged language gate streams provisional tails without committing before a
     defer stream_ctx.deinit();
 
     // Below 5-byte probe threshold: stays staged and emits provisional tail without .assistant_rendered.
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    // Each chunk ends with a blank: an open line's last word waits for one.
     try streamAssistantChunk(&stream_ctx, "  hi ");
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
@@ -3064,7 +3363,7 @@ test "assistant stream probe accepts a Latin reply whose probe cut falls inside 
 
 test "accepting staged language gate commits identical output and replaces provisional tail" {
     const alloc = std.testing.allocator;
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    // Each chunk ends with a blank: an open line's last word waits for one.
     const chunks = [_][]const u8{ "\n  **bold", " word**\n", "next " };
 
     var baseline_cap = StreamCapture{};
@@ -3186,7 +3485,7 @@ test "response_language_hold_until_completion streams one provisional tail per c
     };
     defer stream_ctx.deinit();
 
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    // Each chunk ends with a blank: an open line's last word waits for one.
     try streamAssistantChunk(&stream_ctx, "alpha beta\ngamma ");
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
@@ -3216,7 +3515,7 @@ test "English-gated first chunk accepted immediately emits one tail for the whol
     };
     defer stream_ctx.deinit();
 
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    // Each chunk ends with a blank: an open line's last word waits for one.
     try streamAssistantChunk(
         &stream_ctx,
         "one two three four five six seven eight nine ten eleven twelve ",
@@ -3340,7 +3639,7 @@ test "a sink that shows tails gets one tail per chunk, however many words it hol
     };
     defer stream_ctx.deinit();
 
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    // Each chunk ends with a blank: an open line's last word waits for one.
     try streamAssistantChunk(&stream_ctx, "one two three four ");
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expectEqualStrings("one two three four", tail_cap.last_text.items);
@@ -3409,7 +3708,7 @@ test "sendAssistantTail skips duplicate non-empty provisional tail by value" {
     };
     defer stream_ctx.deinit();
 
-    // A closed bold and a blank make the open line's words whole, so it shows (FXC-2779).
+    // A closed bold and a blank make the open line's words whole, so it shows.
     try streamAssistantChunk(&stream_ctx, "**hello** ");
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expect(stream_ctx.sent_tail.items.len > 0);

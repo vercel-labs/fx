@@ -147,7 +147,7 @@ Register the kind in `src/core/slash_commands/command_specs.zig`, put help and o
 
 ### Architecture moves
 
-Follow [docs/architecture.md](docs/architecture.md). Only PRs labeled `architecture` may move files listed in `scripts/architecture_move_map.txt` or create or move files into or out of `src/host/`, `src/libfx/`, `src/frontend/`, or `src/bindings/`. Deleting and adding a file elsewhere still counts as a move. Normal edits in place are fine.
+Follow [docs/architecture.md](docs/architecture.md). Only PRs labeled `architecture` may move files listed in `scripts/architecture_move_map.txt` or create or move files into or out of `src/host/`, `src/libfx/`, `src/frontend/`, or `src/bindings/`. The lane check also fails on such a move when git shows it as a deleted file and an added file with the same name; a file deleted and added again with another name and many changes is new code to it. Normal edits in place are fine.
 
 Check `scripts/check-architecture-lane.sh` and `scripts/check-architecture-ratchet.sh`. Keep engine decisions separate from screen code so each can move independently. Remove conflicting imports in place first. Move files in a separate, behavior-preserving PR using `scripts/arch-move.py`. Don't maintain a parallel copy of the implementation.
 
@@ -204,6 +204,7 @@ Use [tests/tla/README.md](tests/tla/README.md) to find the model and commands. U
 CI can skip a model or omit its planted defects. Check these cases explicitly:
 
 * Before changing the transcript window, subagents, turn cancellation, session lifecycle, or submit gate, run `check.sh` without `--ci` in the corresponding folder under `tests/tla/`: `transcript_window/`, `subagent/`, `turn_cancel/`, `session/`, or `submit_gate/`.
+* Before changing the login store in `src/core/auth/`, run `tests/tla/auth/check.sh` with no arguments, which also checks the other auth models. A pull request runs only `--ci pr`, and only for a change that `scripts/detect-ci-need.sh` finds: `LoginPerTeam.tla`'s store configs and the store's planted bugs, about 14 minutes of TLC on 8 CPUs. Every push to `main` runs all of its configs in three parts.
 * For managed execution, run `tests/tla/managed_execution/check.sh` and the Bun drivers under `tests/tla/drivers/managed_execution/`: `walk.ts --self-check`, `binary.ts --self-check`, and `stress.ts`.
 * For `appendMcpConfigs` in `src/acp/sessions.zig`, run `tests/tla/mcp_host/check.sh --model ConfigEdit` and `bun test ./tests/tla/drivers/mcp_host/config-edit.test.ts`. For ACP model changes, run the corresponding `check-spec.ts`.
 * For the MCP call bridge, custom provider connections, or mod store, check the matching workflow in `.github/workflows/`: `tla-mcp-call.yml`, `tla-configured-provider.yml`, or `tla-mods.yml`. Run the full checks or request the corresponding `ci:tla-*` label. Don't assume a normal PR run includes them.
