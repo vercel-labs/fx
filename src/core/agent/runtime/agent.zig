@@ -26,6 +26,8 @@ pub const ToolboxMenu = struct {
     /// conversation was last told the toolbox holds.
     entries_hash: u64 = 0,
     noted_hash: u64 = 0,
+    /// `keep` rendered the menu and no turn has saved it yet.
+    unsaved: bool = false,
 
     pub fn clear(self: *ToolboxMenu, alloc: Allocator) void {
         if (self.bytes) |buf| alloc.free(buf);
@@ -49,6 +51,7 @@ pub const ToolboxMenu = struct {
         self.bytes = buf;
         self.entries_hash = entries_hash;
         self.noted_hash = entries_hash;
+        self.unsaved = true;
     }
 
     /// Keeps `text`, a lead and a menu as `get` returned them, listing
@@ -66,6 +69,7 @@ pub const ToolboxMenu = struct {
         self.bytes = buf;
         self.entries_hash = entries_hash;
         self.noted_hash = entries_hash;
+        self.unsaved = false;
     }
 
     /// Applies what one saved turn recorded, with `compactions` compactions
@@ -308,6 +312,9 @@ pub const Agent = struct {
             return;
         }
         try self.sent_rules.restore(alloc, saved);
+        // Rules restored without every later note would stop the next
+        // restore, which takes only an empty state.
+        errdefer self.sent_rules.clear(alloc);
         for (history[newest_at..]) |turn| switch (turn) {
             .compacted_summary => {},
             .assistant => |entry| try self.sent_rules.notedAll(alloc, entry.execution.context_notes),
@@ -334,6 +341,9 @@ pub const Agent = struct {
         attempt: ?types.ExecutionMemory,
     ) Allocator.Error!void {
         if (self.toolbox_menu.bytes != null) return;
+        // As for the rules: a menu restored without the turns after it would
+        // stop the next restore.
+        errdefer self.toolbox_menu.clear(alloc);
         var compactions: usize = 0;
         for (history) |turn| switch (turn) {
             .compacted_summary => |entry| {
@@ -1211,6 +1221,47 @@ test "a resumed Agent sends the rules its newest turn saved since the newest com
     try agent.restoreHistory(alloc, &other_history);
     try agent.restoreSentRules(alloc, agent.history.items, null, "/w");
     try std.testing.expectEqualStrings("rules of the other session", agent.sent_rules.instructions.?);
+}
+
+test "a rules restore that runs out of memory leaves no rules, so the next restore takes them all (D93)" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: Allocator) !void {
+            var seed = [_]types.SavedRuleCopy{.{ .path = @constCast("/w/AGENTS.md"), .stamp = 7, .seeded = true }};
+            const saved: types.SavedSentRules = .{ .workspace_root = @constCast("/w"), .instructions = @constCast("rules"), .copies = &seed };
+            var sources = [_]types.ContextNoteSource{.{ .path = "/w/sub/AGENTS.md", .stamp = 9 }};
+            var notes = [_]types.PersistedContextNote{.{ .text = @constCast("sub rules"), .after_tool_step_count = 0, .sources = &sources }};
+            const history = [_]types.HistoryTurn{ menuTurn(.{ .sent_rules = saved }), menuTurn(.{ .context_notes = &notes }) };
+            var agent: Agent = .{};
+            defer agent.deinit(alloc);
+            agent.restoreSentRules(alloc, &history, null, "/w") catch |err| {
+                try std.testing.expectEqual(@as(?[]u8, null), agent.sent_rules.instructions);
+                return err;
+            };
+            try std.testing.expect(agent.sent_rules.holds("/w/sub/AGENTS.md"));
+        }
+    }.run, .{});
+}
+
+test "a toolbox menu restore that runs out of memory leaves no menu (D103)" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: Allocator) !void {
+            var arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer arena_state.deinit();
+            const saved = "fx-compactor-v1\n{\"toolbox_menu\":{\"text\":\"- review\\n- fixture\",\"entries_hash\":7}}";
+            const history = [_]types.HistoryTurn{
+                menuTurn(.{ .toolbox_menu = .{ .text = @constCast("- first"), .entries_hash = 3 } }),
+                checkpointTurn(saved, 1),
+                menuTurn(.{ .toolbox_noted = .{ .entries_hash = 13, .compaction_count = 1 } }),
+            };
+            var agent: Agent = .{};
+            defer agent.deinit(alloc);
+            agent.restoreToolboxMenu(alloc, arena_state.allocator(), &history, null) catch |err| {
+                try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+                return err;
+            };
+            try std.testing.expectEqualStrings("- review\n- fixture", agent.toolbox_menu.get().?);
+        }
+    }.run, .{});
 }
 
 test "a resumed Agent gathers the rules again after a compaction or in another workspace" {

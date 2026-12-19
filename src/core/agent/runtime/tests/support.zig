@@ -2962,6 +2962,21 @@ pub fn runFakePromptOnAgent(
     job: QueuedPrompt,
     lifecycle: runtime_lifecycle.LifecycleContext,
 ) !void {
+    try agent.restoreHistory(hooks.alloc, job.history);
+    try runFakeNextTurn(agent, gateway, hooks, config, job, lifecycle);
+}
+
+/// Runs `job` as the next turn of `agent` without replacing its history, as
+/// a host runs its conversation's turns, so what this process holds for the
+/// conversation carries from one turn to the next.
+pub fn runFakeNextTurn(
+    agent: *runtime_agent.Agent,
+    gateway: *FakeGateway,
+    hooks: *FakeAgentRuntimeDeps,
+    config: Config,
+    job: QueuedPrompt,
+    lifecycle: runtime_lifecycle.LifecycleContext,
+) !void {
     hooks.workspace_root = config.workspace_root;
     var deps = hooks.deps();
     deps.agent_stream_provider = gateway.provider();
@@ -2971,7 +2986,6 @@ pub fn runFakePromptOnAgent(
             set_provider(delegate.ctx, deps.agent_stream_provider);
         }
     }
-    try agent.restoreHistory(hooks.alloc, job.history);
     hooks.pending_compaction = agent;
     defer hooks.pending_compaction = null;
     try runtime_orchestrator.processAgentPrompt(

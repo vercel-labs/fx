@@ -75,6 +75,16 @@ pub const TurnFinalizationGuard = struct {
     /// it did. Every save of the turn carries them (D93). Borrowed from the
     /// turn's arena.
     saved_sent_rules: ?types.SavedSentRules = null,
+    /// What the turn took from its agent for its saves: the rules and the
+    /// toolbox menu it saves first for the conversation, and what the
+    /// conversation was told before its toolbox change note. A turn whose
+    /// record no host keeps gives them back (`turn_kept`, D93, D103).
+    took_sent_rules: bool = false,
+    took_toolbox_menu: bool = false,
+    noted_hash_before: ?u64 = null,
+    /// A host kept the turn's record in the conversation's history
+    /// (`propagateTurn`).
+    turn_kept: bool = false,
     lease_allocator: Allocator = std.heap.c_allocator,
     agent_terminal_leases: std.ArrayList([]u8) = .empty,
     /// The turn's settled model calls, in the order they settled, for
@@ -187,6 +197,13 @@ pub const TurnFinalizationGuard = struct {
         with_records.effort_update = self.effort_update;
         with_records.sent_rules = self.saved_sent_rules;
         return with_records;
+    }
+
+    /// Hands the turn's record to the history of the host `deps` serves,
+    /// and notes that the host kept it.
+    pub fn propagateTurn(self: *TurnFinalizationGuard, deps: *const AgentRuntimeDeps, turn: HistoryTurn) !void {
+        try deps.propagate_history_turn(deps.ctx, turn);
+        self.turn_kept = true;
     }
 
     /// Keeps a settled call's record for every later save of the turn. One
@@ -502,7 +519,7 @@ pub fn finishAssistantTerminalWithExecution(
     );
 
     var propagation_error: ?anyerror = null;
-    deps.propagate_history_turn(deps.ctx, turn) catch |err| {
+    finalization.propagateTurn(deps, turn) catch |err| {
         propagation_error = err;
     };
     try finalization.finish(outcome, disposition, finished);

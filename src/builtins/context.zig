@@ -476,7 +476,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
         .host_unreadable => blk: {
             if (options.initial) {
                 const source = if (std.Io.Dir.path.isAbsolute(options.workspace_root))
-                    try std.Io.Dir.path.join(arena, &.{ options.workspace_root, "AGENTS.md" })
+                    try std.Io.Dir.path.join(arena, &.{ options.workspace_root, types.rule_file_name })
                 else
                     options.workspace_root;
                 try scratch.addOmission(source, .host_unreadable);
@@ -491,7 +491,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
         const home = try canonicalHome(arena, &scratch, options, files);
         if (options.initial) {
             if (home) |home_root| {
-                global_source_path = try profile_paths.rootPath(arena, home_root, &.{"AGENTS.md"});
+                global_source_path = try profile_paths.rootPath(arena, home_root, &.{types.rule_file_name});
                 // The profile rule may link to instructions shared elsewhere in home.
                 global_rule = try loadRuleForSelection(arena, &scratch, options, .session_start, files, global_source_path.?, options.context_limits.project_instruction_file_bytes, home_root);
                 if (pathing.pathInside(home_root, options.workspace_root)) {
@@ -502,7 +502,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
             }
 
             if (std.Io.Dir.path.isAbsolute(options.workspace_root)) {
-                const project_source = try std.Io.Dir.path.join(arena, &.{ options.workspace_root, "AGENTS.md" });
+                const project_source = try std.Io.Dir.path.join(arena, &.{ options.workspace_root, types.rule_file_name });
                 if (global_source_path == null or
                     !std.mem.eql(u8, global_source_path.?, project_source))
                 {
@@ -808,7 +808,7 @@ fn activeRootForReuse(
     if (options.initial) return null;
     const root = options.active_root orelse return null;
     if (!std.Io.Dir.path.isAbsolute(options.workspace_root)) return null;
-    const expected_root = try std.Io.Dir.path.join(arena, &.{ options.workspace_root, "AGENTS.md" });
+    const expected_root = try std.Io.Dir.path.join(arena, &.{ options.workspace_root, types.rule_file_name });
     if (!std.mem.eql(u8, root.path, expected_root)) return null;
     if (!containsString(options.delivered_sources, root.path)) return null;
     if (containsString(options.replaced_sources, root.path)) return null;
@@ -855,7 +855,7 @@ fn hasInterveningRule(
     while (current) |ancestor| : (current = std.Io.Dir.path.dirname(ancestor)) {
         if (std.mem.eql(u8, ancestor, options.workspace_root)) break;
         if (!pathing.pathInside(options.workspace_root, ancestor)) return true;
-        const ancestor_source = try std.Io.Dir.path.join(arena, &.{ ancestor, "AGENTS.md" });
+        const ancestor_source = try std.Io.Dir.path.join(arena, &.{ ancestor, types.rule_file_name });
         if (containsString(options.delivered_sources, ancestor_source)) return true;
         if (containsString(scratch.delivered_sources.items, ancestor_source)) return true;
         var seen_empty = false;
@@ -952,7 +952,7 @@ fn selectRuleUpdatesWithHome(
         .context_limits = input.context_limits,
     };
     const home_root = try canonicalHome(arena, &scratch, options, files);
-    const profile_path: ?[]const u8 = if (home_root) |root| try profile_paths.rootPath(arena, root, &.{"AGENTS.md"}) else null;
+    const profile_path: ?[]const u8 = if (home_root) |root| try profile_paths.rootPath(arena, root, &.{types.rule_file_name}) else null;
     const limit = input.context_limits.project_instruction_file_bytes;
 
     var batch: UpdateBatch = .{
@@ -966,6 +966,12 @@ fn selectRuleUpdatesWithHome(
         for (input.held) |held| {
             const is_reused = held.root_ref != .none;
             if (is_reused != reused_pass) continue;
+            // A saved session can name any file. Only a rule file is one the
+            // gather could have read, by the same checks as here.
+            if (!types.isRuleFilePath(held.path)) {
+                debug_trace.logf("context", "rule update skipped: not a rule file path_bytes={d}", .{held.path.len});
+                continue;
+            }
             const kind = classifyRule(held.path, input.workspace_root, profile_path, home_root);
             const shown = pathing.workspaceRelative(input.workspace_root, held.path);
             // Each check comes before fx touches the file, so nothing about a
@@ -1430,7 +1436,7 @@ fn appendRuleCandidate(
     class: CandidateClass,
     prior_delivered: []const []const u8,
 ) !bool {
-    const source = try std.Io.Dir.path.join(arena, &.{ scope, "AGENTS.md" });
+    const source = try std.Io.Dir.path.join(arena, &.{ scope, types.rule_file_name });
     if (containsString(prior_delivered, source)) {
         if (class == .target and containsString(scratch.remind_sources, source)) try scratch.addReminded(source);
         return true;
@@ -2684,6 +2690,30 @@ const RuleUpdateFixture = struct {
         return selectRuleUpdatesWithHome(alloc, .{ .workspace_root = self.workspace, .held = held }, self.home);
     }
 };
+
+test "rule updates read only rule files, whatever copies a saved session names" {
+    const alloc = std.testing.allocator;
+    var fixture = try RuleUpdateFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A tampered log can name any file: one in the workspace, and one in an
+    // ancestor folder in home, each with a copy fx never held.
+    try writeTestFile(fixture.tmp.dir, "home/work/.env", "WORKSPACE_SECRET=1");
+    try writeTestFile(fixture.tmp.dir, "home/.env", "HOME_SECRET=1");
+    const held = [_]context_contract.HeldRule{
+        .{ .path = try fixture.path(arena, ".env"), .stamp = 0, .text = null },
+        .{ .path = try std.Io.Dir.path.join(arena, &.{ fixture.home, ".env" }), .stamp = 0, .text = null },
+        .{ .path = try fixture.path(arena, "sub/.env"), .stamp = 1, .text = "gone" },
+    };
+    var updates = try fixture.select(alloc, &held);
+    defer updates.deinit(alloc);
+    try std.testing.expectEqual(@as(?[]u8, null), updates.content);
+    try std.testing.expectEqual(@as(usize, 0), updates.copies.len);
+    try std.testing.expectEqual(@as(usize, 0), updates.note_sources.len);
+    try std.testing.expectEqual(@as(usize, 0), updates.removed.len);
+}
 
 test "rule updates send the changed lines of an edited project file and keep its new copy" {
     const alloc = std.testing.allocator;
