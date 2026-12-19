@@ -3751,6 +3751,10 @@ const App = struct {
         return self.model_cache.snapshotCachedModelIds(alloc);
     }
 
+    pub fn snapshotModelIdsAnswering(self: *App, alloc: Allocator, model: []const u8) !?std.ArrayList([]u8) {
+        return self.model_cache.snapshotModelIdsAnswering(alloc, model);
+    }
+
     /// The capabilities of `model` under the screen's provider, for main-loop
     /// screen code.
     pub fn resolvedModelCapabilities(self: *App, model: []const u8) model_capabilities.Capabilities {

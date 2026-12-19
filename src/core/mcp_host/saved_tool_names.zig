@@ -97,11 +97,13 @@ pub fn decode(alloc: Allocator, bytes: []const u8) (Allocator.Error || ReadError
     return out;
 }
 
-/// Removes the names kept in the absolute folder `dir` for `key`, if any.
+/// Removes the names kept in the absolute folder `dir`, as `read` finds it,
+/// for `key`, if any.
 pub fn remove(dir: []const u8, key: Key) !void {
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try filePath(&buf, dir, key);
-    std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), path) catch |err| switch (err) {
+    var folder = (try io_mod.openVerifiedPrivateProfileLeafIfPresent(dir)) orelse return;
+    defer folder.close();
+    const name = fileName(key);
+    folder.dir.deleteFile(io_mod.getIo(), &name) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
@@ -112,20 +114,28 @@ pub fn freeNames(alloc: Allocator, names: []const []u8) void {
     alloc.free(names);
 }
 
-fn filePath(buf: []u8, dir: []const u8, key: Key) error{NameTooLong}![]const u8 {
-    return std.mem.print(buf, "{s}/{s}.json", .{ dir, key }) catch error.NameTooLong;
+const file_extension = ".json";
+const FileName = [@typeInfo(Key).array.len + file_extension.len]u8;
+
+fn fileName(key: Key) FileName {
+    var name: FileName = undefined;
+    @memcpy(name[0..key.len], &key);
+    @memcpy(name[key.len..], file_extension);
+    return name;
 }
 
-/// The names kept in the absolute folder `dir` for `key`, or null when none
-/// are. A file that is not a private regular file of this user's, that is too
+/// The names kept in the absolute folder `dir`, `<fx folder>/mcp-tools`, for
+/// `key`, or null when none are. It follows no symlink at the fx folder or
+/// below, and never waits on a FIFO or other special file. A file that is not
+/// a private regular file of this user's in a private folder, that is too
 /// large, or that holds no names fx keeps, is refused. The caller owns the
 /// names (`freeNames`).
 pub fn read(alloc: Allocator, dir: []const u8, key: Key) !?[][]u8 {
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try filePath(&buf, dir, key);
     const io = io_mod.getIo();
-    // A symlink, a hardlink, or a fifo, which an open would wait on for a writer, is refused before it opens.
-    var file = io_mod.openExistingRegularFile(.cwd(), path, .read_only) catch |err| switch (err) {
+    var folder = (try io_mod.openVerifiedPrivateProfileLeafIfPresent(dir)) orelse return null;
+    defer folder.close();
+    const name = fileName(key);
+    var file = io_mod.openExistingReadOnlyRegularFile(folder.dir, &name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return null,
         error.DurablePathUnsafe => return error.InvalidNames,
         else => return err,
@@ -138,24 +148,18 @@ pub fn read(alloc: Allocator, dir: []const u8, key: Key) !?[][]u8 {
     return try decode(alloc, bytes);
 }
 
-/// Replaces the names kept in the absolute folder `dir` for `key` with
-/// `names`, in a private folder. It renames a synced file into place, so a
-/// crash leaves the old names or the new ones, never part of them
+/// Replaces the names kept in the absolute folder `dir`, as `read` finds it,
+/// for `key` with `names`. The fx folder and `dir` are made private, and
+/// neither is followed through a symlink. It renames a synced file into
+/// place, so a crash leaves the old names or the new ones, never part of them
 /// (`RULES.md` R3.4).
 pub fn write(alloc: Allocator, dir: []const u8, key: Key, names: []const []const u8) !void {
     const bytes = try encodeAlloc(alloc, names);
     defer alloc.free(bytes);
-    const io = io_mod.getIo();
-    try io_mod.makeDirRecursive(dir);
-    // `.iterate` matters on Linux: without it the descriptor is O_PATH and
-    // the directory fsync inside durableReplaceVerified fails with EBADF.
-    var folder = try std.Io.Dir.openDirAbsolute(io, dir, .{ .follow_symlinks = false, .iterate = true });
-    defer folder.close(io);
-    try folder.setPermissions(io, .fromMode(0o700));
-    var name_buf: [@typeInfo(Key).array.len + ".json".len]u8 = undefined;
-    const name = std.mem.print(&name_buf, "{s}.json", .{key}) catch unreachable;
-    var verified: io_mod.VerifiedDir = .{ .dir = folder };
-    try io_mod.durableReplaceVerified(alloc, &verified, name, bytes);
+    var folder = try io_mod.openOrCreateVerifiedPrivateProfileLeaf(dir);
+    defer folder.close();
+    const name = fileName(key);
+    try io_mod.durableReplaceVerified(alloc, &folder, &name, bytes);
 }
 
 const testing = std.testing;
@@ -221,12 +225,85 @@ test "written names are private and read back, and a file others can read is ref
     try write(alloc, dir, key, &.{ "echo", "search" });
 
     const io = io_mod.getIo();
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var file = try std.Io.Dir.openFileAbsolute(io, try filePath(&buf, dir, key), .{});
+    const name = fileName(key);
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir, &name });
+    defer alloc.free(path);
+    var file = try std.Io.Dir.openFileAbsolute(io, path, .{});
     try testing.expectEqual(@as(u32, 0), (try file.stat(io)).permissions.toMode() & 0o077);
     try file.setPermissions(io, .fromMode(0o644));
     file.close(io);
     try testing.expectError(error.InvalidNames, read(alloc, dir, key));
+}
+
+/// A temp folder that stands for a home, with the fx folder `fx` in it and
+/// the names folder `dir` at `<home>/fx/mcp-tools`.
+const TestHome = struct {
+    tmp: testing.TmpDir,
+    home: []u8,
+    dir: []u8,
+
+    fn init(alloc: Allocator) !TestHome {
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        errdefer alloc.free(home);
+        const dir = try std.Io.Dir.path.join(alloc, &.{ home, "fx", "mcp-tools" });
+        return .{ .tmp = tmp, .home = home, .dir = dir };
+    }
+
+    fn mode(self: *TestHome, sub_path: []const u8) !u32 {
+        const stat = try self.tmp.dir.statFile(io_mod.getIo(), sub_path, .{ .follow_symlinks = false });
+        return stat.permissions.toMode() & 0o777;
+    }
+
+    fn deinit(self: *TestHome, alloc: Allocator) void {
+        alloc.free(self.dir);
+        alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+};
+
+test "writing saved names makes a fresh fx folder private" {
+    const alloc = testing.allocator;
+    var home = try TestHome.init(alloc);
+    defer home.deinit(alloc);
+    try write(alloc, home.dir, keyOf(@splat('k'), null), &.{"echo"});
+    try testing.expectEqual(@as(u32, 0o700), try home.mode("fx"));
+    try testing.expectEqual(@as(u32, 0o700), try home.mode("fx/mcp-tools"));
+}
+
+test "saved names are never read, written, or removed through a symlinked names folder or fx folder" {
+    const alloc = testing.allocator;
+    var home = try TestHome.init(alloc);
+    defer home.deinit(alloc);
+    const key = keyOf(@splat('k'), null);
+    // Valid names in a private folder elsewhere.
+    try write(alloc, home.dir, key, &.{"echo"});
+    const io = io_mod.getIo();
+    try home.tmp.dir.rename("fx", home.tmp.dir, "elsewhere", io);
+    try home.tmp.dir.createDir(io, "fx", .fromMode(0o700));
+
+    home.tmp.dir.symLink(io, "../elsewhere/mcp-tools", "fx/mcp-tools", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    try testing.expectError(error.DurablePathUnsafe, read(alloc, home.dir, key));
+    try testing.expectError(error.DurablePathUnsafe, write(alloc, home.dir, key, &.{"other"}));
+    try testing.expectError(error.DurablePathUnsafe, remove(home.dir, key));
+
+    try home.tmp.dir.deleteFile(io, "fx/mcp-tools");
+    try home.tmp.dir.deleteDir(io, "fx");
+    try home.tmp.dir.symLink(io, "elsewhere", "fx", .{ .is_directory = true });
+    try testing.expectError(error.DurablePathUnsafe, read(alloc, home.dir, key));
+    try testing.expectError(error.DurablePathUnsafe, write(alloc, home.dir, key, &.{"other"}));
+    try testing.expectError(error.DurablePathUnsafe, remove(home.dir, key));
+
+    // The names elsewhere are as they were.
+    const elsewhere = try std.Io.Dir.path.join(alloc, &.{ home.home, "elsewhere", "mcp-tools" });
+    defer alloc.free(elsewhere);
+    const names = (try read(alloc, elsewhere, key)).?;
+    defer freeNames(alloc, names);
+    try testing.expectEqualStrings("echo", names[0]);
 }
 
 test "names past the count or byte limit are dropped, and what is kept reads back" {
@@ -262,8 +339,8 @@ fn savedForTest(alloc: Allocator, tmp: *testing.TmpDir, key: Key) !struct { dir:
     const dir = try std.Io.Dir.path.join(alloc, &.{ root, "mcp-tools" });
     errdefer alloc.free(dir);
     try write(alloc, dir, key, &.{"echo"});
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    return .{ .dir = dir, .file = try alloc.dupe(u8, try filePath(&buf, dir, key)) };
+    const name = fileName(key);
+    return .{ .dir = dir, .file = try std.Io.Dir.path.join(alloc, &.{ dir, &name }) };
 }
 
 test "a symlink or a hardlink in a saved file's place is refused, and the file it points at is left as it is" {
