@@ -76,6 +76,7 @@ pub const Input = struct {
     session_id: ?[]const u8 = null,
     chars: ?[]const u8 = null,
     force: bool = false,
+    notify_on_exit: bool = false,
 };
 
 const public_field_names = blk: {
@@ -91,7 +92,7 @@ const ActionFieldContract = struct {
     conflicts: []const tool_result_errors.TerminalActionFieldConflict = &.{},
 };
 
-const run_fields = [_][]const u8{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" };
+const run_fields = [_][]const u8{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload", "notify_on_exit" };
 const run_fields_with_runner = run_fields ++ [_][]const u8{runner_key};
 
 fn runFields(runner_field: bool) []const []const u8 {
@@ -112,7 +113,7 @@ pub fn actionFieldContractFor(action: Action, runner_field: bool) ActionFieldCon
             .conflicts = &.{.{ "profile", "shell" }},
         },
         .interact => .{
-            .allowed = &.{ "action", "session_id", "chars", "yield_time_ms" },
+            .allowed = &.{ "action", "session_id", "chars", "yield_time_ms", "notify_on_exit" },
             .required = &.{ "action", "session_id" },
         },
         .stop => .{
@@ -733,6 +734,23 @@ fn correction_json(
     return try out.toOwnedSlice();
 }
 
+const exit_notify_tty_error = "notify_on_exit is supported only for captured commands (tty=false).";
+
+fn exitNotifyProblem(
+    ctx: tool_dispatch.DispatchContext,
+    runtime: *managed_execution.Runtime,
+    notify_on_exit: bool,
+) Allocator.Error!?tool_dispatch.ToolResult {
+    if (!notify_on_exit) return null;
+    if (ctx.questions_go_to_parent) {
+        return .{ .failure = try ctx.allocator.dupe(u8, "notify_on_exit is not supported inside a subagent; wait with action=interact instead.") };
+    }
+    if (!runtime.hasExitWake()) {
+        return .{ .failure = try ctx.allocator.dupe(u8, "notify_on_exit is unavailable on this host; wait with action=interact instead.") };
+    }
+    return null;
+}
+
 fn argument_problem(input: Input) ?[]const u8 {
     switch (input.action) {
         .run => {
@@ -741,6 +759,7 @@ fn argument_problem(input: Input) ?[]const u8 {
             if (input.timeout_ms == 0) return "timeout_ms must be at least 1; choose the intended deadline.";
             if (input.profile != null and input.shell != null) return "Choose either profile or shell.";
             if (!input.tty and input.shell != null) return "shell applies only with tty=true; remove shell for an ordinary command, or set tty=true for an interactive terminal.";
+            if (input.tty and input.notify_on_exit) return exit_notify_tty_error;
         },
         .interact => {
             if (input.chars) |chars| {
@@ -913,9 +932,11 @@ fn callRun(
     runner: ?sandbox_runner.Request,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.tty) {
+        if (input.notify_on_exit) return .{ .failure = try ctx.allocator.dupe(u8, exit_notify_tty_error) };
         return callTtyRun(ctx, input, runner);
     }
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
+    if (try exitNotifyProblem(ctx, runtime, input.notify_on_exit)) |refusal| return refusal;
     const execution_authority = ctx.execution_authority orelse return unavailable(ctx);
     const authority = switch (execution_authority) {
         .run_command => |value| value,
@@ -1013,6 +1034,9 @@ fn callRun(
     else
         null;
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
+    if (input.notify_on_exit and prepared.snapshot.state == .running and result == .success) {
+        _ = runtime.armExitNotify(execution_id);
+    }
     return attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
         result.deinit(ctx.allocator);
         return err;
@@ -1808,9 +1832,11 @@ fn callInteract(
         }
     }
     if (runtime.backendFor(session_id) == .tty) {
+        if (input.notify_on_exit) return .{ .failure = try ctx.allocator.dupe(u8, exit_notify_tty_error) };
         return callTtyInteract(ctx, input, yield_time_ms);
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
+    if (try exitNotifyProblem(ctx, runtime, input.notify_on_exit)) |refusal| return refusal;
     // While this call waits, the rows of the command's `fx mcp call` requests
     // show in its group. They run whether or not it follows the command.
     const follower = followCommand(ctx, runtime.endNoticeId(session_id));
@@ -1823,7 +1849,11 @@ fn callInteract(
         ctx.tool_yield_flag,
     ) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
-    return finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
+    const result = try finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
+    if (input.notify_on_exit and prepared.snapshot.state == .running and result == .success) {
+        _ = runtime.armExitNotify(session_id);
+    }
+    return result;
 }
 
 /// A monitor's command is the monitor tool's: a read or a stop here would take
@@ -3524,14 +3554,110 @@ pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
 test "shell action fields are closed and command authority covers every run" {
     try std.testing.expectEqualSlices(
         []const u8,
-        &.{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" },
+        &.{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload", "notify_on_exit" },
         actionFieldContract(.run).allowed,
     );
     try std.testing.expectEqualSlices(
         []const u8,
-        &.{ "action", "session_id", "chars", "yield_time_ms" },
+        &.{ "action", "session_id", "chars", "yield_time_ms", "notify_on_exit" },
         actionFieldContract(.interact).allowed,
     );
+    try std.testing.expect(!containsFieldName(actionFieldContract(.stop).allowed, "notify_on_exit"));
+}
+
+test "shell notify_on_exit rejects stop, tty, subagent, and unwired host" {
+    const alloc = std.testing.allocator;
+    const decode_ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .scratch_allocator = alloc };
+
+    const stop_err = try decodeFailureText(alloc, decode_ctx, "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"notify_on_exit\":true}");
+    defer alloc.free(stop_err);
+    try std.testing.expect(std.mem.find(u8, stop_err, "notify_on_exit") != null);
+    try std.testing.expect(std.mem.find(u8, stop_err, "stop") != null);
+
+    const tty_err = try decodeFailureText(alloc, decode_ctx, "{\"action\":\"run\",\"command\":\"echo hi\",\"tty\":true,\"notify_on_exit\":true}");
+    defer alloc.free(tty_err);
+    try std.testing.expect(std.mem.find(u8, tty_err, "tty=false") != null);
+
+    const run_decoded = try decode(decode_ctx, "{\"action\":\"run\",\"command\":\"echo hi\",\"notify_on_exit\":true}");
+    switch (run_decoded) {
+        .input => |owned| {
+            defer owned.deinit(alloc);
+            try std.testing.expect(owned.as(OwnedInput).value.notify_on_exit);
+        },
+        .failure => |reason| {
+            defer alloc.free(reason);
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    const interact_decoded = try decode(decode_ctx, "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"notify_on_exit\":true}");
+    switch (interact_decoded) {
+        .input => |owned| {
+            defer owned.deinit(alloc);
+            try std.testing.expect(owned.as(OwnedInput).value.notify_on_exit);
+        },
+        .failure => |reason| {
+            defer alloc.free(reason);
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(cwd);
+    const command = "printf should-not-run";
+    const env = try commandEnvironment(alloc, .{ .allocator = alloc }, .clean);
+    defer switch (env) {
+        .clean => |path| alloc.free(path),
+        .user => |path| alloc.free(path),
+        .legacy, .workspace_clean => {},
+    };
+    const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+        .fingerprint = .init(.{
+            .command = command,
+            .resolved_cwd = cwd,
+            .target_os = builtin.target.os.tag,
+            .environment = env,
+        }),
+        .source = .yolo,
+    } };
+    const base_ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .workspace_root = cwd,
+        .managed_executions = &runtime,
+        .execution_authority = .{ .run_command = authority },
+        .max_command_output_bytes = 4096,
+    };
+
+    var unwired = try callRun(base_ctx, .{ .action = .run, .command = command, .profile = .clean, .notify_on_exit = true }, null);
+    defer unwired.deinit(alloc);
+    try std.testing.expect(unwired == .failure);
+    try std.testing.expect(std.mem.find(u8, unwired.failure, "unavailable") != null);
+    try std.testing.expect(!runtime.hasRunningExecution());
+
+    const NoopWake = struct {
+        fn wake(_: ?*anyopaque) void {}
+    };
+    runtime.setExitWake(.{ .wake = NoopWake.wake });
+    defer runtime.setExitWake(null);
+
+    var sub_ctx = base_ctx;
+    sub_ctx.questions_go_to_parent = true;
+    var subagent_res = try callRun(sub_ctx, .{ .action = .run, .command = command, .profile = .clean, .notify_on_exit = true }, null);
+    defer subagent_res.deinit(alloc);
+    try std.testing.expect(subagent_res == .failure);
+    try std.testing.expect(std.mem.find(u8, subagent_res.failure, "subagent") != null);
+    try std.testing.expect(!runtime.hasRunningExecution());
+
+    var tty_direct = try callRun(base_ctx, .{ .action = .run, .command = command, .tty = true, .notify_on_exit = true }, null);
+    defer tty_direct.deinit(alloc);
+    try std.testing.expect(tty_direct == .failure);
+    try std.testing.expect(std.mem.find(u8, tty_direct.failure, "tty=false") != null);
 }
 
 fn decodeFailureText(alloc: Allocator, ctx: tool_dispatch.DispatchContext, args: []const u8) ![]u8 {
