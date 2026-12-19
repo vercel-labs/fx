@@ -40,6 +40,7 @@ fn pollLoop(terminal: anytype, callbacks: EventLoopCallbacks, timeout_ms: i32) !
 }
 
 const max_input_reads_per_fact_collection = 32;
+const input_read_buffer_bytes = 4096;
 
 fn attemptFinalFrameCommit(callbacks: EventLoopCallbacks, reason: []const u8) void {
     callbacks.commit_frame(callbacks.ctx) catch |err| debug_trace.logf(
@@ -97,7 +98,7 @@ pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventL
     // As `run` checks after its facts: an exit a step before the pump asked
     // for, such as a replayed `/exit`, handles no further byte.
     if (should_exit.*) return .requested_exit;
-    var buf: [128]u8 = undefined;
+    var buf: [input_read_buffer_bytes]u8 = undefined;
     var handled_input = false;
 
     while (callbacks.next_collected_byte(callbacks.ctx)) |byte| {
@@ -149,7 +150,7 @@ pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventL
 pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callbacks: EventLoopCallbacks) !ExitCause {
     input_loop_guard.enter();
     defer input_loop_guard.leave();
-    var buf: [128]u8 = undefined;
+    var buf: [input_read_buffer_bytes]u8 = undefined;
 
     while (!should_exit.*) {
         loop_trace.beginPass();
@@ -943,4 +944,48 @@ test "event loop commits handled input before read EOF" {
     try std.testing.expectEqual(ExitCause.input_closed, exit_cause);
     try std.testing.expect(!should_exit);
     try std.testing.expectEqual(@as(usize, 1), trace.commits);
+}
+
+test "event loop reads up to 4 KiB per terminal read call" {
+    const Terminal = struct {
+        reads: usize = 0,
+        last_len: usize = 0,
+
+        fn pollInput(self: *const @This(), _: i32) !shell_runtime.PollResult {
+            return .{ .readable = self.reads == 0 };
+        }
+        fn read(self: *@This(), out: []u8) !usize {
+            self.reads += 1;
+            self.last_len = out.len;
+            @memset(out, 'a');
+            return out.len;
+        }
+    };
+    const Trace = struct {
+        handled: usize = 0,
+        fn collect(_: *anyopaque) !void {}
+        fn next(_: *anyopaque) ?u8 {
+            return null;
+        }
+        fn handle(ctx: *anyopaque, _: u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.handled += 1;
+        }
+        fn settle(_: *anyopaque) !void {}
+        fn commit(_: *anyopaque) !void {}
+    };
+    var term: Terminal = .{};
+    var trace: Trace = .{};
+    var should_exit = false;
+    _ = try pump_ready_input(&term, &should_exit, .{
+        .ctx = &trace,
+        .collect_facts = Trace.collect,
+        .next_collected_byte = Trace.next,
+        .handle_byte = Trace.handle,
+        .settle_delivery_epoch = Trace.settle,
+        .commit_frame = Trace.commit,
+    });
+    try std.testing.expectEqual(@as(usize, 1), term.reads);
+    try std.testing.expectEqual(input_read_buffer_bytes, term.last_len);
+    try std.testing.expectEqual(input_read_buffer_bytes, trace.handled);
 }

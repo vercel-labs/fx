@@ -1440,6 +1440,25 @@ pub fn Runtime(comptime App: type) type {
             max_prompt_history: usize,
         ) !bool {
             if (!terminalPasteActive(app)) return false;
+            const clipboard_running = comptime_blk: {
+                if (comptime @hasField(App, "composer_clipboard")) {
+                    break :comptime_blk app.composer_clipboard.running();
+                }
+                break :comptime_blk false;
+            };
+            // While a bracketed paste is buffering bytes, the composer text cannot
+            // change and menus/pickers are reconciled when the delivery settles.
+            // Bypassing `handleTerminalInputIngressWithLimits` avoids rescanning the
+            // entire composer (e.g. `reconcileFilePicker`) and calling `milliTimestamp`
+            // on every pasted byte.
+            if (!app.input_runtime.late_paste.active() and
+                !agentsMenuActive(app) and
+                !clipboard_running)
+            {
+                _ = full_transcript_rt.cancelPendingOpenForInput(app);
+                try paste_rt.handleActivePasteByte(app, byte);
+                return true;
+            }
             const replay_byte = try handleTerminalInputIngressWithLimits(
                 app,
                 .{ .event = .{ .paste_byte = byte } },
@@ -1466,6 +1485,7 @@ pub fn Runtime(comptime App: type) type {
             };
 
             if (app.input_runtime.paste.active()) {
+                app_upgrade_runtime.Runtime(App).noteUserInput(app, io_mod.milliTimestamp());
                 const revision = app.input_runtime.edit_state.text_revision;
                 const settled = try paste_rt.settlePasteDeliveryEpoch(
                     app,
@@ -1478,6 +1498,7 @@ pub fn Runtime(comptime App: type) type {
                     // folder question takes, leaves the list as it is.
                     syncCatalogMenusIfTextChanged(app, agent, revision);
                     settleModelPickerDraft(app);
+                    completion_rt.reconcileFilePicker(app, agent);
                 }
             }
         }
