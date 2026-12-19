@@ -2414,8 +2414,8 @@ pub const Session = struct {
     /// re-validating or re-encoding them (`commitTurnLocked` still compares full
     /// bytes once when the turn ends).
     streamed_digests: std.ArrayList(PieceDigest) = .empty,
-    /// Per-session random seeds for `streamed_digests`.
-    digest_seeds: PieceDigest,
+    /// Per-session random key for `streamed_digests`.
+    digest_key: PieceDigestKey,
     /// Result files the open turn's stream wrote, by call id; both owned.
     stored_results: collections.StringArrayMap([]u8) = .empty,
     /// Ids of the open turn's calls already saved as running (D28), owned.
@@ -2766,10 +2766,10 @@ pub const Session = struct {
         errdefer alloc.free(files_path);
         const host = try BlobHost.create(alloc, store, handle);
         errdefer BlobHost.release(host);
-        var digest_seeds: PieceDigest = undefined;
-        io_mod.getIo().random(std.mem.asBytes(&digest_seeds));
+        var digest_key: PieceDigestKey = undefined;
+        io_mod.getIo().random(&digest_key);
         const self = try alloc.create(Session);
-        self.* = .{ .alloc = alloc, .store = store, .handle = handle, .files_path = files_path, .host = host, .fresh = fresh, .digest_seeds = digest_seeds };
+        self.* = .{ .alloc = alloc, .store = store, .handle = handle, .files_path = files_path, .host = host, .fresh = fresh, .digest_key = digest_key };
         return self;
     }
 
@@ -5152,25 +5152,28 @@ pub const Session = struct {
     }
 
     fn eventDigest(self: *const Session, event: Event) PieceDigest {
-        var hasher = DualWyhash.init(self.digest_seeds);
+        var hasher = PieceHasher.init(&self.digest_key);
         switch (event) {
             .user => |user| if (user.images.len > 0) {
                 hashEventValue(&hasher, std.meta.activeTag(event));
-                hashEventValue(&hasher, user.text);
-                hashEventValue(&hasher, @as(u64, user.images.len));
-                for (user.images) |image| {
-                    var resolved = image;
-                    resolved.blob_path = if (image.snapshot_sha256) |digest| self.prompt_blobs.get(digest) else null;
-                    hashEventValue(&hasher, resolved);
+                inline for (@typeInfo(session_event.ConversationUser).@"struct".field_names) |field_name| {
+                    if (comptime std.mem.eql(u8, field_name, "images")) {
+                        hashEventValue(&hasher, @as(u64, user.images.len));
+                        for (user.images) |image| {
+                            var resolved = image;
+                            resolved.blob_path = if (image.snapshot_sha256) |digest| self.prompt_blobs.get(digest) else null;
+                            hashEventValue(&hasher, resolved);
+                        }
+                    } else {
+                        hashEventValue(&hasher, @field(user, field_name));
+                    }
                 }
-                hashEventValue(&hasher, user.work_id);
-                hashEventValue(&hasher, user.input_id);
-                return hasher.final();
+                return hasher.finalResult();
             },
             else => {},
         }
         hashEventValue(&hasher, event);
-        return hasher.final();
+        return hasher.finalResult();
     }
 
     /// Starts a write for host turn `host_turn`, or for the turn whose writes
@@ -9514,43 +9517,22 @@ fn countResults(events: []const Event) usize {
     return count;
 }
 
-/// How many of the open turn's pieces `samePiece` had to parse because the
-/// rebuild changed their bytes, or null when one of them no longer stands.
-/// A rebuild keeps each tool result's stamp, so this is 0 unless some path
-/// lost it (`tests/tla/session/TurnStream.tla` NoReparseOfStamped).
-const PieceDigest = [2]u64;
+const PieceHasher = std.crypto.auth.siphash.SipHash128(2, 4);
+const PieceDigest = [PieceHasher.mac_length]u8;
+const PieceDigestKey = [PieceHasher.key_length]u8;
 
-const DualWyhash = struct {
-    a: std.hash.Wyhash,
-    b: std.hash.Wyhash,
-
-    fn init(seeds: PieceDigest) DualWyhash {
-        return .{ .a = .init(seeds[0]), .b = .init(seeds[1]) };
-    }
-
-    fn update(self: *DualWyhash, bytes: []const u8) void {
-        self.a.update(bytes);
-        self.b.update(bytes);
-    }
-
-    fn final(self: *DualWyhash) PieceDigest {
-        return .{ self.a.final(), self.b.final() };
-    }
-};
-
-fn hashEventValue(hasher: *DualWyhash, value: anytype) void {
+fn hashEventValue(hasher: *PieceHasher, value: anytype) void {
     const T = @TypeOf(value);
     switch (@typeInfo(T)) {
         .void => {},
         .bool => hasher.update(&.{@intFromBool(value)}),
         .int => |info| {
-            const v = value;
-            if (comptime info.bits == @sizeOf(T) * 8) {
-                hasher.update(std.mem.asBytes(&v));
-            } else {
-                const byte_size = comptime @divCeil(info.bits, 8);
-                hasher.update(std.mem.asBytes(&v)[0..byte_size]);
-            }
+            if (comptime info.bits == 0) return;
+            const byte_size = comptime @divCeil(info.bits, 8);
+            const ByteInt = @Int(info.signedness, byte_size * 8);
+            var buf: [byte_size]u8 = undefined;
+            std.mem.writeInt(ByteInt, &buf, @as(ByteInt, value), .little);
+            hasher.update(&buf);
         },
         .@"enum" => hashEventValue(hasher, @backingInt(value)),
         .optional => if (value) |inner| {
@@ -9594,6 +9576,10 @@ fn hashEventValue(hasher: *DualWyhash, value: anytype) void {
     }
 }
 
+/// How many of the open turn's pieces `samePiece` had to parse because the
+/// rebuild changed their bytes, or null when one of them no longer stands.
+/// A rebuild keeps each tool result's stamp, so this is 0 unless some path
+/// lost it (`tests/tla/session/TurnStream.tla` NoReparseOfStamped).
 fn reparsedPrefix(alloc: Allocator, streamed: []const []const u8, encoded: []const []const u8) ?usize {
     if (streamed.len > encoded.len) return null;
     var reparsed: usize = 0;
@@ -29963,4 +29949,53 @@ test "appendProgress digest cache preserves drift supersede, created_at_ms repar
     try testing.expectEqual(@as(usize, 2), kept.len);
     try testing.expectEqualStrings("{\"path\":\"changed\"}", kept[0].tool_calls[0].arguments_json);
     try testing.expectEqualStrings("{\"path\":\"cut2\"}", kept[1].tool_calls[0].arguments_json);
+}
+
+test "appendProgress piece digest resists wyhash secret-zeroing collisions" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+
+    // Prefix before inline_data bytes in eventDigest(.user):
+    // tag(1) + text_len(8) + "x"(1) + images_len(8) + id(8) + path_len(8) + "a"(1) +
+    // media_type_len(8) + "image/png"(9) + snapshot_path(1) + snapshot_sha256(1) +
+    // inline_data_opt(1) + inline_data_len(8) = 63 bytes.
+    // Offset 96 in the stream is index 33 of inline_data, where Wyhash.round
+    // zeroes lane 0 whenever a0 == secret[1] regardless of seed.
+    var data1: [128]u8 = @splat(0x41);
+    var data2: [128]u8 = @splat(0x41);
+    const wyhash_secret1 = std.mem.nativeToLittle(u64, 0xe7037ed1a0b428db);
+    @memcpy(data1[33..41], std.mem.asBytes(&wyhash_secret1));
+    @memcpy(data2[33..41], std.mem.asBytes(&wyhash_secret1));
+    @memcpy(data1[41..49], "PAYLOAD1");
+    @memcpy(data2[41..49], "PAYLOAD2");
+
+    var img1 = [_]types.ImageAttachment{.{
+        .path = @constCast("a"),
+        .media_type = @constCast("image/png"),
+        .inline_data = &data1,
+    }};
+    var img2 = [_]types.ImageAttachment{.{
+        .path = @constCast("a"),
+        .media_type = @constCast("image/png"),
+        .inline_data = &data2,
+    }};
+    const user_a: types.UserTurn = .{ .text = @constCast("x"), .images = &img1 };
+    const user_b: types.UserTurn = .{ .text = @constCast("x"), .images = &img2 };
+    const ev1: Event = .{ .user = .{ .text = user_a.text, .images = user_a.images } };
+    const ev2: Event = .{ .user = .{ .text = user_b.text, .images = user_b.images } };
+    try testing.expect(!std.meta.eql(s.eventDigest(ev1), s.eventDigest(ev2)));
+
+    const steps = try stepsUpTo(a, 1);
+    try s.appendProgress(user_a, .{}, .{});
+    try s.appendProgress(user_b, .{ .tool_steps = steps }, .{});
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
 }
