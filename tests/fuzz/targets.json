@@ -133,6 +133,7 @@
     {"name": "url_reader", "module": "fx", "test": "url_reader shows no marked secret and only the host fx fetches, on fuzzed URLs", "iterations": 200000},
     {"name": "http_response", "module": "fx", "test": "web_fetch response parser reads a response the same however it is split", "iterations": 520000},
     {"name": "acp_jsonrpc", "module": "fx", "test": "ACP frames stay one parseable line and read the same however they are split", "iterations": 90000},
+    {"name": "acp_decode", "module": "fx", "test": "every ACP v1 message type decodes or refuses fuzzed JSON, and what decodes encodes and decodes again to the same bytes", "iterations": 60000},
     {"name": "trace_record_text", "module": "fx", "test": "trace records stay one valid JSON line for fuzzed text", "iterations": 12000},
     {"name": "mcp_object_fields", "module": "fx", "test": "the engine reads an object's field names as std.json decodes them", "iterations": 490000},
     {"name": "theme_parse", "module": "fx", "test": "a theme file loads the same with and without a report on fuzzed bytes", "iterations": 100000},
@@ -260,7 +261,6 @@
     {"name": "jev_decision", "module": "fx", "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes", "iterations": 400000},
     {"name": "draft_file", "module": "fx", "test": "a draft file reads on fuzzed bytes without trusting them", "iterations": 200000},
     {"name": "control_file_settings", "module": "fx", "test": "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person", "iterations": 120000},
-    {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
-    {"name": "acp_decode", "module": "fx", "test": "every ACP v1 message type decodes or refuses fuzzed JSON, and what decodes encodes and decodes again to the same bytes", "iterations": 60000}
+    {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000}
   ]
 }

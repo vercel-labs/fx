@@ -279,13 +279,16 @@ fn readInteger(value: std.json.Value) DecodeError!i128 {
 /// Reads a JSON number. std.json keeps one past f64, such as 1e999, as a
 /// number string, which reads as infinite and `encode` cannot write back.
 fn readFloat(value: std.json.Value) DecodeError!f64 {
-    const number: f64 = switch (value) {
+    if (value == .number_string) {
+        const number = std.fmt.parseFloat(f64, value.number_string) catch return error.WrongType;
+        if (!std.math.isFinite(number)) return error.OutOfRange;
+    }
+    return switch (value) {
         .float => |number| number,
         .integer => |number| @floatFromInt(number),
-        .number_string => |text| std.fmt.parseFloat(f64, text) catch return error.WrongType,
-        else => return error.WrongType,
+        .number_string => |text| std.fmt.parseFloat(f64, text) catch error.WrongType,
+        else => error.WrongType,
     };
-    return if (std.math.isFinite(number)) number else error.OutOfRange;
 }
 
 fn readName(names: []const []const u8, value: std.json.Value) DecodeError!u8 {
