@@ -2,16 +2,17 @@ import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
 
 function parseFrontmatter(source) {
-  if (!source.startsWith("---\n")) return { metadata: {}, body: source };
-  const end = source.indexOf("\n---\n", 4);
-  if (end < 0) throw new Error("SKILL.md has unterminated frontmatter");
+  const opening = /^---(?:\r?\n|$)/.exec(source);
+  if (!opening) return { metadata: {}, body: source };
+  const closing = /\n---(?:\r?\n|$)/.exec(source);
+  if (!closing) throw new Error("SKILL.md has unterminated frontmatter");
   const metadata = {};
-  for (const line of source.slice(4, end).split("\n")) {
+  for (const line of source.slice(opening[0].length, closing.index).split("\n")) {
     const separator = line.indexOf(":");
     if (separator < 0) continue;
     metadata[line.slice(0, separator).trim()] = line.slice(separator + 1).trim();
   }
-  return { metadata, body: source.slice(end + 5).trim() };
+  return { metadata, body: source.slice(closing.index + closing[0].length).trim() };
 }
 
 export async function loadSkillFile(path, options = {}) {
