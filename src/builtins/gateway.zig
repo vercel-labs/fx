@@ -217,10 +217,10 @@ pub fn buildAgentRequest(
     // when the caller left the anchor's options on (D106).
     if (!vercel_model_policy.effortUpdates(request.model)) provider_options.effort_updates = null;
 
-    if (request.verified_images) |images| {
+    const raw_body = if (request.verified_images) |images| blk: {
         const response_format = request.response_format orelse
             return error.MissingStructuredResponseFormat;
-        const body = try vercel_protocol.buildGatewayRequestBodyWithVerifiedImagesAndBudget(
+        break :blk try vercel_protocol.buildGatewayRequestBodyWithVerifiedImagesAndBudget(
             alloc,
             tools_json,
             prompt,
@@ -234,12 +234,10 @@ pub fn buildAgentRequest(
             },
             budget orelse .{},
         );
-        return finalizeAgentRequestBody(alloc, request.model, body);
-    }
-    if (request.response_format != null) return error.StructuredResponseRequiresVerifiedImages;
-
-    if (request.vision_mode != .required) {
-        const body = if (budget) |active|
+    } else if (request.response_format != null) {
+        return error.StructuredResponseRequiresVerifiedImages;
+    } else if (request.vision_mode != .required) blk: {
+        break :blk try if (budget) |active|
             vercel_protocol.buildGatewayRequestBodyWithOptionsAndBudget(
                 alloc,
                 tools_json,
@@ -258,11 +256,8 @@ pub fn buildAgentRequest(
                 request.tool_choice,
                 request.max_output_tokens,
             );
-        return finalizeAgentRequestBody(alloc, request.model, try body);
-    }
-
-    if (request.vision_mode == .required) {
-        const body = if (budget) |active|
+    } else blk: {
+        break :blk try if (budget) |active|
             vercel_protocol.buildGatewayRequiredToolRequestBodyWithOptionsAndBudget(
                 alloc,
                 tools_json,
@@ -279,10 +274,12 @@ pub fn buildAgentRequest(
                 provider_options,
                 request.max_output_tokens,
             );
-        return finalizeAgentRequestBody(alloc, request.model, try body);
+    };
+    const body = try finalizeAgentRequestBody(alloc, request.model, raw_body);
+    if (request.effort_out) |effort_out| {
+        effort_out.set(vercel_protocol.sentEffort(&provider_options, prompt));
     }
-
-    unreachable;
+    return body;
 }
 
 fn buildAgentRequestForProvider(
@@ -503,6 +500,40 @@ test "agent requests ask a Claude model that writes progress updates to send the
         const thinking = anthropic.object.get("thinking").?.object;
         try std.testing.expectEqualStrings("adaptive", thinking.get("type").?.string);
         try std.testing.expectEqualStrings("updates", thinking.get("display").?.string);
+    }
+}
+
+test "agent request builder records the effort update it sends, else the request's reasoning (D106)" {
+    const alloc = std.testing.allocator;
+    const effort = shared_types.ReasoningEffort.literal;
+    const listed = [_]shared_types.ReasoningEffort{ effort("low"), effort("high") };
+    const changed = [_]shared_types.ChatMessage{
+        .{ .role = .user, .content = "earlier" },
+        .{ .role = .assistant, .content = "answer" },
+        .{ .role = .user, .content = "question", .effort_update = effort("low") },
+    };
+    const unchanged = [_]shared_types.ChatMessage{.{ .role = .user, .content = "question" }};
+    for ([_]struct { model: []const u8, messages: []const shared_types.ChatMessage, recorded: []const u8 }{
+        .{ .model = "openai/gpt-6.1-sol", .messages = &changed, .recorded = "low" },
+        .{ .model = "openai/gpt-6.1-sol", .messages = &unchanged, .recorded = "high" },
+        .{ .model = "anthropic/claude-fable-5.2", .messages = &changed, .recorded = "high" },
+    }) |case| {
+        const options: model_capabilities.ResolvedProviderOptions = .{
+            .reasoning = effort("high"),
+            .effort_updates = .{ .listed = .fromSlice(&listed) },
+        };
+        var recorded: agent_stream_provider_contract.RequestEffort = .{};
+        const body = try buildAgentRequest(alloc, .{
+            .model = case.model,
+            .instructions = &.{},
+            .messages = case.messages,
+            .tool_choice = .auto,
+            .provider_options = options,
+            .effort_out = &recorded,
+        });
+        defer alloc.free(body);
+        try std.testing.expectEqualStrings("high", options.reasoning.?.label());
+        try std.testing.expectEqualStrings(case.recorded, recorded.slice().?);
     }
 }
 

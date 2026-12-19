@@ -165,10 +165,14 @@ pub fn buildRequest(
     if (outbound.max_output_tokens) |limit| {
         if (limit != 0) outbound.max_output_tokens = null;
     }
-    return gemini_interactions_protocol.build_request(alloc, outbound, .{
+    const body = try gemini_interactions_protocol.build_request(alloc, outbound, .{
         .provider = .google,
         .thinking_level = thinking_level,
     });
+    if (request.effort_out) |effort_out| {
+        effort_out.set(if (thinking_level) |level| @tagName(level) else null);
+    }
+    return body;
 }
 
 fn buildRequestForProvider(
@@ -1332,6 +1336,8 @@ test "Google Gemini buildRequest uses .google provider and validates thinking le
     };
     const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Be concise." }};
     const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hi." }};
+    var effort_out: stream_provider.RequestEffort = .{};
+    effort_out.set("high");
     const body = try buildRequest(alloc, .{
         .model = "gemini-4-hydrogen",
         .instructions = &instructions,
@@ -1340,6 +1346,7 @@ test "Google Gemini buildRequest uses .google provider and validates thinking le
         .tool_choice = .auto,
         .provider_options = .{ .reasoning = .auto },
         .max_output_tokens = 65_536,
+        .effort_out = &effort_out,
     });
     defer alloc.free(body);
 
@@ -1349,6 +1356,17 @@ test "Google Gemini buildRequest uses .google provider and validates thinking le
     // Auto names no level: Google uses the model's own default.
     try std.testing.expect(std.mem.find(u8, body, "thinking_level") == null);
     try std.testing.expect(std.mem.find(u8, body, "\"max_output_tokens\"") == null);
+    try std.testing.expect(effort_out.slice() == null);
+
+    const high = try buildRequest(alloc, .{
+        .model = "gemini-4-hydrogen",
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .reasoning = types.ReasoningEffort.literal("high") },
+        .effort_out = &effort_out,
+    });
+    defer alloc.free(high);
+    try std.testing.expectEqualStrings("high", effort_out.slice().?);
 
     try std.testing.expectError(
         error.UnsupportedGoogleThinkingLevel,

@@ -173,6 +173,7 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
         if (request.model_calls) |sink| sink.record(model_call_record.ofError(
             sink.provider,
             request.model,
+            attempt_evidence.sentEffort(delivery.load()),
             callPurpose(request.purpose),
             started_ms,
             io_mod.milliTimestamp(),
@@ -189,6 +190,7 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
     if (request.model_calls) |sink| sink.record(model_call_record.ofSinkResult(
         sink,
         request.model,
+        attempt_evidence.sentEffort(delivery.load()),
         callPurpose(request.purpose),
         started_ms,
         io_mod.milliTimestamp(),
@@ -599,7 +601,16 @@ pub const CompactorCaller = struct {
                 .cooperative_pulse = self.cooperative_transport_pulse,
             },
         ) catch |err| {
-            if (self.model_calls) |sink| sink.record(model_call_record.ofError(sink.provider, self.model, .compaction, started_ms, io_mod.milliTimestamp(), err == error.Cancelled, err));
+            if (self.model_calls) |sink| sink.record(model_call_record.ofError(
+                sink.provider,
+                self.model,
+                attempt_evidence.sentEffort(delivery.load()),
+                .compaction,
+                started_ms,
+                io_mod.milliTimestamp(),
+                err == error.Cancelled,
+                err,
+            ));
             return switch (err) {
                 error.Cancelled => error.Cancelled,
                 error.OutOfMemory => error.OutOfMemory,
@@ -607,7 +618,7 @@ pub const CompactorCaller = struct {
             };
         };
         defer streamed.deinit(alloc);
-        if (self.model_calls) |sink| sink.record(model_call_record.ofSinkResult(sink, self.model, .compaction, started_ms, io_mod.milliTimestamp(), &streamed, stoppedBeforeEnd(&streamed, call.cancel_flag, true)));
+        if (self.model_calls) |sink| sink.record(model_call_record.ofSinkResult(sink, self.model, attempt_evidence.sentEffort(delivery.load()), .compaction, started_ms, io_mod.milliTimestamp(), &streamed, stoppedBeforeEnd(&streamed, call.cancel_flag, true)));
         const completion = switch (streamed) {
             .failed => |failure| {
                 if (failure.kind == .unauthorized) return .{ .unauthorized = .{ .renews_credential_on_replay = failure.renews_credential_on_replay } };
@@ -1259,6 +1270,90 @@ test "a provider compaction request rejected with 401 is sent once more with the
                 try testing.expectEqualStrings("kind=unauthorized", failure.detail);
             },
         }
+    }
+}
+
+test "a provider compaction request records effort only when delivery is possible" {
+    const testing = std.testing;
+    const Transport = enum { refused, reset, completed };
+    const Fake = struct {
+        transport: Transport,
+        recorded: agent_stream_provider.RequestEffort = .{},
+        record_count: usize = 0,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            request.data().effort_out.?.set(request.provider_options.reasoning.?.label());
+            if (self.transport == .refused) return error.ConnectionRefused;
+            request.delivery.markPossiblySent();
+            if (self.transport == .reset) return error.ConnectionResetByPeer;
+            return .{ .completed = .{
+                .completion = .{
+                    .content = try alloc.dupe(u8, "block summary"),
+                    .finish_reason = .stop,
+                    .provider_state_json = try alloc.dupe(u8, "[{\"type\":\"text\"}]"),
+                },
+                .ownership = .owned,
+            } };
+        }
+
+        fn record(raw: *anyopaque, value: types.ModelCallRecord) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.recorded.set(value.effort);
+            self.record_count += 1;
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .anthropic;
+        }
+
+        fn holdsBlock(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
+            return true;
+        }
+    };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "instructions" }};
+    const history = [_]types.ChatMessage{ .{ .role = .user, .content = "hi" }, .{ .role = .assistant, .content = "ok" } };
+    var cancel = std.atomic.Value(bool).init(false);
+    for ([_]struct { transport: Transport, want: ?[]const u8 }{
+        .{ .transport = .refused, .want = null },
+        .{ .transport = .reset, .want = "high" },
+        .{ .transport = .completed, .want = "high" },
+    }) |case| {
+        var fake: Fake = .{ .transport = case.transport };
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{
+                .context = &fake,
+                .stream_fn = Fake.stream,
+                .provider_compaction_fn = Fake.providerCompaction,
+                .holds_compaction_block_fn = Fake.holdsBlock,
+            },
+            .provider = .gateway,
+            .model = "m",
+            .api_key = "key",
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .conversation = .{ .model = "m", .instructions = &instructions, .messages = &history, .tools = .{ .advertised_names = &.{"shell"} }, .tool_choice = .auto, .provider_options = .{ .reasoning = types.ReasoningEffort.literal("high") } },
+            .model_calls = .{ .context = &fake, .record_fn = Fake.record, .provider = "gateway" },
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{ .older = null, .cancel_flag = &cancel, .trace_ctx = .{} });
+        switch (reply) {
+            .block => |block| {
+                testing.allocator.free(block.provider);
+                testing.allocator.free(block.text);
+                testing.allocator.free(block.parts_json);
+            },
+            .failed => |failure| testing.allocator.free(failure.detail),
+        }
+        try testing.expectEqual(@as(usize, 1), fake.record_count);
+        if (case.want) |want| try testing.expectEqualStrings(want, fake.recorded.slice().?) else try testing.expect(fake.recorded.slice() == null);
     }
 }
 

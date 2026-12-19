@@ -127,9 +127,10 @@ pub fn buildRequest(
     }
     try writer.writeByte('}');
 
-    if (request.provider_options.reasoning) |effort| {
+    const serialized_effort: ?[]const u8 = if (request.provider_options.reasoning) |*effort| effort.label() else null;
+    if (serialized_effort) |label| {
         try writer.writeAll(",\"reasoning\":{\"effort\":");
-        try text_utils.writeJsonCompact(effort.label(), writer);
+        try text_utils.writeJsonCompact(label, writer);
         try writer.writeAll(",\"summary\":\"auto\"}");
     }
     // xAI exposes Fast mode as its priority service tier; the subscription
@@ -137,7 +138,9 @@ pub fn buildRequest(
     if (request.provider_options.fast) try writer.writeAll(",\"service_tier\":\"priority\"");
     if (request.max_output_tokens) |limit| try writer.print(",\"max_output_tokens\":{d}", .{limit});
     try writer.writeByte('}');
-    return out.toOwnedSlice();
+    const body = try out.toOwnedSlice();
+    if (request.effort_out) |effort_out| effort_out.set(serialized_effort);
+    return body;
 }
 
 fn buildRequestForProvider(
@@ -535,6 +538,7 @@ test "xAI Grok request uses Responses input and converts AI SDK tool schemas" {
         },
         .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "contents" },
     };
+    var effort_out: stream_provider.RequestEffort = .{};
     const body = try buildRequest(std.testing.allocator, .{
         .model = "grok-4.20",
         .instructions = &instructions,
@@ -543,6 +547,7 @@ test "xAI Grok request uses Responses input and converts AI SDK tool schemas" {
         .tool_choice = .auto,
         .provider_options = .{ .reasoning = types.ReasoningEffort.literal("high"), .fast = true },
         .max_output_tokens = 4096,
+        .effort_out = &effort_out,
     });
     defer std.testing.allocator.free(body);
 
@@ -554,6 +559,7 @@ test "xAI Grok request uses Responses input and converts AI SDK tool schemas" {
     try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":{\"effort\":\"high\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"service_tier\":\"priority\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"max_output_tokens\":4096") != null);
+    try std.testing.expectEqualStrings("high", effort_out.slice().?);
 }
 
 test "xAI Grok fast requests use the priority service tier" {
