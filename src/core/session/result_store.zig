@@ -252,23 +252,31 @@ pub fn isImageHandle(handle: []const u8) bool {
     return std.mem.startsWith(u8, handle, "image-result-");
 }
 
+const load_scratch_allocator: Allocator = if (@import("builtin").is_test)
+    std.testing.allocator
+else
+    std.heap.c_allocator;
+
 pub fn loadToolImages(alloc: Allocator, capability: *session_child_store.SessionChildCapability, handle: []const u8) ![]types.ToolImage {
     if (!isImageHandle(handle)) return error.InvalidResultHandle;
-    var reader = try openReaderManaged(alloc, capability, handle);
+    // Keep artifact reads and JSON parsing off `alloc`, which is often a
+    // request or turn arena that cannot reclaim temporary buffers early.
+    const scratch = load_scratch_allocator;
+    var reader = try openReaderManaged(scratch, capability, handle);
     defer reader.deinit();
     if (reader.size > image_data.max_result_frame_bytes) return error.ResultTooLarge;
-    const bytes = try reader.readPage(alloc, 0, image_data.max_result_frame_bytes);
-    defer alloc.free(bytes);
+    const bytes = try reader.readPage(scratch, 0, image_data.max_result_frame_bytes);
+    defer scratch.free(bytes);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     if (!handleMatchesContentDigest(handle, digest)) return error.ImageArtifactChanged;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var parsed = try std.json.parseFromSlice(std.json.Value, scratch, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .array) return error.InvalidImageArtifact;
-    const images = try session_codec.parsePersistedToolImages(alloc, parsed.value.array.items);
-    errdefer types.freeToolImages(alloc, images);
-    if (images.len != parsed.value.array.items.len) return error.InvalidImageArtifact;
-    return images;
+    const parsed_images = try session_codec.parsePersistedToolImages(scratch, parsed.value.array.items);
+    defer types.freeToolImages(scratch, parsed_images);
+    if (parsed_images.len != parsed.value.array.items.len) return error.InvalidImageArtifact;
+    return try types.dupeToolImages(alloc, parsed_images);
 }
 
 pub fn storeLargeResultManaged(
@@ -1746,6 +1754,41 @@ test "stored tool images round trip and reject changed artifacts" {
     entry.deinit(alloc);
     try std.testing.expectError(error.ImageArtifactChanged, loadToolImages(alloc, &capability, handle));
     try std.testing.expectError(error.InvalidHandle, loadToolImages(alloc, &capability, "image-result-../../elsewhere"));
+}
+
+test "loadToolImages keeps read and parse scratch off the caller allocator" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "images");
+    const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "images");
+    defer alloc.free(path);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, path, .tool_results, .writable);
+    defer capability.deinit();
+
+    const raw = try alloc.alloc(u8, 64 * 1024);
+    defer alloc.free(raw);
+    @memset(raw, 0x5a);
+    @memcpy(raw[0..8], "\x89PNG\r\n\x1a\n");
+    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(raw.len));
+    defer alloc.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, raw);
+
+    const handle = try storeToolImages(alloc, &capability, "frame", "read_file", &.{.{
+        .data = encoded,
+        .mime_type = @constCast("image/png"),
+    }});
+    defer alloc.free(handle);
+
+    var counting: testing_allocator.Counting = .{};
+    const loaded = try loadToolImages(counting.allocator(), &capability, handle);
+    defer types.freeToolImages(counting.allocator(), loaded);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.len);
+    try std.testing.expectEqualStrings(encoded, loaded[0].data);
+    try std.testing.expectEqualStrings("image/png", loaded[0].mime_type);
+    // Only the returned ToolImage slice and its fields should allocate on the caller's allocator.
+    try std.testing.expect(counting.requested_bytes < encoded.len + 4096);
 }
 
 test "a result under the inline cap stays inline with full copy behind handle" {
