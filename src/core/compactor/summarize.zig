@@ -114,9 +114,11 @@ pub const Request = struct {
     /// Extra instructions for the summary, such as the user's PreCompact hooks gave; null for none.
     instructions: ?[]const u8 = null,
     /// False asks no model: the turns are saved and written out with their
-    /// user messages, final replies and tool lines exact, and no notes, and
-    /// the previous compaction is not folded away. The provider's own block
-    /// stands for the turns; this text is what any other model reads.
+    /// user messages, final replies and tool lines exact, and no notes. The
+    /// previous compaction's turns stay in view while the text fits
+    /// `max_text_tokens`, and past it leave, saved whole as its ledger
+    /// (`foldWithoutNotes`). The provider's own block stands for the turns;
+    /// this text is what any other model reads.
     notes: bool = true,
     /// The name of a call to fx's toolbox tool, or null where there is none
     /// (`compactor.Request.toolbox_name`).
@@ -248,7 +250,10 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
         const part_lists = &lists[index % 2];
         _ = part_lists.reset(.retain_capacity);
         const compacted = try compactPart(alloc, kept_state.allocator(), part_lists.allocator(), part, users, model, store, part_fold);
-        if (end == request.turns.len) return finish(alloc, compacted, request.max_text_tokens);
+        if (end == request.turns.len) {
+            const within = if (request.notes) compacted else try foldWithoutNotes(alloc, fold_state.allocator(), compacted, request, store);
+            return finish(alloc, within, request.max_text_tokens);
+        }
         earlier = compacted;
         start = end;
     }
@@ -371,6 +376,30 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
         },
         .fold = .{ .ledger = number, .text = text, .summary = previous.earlier },
     };
+}
+
+/// `compacted`, written without notes, within `request.max_text_tokens`.
+/// Without notes nothing stands in for the previous compaction's turns, so
+/// they stay in view word for word while the text fits. Past it the previous
+/// compaction is saved whole as the next ledger and leaves the view, as a
+/// fold with notes does, keeping the summary it had; no model is asked.
+/// Without a store it cannot be saved, so it stays. `arena` owns what this
+/// adds; the rest is borrowed from `compacted`.
+fn foldWithoutNotes(alloc: Allocator, arena: Allocator, compacted: Compacted, request: Request, store: ?compacted_records.Store) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!Compacted {
+    const saved = store orelse return compacted;
+    const previous = request.earlier orelse return compacted;
+    if (!previous.saved or !foldable(previous)) return compacted;
+    const before = try renderedTokens(alloc, compacted, null);
+    if (before <= request.max_text_tokens) return compacted;
+    const folded = try foldPrevious(arena, previous, saved);
+    // The text starts with the previous compaction's turns and entries
+    // (`checkpoint.shapeProblem`), and without notes it adds no entries.
+    var within = compacted;
+    within.turns = compacted.turns[previous.turns.len..];
+    within.entries = folded.earlier.entries;
+    within.ledger_count = folded.fold.ledger;
+    trace.log(false, "compacted text without notes over its room; the previous compaction left the view, saved whole as L{d} tokens={d} limit={d}", .{ folded.fold.ledger, before, request.max_text_tokens });
+    return within;
 }
 
 /// The first line of a saved ledger, naming the last turn and tool call it
@@ -2998,6 +3027,93 @@ test "a turn compacted 40 times inside it keeps its checkpoint the size of its v
     var ended = try compact(testing.allocator, .{ .model = "m", .earlier = previous.?.compacted, .turns = &ended_part }, model.model(), store.store());
     defer ended.deinit();
     try testing.expectEqualStrings(expected.items, store.find(.turn, 1).?);
+}
+
+/// `count` worked turns numbered from `first`, each with a 2 KB user
+/// message, a 3 KB final reply and one shell call with a 4 KB result.
+fn nativeTurns(arena: Allocator, first: usize, count: usize) Allocator.Error![]const Turn {
+    const turns = try arena.alloc(Turn, count);
+    for (turns, first..) |*turn, n| {
+        const id = try arena.print("call-{d}", .{n});
+        const items = try arena.alloc(Item, 4);
+        items[0] = .{ .assistant = "Checking." };
+        items[1] = .{ .tool_call = .{ .id = id, .name = "shell", .arguments = try arena.print("{{\"command\":\"make target-{d}\"}}", .{n}) } };
+        items[2] = .{ .tool_result = .{ .call_id = id, .name = "shell", .output = try std.mem.concat(arena, u8, &.{ try arena.print("OUT_{d}_", .{n}), text_utils.repeat("o", 4000) }) } };
+        items[3] = .{ .assistant = try std.mem.concat(arena, u8, &.{ try arena.print("FINAL_{d}_", .{n}), text_utils.repeat("f", 3000) }) };
+        turn.* = .{ .user = try std.mem.concat(arena, u8, &.{ try arena.print("ASK_{d}_", .{n}), text_utils.repeat("u", 2000) }), .items = items };
+    }
+    return turns;
+}
+
+test "compactions without notes, as a provider's block asks, keep their text within its room and ask no model" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var model = FakeModel{};
+    defer model.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var previous: ?Result = null;
+    defer if (previous) |*kept| kept.deinit();
+    const room = 40_000;
+    for (0..40) |step| {
+        const earlier = if (previous) |kept| kept.compacted else null;
+        // As `compactor.compactWithProvider` asks: no notes.
+        var next = try compact(testing.allocator, .{ .model = "m", .earlier = earlier, .turns = try nativeTurns(arena, step * 10 + 1, 10), .notes = false, .max_text_tokens = room }, model.model(), store.store());
+        errdefer next.deinit();
+        try testing.expect(tokens(&.{next.text}) <= room);
+        // The newest turns are always in view word for word.
+        try testing.expect(std.mem.find(u8, next.text, try arena.print("ASK_{d}_", .{step * 10 + 10})) != null);
+        try testing.expect(std.mem.find(u8, next.text, try arena.print("FINAL_{d}_", .{step * 10 + 10})) != null);
+        if (previous) |*kept| kept.deinit();
+        previous = next;
+    }
+    try testing.expectEqual(@as(usize, 0), model.calls);
+}
+
+test "without notes the earlier turns stay in view while they fit; past the room they leave for their ledger, and the rules and summary stay" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // fx's own compaction files the user's rule, a status and an open step,
+    // and summarizes nothing yet.
+    var notes_model = FakeModel{ .reply = sample_notes ++ "\n\nRules:\nR1 (M1): \"It fails on main\"\n\nStatus:\nS1 (T1): the build fails at src/a.zig:4\n\nOpen:\nO1 (M1): run the tests after the fix" };
+    defer notes_model.deinit();
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = &sample }, notes_model.model(), store.store());
+    defer first.deinit();
+
+    // A provider's block then compacts twice, without notes.
+    var model = FakeModel{};
+    defer model.deinit();
+    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = try nativeTurns(arena, 3, 2), .notes = false, .max_text_tokens = 100_000 }, model.model(), store.store());
+    defer second.deinit();
+    // Within the room, what another model reads keeps every earlier turn
+    // word for word.
+    try testing.expectEqual(@as(usize, 0), second.compacted.ledger_count);
+    try testing.expect(std.mem.find(u8, second.text, "Fix the build.") != null);
+    try testing.expect(std.mem.find(u8, second.text, "ASK_3_") != null);
+
+    const room = 4_000;
+    var third = try compact(testing.allocator, .{ .model = "m", .earlier = second.compacted, .turns = try nativeTurns(arena, 5, 2), .notes = false, .max_text_tokens = room }, model.model(), store.store());
+    defer third.deinit();
+    // Past it, the second compaction is saved whole as L1 and leaves; the
+    // newest turns, the rule and the earlier summary stay.
+    try testing.expectEqual(@as(usize, 1), third.compacted.ledger_count);
+    try testing.expect(tokens(&.{third.text}) <= room);
+    const saved = store.find(.ledger, 1).?;
+    try testing.expect(std.mem.find(u8, saved, "Fix the build.") != null);
+    try testing.expect(std.mem.find(u8, saved, "ASK_3_") != null);
+    try testing.expect(std.mem.find(u8, third.text, "Fix the build.") == null);
+    try testing.expect(std.mem.find(u8, third.text, "ASK_5_") != null);
+    try testing.expect(std.mem.find(u8, third.text, "R1 (M1): \"It fails on main\"") != null);
+    // No model wrote anything after the fold, so the status and the open
+    // step stay in view as they were.
+    try testing.expect(std.mem.find(u8, third.text, "S1 (T1): the build fails at src/a.zig:4") != null);
+    try testing.expect(std.mem.find(u8, third.text, "O1 (M1): run the tests after the fix") != null);
+    try testing.expect(std.mem.find(u8, third.text, "Earlier compactions are saved whole as L1") != null);
+    try testing.expectEqual(@as(usize, 0), model.calls);
 }
 
 test "a turn whose earlier part cannot be read saves a record that says it is partial" {

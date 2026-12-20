@@ -916,6 +916,92 @@ test "a provider's block counts the raw turns it keeps, as fx's own summary does
     try std.testing.expectEqual(result.retained_history.len, result.checkpoint.kept_turns);
 }
 
+test "a provider's block over a text past its room folds fx's text into its ledger, keeps the block and kept turns, and sends no summary request" {
+    const Provider = struct {
+        var sends: usize = 0;
+        var blocks: usize = 0;
+
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            sends += 1;
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn writeBlock(_: *anyopaque, alloc: Allocator, _: ProviderCall) CallError!ProviderReply {
+            blocks += 1;
+            return .{ .block = .{ .provider = try alloc.dupe(u8, "gateway"), .text = try alloc.print("provider summary {d}", .{blocks}), .parts_json = try alloc.dupe(u8, "[]") } };
+        }
+
+        // Each turn as the model saw it: its user message, then its reply.
+        fn appendTurns(alloc: Allocator, messages: *std.ArrayList(types.ChatMessage), turns: []const types.HistoryTurn) AppendMessagesError!void {
+            for (turns) |turn| switch (turn) {
+                .assistant => |entry| {
+                    try messages.append(alloc, .{ .role = .user, .content = entry.user.text, .context_origin = .user_turn });
+                    try messages.append(alloc, .{ .role = .assistant, .content = entry.assistant });
+                },
+                else => {},
+            };
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = records.MemoryStore{ .alloc = std.testing.allocator };
+    defer store.deinit();
+    var unused: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    const caller: ModelCaller = .{
+        .context = &unused,
+        .vtable = &.{ .capabilities = Provider.capabilities, .send = Provider.send, .compact_with_provider = Provider.writeBlock },
+        .model = "openai/gpt-6.1-sol",
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .sends_after_conversation = true,
+        .provider_compaction = .openai,
+    };
+    const token_estimate = @import("../shared/token_estimate.zig");
+    // Turns of about 600 tokens: the newest two stay after the block, and
+    // fx's text has room for about five.
+    const size: Size = .{ .compact_at_tokens = 12_000, .usable_tokens = 120_000 };
+    const turn_text = text_utils.repeat("words ", 200);
+    var history: std.ArrayList(types.HistoryTurn) = .empty;
+    for (0..8) |n| try history.append(arena, .{ .assistant = .{ .user = .{ .text = try arena.print("ASK_{d} {s}", .{ n, turn_text }) }, .assistant = try arena.print("REPLY_{d} {s}", .{ n, turn_text }) } });
+    var first = (try compact(std.testing.allocator, std.testing.allocator, .{ .history = history.items, .append_messages = Provider.appendTurns, .toolbox_name = null, .size = size, .caller = caller, .records = store.store(), .cancel_flag = &cancel, .trace_ctx = .{} })).?;
+    defer first.deinit();
+    const first_payload = (try checkpoint.parse(arena, first.checkpoint.summary)).?;
+    try std.testing.expectEqual(@as(usize, 0), first_payload.ledger_count);
+
+    // The next turns go after the first checkpoint and the turns it kept.
+    var next_history: std.ArrayList(types.HistoryTurn) = .empty;
+    try next_history.append(arena, .{ .compacted_summary = first.checkpoint });
+    try next_history.appendSlice(arena, first.retained_history);
+    for (8..16) |n| try next_history.append(arena, .{ .assistant = .{ .user = .{ .text = try arena.print("ASK_{d} {s}", .{ n, turn_text }) }, .assistant = try arena.print("REPLY_{d} {s}", .{ n, turn_text }) } });
+    var second = (try compact(std.testing.allocator, std.testing.allocator, .{ .history = next_history.items, .append_messages = Provider.appendTurns, .toolbox_name = null, .size = size, .caller = caller, .records = store.store(), .cancel_flag = &cancel, .trace_ctx = .{} })).?;
+    defer second.deinit();
+
+    const payload = (try checkpoint.parse(arena, second.checkpoint.summary)).?;
+    // The block and the turns it keeps are the provider's, as before.
+    const block = (try checkpoint.providerBlock(arena, second.checkpoint.summary)).?;
+    try std.testing.expectEqualStrings("provider summary 2", block.text);
+    try std.testing.expect(second.retained_history.len > 0);
+    try std.testing.expectEqual(second.retained_history.len, second.checkpoint.kept_turns);
+    // fx's text of the turns stays within its room: the first compaction's
+    // turns left it, saved whole as L1, which the text names.
+    try std.testing.expectEqual(@as(usize, 1), payload.ledger_count);
+    const ledger_text = (try store.store().read(arena, "compacted-L1.txt", 1 << 20));
+    try std.testing.expect(std.mem.find(u8, ledger_text, "ASK_0 ") != null);
+    try std.testing.expect(std.mem.find(u8, second.model_text, "ASK_0 ") == null);
+    try std.testing.expect(std.mem.find(u8, second.model_text, "Earlier compactions are saved whole as L1") != null);
+    for (payload.turns) |turn| try std.testing.expect(turn.number > first_payload.turn_count);
+    try std.testing.expect(token_estimate.textTokens(second.model_text) <= size.compactedTokens(0));
+    // No model wrote any of it.
+    try std.testing.expectEqual(@as(usize, 0), Provider.sends);
+    try std.testing.expectEqual(@as(usize, 2), Provider.blocks);
+}
+
 test "a compaction that gets no provider block says why before fx writes its own summary" {
     const Provider = struct {
         fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
