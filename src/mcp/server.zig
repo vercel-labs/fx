@@ -599,7 +599,12 @@ pub const Server = struct {
         };
         if (r.listen_key) |key| try r.closeKey(key, .forgotten);
         r.listen_key = null;
-        r.timers.clearRetainingCapacity();
+        // A refresh belongs to the login, which outlives the link: its
+        // deadline stays, so it still ends (`request.Timeouts.refresh_ms`).
+        var i: usize = 0;
+        while (i < r.timers.items.len) {
+            if (r.timers.items[i].kind == .refresh) i += 1 else _ = r.timers.swapRemove(i);
+        }
         r.held_sends.clearRetainingCapacity();
         // An initialized notification still unanswered: its POST goes too.
         if (r.initialized_key) |key| try r.closeKey(key, .forgotten);
@@ -2818,6 +2823,29 @@ fn pageTestServer(r: *Server) !void {
         .link = .{ .http = .{ .url = "http://127.0.0.1:1/mcp", .max_in_flight = 0 } },
         .client = .{ .info = .{ .name = "test", .version = "0" } },
     });
+}
+
+test "a dropped link keeps the deadline of a refresh already on its way" {
+    var r: Server = undefined;
+    // No request goes out: the refresh waits for a place, and there is none.
+    try r.init(std.testing.io, std.testing.allocator, .{
+        .link = .{ .http = .{ .url = "http://127.0.0.1:1/mcp", .max_in_flight = 0 } },
+        .client = .{ .info = .{ .name = "test", .version = "0" } },
+        .auth = .{ .saved = "{\"access\":\"at1\",\"refresh\":\"rt1\",\"expires_at_ms\":1,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:1/token\"," ++
+            "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:1/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}" },
+    });
+    defer r.deinit();
+    // A request with an expired token waits for a refresh, which goes out with its deadline.
+    try r.auth.beforeSend(aux_base - 1);
+    try r.runAuth(null);
+    const sent = r.auth.refresh_key;
+    try std.testing.expect(sent != 0);
+    try r.reset();
+    // The refresh is the login's, not the link's: it still ends by its deadline (`request.Timeouts.refresh_ms`).
+    try std.testing.expectEqual(sent, r.auth.refresh_key);
+    var armed = false;
+    for (r.timers.items) |t| armed = armed or (t.kind == .refresh and t.kind.refresh == sent);
+    try std.testing.expect(armed);
 }
 
 fn failurePage(code: i64) @FieldType(wire.Response, "body") {
