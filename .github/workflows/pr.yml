@@ -3731,6 +3731,710 @@ jobs:
   # ---- area: product ---- end
 
   # ---- area: platform ---- start
+  # fx and every unit test binary, compiled for each macOS target and run on
+  # none (build.zig `test-compile`), so a macOS compile error fails the pull
+  # request here even when the macOS group is not chosen. Nothing links, so
+  # this does not replace the macOS arm64 build or the macOS x86_64 build.
+  macos-compile:
+    name: macOS compile (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-macos, x86_64-macos]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-macos-compile-${{ matrix.target }}
+
+      - name: Compile fx and its unit tests
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          # The list of every test file, as the unit test shards write it.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          zig build test-compile -Dtarget="$TARGET" -Doptimize=ReleaseSafe --summary all
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  # Cross-compiled macOS x86_64 link check on Linux. Intel Mac runners are
+  # reserved for post-merge release checks, so pull requests verify that the
+  # x86_64 Mach-O binary builds and links cleanly here.
+  macos-x86_64-build:
+    name: Build fx (macOS x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-macos-x86_64-ReleaseSafe
+
+      - name: Build
+        run: zig build -Dtarget=x86_64-macos -Doptimize=ReleaseSafe
+
+      - name: Verify Mach-O binary
+        run: |
+          file zig-out/bin/fx
+          file zig-out/bin/fx | grep -Eq 'Mach-O 64-bit.*x86_64'
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  linux-arm64-build:
+    name: Build fx (Linux arm64, ReleaseSafe)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-linux-arm64-ReleaseSafe
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+
+      - name: Smoke test fresh binary
+        run: scripts/smoke-binary.sh zig-out/bin/fx
+
+      - name: Check the binary's static thread-local storage
+        run: python3 -m scripts.check_static_tls zig-out/bin/fx
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  linux-arm64-unit:
+    name: Unit tests (Linux arm64, ${{ matrix.label }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {shard: 0, label: "1/8"}
+          - {shard: 1, label: "2/8"}
+          - {shard: 2, label: "3/8"}
+          - {shard: 3, label: "4/8"}
+          - {shard: 4, label: "5/8"}
+          - {shard: 5, label: "6/8"}
+          - {shard: 6, label: "7/8"}
+          - {shard: 7, label: "8/8"}
+          - {shard: other, label: "other builds"}
+    env:
+      UNIT_SHARD: ${{ matrix.shard }}
+      TEST_TIMEOUT_SECONDS: 2100
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-unit-linux-arm64-ReleaseSafe-${{ matrix.shard }}
+
+      - name: Install zsh
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+
+      - name: Test
+        env:
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
+        run: |
+          started_at=$SECONDS
+          elapsed() { printf 'Unit tests elapsed: %ss\n' "$((SECONDS - started_at))"; }
+          trap elapsed EXIT
+          if [ "$UNIT_SHARD" = other ]; then
+            printf 'Unit test builds besides fx'"'"'s own: zig build test-other\n'
+            timeout "${TEST_TIMEOUT_SECONDS}s" zig build test-other -Doptimize=ReleaseSafe --summary all --test-timeout 300s
+            exit 0
+          fi
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
+          mapfile -t filters < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 300s
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  # macOS arm64 unit tests in shards, ported from macos.yml. Restores main's
+  # newest entry, which macos-zig-cache.yml saves.
+  macos-unit:
+    name: macOS arm64 unit tests (shard ${{ matrix.label }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      UNIT_SHARD: ${{ matrix.shard }}
+      UNIT_SHARD_COUNT: ${{ strategy.job-total }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 0
+            label: "1/4"
+          - shard: 1
+            label: "2/4"
+          - shard: 2
+            label: "3/4"
+          - shard: 3
+            label: "4/4"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}
+
+      - name: Test signing and release routing
+        if: matrix.shard == 0
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos -q
+
+      - name: Run unit tests
+        shell: bash
+        run: |
+          started_at=$SECONDS
+          elapsed() { printf 'Unit tests elapsed: %ss\n' "$((SECONDS - started_at))"; }
+          trap elapsed EXIT
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
+          # macOS has bash 3.2, which has no mapfile.
+          filters=()
+          while IFS= read -r filter; do
+            filters+=("$filter")
+          done < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          if [ "$UNIT_SHARD" = 0 ]; then
+            step="test"
+          fi
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 10m
+
+  macos-build:
+    name: macOS arm64 build
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test the binary size report script with macOS bash
+        run: |
+          /bin/bash --version | head -n 1
+          python3 -m unittest scripts.tests.test_binary_size.CompareStepShellTests -v
+
+      # Restores main's newest entry, which macos-zig-cache.yml saves.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: macos-build-ReleaseSafe-baseline
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+
+      - name: Smoke test fresh binary
+        run: scripts/smoke-binary.sh zig-out/bin/fx
+
+      - name: Share the binary with the E2E shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-macos-arm64
+          path: zig-out/bin/fx
+          retention-days: 1
+          if-no-files-found: error
+
+  # macOS platform E2E shards (ported from macos.yml, split into 6 shards to
+  # cut wall time and with retries disabled so a pass on retry cannot hide a
+  # race).
+  macos-e2e:
+    name: macOS arm64 platform E2E (shard ${{ matrix.shard.label }})
+    needs: [plan, macos-build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - index: 0
+            label: "1/6"
+          - index: 1
+            label: "2/6"
+          - index: 2
+            label: "3/6"
+          - index: 3
+            label: "4/6"
+          - index: 4
+            label: "5/6"
+          - index: 5
+            label: "6/6"
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_REQUIRE_TMUX: "1"
+      SHARD_INDEX: ${{ matrix.shard.index }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download the shared binary
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-macos-arm64
+          path: zig-out/bin
+
+      - name: Restore the executable bit
+        run: chmod +x zig-out/bin/fx
+
+      # Some E2E fixtures build small Zig helpers.
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          use-cache: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install E2E system dependencies
+        run: |
+          command -v tmux >/dev/null 2>&1 || brew install tmux
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+          zsh --version
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Install the GNU tools the runner E2E files need
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install --quiet bash coreutils findutils
+
+      - name: Run this shard of the macOS platform E2E files
+        working-directory: tests/e2e
+        shell: bash
+        env:
+          FX_E2E_ARTIFACT_DIR: ${{ runner.temp }}/fx-e2e-evidence
+          FX_E2E_NO_RETRY: "1"
+        run: |
+          bun ci-shards.ts --shard-count "${{ strategy.job-total }}" --shard-index "$SHARD_INDEX" \
+            --only macos-platform-tests.json --weights macos-shard-weights.json > "$RUNNER_TEMP/fx-macos-shard.txt"
+          files=()
+          while IFS= read -r test_file; do
+            files+=("$test_file")
+          done < "$RUNNER_TEMP/fx-macos-shard.txt"
+          test "${#files[@]}" -gt 0
+          printf 'Running %s macOS platform E2E files:\n' "${#files[@]}"
+          printf '  %s\n' "${files[@]}"
+          ./ci-run-files.sh "${files[@]}"
+
+      - name: Keep what a failing E2E row saw
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-macos-e2e-evidence-shard-${{ matrix.shard.index }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fx-e2e-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Real fx processes take the MCP credential store's lock on the macOS
+  # Keychain, slowed, frozen, and killed, and TLC checks each run against
+  # tests/tla/mcp_host/StoreLockBudget.tla.
+  macos-store-lock:
+    name: macOS arm64 MCP store lock driver
+    needs: [plan, macos-build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos')
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the shared binary
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-macos-arm64
+          path: zig-out/bin
+
+      - name: Restore the executable bit
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Drive the Keychain store's lock along the model
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          bun test ./tests/tla/drivers/mcp_host/store-lock-budget.test.ts
+
+  # Native libfx Node-API addon build and load test on macOS arm64 (ported from
+  # the sdk_native branch of macos.yml as its own parallel job).
+  macos-sdk-native:
+    name: macOS arm64 native SDK addon
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'macos-sdk-native')
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          use-cache: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build and load the native SDK addon
+        run: |
+          zig build libfx-napi -Dnapi-surface=core
+          npm run --prefix sdk test:node-napi
+
+  # ThreadSanitizer unit tests (ported from the PR part of tsan.yml, split into
+  # 8 shards plus other builds to match pr.yml's UNIT_SHARD_COUNT). Reports
+  # races in the job summary and uploads the full log without failing on races.
+  tsan:
+    name: Unit tests with ThreadSanitizer (${{ matrix.label }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tsan')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {shard: 0, label: "1/8"}
+          - {shard: 1, label: "2/8"}
+          - {shard: 2, label: "3/8"}
+          - {shard: 3, label: "4/8"}
+          - {shard: 4, label: "5/8"}
+          - {shard: 5, label: "6/8"}
+          - {shard: 6, label: "7/8"}
+          - {shard: 7, label: "8/8"}
+          - {shard: other, label: "other builds"}
+    env:
+      UNIT_SHARD: ${{ matrix.shard }}
+      TSAN_OPTIONS: halt_on_error=0:abort_on_error=0:exitcode=0:atexit_sleep_ms=0
+    steps:
+      - uses: actions/checkout@v4
+
+      # Restores main's unit-test cache for the dependencies, compiler_rt, and
+      # libc it keeps. This job never saves a cache.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-unit-ReleaseSafe-0
+
+      - name: Run the unit tests
+        id: tests
+        timeout-minutes: 80
+        run: |
+          set -o pipefail
+          if [ "$UNIT_SHARD" = other ]; then
+            printf 'Unit test builds besides fx'"'"'s own: zig build test-other\n'
+            zig build test-other -Doptimize=ReleaseSafe -Dsanitize-thread=true --summary all --test-timeout 300s 2>&1 | tee -a tsan.log
+            exit 0
+          fi
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
+          mapfile -t filters < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          zig build "$step" -Doptimize=ReleaseSafe -Dsanitize-thread=true "${filters[@]}" --summary all --test-timeout 300s 2>&1 | tee -a tsan.log
+        continue-on-error: true
+
+      - name: Summarize races
+        if: always()
+        env:
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          if [ "$TESTS_OUTCOME" != success ]; then
+            echo "::warning title=Unit tests with ThreadSanitizer (${{ matrix.label }})::The unit test step ended with $TESTS_OUTCOME, so some tests may not have run; see the log."
+          fi
+          {
+            echo "## ThreadSanitizer"
+            echo
+            echo "Unit test step: $TESTS_OUTCOME"
+            echo
+            count=$(grep -c 'WARNING: ThreadSanitizer' tsan.log || true)
+            echo "Reports: ${count:-0}"
+            echo
+            if [ "${count:-0}" -gt 0 ]; then
+              echo "| Reports | Race |"
+              echo "|---|---|"
+              (grep 'SUMMARY: ThreadSanitizer' tsan.log || true) \
+                | sed -E 's/^.*SUMMARY: ThreadSanitizer: //; s/ \([^)]*\)//' \
+                | sort | uniq -c | sort -rn \
+                | awk '{ n = $1; $1 = ""; sub(/^ /, ""); printf "| %s | `%s` |\n", n, $0 }'
+            fi
+            echo
+            echo '```'
+            grep -E '^Build Summary' tsan.log || echo "no build summary"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsan-log-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: tsan.log
+          if-no-files-found: ignore
+
+  # Verifies that a Debug fuzz search on Linux x86_64 builds with LLVM and
+  # emits non-zero coverage tables (ported from fuzz-debug-search.yml).
+  fuzz-debug-search:
+    name: Fuzz debug search
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'fuzz-debug-search')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-unit-ReleaseSafe-0
+
+      - name: Run Debug fuzz search
+        run: python3 -m scripts.fuzz_nightly check --target url_policy --iterations 1000
+
+  # Turns the chosen fuzz:<target> groups into a matrix of at most 256 jobs for
+  # fuzz-search. When the fuzz group ran because the fuzzing setup changed (or
+  # ci:fuzz was set) with no specific target group, every target runs 1 round.
+  fuzz-plan:
+    name: Plan fuzz search
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'fuzz')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build fuzz search matrix
+        id: plan
+        env:
+          GROUPS: ${{ needs.plan.outputs.groups }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+
+          groups = json.loads(os.environ["GROUPS"])
+          targets = sorted(g[len("fuzz:"):] for g in groups if g.startswith("fuzz:"))
+          if not targets:
+              registry = json.load(open("tests/fuzz/targets.json", encoding="utf-8"))
+              targets = [entry["name"] for entry in registry["targets"]]
+
+          max_jobs = 256
+          if len(targets) <= max_jobs:
+              include = [{"label": name, "artifact": name, "targets": name} for name in targets]
+          else:
+              buckets = [[] for _ in range(max_jobs)]
+              for index, name in enumerate(targets):
+                  buckets[index % max_jobs].append(name)
+              include = [
+                  {
+                      "label": f"batch {index + 1}/{max_jobs}",
+                      "artifact": f"batch-{index + 1}",
+                      "targets": " ".join(bucket),
+                  }
+                  for index, bucket in enumerate(buckets)
+              ]
+          print("matrix=" + json.dumps(include))
+          EOF
+
+  # Runs 1 fuzzing round per chosen decoder target (ported from the PR part of
+  # fuzz.yml and fuzz-targets.yml). Passing --budget-seconds 1 stops after the
+  # first full round once the instrumented binary finishes building.
+  fuzz-search:
+    name: Fuzz (${{ matrix.label }})
+    needs: [plan, fuzz-plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'fuzz')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.fuzz-plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-unit-ReleaseSafe-0
+
+      # shell_parity compares fx's parse with sh, dash, bash, and zsh.
+      - name: Install zsh
+        if: contains(matrix.targets, 'shell_parity')
+        run: command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+
+      - name: Fuzz
+        env:
+          TARGETS: ${{ matrix.targets }}
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
+        run: |
+          read -r -a targets <<< "$TARGETS"
+          test "${#targets[@]}" -gt 0
+          for target in "${targets[@]}"; do
+            python3 -m scripts.fuzz_nightly run \
+              --target "$target" \
+              --out "fuzz-output/$target" \
+              --budget-seconds 1
+          done
+
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.artifact }}-attempt-${{ github.run_attempt }}
+          path: fuzz-output/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Builds a Linux arm64 PGSO candidate from this commit using the newest
+  # qualified nightly profile (ported from the PR part of
+  # pgso-stale-linux-arm64.yml; pgso-stale-macos-arm64.yml has no PR trigger).
+  pgso-stale-linux-arm64:
+    name: Stale-profile PGSO candidate (Linux arm64)
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = aarch64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+
+      - name: Find the last qualified night's profile
+        id: night
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-linux)
+          printf '%s\n' "$night"
+          printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")" >> "$GITHUB_OUTPUT"
+          printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")" >> "$GITHUB_OUTPUT"
+
+      - name: Download the night's candidate artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.night.outputs.run-id }}
+          ARTIFACT: ${{ steps.night.outputs.artifact }}
+        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/fx-pgso-night"
+
+      - name: Build the candidate from the night's profile
+        run: |
+          python3 -m scripts.pgso.stale candidate \
+            --profile-dir "$RUNNER_TEMP/fx-pgso-night" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-stale" \
+            --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
+            --target aarch64-linux
+
+      - name: Smoke test the candidate
+        run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-pgso-stale/candidate/fx"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-stale-linux-arm64-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/fx-pgso-stale/manifest.json
+            ${{ runner.temp }}/fx-pgso-stale/logs
+          if-no-files-found: warn
+          retention-days: 7
   # ---- area: platform ---- end
 
   # The one check a pull request needs. It passes only when every always-on job
@@ -3817,6 +4521,20 @@ jobs:
       - arch-v2
       # ---- area: product ---- end
       # ---- area: platform ---- start
+      - macos-compile
+      - macos-x86_64-build
+      - linux-arm64-build
+      - linux-arm64-unit
+      - macos-unit
+      - macos-build
+      - macos-e2e
+      - macos-store-lock
+      - macos-sdk-native
+      - tsan
+      - fuzz-debug-search
+      - fuzz-plan
+      - fuzz-search
+      - pgso-stale-linux-arm64
       # ---- area: platform ---- end
     runs-on: ubuntu-latest
     timeout-minutes: 5
