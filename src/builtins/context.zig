@@ -6136,6 +6136,7 @@ test "gateway_system_prompt: evidence and local conventions without a fixed sear
     try expectDefaultPromptContains("When skills are listed in the toolbox, before you start, use skills that clearly match the task, not only the ones the user names");
     try expectDefaultPromptContains("For questions about the workspace, inspect it before you answer. Do not answer from memory.");
     try expectDefaultPromptContains("Never say you cannot access files or run commands when the tools are available.");
+    try expectDefaultPromptContains("give a complete, self-contained answer with the exact file paths, symbol names, constants, and observed runtime outputs you relied on.");
     try expectDefaultPromptDoesNotContain("Use every named available skill");
 }
 
