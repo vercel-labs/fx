@@ -806,11 +806,20 @@ test("fx ask --json usage and saved set usage include automatic compaction token
   }
 }, 180_000);
 
-// Spiral: once the compacted text alone fills the share that starts automatic
-// compaction, a compaction that leaves the request no smaller must not run
-// again on the very next step. Each notes reply adds a new open entry no
-// status answers, as a long task's next steps do; the turn reads a large file
-// at every step.
+// The notes reply of the `notes`-th summary request in the tests below: one
+// new open entry of about 25,000 tokens, more than a compaction at
+// FX_AUTO_COMPACT_PERCENT=20 of a 128k window may leave. A compaction keeps
+// the entries it writes, so whatever it does with older entries, the request
+// after it is at least as large as the one before.
+function oversizedNotes(notes: number): string {
+  const open = Array.from({ length: 2_800 }, (_, n) => `next step ${notes}.${n} the user asked for`).join("; ");
+  return `Turn in progress\nIn between: Read the files.\n\nOpen:\nO${notes} (turn in progress): ${open}\n\nEarlier:\nThe user asked to read every file; the reads before this part passed (summary ${notes}).`;
+}
+
+// Spiral: when the compacted text alone fills the share that starts
+// automatic compaction, a compaction that leaves the request no smaller must
+// not run again on the very next step. The turn reads a large file at every
+// step.
 test("spiral: a compaction that leaves the request no smaller does not run again on the next step", async () => {
   const root = mkdtempSync(join(tmpdir(), "fx-spiral-")), home = join(root, "home"), cwd = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
@@ -826,8 +835,7 @@ test("spiral: a compaction that leaves the request no smaller does not run again
     if (lastUserText(request).includes("Write the compaction notes") || lastUserText(request).includes("Your notes")) {
       notes += 1;
       events.push({ kind: "notes", bytes: raw.length });
-      const open = Array.from({ length: 800 }, (_, n) => `next step ${notes}.${n} the user asked for`).join("; ");
-      return fakeGatewayFinalText(`Turn in progress\nIn between: Read the files.\n\nOpen:\nO${notes} (turn in progress): ${open}\n\nEarlier:\nThe user asked to read every file; the reads before this part passed (summary ${notes}).`);
+      return fakeGatewayFinalText(oversizedNotes(notes));
     }
     agentRequests += 1;
     events.push({ kind: "agent", bytes: raw.length });
@@ -907,8 +915,7 @@ test("a request refused as too long while automatic compaction is held still com
     if (lastUserText(request).includes("Write the compaction notes") || lastUserText(request).includes("Your notes")) {
       notes += 1;
       events.push("notes");
-      const open = Array.from({ length: 800 }, (_, n) => `next step ${notes}.${n} the user asked for`).join("; ");
-      return fakeGatewayFinalText(`Turn in progress\nIn between: Read the files.\n\nOpen:\nO${notes} (turn in progress): ${open}\n\nEarlier:\nThe user asked to read every file; the reads before this part passed (summary ${notes}).`);
+      return fakeGatewayFinalText(oversizedNotes(notes));
     }
     // fx traces the hold before it sends the held request.
     if (!refused && existsSync(trace) && readFileSync(trace, "utf8").includes("automatic compaction held")) {
