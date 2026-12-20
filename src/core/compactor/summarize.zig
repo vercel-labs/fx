@@ -2299,7 +2299,7 @@ test "a follow-up for scattered skipped turns sends those turns, not most of the
     const follow_up = model.seen_user.items;
     for (1..31) |n| {
         var out: [16]u8 = undefined;
-        const marker = try std.fmt.bufPrint(&out, "OUT_{d}_", .{n});
+        const marker = try std.mem.print(&out, "OUT_{d}_", .{n});
         try testing.expectEqual(n % 5 == 3, std.mem.find(u8, follow_up, marker) != null);
     }
     // Nothing is lost: every turn has its notes, the skipped ones from the
