@@ -3788,8 +3788,9 @@ fn keptAfterParts(turn: Turn, turn_count: usize) !usize {
     const request: Request = .{ .model = "m", .turns = turns };
     const users = try userMessages(testing.allocator, request);
     defer testing.allocator.free(users);
-    var carried: Carried = .{ .alloc = testing.allocator };
-    defer carried.reasserted.deinit(testing.allocator);
+    var carried_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer carried_state.deinit();
+    var carried: Carried = .{ .alloc = carried_state.allocator() };
     var earlier: ?Compacted = null;
     for (0..turn_count) |index| {
         var part = request;
