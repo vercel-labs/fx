@@ -4262,6 +4262,7 @@ const App = struct {
             .context = self,
             .full_for_marker = fullDiffForMarker,
             .has_full_for_lifecycle = hasFullDiffForLifecycle,
+            .lifecycle_for_marker = diffLifecycleForMarker,
         };
     }
 
@@ -4272,6 +4273,17 @@ const App = struct {
             SessionAppRuntime.materializeDeferredDiff(self, self.screenAgent(), entry, persistedDiffStyles());
             const full = entry.full orelse return null;
             return full.content;
+        }
+        return null;
+    }
+
+    fn diffLifecycleForMarker(ctx: *anyopaque, id: u32) ?types.ToolLifecycleId {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        for (self.screenAgent().diff_entries.items) |*entry| {
+            if (entry.id != id) continue;
+            if (entry.full) |full| return full.lifecycle_id;
+            if (entry.deferred) |deferred| return deferred.lifecycle_id;
+            return null;
         }
         return null;
     }
@@ -4289,8 +4301,7 @@ const App = struct {
                 SessionAppRuntime.materializeDeferredDiff(self, self.screenAgent(), entry, persistedDiffStyles());
             }
             const full = entry.full orelse continue;
-            if (full.lifecycle_id.turn_id != lifecycle_id.turn_id) continue;
-            if (std.mem.eql(u8, full.lifecycle_id.call_id, lifecycle_id.call_id)) return true;
+            if (full.lifecycle_id.eql(lifecycle_id)) return true;
         }
         return false;
     }
