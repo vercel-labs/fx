@@ -338,11 +338,11 @@ class GroupTests(unittest.TestCase):
         self.assertIn("sdk", by_name)
         self.assertIn("sdk-model", by_name)
         self.assertIn("examples", by_name)
-        # sdk-model downloads sdk-wasm and sdk-napi, which belong to sdk, so
-        # every trigger of sdk-model must also choose sdk.
-        self.assertTrue(set(by_name["sdk-model"].covers).issubset(by_name["sdk"].covers))
-        self.assertTrue(set(by_name["sdk-model"].own).issubset(by_name["sdk"].own))
-        self.assertTrue(set(by_name["sdk-model"].labels).issubset(by_name["sdk"].labels))
+        # sdk-wasm and sdk-napi are always-on so every PR catches WASM and
+        # N-API compile breaks, so neither belongs to any group.
+        all_group_jobs = {job for group in groups for job in group.jobs}
+        self.assertNotIn("sdk-wasm", all_group_jobs)
+        self.assertNotIn("sdk-napi", all_group_jobs)
 
 
 class CliAllTests(unittest.TestCase):

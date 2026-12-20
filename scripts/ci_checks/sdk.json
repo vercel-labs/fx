@@ -41,8 +41,6 @@
         "ci:sdk-model"
       ],
       "jobs": [
-        "sdk-wasm",
-        "sdk-napi",
         "sdk-napi-pgso",
         "sdk-node-wasm",
         "sdk-node-napi",
