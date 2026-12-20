@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "groups": {
+    "mcp-conformance": {
+      "covers": [
+        "src/mcp/",
+        "src/core/mcp_host/",
+        "src/core/mcp/"
+      ],
+      "own": [
+        "tests/e2e/conformance/"
+      ],
+      "jobs": [
+        "e2e-conformance"
+      ],
+      "why": "Official MCP client conformance baseline against the built fx binary."
+    },
+    "real-path-corpus": {
+      "covers": [
+        "src/acp/",
+        "src/core/agent/",
+        "src/core/agents/",
+        "src/core/app/app_input_runtime.zig",
+        "src/core/app/app_render_runtime.zig",
+        "src/core/app/app_session_runtime.zig",
+        "src/core/app/app_worker_runtime.zig",
+        "src/core/app/input_paste_runtime.zig",
+        "src/core/cli/cli_ask.zig",
+        "src/core/cli/cli_replay.zig",
+        "src/core/continuation/",
+        "src/core/execution/",
+        "src/core/input/",
+        "src/core/quiesce/",
+        "src/core/session/",
+        "src/core/session_manager/",
+        "src/core/shared/display_width.zig",
+        "src/core/terminal/engine.zig",
+        "src/core/workspace/record_tape.zig",
+        "src/tools/shell/",
+        "src/ui/ask_presentation.zig",
+        "src/ui/assistant/",
+        "src/ui/event_loop.zig",
+        "src/ui/footer/",
+        "src/ui/full_transcript_screen.zig",
+        "src/ui/input/",
+        "src/ui/render_engine.zig",
+        "src/ui/render_engine/",
+        "src/ui/resize_runtime.zig",
+        "src/ui/shell_runtime.zig",
+        "src/ui/terminal/",
+        "src/ui/transcript/"
+      ],
+      "own": [
+        "src/main.zig",
+        "tests/e2e/real-path-corpus/",
+        "tests/e2e/tmux-helpers.ts",
+        "tests/e2e/fx-spawn.ts",
+        "tests/e2e/saved-sessions.ts",
+        "tests/e2e/render-lab/tape.ts",
+        "tests/evals/eval-helpers.ts"
+      ],
+      "jobs": [
+        "real-path-corpus"
+      ],
+      "why": "Real-path regression corpus; the job runs only the cases whose covers match the change."
+    }
+  }
+}

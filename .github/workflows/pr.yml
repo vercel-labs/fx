@@ -792,6 +792,648 @@ jobs:
   # ---- area: sdk ---- end
 
   # ---- area: product ---- start
+  bench-startup:
+    name: Startup Latency
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      # A cache from main and a retried, checksum-pinned download keep a
+      # brief GitHub releases outage from failing this check by itself.
+      - name: Restore hyperfine
+        id: hyperfine-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/hyperfine
+          key: hyperfine-1.19.0-amd64-5ffe6996aefbbf547f383116eea53569263cc7cf6598ee53f0081e37b702055d
+
+      - name: Install hyperfine
+        run: |
+          mkdir -p "$RUNNER_TEMP/hyperfine"
+          deb="$RUNNER_TEMP/hyperfine/hyperfine_1.19.0_amd64.deb"
+          scripts/download-verified.sh \
+            https://github.com/sharkdp/hyperfine/releases/download/v1.19.0/hyperfine_1.19.0_amd64.deb \
+            5ffe6996aefbbf547f383116eea53569263cc7cf6598ee53f0081e37b702055d \
+            "$deb"
+          sudo dpkg -i "$deb"
+          test "$(hyperfine --version)" = "hyperfine 1.19.0"
+
+      # Only main saves the cache, so pull requests never fill the quota.
+      - name: Save hyperfine
+        if: github.event_name == 'push' && steps.hyperfine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/hyperfine
+          key: ${{ steps.hyperfine-cache.outputs.cache-primary-key }}
+
+      - name: Run benchmarks
+        run: ./benchmarks/startup.sh --ci
+
+      - name: Enforce latency budgets
+        run: python3 benchmarks/check_budgets.py
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Run interactive terminal performance gate
+        working-directory: tests/e2e
+        env:
+          FX_TUI_PERFORMANCE: "1"
+          FX_TUI_PERFORMANCE_REPORT: ${{ runner.temp }}/tui-performance.json
+        run: bun test tui-performance.test.ts
+
+      - name: Upload interactive terminal performance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tui-performance
+          path: ${{ runner.temp }}/tui-performance.json
+          if-no-files-found: warn
+
+  bench-ui-activity:
+    name: UI activity progress benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Run UI activity progress benchmark
+        run: |
+          for _ in 1 2 3; do
+            zig build run-bench-ui-activity -Doptimize=ReleaseSafe
+          done
+
+  bench-shell-overhead:
+    name: Shell command overhead
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Run shell command overhead benchmark
+        run: python3 benchmarks/shell_command_overhead.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/shell-command-overhead --calls 100 --timeout 480
+
+      # The 60 ms per-call median budget is provisional, set from local macOS
+      # runs. Linux runners use bash as the login shell, so this job measures bash.
+      - name: Enforce shell command overhead budget
+        run: jq -e '.completed == true and .rc_loads == 1 and .per_call_ms.median <= 60 and .total_ms <= (.rc_delay_ms + 100*60 + 1000)' ${{ runner.temp }}/shell-command-overhead/measurements.json
+
+      - name: Upload shell command overhead evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shell-command-overhead-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/shell-command-overhead/measurements.json
+            ${{ runner.temp }}/shell-command-overhead/stderr.log
+            ${{ runner.temp }}/shell-command-overhead/stdout.json
+            ${{ runner.temp }}/shell-command-overhead/home/rc-loads.log
+          if-no-files-found: warn
+
+      - name: Run shell command overhead benchmark (with MCP)
+        run: python3 benchmarks/shell_command_overhead.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/shell-command-overhead-with-mcp --calls 100 --timeout 480 --with-mcp
+
+      - name: Enforce shell command overhead budget (with MCP)
+        run: jq -e '.completed == true and .rc_loads == 1 and .per_call_ms.median <= 60 and .total_ms <= (.rc_delay_ms + 100*60 + 1000) and .bridge_registrations == (.calls + 1) and .mcp_owner_starts == 0' ${{ runner.temp }}/shell-command-overhead-with-mcp/measurements.json
+
+      - name: Upload shell command overhead evidence (with MCP)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shell-command-overhead-with-mcp-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/measurements.json
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/stderr.log
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/stdout.json
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/fx-trace.log
+            ${{ runner.temp }}/shell-command-overhead-with-mcp/home/rc-loads.log
+          if-no-files-found: warn
+
+  binary-size:
+    name: ReleaseSafe delta (linux-${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    # Long enough for the head and base builds and the size attribution's two
+    # unstripped builds; one aarch64 ReleaseSafe build takes about 11 minutes.
+    timeout-minutes: 60
+    # The PGSO size estimate reads the nightly release dry run's evidence, the
+    # growth label check reads the pull request's labels, and pushes to main
+    # prune stale binary-size base caches.
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    env:
+      # BASE_SHA is set by the "Name the base commit" step.
+      HEAD_SHA: ${{ github.sha }}
+      TARGET: ${{ matrix.arch }}-linux
+      SECTION_FORMAT: elf
+      EXPECTED_FILE: ${{ format('ELF 64-bit LSB.*{0}', matrix.arch == 'aarch64' && 'ARM aarch64' || 'x86-64') }}
+      EVIDENCE_NAME: linux-${{ matrix.arch }}-${{ github.event.pull_request.number || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # A pull request measures its merge commit against the merge commit's
+      # first parent, main as the merge has it (scripts/ci-diff-base.sh). The
+      # base the pull request recorded lags behind once main moves, and a
+      # delta from it would include main's own changes. A push to main
+      # compares the new main commit with the main commit before it.
+      - name: Name the base commit
+        shell: bash
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            base="$(scripts/ci-diff-base.sh)"
+          else
+            base="$PUSH_BEFORE"
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          echo "BASE_SHA=$base" >> "$GITHUB_ENV"
+
+      # Each commit builds with the Zig version it pins, so the base differs
+      # from the head when a change moves the toolchain.
+      - name: Read Zig versions
+        id: zig-versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          pinned() {
+            git show "$1:build.zig.zon" | sed -n 's/^ *\.minimum_zig_version = "\([^"]*\)",$/\1/p'
+          }
+          head_version="$(pinned "$HEAD_SHA")"
+          base_version="$(pinned "$BASE_SHA")"
+          test -n "$head_version"
+          test -n "$base_version"
+          echo "head=$head_version" >> "$GITHUB_OUTPUT"
+          echo "base=$base_version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig-versions.outputs.head }}
+          use-cache: false
+
+      # The size attribution builds the head with this Zig, whichever Zig
+      # the base setup below puts first on PATH.
+      - name: Locate head Zig
+        id: head-zig
+        run: |
+          set -euo pipefail
+          echo "path=$(command -v zig)" >> "$GITHUB_OUTPUT"
+
+      - name: Test size reporter
+        if: github.event_name == 'pull_request'
+        run: python3 -m unittest scripts.tests.test_binary_size scripts.tests.test_pgso_size_estimate -v
+
+      # Binary size measures the stable release channel with -Dtarget, matching
+      # scripts/binary-size-ceilings.json and the cached main base binaries, so
+      # it builds separately from the dev-channel build artifact.
+      - name: Build head binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          mkdir -p "$evidence_dir"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/fx-global-cache" zig build \
+            -Dtarget="$TARGET" \
+            -Doptimize=ReleaseSafe \
+            --cache-dir "$RUNNER_TEMP/fx-head-cache"
+          cp zig-out/bin/fx "$evidence_dir/head-fx"
+
+      # The cache version covers the saved path, so the head binary is saved
+      # from the same folder that pull requests restore their base into. The
+      # restore or base build below replaces it, and the base is measured only
+      # after one of them succeeds.
+      - name: Keep head binary for later pull requests
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
+          cp "$RUNNER_TEMP/fx-binary-size-evidence/head-fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
+
+      - name: Check whether head binary is already cached
+        id: head-cache
+        if: github.event_name == 'push'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
+          lookup-only: true
+
+      - name: Save head binary
+        if: github.event_name == 'push' && steps.head-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
+
+      - name: Delete old binary-size cache entries
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m scripts.delete_stale_caches \
+            --prefix "binary-size-base-v1-$TARGET-zig-" \
+            --keep-suffix="-$HEAD_SHA" ||
+            echo "::warning::pruning the $TARGET entries failed; they stay"
+
+      - name: Restore base binary
+        id: base-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.base }}-${{ env.BASE_SHA }}
+
+      # The base build below needs the base Zig, and so does the size
+      # attribution when the base pins another Zig than the head.
+      - name: Setup base Zig
+        if: steps.base-cache.outputs.cache-hit != 'true' || steps.zig-versions.outputs.head != steps.zig-versions.outputs.base
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig-versions.outputs.base }}
+          use-cache: false
+
+      # The first Zig on PATH is now the base's: the one the step above set
+      # up, or the head's when both pin the same version.
+      - name: Locate base Zig
+        id: base-zig
+        run: |
+          set -euo pipefail
+          echo "path=$(command -v zig)" >> "$GITHUB_OUTPUT"
+
+      # A base that does not build, such as a broken main, gives no delta. It
+      # warns instead of failing, because the head is not at fault.
+      - name: Build base binary
+        id: base-build
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_worktree="$RUNNER_TEMP/fx-binary-size-base"
+          cleanup() {
+            git worktree remove --force "$base_worktree" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT INT TERM
+          git worktree add --detach "$base_worktree" "$BASE_SHA"
+          test "$(git -C "$base_worktree" rev-parse HEAD)" = "$BASE_SHA"
+          if ! (
+            cd "$base_worktree"
+            ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/fx-base-global-cache" zig build \
+              -Dtarget="$TARGET" \
+              -Doptimize=ReleaseSafe \
+              --cache-dir "$RUNNER_TEMP/fx-base-cache"
+          ); then
+            printf '%s\n' "::warning title=Base commit does not build::${TARGET} base ${BASE_SHA} does not build, so there is no size delta."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
+          cp "$base_worktree/zig-out/bin/fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Stage base binary
+        id: base-binary
+        if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'
+        run: cp "$RUNNER_TEMP/fx-binary-size-base-bin/fx" "$RUNNER_TEMP/fx-binary-size-evidence/base-fx"
+
+      - name: Record changed files for ceiling checks
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="$(scripts/ci-diff-base.sh)"
+          git diff --name-status -z "$base" HEAD > "$RUNNER_TEMP/fx-binary-size-evidence/changed-files.txt"
+
+      # Read the labels now: a re-run of the job keeps the old event payload,
+      # so a label added after a failed run would not count.
+      - name: Read the size growth label
+        id: growth-label
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          labels="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"
+          if grep -qxF ci:size-growth <<< "$labels"; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report Linux binary size
+        id: linux-report
+        uses: ./.github/actions/binary-size-report
+        with:
+          has-base: ${{ steps.base-binary.outcome == 'success' }}
+          event-name: ${{ github.event_name }}
+          growth-label: ${{ steps.growth-label.outputs.present == 'true' }}
+          changed-files: ${{ runner.temp }}/fx-binary-size-evidence/changed-files.txt
+          ceilings: scripts/binary-size-ceilings.json
+
+      # An early, informational warning: it estimates each PGSO target's size
+      # from this ReleaseSafe build and the newest passed nightly, and warns
+      # when one would lack PGSO's preferred headroom
+      # (scripts/pgso_size_estimate.py). It never fails the job.
+      - name: Estimate the PGSO size
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -m scripts.pgso_size_estimate
+          --repo "$GITHUB_REPOSITORY"
+          --measured-target "$TARGET"
+          --release-safe-binary "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"
+          --output-json "$RUNNER_TEMP/fx-binary-size-evidence/pgso-estimate.json"
+
+      # On growth warnings or ceiling breaches, build base and head once each
+      # with -Dstrip=false, each with its own Zig, to print the top 10 growing
+      # namespaces and top 15 growing functions in the step summary
+      # (scripts/binary_size_attribution.py). Best-effort only.
+      - name: Attribute Linux size growth
+        if: ${{ !cancelled() && steps.linux-report.outputs.needs_attribution == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 30
+        env:
+          DELTA_BYTES: ${{ steps.linux-report.outputs.delta_bytes }}
+          HEAD_ZIG: ${{ steps.head-zig.outputs.path }}
+          BASE_ZIG: ${{ steps.base-zig.outputs.path }}
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          python3 -m scripts.binary_size_attribution \
+            --target "$TARGET" \
+            --total-delta-bytes "$DELTA_BYTES" \
+            --repo-root "$PWD" \
+            --base-sha "$BASE_SHA" \
+            --head-zig "$HEAD_ZIG" \
+            --base-zig "$BASE_ZIG" \
+            --head-cache-dir "$RUNNER_TEMP/fx-head-cache" \
+            --base-cache-dir "$RUNNER_TEMP/fx-base-cache" \
+            --global-cache-dir "$RUNNER_TEMP/fx-global-cache" \
+            --pgso-estimate-json "$evidence_dir/pgso-estimate.json" \
+            --output-json "$evidence_dir/attribution.json" \
+            --output-markdown "$evidence_dir/attribution.md" \
+            --step-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload size growth attribution
+        if: ${{ !cancelled() && steps.linux-report.outputs.needs_attribution == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-size-attribution-${{ env.EVIDENCE_NAME }}
+          path: |
+            ${{ runner.temp }}/fx-binary-size-evidence/attribution.json
+            ${{ runner.temp }}/fx-binary-size-evidence/attribution.md
+          if-no-files-found: warn
+          retention-days: 30
+
+  session-compat:
+    name: Session compatibility
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install E2E dependencies
+        working-directory: tests/e2e
+        run: bun install --frozen-lockfile
+
+      - name: Open sessions across this build and the last stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tests/e2e/session-compat/run.sh
+
+  real-path-corpus:
+    name: Real-path corpus
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'real-path-corpus')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Check that every path map glob matches a file
+        run: bun tests/e2e/real-path-corpus/run.ts --check-map
+
+      - name: Select and run the covered cases
+        env:
+          RUN_ALL: ${{ github.event_name == 'push' && 'true' || '' }}
+        run: |
+          set -euo pipefail
+          # run.ts prints `cases=<ids>` on stdout and why on stderr.
+          if [ -n "$RUN_ALL" ]; then
+            selection="$(bun tests/e2e/real-path-corpus/run.ts --select)"
+          else
+            base="$(scripts/ci-diff-base.sh)"
+            selection="$(bun tests/e2e/real-path-corpus/run.ts --select --changed-from "$base")"
+          fi
+          echo "$selection"
+          case "$selection" in
+            cases=*) cases="${selection#cases=}" ;;
+            *) echo "unexpected selection output: $selection" >&2; exit 1 ;;
+          esac
+          if [ -z "$cases" ]; then
+            echo "No real-path corpus case covers this change."
+            exit 0
+          fi
+          bun tests/e2e/real-path-corpus/run.ts --cases "$cases" --jobs 4 --report "$RUNNER_TEMP/real-path-corpus.json"
+
+  e2e-conformance:
+    name: E2E (MCP conformance)
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'mcp-conformance')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Install isolated MCP conformance package
+        run: npm ci
+        working-directory: tests/e2e/conformance
+
+      - name: Run isolated MCP conformance baseline
+        run: npm test
+        working-directory: tests/e2e/conformance
+
+  arch-v2:
+    name: arch-v2
+    runs-on: ubuntu-24.04
+    # An architecture pull request waits for the Binary Size run, which takes
+    # up to 45 minutes; the runner stops waiting after 60.
+    timeout-minutes: 75
+    steps:
+      - name: Skip on pushes to main and closed pull requests
+        if: github.event_name != 'pull_request' || github.event.pull_request.state != 'open'
+        run: echo "arch-v2 runs only on open pull requests."
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open'
+
+      # The runner reads the base (the merge commit's first parent), the
+      # head (its second parent) and their merge base, so it needs the merge
+      # commit's history, not every branch and tag.
+      - name: Fetch the history of the merge commit
+        if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open'
+        run: git fetch --quiet --no-tags --unshallow origin "$GITHUB_SHA"
+
+      # Check files that read Zig source, such as the architecture ratchet,
+      # use Zig's own parser (scripts/zig_facts.py). It never builds fx. The
+      # cache is the boundary checks' cache, which main saves.
+      - name: Setup Zig
+        if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open'
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-checks
+
+      - name: Run the arch-v2 checks
+        if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # The base is main as the merge commit has it, its first parent: the
+        # base the pull request recorded lags behind once main moves.
+        # The runner, the lane check and the ratchet, with the scripts they
+        # import, are the base commit's; the check files, their commands and
+        # the tree are the pull request's. Only the base that came before the
+        # runner took --tree, whose run.py is the blob below, runs the pull
+        # request's runner.
+        run: |
+          base="$(scripts/ci-diff-base.sh)"
+          runner="$RUNNER_TEMP/arch-v2-base"
+          mkdir "$runner"
+          git archive --format=tar "$base" ci/arch-v2 scripts | tar -x -C "$runner"
+          if [ "$(git rev-parse "$base:ci/arch-v2/run.py")" = 4e9d1a5f842ccf02caf3e1e677e9d72253dcb163 ]; then
+            echo "::notice::the base commit's runner has no --tree; running this pull request's runner once"
+            runner="$GITHUB_WORKSPACE"
+          fi
+          python3 "$runner/ci/arch-v2/run.py" ci \
+            --tree "$GITHUB_WORKSPACE" \
+            --base "$base" \
+            --head "$HEAD_SHA" \
+            --event "$GITHUB_EVENT_PATH" \
+            --repo "$GITHUB_REPOSITORY"
   # ---- area: product ---- end
 
   # ---- area: platform ---- start
@@ -820,6 +1462,14 @@ jobs:
       # ---- area: sdk ---- start
       # ---- area: sdk ---- end
       # ---- area: product ---- start
+      - bench-startup
+      - bench-ui-activity
+      - bench-shell-overhead
+      - binary-size
+      - session-compat
+      - real-path-corpus
+      - e2e-conformance
+      - arch-v2
       # ---- area: product ---- end
       # ---- area: platform ---- start
       # ---- area: platform ---- end
