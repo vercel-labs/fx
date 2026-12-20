@@ -809,7 +809,7 @@ pub const Decompress = struct {
                     if (6 + sum123 > streams.len) return error.MalformedLiteralsSection;
                     const chunk = (regen_size + 3) / 4;
                     if (chunk * 3 > regen_size) return error.MalformedLiteralsSection;
-                    const p1 = 6;
+                    const p1: usize = 6;
                     const p2 = p1 + s1;
                     const p3 = p2 + s2;
                     const p4 = p3 + s3;
@@ -1129,6 +1129,19 @@ test "decodes RFC 8878 raw, RLE, skippable, checksum, and multi-block FSE vector
         try testing.expectError(error.ReadFailed, dec.reader.streamRemaining(&out.writer));
         try testing.expectEqual(@as(?Error, error.WindowOversize), dec.err);
     }
+}
+
+test "decodes a block whose first three literal streams pass 64 KiB" {
+    // 128 KiB of random base64 letters: the literals stay Huffman-coded in
+    // four streams, about 96 KiB in all.
+    const alloc = testing.allocator;
+    const vec = @embedFile("testdata/large_literals.zst");
+    const expected = try decodeStd(alloc, vec);
+    defer alloc.free(expected);
+    const actual = try decodeCompact(alloc, vec);
+    defer alloc.free(actual);
+    try testing.expectEqual(@as(usize, 128 * 1024), actual.len);
+    try testing.expectEqualSlices(u8, expected, actual);
 }
 
 test "fuzz compact zstd decoder against std.compress.zstd without crashing" {
