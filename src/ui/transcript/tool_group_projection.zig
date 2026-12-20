@@ -1,3 +1,4 @@
+const file_links = @import("../../core/file_links/file_links.zig");
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
@@ -3783,17 +3784,6 @@ const link_close = transcript_blocks.link_close;
 
 /// Writes `path` as the path of a file URL: every byte outside the unreserved
 /// set and "/" is percent-encoded, so the link carries no control bytes.
-fn writeFileUrlPath(writer: *std.Io.Writer, path: []const u8) !void {
-    for (path) |byte| {
-        if (std.ascii.isAlphanumeric(byte) or byte == '/' or byte == '-' or byte == '.' or byte == '_' or byte == '~') {
-            try writer.writeByte(byte);
-        } else {
-            const hex = "0123456789ABCDEF";
-            try writer.writeAll(&[_]u8{ '%', hex[byte >> 4], hex[byte & 0xf] });
-        }
-    }
-}
-
 fn storyArgInt(scratch: std.mem.Allocator, record: *const ToolDetailRecord, key: []const u8) ?i64 {
     const json = record.arguments_json orelse return null;
     return switch (jsonField(scratch, json, key) orelse return null) {
@@ -6052,25 +6042,6 @@ fn pendingPathPhrase(scratch: std.mem.Allocator, phrase: []const u8, record: *co
     return out.written();
 }
 
-/// Extensions of files that macOS runs, installs, or follows when one is
-/// opened, so a Cmd+click on a link to one would act on it.
-const runnable_extensions = [_][]const u8{
-    ".app",     ".command", ".tool",   ".terminal", ".workflow",    ".action",
-    ".pkg",     ".mpkg",    ".scpt",   ".scptd",    ".applescript", ".jar",
-    ".fileloc", ".inetloc", ".webloc", ".prefpane", ".saver",       ".kext",
-};
-
-/// Whether a link may open `name`. A file with no extension can be a
-/// program, which opens in Terminal and runs, and the transcript cannot tell
-/// which files are programs, so only a file whose extension is not a
-/// runnable kind gets a link.
-fn linkOpensSafely(name: []const u8) bool {
-    const extension = std.Io.Dir.path.extension(name);
-    if (extension.len == 0) return false;
-    for (runnable_extensions) |runnable| if (std.ascii.eqlIgnoreCase(extension, runnable)) return false;
-    return true;
-}
-
 /// Where a file name's link points.
 const FileLink = struct {
     /// The file core resolved the call's path to, with symlinks followed
@@ -6090,31 +6061,20 @@ fn fileLinkTarget(link: FileLink) ?[]const u8 {
     return target;
 }
 
-/// The `file://` address of `absolute`, percent-encoded, in `buf`. Null when
-/// its link would not fit the terminal engine (`vt_emulator.linkFits`), so
-/// the name draws unlinked: every grid that reads the row keeps its bytes.
-fn fileLinkAddress(buf: *[vt_emulator.max_string_bytes]u8, absolute: []const u8) ?[]const u8 {
-    var out: std.Io.Writer = .fixed(buf);
-    out.writeAll("file://") catch return null;
-    writeFileUrlPath(&out, absolute) catch return null;
-    const address = out.buffered();
-    return if (vt_emulator.linkFits("", address)) address else null;
-}
-
 /// A file by its name, in place of its whole path. The name links to the
 /// file core resolved (`fileLinkTarget`), so Cmd+click opens it, when both
 /// the name and that file open safely and the link fits the terminal engine
-/// (`fileLinkAddress`). A path with no name shows whole. The text is
+/// (`file_links.address`). A path with no name shows whole. The text is
 /// terminal-safe, and the link's path is percent-encoded.
 fn writeFileName(writer: *std.Io.Writer, path: []const u8, link: FileLink) !void {
     const base = std.Io.Dir.path.basename(path);
     const name = if (base.len == 0) path else base;
-    const target = if (base.len > 0 and linkOpensSafely(base)) fileLinkTarget(link) else null;
+    const target = if (base.len > 0 and file_links.linkOpensSafely(base)) fileLinkTarget(link) else null;
     // The file the link opens can have another name than the row shows,
     // such as a symlink's target, which must open safely too.
-    const opens = if (target) |absolute| linkOpensSafely(std.Io.Dir.path.basename(absolute)) else false;
+    const opens = if (target) |absolute| file_links.linkOpensSafely(std.Io.Dir.path.basename(absolute)) else false;
     var address_buf: [vt_emulator.max_string_bytes]u8 = undefined;
-    const address = if (opens) fileLinkAddress(&address_buf, target.?) else null;
+    const address = if (opens) file_links.address(&address_buf, target.?) else null;
     if (address) |linked| try writer.print("\x1b]8;;{s}\x1b\\", .{linked});
     try writeTerminalSafe(writer, name);
     if (address != null) try writer.writeAll(link_close);

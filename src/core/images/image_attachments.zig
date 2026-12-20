@@ -1,4 +1,5 @@
 const std = @import("std");
+const file_links = @import("../file_links/file_links.zig");
 const collections = @import("../shared/collections.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -2087,17 +2088,6 @@ pub fn discardImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []type
     types.freeImageAttachmentSlice(alloc, attachments);
 }
 
-/// The image's `file://` address, percent-encoded, in `buf`. Null when its
-/// link would not fit the terminal engine (`vt_emulator.linkFits`), so the
-/// badge draws unlinked: every grid that reads the badge's bytes keeps them.
-fn imageLinkAddress(buf: *[vt_emulator.max_string_bytes]u8, abs_path: []const u8) ?[]const u8 {
-    var out: std.Io.Writer = .fixed(buf);
-    out.writeAll("file://") catch return null;
-    writePercentEncodedPath(&out, abs_path) catch return null;
-    const address = out.buffered();
-    return if (vt_emulator.linkFits("", address)) address else null;
-}
-
 fn writeImageBadge(writer: *std.Io.Writer, image_id: usize, abs_path: []const u8) !void {
     try writeImageBadgeLabel(writer, image_id, abs_path, std.math.maxInt(usize));
 }
@@ -2111,7 +2101,7 @@ fn writeImageBadgeLabel(writer: *std.Io.Writer, image_id: usize, abs_path: []con
     var label_buf: [64]u8 = undefined;
     const label = try std.mem.print(&label_buf, "[Image {d}]", .{image_id});
     var address_buf: [vt_emulator.max_string_bytes]u8 = undefined;
-    const address = imageLinkAddress(&address_buf, abs_path);
+    const address = file_links.address(&address_buf, abs_path);
     if (address) |linked| try writer.print("\x1b]8;;{s}\x1b\\", .{linked});
     try writer.writeAll(display_width.prefixByWidth(label, max_cells));
     if (address != null) try writer.writeAll("\x1b]8;;\x1b\\");
@@ -2391,27 +2381,6 @@ fn findImageById(images: []const types.ImageAttachment, id: usize) ?types.ImageA
         if (img.id == id) return img;
     }
     return null;
-}
-
-fn writePercentEncodedPath(writer: *std.Io.Writer, path: []const u8) !void {
-    for (path) |byte| {
-        if (isUriPathSafe(byte)) {
-            try writer.writeByte(byte);
-        } else {
-            try writer.print("%{X:0>2}", .{byte});
-        }
-    }
-}
-
-fn isUriPathSafe(byte: u8) bool {
-    return (byte >= 'A' and byte <= 'Z') or
-        (byte >= 'a' and byte <= 'z') or
-        (byte >= '0' and byte <= '9') or
-        byte == '-' or
-        byte == '.' or
-        byte == '_' or
-        byte == '~' or
-        byte == '/';
 }
 
 pub fn writeImageFilePartJson(
