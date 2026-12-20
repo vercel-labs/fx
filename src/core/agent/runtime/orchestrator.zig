@@ -5405,12 +5405,22 @@ test "saved root-reuse note marks missing root stale without re-reading child fi
         try std.testing.expectEqual(@as(usize, 1), reused.items.len);
     }
 
-    // After a summary, a surviving reference alone cannot stand in for the rules.
+    // After a summary, a reference the request kept stands in for the rules
+    // only while the instructions hold the root: the compaction site passes
+    // the root its rules hold, as the turn's start does.
     {
         var state: context_contract.DeliveryState = .{};
         var replaced: std.ArrayList([]const u8) = .empty;
         var remindable: std.ArrayList([]const u8) = .empty;
         var suffix = [_]ChatMessage{.{ .role = .system, .context_note = true, .content = notes[0].text, .context_note_sources = &sources }};
+        const with_root: NoteSourceGuard = .{
+            .workspace_root = workspace,
+            .active_root = .{ .path = root_path, .content_sha256 = root_digest, .stamp = fs_files.sourceStamp(arena, root_path) },
+        };
+        try rebuildRuleDelivery(arena, &state, &replaced, &remindable, fs_files, with_root, .{}, &.{}, &suffix);
+        try std.testing.expect(containsString(state.delivered_sources.items, wt_path));
+        try std.testing.expectEqual(@as(usize, 0), replaced.items.len);
+
         const guard: NoteSourceGuard = .{ .workspace_root = workspace };
         try rebuildRuleDelivery(arena, &state, &replaced, &remindable, fs_files, guard, .{}, &.{}, &suffix);
         try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
@@ -5423,7 +5433,7 @@ test "saved root-reuse note marks missing root stale without re-reading child fi
     }
 }
 
-test "activeRootForSelection falls back to null on compaction, checkpoint, or conflicting root notes" {
+test "activeRootForSelection keeps the root through a compaction and falls back to null on a checkpoint, conflicting root notes, or no root" {
     const alloc = std.testing.allocator;
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(alloc);
@@ -5442,15 +5452,19 @@ test "activeRootForSelection falls back to null on compaction, checkpoint, or co
     deps.context_enabled = true;
     deps.append_static_context = noopStatic;
 
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{}) != null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, true, false, &.{}, &.{}) == null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, true, &.{}, &.{}) == null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{"/w/AGENTS.md"}, &.{}) == null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 0 }}) == null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 99 }}) == null);
-    const compacted = [_]types.HistoryTurn{.{ .compacted_summary = .{ .summary = @constCast("s"), .removed_turn_count = 1, .compaction_count = 1 } }};
-    try std.testing.expect(historyHasCompaction(&compacted));
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, historyHasCompaction(&compacted), &.{}, &.{}) == null);
+    // The rules as fx gathers them into the instructions again after its own
+    // summary, or at the turn after a provider block: a compaction is no
+    // reason to drop the root (the same-as tests in
+    // `tests/e2e/compaction-policy.test.ts` and
+    // `tests/e2e/provider-compaction.test.ts`).
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{}, &.{}) != null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, true, &.{}, &.{}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{"/w/AGENTS.md"}, &.{}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 0 }}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 99 }}) == null);
+    // Without the root in the instructions there is nothing to name.
+    agent.sent_rules.clear(alloc);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{}, &.{}) == null);
 }
 
 test "a recovered turn's own notes end the reminders an earlier turn's notes left" {
@@ -5684,23 +5698,23 @@ fn putNoteStamp(arena: Allocator, note_stamps: *std.ArrayList(types.ContextNoteS
     try note_stamps.append(arena, .{ .path = try arena.dupe(u8, source.path), .stamp = source.stamp });
 }
 
-fn historyHasCompaction(history: []const types.HistoryTurn) bool {
-    for (history) |turn| {
-        if (turn == .compacted_summary) return true;
-    }
-    return false;
-}
-
+/// The root `AGENTS.md` the request's instructions carry, which a nested
+/// folder's byte-identical `AGENTS.md` may name instead of repeating it.
+/// `sent_rules` holds a root only for rules it put in the instructions: a
+/// compaction's commit drops them (`Agent.dropHistory`), and fx holds a root
+/// again once it gathers the rules into the instructions it sends, right
+/// after its own summary or at the next turn. So a compaction is no reason to
+/// refuse it. A turn recovered from a checkpoint gets none: its saved rules
+/// carry no root, and no test covers a reference across that recovery.
 fn activeRootForSelection(
     deps: *const AgentRuntimeDeps,
     agent: *const runtime_agent.Agent,
     has_resumed_checkpoint: bool,
-    has_compaction: bool,
     replaced_sources: []const []const u8,
     note_stamps: []const types.ContextNoteSource,
 ) ?context_contract.ActiveRootRule {
     if (!deps.context_enabled or deps.append_static_context == null) return null;
-    if (has_resumed_checkpoint or has_compaction) return null;
+    if (has_resumed_checkpoint) return null;
     if (agent.sent_rules.instructions == null) return null;
     const root = agent.sent_rules.activeRoot() orelse return null;
     if (containsString(replaced_sources, root.path)) return null;
@@ -13109,7 +13123,6 @@ fn processQueuedPromptLoop(
     // The newest saved note's stamp for each file a note delivered.
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
     var reused_note_sources: std.ArrayList([]const u8) = .empty;
-    const history_has_compaction = historyHasCompaction(job.history);
     // The permission policy decides each rule file outside the workspace that a selection would load.
     var instruction_read_check: InstructionReadCheck = .{
         .deps = deps,
@@ -13154,7 +13167,7 @@ fn processQueuedPromptLoop(
         if (deps.image_folder_rules) job.images else &.{},
         job.attached_files,
         &context_delivery_state,
-        activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items),
+        activeRootForSelection(deps, agent, job.resumed.checkpoint != null, replaced_note_sources.items, note_stamps.items),
         replaced_note_sources.items,
         &remind_sources,
         &pending_context_notes,
@@ -14440,10 +14453,16 @@ fn processQueuedPromptLoop(
                             }
                         }
                         if (deps.context_enabled) if (deps.context_registry) |registry| {
+                            // As at the turn's start: a kept same-as note counts
+                            // while the rules fx just gathered after its summary
+                            // hold the root. After a provider block the commit
+                            // dropped them (`Agent.dropHistory`), so none does.
                             try rebuildRuleDelivery(arena, &context_delivery_state, &replaced_note_sources, &remind_sources, registry.instruction_files, .{
                                 .workspace_root = config.workspace_root,
                                 .read_policy = instruction_read_check.policy(),
                                 .session_start = job.context_snapshot.rule_stamps,
+                                .active_root = agent.sent_rules.activeRoot(),
+                                .in_memory_rules = &agent.sent_rules,
                             }, job.context_snapshot, next_history, within_turn_suffix.items[compacted_suffix_len..]);
                         };
                         finalization.compacted_execution = .{
@@ -17201,7 +17220,7 @@ fn processQueuedPromptLoop(
         if (deps.context_enabled and preparation_batch.applicable_targets.items.len > 0) {
             const context_registry = deps.context_registry orelse
                 return error.ContextRegistryUnavailable;
-            const active_root = activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items);
+            const active_root = activeRootForSelection(deps, agent, job.resumed.checkpoint != null, replaced_note_sources.items, note_stamps.items);
             var selected = context_registry.selectDefaultApplicableContext(arena, .{
                 .workspace_root = config.workspace_root,
                 .access_scope = config.access_scope,
@@ -18485,7 +18504,7 @@ fn processQueuedPromptLoop(
                     deps,
                     config,
                     &context_delivery_state,
-                    activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items),
+                    activeRootForSelection(deps, agent, job.resumed.checkpoint != null, replaced_note_sources.items, note_stamps.items),
                     replaced_note_sources.items,
                     step_ctx,
                     tool_call,
