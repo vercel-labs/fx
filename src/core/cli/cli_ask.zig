@@ -5399,11 +5399,13 @@ fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     if (ctx.presenter) |presenter| {
         const body = try types.renderContextNoticeBody(ctx.alloc, text);
         defer ctx.alloc.free(body);
+        const inline_skill_warning = skill_runtime.isDiagnosticSummary(text) and
+            skill_runtime.hasUnreadableDiagnostic(ctx.loaded_skills.diagnostics);
         return presenter.pushNotice(.{
-            .topic = "context",
+            .topic = if (inline_skill_warning) "skills" else "context",
             .tone = .warning,
             .body = body,
-            .visibility = .full_only,
+            .visibility = if (inline_skill_warning) .compact_and_full else .full_only,
         });
     }
     try pushSystemNotice(raw_ctx, text);

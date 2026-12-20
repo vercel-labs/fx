@@ -1640,11 +1640,12 @@ pub fn Handlers(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "claimContextNotice")) {
                 _ = try agent.session.claimContextNotice(app.alloc, body);
             }
+            const inline_notice = skill_runtime.hasUnreadableDiagnostic(app.skills.diagnostics);
             try app.writeDomainNotice(.{
                 .topic = "skills",
                 .tone = .warning,
                 .body = body,
-                .visibility = .full_only,
+                .visibility = if (inline_notice) .compact_and_full else .full_only,
             }, true);
         }
 
