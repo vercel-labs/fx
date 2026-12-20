@@ -12675,6 +12675,7 @@ test "compaction activity transaction settles only after publication and preserv
                 .history = &turns,
                 .append_messages = session_runtime.appendHistoryChatMessages,
                 .toolbox_name = toolbox.call_name,
+                .toolbox_opened = toolbox.resultKind,
                 .size = .{ .compact_at_tokens = 5_000, .usable_tokens = 10_000 },
                 .caller = summary_model.caller(),
                 .records = result_store.compactorStore(&capability),
@@ -14336,6 +14337,7 @@ fn processQueuedPromptLoop(
                                 &.{},
                             .toolbox_menu = try agent.compactionToolboxMenu(lifecycle.outcome_allocator, arena, compaction_history),
                             .toolbox_name = toolbox.call_name,
+                            .toolbox_opened = toolbox.resultKind,
                             // The effort this compaction's request named.
                             .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
                             .fold_every_turn = refold_kept != null,

@@ -33,6 +33,7 @@ const compacted_records = @import("records.zig");
 const trace = @import("trace.zig");
 const token_estimate = @import("../shared/token_estimate.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -121,6 +122,9 @@ pub const Request = struct {
     /// The name of a call to fx's toolbox tool, or null where there is none
     /// (`compactor.Request.toolbox_name`).
     toolbox_name: ?[]const u8 = null,
+    /// What an open of that tool opened, by its result, or null where it
+    /// can't tell (`compactor.Request.toolbox_opened`).
+    toolbox_opened: ?*const fn (result: []const u8) ?types.ToolboxEntryKind = null,
 };
 
 /// What the model is asked. A `Model` sends it as one system message and one
@@ -663,7 +667,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     // check_alloc_literals: `kept` is the compaction's kept arena, `kept_state.allocator()` in every caller.
     const compacted: Compacted = .{
         .entries = entries,
-        .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns), request.toolbox_name),
+        .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns), if (request.toolbox_name) |name| .{ .name = name, .opened = request.toolbox_opened } else null),
         .earlier = if (fold) |folded| try kept.dupe(u8, foldSummary(folded, written)) else earlier.earlier,
         .ledger_count = earlier.ledger_count,
         .highest = checkpoint.highestIds(.{ .entries = entries, .highest = earlier.highest }),
@@ -1113,7 +1117,7 @@ fn toolCalls(alloc: Allocator, turns: []const Prepared) Allocator.Error![]const 
     var calls: std.ArrayList(ledger.Call) = .empty;
     for (turns) |turn| for (turn.tools) |tool| {
         const call = tool.call orelse continue;
-        try calls.append(alloc, .{ .number = tool.number, .name = call.name, .arguments = call.arguments });
+        try calls.append(alloc, .{ .number = tool.number, .name = call.name, .arguments = call.arguments, .result = if (tool.result) |result| result.output else "" });
     };
     return calls.items;
 }
@@ -2386,6 +2390,82 @@ test "the skills and MCP tools used are listed from the tool calls" {
     defer result.deinit();
     try testing.expectEqual(@as(usize, 2), result.compacted.used.len);
     try testing.expect(std.mem.find(u8, result.text, "Skills and MCP tools used:\n- skill skill:ab:4/fx-conventions: 1 call, T1\n- MCP tool mcp_linear_get_issue: 1 call, T2\n") != null);
+}
+
+test "an MCP server opened with toolbox is listed as that server, and the list says how to open it again" {
+    var model = FakeModel{};
+    defer model.deinit();
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    const turns = [_]Turn{.{ .user = "check the issue", .items = &.{
+        .{ .tool_call = .{ .id = "a", .name = "toolbox", .arguments = "{\"open\":\"fx-commit\"}" } },
+        .{ .tool_result = .{ .call_id = "a", .name = "toolbox", .output = "<skill_content name=\"fx-commit\">\nCommit rules.\n</skill_content>" } },
+        .{ .tool_call = .{ .id = "b", .name = "toolbox", .arguments = "{\"open\":\"linear\",\"kind\":\"mcp_server\"}" } },
+        .{ .tool_result = .{ .call_id = "b", .name = "toolbox", .output = "Tools of MCP server linear, one per line with what it does:\nget_issue: Get an issue" } },
+        .{ .tool_call = .{ .id = "c", .name = "toolbox", .arguments = "{\"open\":\"monitor\",\"kind\":\"tool\"}" } },
+        .{ .tool_result = .{ .call_id = "c", .name = "toolbox", .output = "monitor: watch a command" } },
+        .{ .assistant = "Opened them." },
+    } }};
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns, .toolbox_name = "toolbox" }, model.model(), store.store());
+    defer result.deinit();
+    try testing.expect(std.mem.find(u8, result.text, "Skills and MCP tools used:\n- skill fx-commit: 1 call, T1\n- MCP server linear: 1 call, T2\n" ++
+        "Skill text and tool schemas opened before this compaction are no longer in context. Open one again with toolbox open before you rely on it, " ++
+        "or read its call back by its T ID with read_tool_result.\n\n") != null);
+    try testing.expect(std.mem.find(u8, result.text, "skill linear") == null);
+    try testing.expect(std.mem.find(u8, result.text, "skill monitor") == null);
+}
+
+test "an MCP server open is told from a skill by its result when the call names no kind" {
+    var model = FakeModel{};
+    defer model.deinit();
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    const Opened = struct {
+        // As `toolbox.resultKind` reads a result, which the compactor can't
+        // import.
+        fn kind(result: []const u8) ?types.ToolboxEntryKind {
+            if (std.mem.startsWith(u8, result, "<skill_content")) return .skill;
+            if (std.mem.startsWith(u8, result, "Tools of MCP server ")) return .mcp_server;
+            return null;
+        }
+    };
+    const turns = [_]Turn{.{ .user = "check the issue", .items = &.{
+        .{ .tool_call = .{ .id = "a", .name = "toolbox", .arguments = "{\"open\":\"linear\"}" } },
+        .{ .tool_result = .{ .call_id = "a", .name = "toolbox", .output = "Tools of MCP server linear, one per line with what it does:\nget_issue: Get an issue" } },
+        .{ .tool_call = .{ .id = "b", .name = "toolbox", .arguments = "{\"open\":\"fx-commit\"}" } },
+        .{ .tool_result = .{ .call_id = "b", .name = "toolbox", .output = "<skill_content name=\"fx-commit\">\nCommit rules.\n</skill_content>" } },
+        .{ .tool_call = .{ .id = "c", .name = "toolbox", .arguments = "{\"open\":\"missing\"}" } },
+        .{ .tool_result = .{ .call_id = "c", .name = "toolbox", .output = "Nothing is named missing.", .failed = true } },
+        .{ .assistant = "Opened them." },
+    } }};
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns, .toolbox_name = "toolbox", .toolbox_opened = Opened.kind }, model.model(), store.store());
+    defer result.deinit();
+    try testing.expect(std.mem.find(u8, result.text, "- MCP server linear: 1 call, T1\n- skill fx-commit: 1 call, T2\n- skill missing: 1 call, T3\n") != null);
+    // Without a reader of results, an open still counts as a skill, as
+    // before.
+    var unread = try compact(testing.allocator, .{ .model = "m", .turns = &turns, .toolbox_name = "toolbox" }, model.model(), store.store());
+    defer unread.deinit();
+    try testing.expect(std.mem.find(u8, unread.text, "- skill linear: 1 call, T1\n") != null);
+}
+
+test "the list of skills and MCP tools used says how to open one again" {
+    const used = [_]checkpoint.Used{
+        .{ .kind = .skill, .name = "fx-commit", .first_tool = 1, .last_tool = 1 },
+        .{ .kind = .mcp, .name = "linear", .first_tool = 2, .last_tool = 2 },
+        .{ .kind = .mcp, .name = "mcp_linear_get_issue", .calls = 2, .first_tool = 3, .last_tool = 4 },
+    };
+    // A payload whose tool calls aren't saved names no read_tool_result.
+    const unsaved = try checkpoint.render(testing.allocator, .{ .used = &used, .tool_count = 4, .saved = false });
+    defer testing.allocator.free(unsaved);
+    try testing.expect(std.mem.find(u8, unsaved, "- skill fx-commit: 1 call, T1\n- MCP server linear: 1 call, T2\n- MCP tool mcp_linear_get_issue: 2 calls, first T3, last T4\n" ++
+        "Skill text and tool schemas opened before this compaction are no longer in context. Open one again with toolbox open before you rely on it.\n\n") != null);
+    const saved = try checkpoint.render(testing.allocator, .{ .used = &used, .tool_count = 4 });
+    defer testing.allocator.free(saved);
+    try testing.expect(std.mem.find(u8, saved, "Open one again with toolbox open before you rely on it, or read its call back by its T ID with read_tool_result.\n\n") != null);
+    // Nothing used, no line.
+    const none = try checkpoint.render(testing.allocator, .{ .tool_count = 4 });
+    defer testing.allocator.free(none);
+    try testing.expect(std.mem.find(u8, none, "toolbox open") == null);
 }
 
 test "each turn and each tool call is saved word for word under its ID" {

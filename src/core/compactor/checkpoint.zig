@@ -125,11 +125,12 @@ pub const Entry = struct {
     text: []const u8,
 };
 
-/// A skill or MCP tool the work used, found in its tool calls.
+/// A skill, MCP server or MCP tool the work used, found in its tool calls.
 pub const Used = struct {
     kind: Kind,
-    /// A skill's location as the agent loaded it, or an MCP tool's name like
-    /// `mcp_linear_list_issues`.
+    /// A skill's location as the agent loaded it, an MCP tool's name like
+    /// `mcp_linear_list_issues`, or with kind `mcp`, the name of an MCP
+    /// server the work opened, like `linear`, which no MCP tool's name is.
     name: []const u8,
     calls: usize = 1,
     first_tool: usize = 0,
@@ -433,7 +434,7 @@ fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool) Allocator.Er
         try appendTools(alloc, &text, "Its tools so far", open.tools, open.first_tool, open.last_tool);
     }
     try appendEntries(alloc, &text, payload.entries);
-    try appendUsed(alloc, &text, payload.used);
+    try appendUsed(alloc, &text, payload);
     try appendCheckNote(alloc, &text, payload);
     try appendSavedLine(alloc, &text, payload);
     try text.appendSlice(alloc, "</compacted_conversation>\n");
@@ -550,19 +551,27 @@ fn appendRange(alloc: Allocator, text: *std.ArrayList(u8), prefix: u8, first: us
     if (last > first) try text.print(alloc, "–{c}{d}", .{ prefix, last });
 }
 
-/// The skills and MCP tools the work used, each with its calls.
-fn appendUsed(alloc: Allocator, text: *std.ArrayList(u8), used: []const Used) Allocator.Error!void {
+/// The skills and MCP tools the work used, each with its calls, and what
+/// the model does to read one again.
+fn appendUsed(alloc: Allocator, text: *std.ArrayList(u8), payload: Payload) Allocator.Error!void {
+    const used = payload.used;
     if (used.len == 0) return;
     try text.appendSlice(alloc, "Skills and MCP tools used:\n");
     for (used) |entry| {
-        try text.print(alloc, "- {s} {s}: ", .{ if (entry.kind == .skill) "skill" else "MCP tool", entry.name });
+        const label = switch (entry.kind) {
+            .skill => "skill",
+            .mcp => if (types.isMcpToolName(entry.name)) "MCP tool" else "MCP server",
+        };
+        try text.print(alloc, "- {s} {s}: ", .{ label, entry.name });
         if (entry.calls == 1) {
             try text.print(alloc, "1 call, T{d}\n", .{entry.first_tool});
         } else {
             try text.print(alloc, "{d} calls, first T{d}, last T{d}\n", .{ entry.calls, entry.first_tool, entry.last_tool });
         }
     }
-    try text.appendSlice(alloc, "\n");
+    try text.appendSlice(alloc, "Skill text and tool schemas opened before this compaction are no longer in context. Open one again with toolbox open before you rely on it");
+    if (payload.saved and payload.tool_count > 0) try text.appendSlice(alloc, ", or read its call back by its T ID with read_tool_result");
+    try text.appendSlice(alloc, ".\n\n");
 }
 
 fn appendSavedLine(alloc: Allocator, text: *std.ArrayList(u8), payload: Payload) Allocator.Error!void {
