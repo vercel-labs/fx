@@ -1645,7 +1645,7 @@ while :; do sleep 1; done
 
     session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
     await session.waitForText("check [Pasted text #1, 145 lines] done", TIMEOUT);
-    const reopenedPane = stripAnsi(await session.capturePane());
+    const reopenedPane = await session.capturePane();
     expect(reopenedPane).not.toContain("PASTE_HEAD_5285");
     expect(reopenedPane).not.toContain("PASTE_TAIL_5285");
 
