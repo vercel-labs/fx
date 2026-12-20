@@ -32,6 +32,7 @@ const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const presentation = @import("../agent/assistant_presentation.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 
 const Allocator = std.mem.Allocator;
@@ -977,6 +978,27 @@ pub const SessionPickerLoad = struct {
     }
 };
 
+/// Run during a session read, never while painting the saved rows.
+pub fn prepareHistoryLinks(targets: *presentation.FileTargets, allocator: std.mem.Allocator, root: []const u8, turn: types.HistoryTurn) void {
+    if (root.len == 0) return;
+    const execution = switch (turn) {
+        .compacted_summary => return,
+        inline else => |entry| entry.execution,
+    };
+    for (execution.tool_steps) |step| {
+        if (step.assistant) |text| presentation.prepareFileLinks(targets, allocator, root, text, 0);
+    }
+    for (execution.steering) |item| {
+        if (item.assistant_prefix) |text| presentation.prepareFileLinks(targets, allocator, root, text, 0);
+    }
+    const text = switch (turn) {
+        .assistant => |entry| entry.assistant,
+        .interrupted => |entry| entry.assistant orelse return,
+        .compacted_summary => return,
+    };
+    presentation.prepareFileLinks(targets, allocator, root, text, 0);
+}
+
 /// Opens the session the picker chose without the UI thread waiting on it
 /// (R2.1): a worker opens it, converting a v1 session first, decodes its
 /// state, and reads its newest compaction cycle; the UI thread replays that
@@ -1049,6 +1071,7 @@ pub const SessionPickerOpen = struct {
         /// The session never ran in another workspace, so a saved call's
         /// relative path names a file here.
         ran_only_here: bool = false,
+        file_links: presentation.FileTargets = .{},
         replay: ?Replay = null,
         /// What the session's conversion said, such as a file it left out,
         /// which the install shows in the opened session. The worker
@@ -1165,6 +1188,9 @@ pub const SessionPickerOpen = struct {
 
                 pub fn append(visitor: *@This(), turn: types.HistoryTurn) !void {
                     if (visitor.task.cancelled()) return error.Cancelled;
+                    if (visitor.task.ran_only_here and !visitor.task.request.fork) {
+                        prepareHistoryLinks(&visitor.task.file_links, alloc, visitor.task.request.workspace_root, turn);
+                    }
                     try visitor.task.cycle.ensureUnusedCapacity(alloc, 1);
                     visitor.task.cycle.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
                 }
@@ -1263,6 +1289,7 @@ pub const SessionPickerOpen = struct {
             if (self.replay) |replay| replay.deinit_fn(replay.state);
             for (self.cycle.items) |turn| types.freeHistoryTurn(alloc, turn);
             self.cycle.deinit(alloc);
+            self.file_links.deinit(alloc);
             if (self.resumed) |*resumed| resumed.deinit(alloc);
             if (self.session) |session| session.close();
             self.request.deinit();
@@ -2073,6 +2100,7 @@ pub const TranscriptArchiveRead = struct {
 
     /// What a read is for, which the main thread checks when it finishes.
     pub const Request = struct {
+        link_root: []const u8 = "",
         /// Cycles before the held entries: 1 is the newest older one.
         back: u32,
         /// The compaction line the cycle opens at, or null at the log's start.
@@ -2098,6 +2126,7 @@ pub const TranscriptArchiveRead = struct {
         future: ?std.Io.Future(void) = null,
         done: std.atomic.Value(bool) = .init(false),
         cancel_requested: std.atomic.Value(bool) = .init(false),
+        file_links: presentation.FileTargets = .{},
         reader: session_adapter.CycleReader,
         request: Request,
         started_ns: i128,
@@ -2139,6 +2168,7 @@ pub const TranscriptArchiveRead = struct {
 
                 pub fn append(visitor: *@This(), turn: types.HistoryTurn) !void {
                     if (visitor.task.cancel_requested.load(.acquire)) return error.TranscriptArchiveReadCancelled;
+                    prepareHistoryLinks(&visitor.task.file_links, alloc, visitor.task.request.link_root, turn);
                     try visitor.task.turns.ensureUnusedCapacity(alloc, 1);
                     if (comptime builtin.is_test) ArchiveReadHold.pauseInAppend();
                     visitor.task.turns.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
@@ -2177,6 +2207,8 @@ pub const TranscriptArchiveRead = struct {
             if (self.replay) |replay| replay.deinit_fn(replay.state);
             for (self.turns.items) |turn| types.freeHistoryTurn(alloc, turn);
             self.turns.deinit(alloc);
+            self.file_links.deinit(alloc);
+            alloc.free(self.request.link_root);
             self.reader.deinit();
             alloc.destroy(self);
         }
@@ -2204,6 +2236,11 @@ pub const TranscriptArchiveRead = struct {
             return err;
         };
         task.* = .{ .reader = owned_reader, .request = request, .started_ns = io_mod.nanoTimestamp() };
+        task.request.link_root = Task.alloc.dupe(u8, request.link_root) catch |err| {
+            owned_reader.deinit();
+            Task.alloc.destroy(task);
+            return err;
+        };
         if (comptime builtin.single_threaded or host_target.is_wasm) {
             task.run();
         } else {
@@ -2909,6 +2946,7 @@ pub const Persistence = struct {
     /// The cursor where the resumed session's in-memory replay began, or null
     /// when the entire current session is held in memory.
     resumed_archive_boundary: ?session_adapter.LogCursor = null,
+    history_ran_here: bool = false,
     /// The background read of the cycle Ctrl+O asked for.
     transcript_archive_read: TranscriptArchiveRead = .{},
     /// The deferred, off-main-thread restore of undelivered accepted prompts.
@@ -2997,6 +3035,7 @@ pub const Persistence = struct {
         storage.pending_cancelled_command = null;
         storage.transcript_archive_boundaries = .{};
         storage.resumed_archive_boundary = null;
+        storage.history_ran_here = false;
         storage.transcript_archive_read = .{};
         storage.pending_input_restore = .{};
         storage.draft = .{};
