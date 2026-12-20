@@ -592,6 +592,7 @@ pub fn executeToolCallAuthorized(
         file_mutation_execution.execute(.{
             .call_allocator = request.call_allocator,
             .result_allocator = request.result_allocator,
+            .handoff_allocator = request.handoff_allocator,
             .call = request.call,
             .authorization = switch (request.authority) {
                 .file_mutation => |value| value,

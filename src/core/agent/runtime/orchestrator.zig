@@ -19182,6 +19182,7 @@ fn processQueuedPromptLoop(
                 .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
                 .call_allocator = call_allocator,
                 .result_allocator = arena,
+                .handoff_allocator = call_allocator,
                 .call = execution_call,
                 .authority = execution_authority,
                 .credential = activeCredentialLease(active_api_key, job),
