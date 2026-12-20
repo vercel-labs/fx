@@ -34,6 +34,7 @@ const io_mod = @import("../shared/io.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const own_draft = @import("../input/own_draft.zig");
+const pasted_blocks = @import("../input/pasted_blocks.zig");
 const draft_saver = @import("../session/draft_saver.zig");
 const input_paste_runtime = @import("input_paste_runtime.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -3549,30 +3550,30 @@ pub fn Runtime(comptime App: type) type {
                 if (own_draft.boxIsOwn(holder)) {
                     // The saver keeps the draft until the box holds it: a
                     // failed copy is tried again, and no save replaces it.
-                    restoreDraft(app, kept) catch |err| {
-                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ kept.len, @errorName(err) });
+                    restoreDraft(app, kept.text, kept.pastes) catch |err| {
+                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ kept.text.len, @errorName(err) });
                         return;
                     };
-                    saver.alloc.free(saver.takeOffered().?);
+                    saver.takeOffered().?.deinit(saver.alloc);
                 }
             }
             const holder = ownDraftHolder(app) orelse return;
             const revision = own_draft.revision(holder);
             if (saver.needsNote(revision)) {
-                const text = own_draft.text(app.alloc, holder) catch |err| {
+                const draft = own_draft.read(app.alloc, holder) catch |err| {
                     debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
                     return;
                 };
-                defer app.alloc.free(text);
-                saver.note(revision, text, heldInputs(agent, v2), now_ms);
+                defer draft.deinit(app.alloc);
+                saver.note(revision, draft.text, draft.pastes, heldInputs(agent, v2), now_ms);
             }
             if (!saver.saveDue(now_ms)) return;
-            const text = own_draft.text(app.alloc, holder) catch |err| {
+            const draft = own_draft.read(app.alloc, holder) catch |err| {
                 debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
                 return;
             };
-            defer app.alloc.free(text);
-            saver.startSave(text, heldInputs(agent, v2), max_bytes, now_ms);
+            defer draft.deinit(app.alloc);
+            saver.startSave(draft.text, draft.pastes, heldInputs(agent, v2), max_bytes, now_ms);
         }
 
         /// Tells the person that a prompt a turn gave back could not go in
@@ -3693,27 +3694,90 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Puts a kept draft back in the box: in place of an empty box, or
-        /// after what the person typed meanwhile, so neither is lost. When
-        /// both do not fit in the box, the person's typing stays and a note
-        /// says the kept draft did not come back (R3.8).
-        pub fn restoreDraft(app: *App, text: []const u8) !void {
+        /// after what the person typed meanwhile, so neither is lost. Valid
+        /// paste ranges are restored as `[Pasted text #N ...]` placeholders
+        /// with registered pasted blocks. When both do not fit in the box, the
+        /// person's typing stays and a note says the kept draft did not come
+        /// back (R3.8).
+        pub fn restoreDraft(app: *App, text: []const u8, pastes: []const entity_spans.ByteRange) !void {
             const input = &app.input_runtime;
             const existing_len = input.edit_state.input.items.len;
+            const max_bytes = App.input_limits.composer_bytes;
             if (existing_len == 0 and input.entities.pasted_blocks.items.len == 0) {
-                try input.textReplacementState().replace(app.alloc, text);
+                var collapsed = try pasted_blocks.collapseRanges(
+                    app.alloc,
+                    text,
+                    pastes,
+                    0,
+                    input.entities.next_paste_id,
+                );
+                defer collapsed.deinit(app.alloc);
+                if (collapsed.blocks.items.len == 0 or collapsed.raw.items.len > max_bytes) {
+                    try input.textReplacementState().replace(app.alloc, text);
+                } else {
+                    try input.entities.pasted_blocks.ensureUnusedCapacity(app.alloc, collapsed.blocks.items.len);
+                    try input.textReplacementState().replace(app.alloc, collapsed.raw.items);
+                    for (collapsed.blocks.items) |block| {
+                        input.entities.registerPastedBlockAssumeCapacity(block);
+                    }
+                    collapsed.blocks.clearRetainingCapacity();
+                    input.entities.next_paste_id = collapsed.next_id;
+                }
             } else {
-                _ = input.edit_state.setCursor(existing_len);
-                const suffix = try std.mem.concat(app.alloc, u8, &.{ own_draft.separator, text });
+                const expanded_added = std.math.add(usize, own_draft.separator.len, text.len) catch {
+                    debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
+                    return;
+                };
+                if (!input.insertionState().canInsert(expanded_added, max_bytes)) {
+                    debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
+                    return;
+                }
+                const base_raw_offset = std.math.add(usize, existing_len, own_draft.separator.len) catch {
+                    debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
+                    return;
+                };
+                var collapsed = try pasted_blocks.collapseRanges(
+                    app.alloc,
+                    text,
+                    pastes,
+                    base_raw_offset,
+                    input.entities.next_paste_id,
+                );
+                defer collapsed.deinit(app.alloc);
+                const use_collapsed = collapsed.blocks.items.len > 0 and
+                    input.insertionState().canInsert(
+                        std.math.add(usize, own_draft.separator.len, collapsed.raw.items.len) catch max_bytes + 1,
+                        max_bytes,
+                    );
+                const body = if (use_collapsed) collapsed.raw.items else text;
+                const suffix = try std.mem.concat(app.alloc, u8, &.{ own_draft.separator, body });
                 defer app.alloc.free(suffix);
-                const inserted = try input.insertionState().insertSliceBounded(app.alloc, suffix, App.input_limits.composer_bytes);
+                if (use_collapsed) {
+                    try input.entities.pasted_blocks.ensureUnusedCapacity(app.alloc, collapsed.blocks.items.len);
+                }
+                _ = input.edit_state.setCursor(existing_len);
+                const inserted = try input.insertionState().insertLiteralSliceBounded(app.alloc, suffix, max_bytes);
                 if (inserted == .limit_exceeded) {
                     debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
                     try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
                     return;
                 }
+                if (use_collapsed) {
+                    for (collapsed.blocks.items) |block| {
+                        input.entities.registerPastedBlockAssumeCapacity(block);
+                    }
+                    collapsed.blocks.clearRetainingCapacity();
+                    input.entities.next_paste_id = collapsed.next_id;
+                    if (comptime @hasDecl(@TypeOf(app.input_runtime), "historyBoundary")) {
+                        input.historyBoundary(app.alloc);
+                    }
+                }
             }
             if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
-            debug_trace.logf("draft", "event=restored bytes={d} appended={}", .{ text.len, existing_len > 0 });
+            debug_trace.logf("draft", "event=restored bytes={d} pastes={d} appended={}", .{ text.len, pastes.len, existing_len > 0 });
         }
 
         /// The exit keeps the person's last text itself, after any write
@@ -3728,18 +3792,18 @@ pub fn Runtime(comptime App: type) type {
             // Held inputs the box cannot name stay in the log for the next open.
             const holder = ownDraftHolder(app) orelse return;
             // Before the join: the open's read of a kept draft can end only now.
-            const untaken = saver.settleForExit() orelse "";
-            const own = own_draft.text(app.alloc, holder) catch |err| {
+            const untaken = saver.settleForExit() orelse draft_saver.OfferedView{ .text = "", .pastes = &.{} };
+            const own = own_draft.read(app.alloc, holder) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
-            defer app.alloc.free(own);
-            const last = own_draft.join(app.alloc, own, untaken) catch |err| {
+            defer own.deinit(app.alloc);
+            const last = own_draft.join(app.alloc, own.view(), .{ .text = untaken.text, .pastes = untaken.pastes }) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
-            defer app.alloc.free(last);
-            saver.flushForExit(last, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            defer last.deinit(app.alloc);
+            saver.flushForExit(last.text, last.pastes, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp());
             withdrawHeldInputs(agent, v2, .kept);
         }
 
