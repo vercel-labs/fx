@@ -16,6 +16,7 @@ const diff = @import("../../../output/diff.zig");
 const file_mutation = @import("../../../tooling/file_mutation.zig");
 const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
+const tool_runtime = @import("../../../tooling/tool_runtime.zig");
 const model_tool_schema = @import("../../../tooling/model_tool_schema.zig");
 const tooling_tool_admission = @import("../../../tooling/tool_admission.zig");
 const tool_result_errors = @import("../../../tooling/tool_result_errors.zig");
@@ -13233,4 +13234,227 @@ test "a turn with no user hooks never looks up a child's live permission mode" {
 
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expectEqual(@as(usize, 0), child.mode_lookups);
+}
+
+test "committed file handoff stays off the turn arena across repeated edit_file calls" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    const edit_count: usize = 8;
+    const line_count: usize = 512;
+    var initial_content: std.ArrayList(u8) = .empty;
+    defer initial_content.deinit(alloc);
+    for (0..line_count) |index| {
+        try initial_content.print(
+            alloc,
+            "line-{d:0>4}: alpha beta gamma delta epsilon zeta eta theta iota\n",
+            .{index},
+        );
+    }
+    const file_bytes = initial_content.items.len;
+    try std.testing.expect(file_bytes >= 30 * 1024);
+    {
+        var file = try tmp.dir.createFile(io_mod.getIo(), "target.txt", .{ .truncate = true });
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), initial_content.items);
+    }
+
+    var call_ids: [edit_count][]u8 = undefined;
+    var call_args: [edit_count][]u8 = undefined;
+    var step_calls: [edit_count][1]ToolCall = undefined;
+    var completions: [edit_count + 1]FakeCompletion = undefined;
+    var initialized: usize = 0;
+    defer for (0..initialized) |i| {
+        alloc.free(call_ids[i]);
+        alloc.free(call_args[i]);
+    };
+    for (0..edit_count) |i| {
+        call_ids[i] = try alloc.print("edit_{d}", .{i});
+        errdefer alloc.free(call_ids[i]);
+        call_args[i] = try alloc.print(
+            "{{\"path\":\"target.txt\",\"old_string\":\"line-{d:0>4}: alpha\",\"new_string\":\"line-{d:0>4}: edited\"}}",
+            .{ i, i },
+        );
+        initialized = i + 1;
+        step_calls[i] = .{toolCall(call_ids[i], "edit_file", call_args[i])};
+        completions[i] = .{ .tool_calls = &step_calls[i] };
+    }
+    completions[edit_count] = .{ .content = "All edits applied." };
+
+    const CountingExecutor = struct {
+        alloc: std.mem.Allocator,
+        workspace_root: []const u8,
+        worker: worker_runtime.WorkerRuntime = .{},
+        session: session_runtime.SessionRuntime = .{ .max_history_turns = 8 },
+        cancel_flag: std.atomic.Value(bool) = .init(false),
+        executed: usize = 0,
+        turn_arena_live_bytes: usize = 0,
+        turn_arena_peak_bytes: usize = 0,
+
+        fn deinit(self: *@This()) void {
+            self.session.deinit(self.alloc);
+            self.worker.deinit(self.alloc);
+        }
+
+        fn discardOutput(
+            _: *anyopaque,
+            _: ?types.ToolLifecycleId,
+            _: @import("../../../tooling/command_output_content.zig").Stream,
+            _: []const u8,
+        ) anyerror!void {}
+
+        fn execute(
+            raw: *anyopaque,
+            request: runtime_tool_contracts.ToolExecutionRequest,
+        ) !runtime_tool_contracts.ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var counted: testing_allocator.LiveBytes = .{ .child = request.result_allocator };
+            var effective_request = request;
+            effective_request.result_allocator = counted.allocator();
+            const ctx: tool_runtime.Context = .{
+                .workspace_root = self.workspace_root,
+                .ignored_list_entries = &.{},
+                .max_list_entries = 100,
+                .max_read_file_bytes = 64 * 1024,
+                .max_read_file_lines = 1000,
+                .max_read_file_line_len = 2000,
+                .max_command_output_bytes = 64 * 1024,
+                .agent_settings = request.agent_settings,
+                .api_key = "key",
+                .model = "anthropic/claude-opus-4.6",
+                .gateway_retry_count = 1,
+                .gateway_chat_url = "https://example.invalid",
+                .agent_step_limit = 16,
+                .tool_registry = .{ .tools = test_support.test_tools[0..] },
+                .permission_mode = .yolo,
+                .permission_grants = &.{},
+                .permission_rules = .{},
+                .worker = &self.worker,
+                .cancel_flag = &self.cancel_flag,
+                .session = &self.session,
+                .session_allocator = self.alloc,
+                .context_registry = .{ .default_provider = builtin_context.provider },
+                .lifecycle_scope = .{
+                    .kind = .ask,
+                    .workspace_root = self.workspace_root,
+                },
+                .output_chunk_ctx = undefined,
+                .on_output_chunk = discardOutput,
+            };
+            const result = try tool_runtime.executeToolCallAuthorized(ctx, effective_request);
+            self.executed += 1;
+            self.turn_arena_live_bytes += counted.live;
+            self.turn_arena_peak_bytes += counted.peak;
+            return result;
+        }
+    };
+
+    var executor: CountingExecutor = .{
+        .alloc = alloc,
+        .workspace_root = workspace,
+    };
+    defer executor.deinit();
+
+    const AllowEditPermission = struct {
+        workspace_root: []const u8,
+        fn request(
+            raw: *anyopaque,
+            arena: std.mem.Allocator,
+            call: ToolCall,
+            _: permission_auto_classifier.ReviewTurnContext,
+            permission_mode: types.PermissionMode,
+            local_grants: []const PermissionGrant,
+            _: ?runtime_tool_contracts.LiveToolAuthority,
+            _: ?runtime_tool_contracts.LivePermissionRevalidation,
+            _: []const []const u8,
+        ) !command_admission.PermissionOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const decoded = try builtin_tools.edit_file.decode(.{ .allocator = arena }, call.arguments_json);
+            const input = switch (decoded) {
+                .input => |tool_input| @import("../../../../tools/filesystem/edit_file.zig").takeFileMutationInput(tool_input, arena),
+                .failure => return error.InvalidToolArguments,
+            };
+            var allow_rules = [_]types.PermissionRule{.{
+                .permission = @constCast("edit"),
+                .pattern = @constCast("**"),
+                .action = .allow,
+            }};
+            const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+                arena,
+                self.workspace_root,
+                input,
+                permission_mode,
+                .{ .rules = &allow_rules },
+                &.{},
+                local_grants,
+            )) {
+                .evaluated => |targets| targets,
+                .policy_denied, .target_resolution_failure => return error.TestExpectedAllowed,
+            };
+            return .{
+                .decision = .once,
+                .execution_authority = .{ .file_mutation = .{
+                    .input = input,
+                    .policy_targets = policy_targets,
+                    .approval_intent = .mutation,
+                } },
+            };
+        }
+    };
+    var allow_edit: AllowEditPermission = .{ .workspace_root = workspace };
+
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.workspace_root = workspace;
+    hooks.permission_request_override = .{
+        .context = &allow_edit,
+        .request_fn = AllowEditPermission.request,
+    };
+    hooks.tool_execution_override = .{
+        .context = &executor,
+        .execute_fn = CountingExecutor.execute,
+    };
+
+    var fixture = PromptFixture{ .workspace_root = workspace };
+    var config = fixture.config();
+    config.agent_step_limit = 16;
+    var job = fixture.job();
+    job.permission_mode = .yolo;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(edit_count, executor.executed);
+
+    var updated_file = try tmp.dir.openFile(io_mod.getIo(), "target.txt", .{});
+    defer updated_file.close(io_mod.getIo());
+    const updated = try io_mod.readFileToEnd(alloc, &updated_file, file_bytes + 4096);
+    defer alloc.free(updated);
+    for (0..edit_count) |i| {
+        const expected_marker = try alloc.print("line-{d:0>4}: edited", .{i});
+        defer alloc.free(expected_marker);
+        try std.testing.expect(std.mem.find(u8, updated, expected_marker) != null);
+    }
+
+    const steps = hooks.history_turns.items[0].assistant.execution.tool_steps;
+    try std.testing.expectEqual(edit_count, steps.len);
+    for (steps) |step| {
+        const presentation = step.tool_results[0].committed_file_presentation orelse
+            return error.TestExpectedCommittedPresentation;
+        try std.testing.expect(presentation.review_lines != null);
+    }
+
+    // Only model_output and tool_result_memory belong on the turn arena.
+    // Retaining CommittedFileHandoff (~2x file_bytes per edit) blows past one file copy.
+    if (executor.turn_arena_live_bytes >= file_bytes or executor.turn_arena_peak_bytes >= file_bytes) {
+        std.debug.print(
+            "turn arena retained committed file handoff bytes: live={d} peak={d} file_bytes={d} edits={d}\n",
+            .{ executor.turn_arena_live_bytes, executor.turn_arena_peak_bytes, file_bytes, edit_count },
+        );
+        return error.TurnArenaRetainedCommittedFileHandoff;
+    }
 }

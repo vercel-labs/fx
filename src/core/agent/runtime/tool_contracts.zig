@@ -154,6 +154,10 @@ pub const ToolExecutionRequest = struct {
     skill_locations: ?*const skill_contract.Locations = null,
     call_allocator: Allocator,
     result_allocator: Allocator,
+    /// Optional owner for `CommittedFileHandoff` (preview, preimage, and full
+    /// view). When null, `file_mutation_execution` allocates the handoff on
+    /// `result_allocator` so direct callers keep the result-scoped contract.
+    handoff_allocator: ?Allocator = null,
     call: ToolCall,
     authority: command_admission.ToolExecutionAuthority,
     credential: types.CredentialLease = .{ .direct = .{} },
