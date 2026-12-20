@@ -525,9 +525,9 @@ fn earlierFrom(arena: Allocator, store: ?Store, earlier: ?[]const u8) !?summariz
     return .{ .earlier = saved, .turn_count = highest.turns, .tool_count = highest.tools, .ledger_count = highest.ledgers };
 }
 
-/// The first user message starts each turn; later ones are messages the user
-/// added while it ran. Notes that fx itself added stay notes, so they never
-/// count as user messages.
+/// The first user message starts each turn, with who wrote it; later ones
+/// are messages the user added while it ran. Notes that fx itself added stay
+/// notes, so they never count as user messages.
 fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messages: AppendMessages) ![]const summarize.Turn {
     var turns: std.ArrayList(summarize.Turn) = .empty;
     var messages: std.ArrayList(types.ChatMessage) = .empty;
@@ -537,13 +537,15 @@ fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messag
         try append_messages(arena, &messages, history[index .. index + 1]);
         var projected = messages.items;
         var user: []const u8 = "";
+        var author: types.MessageAuthor = .user;
         if (projected.len > 0 and projected[0].role == .user and projected[0].context_origin == .user_turn and !projected[0].restored_steering) {
             user = projected[0].content orelse "";
+            author = projected[0].author;
             projected = projected[1..];
         }
         var items: std.ArrayList(summarize.Item) = .empty;
         for (projected) |message| try appendItems(arena, &items, message);
-        try turns.append(arena, .{ .user = user, .items = items.items });
+        try turns.append(arena, .{ .user = user, .author = author, .items = items.items });
     }
     return turns.items;
 }

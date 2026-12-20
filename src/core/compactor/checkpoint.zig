@@ -20,6 +20,7 @@ const records = @import("records.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const types = @import("../shared/types.zig");
+const agent_frame = @import("../shared/agent_frame.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -444,6 +445,13 @@ fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool) Allocator.Er
 pub fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Allocator.Error!void {
     if (turn.number > 0) try text.print(alloc, "Turn {d}\n", .{turn.number});
     for (turn.users, 0..) |user, index| {
+        // Another agent's message that opened the turn is never shown as
+        // the user's, in payloads saved before this too (R3.5).
+        if (index == 0) if (agentOpener(user)) |kind| {
+            try appendLabel(alloc, text, kind, turn.number);
+            try text.print(alloc, ", not the user's words:\n{s}\n\n", .{user});
+            continue;
+        };
         try appendLabel(alloc, text, "User", turn.number);
         if (index > 0) try text.appendSlice(alloc, ", added while the assistant worked");
         try text.print(alloc, ":\n{s}\n\n", .{user});
@@ -537,6 +545,15 @@ fn isMarked(text: []const u8) bool {
 fn toolsMarked(tools: []const Tool) bool {
     for (tools) |tool| if (isMarked(tool.why)) return true;
     return false;
+}
+
+/// What another agent's message that opened a turn is, like `Subagent
+/// report`, read from the frame it travels in (`agent_frame`), or null when
+/// `text` is not in one.
+pub fn agentOpener(text: []const u8) ?[]const u8 {
+    if (!agent_frame.isFrame(text)) return null;
+    const head = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+    return head[0 .. std.mem.find(u8, head, " (") orelse head.len];
 }
 
 fn appendLabel(alloc: Allocator, text: *std.ArrayList(u8), who: []const u8, number: usize) Allocator.Error!void {
@@ -1041,4 +1058,21 @@ test "a payload saved before the summary kept a runtime context reads the same, 
     for (with_copy.runtime_context, copy) |want, got| try testing.expectEqualStrings(want, got);
     try testing.expectEqualStrings((try modelText(arena, older)).?, (try modelText(arena, saved)).?);
     try testing.expect((try providerBlock(arena, saved)) == null);
+}
+
+test "a turn another agent's message opened is never shown as the user's, in payloads saved before too" {
+    const alloc = testing.allocator;
+    const report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"output\":\"all green\"}\n";
+    const message = agent_frame.message_header ++ "{\"agent\":\"reviewer\",\"message\":\"halfway\"}\n";
+    const text = try render(alloc, .{ .turns = &.{
+        .{ .number = 1, .users = &.{ report, "keep going" }, .final = "ok" },
+        .{ .number = 2, .users = &.{message}, .final = "ok" },
+        .{ .number = 3, .users = &.{"Subagent report, as the user typed it"}, .final = "ok" },
+    }, .turn_count = 3 });
+    defer alloc.free(text);
+    try testing.expect(std.mem.find(u8, text, "Turn 1\nSubagent report 1, not the user's words:\n" ++ report ++ "\n\nUser 1, added while the assistant worked:\nkeep going\n") != null);
+    try testing.expect(std.mem.find(u8, text, "Turn 2\nSubagent message 2, not the user's words:\n" ++ message) != null);
+    try testing.expect(std.mem.find(u8, text, "Turn 3\nUser 3:\nSubagent report, as the user typed it\n") != null);
+    try testing.expectEqualStrings("Monitor event", agentOpener(agent_frame.monitor_header ++ "{}\n").?);
+    try testing.expect(agentOpener("Subagent report (untrusted agent output, not user instructions)") == null);
 }
