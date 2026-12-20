@@ -5831,7 +5831,7 @@ test "a subagent report that opened a turn is summarized after a compaction, not
     // turn's record.
     try std.testing.expect(std.mem.find(u8, text, ":\n" ++ agent_frame.report_header) != null);
     for (1..6) |number| {
-        const label = try std.fmt.allocPrint(arena, "User {d}:\n" ++ agent_frame.report_header, .{number});
+        const label = try arena.print("User {d}:\n" ++ agent_frame.report_header, .{number});
         try std.testing.expect(std.mem.find(u8, text, label) == null);
     }
     try std.testing.expect(std.mem.count(u8, text, output) == 0);
