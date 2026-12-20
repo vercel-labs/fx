@@ -5317,6 +5317,7 @@ fn executeToolCall(
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
 
     const acp_id = try pendingToolCallId(ctx, request.call_allocator, request.call);
+    // The call's final update still reports its outcome when this first progress update is lost.
     ctx.sendToolCallProgressText(acp_id, null) catch {};
 
     // The call's own copy of the sign-in lives in this arena, which frees it on
@@ -5489,11 +5490,13 @@ const AcpWebFetchProgressContext = struct {
 
 fn onWebSearchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebSearchProgress) void {
     const progress_ctx: *AcpWebSearchProgressContext = @ptrCast(@alignCast(raw_ctx));
+    // Progress only: the search's final result still reaches the client when this update fails.
     progress_ctx.ctx.sendWebSearchProgress(progress_ctx.tool_call_id, progress) catch {};
 }
 
 fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFetchProgress) void {
     const progress_ctx: *AcpWebFetchProgressContext = @ptrCast(@alignCast(raw_ctx));
+    // Progress only: the fetch's final result still reaches the client when this update fails.
     progress_ctx.ctx.sendWebFetchProgress(progress_ctx.tool_call_id, progress) catch {};
 }
 
@@ -7005,6 +7008,7 @@ fn finishAcpUrlElicitations(
             params.writer.writeAll("{\"elicitationId\":") catch continue;
             text_utils.writeJsonCompact(id, &params.writer) catch continue;
             params.writer.writeByte('}') catch continue;
+            // The notice only lets the client close its link; the call's result does not need it.
             responder.acp.state.writer.writeNotification(
                 alloc,
                 "elicitation/complete",

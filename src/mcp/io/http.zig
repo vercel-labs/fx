@@ -1635,6 +1635,7 @@ fn holdAfterAccepted(server: *Io.net.Server) !void {
     var w = stream.writer(testing.io, &out);
     try w.interface.writeAll("HTTP/1.1 202 Accepted\r\n\r\n");
     try w.interface.flush();
+    // The client ends the hold by closing, which can end the read with an error.
     _ = r.interface.discardRemaining() catch {};
 }
 
@@ -1759,6 +1760,7 @@ fn answerOne(stream: Io.net.Stream, size: usize, events: bool) !void {
 /// or one event that carries it.
 fn serveAnswers(server: *Io.net.Server, count: usize, size: usize, events: bool) !void {
     var answering: [16]?Io.Future(@typeInfo(@TypeOf(answerOne)).@"fn".return_type.?) = @splat(null);
+    // Cleanup: an answer task's own error shows in what the test's client reads.
     defer for (&answering) |*a| if (a.*) |*f| f.cancel(testing.io) catch {};
     for (answering[0..count]) |*a| a.* = try testing.io.concurrent(answerOne, .{ try server.accept(testing.io), size, events });
     for (answering[0..count]) |*a| {
@@ -1775,6 +1777,7 @@ fn manyLargeAnswers(events: bool) !void {
     var server = try address.listen(testing.io, .{ .reuse_address = true });
     defer server.deinit(testing.io);
     var serving = try testing.io.concurrent(serveAnswers, .{ &server, count, size, events });
+    // Cleanup: the serving task's own error shows in what the test's client reads.
     defer serving.cancel(testing.io) catch {};
     var peak: Peak = .{ .child = testing.allocator };
     var url: [64]u8 = undefined;
@@ -1836,6 +1839,7 @@ fn hangAfterComment(stream: Io.net.Stream) !void {
 fn serveCommentThenEvent(server: *Io.net.Server) !void {
     comment_flushed.reset();
     var hanging = try testing.io.concurrent(hangAfterComment, .{try server.accept(testing.io)});
+    // Cleanup: the hanging task sleeps until this cancel ends it with Canceled.
     defer hanging.cancel(testing.io) catch {};
     try answerOne(try server.accept(testing.io), 200 * 1024, true);
     // The comment's stream stays open until the test ends.
@@ -1939,6 +1943,7 @@ fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32
 
 fn serveKept(server: *Io.net.Server, drop: Drop, connections: *std.atomic.Value(u32), requests: *std.atomic.Value(u32), dropped: *std.Io.Event, answered: *std.Io.Event) !void {
     var answering: [4]?Io.Future(@typeInfo(@TypeOf(answerKept)).@"fn".return_type.?) = @splat(null);
+    // Cleanup: an answer task's own error shows in what the test's client reads.
     defer for (&answering) |*a| if (a.*) |*f| f.cancel(testing.io) catch {};
     for (&answering) |*a| {
         const stream = try server.accept(testing.io);
@@ -2003,6 +2008,7 @@ const Kept = struct {
     }
 
     fn stop(k: *Kept) void {
+        // Cleanup: the serving task's own error shows in what the test's client reads.
         if (k.serving) |*f| f.cancel(testing.io) catch {};
         k.server.deinit(testing.io);
     }

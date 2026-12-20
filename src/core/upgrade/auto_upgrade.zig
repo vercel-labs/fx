@@ -421,6 +421,7 @@ pub const AutoUpgrade = struct {
         const rand_hex = std.fmt.bytesToHex(rand_buf, .lower);
         const tmp_dir = fmt_rt.allocPrint(alloc, "{s}/" ++ download_dir_prefix ++ "{s}", .{ tmp_base, rand_hex }) catch return error.AllocFailed;
         defer alloc.free(tmp_dir);
+        // sweepStaleDownloadDirs removes a leftover download directory on a later run.
         defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
 
         std.Io.Dir.createDirAbsolute(io_mod.getIo(), tmp_dir, .default_dir) catch return error.ExtractionFailed;

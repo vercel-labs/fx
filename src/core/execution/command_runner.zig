@@ -624,6 +624,7 @@ const ChildWaiter = struct {
             self.awaitDiscard();
             return;
         }
+        // Cleanup: the target is this process's own child, so only a child that exited refuses.
         signalProcess(pid, std.posix.SIG.KILL) catch {};
         self.awaitDiscard();
     }
@@ -791,7 +792,7 @@ fn waitForForegroundTarget(
         waiter.done.waitTimeout(waiter.io, .{ .duration = .{
             .raw = .fromNanoseconds(@intCast(wait_ns)),
             .clock = .awake,
-        } }) catch {};
+        } }) catch {}; // A timeout is this loop's pace, and nothing cancels the supervisor.
     }
 }
 
@@ -963,6 +964,7 @@ fn writeForegroundSessionReplaceFailure(
         foreground_session_replace_failure_prefix ++ "{s}:{s}\n",
         .{ nonce, @errorName(err) },
     ) catch foreground_session_replace_failure_prefix ++ "unknown\n";
+    // The exit code that follows still reports the failure when stderr is closed.
     std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), message) catch {};
 }
 
@@ -981,6 +983,7 @@ fn exitForegroundSessionSupervisor(term: std.process.Child.Term) noreturn {
             var signal_mask = std.posix.sigemptyset();
             std.posix.sigaddset(&signal_mask, signal);
             std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &signal_mask, null);
+            // When the raise fails, the exit below reports the same signal as 128 plus its number.
             std.posix.raise(signal) catch {};
             std.process.exit(128 + @as(u8, @truncate(@backingInt(signal))));
         },
@@ -2287,6 +2290,7 @@ fn createManagedCommandArtifact(
     );
     errdefer {
         output.deinit();
+        // Cleanup on a failed path: the caller gets the first error, and the file is still empty.
         capability.delete(.command_artifacts, output_name) catch {};
     }
     var stdout = try capability.createExclusiveFile(
@@ -2296,6 +2300,7 @@ fn createManagedCommandArtifact(
     );
     errdefer {
         stdout.deinit();
+        // Cleanup on a failed path: the caller gets the first error, and the file is still empty.
         capability.delete(.command_artifacts, stdout_name) catch {};
     }
     var stderr = try capability.createExclusiveFile(
@@ -2305,6 +2310,7 @@ fn createManagedCommandArtifact(
     );
     errdefer {
         stderr.deinit();
+        // Cleanup on a failed path: the caller gets the first error, and the file is still empty.
         capability.delete(.command_artifacts, stderr_name) catch {};
     }
     const output_file = try alloc.dupe(u8, output.displayPath().?);
@@ -2927,6 +2933,7 @@ fn brokenReplayCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.Ca
         return .{ .failed = .out_of_memory };
     };
     generation.replay = "fxsnap_broken() {\n";
+    // Test fake: only memory can fail the put, and this replay fails on purpose with or without it.
     generation.environ.put("PATH", "/usr/bin:/bin") catch {};
     return .{ .ready = generation };
 }
@@ -6839,6 +6846,7 @@ fn expectProcessGone(pid: std.posix.pid_t) !void {
     while (true) {
         if (!try process_tree.processIsAlive(std.testing.allocator, pid)) return;
         if (io_mod.milliTimestamp() - started_ms > 1000) {
+            // The test already fails here, so this kill only stops a leftover child.
             std.posix.kill(pid, std.posix.SIG.KILL) catch {};
             return error.TestUnexpectedResult;
         }
@@ -8286,6 +8294,7 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
         // In the injected failure after the gone check the process is known to be gone, so the count stands for
         // the kill and no signal goes to a pid that may be reused.
         cleanup_kills.* += 1;
+        // Test cleanup on a failed path: a child that is already gone refuses the kill.
         if (fail_at != .after_gone_check) _ = std.posix.kill(bg_pid, std.posix.SIG.KILL) catch {};
     };
 

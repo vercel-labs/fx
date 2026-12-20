@@ -960,12 +960,14 @@ fn realizeTraversal(
                     component,
                     .{ .follow_symlinks = false },
                 ) catch {
+                    // Cleanup: the edit already fails as an I/O failure.
                     current.deleteDir(zio, component) catch {};
                     current.close(zio);
                     return .io_failure;
                 };
                 const actual_identity = pathing.directoryIdentity(next) catch {
                     next.close(zio);
+                    // Cleanup: the edit already fails as an I/O failure.
                     current.deleteDir(zio, component) catch {};
                     current.close(zio);
                     return .io_failure;

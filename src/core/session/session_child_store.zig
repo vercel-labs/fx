@@ -1157,6 +1157,7 @@ pub const SessionChildCapability = struct {
         io_mod.syncVerifiedDir(route_dir.dir) catch {
             file.close(io_mod.getIo());
             file_open = false;
+            // Cleanup: the caller gets SessionChildStoreFailed, and a file left behind is empty.
             route_dir.dir.deleteFile(io_mod.getIo(), name) catch {};
             return error.SessionChildStoreFailed;
         };
@@ -1168,6 +1169,7 @@ pub const SessionChildCapability = struct {
         ) catch |err| {
             file.close(io_mod.getIo());
             file_open = false;
+            // Cleanup: the caller gets the wrap error, and a file left behind is empty.
             route_dir.dir.deleteFile(io_mod.getIo(), name) catch {};
             return err;
         };

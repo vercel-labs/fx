@@ -104,6 +104,7 @@ pub const Listener = struct {
             // connection still gets its page
             // (`tests/tla/mcp_host/SignIn.tla` NoListenerAfterReturn).
             l.close(io);
+            // The page only informs the browser; the sign-in goes on with the address it sent.
             got.respond(if (got.callback.refused) .failed else .ok) catch {};
             return got.callback.url;
         }

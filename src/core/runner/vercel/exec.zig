@@ -360,6 +360,7 @@ fn extendOnWatch(shared: *Shared) void {
 /// note's room are cut, as any detail is.
 fn extendErrorWords(buffer: *[max_extend_detail_bytes]u8, err: anyerror) []const u8 {
     var words = std.Io.Writer.fixed(buffer);
+    // A full buffer only cuts the words, as the doc comment allows.
     error_words.write(&words, @errorName(err)) catch {};
     return words.buffered();
 }

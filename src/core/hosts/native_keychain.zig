@@ -1212,6 +1212,7 @@ const test_service_name = "FX_TEST_AI_GATEWAY_API_KEY";
 const test_mcp_service = "FX_TEST_MCP_OAUTH_CREDENTIALS_V1";
 
 fn deleteTestServiceItem(alloc: std.mem.Allocator) void {
+    // Test cleanup after the checks ran; the delete traces its own failure.
     _ = deleteServiceItem(alloc, test_service_name) catch {};
 }
 

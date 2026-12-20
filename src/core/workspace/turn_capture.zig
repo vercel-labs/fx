@@ -1807,7 +1807,7 @@ const SavingRecorder = struct {
         _ = context.session.saveWorkspaceCapture(turn, payload, switch (phase) {
             .start => .start,
             .end => .end,
-        }) catch {};
+        }) catch {}; // A superseded turn refuses its capture by design; the checks find each one.
     }
 };
 
@@ -2323,6 +2323,7 @@ const TestMaintenance = struct {
             io_mod.sleep(std.time.ns_per_ms);
         }
         const filler = try std.Io.Dir.path.join(arena, &.{ config.profile_root, "captures", "filler" });
+        // A filler left in place keeps the space over budget, so the test's admit check fails.
         std.Io.Dir.deleteFileAbsolute(std.testing.io, filler) catch {};
         return capture_retention.admit(arena, config);
     }

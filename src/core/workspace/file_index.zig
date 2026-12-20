@@ -4917,6 +4917,7 @@ test "file picker pending scope coalesces epochs through A B A and failed refres
 
 fn sleepBlocking(milliseconds: u64) void {
     var sleep_io_backend: std.Io.Threaded = .init_single_threaded;
+    // Only test polling loops with their own deadline call this; a short sleep polls sooner.
     sleep_io_backend.io().sleep(.fromMilliseconds(@intCast(milliseconds)), .real) catch {};
 }
 

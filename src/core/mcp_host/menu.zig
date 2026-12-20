@@ -640,9 +640,10 @@ pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]co
         return whole(w.buffered());
     }
     if (signing_in) |name| {
+        // A full `buf` only cuts the line, and `whole` ends it at a whole character.
         w.writeAll("Signing in to ") catch {};
         writeSafe(&w, name);
-        w.writeAll(" · /mcp") catch {};
+        w.writeAll(" · /mcp") catch {}; // A full `buf` only cuts the line.
         return whole(w.buffered());
     }
     var needs: usize = 0;
@@ -655,12 +656,14 @@ pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]co
     if (needs == 1) {
         // `w` writes into the fixed `buf`: a full buffer only cuts the line, and `whole` ends it at a whole character.
         writeSafe(&w, first.?.name);
-        w.writeByte(' ') catch {};
+        w.writeByte(' ') catch {}; // A full `buf` only cuts the line.
         writeAttention(&w, first.?);
-        w.writeAll(" · /mcp") catch {};
+        w.writeAll(" · /mcp") catch {}; // A full `buf` only cuts the line.
     } else if (needs > 1) {
+        // A full `buf` only cuts the line, and `whole` ends it at a whole character.
         fmt_rt.print(&w, "{d} MCP need attention · /mcp", .{needs}) catch {};
     } else if (notes > 0) {
+        // A full `buf` only cuts the line, and `whole` ends it at a whole character.
         fmt_rt.print(&w, "MCP config has {d} problem{s} · /mcp list", .{ notes, if (notes == 1) "" else "s" }) catch {};
     }
     return whole(w.buffered());

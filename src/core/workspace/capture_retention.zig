@@ -1071,6 +1071,7 @@ fn writeUsage(arena: Allocator, io: std.Io, path: []const u8, usage: Usage, now_
         // Cleared even once cancelled; the cancel stays for the next step.
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
+        // `removeStaleUsageTemps` removes a temporary file this delete leaves.
         std.Io.Dir.deleteFileAbsolute(io, temporary) catch {};
         return;
     };
@@ -1079,6 +1080,7 @@ fn writeUsage(arena: Allocator, io: std.Io, path: []const u8, usage: Usage, now_
         // Cleared even once cancelled; the cancel stays for the next step.
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
+        // `removeStaleUsageTemps` removes a temporary file this delete leaves.
         std.Io.Dir.deleteFileAbsolute(io, temporary) catch {};
     };
 }
@@ -1396,6 +1398,7 @@ const CancelInHelper = struct {
         {
             const protection = io.swapCancelProtection(.blocked);
             defer _ = io.swapCancelProtection(protection);
+            // Cancel protection is on, so the sleep ends only by time and `go` is read again.
             while (!self.go.load(.acquire)) io.sleep(.fromMilliseconds(5), .awake) catch {};
         }
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1403,9 +1406,11 @@ const CancelInHelper = struct {
         const arena = arena_state.allocator();
         const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(10_000) });
         switch (helper) {
+            // The test reads whether the cancel lasts to the sleep below, not the helper's result.
             .refresh => _ = refresh(arena, io, self.profile.captures, null, io_mod.milliTimestamp(), deadline) catch {},
             .count_loose => _ = countLoose(arena, io, self.store, 100) catch {},
             .measure => _ = measure(arena, io, self.store, deadline),
+            // The test reads whether the cancel lasts to the sleep below, not the helper's result.
             .read_usage => _ = readUsage(arena, io, self.profile.usage, io_mod.milliTimestamp()) catch {},
         }
         io.sleep(.fromSeconds(10), .awake) catch |err| switch (err) {

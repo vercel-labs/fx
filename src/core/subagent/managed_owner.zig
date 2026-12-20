@@ -1347,6 +1347,7 @@ const TeardownTest = struct {
     /// An owner that frees its slots only once no slot thread runs never
     /// sets the event, so the wait ends at its limit.
     fn countListedFreed(self: *TeardownTest, owner: *Owner) void {
+        // Test helper: a timeout is the expected end when no slot is freed, and the count shows it.
         self.watch.first_freed.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(50) } }) catch {};
         owner.mutex.lockUncancelable(io_mod.getIo());
         defer owner.mutex.unlock(io_mod.getIo());

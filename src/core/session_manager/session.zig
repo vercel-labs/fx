@@ -850,6 +850,7 @@ pub const Session = struct {
         var file_open = true;
         defer if (file_open) s.closeFile(file);
         var renamed = false;
+        // A pending file left here matches no blob hash, so no read finds it.
         defer if (!renamed) s.deleteFile(dir, name) catch {};
         const hash = switch (source) {
             .bytes => |bytes| blk: {
@@ -2552,6 +2553,8 @@ pub fn openForkWithChildren(env: *const Env, options: ForkOptions, children: []c
         const published = if (s.stat(env.root, session.identity.id)) |_| true else |_| false;
         for (copies[0..made]) |copy| {
             if (published) {
+                // The fork already fails with its own error; a copy left without `closed`
+                // reads as after a crash.
                 copy.close() catch {};
                 copy.destroy();
             } else discardCopy(env, copy);
@@ -2654,9 +2657,11 @@ fn discardCopy(env: *const Env, copy: *Session) void {
     var id_buffer: [schema.new_id_len]u8 = undefined;
     const id_ = id_buffer[0..copy.identity.id.len];
     @memcpy(id_, copy.identity.id);
+    // No session names this copy and it is deleted next, so a missing `closed` line loses nothing.
     copy.close() catch {};
     copy.destroy();
     trashSession(env, id_) catch return;
+    // The catalog sweep removes what stays in `.trash`.
     purgeTrashed(env, id_) catch {};
 }
 
@@ -3926,6 +3931,7 @@ const session_tests = struct {
         t.init(.{});
         defer t.deinit();
         const s = try newRoot(&t);
+        // A failed close skips `destroy`, so the testing allocator fails the test with a leak.
         defer closeAndDestroy(s) catch {};
         _ = try s.append(&.{.turn_started});
         try testing.expectError(error.InvalidTransition, s.append(&.{ item, .turn_started }));
@@ -5211,6 +5217,7 @@ const session_tests = struct {
         t.init(.{});
         defer t.deinit();
         const s = try newRoot(&t);
+        // A failed close skips `destroy`, so the testing allocator fails the test with a leak.
         defer closeAndDestroy(s) catch {};
         _ = try s.append(&.{ .turn_started, item, .turn_committed });
         s.state.committed = std.math.maxInt(u64);
@@ -5424,6 +5431,7 @@ const session_tests = struct {
         t.init(.{ .lock_wait_ms = 30 });
         defer t.deinit();
         const s = try newRoot(&t);
+        // A failed close skips `destroy`, so the testing allocator fails the test with a leak.
         defer closeAndDestroy(s) catch {};
         _ = try s.append(&.{ .turn_started, .turn_committed });
         try testing.expectError(error.Busy, resumeRoot(&t, s.id()));
@@ -5554,6 +5562,7 @@ const session_tests = struct {
         t.init(.{});
         defer t.deinit();
         const s = try newRoot(&t);
+        // A failed close skips `destroy`, so the testing allocator fails the test with a leak.
         defer closeAndDestroy(s) catch {};
         _ = try s.append(&.{ .turn_started, .{ .compacted = "{}" } });
         try expectKinds(&t, s.id(), &.{ .session_created, .turn_started, .compacted, .snapshot });
@@ -5649,6 +5658,7 @@ const session_tests = struct {
         t.init(.{ .snapshot_every_bytes = 1 << 30 });
         defer t.deinit();
         const s = try newRoot(&t);
+        // A failed close skips `destroy`, so the testing allocator fails the test with a leak.
         defer closeAndDestroy(s) catch {};
         _ = try s.append(&.{.turn_started});
         for (0..20) |_| _ = try s.append(&.{item});
@@ -5915,6 +5925,7 @@ const session_tests = struct {
         t.init(.{});
         defer t.deinit();
         const s = try newRoot(&t);
+        // A failed close skips `destroy`, so the testing allocator fails the test with a leak.
         defer closeAndDestroy(s) catch {};
         try testing.expectError(error.InvalidTransition, s.putBlob("too early"));
         _ = try s.append(&.{.turn_started});
@@ -7057,10 +7068,12 @@ const session_tests = struct {
                     .{ .id = made.kid, .work_id = "w1", .outcome = .cancelled },
                 })) |forked| {
                     for (forked.copies) |copy| {
+                        // A power loss may end this close; the checks read what the disk kept.
                         copy.close() catch {};
                         copy.destroy();
                     }
                     gpa.free(forked.copies);
+                    // A power loss may end this close; the checks read what the disk kept.
                     forked.session.close() catch {};
                     forked.session.destroy();
                 } else |_| {}
@@ -7275,6 +7288,7 @@ const session_tests = struct {
         t.init(.{});
         defer t.deinit();
         const p = try newRoot(&t);
+        // A failed close skips `destroy`, so the testing allocator fails the test with a leak.
         defer closeAndDestroy(p) catch {};
         const k = try newChild(&t, p.id());
         _ = try k.append(&.{ .turn_started, item, .turn_committed });

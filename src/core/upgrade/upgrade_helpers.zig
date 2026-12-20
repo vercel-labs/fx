@@ -219,6 +219,7 @@ pub const TransferInterrupt = struct {
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
         const handle = self.handle orelse return false;
+        // The socket is live under the lock, so a shutdown fails only once it is not connected.
         zio.vtable.netShutdown(zio.userdata, handle, .both) catch {};
         return true;
     }
@@ -236,6 +237,7 @@ pub const TransferInterrupt = struct {
         if (io_mod.awakeMilliTimestamp() - last_ms.load(.acquire) < idle_ms) return false;
         // Before the shutdown, so a reader it wakes cannot see the flag clear.
         fired.store(true, .release);
+        // The socket is live under the lock, so a shutdown fails only once it is not connected.
         zio.vtable.netShutdown(zio.userdata, handle, .both) catch {};
         return true;
     }
@@ -306,6 +308,7 @@ const InterruptedReadServer = struct {
 
     /// Stops the thread if the test has not, then closes the listener.
     fn deinit(self: *InterruptedReadServer) void {
+        // Test cleanup: a test that needs a clean stop calls stop itself and checks it.
         self.stop(5_000) catch {};
         self.server.deinit(io_mod.getIo());
     }

@@ -187,6 +187,7 @@ pub const Engine = struct {
     /// Stdio servers stop together; whatever is still up after 3.5 s is killed.
     pub fn deinit(e: *Engine) void {
         for (e.slots.items) |slot| {
+            // Shutdown: nobody is left to tell, and `destroySlot` kills a process still up.
             if (slot.server) |s| s.close() catch {};
             slot.retired_at = e.now();
         }

@@ -4326,6 +4326,7 @@ const MaskedKeyRawMode = struct {
 
     fn disable(self: *MaskedKeyRawMode) void {
         if (!self.active) return;
+        // The same fd took raw mode in enable, so a failure here means fx lost the terminal.
         io_mod.setTerminalMode(self.stdin_fd, self.original) catch {};
         self.active = false;
     }
