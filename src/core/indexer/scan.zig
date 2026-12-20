@@ -664,6 +664,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
     var child_entries: std.ArrayList(Child) = .empty;
     var skipped: std.ArrayList([]const u8) = .empty;
     var saw_dot_git = false;
+    var stopped_early = false;
     var rel_scratch: PathScratch = .{};
     defer rel_scratch.deinit(shared.alloc);
     var rule_scratch: PathScratch = .{};
@@ -674,6 +675,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
         const entry = iterator.next(io) catch |err| {
             debug_trace.logf("indexer", "scan folder read stopped err={s} bytes={d}", .{ @errorName(err), job.rel.len });
             shared.incomplete.store(true, .release);
+            stopped_early = true;
             break;
         } orelse break;
         if (std.mem.eql(u8, entry.name, ".git")) {
@@ -721,6 +723,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
                 if (shared.file_filter) |filter| {
                     if (!shared.tryVisitFile()) {
                         listing.unlisted = true;
+                        stopped_early = true;
                         break;
                     }
                     if (!filter.matches(filter.context, rel)) {
@@ -755,7 +758,8 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
     }
 
     // An untracked folder with its own repository is a boundary, as in git.
-    if (rules.repository and saw_dot_git and !job.tracked and job.rel.len > 0) {
+    // When iteration stopped early before reaching `.git`, check it directly.
+    if (rules.repository and (saw_dot_git or stopped_early) and !job.tracked and job.rel.len > 0) {
         const absolute = try std.Io.Dir.path.join(arena, &.{ shared.root_abs, job.rel });
         if (try layout_mod.hasOwnRepository(arena, absolute)) {
             listing.boundary = true;
@@ -2128,4 +2132,104 @@ test "scan max_depth prunes deep subtrees before file_filter and max_visited_fil
     try std.testing.expect(!res.tree.visit_limit_reached);
     try std.testing.expectEqual(@as(usize, 5), counter.calls.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 1), testFileCount(res.tree.entries));
+}
+
+test "file_filter preserves nested repository boundary when max_visited_files stops early" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+
+    const filter: FileFilter = .{ .matches = testMatchTxt };
+
+    // Untracked nested repository: create files and a subdirectory that sort
+    // before `.git` (and before `.git` is created) so `max_visited_files = 1`
+    // stops iteration before reaching `.git`.
+    try tree.repo(arena, "repo", &.{});
+    try tree.file("repo/nested/!dir/deep.txt", "d");
+    for (0..16) |i| {
+        try tree.file(try arena.print("repo/nested/!{d:0>2}.txt", .{i}), "secret");
+    }
+    try tree.file("repo/nested/.git/HEAD", "ref: refs/heads/main\n");
+    try tree.dir("repo/nested/.git/objects");
+    try tree.dir("repo/nested/.git/refs");
+
+    const repo_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "repo" });
+    var nested_res = try scan(std.testing.allocator, repo_root, .{
+        .max_workers = 1,
+        .max_visited_files = 1,
+        .file_filter = filter,
+    }, null);
+    defer nested_res.deinit();
+    try std.testing.expect(nested_res.tree.repository);
+    try std.testing.expect(nested_res.tree.incomplete);
+    try std.testing.expect(nested_res.tree.visit_limit_reached);
+    try std.testing.expect(!nested_res.tree.cap_reached);
+    try expectEntries(nested_res, &.{
+        .{ .path = "nested", .kind = .directory },
+    });
+    var saw_nested_boundary = false;
+    for (nested_res.tree.folders) |folder| {
+        if (std.mem.eql(u8, folder.rel, "nested")) {
+            try std.testing.expect(folder.boundary);
+            saw_nested_boundary = true;
+        }
+    }
+    try std.testing.expect(saw_nested_boundary);
+
+    // Ordinary untracked folder still keeps matches discovered before the visit limit.
+    try tree.repo(arena, "repo_plain", &.{});
+    for (0..4) |i| {
+        try tree.file(try arena.print("repo_plain/untracked/!{d:0>2}.txt", .{i}), "ok");
+    }
+    const plain_repo_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "repo_plain" });
+    var plain_res = try scan(std.testing.allocator, plain_repo_root, .{
+        .max_workers = 1,
+        .max_visited_files = 1,
+        .file_filter = filter,
+    }, null);
+    defer plain_res.deinit();
+    try std.testing.expect(plain_res.tree.incomplete and plain_res.tree.visit_limit_reached);
+    try std.testing.expectEqual(@as(usize, 1), testFileCount(plain_res.tree.entries));
+    for (plain_res.tree.folders) |folder| {
+        if (std.mem.eql(u8, folder.rel, "untracked")) try std.testing.expect(!folder.boundary);
+    }
+
+    // Empty `.git` directory is not a repository, so matches before the limit stay listed.
+    try tree.repo(arena, "repo_fake", &.{});
+    for (0..4) |i| {
+        try tree.file(try arena.print("repo_fake/fake/!{d:0>2}.txt", .{i}), "ok");
+    }
+    try tree.dir("repo_fake/fake/.git");
+    const fake_repo_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "repo_fake" });
+    var fake_res = try scan(std.testing.allocator, fake_repo_root, .{
+        .max_workers = 1,
+        .max_visited_files = 1,
+        .file_filter = filter,
+    }, null);
+    defer fake_res.deinit();
+    try std.testing.expect(fake_res.tree.incomplete and fake_res.tree.visit_limit_reached);
+    try std.testing.expectEqual(@as(usize, 1), testFileCount(fake_res.tree.entries));
+    for (fake_res.tree.folders) |folder| {
+        if (std.mem.eql(u8, folder.rel, "fake")) try std.testing.expect(!folder.boundary);
+    }
+
+    // Plain scan outside a repository keeps the `rules.repository` guard unchanged.
+    for (0..4) |i| {
+        try tree.file(try arena.print("outside/nested/!{d:0>2}.txt", .{i}), "ok");
+    }
+    try tree.file("outside/nested/.git/HEAD", "ref: refs/heads/main\n");
+    try tree.dir("outside/nested/.git/objects");
+    try tree.dir("outside/nested/.git/refs");
+    const outside_root = try std.Io.Dir.path.join(arena, &.{ tree.root, "outside" });
+    var outside_res = try scan(std.testing.allocator, outside_root, .{
+        .max_workers = 1,
+        .max_visited_files = 1,
+        .file_filter = filter,
+    }, null);
+    defer outside_res.deinit();
+    try std.testing.expect(!outside_res.tree.repository);
+    try std.testing.expect(outside_res.tree.incomplete and outside_res.tree.visit_limit_reached);
+    try std.testing.expectEqual(@as(usize, 1), testFileCount(outside_res.tree.entries));
 }
