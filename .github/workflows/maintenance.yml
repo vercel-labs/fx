@@ -1,7 +1,10 @@
 name: Maintenance
 
 # Scheduled Zig cache maintenance on main. Replaces zig-cache-prune.yml and
-# macos-zig-cache.yml.
+# macos-zig-cache.yml. While this workflow sits beside those workflows, every
+# job runs only when the repository variable FX_NEW_CI is 'true', so two prune
+# jobs do not delete the same caches at once and the macOS cache warm-up does
+# not run twice on paid macOS runners.
 #
 # - Hourly at :41 UTC (was zig-cache-prune.yml): deletes main's Zig cache
 #   entries from older build.zig / build.zig.zon hashes once no job has read
@@ -41,6 +44,7 @@ jobs:
   prune:
     name: Delete Zig cache entries of old build files
     if: >-
+      vars.FX_NEW_CI == 'true' &&
       github.ref == 'refs/heads/main' && (
         (github.event_name == 'schedule' && github.event.schedule == '41 * * * *') ||
         (github.event_name == 'workflow_dispatch' && (inputs.task == 'all' || inputs.task == 'prune'))
@@ -70,6 +74,7 @@ jobs:
   macos-unit:
     name: Save the macOS unit test cache (shard ${{ matrix.label }})
     if: >-
+      vars.FX_NEW_CI == 'true' &&
       github.ref == 'refs/heads/main' && (
         (github.event_name == 'schedule' && github.event.schedule == '47 3 * * *') ||
         (github.event_name == 'workflow_dispatch' && (inputs.task == 'all' || inputs.task == 'macos-cache'))
@@ -152,6 +157,7 @@ jobs:
   macos-build:
     name: Save the macOS build cache
     if: >-
+      vars.FX_NEW_CI == 'true' &&
       github.ref == 'refs/heads/main' && (
         (github.event_name == 'schedule' && github.event.schedule == '47 3 * * *') ||
         (github.event_name == 'workflow_dispatch' && (inputs.task == 'all' || inputs.task == 'macos-cache'))
