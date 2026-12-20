@@ -2190,14 +2190,16 @@ test "a follow-up over its room clips the entries so far by their own length, no
     try testing.expectEqual(@as(usize, 10), std.mem.count(u8, follow_up, "\n[7500 bytes left out here]\n"));
 }
 
-/// Facts F1 to F10, 15000 bytes each, one to a line.
+/// Facts F1 to F10, 15000 bytes each, one to a line. Each ends with its own
+/// number, so none repeats another word for word.
 const ten_long_facts = facts: {
     @setEvalBranchQuota(400_000);
     var text: []const u8 = "";
     for (1..11) |n| {
         const id = std.fmt.comptimePrint("F{d} (T2): ", .{n});
-        const rest = 15_000 - id.len;
-        text = text ++ id ++ text_utils.repeat("fact ", rest / 5 - 1) ++ "facts" ++ text_utils.repeat("x", rest % 5) ++ "\n";
+        const number = std.fmt.comptimePrint("{d:0>2}", .{n});
+        const rest = 15_000 - id.len - number.len;
+        text = text ++ id ++ text_utils.repeat("fact ", rest / 5 - 1) ++ "facts" ++ number ++ text_utils.repeat("x", rest % 5) ++ "\n";
     }
     break :facts text;
 };
@@ -2998,6 +3000,48 @@ test "a turn compacted 40 times inside it keeps its checkpoint the size of its v
     var ended = try compact(testing.allocator, .{ .model = "m", .earlier = previous.?.compacted, .turns = &ended_part }, model.model(), store.store());
     defer ended.deinit();
     try testing.expectEqualStrings(expected.items, store.find(.turn, 1).?);
+}
+
+test "a rule and a next step filed again at every compaction inside a turn stay once" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var previous: ?Result = null;
+    defer if (previous) |*kept| kept.deinit();
+    for (1..31) |step| {
+        // A model that numbers new entries after the highest, as asked, files
+        // the same rule and next step again, and replaces its last status.
+        const replaces = if (step > 1) try arena.print("; replaces S{d}", .{step - 1}) else "";
+        const reply = try arena.print(
+            "Turn in progress\nIn between: Ran step {d}.\nT{d}: make ran; ok\n\n" ++
+                "Rules:\nR{d} (turn in progress): \"Never push to main.\"\n\n" ++
+                "Status:\nS{d} (T{d}): steps 1 to {d} are done{s}\n\n" ++
+                "Open:\nO{d} (turn in progress): run the full test suite before the release\n\n" ++
+                "Earlier:\nThe user asked for a long task; the steps before {d} ran and passed.",
+            .{ step, step, step, step, step, step, replaces, step, step },
+        );
+        var model = FakeModel{ .reply = reply };
+        defer model.deinit();
+        const id = try arena.print("c{d}", .{step});
+        const part = [_]Turn{.{ .user = "long task. Never push to main.", .items = try arena.dupe(Item, &.{
+            .{ .assistant = try arena.print("Running step {d}.", .{step}) },
+            .{ .tool_call = .{ .id = id, .name = "shell", .arguments = "{\"command\":\"make\"}" } },
+            .{ .tool_result = .{ .call_id = id, .name = "shell", .output = "ok" } },
+        }) }};
+        const earlier = if (previous) |kept| kept.compacted else null;
+        var next = try compact(testing.allocator, .{ .model = "m", .earlier = earlier, .turns = &part, .last_turn_open = true }, model.model(), store.store());
+        errdefer next.deinit();
+        if (previous) |*kept| kept.deinit();
+        previous = next;
+    }
+    // The rule and the open step once each after 29 folds, and the newest
+    // status beside the one it replaces, which the next fold drops.
+    const ids = [_][]const u8{ "R1", "O1", "S29", "S30" };
+    const entries = previous.?.compacted.entries;
+    try testing.expectEqual(ids.len, entries.len);
+    for (ids, entries) |want, entry| try testing.expectEqualStrings(want, entry.id);
 }
 
 test "a turn whose earlier part cannot be read saves a record that says it is partial" {
