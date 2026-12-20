@@ -850,6 +850,7 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "NetworkUnreachable", "network unreachable" },
         .{ "NetworkDown", "network is down" },
         .{ "HostUnreachable", "host unreachable" },
+        .{ "SummaryUnreachable", "couldn't reach the provider to compact the conversation" },
         .{ "NetworkInterrupted", "network interrupted" },
         .{ "StreamInterrupted", "stream interrupted" },
         .{ "InvalidGatewaySseEvent", "unreadable reply" },

@@ -12377,6 +12377,41 @@ test "compaction activity automatic error provenance excludes secondary finaliza
     }
 }
 
+test "an automatic compaction that cannot reach the provider stops without asking another model" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var host = support.FakeAgentRuntimeDeps.init(alloc);
+    defer host.deinit();
+    const model = "provider/compaction-offline";
+    host.available_capability_overrides = &.{.{ .model = model, .capabilities = .{ .context_window = 45_000 } }};
+    // Every request fails before anything reaches the provider, as offline.
+    const offline: support.FakeCompletion = .{ .pre_send_error = error.UnknownHostName };
+    var gateway = support.FakeGateway.init(alloc, &.{ offline, offline, offline, offline });
+    defer gateway.deinit();
+    var fixture: support.PromptFixture = .{};
+    var job = fixture.job();
+    job.turn_id = 32;
+    job.model = @constCast(model);
+    var steps = [_]types.ToolExecutionStep{.{ .assistant = @constCast(text_utils.repeat("history ", 19_000)) }};
+    var history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("earlier request") },
+        .assistant = @constCast("earlier answer"),
+        .execution = .{ .tool_steps = &steps },
+    } }};
+    job.history = &history;
+    var deps = host.deps();
+    deps.agent_stream_provider = gateway.provider();
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    try agent.restoreHistory(alloc, job.history);
+    const result = processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job);
+    for (gateway.request_models.items) |sent| {
+        if (!std.mem.eql(u8, sent, model)) std.debug.print("a summary request went to model={s}\n", .{sent});
+        try std.testing.expectEqualStrings(model, sent);
+    }
+    try std.testing.expectError(error.SummaryUnreachable, result);
+}
+
 test "automatic compaction interruption persists transport cancellation and preserves publication authority" {
     const support = @import("tests/support.zig");
     const Host = struct {

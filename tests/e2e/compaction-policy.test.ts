@@ -360,11 +360,12 @@ for (const [model, refusal] of Object.entries(tooLongRefusals)) test(`a compacti
 }, 120_000);
 
 // The smaller requests are bounded: a provider that refuses every compaction
-// request as too long ends the turn after three of them, each sent to the
-// conversation's model and then the fallback. A refusal for another reason
-// is not retried smaller.
+// request as too long ends the turn after three of them, all sent to the
+// conversation's model; only the last one also goes to the fallback model.
+// A refusal for another reason is not retried smaller, and goes to the
+// fallback model once.
 const boundCases: [string, object, number][] = [
-  ["too long every time", tooLongRefusals["openai/gpt-6.1-sol"], 8],
+  ["too long every time", tooLongRefusals["openai/gpt-6.1-sol"], 5],
   ["refused for another reason", { type: "invalid_request_error", message: "invalid tool schema" }, 2],
 ];
 for (const [label, refusal, requests] of boundCases) test(`a compaction request ${label} ends the turn after ${requests} requests`, async () => {
