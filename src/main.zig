@@ -15344,12 +15344,12 @@ test "a kept draft comes back after what was typed meanwhile, and one that does 
     defer app.terminal_input_runtime.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
 
-    try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
+    try App.SessionAppRuntime.restoreDraft(&app, "kept draft", &.{});
     try std.testing.expectEqualStrings("kept draft", app.input_runtime.edit_state.input.items);
 
     app.input_runtime.inputResetState().clearCurrent(alloc);
     try app.input_runtime.edit_state.setText(alloc, "typed first");
-    try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
+    try App.SessionAppRuntime.restoreDraft(&app, "kept draft", &.{});
     try std.testing.expectEqualStrings("typed first\n\nkept draft", app.input_runtime.edit_state.input.items);
 
     app.input_runtime.inputResetState().clearCurrent(alloc);
@@ -15357,7 +15357,7 @@ test "a kept draft comes back after what was typed meanwhile, and one that does 
     defer alloc.free(nearly_full);
     @memset(nearly_full, 'x');
     try app.input_runtime.edit_state.setText(alloc, nearly_full);
-    try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
+    try App.SessionAppRuntime.restoreDraft(&app, "kept draft", &.{});
     try std.testing.expectEqualStrings(nearly_full, app.input_runtime.edit_state.input.items);
     try std.testing.expect(std.mem.find(u8, app.status_note.text(io_mod.milliTimestamp()), "did not fit") != null);
 }
@@ -15421,6 +15421,7 @@ const DraftTestLab = struct {
         defer alloc.free(sid);
         self.stop(app);
         try app.input_runtime.textReplacementState().replace(alloc, "");
+        app.input_runtime.entities.next_paste_id = 1;
         persistence.draft.alloc = alloc;
         const v2 = try @import("core/session/session_adapter.zig").Session.resumeSession(alloc, &self.store, .{ .id = sid }, self.home, .app);
         persistence.v2 = v2;
@@ -15842,6 +15843,133 @@ test "a crash after main's draft names a given-back prompt, before the log withd
     try lab.reopen(&app);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try expectIds(&app, &.{}, try lab.unsentInputs(&app));
+}
+
+test "a saved draft with a collapsed paste reopens collapsed instead of expanded inline" {
+    const alloc = std.testing.allocator;
+    const paste_blocks = @import("core/input/pasted_blocks.zig");
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    try lab.start(&app, null);
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+
+    const pasted_text = "first pasted line\n" ++ @import("core/shared/text_utils.zig").repeat("x", 1100) ++ "\nlast pasted line";
+    const placeholder = "[Pasted text #1, 3 lines]";
+    const raw_before = "before " ++ placeholder ++ " after";
+    try app.input_runtime.edit_state.setText(alloc, raw_before);
+    try app.input_runtime.entities.pasted_blocks.ensureUnusedCapacity(alloc, 1);
+    app.input_runtime.entities.registerPastedBlockAssumeCapacity(.{
+        .id = 1,
+        .text = try alloc.dupe(u8, pasted_text),
+        .line_count = 3,
+        .span = .{ .raw_start = "before ".len, .raw_end = "before ".len + placeholder.len },
+    });
+    app.input_runtime.entities.next_paste_id = 2;
+
+    App.SessionAppRuntime.flushDraftForExit(&app, &app.main_agent);
+    try lab.reopen(&app);
+
+    try std.testing.expectEqualStrings(raw_before, app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+    try std.testing.expectEqualStrings(pasted_text, app.input_runtime.entities.pasted_blocks.items[0].text);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.entities.next_paste_id);
+    const expanded = try paste_blocks.expand(
+        alloc,
+        app.input_runtime.edit_state.input.items,
+        app.input_runtime.entities.pasted_blocks.items,
+    );
+    defer if (expanded.owned) alloc.free(expanded.text);
+    try std.testing.expectEqualStrings("before " ++ pasted_text ++ " after", expanded.text);
+}
+
+test "restoreDraft appends a collapsed paste after existing composer content and advances next_paste_id" {
+    const alloc = std.testing.allocator;
+    const paste_blocks = @import("core/input/pasted_blocks.zig");
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var write_buf: [512]u8 = undefined;
+    var write_sink: std.Io.Writer = .fixed(&write_buf);
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    app.terminal.test_write_sink = &write_sink;
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.terminal_input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+
+    // Seed an existing collapsed paste (#1) in the composer.
+    const existing_placeholder = "[Pasted text #1, 1 line]";
+    try app.input_runtime.edit_state.setText(alloc, existing_placeholder);
+    try app.input_runtime.entities.pasted_blocks.ensureUnusedCapacity(alloc, 1);
+    app.input_runtime.entities.registerPastedBlockAssumeCapacity(.{
+        .id = 1,
+        .text = try alloc.dupe(u8, "existing paste"),
+        .line_count = 1,
+        .span = .{ .raw_start = 0, .raw_end = existing_placeholder.len },
+    });
+    app.input_runtime.entities.next_paste_id = 2;
+
+    const kept_paste = "restored line 1\nrestored line 2";
+    const kept_text = "note: " ++ kept_paste ++ "!";
+    try App.SessionAppRuntime.restoreDraft(&app, kept_text, &.{.{
+        .start = "note: ".len,
+        .end = "note: ".len + kept_paste.len,
+    }});
+
+    const expected_raw = existing_placeholder ++ "\n\nnote: [Pasted text #2, 2 lines]!";
+    try std.testing.expectEqualStrings(expected_raw, app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.entities.pasted_blocks.items.len);
+    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.entities.next_paste_id);
+    const expanded = try paste_blocks.expand(
+        alloc,
+        app.input_runtime.edit_state.input.items,
+        app.input_runtime.entities.pasted_blocks.items,
+    );
+    defer if (expanded.owned) alloc.free(expanded.text);
+    try std.testing.expectEqualStrings("existing paste\n\n" ++ kept_text, expanded.text);
+
+    // Expanded size limit check: a draft whose collapsed placeholder is short
+    // must still be dropped when its expanded bytes would exceed composer_bytes.
+    app.input_runtime.inputResetState().resetForSession(alloc);
+    const nearly_full = try alloc.alloc(u8, App.input_limits.composer_bytes - 4);
+    defer alloc.free(nearly_full);
+    @memset(nearly_full, 'a');
+    try app.input_runtime.edit_state.setText(alloc, nearly_full);
+    try App.SessionAppRuntime.restoreDraft(&app, "0123456789", &.{.{ .start = 0, .end = 10 }});
+    try std.testing.expectEqualStrings(nearly_full, app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+    try std.testing.expect(std.mem.find(u8, app.status_note.text(io_mod.milliTimestamp()), "did not fit") != null);
+}
+
+test "a quit while a kept draft with a paste loads shifts its paste range past text typed meanwhile" {
+    const alloc = std.testing.allocator;
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    try lab.start(&app, null);
+    defer lab.stop(&app);
+    const pasted = "line a\nline b";
+    try lab.writeDraft(&app, .{
+        .text = "kept " ++ pasted,
+        .pastes = &.{.{ .start = 5, .end = 5 + pasted.len }},
+    });
+
+    // First tick starts the async open; quit happens before the box takes it.
+    draftTick(&app);
+    try std.testing.expect(app.main_agent.session_persistence.draft.busy());
+    try app.input_runtime.edit_state.setText(alloc, "typed");
+    App.SessionAppRuntime.flushDraftForExit(&app, &app.main_agent);
+
+    try lab.reopen(&app);
+    try std.testing.expectEqualStrings("typed\n\nkept [Pasted text #1, 2 lines]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+    try std.testing.expectEqualStrings(pasted, app.input_runtime.entities.pasted_blocks.items[0].text);
 }
 
 test "a terminal paste event's text that is dropped leaves an open menu's selection where it was" {
