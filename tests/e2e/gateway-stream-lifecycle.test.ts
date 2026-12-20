@@ -11054,7 +11054,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           const request = JSON.parse(body);
           if (request.tools.length === 0) {
             compactions++;
-            summarizedFollowUp = body.includes("FOLLOW_UP_FACT");
+            // The first summary request shows every turn. A follow-up shows
+            // whole only the turns the first reply left out: here the
+            // cancelled turn, since a reply without notes is taken as the
+            // notes of the turn in progress, which holds the read.
+            summarizedFollowUp ||= body.includes("FOLLOW_UP_FACT");
             // The cancelled wait reaches the summarizer as it happened and is saved as T2.
             expect(body).toContain("[Tool result T2: subagent]");
             expect(body).toContain("aborted by user");
