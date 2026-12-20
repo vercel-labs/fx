@@ -834,10 +834,12 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "WriteFailed", "connection dropped" },
         .{ "EndOfStream", "connection closed" },
         .{ "HttpConnectionClosing", "connection closed" },
+        .{ "SocketUnconnected", "connection closed" },
         .{ "ConnectionResetByPeer", "connection reset" },
         .{ "ConnectionRefused", "connection refused" },
         .{ "ConnectionTimedOut", "connection timed out" },
         .{ "ConnectionSetupTimedOut", "connection took too long to open" },
+        .{ "LocalAddressGone", "network changed" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
         .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
         .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
@@ -847,11 +849,14 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "StreamStalled", "stream stalled" },
         .{ "UnknownHostName", "cannot resolve host" },
         .{ "NameServerFailure", "DNS lookup failed" },
+        .{ "NoAddressReturned", "DNS returned no address" },
         .{ "NetworkUnreachable", "network unreachable" },
         .{ "NetworkDown", "network is down" },
         .{ "HostUnreachable", "host unreachable" },
         .{ "NetworkInterrupted", "network interrupted" },
         .{ "StreamInterrupted", "stream interrupted" },
+        .{ "HttpChunkTruncated", "response ended early" },
+        .{ "HttpChunkInvalid", "unreadable reply" },
         .{ "InvalidGatewaySseEvent", "unreadable reply" },
         .{ "InvalidOpenAICodexSseEvent", "unreadable reply" },
         .{ "InvalidXaiGrokSseEvent", "unreadable reply" },
@@ -893,6 +898,11 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
 test "knownErrorText gives fx's phrase for an error name and null for a name it has none for" {
     try std.testing.expectEqualStrings("DNS lookup failed", knownErrorText("NameServerFailure").?);
     try std.testing.expectEqualStrings("cannot resolve host", knownErrorText("UnknownHostName").?);
+    try std.testing.expectEqualStrings("DNS returned no address", knownErrorText("NoAddressReturned").?);
+    try std.testing.expectEqualStrings("connection closed", knownErrorText("SocketUnconnected").?);
+    try std.testing.expectEqualStrings("network changed", knownErrorText("LocalAddressGone").?);
+    try std.testing.expectEqualStrings("response ended early", knownErrorText("HttpChunkTruncated").?);
+    try std.testing.expectEqualStrings("unreadable reply", knownErrorText("HttpChunkInvalid").?);
     try std.testing.expectEqualStrings(tls_roots.unusable_file_text, knownErrorText("SslCertFileUnusable").?);
     try std.testing.expect(knownErrorText("OAuthRequestFailed") == null);
     try std.testing.expect(knownErrorText("a provider's own message") == null);
@@ -1144,7 +1154,7 @@ pub const RouteRecoveryStatus = struct {
         return std.mem.print(buf, "⚠ {s} · {s}", .{ cause, action }) catch "⚠ Model response failed";
     }
 
-    fn causeDisplayName(cause: ModelRecoveryCause) []const u8 {
+    pub fn causeDisplayName(cause: ModelRecoveryCause) []const u8 {
         return switch (cause) {
             .network_interrupted => "Network interrupted",
             .connectivity_lost => "Connection lost",
