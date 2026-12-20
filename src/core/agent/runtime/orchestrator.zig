@@ -10899,6 +10899,50 @@ test "an unconfigured skill description is cut to the catalog's 200 characters i
     try std.testing.expectEqual(@as(usize, 50), configured_entries.items[0].description.len);
 }
 
+/// Clears stale saved `ultrafast_mode` on a resumed subagent whose model's
+/// resolved catalog entry confirms it has no Ultrafast tier (R3.5). Leaves
+/// unknown/unconfirmed catalog states alone so Ultrafast still fails closed
+/// when the catalog is unavailable.
+fn clearUnsupportedSubagentUltrafast(
+    job: *QueuedPrompt,
+    origin: runtime_config.TurnOrigin,
+    capabilities: model_capabilities.Capabilities,
+) void {
+    if (!shouldClearSubagentUltrafast(job.agent_settings.ultrafast_mode, origin, job.provider, job.model, capabilities)) return;
+    debug_trace.logf(
+        "agent",
+        "subagent ultrafast cleared provider={s} model={s} reason=model_unsupported",
+        .{ @tagName(job.provider), job.model },
+    );
+    job.agent_settings.ultrafast_mode = false;
+}
+
+fn shouldClearSubagentUltrafast(
+    ultrafast_mode: bool,
+    origin: runtime_config.TurnOrigin,
+    provider: model_provider.ProviderId,
+    model: []const u8,
+    capabilities: model_capabilities.Capabilities,
+) bool {
+    return origin == .subagent and
+        ultrafast_mode and
+        model_capabilities.ultrafastAvailability(capabilities, provider, model) == .missing;
+}
+
+test "shouldClearSubagentUltrafast drops confirmed unsupported subagent models while keeping unknown and root strict" {
+    const listed_no_ultra = model_capabilities.Capabilities{ .catalog_listed = true, .supports_ultrafast_mode = false };
+    const listed_ultra = model_capabilities.Capabilities{ .catalog_listed = true, .supports_ultrafast_mode = true };
+    const unconfirmed = model_capabilities.Capabilities{ .catalog_listed = false, .supports_ultrafast_mode = false };
+
+    try std.testing.expect(shouldClearSubagentUltrafast(true, .subagent, .gateway, "deepseek/deepseek-v4.1-flash", unconfirmed));
+    try std.testing.expect(shouldClearSubagentUltrafast(true, .subagent, .gateway, "openai/gpt-5-mini", listed_no_ultra));
+    try std.testing.expect(shouldClearSubagentUltrafast(true, .subagent, .codex, "openai/gpt-6.2-sol", listed_ultra));
+    try std.testing.expect(!shouldClearSubagentUltrafast(true, .subagent, .gateway, "openai/gpt-6.2-sol", listed_ultra));
+    try std.testing.expect(!shouldClearSubagentUltrafast(true, .subagent, .gateway, "openai/gpt-6.2-sol", unconfirmed));
+    try std.testing.expect(!shouldClearSubagentUltrafast(true, .root, .gateway, "openai/gpt-5-mini", listed_no_ultra));
+    try std.testing.expect(!shouldClearSubagentUltrafast(false, .subagent, .gateway, "openai/gpt-5-mini", listed_no_ultra));
+}
+
 /// Turn-level resources owned by `processQueuedPromptInner`. Grouping the real
 /// cleanup steps in one out-of-line helper avoids repeating defer and errdefer
 /// chains at every early exit, and the function-scoped `arena_state` reclaims
@@ -11144,6 +11188,7 @@ fn processQueuedPromptInner(
             break :resolve_capabilities;
         }
     }
+    clearUnsupportedSubagentUltrafast(&job, config.origin, request_capabilities);
     // A resumed turn's image snapshot reads above are host waits that a
     // one-thread host does not pulse.
     if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
@@ -13731,6 +13776,9 @@ fn processQueuedPromptLoop(
                         read_cancelled = true;
                     }
                 }
+                clearUnsupportedSubagentUltrafast(&job, config.origin, request_capabilities);
+                route_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
+                selected_fast_mode = route_fast_mode;
                 // While no step of the turn has a reply, the turn decides its
                 // effort again for the picked model, as after a compaction
                 // (D106). A model that takes effort changes as messages gets

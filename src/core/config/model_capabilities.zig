@@ -857,7 +857,7 @@ pub fn resolveUltrafastProviderOptions(
 }
 
 /// Ultrafast goes only to OpenAI models on AI Gateway.
-fn ultrafastRoute(provider: model_provider.ProviderId, model: []const u8) bool {
+pub fn ultrafastRoute(provider: model_provider.ProviderId, model: []const u8) bool {
     return provider == .gateway and std.mem.startsWith(u8, model, "openai/");
 }
 
