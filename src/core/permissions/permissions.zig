@@ -2156,7 +2156,7 @@ pub fn patternForSessionGrantMatch(tool_name: []const u8, target_path: []const u
 
 /// The two parts of a command's permission target (`commandTarget`): the folder as `commandTarget` wrote it, and the
 /// command identity.
-pub const CommandTargetParts = struct { written_cwd: []const u8, identity: []const u8 };
+const CommandTargetParts = struct { written_cwd: []const u8, identity: []const u8 };
 
 /// A command's permission target: the folder it runs in, then `::`, then its command identity. The folder's `%` and
 /// `:` are written as `%25` and `%3A`, so the first `::` always ends the folder whatever the folder is named, and the
