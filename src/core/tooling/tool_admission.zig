@@ -952,48 +952,61 @@ fn fileMutationAuthorizationMayBypassAutoReview(
     const target_path = authorization.policy_targets.canonical_target_path;
     const target_is_reversible = accessScope(input).contains(target_path) or
         std.meta.activeTag(prepared.preimage) == .absent;
+    // The path as written can name a sensitive place that a symlinked parent folder hides from the canonical path.
+    var written_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const written = pathing.fileTargetWrittenPath(input.workspace_root, authorization.input.path(), &written_path_scratch) catch null;
     if (intent != .mutation or
         authorization.read_disclosure_required or
         !target_is_reversible or
         sensitiveAutoWriteTarget(target_path) or
+        (if (written) |path| sensitiveAutoWriteTarget(path) else false) or
         fileMutationTargetsContainConfiguredAsk(authorization.policy_targets))
     {
         return false;
     }
-    var written_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const written = pathing.fileTargetWrittenPath(input.workspace_root, authorization.input.path(), &written_path_scratch) catch null;
     return !try control_file_targets.guidesAgent(arena, written, target_path);
 }
 
 /// Whether a change at `path` needs the reviewer even when the file is new or inside the workspace: a file a shell,
-/// git, or fx reads at a later start and acts on, such as a startup file, a git config or hook, or a project's MCP
-/// servers or agent profiles. Names compare without case, because on macOS a name that differs only in case can be
-/// the same file.
+/// git, sshd, fx, or the OS at login reads at a later start or exit and acts on, such as a startup or logout file, a
+/// git config or hook, or a project's MCP servers or agent profiles. Names compare without ASCII case, because on
+/// macOS a name that differs only in case can be the same file.
 fn sensitiveAutoWriteTarget(path: []const u8) bool {
     return gitPrivateTarget(path) or
         pathContainsComponentSequence(path, &.{".gitconfig"}) or
         pathContainsComponentSequence(path, &.{ ".config", "git" }) or
-        pathContainsComponentSequence(path, &.{ ".ssh", "authorized_keys" }) or
-        pathContainsComponentSequence(path, &.{ ".ssh", "config" }) or
+        pathContainsComponentSequence(path, &.{".ssh"}) or
         pathContainsComponentSequence(path, &.{ "Library", "LaunchAgents" }) or
         pathContainsComponentSequence(path, &.{ "Library", "LaunchDaemons" }) or
         pathContainsComponentSequence(path, &.{ ".config", "autostart" }) or
-        pathContainsComponentSequence(path, &.{ ".config", "fish", "config.fish" }) or
-        pathContainsComponentSequence(path, &.{ ".config", "fish", "conf.d" }) or
+        pathContainsComponentSequence(path, &.{ ".config", "fish" }) or
         pathContainsComponentSequence(path, &.{ ".fx", "mcp.json" }) or
         pathContainsComponentSequence(path, &.{ ".fx", "agents" }) or
         std.ascii.eqlIgnoreCase(std.Io.Dir.path.basename(path), ".mcp.json") or
-        pathHasStartupFileComponent(path);
+        pathHasShellStartOrExitFileComponent(path);
 }
 
-/// Whether `path` is inside a git folder (`.git`, or a bare repository's `<name>.git`) and is a hook there or a config
-/// git reads: `hooks/...`, `config`, or `config.worktree`, also for submodules and linked worktrees.
+/// Whether `path` is inside a git folder and is a hook there or a config git reads: `hooks/...`, `config`, or
+/// `config.worktree`, also for submodules and linked worktrees. A bare repository's `<name>.git` folder counts only
+/// when the next component is one of git's own entries (`hooks`, `config`, `config.worktree`, `worktrees`, `modules`),
+/// so a normal clone named `<name>.git` keeps nested source files such as `src/hooks/` off this path.
 fn gitPrivateTarget(path: []const u8) bool {
     var inside_git = false;
+    var after_bare_name = false;
     var it = std.mem.tokenizeAny(u8, path, "/\\");
     while (it.next()) |component| {
+        if (after_bare_name) {
+            after_bare_name = false;
+            for ([_][]const u8{ "hooks", "config", "config.worktree", "worktrees", "modules" }) |entry| {
+                if (std.ascii.eqlIgnoreCase(component, entry)) inside_git = true;
+            }
+        }
         if (inside_git and std.ascii.eqlIgnoreCase(component, "hooks")) return true;
-        if (endsWithIgnoreCase(component, ".git")) inside_git = true;
+        if (std.ascii.eqlIgnoreCase(component, ".git")) {
+            inside_git = true;
+        } else if (!inside_git and endsWithIgnoreCase(component, ".git")) {
+            after_bare_name = true;
+        }
     }
     if (!inside_git) return false;
     const name = std.Io.Dir.path.basename(path);
@@ -1004,11 +1017,20 @@ fn endsWithIgnoreCase(text: []const u8, suffix: []const u8) bool {
     return text.len >= suffix.len and std.ascii.eqlIgnoreCase(text[text.len - suffix.len ..], suffix);
 }
 
-/// Whether any component of `path` names a bash or zsh user startup file (`shell_snapshot.zig` owns the names).
-fn pathHasStartupFileComponent(path: []const u8) bool {
+/// Files a login shell runs when it exits: zsh's after every command fx runs, bash's after fx terminals and commands
+/// that call `exit`. They stay out of `shell_snapshot.zig`'s startup lists, so changing one does not change the
+/// snapshot fingerprint.
+const shell_exit_file_names = [_][]const u8{ ".zlogout", ".bash_logout" };
+
+/// Whether any component of `path` names a bash or zsh user startup file (`shell_snapshot.zig` owns those names) or
+/// a logout file.
+fn pathHasShellStartOrExitFileComponent(path: []const u8) bool {
     var it = std.mem.tokenizeAny(u8, path, "/\\");
     while (it.next()) |component| {
         if (shell_snapshot.isUserStartupFileName(component)) return true;
+        for (shell_exit_file_names) |name| {
+            if (std.ascii.eqlIgnoreCase(component, name)) return true;
+        }
     }
     return false;
 }
@@ -11661,11 +11683,22 @@ test "in auto mode a change to a startup, git config, MCP config, or agent guida
         .{ .root = home, .relative = ".gitconfig", .reviewed = true },
         .{ .root = home, .relative = ".config/git/config", .reviewed = true },
         .{ .root = home, .relative = ".config/fish/conf.d/env.fish", .reviewed = true },
+        .{ .root = home, .relative = ".config/fish/functions/ls.fish", .reviewed = true },
+        .{ .root = home, .relative = ".config/fish/completions/git.fish", .reviewed = true },
+        .{ .root = home, .relative = ".config/fish/fish_variables", .reviewed = true },
+        .{ .root = home, .relative = ".ssh/rc", .reviewed = true },
+        // Files a login shell runs when it exits; zsh runs `.zlogout` after every command fx runs.
+        .{ .root = home, .relative = ".zlogout", .reviewed = true },
+        .{ .root = home, .relative = ".bash_logout", .reviewed = true },
+        .{ .root = workspace, .relative = "dotfiles/zsh/.zlogout", .reviewed = true },
         // Git's own files for submodules, linked worktrees, and bare repositories.
         .{ .root = workspace, .relative = ".git/modules/sub/hooks/pre-commit", .reviewed = true },
         .{ .root = workspace, .relative = ".git/modules/sub/config", .reviewed = true },
         .{ .root = workspace, .relative = ".git/worktrees/side/config.worktree", .reviewed = true },
         .{ .root = workspace, .relative = "mirror.git/hooks/post-update", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/config", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/worktrees/side/config.worktree", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/modules/sub/hooks/post-checkout", .reviewed = true },
         // Project MCP servers and agent profiles, which fx starts or follows in a later run.
         .{ .root = workspace, .relative = ".mcp.json", .reviewed = true },
         .{ .root = workspace, .relative = ".fx/mcp.json", .reviewed = true },
@@ -11678,6 +11711,9 @@ test "in auto mode a change to a startup, git config, MCP config, or agent guida
         .{ .root = home, .relative = "notes.txt", .reviewed = false },
         .{ .root = home, .relative = ".config/tool/settings.toml", .reviewed = false },
         .{ .root = workspace, .relative = "src/config", .reviewed = false },
+        .{ .root = workspace, .relative = "functions/index.js", .reviewed = false },
+        .{ .root = workspace, .relative = "clone.git/src/hooks/useThing.ts", .reviewed = false },
+        .{ .root = workspace, .relative = "clone.git/src/config", .reviewed = false },
         .{ .root = workspace, .relative = "AGENTS.md", .reviewed = false },
         .{ .root = workspace, .relative = ".fx/skills/build/SKILL.md", .reviewed = false },
     };
@@ -11688,11 +11724,67 @@ test "in auto mode a change to a startup, git config, MCP config, or agent guida
         try std.json.Stringify.value(target_path, .{}, &out.writer);
         try out.writer.writeAll(",\"content\":\"test\\n\"}");
         const before = fake.calls;
-        _ = try requestPermissionOutcome(input, arena, .{ .id = "agent-guidance", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+        const outcome = try requestPermissionOutcome(input, arena, .{ .id = "agent-guidance", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
         std.testing.expectEqual(before + @intFromBool(case.reviewed), fake.calls) catch |err| {
             std.debug.print("path {s}\n", .{case.relative});
             return err;
         };
+        // The fake reviewer allows, so every row, reviewed or not, ends approved rather than failing or prompting.
+        std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision) catch |err| {
+            std.debug.print("path {s}\n", .{case.relative});
+            return err;
+        };
+    }
+}
+
+test "in auto mode a new fish file goes to the reviewer when the fish config folder is a symlink to a dotfiles folder" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "workspace", "home/.config", "home/dotfiles/fish/conf.d" }) |dir| {
+        try tmp.dir.createDirPath(io_mod.getIo(), dir);
+    }
+    try tmp.dir.symLink(std.testing.io, "../dotfiles/fish", "home/.config/fish", .{ .is_directory = true });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = workspace;
+
+    const target_path = try std.Io.Dir.path.join(arena, &.{ home, ".config/fish/conf.d/new.fish" });
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.writeAll("{\"path\":");
+    try std.json.Stringify.value(target_path, .{}, &out.writer);
+    try out.writer.writeAll(",\"content\":\"test\\n\"}");
+    // The canonical path leads into `dotfiles/fish`, so only the path as written names the fish config folder.
+    const canonical = try std.Io.Dir.path.join(arena, &.{ home, "dotfiles/fish/conf.d/new.fish" });
+    try std.testing.expect(!sensitiveAutoWriteTarget(canonical));
+    _ = try requestPermissionOutcome(input, arena, .{ .id = "fish-link", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "logout files go to the auto reviewer but are not shell snapshot startup files" {
+    // The snapshot fingerprint covers only startup files, so a logout file change does not force a new capture.
+    var buffer: [64]u8 = undefined;
+    for (shell_exit_file_names) |name| {
+        try std.testing.expect(!shell_snapshot.isUserStartupFileName(name));
+        try std.testing.expect(sensitiveAutoWriteTarget(try std.fmt.bufPrint(&buffer, "/Users/example/{s}", .{name})));
     }
 }
 
