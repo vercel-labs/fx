@@ -1318,9 +1318,13 @@ describe("ultrafast fake Gateway", () => {
           `${JSON.stringify({ description: "Worker profile", model: NEON_MODEL })}\n`,
         );
         const isWorkerChild = (body: string) =>
-          body.includes("tui-worker-marker") && !body.includes("tui_worker_1");
+          (body.includes("tui-worker-marker") || body.includes("Follow-up directly in verify.")) &&
+          !body.includes("tui_worker_1");
         const gateway = startDynamicFakeGateway(async (body) => {
           if (isWorkerChild(body)) {
+            if (body.includes("Follow-up directly in verify.")) {
+              return finishWithServiceTier("TUI_WORKER_FOLLOWUP", "standard");
+            }
             return finishWithServiceTier("TUI_WORKER_COMPLETED", "standard");
           }
           if (latestUserIsReport(body)) {
@@ -1353,13 +1357,37 @@ describe("ultrafast fake Gateway", () => {
           await session.sendText("Run verify worker.");
           await session.waitForText("TUI_PARENT_SAW_WORKER_REPORT", TIMEOUT);
           await session.waitForStableComposer(TIMEOUT);
-          const scrollback = await session.captureFullScrollback();
-          expect(scrollback).not.toContain("ultrafast unavailable");
-          expect(scrollback).not.toContain("Request failed");
+          const mainScrollback = await session.captureFullScrollback();
+          expect(mainScrollback).not.toContain("ultrafast unavailable");
+          expect(mainScrollback).not.toContain("Request failed");
+
+          // Open the Agents list, verify the worker row is not failed, switch into it,
+          // check its transcript, and send a follow-up directly on the subagent screen.
+          await session.sendText("/agents");
+          await session.waitForPane((pane) => pane.includes("Agents 2") && pane.includes("verify") && pane.includes("worker"), TIMEOUT);
+          const agentsPane = await session.capturePane();
+          expect(agentsPane).not.toContain("failed");
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForText("TUI_WORKER_COMPLETED", TIMEOUT);
+          await session.waitForStableComposer(TIMEOUT);
+          const workerScrollback = await session.captureFullScrollback();
+          expect(workerScrollback).not.toContain("ultrafast unavailable");
+          expect(workerScrollback).not.toContain("Request failed");
+
+          await session.sendText("Follow-up directly in verify.");
+          await session.waitForText("TUI_WORKER_FOLLOWUP", TIMEOUT);
+          await session.waitForStableComposer(TIMEOUT);
+          const workerAfterFollowup = await session.captureFullScrollback();
+          expect(workerAfterFollowup).not.toContain("ultrafast unavailable");
+          expect(workerAfterFollowup).not.toContain("Request failed");
+
           const childRequests = gateway.requests.filter(({ body }) => isWorkerChild(body));
-          expect(childRequests).toHaveLength(1);
-          expect(childRequests[0]!.headers.get("ai-language-model-id")).toBe(NEON_MODEL);
-          expectStandardRequest(childRequests[0]!.body);
+          expect(childRequests).toHaveLength(2);
+          for (const req of childRequests) {
+            expect(req.headers.get("ai-language-model-id")).toBe(NEON_MODEL);
+            expectStandardRequest(req.body);
+          }
           const parentRequests = gateway.requests.filter(({ body }) => !isWorkerChild(body));
           expect(parentRequests.length).toBeGreaterThanOrEqual(2);
           for (const { body } of parentRequests) expectUltrafastRequest(body);
