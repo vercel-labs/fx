@@ -401,18 +401,20 @@ fn unreadable(summary: []const u8, reason: []const u8) ?Payload {
     return null;
 }
 
-/// What the model reads for a payload checkpoint. Caller owns it.
-pub fn render(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
-    return renderWith(alloc, payload, true);
+/// What the model reads for a payload checkpoint. `toolbox_name` names fx's
+/// toolbox tool, or is null where the session has none
+/// (`compactor.Request.toolbox_name`). Caller owns it.
+pub fn render(alloc: Allocator, payload: Payload, toolbox_name: ?[]const u8) Allocator.Error![]u8 {
+    return renderWith(alloc, payload, true, toolbox_name);
 }
 
 /// What `render` writes for `payload` except the text of its turns
 /// (`renderTurn`), which goes after a line break inside it. Caller owns it.
-pub fn renderFrame(alloc: Allocator, payload: Payload) Allocator.Error![]u8 {
-    return renderWith(alloc, payload, false);
+pub fn renderFrame(alloc: Allocator, payload: Payload, toolbox_name: ?[]const u8) Allocator.Error![]u8 {
+    return renderWith(alloc, payload, false, toolbox_name);
 }
 
-fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool) Allocator.Error![]u8 {
+fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool, toolbox_name: ?[]const u8) Allocator.Error![]u8 {
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(alloc);
     try text.appendSlice(alloc, "<compacted_conversation>\nThis is the earlier part of this conversation, compacted. The user's messages and the assistant's final replies shown here are exact. " ++
@@ -434,7 +436,7 @@ fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool) Allocator.Er
         try appendTools(alloc, &text, "Its tools so far", open.tools, open.first_tool, open.last_tool);
     }
     try appendEntries(alloc, &text, payload.entries);
-    try appendUsed(alloc, &text, payload);
+    try appendUsed(alloc, &text, payload, toolbox_name);
     try appendCheckNote(alloc, &text, payload);
     try appendSavedLine(alloc, &text, payload);
     try text.appendSlice(alloc, "</compacted_conversation>\n");
@@ -552,8 +554,9 @@ fn appendRange(alloc: Allocator, text: *std.ArrayList(u8), prefix: u8, first: us
 }
 
 /// The skills and MCP tools the work used, each with its calls, and what
-/// the model does to read one again.
-fn appendUsed(alloc: Allocator, text: *std.ArrayList(u8), payload: Payload) Allocator.Error!void {
+/// the model does to read one again: open it with toolbox, named
+/// `toolbox_name`, where the session has it, or read its saved call back.
+fn appendUsed(alloc: Allocator, text: *std.ArrayList(u8), payload: Payload, toolbox_name: ?[]const u8) Allocator.Error!void {
     const used = payload.used;
     if (used.len == 0) return;
     try text.appendSlice(alloc, "Skills and MCP tools used:\n");
@@ -569,9 +572,16 @@ fn appendUsed(alloc: Allocator, text: *std.ArrayList(u8), payload: Payload) Allo
             try text.print(alloc, "{d} calls, first T{d}, last T{d}\n", .{ entry.calls, entry.first_tool, entry.last_tool });
         }
     }
-    try text.appendSlice(alloc, "Skill text and tool schemas opened before this compaction are no longer in context. Open one again with toolbox open before you rely on it");
-    if (payload.saved and payload.tool_count > 0) try text.appendSlice(alloc, ", or read its call back by its T ID with read_tool_result");
-    try text.appendSlice(alloc, ".\n\n");
+    try text.appendSlice(alloc, "Skill text and tool schemas opened before this compaction are no longer in context.");
+    const readable = payload.saved and payload.tool_count > 0;
+    if (toolbox_name) |name| {
+        try text.print(alloc, " Open one again with {s} open before you rely on it", .{name});
+        if (readable) try text.appendSlice(alloc, ", or read its call back by its T ID with read_tool_result");
+        try text.appendSlice(alloc, ".");
+    } else if (readable) {
+        try text.appendSlice(alloc, " Read its call back by its T ID with read_tool_result before you rely on it.");
+    }
+    try text.appendSlice(alloc, "\n\n");
 }
 
 fn appendSavedLine(alloc: Allocator, text: *std.ArrayList(u8), payload: Payload) Allocator.Error!void {
@@ -680,13 +690,14 @@ fn linesAbove(tools: []const Tool, number: usize) usize {
 
 /// Model-visible text for a payload checkpoint, or null for older formats.
 /// A damaged payload yields its raw text so the session stays usable.
-pub fn modelText(alloc: Allocator, summary: []const u8) Allocator.Error!?[]u8 {
+/// `toolbox_name` as `render` takes it.
+pub fn modelText(alloc: Allocator, summary: []const u8, toolbox_name: ?[]const u8) Allocator.Error!?[]u8 {
     if (!isPayload(summary)) return null;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const payload = try parse(arena_state.allocator(), summary) orelse
         return try alloc.dupe(u8, summary[marker.len..]);
-    return try render(alloc, payload);
+    return try render(alloc, payload, toolbox_name);
 }
 
 const testing = std.testing;
@@ -735,7 +746,7 @@ test "payload checkpoints round trip and render each turn in order, then the ent
     try testing.expectEqual(@as(usize, 5), back.tool_count);
     try testing.expect(back.open == null);
 
-    const text = (try modelText(alloc, saved)).?;
+    const text = (try modelText(alloc, saved, null)).?;
     defer alloc.free(text);
     const expected =
         \\Earlier summary:
@@ -819,7 +830,7 @@ test "the turn in progress shows its summary, added messages and tools" {
         .turns = &.{},
         .open = .{ .users = &.{"use the staging db"}, .work = "Ran the migration dry run (T1).", .text = "exact text", .first_tool = 1, .last_tool = 1 },
         .tool_count = 1,
-    });
+    }, null);
     defer alloc.free(text);
     try testing.expect(std.mem.find(u8, text, "Turn in progress, whose first user message follows this:\nUser, added while the assistant worked:\nuse the staging db\n") != null);
     try testing.expect(std.mem.find(u8, text, "Assistant, in between so far:\nRan the migration dry run (T1).\n") != null);
@@ -835,14 +846,14 @@ test "an entry a later one replaces is shown replaced, and check marks are expla
         .{ .id = "D1", .text = "D1 (M1): cache the index" },
         .{ .id = "S2", .text = "S2 (T2): tests pass; replaces S1 and D1." },
         .{ .id = "F1", .text = "F1 (T2): 142 tests [check: not in the saved record: 142]" },
-    }, .turn_count = 1, .tool_count = 2 });
+    }, .turn_count = 1, .tool_count = 2 }, null);
     defer alloc.free(marked);
     try testing.expect(std.mem.find(u8, marked, "S1 (T1): tests fail (replaced by S2)\n") != null);
     try testing.expect(std.mem.find(u8, marked, "D1 (M1): cache the index (replaced by S2)\n") != null);
     try testing.expect(std.mem.find(u8, marked, "S2 (T2): tests pass; replaces S1 and D1.\n") != null);
     try testing.expect(std.mem.find(u8, marked, "A note or entry marked [check: ...]") != null);
 
-    const clean = try render(alloc, .{ .entries = &.{.{ .id = "F1", .text = "F1 (T2): 141 tests" }}, .turn_count = 1, .tool_count = 2 });
+    const clean = try render(alloc, .{ .entries = &.{.{ .id = "F1", .text = "F1 (T2): 141 tests" }}, .turn_count = 1, .tool_count = 2 }, null);
     defer alloc.free(clean);
     try testing.expect(std.mem.find(u8, clean, "[check:") == null);
     try testing.expect(std.mem.find(u8, clean, "replaced by") == null);
@@ -905,13 +916,13 @@ test "the shape check passes what compaction builds and names what breaks it" {
 
 test "the saved line names only what can be opened" {
     const alloc = testing.allocator;
-    const none = try render(alloc, .{ .turns = &.{.{ .number = 1, .users = &.{"hi"} }} });
+    const none = try render(alloc, .{ .turns = &.{.{ .number = 1, .users = &.{"hi"} }} }, null);
     defer alloc.free(none);
     try testing.expect(std.mem.find(u8, none, "Saved") == null);
-    const unsaved = try render(alloc, .{ .turn_count = 4, .tool_count = 9, .saved = false });
+    const unsaved = try render(alloc, .{ .turn_count = 4, .tool_count = 9, .saved = false }, null);
     defer alloc.free(unsaved);
     try testing.expect(std.mem.find(u8, unsaved, "read_tool_result") == null);
-    const one = try render(alloc, .{ .turn_count = 1 });
+    const one = try render(alloc, .{ .turn_count = 1 }, null);
     defer alloc.free(one);
     try testing.expect(std.mem.find(u8, one, "Saved word for word: turn M1. Search them by text, or open one by its ID (like M1)") != null);
 }
@@ -956,7 +967,7 @@ test "older checkpoints are recognized but not parsed" {
     const handoff = legacy_handoff_open ++ "\n## Conversation summary\n> earlier\n</context_handoff>";
     try testing.expect(replacesPriorContext(handoff));
     try testing.expect(!isPayload(handoff));
-    try testing.expect(try modelText(alloc, handoff) == null);
+    try testing.expect(try modelText(alloc, handoff, null) == null);
     try testing.expect(!replacesPriorContext("Budget trimmed summary"));
 }
 
@@ -966,7 +977,7 @@ test "a damaged payload falls back to its raw text" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     try testing.expect(try parse(arena.allocator(), damaged) == null);
-    const text = (try modelText(alloc, damaged)).?;
+    const text = (try modelText(alloc, damaged, null)).?;
     defer alloc.free(text);
     try testing.expectEqualStrings("{\"turns\":[\"cut off", text);
 }
@@ -1038,7 +1049,7 @@ test "a payload saved before the summary kept a runtime context reads the same, 
     try testing.expectEqual(@as(usize, 0), back.runtime_context.len);
     try testing.expectEqual(@as(usize, 0), (try savedRuntimeContext(arena, older)).len);
     try testing.expectEqualStrings(current, try encode(arena, back));
-    try testing.expectEqualStrings((try modelText(arena, current)).?, (try modelText(arena, older)).?);
+    try testing.expectEqualStrings((try modelText(arena, current, null)).?, (try modelText(arena, older, null)).?);
 
     var with_copy = sample_payload;
     with_copy.runtime_context = &.{ "<fx-turn-context>\nmodel: anthropic/claude-fable-5.2\n</fx-turn-context>", "Runtime context: permission mode is ask." };
@@ -1048,6 +1059,6 @@ test "a payload saved before the summary kept a runtime context reads the same, 
     const copy = try savedRuntimeContext(arena, saved);
     try testing.expectEqual(@as(usize, 2), copy.len);
     for (with_copy.runtime_context, copy) |want, got| try testing.expectEqualStrings(want, got);
-    try testing.expectEqualStrings((try modelText(arena, older)).?, (try modelText(arena, saved)).?);
+    try testing.expectEqualStrings((try modelText(arena, older, null)).?, (try modelText(arena, saved, null)).?);
     try testing.expect((try providerBlock(arena, saved)) == null);
 }

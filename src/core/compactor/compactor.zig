@@ -1200,7 +1200,7 @@ fn fuzzProviderBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(block.kept_turns, kept.kept_turns);
     try std.testing.expectEqual(block.runtime_context.len, kept.runtime_context.len);
     for (block.runtime_context, kept.runtime_context) |a, b| try std.testing.expectEqualStrings(a, b);
-    try std.testing.expect((try checkpoint.modelText(arena, encoded)) != null);
+    try std.testing.expect((try checkpoint.modelText(arena, encoded, null)) != null);
 }
 
 test {

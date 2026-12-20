@@ -219,7 +219,7 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
     var earlier = request.earlier;
     var fold: ?Fold = null;
     if (request.notes) if (store) |saved| if (request.earlier) |before| if (before.saved and foldable(before)) {
-        const folded = try foldPrevious(fold_state.allocator(), before, saved);
+        const folded = try foldPrevious(fold_state.allocator(), before, saved, request.toolbox_name);
         earlier = folded.earlier;
         fold = folded.fold;
     };
@@ -252,7 +252,7 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
         const part_lists = &lists[index % 2];
         _ = part_lists.reset(.retain_capacity);
         const compacted = try compactPart(alloc, kept_state.allocator(), part_lists.allocator(), part, users, model, store, part_fold);
-        if (end == request.turns.len) return finish(alloc, compacted, request.max_text_tokens);
+        if (end == request.turns.len) return finish(alloc, compacted, request.max_text_tokens, request.toolbox_name);
         earlier = compacted;
         start = end;
     }
@@ -260,10 +260,10 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
 
 /// The result of a compaction: `compacted` fitted within `limit` tokens,
 /// copied into an arena of its own with the text the model reads.
-fn finish(alloc: Allocator, compacted: Compacted, limit: usize) Allocator.Error!Result {
+fn finish(alloc: Allocator, compacted: Compacted, limit: usize, toolbox_name: ?[]const u8) Allocator.Error!Result {
     var clipped_state: std.heap.ArenaAllocator = .init(alloc);
     defer clipped_state.deinit();
-    const fitted = try fitWithin(alloc, clipped_state.allocator(), compacted, limit);
+    const fitted = try fitWithin(alloc, clipped_state.allocator(), compacted, limit, toolbox_name);
     const arena = try alloc.create(std.heap.ArenaAllocator);
     errdefer alloc.destroy(arena);
     arena.* = .init(alloc);
@@ -271,7 +271,7 @@ fn finish(alloc: Allocator, compacted: Compacted, limit: usize) Allocator.Error!
     const out = arena.allocator();
     const owned = try copyCompacted(out, fitted);
     // Written with `alloc`, so the steps the text grows by are freed.
-    const text = try checkpoint.render(alloc, owned);
+    const text = try checkpoint.render(alloc, owned, toolbox_name);
     defer alloc.free(text);
     return .{ .arena = arena, .compacted = owned, .text = try out.dupe(u8, text) };
 }
@@ -338,9 +338,9 @@ fn foldable(previous: Compacted) bool {
 /// its rules, status and open entries still in force, word for word, the
 /// skills and MCP tools used, and of a turn it left in progress the user
 /// messages and exact text. `arena` owns the result.
-fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
+fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store, toolbox_name: ?[]const u8) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
     const number = previous.ledger_count + 1;
-    const text = try checkpoint.render(arena, previous);
+    const text = try checkpoint.render(arena, previous, toolbox_name);
     try saveRecord(arena, store, .{ .kind = .ledger, .number = number }, try std.mem.concat(arena, u8, &.{ try ledgerTitle(arena, number, previous), text }));
 
     var replaced: std.ArrayList([]const u8) = .empty;
@@ -1517,15 +1517,15 @@ fn clipped(alloc: Allocator, text: []const u8, limit: usize, saved_in: []const u
 /// names its turn. Returns `compacted` with its turns clipped, allocated
 /// with `clipped_out`; it counts each attempt one turn at a time
 /// (`renderedTokens`), so it never writes the whole text.
-fn fitWithin(alloc: Allocator, clipped_out: Allocator, compacted: Compacted, limit: usize) Allocator.Error!Compacted {
-    const before = try renderedTokens(alloc, compacted, null);
+fn fitWithin(alloc: Allocator, clipped_out: Allocator, compacted: Compacted, limit: usize, toolbox_name: ?[]const u8) Allocator.Error!Compacted {
+    const before = try renderedTokens(alloc, compacted, null, toolbox_name);
     if (before <= limit) return compacted;
     var clip: usize = std.math.maxInt(usize);
     while (true) {
         const next = @min(clip, longestExact(compacted.turns)) / 2;
         if (next < min_clip_bytes) break;
         clip = next;
-        if (try renderedTokens(alloc, compacted, clip) <= limit) break;
+        if (try renderedTokens(alloc, compacted, clip, toolbox_name) <= limit) break;
     }
     if (clip == std.math.maxInt(usize)) {
         trace.log(true, "compacted text over its room with no text long enough to clip tokens={d} limit={d}", .{ before, limit });
@@ -1533,7 +1533,7 @@ fn fitWithin(alloc: Allocator, clipped_out: Allocator, compacted: Compacted, lim
     }
     var fitted = compacted;
     fitted.turns = try clippedTurns(clipped_out, compacted, clip);
-    const after = try renderedTokens(alloc, fitted, null);
+    const after = try renderedTokens(alloc, fitted, null, toolbox_name);
     trace.log(after > limit, "compacted text over its room; its longest texts were clipped, whole in their saved turns tokens={d} clipped_tokens={d} limit={d} clip_bytes={d}", .{ before, after, limit, clip });
     return fitted;
 }
@@ -1542,8 +1542,8 @@ fn fitWithin(alloc: Allocator, clipped_out: Allocator, compacted: Compacted, lim
 /// it, with the texts of its turns longer than `clip` bytes clipped. It
 /// writes one turn at a time and counts it, so it holds neither the whole
 /// text nor more than one turn's clipped texts.
-fn renderedTokens(alloc: Allocator, compacted: Compacted, clip: ?usize) Allocator.Error!usize {
-    const frame_text = try checkpoint.renderFrame(alloc, compacted);
+fn renderedTokens(alloc: Allocator, compacted: Compacted, clip: ?usize, toolbox_name: ?[]const u8) Allocator.Error!usize {
+    const frame_text = try checkpoint.renderFrame(alloc, compacted, toolbox_name);
     defer alloc.free(frame_text);
     // Every part of the text, and each turn's, ends at a line break, so no
     // word spans two of them and the counts add up to the whole text's.
@@ -2454,18 +2454,45 @@ test "the list of skills and MCP tools used says how to open one again" {
         .{ .kind = .mcp, .name = "linear", .first_tool = 2, .last_tool = 2 },
         .{ .kind = .mcp, .name = "mcp_linear_get_issue", .calls = 2, .first_tool = 3, .last_tool = 4 },
     };
+    const gone = "Skill text and tool schemas opened before this compaction are no longer in context.";
     // A payload whose tool calls aren't saved names no read_tool_result.
-    const unsaved = try checkpoint.render(testing.allocator, .{ .used = &used, .tool_count = 4, .saved = false });
+    const unsaved = try checkpoint.render(testing.allocator, .{ .used = &used, .tool_count = 4, .saved = false }, "toolbox");
     defer testing.allocator.free(unsaved);
     try testing.expect(std.mem.find(u8, unsaved, "- skill fx-commit: 1 call, T1\n- MCP server linear: 1 call, T2\n- MCP tool mcp_linear_get_issue: 2 calls, first T3, last T4\n" ++
-        "Skill text and tool schemas opened before this compaction are no longer in context. Open one again with toolbox open before you rely on it.\n\n") != null);
-    const saved = try checkpoint.render(testing.allocator, .{ .used = &used, .tool_count = 4 });
+        gone ++ " Open one again with toolbox open before you rely on it.\n\n") != null);
+    const saved = try checkpoint.render(testing.allocator, .{ .used = &used, .tool_count = 4 }, "toolbox");
     defer testing.allocator.free(saved);
-    try testing.expect(std.mem.find(u8, saved, "Open one again with toolbox open before you rely on it, or read its call back by its T ID with read_tool_result.\n\n") != null);
+    try testing.expect(std.mem.find(u8, saved, gone ++ " Open one again with toolbox open before you rely on it, or read its call back by its T ID with read_tool_result.\n\n") != null);
+    // Where the session has no toolbox, the line names none.
+    const saved_without = try checkpoint.render(testing.allocator, .{ .used = &used, .tool_count = 4 }, null);
+    defer testing.allocator.free(saved_without);
+    try testing.expect(std.mem.find(u8, saved_without, gone ++ " Read its call back by its T ID with read_tool_result before you rely on it.\n\n") != null);
+    try testing.expect(std.mem.find(u8, saved_without, "toolbox") == null);
+    const unsaved_without = try checkpoint.render(testing.allocator, .{ .used = &used, .tool_count = 4, .saved = false }, null);
+    defer testing.allocator.free(unsaved_without);
+    try testing.expect(std.mem.find(u8, unsaved_without, "MCP tool mcp_linear_get_issue: 2 calls, first T3, last T4\n" ++ gone ++ "\n\n") != null);
+    try testing.expect(std.mem.find(u8, unsaved_without, "toolbox") == null);
     // Nothing used, no line.
-    const none = try checkpoint.render(testing.allocator, .{ .tool_count = 4 });
+    const none = try checkpoint.render(testing.allocator, .{ .tool_count = 4 }, "toolbox");
     defer testing.allocator.free(none);
     try testing.expect(std.mem.find(u8, none, "toolbox open") == null);
+}
+
+test "a compaction without a toolbox lists what was used without naming one" {
+    var model = FakeModel{};
+    defer model.deinit();
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    const turns = [_]Turn{.{ .user = "check the issue", .items = &.{
+        .{ .tool_call = .{ .id = "a", .name = "skill", .arguments = "{\"location\":\"skill:ab:4/fx-conventions\"}" } },
+        .{ .tool_result = .{ .call_id = "a", .name = "skill", .output = "Conventions." } },
+        .{ .assistant = "Read them." },
+    } }};
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns }, model.model(), store.store());
+    defer result.deinit();
+    try testing.expect(std.mem.find(u8, result.text, "- skill skill:ab:4/fx-conventions: 1 call, T1\nSkill text and tool schemas opened before this compaction are no longer in context. " ++
+        "Read its call back by its T ID with read_tool_result before you rely on it.\n\n") != null);
+    try testing.expect(std.mem.find(u8, result.text, "toolbox") == null);
 }
 
 test "each turn and each tool call is saved word for word under its ID" {
@@ -3650,11 +3677,11 @@ test "the compacted text counted one turn at a time has the count of the whole t
     marked.ledger_count = 2;
     marked.earlier = "The user asked for a build fix.";
     for ([_]Compacted{ short.compacted, long.compacted, marked }) |payload| {
-        try testing.expectEqual(tokens(&.{try checkpoint.render(arena, payload)}), try renderedTokens(testing.allocator, payload, null));
+        try testing.expectEqual(tokens(&.{try checkpoint.render(arena, payload, "toolbox")}), try renderedTokens(testing.allocator, payload, null, "toolbox"));
         for ([_]usize{ 256, 1000, 5000 }) |clip| {
             var clipped_payload = payload;
             clipped_payload.turns = try clippedTurns(arena, payload, clip);
-            try testing.expectEqual(tokens(&.{try checkpoint.render(arena, clipped_payload)}), try renderedTokens(testing.allocator, payload, clip));
+            try testing.expectEqual(tokens(&.{try checkpoint.render(arena, clipped_payload, "toolbox")}), try renderedTokens(testing.allocator, payload, clip, "toolbox"));
         }
     }
 }
