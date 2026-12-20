@@ -68,7 +68,7 @@ pub fn networkFailureEvidence(
 /// How a send that ended on `err` failed on the network, or null when `err`
 /// is no network failure. The main chat and the safety review both class
 /// errors through it.
-pub fn networkFailureCause(err: anyerror) ?agent_stream_provider.NetworkFailureCause {
+fn networkFailureCause(err: anyerror) ?agent_stream_provider.NetworkFailureCause {
     return if (err == error.StreamStalled)
         .stream_stalled
     else if (isConnectivityFailure(err))
@@ -125,6 +125,15 @@ fn isRetryableAgentNetworkError(err: anyerror) bool {
         err == error.WriteFailed or
         err == error.ReadFailed or
         err == error.HttpChunkTruncated or
+        err == error.TlsAlert or
+        err == error.TlsBadLength or
+        err == error.TlsBadRecordMac or
+        err == error.TlsConnectionTruncated or
+        err == error.TlsDecodeError or
+        err == error.TlsRecordOverflow or
+        err == error.TlsUnexpectedMessage or
+        err == error.TlsIllegalParameter or
+        err == error.TlsSequenceOverflow or
         isRetryableGatewayError(err);
 }
 
@@ -156,6 +165,56 @@ fn connectedIoFailureWithWatch(
 ) anyerror {
     const mapped = connectedIoFailure(cancelled, transport_error);
     return if (watch) |state| state.finish_error(mapped) else mapped;
+}
+
+/// Only call immediately after `error.ReadFailed` from `req.receiveHead` or
+/// `response.reader` (with `bodyErr() == null` and any decompressor error
+/// already ruled out); Zig 0.17.1 `Connection.getReadError` unwraps `.?`.
+fn connectionReadError(conn: *const std.http.Client.Connection) ?anyerror {
+    if (conn.protocol == .tls) return conn.getReadError();
+    return conn.stream_reader.err;
+}
+
+/// Extracts the underlying socket, TLS-record, or chunk-framing error after
+/// `ReadFailed` / `WriteFailed`. Pass `response` only for body reads so a
+/// `WriteFailed` from a downstream callback never inspects `stream_writer.err`.
+fn transportErrorDetail(
+    req: *const std.http.Client.Request,
+    response: ?*const std.http.Client.Response,
+    err: anyerror,
+) ?anyerror {
+    if (response) |resp| {
+        if (err != error.ReadFailed) return null;
+        const resolved = bodyReadError(resp);
+        return if (resolved == error.ReadFailed) null else resolved;
+    }
+    const conn = req.connection orelse return null;
+    return switch (err) {
+        error.ReadFailed => connectionReadError(conn),
+        error.WriteFailed => conn.stream_writer.err,
+        else => null,
+    };
+}
+
+/// Logs `socket_err=` for a provider adapter's failed send, head read, or
+/// stream body read, applies `watch.failure(err)`, and unwraps classified
+/// underlying errors.
+pub fn resolveTransportFailure(
+    watch: *ConnectionWatch,
+    req: *const std.http.Client.Request,
+    response: ?*const std.http.Client.Response,
+    err: anyerror,
+    event: []const u8,
+    trace_ctx: debug_trace.TraceContext,
+) anyerror {
+    const detail = transportErrorDetail(req, response, err);
+    if (err != error.OutOfMemory) {
+        debug_trace.eventfDynamic("gateway", event, trace_ctx, "err={s} socket_err={s}", .{
+            @errorName(err),
+            errorNameOrNone(detail),
+        });
+    }
+    return unwrapTransportError(watch.failure(err), detail);
 }
 
 /// Unwraps Zig's generic `ReadFailed` / `WriteFailed` to the underlying socket
@@ -198,6 +257,68 @@ test "unwrapTransportError exposes classified causes without overriding watch or
     try std.testing.expectEqual(error.StreamStalled, unwrapTransportError(error.StreamStalled, error.ConnectionResetByPeer));
     try std.testing.expectEqual(error.Timeout, unwrapTransportError(error.Timeout, error.ConnectionTimedOut));
     try std.testing.expectEqual(error.LocalAddressGone, unwrapTransportError(error.LocalAddressGone, error.SocketUnconnected));
+}
+
+test "all TLS ReadError variants unwrap as retryable agent errors without altering gateway or stale-pool retries" {
+    const tls_errors = [_]std.crypto.tls.Client.ReadError{
+        error.TlsAlert,
+        error.TlsBadLength,
+        error.TlsBadRecordMac,
+        error.TlsConnectionTruncated,
+        error.TlsDecodeError,
+        error.TlsRecordOverflow,
+        error.TlsUnexpectedMessage,
+        error.TlsIllegalParameter,
+        error.TlsSequenceOverflow,
+    };
+    try std.testing.expectEqual(@as(usize, tls_errors.len), @typeInfo(std.crypto.tls.Client.ReadError).error_set.error_names.?.len);
+    inline for (tls_errors) |tls_err| {
+        try std.testing.expectEqual(@as(anyerror, tls_err), unwrapTransportError(error.ReadFailed, tls_err));
+        const evidence = networkFailureEvidence(tls_err, .possibly_sent) orelse return error.TestExpectedNetworkFailureEvidence;
+        try std.testing.expectEqual(agent_stream_provider.NetworkFailureCause.transport_interrupted, evidence.cause);
+        try std.testing.expect(!isRetryableGatewayError(tls_err));
+        try std.testing.expect(!isStaleConnectionFailure(.{
+            .stage = .head,
+            .reused = true,
+            .transport_error = error.ReadFailed,
+            .reported_error = error.ReadFailed,
+            .socket_error = tls_err,
+        }));
+    }
+}
+
+test "fetchWholeBodyOnOpenJobWithDelivery marks delivery possibly_sent only after open" {
+    var unsent = DeliveryCertainty.init();
+    const refused = fetchWholeBodyOnOpenJobWithDelivery(.{
+        .location = .{ .url = "http://127.0.0.1:1/v1/review" },
+        .method = .POST,
+        .payload = "{}",
+        .redirect_behavior = .unhandled,
+    }, &unsent);
+    try std.testing.expect(std.meta.isError(refused));
+    try std.testing.expectEqual(DeliveryCertainty.State.definitely_unsent, unsent.load());
+
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    var server_finished = false;
+    errdefer if (!server_finished) server.abandon();
+    const url = try server.url(alloc, "/v1/review");
+    defer alloc.free(url);
+
+    var delivery = DeliveryCertainty.init();
+    var out_buf: [16]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    const result = try fetchWholeBodyOnOpenJobWithDelivery(.{
+        .location = .{ .url = url },
+        .method = .POST,
+        .payload = "{}",
+        .response_writer = &out,
+        .redirect_behavior = .unhandled,
+    }, &delivery);
+    try server.finish();
+    server_finished = true;
+    try std.testing.expectEqual(std.http.Status.ok, result.status);
+    try std.testing.expectEqual(DeliveryCertainty.State.possibly_sent, delivery.load());
 }
 
 test "isRetryableGatewayError matches active retryable transport errors" {
@@ -1168,11 +1289,11 @@ fn markPooledConnectionClosing(req: *std.http.Client.Request, request: StreamReq
 }
 
 /// Writes the request head and body and flushes them to the connection.
-fn sendGatewayRequestBody(req: *std.http.Client.Request, payload: []const u8, send_buf: []u8) std.Io.Writer.Error!void {
+pub fn sendRequestBody(req: *std.http.Client.Request, payload: []const u8, send_buf: []u8) std.Io.Writer.Error!void {
     var body_writer = try req.sendBodyUnflushed(send_buf);
     try body_writer.writer.writeAll(payload);
     try body_writer.end();
-    try req.connection.?.flush();
+    if (req.connection) |conn| try conn.flush();
 }
 
 /// Closes the origin's other idle connections, which the server may have
@@ -2500,8 +2621,8 @@ fn streamGatewayCompletionCoreWithOptions(
             if (!delivery.beginDelivery()) return error.Cancelled;
         }
         request_body_possibly_sent = true;
-        sendGatewayRequestBody(req, payload, &send_buf) catch |err| {
-            const socket_error: ?anyerror = if (req.connection) |conn| conn.stream_writer.err else null;
+        sendRequestBody(req, payload, &send_buf) catch |err| {
+            const socket_error = transportErrorDetail(req, null, err);
             debug_trace.eventf("gateway", "request_send_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
                 attempt + 1,
                 @errorName(err),
@@ -2545,11 +2666,7 @@ fn streamGatewayCompletionCoreWithOptions(
         }
         debug_trace.eventf("gateway", "before_receive_head", trace_ctx, "attempt={d}", .{attempt + 1});
         var response = req.receiveHead(&.{}) catch |err| {
-            const socket_error: ?anyerror = if (req.connection) |conn| switch (err) {
-                error.ReadFailed => conn.stream_reader.err,
-                error.WriteFailed => conn.stream_writer.err,
-                else => null,
-            } else null;
+            const socket_error = transportErrorDetail(req, null, err);
             debug_trace.eventf("gateway", "receive_head_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
                 attempt + 1,
                 @errorName(err),
@@ -2678,10 +2795,7 @@ fn streamGatewayCompletionCoreWithOptions(
             request.api_key,
             model,
         ) catch |err| {
-            const body_error: ?anyerror = if (err == error.ReadFailed) blk: {
-                const resolved = bodyReadError(&response);
-                break :blk if (resolved == error.ReadFailed) null else resolved;
-            } else null;
+            const body_error = transportErrorDetail(req, &response, err);
             debug_trace.eventf("gateway", "sse_consume_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
                 attempt + 1,
                 @errorName(err),
@@ -3308,7 +3422,9 @@ const GatewayCancelWatcher = struct {
             if (deadline) |limit| {
                 const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
                 if (!std.Io.Clock.Timestamp.compare(now, .lt, limit)) {
-                    stream.shutdown(io_mod.getIo(), .both) catch {};
+                    if (connected_watch == null or connected_watch.?.win(.timed_out)) {
+                        stream.shutdown(io_mod.getIo(), .both) catch {};
+                    }
                     return;
                 }
             }
@@ -3424,10 +3540,12 @@ pub fn openRequestOnJob(
 /// connection, such as one its deadline cancelled, leaves `bodyErr()` null, so
 /// it must not be unwrapped as `std.http.Client.fetch` does
 /// (https://codeberg.org/ziglang/zig/issues/36296).
+/// Only call after `error.ReadFailed` from `response.reader` (and after any
+/// decompressor error has been checked).
 fn bodyReadError(response: *const std.http.Client.Response) anyerror {
     if (response.bodyErr()) |err| return err;
     if (response.request.connection) |connection| {
-        if (connection.stream_reader.err) |err| return err;
+        if (connectionReadError(connection)) |err| return err;
     }
     return error.ReadFailed;
 }
@@ -3449,9 +3567,27 @@ const OAuthFetchResult = struct {
 /// followed: `options.redirect_behavior` must be `.unhandled`, and the
 /// caller gets the 3xx status. A plain body shorter than its Content-Length is `error.HttpBodyCutOff`.
 pub fn fetchWholeBodyOnOpenJob(options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
+    return fetchWholeBodyOnOpenJobCore(options, null);
+}
+
+/// Like `fetchWholeBodyOnOpenJob`, claiming `delivery.beginDelivery()` once
+/// the connection opens and before the first request byte is written (returning
+/// `error.Cancelled` if its gate refuses).
+pub fn fetchWholeBodyOnOpenJobWithDelivery(
+    options: std.http.Client.FetchOptions,
+    delivery: *DeliveryCertainty,
+) !std.http.Client.FetchResult {
+    return fetchWholeBodyOnOpenJobCore(options, delivery);
+}
+
+fn fetchWholeBodyOnOpenJobCore(
+    options: std.http.Client.FetchOptions,
+    delivery: ?*DeliveryCertainty,
+) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
     var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
     defer opened.deinit();
+    if (delivery) |state| if (!state.beginDelivery()) return error.Cancelled;
     return fetchOnRequest(&opened.request, options, true);
 }
 
@@ -3846,6 +3982,27 @@ test "cancelling a request wins over its body stall window" {
     const body = try readWatchedBody(&server, 30);
     try std.testing.expectEqual(@as(?anyerror, error.Cancelled), body.err);
     try std.testing.expect(body.elapsed_ms < 2_000);
+}
+
+test "connection watch deadline wins Timeout over a failed read" {
+    var server: SilentBodyServer = .{ .server = undefined, .events = 0, .gap_ms = 0, .close = false };
+    try server.start();
+    defer server.stop();
+    const zio = io_mod.getIo();
+    const address = std.Io.net.IpAddress{ .ip4 = .loopback(server.server.socket.address.getPort()) };
+    var stream = try address.connect(zio, .{ .mode = .stream });
+    defer stream.close(zio);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var watch: ConnectionWatch = .init(.{ .patient = true, .stall_timeout_ms = std.math.maxInt(i64) });
+    const deadline = std.Io.Clock.Timestamp.fromNow(zio, .{ .clock = .awake, .raw = .fromMilliseconds(20) });
+    try watch.start(&cancel, deadline, stream);
+    defer watch.stop();
+
+    var buf: [16]u8 = undefined;
+    var reader = stream.reader(zio, &buf);
+    const err = if (reader.interface.takeByte()) |_| error.TestUnexpectedByte else |read_err| watch.failure(read_err);
+    try std.testing.expectEqual(error.Timeout, err);
 }
 
 test "the local address watch keeps a live connection's own address" {

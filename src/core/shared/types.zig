@@ -841,6 +841,15 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "ConnectionSetupTimedOut", "connection took too long to open" },
         .{ "LocalAddressGone", "network changed" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
+        .{ "TlsConnectionTruncated", "secure connection ended early" },
+        .{ "TlsAlert", "secure connection closed with an alert" },
+        .{ "TlsBadRecordMac", "corrupted secure reply" },
+        .{ "TlsBadLength", "secure connection error" },
+        .{ "TlsDecodeError", "secure connection error" },
+        .{ "TlsRecordOverflow", "secure connection error" },
+        .{ "TlsUnexpectedMessage", "secure connection error" },
+        .{ "TlsIllegalParameter", "secure connection error" },
+        .{ "TlsSequenceOverflow", "secure connection error" },
         .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
         .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
         .{ "ProxyAuthenticationRequired", "the proxy rejected its credentials (407); check the user and password in HTTPS_PROXY" },
@@ -903,6 +912,10 @@ test "knownErrorText gives fx's phrase for an error name and null for a name it 
     try std.testing.expectEqualStrings("network changed", knownErrorText("LocalAddressGone").?);
     try std.testing.expectEqualStrings("response ended early", knownErrorText("HttpChunkTruncated").?);
     try std.testing.expectEqualStrings("unreadable reply", knownErrorText("HttpChunkInvalid").?);
+    try std.testing.expectEqualStrings("secure connection ended early", knownErrorText("TlsConnectionTruncated").?);
+    try std.testing.expectEqualStrings("secure connection closed with an alert", knownErrorText("TlsAlert").?);
+    try std.testing.expectEqualStrings("corrupted secure reply", knownErrorText("TlsBadRecordMac").?);
+    try std.testing.expectEqualStrings("secure connection error", knownErrorText("TlsDecodeError").?);
     try std.testing.expectEqualStrings(tls_roots.unusable_file_text, knownErrorText("SslCertFileUnusable").?);
     try std.testing.expect(knownErrorText("OAuthRequestFailed") == null);
     try std.testing.expect(knownErrorText("a provider's own message") == null);
