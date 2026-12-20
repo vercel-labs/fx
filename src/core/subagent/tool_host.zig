@@ -1038,7 +1038,7 @@ pub const Runtime = struct {
             .accepted => |model| model,
         };
         if (request.override().model == null) {
-            if (model_override.model) |raw| profiled.defaults.model = resolved_model orelse raw;
+            if (model_override.model) |raw| profiled.defaults = withChosenModel(profiled.defaults, resolved_model orelse raw);
         }
         if (options.cancel_flag) |cancel| if (cancel.load(.seq_cst)) return error.Cancelled;
         const fingerprint = model_contract.requestFingerprint(request.*);
@@ -4710,6 +4710,43 @@ test "creation defaults keep parent values unless the request overrides them" {
     // Without an override there is nothing to resolve.
     const no_override = effectiveDefaults(parent, .{}, "openai/gpt-5.6-terra-fast");
     try std.testing.expectEqualStrings("parent-model", no_override.model);
+}
+
+test "model override to a different model drops inherited fast and ultrafast speeds" {
+    const parent_ultra = Defaults{
+        .provider = .gateway,
+        .model = "openai/gpt-6.2-sol",
+        .effort = .auto,
+        .ultrafast_mode = true,
+        .conversation_language = session.ConversationLanguage.default(),
+    };
+    const inherited = effectiveDefaults(parent_ultra, .{}, null);
+    try std.testing.expect(inherited.ultrafast_mode);
+
+    const same_resolved = effectiveDefaults(parent_ultra, .{ .model = "gpt-6.2-sol" }, "openai/gpt-6.2-sol");
+    try std.testing.expectEqualStrings("openai/gpt-6.2-sol", same_resolved.model);
+    try std.testing.expect(same_resolved.ultrafast_mode);
+
+    const different_off_route = effectiveDefaults(parent_ultra, .{ .model = "deepseek/deepseek-v4.1-flash" }, null);
+    try std.testing.expectEqualStrings("deepseek/deepseek-v4.1-flash", different_off_route.model);
+    try std.testing.expect(!different_off_route.ultrafast_mode);
+    try std.testing.expect(!different_off_route.fast_mode);
+
+    const different_openai = effectiveDefaults(parent_ultra, .{ .model = "mini" }, "openai/gpt-5-mini");
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", different_openai.model);
+    try std.testing.expect(!different_openai.ultrafast_mode);
+    try std.testing.expect(!different_openai.fast_mode);
+
+    const parent_fast = Defaults{
+        .provider = .gateway,
+        .model = "openai/gpt-6.2-sol",
+        .effort = .auto,
+        .fast_mode = true,
+        .conversation_language = session.ConversationLanguage.default(),
+    };
+    try std.testing.expect(effectiveDefaults(parent_fast, .{}, null).fast_mode);
+    try std.testing.expect(effectiveDefaults(parent_fast, .{ .model = "gpt-6.2-sol" }, "openai/gpt-6.2-sol").fast_mode);
+    try std.testing.expect(!effectiveDefaults(parent_fast, .{ .model = "openai/gpt-5-mini" }, null).fast_mode);
 }
 
 /// Why a held fixture run ended without its release or its cancel.
@@ -12439,6 +12476,145 @@ test "a subagent message whose model query resolves to the child's model is acce
     try std.testing.expect(std.mem.find(u8, third.body, "\"error_code\":\"override_after_create\"") != null);
 }
 
+test "profile with a different model drops inherited speeds and resumed off-route ultrafast is cleared" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    try parent.tmp.dir.createDirPath(io, ".fx/agents/worker");
+    var worker_profile = try parent.tmp.dir.createFile(io, ".fx/agents/worker/profile.json", .{});
+    defer worker_profile.close(io);
+    try worker_profile.writeStreamingAll(io, "{\"description\": \"Worker\", \"model\": \"deepseek/deepseek-v4.1-flash\"}");
+
+    const CaptureFixture = struct {
+        runs: usize = 0,
+        last_model: ?[]u8 = null,
+        last_fast: bool = true,
+        last_ultrafast: bool = true,
+        last_saved_fast: bool = true,
+        last_saved_ultrafast: bool = true,
+
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
+        }
+
+        fn run(raw: ?*anyopaque, turn: *execution.TurnContext, message: domain.QueuedMessage, admission: domain.AdmissionSnapshot, _: *std.atomic.Value(bool)) execution.ServiceError!execution.RunOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.runs += 1;
+            var preferences = turn.child.?.currentPreferences(std.testing.allocator) catch return error.ProviderFailed;
+            defer preferences.deinit(std.testing.allocator);
+            if (self.last_model) |prev| std.testing.allocator.free(prev);
+            self.last_model = std.testing.allocator.dupe(u8, admission.model) catch return error.ProviderFailed;
+            self.last_fast = admission.fast_mode;
+            self.last_ultrafast = admission.ultrafast_mode;
+            self.last_saved_fast = preferences.fast_mode;
+            self.last_saved_ultrafast = preferences.ultrafast_mode;
+            if (!turn.worker.beginDirectProcessing(1)) return error.ProviderFailed;
+            turn.commit(turn.active_work_id.?, .{ .assistant = .{
+                .user = .{ .text = message.content },
+                .assistant = @constCast("CHILD_OK"),
+            } }) catch return error.ProviderFailed;
+            return .completed;
+        }
+    };
+
+    var fixture = CaptureFixture{};
+    defer if (fixture.last_model) |m| alloc.free(m);
+    const runtime = try Runtime.create(alloc, &parent.children, .{ .resolve_fn = CaptureFixture.resolve }, .{ .context = &fixture, .run_fn = CaptureFixture.run });
+    defer runtime.deinit();
+
+    var worker_req = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "worker-a", .message = "check", .profile = "worker" } });
+    defer worker_req.deinit(alloc);
+    const worker_res = try runtime.executeManaged(arena, &worker_req, .{
+        .caller_id = parent.parent.id(),
+        .invocation_id = "worker-ultra",
+        .defaults = .{
+            .provider = .gateway,
+            .model = "openai/gpt-6.2-sol",
+            .effort = .auto,
+            .fast_mode = true,
+            .ultrafast_mode = true,
+            .conversation_language = session.ConversationLanguage.literal("en"),
+        },
+        .max_result_bytes = 4096,
+        .timestamp_ms = 1,
+    });
+    try std.testing.expect(worker_res.success);
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqual(@as(usize, 1), fixture.runs);
+    try std.testing.expectEqualStrings("deepseek/deepseek-v4.1-flash", fixture.last_model.?);
+    try std.testing.expect(!fixture.last_fast);
+    try std.testing.expect(!fixture.last_ultrafast);
+    try std.testing.expect(!fixture.last_saved_ultrafast);
+    try std.testing.expect(!fixture.last_saved_fast);
+
+    // Pre-fix saved child on an off-route model with ultrafast_mode=true:
+    // admission clears ultrafast so resuming it succeeds.
+    var same_req = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "legacy", .message = "first" } });
+    defer same_req.deinit(alloc);
+    const same_res = try runtime.executeManaged(arena, &same_req, .{
+        .caller_id = parent.parent.id(),
+        .invocation_id = "legacy-create",
+        .defaults = .{
+            .provider = .gateway,
+            .model = "openai/gpt-6.2-sol",
+            .effort = .auto,
+            .ultrafast_mode = true,
+            .conversation_language = session.ConversationLanguage.literal("en"),
+        },
+        .max_result_bytes = 4096,
+        .timestamp_ms = 2,
+    });
+    try std.testing.expect(same_res.success);
+    try waitUntilQuiet(runtime);
+    try std.testing.expect(fixture.last_ultrafast);
+
+    const legacy_id = blk: {
+        var lock = runtime.managed.state_store.acquireLock();
+        defer lock.release();
+        var reg = try runtime.managed.state_store.load(alloc);
+        defer reg.deinit(alloc);
+        break :blk try alloc.dupe(u8, reg.findPersistent("legacy").?.id);
+    };
+    defer alloc.free(legacy_id);
+    {
+        const legacy_session = try runtime.openChildSession(legacy_id);
+        defer legacy_session.close();
+        var off_route_model = "deepseek/deepseek-v4.1-flash".*;
+        try legacy_session.setPreferences(.{
+            .provider = .gateway,
+            .model = &off_route_model,
+            .effort = .auto,
+            .fast_mode = false,
+            .ultrafast_mode = true,
+        });
+    }
+
+    var resume_req = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "legacy", .message = "second" } });
+    defer resume_req.deinit(alloc);
+    const resume_res = try runtime.executeManaged(arena, &resume_req, .{
+        .caller_id = parent.parent.id(),
+        .invocation_id = "legacy-resume",
+        .defaults = .{
+            .provider = .gateway,
+            .model = "openai/gpt-6.2-sol",
+            .effort = .auto,
+            .ultrafast_mode = true,
+            .conversation_language = session.ConversationLanguage.literal("en"),
+        },
+        .max_result_bytes = 4096,
+        .timestamp_ms = 3,
+    });
+    try std.testing.expect(resume_res.success);
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqualStrings("deepseek/deepseek-v4.1-flash", fixture.last_model.?);
+    try std.testing.expect(!fixture.last_ultrafast);
+}
+
 test "queuing a message after the parent changes model keeps the child's startup seed" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -13143,6 +13319,19 @@ fn writeModelOverrideFailureMessage(
     }
 }
 
+/// Applies a child model choice to `defaults`. Inherited speed modes belong to
+/// the parent's model, so choosing a different model clears them; keeping the
+/// parent's model keeps them.
+fn withChosenModel(defaults: Defaults, chosen: []const u8) Defaults {
+    var resolved = defaults;
+    if (!std.mem.eql(u8, resolved.model, chosen)) {
+        resolved.fast_mode = false;
+        resolved.ultrafast_mode = false;
+    }
+    resolved.model = chosen;
+    return resolved;
+}
+
 /// Resolves the defaults used to seed a new child session. When the override
 /// passed catalog resolution, `resolved_model` is the canonical catalog ID and
 /// wins over the raw override text. The returned value borrows the override or
@@ -13154,7 +13343,7 @@ fn effectiveDefaults(
     resolved_model: ?[]const u8,
 ) Defaults {
     var resolved = defaults;
-    if (override.model) |model| resolved.model = resolved_model orelse model;
+    if (override.model) |model| resolved = withChosenModel(resolved, resolved_model orelse model);
     if (override.effort) |effort| resolved.effort = effort;
     return resolved;
 }
@@ -13178,13 +13367,23 @@ fn admissionFrom(
     request: execution.CaptureRequest,
     snapshot: *const authority.Snapshot,
 ) execution.ServiceError!domain.AdmissionSnapshot {
+    const ultrafast_mode = request.preferences.ultrafast_mode and
+        model_capabilities.ultrafastRoute(request.preferences.provider, request.preferences.model);
+    if (request.preferences.ultrafast_mode and !ultrafast_mode) {
+        debug_trace.logf(
+            "subagent",
+            "child ultrafast cleared child_id={s} provider={s} model={s} reason=off_ultrafast_route",
+            .{ request.child_id, @tagName(request.preferences.provider), request.preferences.model },
+        );
+    }
     return domain.captureAdmission(alloc, .{
         .parent_id = request.parent_id,
         .source_id = request.source_id,
         .model = request.preferences.model,
         .provider = request.preferences.provider,
         .effort = request.preferences.effort,
-        .ultrafast_mode = request.preferences.ultrafast_mode,
+        .fast_mode = request.preferences.fast_mode,
+        .ultrafast_mode = ultrafast_mode,
         .permission_mode = snapshot.permission_mode,
         .tool_names = snapshot.tools,
         .rules = snapshot.rules,

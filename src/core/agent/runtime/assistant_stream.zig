@@ -194,6 +194,8 @@ pub const StreamChunkContext = struct {
     last_byte_was_newline: bool = false,
     trailing_newline_count: u8 = 0,
     first_model_output_at_ms: ?i64 = null,
+    workspace_root: []const u8 = "",
+    file_links: assistant_presentation.FileTargets = .{},
     markdown: assistant_presentation.MarkdownProcessor = .{},
     raw_text: std.ArrayList(u8) = .empty,
     /// Every streamed byte counts as progress for the stall detector: text,
@@ -266,6 +268,7 @@ pub const StreamChunkContext = struct {
     }
 
     pub fn deinit(self: *StreamChunkContext) void {
+        self.file_links.deinit(self.alloc);
         self.markdown.deinit(self.alloc);
         self.raw_text.deinit(self.alloc);
         self.interrupted_source.deinit(self.alloc);
@@ -326,6 +329,7 @@ pub const StreamChunkContext = struct {
         }
         self.markdown.deinit(self.alloc);
         self.markdown = .{};
+        self.file_links.deinit(self.alloc);
         self.initial_line_prefix.clearRetainingCapacity();
         self.resetStagedPresentation();
         self.saw_visible_text = false;
@@ -385,6 +389,7 @@ pub const StreamChunkContext = struct {
             );
         }
         self.raw_text.clearRetainingCapacity();
+        self.file_links.deinit(self.alloc);
         self.initial_line_prefix.clearRetainingCapacity();
         self.saw_visible_text = false;
         self.answer_after_tool_pending = false;
@@ -670,6 +675,12 @@ fn streamAssistantChunk(stream_ctx: *StreamChunkContext, chunk: []const u8) !voi
     }
     const alloc = stream_ctx.alloc;
     try stream_ctx.raw_text.appendSlice(alloc, chunk);
+    if (stream_ctx.hooks.render_assistant_text) {
+        const raw = stream_ctx.raw_text.items;
+        assistant_presentation.prepareFileLinks(&stream_ctx.file_links, alloc, stream_ctx.workspace_root, raw, raw.len - chunk.len);
+        stream_ctx.markdown.file_links = &stream_ctx.file_links;
+        stream_ctx.staged_markdown.file_links = &stream_ctx.file_links;
+    }
     if (stream_ctx.response_language_staging()) {
         if (!stream_ctx.response_language_hold_until_completion and
             stream_ctx.raw_text.items.len >= stream_ctx.response_language_next_probe_bytes)
