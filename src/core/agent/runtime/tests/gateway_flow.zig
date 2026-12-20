@@ -12996,8 +12996,8 @@ test "processQueuedPrompt retries a gateway stream timeout as a dropped connecti
     try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
     try std.testing.expectEqualStrings("Recovered after timeout", hooks.history_assistant_text.?);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 2s (try 3)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway stream timed out · retrying in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Gateway stream timed out · retrying in 2s (try 3)");
     try expectRecovered(&hooks, 3);
 }
 
@@ -13561,8 +13561,8 @@ test "processQueuedPrompt counts and retries a definitely unsent native setup fa
     // The last checkpoint saves the finished reply.
     const final = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
     try std.testing.expectEqual(types.ModelRecoveryAction.delivering_response, final.action);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
-    try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Couldn't make a secure connection · retrying in ");
+    try expectModuleStatus(&hooks, 1, .retrying, "Couldn't make a secure connection · retrying (try 2)");
     try expectRecovered(&hooks, 2);
 }
 
@@ -13570,23 +13570,23 @@ test "processQueuedPrompt routes native network failure classes through one hear
     const alloc = std.testing.allocator;
     const Stage = enum { before_send, after_send };
     // A path that is down (DNS, refused) or a wake from sleep is `offline`;
-    // a connection that broke is `dropped`.
+    // a connection that broke is `dropped`. Known errors name the specific
+    // failure while bare `ReadFailed` / `WriteFailed` keep `Connection lost`.
     const Case = struct {
         err: anyerror,
         stage: Stage,
         waiting: []const u8 = "Connection lost · retrying in 1s (try 2)",
         retrying: []const u8 = "Connection lost · retrying (try 2)",
     };
-    const offline: Case = .{ .err = error.UnknownHostName, .stage = .before_send, .waiting = "Offline · retrying in 1s (try 2)", .retrying = "Offline · retrying (try 2)" };
     const cases = [_]Case{
-        .{ .err = error.TlsInitializationFailed, .stage = .before_send },
-        offline,
-        .{ .err = error.ConnectionRefused, .stage = .before_send, .waiting = offline.waiting, .retrying = offline.retrying },
+        .{ .err = error.TlsInitializationFailed, .stage = .before_send, .waiting = "Couldn't make a secure connection · retrying in 1s (try 2)", .retrying = "Couldn't make a secure connection · retrying (try 2)" },
+        .{ .err = error.UnknownHostName, .stage = .before_send, .waiting = "Cannot resolve host · retrying in 1s (try 2)", .retrying = "Cannot resolve host · retrying (try 2)" },
+        .{ .err = error.ConnectionRefused, .stage = .before_send, .waiting = "Connection refused · retrying in 1s (try 2)", .retrying = "Connection refused · retrying (try 2)" },
         .{ .err = error.WriteFailed, .stage = .after_send },
         .{ .err = error.ReadFailed, .stage = .after_send },
-        .{ .err = error.ConnectionResetByPeer, .stage = .after_send },
+        .{ .err = error.ConnectionResetByPeer, .stage = .after_send, .waiting = "Connection reset · retrying in 1s (try 2)", .retrying = "Connection reset · retrying (try 2)" },
         // A stream the transport watchdog stopped for silence.
-        .{ .err = error.StreamStalled, .stage = .after_send },
+        .{ .err = error.StreamStalled, .stage = .after_send, .waiting = "Stream stalled · retrying in 1s (try 2)", .retrying = "Stream stalled · retrying (try 2)" },
     };
 
     for (cases) |case| {
@@ -14767,7 +14767,7 @@ test "processQueuedPrompt keeps retrying identical ReadFailed failures until one
     try std.testing.expectEqual(@as(usize, 0), hooks.recovery_checkpoint_clears);
 }
 
-test "processQueuedPrompt names a reset and a read failure the same dropped connection" {
+test "processQueuedPrompt shares dropped backoff across a read failure and a reset while naming each" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .stream_error = error.ReadFailed },
@@ -14787,9 +14787,11 @@ test "processQueuedPrompt names a reset and a read failure the same dropped conn
 
     try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
     for (hooks.route_recovery_statuses.items[0 .. hooks.route_recovery_statuses.items.len - 1]) |status| {
-        try std.testing.expect(std.mem.startsWith(u8, status.text.slice(), "Connection lost · "));
+        try std.testing.expect(status.failure == .dropped);
     }
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 4s (try 4)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection reset · retrying in 2s (try 3)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection reset · retrying in 4s (try 4)");
     try expectRecovered(&hooks, 4);
 }
 
@@ -14840,7 +14842,7 @@ test "processQueuedPrompt ends the turn after three OS errors Zig has no name fo
 
     // An error that comes back every time is not taken as the network.
     try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
+    try expectModuleStatus(&hooks, 0, .waiting, "OS error, see /trace · retrying in 1s (try 2)");
     try expectRouteStatus(
         &hooks,
         hooks.route_recovery_statuses.items.len - 1,
@@ -14911,10 +14913,10 @@ test "processQueuedPrompt replaces retry status when replay finish is missing" {
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
-    // A stream that ends without its finish is a dropped connection too.
+    // A stream that ends without its finish shares dropped backoff and says it ended early.
     try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
     try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 4s (try 4)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Response ended early · retrying in 4s (try 4)");
     try expectRecovered(&hooks, 4);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }
