@@ -1264,6 +1264,7 @@ fn joinSteeringAfter(
 /// restores the text nor delivers it as the reply, and does not send that
 /// run's request again or resume it.
 const EarlierRun = struct {
+    workspace_root: []const u8 = "",
     checkpoint: ?session_codec.RecoveryCheckpoint,
     /// The record the turn's first request resumes from.
     resumed: ?types.RecoveryResume,
@@ -1324,7 +1325,7 @@ const EarlierRun = struct {
     fn show(self: *EarlierRun, deps: *const AgentRuntimeDeps, semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink, turn_id: u64, step_id: u64) !void {
         if (self.shown) return;
         self.shown = true;
-        try showEarlierText(deps, semantic_presentation, turn_id, step_id, self.text());
+        try showEarlierText(deps, semantic_presentation, turn_id, step_id, self.text(), self.workspace_root);
     }
 
     /// Steering that set the cancel flag joins the turn after the text.
@@ -1770,10 +1771,12 @@ fn showEarlierText(
     turn_id: u64,
     step_id: u64,
     text: []const u8,
+    workspace_root: []const u8,
 ) !void {
     if (text.len == 0) return;
     var shown: runtime_assistant_stream.StreamChunkContext = .{
         .hooks = deps,
+        .workspace_root = workspace_root,
         .flush_assistant_stream_per_content_chunk = deps.flush_assistant_stream_per_content_chunk,
         .semantic_presentation = semantic_presentation,
         .turn_id = turn_id,
@@ -10899,6 +10902,50 @@ test "an unconfigured skill description is cut to the catalog's 200 characters i
     try std.testing.expectEqual(@as(usize, 50), configured_entries.items[0].description.len);
 }
 
+/// Clears stale saved `ultrafast_mode` on a resumed subagent whose model's
+/// resolved catalog entry confirms it has no Ultrafast tier (R3.5). Leaves
+/// unknown/unconfirmed catalog states alone so Ultrafast still fails closed
+/// when the catalog is unavailable.
+fn clearUnsupportedSubagentUltrafast(
+    job: *QueuedPrompt,
+    origin: runtime_config.TurnOrigin,
+    capabilities: model_capabilities.Capabilities,
+) void {
+    if (!shouldClearSubagentUltrafast(job.agent_settings.ultrafast_mode, origin, job.provider, job.model, capabilities)) return;
+    debug_trace.logf(
+        "agent",
+        "subagent ultrafast cleared provider={s} model={s} reason=model_unsupported",
+        .{ @tagName(job.provider), job.model },
+    );
+    job.agent_settings.ultrafast_mode = false;
+}
+
+fn shouldClearSubagentUltrafast(
+    ultrafast_mode: bool,
+    origin: runtime_config.TurnOrigin,
+    provider: model_provider.ProviderId,
+    model: []const u8,
+    capabilities: model_capabilities.Capabilities,
+) bool {
+    return origin == .subagent and
+        ultrafast_mode and
+        model_capabilities.ultrafastAvailability(capabilities, provider, model) == .missing;
+}
+
+test "shouldClearSubagentUltrafast drops confirmed unsupported subagent models while keeping unknown and root strict" {
+    const listed_no_ultra = model_capabilities.Capabilities{ .catalog_listed = true, .supports_ultrafast_mode = false };
+    const listed_ultra = model_capabilities.Capabilities{ .catalog_listed = true, .supports_ultrafast_mode = true };
+    const unconfirmed = model_capabilities.Capabilities{ .catalog_listed = false, .supports_ultrafast_mode = false };
+
+    try std.testing.expect(shouldClearSubagentUltrafast(true, .subagent, .gateway, "deepseek/deepseek-v4.1-flash", unconfirmed));
+    try std.testing.expect(shouldClearSubagentUltrafast(true, .subagent, .gateway, "openai/gpt-5-mini", listed_no_ultra));
+    try std.testing.expect(shouldClearSubagentUltrafast(true, .subagent, .codex, "openai/gpt-6.2-sol", listed_ultra));
+    try std.testing.expect(!shouldClearSubagentUltrafast(true, .subagent, .gateway, "openai/gpt-6.2-sol", listed_ultra));
+    try std.testing.expect(!shouldClearSubagentUltrafast(true, .subagent, .gateway, "openai/gpt-6.2-sol", unconfirmed));
+    try std.testing.expect(!shouldClearSubagentUltrafast(true, .root, .gateway, "openai/gpt-5-mini", listed_no_ultra));
+    try std.testing.expect(!shouldClearSubagentUltrafast(false, .subagent, .gateway, "openai/gpt-5-mini", listed_no_ultra));
+}
+
 /// Turn-level resources owned by `processQueuedPromptInner`. Grouping the real
 /// cleanup steps in one out-of-line helper avoids repeating defer and errdefer
 /// chains at every early exit, and the function-scoped `arena_state` reclaims
@@ -11042,6 +11089,7 @@ fn processQueuedPromptInner(
     var completed_tool_names: std.ArrayList([]u8) = .empty;
     var interrupted_persisted = false;
     var earlier_run = EarlierRun.init(job);
+    earlier_run.workspace_root = config.workspace_root;
     // The crash-loop guard is a resumed turn's first decision: at it the turn
     // takes no step, whatever waits, such as steering or a saved reply
     // (`tests/tla/recovery/Resume.tla` CrashLoopStops).
@@ -11144,6 +11192,7 @@ fn processQueuedPromptInner(
             break :resolve_capabilities;
         }
     }
+    clearUnsupportedSubagentUltrafast(&job, config.origin, request_capabilities);
     // A resumed turn's image snapshot reads above are host waits that a
     // one-thread host does not pulse.
     if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
@@ -13465,6 +13514,7 @@ fn processQueuedPromptLoop(
         debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
 
         var stream_ctx = runtime_assistant_stream.StreamChunkContext{
+            .workspace_root = config.workspace_root,
             .hooks = deps,
             .flush_assistant_stream_per_content_chunk = deps.flush_assistant_stream_per_content_chunk,
             .semantic_presentation = semantic_presentation,
@@ -13731,6 +13781,9 @@ fn processQueuedPromptLoop(
                         read_cancelled = true;
                     }
                 }
+                clearUnsupportedSubagentUltrafast(&job, config.origin, request_capabilities);
+                route_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
+                selected_fast_mode = route_fast_mode;
                 // While no step of the turn has a reply, the turn decides its
                 // effort again for the picked model, as after a compaction
                 // (D106). A model that takes effort changes as messages gets

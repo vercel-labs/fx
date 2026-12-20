@@ -5918,13 +5918,16 @@ pub fn Runtime(comptime App: type) type {
         /// on the main loop while the child is idle. On an error the child is
         /// unchanged and the caller still owns `run`.
         pub fn installChildRun(app: *App, child: *ChildAgent, run: agents.ChildRun) !void {
+            const capabilities = model_capabilities.resolveForApp(App, app, run.admission.model);
+            const ultrafast_allowed = run.admission.ultrafast_mode and
+                !(capabilities.catalog_listed and !model_capabilities.ultrafastSupported(capabilities, run.admission.provider, run.admission.model));
             // Worker-owned memory uses the C allocator, matching worker deinit.
             const settings = try (firstInstance(app) orelse &app.main_agent).worker.childTurnSettings(
                 std.heap.c_allocator,
                 .{
                     .effort = run.admission.effort,
                     .fast_mode = child.agent.worker.fastMode(),
-                    .ultrafast_allowed = run.admission.ultrafast_mode,
+                    .ultrafast_allowed = ultrafast_allowed,
                 },
             );
             child.agent.worker.adoptTurnSettings(std.heap.c_allocator, settings);
