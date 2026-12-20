@@ -17,7 +17,8 @@
 //! blocking socket, as std's own connect does.
 //!
 //! A connect that fails with `error.Unexpected` notes its errno in
-//! `os_errors.zig` for `/trace`.
+//! `os_errors.zig` for `/trace`, and each connect is kept as a timed step in
+//! `net_steps.zig`.
 //!
 //! Keep the Termux DNS adapter when retiring the TCP workaround once
 //! Zig's `posixConnect` no longer calls connect(2) after EINTR
@@ -27,6 +28,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const os_errors = @import("os_errors.zig");
+const net_steps = @import("../net_steps/net_steps.zig");
 const poll_once = @import("poll_once.zig");
 const termux = @import("termux.zig");
 
@@ -159,10 +161,14 @@ fn netConnectIp(
     // std doesn't implement connect timeouts yet; those stay with std.
     if (options.timeout != .none or !std.options.networking) return inner.netConnectIp(userdata, address, options);
     unexpected_errno = 0;
-    return connect(io, address, options) catch |err| {
+    const step = net_steps.beginConnect(io, address);
+    const socket = connect(io, address, options) catch |err| {
         if (err == error.Unexpected) os_errors.note(io, .connect, unexpected_errno);
+        net_steps.finish(io, step, err);
         return err;
     };
+    net_steps.finish(io, step, null);
+    return socket;
 }
 
 /// The errno behind the newest `error.Unexpected` this thread's connect
