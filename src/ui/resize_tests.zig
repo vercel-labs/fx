@@ -19778,3 +19778,110 @@ test "cancel after late command output freezes partial live reply once and ignor
     try h.flush();
     try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "STALE_FAILED_ATTEMPT_TAIL"));
 }
+
+const FullTranscriptCloseAfterResizeCase = struct {
+    launch_row: u16,
+    target_cols: u16,
+    target_rows: u16,
+    settled: bool,
+};
+
+fn expectFullTranscriptCloseAfterResizeRestoresInlineView(
+    case: FullTranscriptCloseAfterResizeCase,
+) !void {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 28, 4);
+    defer h.deinit();
+
+    // Seed pre-fx shell output above an inline launch row so the primary
+    // screen mirrors a real shell session (UI-1.1).
+    if (case.launch_row > 1) {
+        var row: u16 = 1;
+        while (row < case.launch_row) : (row += 1) {
+            var line_buf: [64]u8 = undefined;
+            const line = try std.mem.print(&line_buf, "\x1b[{d};1H$ shell line {d}", .{ row, row });
+            try h.vt.feed(line);
+            try h.shell.shadow_vt.?.feed(line);
+        }
+    }
+    try h.shell.initViewport(&h.metrics, case.launch_row);
+    try std.testing.expectEqual(case.launch_row, h.shell.owned_top_row);
+
+    const sentinel = "CTRL_O_RESIZE_DEBOUNCE_SENTINEL";
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, sentinel ++ "\n", .unknown_raw);
+
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var force_redraw = false;
+
+    try renderTestFooter(&h, &input, &approval, &force_redraw);
+    try h.flush();
+    try std.testing.expectEqual(case.launch_row, h.shell.owned_top_row);
+    try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, sentinel));
+    try expectGridContains(&h, "┃");
+
+    var terminal = shell_runtime.TerminalState{};
+    try app_lifecycle.openFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+    try h.flush();
+    try std.testing.expect(terminal.fullTranscriptScreenActive());
+    try std.testing.expect(h.vt.saved_normal_screen != null);
+
+    // Resize while the alternate screen owns rendering (first the unsettled
+    // light pass inside the 100 ms debounce, and optionally the settled pass).
+    const next_layout = layoutFor(case.target_cols, case.target_rows, 4);
+    try h.vt.resize(case.target_cols, case.target_rows);
+    try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, next_layout, false);
+    if (case.settled) {
+        try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, next_layout, true);
+    }
+
+    try app_lifecycle.closeFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+    try h.flush();
+    try std.testing.expect(!terminal.fullTranscriptScreenActive());
+    try std.testing.expect(!h.shell.fullTranscriptActive());
+    try std.testing.expect(h.vt.saved_normal_screen == null);
+
+    try renderTestFooter(&h, &input, &approval, &force_redraw);
+    try h.flush();
+
+    try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, sentinel));
+    try expectGridContains(&h, "┃");
+    try std.testing.expectEqual(@as(u16, 1), h.shell.owned_top_row);
+    try std.testing.expect(!h.shell.terminal_reset_pending);
+    try std.testing.expect(!h.shell.render_requests.pending_settled_width_reflow);
+    try std.testing.expectEqual(@as(?transcript_runtime.ResizeObservation, null), h.shell.pending_resize_observation);
+}
+
+test "closing Ctrl+O during resize debounce shrink from inline launch row recovers without scroll plan error" {
+    try expectFullTranscriptCloseAfterResizeRestoresInlineView(.{
+        .launch_row = 15,
+        .target_cols = 36,
+        .target_rows = 11,
+        .settled = false,
+    });
+}
+
+test "closing Ctrl+O during resize debounce grow from inline launch row does not duplicate transcript" {
+    try expectFullTranscriptCloseAfterResizeRestoresInlineView(.{
+        .launch_row = 15,
+        .target_cols = 100,
+        .target_rows = 40,
+        .settled = false,
+    });
+}
+
+test "closing Ctrl+O after resize debounce settles and from launch row 1 restores inline view" {
+    const cases = [_]FullTranscriptCloseAfterResizeCase{
+        .{ .launch_row = 15, .target_cols = 36, .target_rows = 11, .settled = true },
+        .{ .launch_row = 15, .target_cols = 100, .target_rows = 40, .settled = true },
+        .{ .launch_row = 1, .target_cols = 36, .target_rows = 11, .settled = false },
+        .{ .launch_row = 1, .target_cols = 100, .target_rows = 40, .settled = false },
+        .{ .launch_row = 1, .target_cols = 36, .target_rows = 11, .settled = true },
+    };
+    for (cases) |case| {
+        try expectFullTranscriptCloseAfterResizeRestoresInlineView(case);
+    }
+}
