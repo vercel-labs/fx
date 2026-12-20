@@ -1148,6 +1148,53 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 // Sessions that have not been killed. killLiveTmuxSessions ends them when the
 // test run ends, even when a timed-out test's body is still waiting.
 const liveSessions = new Set<TmuxSession>();
+// Shared servers where TmuxSession.create disabled `exit-empty` so ending the
+// last session never tears down the server out from under the next new-session.
+// Re-armed in killLiveTmuxSessions and on process exit so no idle server
+// outlives the process (R3.9).
+const keepAliveServers = new Set<string>();
+let keepAliveExitHookRegistered = false;
+
+function trackKeepAliveServer(server: string): void {
+  keepAliveServers.add(server);
+  if (keepAliveExitHookRegistered) return;
+  keepAliveExitHookRegistered = true;
+  process.once("exit", () => {
+    for (const name of [...keepAliveServers]) {
+      rearmServerExitEmpty(name);
+    }
+  });
+}
+
+function rearmServerExitEmpty(server: string): boolean {
+  keepAliveServers.delete(server);
+  try {
+    tmux(["set-option", "-s", "exit-empty", "on"], { ...TMUX_STOP_CALL_OPTIONS, server });
+    return true;
+  } catch (err) {
+    const stderr = String((err as { stderr?: unknown }).stderr ?? "");
+    return !tmuxReportsServerGone(stderr);
+  }
+}
+
+async function releaseKeepAliveServer(server: string): Promise<void> {
+  if (!rearmServerExitEmpty(server)) return;
+  const deadline = Date.now() + TMUX_SERVER_EXIT_WAIT_MS;
+  while (Date.now() < deadline) {
+    try {
+      const listed = tmux(["list-sessions", "-F", "#{session_name}"], {
+        ...TMUX_STOP_CALL_OPTIONS,
+        encoding: "utf8",
+        server,
+      });
+      if (listed.trim() !== "") return;
+    } catch (err) {
+      const stderr = String((err as { stderr?: unknown }).stderr ?? "");
+      if (tmuxReportsServerGone(stderr)) return;
+    }
+    await sleep(10);
+  }
+}
 
 /// Builds the `tmux new-session` command, credential `-e` flags, and private
 /// launcher script for a pane. Non-credential env overrides and unsets live in
@@ -1356,6 +1403,7 @@ export class TmuxSession {
     const processEnv = plainEnv(fxChildEnv({ FX_DISABLE_KEYCHAIN: "1" }));
 
     const tmuxPrefix = tmuxServerArgs(TMUX_NO_CONFIG, resolvedSocketName);
+    const keepServerAlive = !isolated;
     const setupSessionName = `${name}-setup`;
     const killSetupSession = () => {
       try {
@@ -1411,26 +1459,29 @@ export class TmuxSession {
         String(Math.max(serverHistoryLines!, minimumHistoryLines)),
         ";",
       ];
-    const launchSuffix = minimumHistoryLines === undefined
-      ? []
-      : [
-        ";",
-        "set-option",
-        "-w",
-        "-t",
-        `${name}:0`,
-        "history-limit",
-        String(Math.max(serverHistoryLines!, minimumHistoryLines)),
-        ";",
-        "set-option",
-        "-g",
-        "history-limit",
-        String(serverHistoryLines!),
-        ";",
-        "kill-session",
-        "-t",
-        setupSessionName,
-      ];
+    const launchSuffix = [
+      ...(keepServerAlive ? [";", "set-option", "-s", "exit-empty", "off"] : []),
+      ...(minimumHistoryLines === undefined
+        ? []
+        : [
+          ";",
+          "set-option",
+          "-w",
+          "-t",
+          `${name}:0`,
+          "history-limit",
+          String(Math.max(serverHistoryLines!, minimumHistoryLines)),
+          ";",
+          "set-option",
+          "-g",
+          "history-limit",
+          String(serverHistoryLines!),
+          ";",
+          "kill-session",
+          "-t",
+          setupSessionName,
+        ]),
+    ];
     writeFileSync(launchScriptPath, launchScript, { mode: 0o600 });
     try {
       execFileSync(
@@ -1484,6 +1535,7 @@ export class TmuxSession {
       rmSync(launchScriptPath, { force: true });
       throw err;
     }
+    if (keepServerAlive) trackKeepAliveServer(resolvedSocketName);
     const session = new TmuxSession(
       name,
       exitStatusPath,
@@ -2241,20 +2293,21 @@ export class TmuxSession {
     liveSessions.delete(this);
     this.killed = true;
 
-    const deadline = Date.now() + 1_000;
-    let missingServerChecks = 0;
-    while (Date.now() < deadline) {
-      try {
-        execFileSync(
-          "tmux",
-          this.tmuxArgs(["list-sessions", "-F", "#{session_name}"]),
-          TMUX_STOP_CALL_OPTIONS,
-        );
-        break;
-      } catch {
-        missingServerChecks += 1;
-        if (missingServerChecks === 2) break;
-        await sleep(25);
+    if (!keepAliveServers.has(this.server)) {
+      const deadline = Date.now() + TMUX_SERVER_EXIT_WAIT_MS;
+      while (Date.now() < deadline) {
+        try {
+          execFileSync(
+            "tmux",
+            this.tmuxArgs(["list-sessions", "-F", "#{session_name}"]),
+            TMUX_STOP_CALL_OPTIONS,
+          );
+          break;
+        } catch (err) {
+          const stderr = String((err as { stderr?: unknown }).stderr ?? "");
+          if (tmuxReportsServerGone(stderr)) break;
+          await sleep(25);
+        }
       }
     }
     rmSync(this.exitStatusPath, { force: true });
@@ -2293,13 +2346,25 @@ export class TmuxSession {
   }
 
   /// The names of the sessions the server runs: none when the server is
-  /// gone, and null when tmux failed for another reason or listed nothing,
-  /// which say nothing about them: a server that runs no session exits.
+  /// gone or empty (with `exit-empty off`), and null when tmux failed for
+  /// another reason or listed nothing while a session still runs.
   private listedSessionNames(): ReadonlySet<string> | null {
     try {
       const listed = this.run(["list-sessions", "-F", "#{session_name}"], { ...TMUX_STOP_CALL_OPTIONS, encoding: "utf8" });
-      if (listed.trim() === "") return null;
-      return new Set(listed.split("\n").filter((name) => name !== ""));
+      if (listed.trim() !== "") {
+        return new Set(listed.split("\n").filter((name) => name !== ""));
+      }
+      // With `exit-empty off`, an empty running server exits 0 with empty
+      // stdout. Confirm with `has-session` (no target): an empty server exits
+      // 1 with "no current target", whereas a live session exits 0 so a broken
+      // empty list still falls back to kill().
+      try {
+        this.run(["has-session"], TMUX_STOP_CALL_OPTIONS);
+        return null;
+      } catch (err) {
+        const stderr = String((err as { stderr?: unknown }).stderr ?? "");
+        return tmuxReportsServerGone(stderr) || /^no current target$/m.test(stderr) ? new Set() : null;
+      }
     } catch (err) {
       const stderr = String((err as { stderr?: unknown }).stderr ?? "");
       return tmuxReportsServerGone(stderr) ? new Set() : null;
@@ -2354,6 +2419,9 @@ export async function killLiveTmuxSessions(): Promise<void> {
       failures.push(error);
     }
   }
+  for (const server of [...keepAliveServers]) {
+    await releaseKeepAliveServer(server);
+  }
   if (failures.length > 0) throw new AggregateError(failures, `${failures.length} tmux session(s) failed to stop`);
 }
 
@@ -2363,6 +2431,7 @@ export async function killLiveTmuxSessions(): Promise<void> {
 /// only the kill's waits: each of its tmux calls is synchronous and blocks the
 /// test process, so each has its own limit, `TMUX_STOP_CALL_LIMIT_MS`.
 const RUN_END_KILL_LIMIT_MS = 2_000;
+const TMUX_SERVER_EXIT_WAIT_MS = 1_000;
 
 /// The longest one tmux call that stops a session may take. These calls are
 /// synchronous, so a tmux that hangs would block the whole test process and

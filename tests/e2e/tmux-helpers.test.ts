@@ -177,6 +177,89 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
   }
 });
 
+// Killing or quitting the last session on a shared server must not tear down
+// the server out from under the next TmuxSession.create (server exited
+// unexpectedly).
+tmuxTest("starting a session on a shared server does not race with the last session ending", async () => {
+  const socketName = `fx-last-session-race-${process.pid}-${Date.now().toString(36)}`;
+  let first: TmuxSession | undefined;
+  let second: TmuxSession | undefined;
+  try {
+    // Path 1: kill-session on the last session concurrent with new-session.
+    for (let i = 0; i < 40; i++) {
+      first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+      const killer = Bun.spawn(tmuxArgv(["kill-session", "-t", first.name], socketName), {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+      await killer.exited;
+      expect(second.isAlive()).toBe(true);
+      await first.kill();
+      first = undefined;
+      await second.kill();
+      second = undefined;
+    }
+
+    // Path 2: last session exits on its own (as /quit does) as new-session runs.
+    for (let i = 0; i < 20; i++) {
+      const delaySec = ((i % 5) * 0.002).toFixed(3);
+      first = await TmuxSession.create({ cmd: `sh -c "sleep ${delaySec}"`, startupWaitMs: 0, socketName });
+      await Bun.sleep(i % 8);
+      second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+      expect(second.isAlive()).toBe(true);
+      await first.kill();
+      first = undefined;
+      await second.kill();
+      second = undefined;
+    }
+
+    // The server stayed alive across empty gaps; run-end cleanup stops it.
+    await killLiveTmuxSessions();
+    expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
+  } finally {
+    await stopSessionsAndServer(socketName, second, first);
+  }
+}, 30_000);
+
+// When every session on a kept-alive shared server has already ended on its
+// own, killLiveTmuxSessions confirms the server is empty once instead of
+// running kill-session per session, removes their files, and stops the server.
+tmuxTest("killLiveTmuxSessions skips kill-session for ended sessions on an empty kept-alive server and stops it", async () => {
+  const socketName = `fx-empty-keepalive-${process.pid}-${Date.now().toString(36)}`;
+  let first: TmuxSession | undefined;
+  let second: TmuxSession | undefined;
+  let secondRun: TmuxSession["run"] | undefined;
+  try {
+    first = await TmuxSession.create({ cmd: "sh -c 'exit 0'", startupWaitMs: 0, socketName });
+    second = await TmuxSession.create({ cmd: "sh -c 'exit 0'", startupWaitMs: 0, socketName });
+    expect(await first.waitForSessionEnd()).toBe(true);
+    expect(await second.waitForSessionEnd()).toBe(true);
+    // Server stays alive with 0 sessions until run-end cleanup.
+    expect(tmux(["list-sessions", "-F", "#{session_name}"], { encoding: "utf8", stdio: "pipe", server: socketName }).trim()).toBe("");
+    const files = [
+      first["launchScriptPath"],
+      first["exitStatusPath"],
+      second["launchScriptPath"],
+      second["exitStatusPath"],
+    ];
+    expect(files.every((path) => existsSync(path))).toBe(true);
+
+    const calls: string[] = [];
+    const run = (secondRun = second["run"].bind(second));
+    second["run"] = ((args: string[], options: object) => {
+      calls.push(args[0]);
+      return run(args, options);
+    }) as typeof run;
+    await killLiveTmuxSessions();
+    expect(calls).toEqual([]);
+    expect(files.filter((path) => existsSync(path))).toEqual([]);
+    expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
+  } finally {
+    if (second && secondRun) second["run"] = secondRun;
+    await stopSessionsAndServer(socketName, second, first);
+  }
+});
+
 // A kill that throws skips no later kill, the server still goes,
 // and the caller gets the first kill's own error.
 tmuxTest("stopSessionsAndServer tries every kill, stops the server, and throws the first kill's error", async () => {
@@ -997,7 +1080,10 @@ tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or
     // The server still runs, and tmux exits 0 for a target it cannot find.
     await one.kill();
     expect(() => one.remainOnExitFormat()).toThrow(`tmux found no pane ${one.name}:0.0`);
+    // A shared server stays alive after its last session ends until stopped.
     await two.kill();
+    expect(() => two.remainOnExitFormat()).toThrow(`tmux found no pane ${two.name}:0.0`);
+    tmux(["kill-server"], { stdio: "pipe", server: socketName });
     expect(() => two.remainOnExitFormat()).toThrow(/no server running|error connecting/);
   } finally {
     await stopSessionsAndServer(socketName, second, first);
