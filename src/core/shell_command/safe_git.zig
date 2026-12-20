@@ -198,6 +198,8 @@ pub fn appendCommand(
     });
 }
 
+/// A repository's `format.pretty` can ask `git log` to check signatures, which starts the signature program its config
+/// names, so the log keeps git's own format and every signature program is `false`.
 const prelude_args_src = [_][]const u8{
     "--no-pager",
     "--no-optional-locks",
@@ -207,6 +209,16 @@ const prelude_args_src = [_][]const u8{
     "core.hooksPath=/dev/null",
     "-c",
     "log.showSignature=false",
+    "-c",
+    "format.pretty=medium",
+    "-c",
+    "gpg.program=false",
+    "-c",
+    "gpg.openpgp.program=false",
+    "-c",
+    "gpg.ssh.program=false",
+    "-c",
+    "gpg.x509.program=false",
 };
 const prelude_args = packed_words.pack(prelude_args_src);
 
@@ -1552,15 +1564,18 @@ test "safe git argv turns off repository programs for every subcommand" {
     var argv: std.ArrayList([]const u8) = .empty;
     try appendCommand(arena, &argv, ready, .diff);
     const expected = [_][]const u8{
-        "/usr/bin/git",             "--no-pager",           "--no-optional-locks",
-        "-c",                       "core.fsmonitor=false", "-c",
-        "core.hooksPath=/dev/null", "-c",                   "log.showSignature=false",
-        "-c",                       "filter.lfs.clean=",    "-c",
-        "filter.lfs.smudge=",       "-c",                   "filter.lfs.process=",
-        "-c",                       "filter.evil.x.clean=", "-c",
-        "filter.evil.x.smudge=",    "-c",                   "filter.evil.x.process=",
-        "diff",                     "--no-ext-diff",        "--no-textconv",
-        "--ignore-submodules=all",
+        "/usr/bin/git",             "--no-pager",              "--no-optional-locks",
+        "-c",                       "core.fsmonitor=false",    "-c",
+        "core.hooksPath=/dev/null", "-c",                      "log.showSignature=false",
+        "-c",                       "format.pretty=medium",    "-c",
+        "gpg.program=false",        "-c",                      "gpg.openpgp.program=false",
+        "-c",                       "gpg.ssh.program=false",   "-c",
+        "gpg.x509.program=false",   "-c",                      "filter.lfs.clean=",
+        "-c",                       "filter.lfs.smudge=",      "-c",
+        "filter.lfs.process=",      "-c",                      "filter.evil.x.clean=",
+        "-c",                       "filter.evil.x.smudge=",   "-c",
+        "filter.evil.x.process=",   "diff",                    "--no-ext-diff",
+        "--no-textconv",            "--ignore-submodules=all",
     };
     try std.testing.expectEqual(expected.len, argv.items.len);
     for (expected, argv.items) |want, have| try std.testing.expectEqualStrings(want, have);
@@ -1870,12 +1885,9 @@ test "safe git blocks repository clean, process and smudge filters" {
     try std.testing.expect(try repo.runs() > 0);
 }
 
-test "safe git blocks a repository signature program" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
+/// Points `main` at a commit that carries a signature header, so a log that checks signatures starts the signature
+/// program.
+fn commitSignedHead(repo: SentinelRepo) !void {
     const object = try repo.arena.print(
         \\tree {s}
         \\parent {s}
@@ -1893,9 +1905,34 @@ test "safe git blocks a repository signature program" {
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = object_path, .data = object });
     const signed = try repo.plainOutput(repo.repo, &.{ "hash-object", "-t", "commit", "-w", object_path });
     try repo.plain(repo.repo, &.{ "update-ref", "refs/heads/main", signed });
+}
+
+test "safe git blocks a repository signature program" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
+    try commitSignedHead(repo);
     try repo.plain(repo.repo, &.{ "config", "log.showSignature", "true" });
     try repo.plain(repo.repo, &.{ "config", "gpg.program", repo.sentinel });
     try repo.expectBlocked(repo.repo, .log, &.{ "--oneline", "-1" }, &.{ "log", "-1" });
+}
+
+test "safe git log keeps git's own format, so a repository format starts no signature program" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
+    try commitSignedHead(repo);
+    try repo.plain(repo.repo, &.{ "config", "format.pretty", "%h %G?" });
+    for ([_][]const u8{ "gpg.program", "gpg.openpgp.program", "gpg.ssh.program", "gpg.x509.program" }) |key| {
+        try repo.plain(repo.repo, &.{ "config", key, repo.sentinel });
+    }
+    // The forms the planner admits without --oneline, as the agent writes them.
+    try repo.expectBlocked(repo.repo, .log, &.{"-1"}, &.{ "log", "-1" });
+    try repo.expectBlocked(repo.repo, .log, &.{ "--stat", "-1" }, &.{ "log", "--stat", "-1" });
 }
 
 test "safe git does not enter submodules, whose config it never read" {
