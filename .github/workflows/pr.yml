@@ -786,6 +786,1516 @@ jobs:
             ./toolbox-ab.test.ts
 
   # ---- area: tla ---- start
+  # Request recovery, resume, restart-wait, child-resume, headless-close,
+  # session-hold, and model-recovery TLA+ models, split into three parallel
+  # parts so each finishes in under three minutes.
+  tla-recovery-model:
+    name: TLA+ request recovery model (${{ matrix.part }}/3)
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-recovery')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check request recovery
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          mapfile -t configs < <(python3 - "$PART" <<'EOF'
+          import re, sys
+          part = int(sys.argv[1])
+          heavy = {1: "recovery-deep", 2: "resume-deep", 3: "restart-wait"}
+          lines = open("tests/tla/recovery/check.sh").read().splitlines()
+          configs = []
+          i = 0
+          while i < len(lines):
+              m = re.match(r"^tlc_verdicts\b.*<<-?\s*['\"]?(\w+)['\"]?", lines[i])
+              i += 1
+              if not m:
+                  continue
+              end = m.group(1)
+              while i < len(lines) and lines[i] != end:
+                  fields = lines[i].split()
+                  if fields and not fields[0].startswith("#"):
+                      configs.append(fields[1])
+                  i += 1
+              i += 1
+          rest = [c for c in configs if c not in heavy.values()]
+          chosen = [heavy[part]] + [c for idx, c in enumerate(rest) if idx % 3 == part - 1]
+          print("\n".join(chosen))
+          EOF
+          )
+          test "${#configs[@]}" -gt 0
+          TLA2TOOLS_JAR="$jar" tests/tla/recovery/check.sh "${configs[@]}"
+
+  tla-recovery-driver:
+    name: TLA+ request recovery driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-recovery')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Walk the recovery module along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/recovery/driver.ts --self-check
+
+  tla-agent-runtime-model:
+    name: TLA+ agent runtime model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-agent-runtime')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check agent runtime
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/agent_runtime/check.sh
+
+  tla-agent-runtime-driver:
+    name: TLA+ agent runtime drivers
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-agent-runtime')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Walk fx ask turns along the empty-reply model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/driver.ts --self-check
+
+      - name: Walk fx ask turns along the malformed tool call model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/malformed.ts --self-check
+
+      - name: Walk fx ask turns along the response language model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/response_language.ts --self-check
+
+      - name: Walk fx ask turns along the output limit model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/output_limit.ts --self-check
+
+  tla-gateway-open:
+    name: TLA+ connection open hand-off model and driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-gateway-open')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check the connection open hand-off
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/gateway_open/check.sh
+
+      - name: Walk the connection open hand-off along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/gateway_open/driver.ts --self-check
+
+  tla-session-title:
+    name: TLA+ session title model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-session-title')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check session titles and the model list under a shared sign-in
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/session_title/check.sh
+
+  tla-compaction-progress:
+    name: TLA+ compaction progress model and driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-compaction-progress')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check the compaction row's number
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/compaction_progress/check.sh
+
+      - name: Walk the compaction row's number along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/compaction_progress/driver.ts --self-check
+
+  tla-live-steering:
+    name: TLA+ live steering model and driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-live-steering')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check live steering and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/live_steering/check.sh
+
+      - name: Walk the live steering module along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/live_steering/driver.ts --self-check
+
+  tla-talker-model:
+    name: TLA+ Fast Talker model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-talker')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the Fast Talker attempts and their planted bugs
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/talker/check.sh
+
+  tla-talker-driver:
+    name: TLA+ Fast Talker driver (${{ matrix.driver }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-talker')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [driver, connection, google, custom]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Walk the Fast Talker along its model
+        env:
+          DRIVER: ${{ matrix.driver }}
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun "tests/tla/drivers/talker/${DRIVER}.ts"
+
+  tla-session-usage:
+    name: TLA+ session usage model and driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-session-usage')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check who billed each request of a session and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/session_usage/check.sh
+
+      - name: Walk the session usage record along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/session_usage/walk.ts --self-check
+
+  tla-gateway-charge:
+    name: TLA+ Gateway charge model and driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-gateway-charge')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check confirmed Gateway charges and their planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/gateway_charge/check.sh
+
+      - name: Walk the Gateway charge decoder along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/gateway_charge/walk.ts --self-check
+
+  tla-task-snapshot-model:
+    name: TLA+ task snapshot model (${{ matrix.part }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-task-snapshot')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [design, simulate]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the task snapshot and its planted bugs
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          mapfile -t configs < <(python3 - "$PART" <<'EOF'
+          import re, sys
+          part = sys.argv[1]
+          lines = open("tests/tla/task_snapshot/check.sh").read().splitlines()
+          configs = []
+          i = 0
+          while i < len(lines):
+              m = re.match(r"^tlc_verdicts\b.*<<-?\s*['\"]?(\w+)['\"]?", lines[i])
+              i += 1
+              if not m:
+                  continue
+              end = m.group(1)
+              while i < len(lines) and lines[i] != end:
+                  fields = lines[i].split()
+                  if fields and not fields[0].startswith("#"):
+                      configs.append(fields[1])
+                  i += 1
+              i += 1
+          chosen = [c for c in configs if (c.startswith("simulate-")) == (part == "simulate")]
+          print("\n".join(chosen))
+          EOF
+          )
+          test "${#configs[@]}" -gt 0
+          TLA2TOOLS_JAR="$jar" tests/tla/task_snapshot/check.sh "${configs[@]}"
+
+  tla-task-snapshot-driver:
+    name: TLA+ task snapshot driver
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-task-snapshot')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Walk the task snapshot board along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/task_snapshot/driver.ts --self-check
+
+  tla-agents:
+    name: TLA+ agents worker start model and driver
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-agents')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Model-check when a chat's worker thread starts and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/agents/check.sh
+
+      - name: Walk the TUI's chats and their worker threads along their model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/agents/
+
+  tla-hooks:
+    name: TLA+ hooks model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-hooks')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check one turn with user hooks and its planted bugs
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/hooks/check.sh
+
+  tla-acp-eof:
+    name: TLA+ ACP EOF model and drivers
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-acp-eof')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check ACP EOF outbound requests
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/acp_eof/check.sh design-a design-b design-a-libfx
+
+      - name: Walk fx acp along the ACP EOF model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/acp_eof/
+
+  tla-web-fetch-dns:
+    name: TLA+ web_fetch DNS model and driver
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-web-fetch-dns')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check web_fetch DNS cancellation
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/web_fetch_dns/check.sh design-b design-a
+
+      - name: Walk fx along the web_fetch DNS model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/web_fetch_dns/
+
+  tla-terminal-hangup:
+    name: TLA+ terminal hang-up model and driver
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-terminal-hangup')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check terminal hang-up
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/terminal_hangup/check.sh design-a design-b
+
+      - name: Walk fx along the terminal hang-up model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/terminal_hangup/
+
+  tla-tui-close:
+    name: TLA+ TUI close model and drivers
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-tui-close')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Model-check how the TUI ends on an outside signal
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/tui_close/check.sh design-a design-b mutant-a-early-uninstall mutant-a-minimal-handler design-c current-unbounded-join mutant-c-no-deadline hangup-design-c
+
+      - name: Walk the TUI's close paths along their model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/tui_close/
+
+  tla-cli-hangup:
+    name: TLA+ CLI hang-up model and drivers
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-cli-hangup')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Model-check CLI hang-up
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/cli_hangup/check.sh design-a design-b effects-design-a effects-current
+
+      - name: Walk fx along the CLI hang-up model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/cli_hangup/
+
+  tla-terminal:
+    name: TLA+ terminal lifecycle model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-terminal')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the terminal lifecycle
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/terminal/check.sh TerminalLifecycle
+
+  tla-assistant-stream:
+    name: TLA+ assistant stream paced reveal driver
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-assistant-stream')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Download TLC
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
+      - name: Walk the TUI's paced reveal along its trace model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/assistant_stream/paced-trace.test.ts
+
+  # MCP engine models split across three parallel runners (U12, U02, and the
+  # rest dynamically from catalog.json), each using all cores via --workers.
+  tla-mcp-engine-models:
+    name: TLA+ MCP engine models (${{ matrix.part }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [u12, u02, rest]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the MCP engine
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          workers="$(nproc)"
+          case "$PART" in
+            u12)
+              python3 tests/tla/mcp/run.py check --workers "$workers" --unit U12
+              ;;
+            u02)
+              python3 tests/tla/mcp/run.py check --workers "$workers" --unit U02
+              ;;
+            rest)
+              mapfile -t units < <(python3 - <<'EOF'
+          import json
+          catalog = json.load(open("tests/tla/mcp/catalog.json"))
+          units = sorted({entry["unit"] for entry in catalog} - {"U02", "U12"})
+          print("\n".join(units))
+          EOF
+              )
+              test "${#units[@]}" -gt 0
+              python3 tests/tla/mcp/run.py check --workers "$workers" --unit "${units[@]}"
+              ;;
+            *)
+              echo "unknown part: $PART" >&2
+              exit 1
+              ;;
+          esac
+
+  # MCP engine driver scenarios sharded across three parallel runners from
+  # `driver.ts --list` so every scenario runs without maintaining a static list.
+  tla-mcp-engine-driver:
+    name: TLA+ MCP engine driver (${{ matrix.part }}/3)
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+
+      - name: Drive src/mcp/ along the MCP engine models
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          mapfile -t cases < <(bun tests/tla/drivers/mcp/driver.ts --list | awk -v part="$PART" 'NR % 3 == part % 3 { print $2 }')
+          test "${#cases[@]}" -gt 0
+          args=()
+          for name in "${cases[@]}"; do
+            args+=(--case "$name")
+          done
+          bun tests/tla/drivers/mcp/driver.ts "${args[@]}"
+
+  tla-mcp-host-models:
+    name: TLA+ MCP host ${{ matrix.label }}
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: signin
+            label: SignIn model
+          - part: models
+            label: other models
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check the MCP host
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          file=./tests/tla/drivers/mcp_host/models.test.ts
+          args=()
+          case "$PART" in
+            signin)
+              export FX_MCP_HOST_MODELS=SignIn
+              args=(-t 'TLC: ')
+              ;;
+            models)
+              export FX_MCP_HOST_MODELS=-SignIn
+              ;;
+            *) echo "unknown part: $PART" >&2; exit 1 ;;
+          esac
+          printf 'MCP host %s part runs:\n  %s\n' "$PART" "$file"
+          bun test "$file" "${args[@]}"
+
+  tla-mcp-host-drivers:
+    name: TLA+ MCP host drivers (${{ matrix.part }}/2)
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+
+      - name: Drive fx along the MCP host models
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          dir=./tests/tla/drivers/mcp_host
+          mapfile -t files < <(find "$dir" -maxdepth 1 -type f \( -name '*.test.*' -o -name '*_test.*' -o -name '*.spec.*' -o -name '*_spec.*' \) ! -name models.test.ts | sort | awk -v part="$PART" 'NR % 2 == part % 2')
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no test files found in $dir for part $PART" >&2
+            exit 1
+          fi
+          printf 'MCP host drivers part %s/2 runs:\n' "$PART"
+          printf '  %s\n' "${files[@]}"
+          bun test "${files[@]}"
+
+  tla-transcript-window:
+    name: TLA+ transcript window model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-transcript-window')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check the transcript window and drive its core along the model
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/transcript_window/check.sh --ci
+
+  tla-login-per-team:
+    name: TLA+ login per team model (${{ matrix.part }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-login-per-team')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(github.event_name == 'push' && '["main-1","main-2","main-3"]' || '["pr-1","pr-2","pr-3","pr-4"]') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the logins kept per team
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/auth/check.sh --ci "$PART"
+
+  # Subagent, turn cancel, session-write, live sessions, accepted-input, and
+  # submit gate models split across six parallel runners so every part except
+  # the single deep config stop-message-deep finishes in about five minutes.
+  tla-subagent-models:
+    name: TLA+ subagent and session models (${{ matrix.part }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-subagent')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [stop-message-deep, deep-other, subagent-a, subagent-b, turn-cancel, session-and-gate]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check subagent, turn cancel, session, and submit gate
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          case "$PART" in
+            stop-message-deep)
+              tests/tla/subagent/check.sh stop-message-deep
+              ;;
+            deep-other)
+              tests/tla/subagent/check.sh steer-queue-deep quiet-relay-deep question-route-deep
+              ;;
+            subagent-a)
+              tests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop
+              ;;
+            subagent-b)
+              tests/tla/subagent/check.sh view-waits-design-a view-waits-chart question-route
+              ;;
+            turn-cancel)
+              tests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved
+              ;;
+            session-and-gate)
+              tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
+              tests/tla/submit_gate/check.sh design design-held-starts record-design
+              ;;
+            *)
+              echo "unknown part: $PART" >&2
+              exit 1
+              ;;
+          esac
+
+  tla-subagent-drivers:
+    name: TLA+ subagent and session drivers (${{ matrix.part }})
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-subagent')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [subagent, session-and-cancel]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+
+      - name: Drive fx along the subagent and session models
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          case "$PART" in
+            subagent)
+              bun tests/tla/drivers/subagent/driver.ts
+              bun test ./tests/tla/drivers/subagent/stop-message.test.ts
+              bun test ./tests/tla/drivers/subagent/main-mail.test.ts
+              bun test ./tests/tla/drivers/subagent/quiet-relay.test.ts
+              bun test ./tests/tla/drivers/subagent/view-waits.test.ts
+              bun test ./tests/tla/drivers/subagent/question-route.test.ts
+              ;;
+            session-and-cancel)
+              bun test ./tests/tla/drivers/session/write.test.ts
+              bun test ./tests/tla/drivers/session/live.test.ts
+              bun test ./tests/tla/drivers/session/accepted-input.test.ts
+              bun test ./tests/tla/drivers/turn_cancel/full_disk.test.ts
+              ;;
+            *)
+              echo "unknown part: $PART" >&2
+              exit 1
+              ;;
+          esac
+
+  tla-managed-execution:
+    name: TLA+ shell quiet notice model
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-managed-execution')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check shell quiet waits and drive quiet_notice and fx along the model
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          tests/tla/managed_execution/check.sh quiet-wait quiet-wait-deep
+          bun tests/tla/drivers/managed_execution/walk.ts
+          bun tests/tla/drivers/managed_execution/binary.ts
+
+  # ACP TLC models run in Wave 1 across three parallel runners without waiting
+  # for build; the fx acp drivers run once build finishes.
+  tla-acp-models:
+    name: TLA+ ACP models (${{ matrix.part }}/3)
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-acp')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check ACP
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          mapfile -t configs < <(python3 - "$PART" <<'EOF'
+          import re, sys
+          part = int(sys.argv[1])
+          heavy = {1: "MCAcpSessionState", 2: "MCAcpSubagents", 3: "MCAcpCommandOutput"}
+          lines = open("tests/tla/acp/check.sh").read().splitlines()
+          configs = []
+          i = 0
+          while i < len(lines):
+              m = re.match(r"^tlc_verdicts\b.*<<-?\s*['\"]?(\w+)['\"]?", lines[i])
+              i += 1
+              if not m:
+                  continue
+              end = m.group(1)
+              while i < len(lines) and lines[i] != end:
+                  fields = lines[i].split()
+                  if fields and not fields[0].startswith("#"):
+                      configs.append(fields[1])
+                  i += 1
+              i += 1
+          rest = [c for c in configs if c not in heavy.values()]
+          chosen = [heavy[part]] + [c for idx, c in enumerate(rest) if idx % 3 == part - 1]
+          print("\n".join(chosen))
+          EOF
+          )
+          test "${#configs[@]}" -gt 0
+          TLA2TOOLS_JAR="$jar" tests/tla/acp/check.sh "${configs[@]}"
+
+  tla-acp-drivers:
+    name: TLA+ ACP drivers
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-acp')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Drive fx acp along the ACP models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          status=0
+          for driver in tests/tla/drivers/acp/*/driver.ts; do
+            echo "driver ${driver#tests/tla/drivers/acp/}"
+            if ! bun "$driver"; then
+              echo "FAIL  ${driver#tests/tla/drivers/acp/}"
+              status=1
+            fi
+          done
+          exit "$status"
+
+  tla-mcp-call:
+    name: TLA+ fx mcp call model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp-call')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check fx mcp call and drive the real core along the model
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh
+
+  # Custom model connection models split across three parallel runners in Wave 1
+  # (auth-deep alone is about 13 min; auth-other and other are under 5 min).
+  tla-configured-provider-models:
+    name: TLA+ custom model connections models (${{ matrix.part }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-configured-provider')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [auth-deep, auth-other, other]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check custom model connections
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          mapfile -t configs < <(python3 - "$PART" <<'EOF'
+          import re, sys
+          part = sys.argv[1]
+          lines = open("tests/tla/configured_provider/check.sh").read().splitlines()
+          rows = []
+          i = 0
+          while i < len(lines):
+              m = re.match(r"^tlc_verdicts\b.*<<-?\s*['\"]?(\w+)['\"]?", lines[i])
+              i += 1
+              if not m:
+                  continue
+              end = m.group(1)
+              while i < len(lines) and lines[i] != end:
+                  fields = lines[i].split()
+                  if fields and not fields[0].startswith("#"):
+                      rows.append((fields[0], fields[1]))
+                  i += 1
+              i += 1
+          if part == "auth-deep":
+              chosen = ["configured-auth-design-b-deep"]
+          elif part == "auth-other":
+              chosen = [cfg for spec, cfg in rows if spec == "ConfiguredAuth" and cfg != "configured-auth-design-b-deep"]
+          elif part == "other":
+              chosen = [cfg for spec, cfg in rows if spec != "ConfiguredAuth"]
+          else:
+              sys.exit(f"unknown part: {part}")
+          print("\n".join(chosen))
+          EOF
+          )
+          test "${#configs[@]}" -gt 0
+          TLA2TOOLS_JAR="$jar" tests/tla/configured_provider/check.sh "${configs[@]}"
+
+  tla-configured-provider-labs:
+    name: TLA+ custom model connections labs
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-configured-provider')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Walk deadlines and command auth labs along their models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/configured_provider/driver.ts deadlines auth-walk --self-check
+
+  tla-configured-provider-driver:
+    name: TLA+ custom model connections driver
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-configured-provider')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Drive fx along the custom model connection models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/configured_provider/driver.ts request catalog resume auth --self-check
+
+  # ModStore, ModUse, and ModServe models split so mods-use-pin-deep runs in
+  # parallel with the remaining configs, and the three driver walks run side by
+  # side.
+  tla-mods-model:
+    name: TLA+ mod store model (${{ matrix.part }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mods')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [use-pin-deep, other]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the mod store
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          mapfile -t configs < <(python3 - "$PART" <<'EOF'
+          import re, sys
+          part = sys.argv[1]
+          lines = open("tests/tla/mods/check.sh").read().splitlines()
+          configs = []
+          i = 0
+          while i < len(lines):
+              m = re.match(r"^tlc_verdicts\b.*<<-?\s*['\"]?(\w+)['\"]?", lines[i])
+              i += 1
+              if not m:
+                  continue
+              end = m.group(1)
+              while i < len(lines) and lines[i] != end:
+                  fields = lines[i].split()
+                  if fields and not fields[0].startswith("#"):
+                      configs.append(fields[1])
+                  i += 1
+              i += 1
+          if part == "use-pin-deep":
+              chosen = ["mods-use-pin-deep"]
+          elif part == "other":
+              chosen = [c for c in configs if c != "mods-use-pin-deep"]
+          else:
+              sys.exit(f"unknown part: {part}")
+          print("\n".join(chosen))
+          EOF
+          )
+          test "${#configs[@]}" -gt 0
+          TLA2TOOLS_JAR="$jar" tests/tla/mods/check.sh "${configs[@]}"
+
+  tla-mods-driver:
+    name: TLA+ mod store driver (${{ matrix.walk }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mods')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        walk: [mods-walk, use-walk, serve-walk]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Walk the real store along the model
+        env:
+          WALK: ${{ matrix.walk }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/mods/driver.ts "$WALK" --self-check
   # ---- area: tla ---- end
 
   # ---- area: sdk ---- start
@@ -2242,6 +3752,46 @@ jobs:
       - e2e
       - evals-helpers
       # ---- area: tla ---- start
+      - tla-recovery-model
+      - tla-recovery-driver
+      - tla-agent-runtime-model
+      - tla-agent-runtime-driver
+      - tla-gateway-open
+      - tla-session-title
+      - tla-compaction-progress
+      - tla-live-steering
+      - tla-talker-model
+      - tla-talker-driver
+      - tla-session-usage
+      - tla-gateway-charge
+      - tla-task-snapshot-model
+      - tla-task-snapshot-driver
+      - tla-agents
+      - tla-hooks
+      - tla-acp-eof
+      - tla-web-fetch-dns
+      - tla-terminal-hangup
+      - tla-tui-close
+      - tla-cli-hangup
+      - tla-terminal
+      - tla-assistant-stream
+      - tla-mcp-engine-models
+      - tla-mcp-engine-driver
+      - tla-mcp-host-models
+      - tla-mcp-host-drivers
+      - tla-transcript-window
+      - tla-login-per-team
+      - tla-subagent-models
+      - tla-subagent-drivers
+      - tla-managed-execution
+      - tla-acp-models
+      - tla-acp-drivers
+      - tla-mcp-call
+      - tla-configured-provider-models
+      - tla-configured-provider-labs
+      - tla-configured-provider-driver
+      - tla-mods-model
+      - tla-mods-driver
       # ---- area: tla ---- end
       # ---- area: sdk ---- start
       - sdk-wasm
