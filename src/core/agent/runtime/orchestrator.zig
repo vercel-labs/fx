@@ -14222,7 +14222,12 @@ fn processQueuedPromptLoop(
                 if (has_new_compactable_context) switch (next_compaction) {
                     .send => {},
                     .hold => compactor.traceLog(false, "automatic compaction held: the last one made no progress estimated_tokens={d} hold_until_tokens={any} no_progress={d}", .{ measured_request_cost.estimated_input_tokens, compaction_headway.hold_until_tokens, compaction_headway.no_progress }),
-                    .compact => if (compaction_headway.hold_until_tokens) |until| compactor.traceLog(false, "automatic compaction hold released estimated_tokens={d} hold_until_tokens={d} forced={}", .{ measured_request_cost.estimated_input_tokens, until, overflow_pending or agent.requested_compaction != null or refold_kept != null }),
+                    .compact => if (compaction_headway.hold_until_tokens) |until| {
+                        if (overflow_pending or agent.requested_compaction != null or refold_kept != null)
+                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} manual={} refold={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, agent.requested_compaction != null, refold_kept != null, measured_request_cost.estimated_input_tokens, until })
+                        else
+                            compactor.traceLog(false, "automatic compaction hold released estimated_tokens={d} hold_until_tokens={d}", .{ measured_request_cost.estimated_input_tokens, until });
+                    },
                     .stop => {
                         compactor.traceLog(true, "turn stopped: automatic compactions made no progress no_progress={d} estimated_tokens={d} usable_tokens={any}", .{ compaction_headway.no_progress, measured_request_cost.estimated_input_tokens, usable_tokens });
                         deps.pushTurnFailureWarning(no_progress_stop_notice) catch |err| {

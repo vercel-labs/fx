@@ -940,12 +940,14 @@ test("a request refused as too long while automatic compaction is held still com
     try { await child.exited; } finally { clearTimeout(timer); }
     const traced = readFileSync(trace, "utf8");
     console.error(`[hold-overflow] sequence=${events.map((event) => event === "agent" ? "A" : event === "notes" ? "N" : "R").join("")}`);
+    for (const line of traced.split("\n").filter((text) => /automatic compaction|turn stopped|decision=compact/.test(text))) console.error(`[hold-overflow] ${line.replace(/^.*?context_compaction\S*\s*/, "").slice(0, 160)}`);
     expect(refused).toBe(true);
     // The refused request is followed by a compaction, not by a stop or a
     // plain resend.
     expect(events[events.indexOf("refused") + 1]).toBe("notes");
     const held = traced.indexOf("automatic compaction held");
     const recovery = traced.indexOf("decision=compact overflow=true", held);
+    expect(traced).toContain("compaction runs while automatic compaction is held overflow=true");
     expect(held).toBeGreaterThan(-1);
     expect(recovery).toBeGreaterThan(held);
     passed = true;
