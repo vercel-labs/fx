@@ -852,6 +852,13 @@ pub const Catalog = struct {
     /// no lookup waits on a server that is down. A missing tool carries the words a toolbox open of it gives: why
     /// its server is unavailable, or none when `access` may not hear it. Everything is owned by `alloc`.
     pub fn permissionOf(c: *Catalog, alloc: Allocator, name: []const u8, rules: types.PermissionRuleSet, access: Access, cancel: Cancel) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
+        // A subagent's view from before the servers changed allows nothing, so no list is read for it; it hears the
+        // cause its open and its call hear (`tool_mcp_runtime.staleViewRefusalTexts`), so it can start again.
+        if (c.accessChanged(access)) {
+            const texts = try tool_mcp_runtime.staleViewRefusalTexts(alloc, name);
+            if (texts.display) |display| alloc.free(display);
+            return .{ .missing = texts.model };
+        }
         // A list that failed to come only leaves the tool missing; a cancel ends the lookup, so the turn stops now.
         c.ensureResolvable(name, access, cancel) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1908,6 +1915,22 @@ test "a tool lookup starts no server outside the caller's MCP view" {
         }
         try v.expectOtherNeverStarted();
     }
+}
+
+test "a permission lookup for a subagent whose servers changed starts no server and names the cause" {
+    var v: ViewFixture = undefined;
+    try v.init(false);
+    defer v.deinit();
+    const a = v.arena.allocator();
+    var view_servers: [1]access_policy.ServerIdentity = undefined;
+    var view = v.onlyFakeView(&view_servers);
+    // The session's servers changed after the subagent began.
+    view.runtime_generation +%= 1;
+    const stale: Access = .{ .scoped = .{ .captured = &view } };
+    const looked = try v.c.permissionOf(a, "mcp_fake_echo", .{}, stale, null);
+    try testing.expect(looked == .missing);
+    try testing.expectEqualStrings("mcp_fake_echo is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason, looked.missing orelse return error.TestExpectedCause);
+    try expectNeverStarted(&v.r, a, "fake", "other");
 }
 
 test "always-loaded tools start no server outside the caller's MCP view" {
