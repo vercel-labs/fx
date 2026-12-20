@@ -34,7 +34,7 @@ var next_index: u32 = 0;
 
 fn openTable() void {
     opened = true;
-    if (builtin.os.tag != .linux) return;
+    if (builtin.target.os.tag != .linux) return;
     const dir: [:0]const u8 = coverage_options.dir ++ "";
     var path: [4096]u8 = undefined;
     const written = snprintf(&path, path.len, "%s/%d.cov", dir.ptr, getpid());

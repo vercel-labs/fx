@@ -48,6 +48,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from scripts import child_process, zig_facts
+from scripts.clean_git import clean_git_environment, command_name, git_command
 from scripts.zig_imports import display, import_path
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -162,9 +163,10 @@ def select(
 
 
 def git(*args: str) -> str:
-    result = child_process.run(["git", *args], cwd=REPO_ROOT, timeout_s=GIT_SECONDS)
+    argv = git_command(REPO_ROOT, *args)
+    result = child_process.run(argv, timeout_s=GIT_SECONDS, env=clean_git_environment())
     if result.returncode != 0:
-        raise SelectError(f"git {' '.join(args)}: {result.stderr.decode('utf-8', 'replace').strip()}")
+        raise SelectError(f"{command_name(argv)}: {result.stderr.decode('utf-8', 'replace').strip()}")
     return result.stdout.decode("utf-8", "surrogateescape")
 
 

@@ -151,8 +151,8 @@ class ImportTests(unittest.TestCase):
         )
 
     def test_a_map_names_only_known_checks(self) -> None:
-        root = self.tree({"map.json": '{"version": 1, "checks": {"e2e:a.test.ts": ["src/main.zig"], "e2e:gone.test.ts": []}}'})
-        self.assertEqual(select_checks.read_map(root / "map.json", ["e2e:a.test.ts"]), {"e2e:a.test.ts": {"src/main.zig"}})
+        root = self.tree({"map.json": '{"version": 1, "checks": {"e2e:a.test.ts": ["src/a.zig"], "e2e:gone.test.ts": []}}'})
+        self.assertEqual(select_checks.read_map(root / "map.json", ["e2e:a.test.ts"]), {"e2e:a.test.ts": {"src/a.zig"}})
         self.assertIsNone(select_checks.read_map(root / "missing.json", ["e2e:a.test.ts"]))
 
     def test_a_map_of_another_version_is_refused(self) -> None:
