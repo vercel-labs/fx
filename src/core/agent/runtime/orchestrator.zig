@@ -818,7 +818,7 @@ fn continue_steering_after_stop(
 
 /// Continues the turn after a reply with steering that cancelled its Stop
 /// hooks, when another step is allowed. Otherwise the steering stays queued
-/// for the next turn (RULES.md R3.8), and this returns false.
+/// for the next turn (RULES.md D9), and this returns false.
 fn steerAfterCancelledStop(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -876,7 +876,7 @@ fn continueAfterFxStopAllowed(
 /// Settles a cancel that steering asked for as a finished reply's tools phase ended, before the reply's Stop hooks
 /// run. A steer that can join joins now, as one typed during those hooks stops them. A prompt that cannot join, such
 /// as an image, leaves the hooks to judge the reply, and the turn then ends completed so the prompt runs next. With
-/// no step left nothing joins: the cancel is spent, and the prompt waits for the next turn (RULES.md R3.8). True
+/// no step left nothing joins: the cancel is spent, and the prompt waits for the next turn (RULES.md D9). True
 /// when steering joined the turn, which goes on to its next step.
 fn settleSteeringAfterReply(
     deps: *const AgentRuntimeDeps,
@@ -1020,7 +1020,7 @@ const StepCancel = struct {
 
     /// Ends the step as `end` does. With `steering_allowed` false, as when
     /// steering would start a step past the turn's limit, the steering stays
-    /// queued for the next turn (RULES.md R3.8) and the turn is saved as
+    /// queued for the next turn (RULES.md D9) and the turn is saved as
     /// interrupted.
     fn endWithSteering(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin, steering_allowed: bool) !CancelledStepEnd {
         return self.endOrGiveBack(partial_assistant, origin, steering_allowed, false);
@@ -1038,7 +1038,7 @@ const StepCancel = struct {
         // place or the turn's end, as a resume shows them.
         self.finalization.showWaitingRows();
         // A turn whose prompt went back ends here: steering sent after that
-        // waits for the next turn (RULES.md R3.8), so the turn never goes on
+        // waits for the next turn (RULES.md D9), so the turn never goes on
         // without the prompt it gave back.
         const given_back = self.prompt_return.finalization.given_back;
         if (steering_allowed and !given_back and try self.joinSteering(partial_assistant)) return .steered;
@@ -1119,7 +1119,7 @@ const StepCancel = struct {
     /// The text the failed attempt wrote, `partial_assistant.*`, joins the
     /// turn before the message, and then the stream holds it no longer and
     /// `partial_assistant.*` is empty. The turn is saved with the message at
-    /// once, so a crash during the wait keeps it (`RULES.md` R3.4). As for
+    /// once, so a crash during the wait keeps it (`RULES.md` H1). As for
     /// every steer, the resend the step planned is dropped (`joinSteering`).
     ///
     /// A request that waits for the person, such as for a sign-in or past a
@@ -1480,7 +1480,7 @@ fn askStoppedQuestionsAgain(
         if (try stoppedBuiltinQuestion(arena, deps.tool_registry, call, step.tool_results) != null) break;
     } else return .none;
     // A turn cancelled before it got here asks nothing and writes nothing:
-    // its first cancel check ends it (RULES.md R2.4). A resumed turn's image
+    // its first cancel check ends it (RULES.md D6). A resumed turn's image
     // snapshot reads come just before it, host waits that a one-thread host
     // does not pulse.
     if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) return .cancelled;
@@ -6130,7 +6130,7 @@ const ParallelSubagentCompletionPublisher = struct {
 
 /// Ends each call of a cancelled group that has no end yet, and then each of
 /// the step's `later_calls` after the group as cancelled, as a single call
-/// that sees the cancel ends every call after it (RULES.md R2.4).
+/// that sees the cancel ends every call after it (RULES.md D6).
 fn finishPendingParallelCancelled(
     deps: *const AgentRuntimeDeps,
     provisional_statuses: *runtime_tool_presentation.ProvisionalToolStatuses,
@@ -6816,7 +6816,7 @@ fn appendTurnPiece(
 
 /// Every line the turn wrote reaches the disk before the next thing fx
 /// cannot take back: its request leaving fx (`send`), so a hard stop after
-/// the model has the prompt never loses it (`RULES.md` R3.4), or its step's
+/// the model has the prompt never loses it (`RULES.md` H1), or its step's
 /// tools running (`tools`), so a machine crash after a tool's effect still
 /// finds the call saved as running and the model reads that it may have
 /// partly run (D28, D124). Called after the last write before each.
@@ -8086,7 +8086,7 @@ pub fn keptReasoningToRefold(arena: Allocator, provider: agent_stream_provider.P
 /// continue. Without it the request sends kept reasoning the model refuses
 /// after fx's old summary, and no reasoning is dropped to get around that.
 /// `model` comes from the saved session, so it is shown terminal-safe
-/// (R4.6). The reason is the turn's failure text, which ACP sends as an agent
+/// (RULES S8). The reason is the turn's failure text, which ACP sends as an agent
 /// message (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
 fn reportBlockedRefold(deps: *const AgentRuntimeDeps, arena: Allocator, model: []const u8, stopped_by_changed_hook: bool) !void {
     debug_trace.logf("context_compaction", "turn stopped before its first request: a PreCompact hook blocked the summary that kept turns need model={f}", .{text_utils.terminalSafe(model)});
@@ -8318,7 +8318,7 @@ test "an AI Gateway 402 for a balance that is not positive waits as out of credi
 }
 
 /// The provider's HTTP error detail, clipped, as fx shows it. The clip
-/// keeps no start of a key that it cuts, which no mask could find (R4.8).
+/// keeps no start of a key that it cuts, which no mask could find (RULES S3).
 fn httpFailureDetail(
     arena: Allocator,
     failure: agent_stream_provider.Failure,
@@ -9132,7 +9132,7 @@ fn providerFailureReplaySafe(
 
 /// The provider's words for a route failure's trace line. Only the request's
 /// own key is masked before here, and the trace masks nothing, so any key the
-/// provider quotes, whole or cut short, is masked before the cut (R4.8). The
+/// provider quotes, whole or cut short, is masked before the cut (RULES S3). The
 /// result is in `arena`.
 fn routeFailureDetail(arena: Allocator, completion: types.ModelCompletion) []const u8 {
     const detail = completion.provider_failure_detail orelse return "";
@@ -9806,7 +9806,7 @@ const PromptReturn = struct {
 /// Whether `job`'s prompt can go back to the composer whole. Only the
 /// person's own prompt to the main conversation goes back: the composer
 /// sends what it holds as their words, so a subagent's report or a parent's
-/// task would speak as them (R4.4). The composer cannot take images back,
+/// task would speak as them (RULES S2). The composer cannot take images back,
 /// and a turn a relaunch resumed continues one an earlier run started, so
 /// both keep their prompt.
 fn givesPromptBack(job: QueuedPrompt, origin: runtime_config.TurnOrigin) bool {
@@ -9983,7 +9983,7 @@ fn prepareExternalFailureDiagnostic(
 
 /// A provider's failure text as fx shows it: `fallback: raw`, unless `raw`
 /// starts with its own code, with keys masked, then cut to `max_bytes`
-/// (`text_utils.cutOutsideLinks`) and made terminal-safe (R4.6). The caller
+/// (`text_utils.cutOutsideLinks`) and made terminal-safe (RULES S8). The caller
 /// owns the result.
 fn providerFailureText(alloc: Allocator, raw: []const u8, fallback: []const u8, max_bytes: usize) ![]u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
@@ -9994,7 +9994,7 @@ fn providerFailureText(alloc: Allocator, raw: []const u8, fallback: []const u8, 
     defer if (owned_source) |source| alloc.free(source);
     const source = owned_source orelse if (trimmed.len > 0) trimmed else fallback;
     // A provider can quote a key it cut short, which `maskSecrets` finds
-    // only whole; the cut below could also drop its `...` (R4.8).
+    // only whole; the cut below could also drop its `...` (RULES S3).
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10426,7 +10426,7 @@ test "HistoryProjectionTrace skips formatting allocation when history scope is o
 
 /// A model that takes effort updates but still lists no efforts after the
 /// lookup, because the catalog failed or does not list it, gets no anchor and
-/// no update, so its requests leave out what the session saved (R3.8).
+/// no update, so its requests leave out what the session saved (RULES D9).
 fn traceUnsentEffortState(arena: Allocator, model: []const u8, history: []const types.HistoryTurn) Allocator.Error!void {
     if (!debug_trace.isScopeEnabled("agent")) return;
     const state = (try effort_anchor_state.savedState(arena, history)) orelse return;
@@ -12849,7 +12849,7 @@ const LoopResultScope = struct {
 /// it from who wrote the message that opens it and the history it starts on
 /// (`auto_classifier_context.forTurn`), so the text of a turn an agent's
 /// message opened, such as a subagent's report, never stands as the user's
-/// request (R4.4). A subagent's turn opens with its parent's message, never
+/// request (RULES S2). A subagent's turn opens with its parent's message, never
 /// the user's, so it trusts only the root user's words its parent passed
 /// down: the parent's context, or the user's verified requests. Returns
 /// `config` memory or memory in `arena`.
@@ -14585,7 +14585,7 @@ fn processQueuedPromptLoop(
                 // No checkpoint goes before this send, so a prompt the turn's
                 // start failed to write goes now, and fails the turn if it
                 // fails again: no request leaves before its prompt is in the
-                // log (`RULES.md` R3.4).
+                // log (`RULES.md` H1).
                 if (finalization.prompt_unsaved) try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
                 // Its record goes on the turn that write opened.
                 request_recovery.flushRecord();
@@ -17955,7 +17955,7 @@ fn processQueuedPromptLoop(
                 );
                 // A group that ran to its end as the step's last calls ends the
                 // step as a last single call does: the step's end reads the
-                // cancel, so steering can join there (RULES.md R3.8).
+                // cancel, so steering can join there (RULES.md D9).
                 const group_ends_step = cancelled_call == null and later_calls.len == 0;
                 if (!group_ends_step and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                     runtime_telemetry.traceCancelObserved(step_ctx, true);
@@ -18785,7 +18785,7 @@ fn processQueuedPromptLoop(
                 };
             // A cancel at any wait of the call's check, its permission or a
             // subagent's live check again after it, ends the call and each
-            // call after it as cancelled (RULES.md R2.4).
+            // call after it as cancelled (RULES.md D6).
             const checked_permission: ?command_admission.PermissionOutcome = checked: {
                 var permission_result = maybe_permission orelse break :checked null;
                 if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
@@ -19745,11 +19745,11 @@ fn processQueuedPromptLoop(
         );
         // The step's last call can also return normally while a cancel waits
         // in a one-thread host's pulse, and the step's end must not take the
-        // turn on to a hook, a retry, or a failure past it (RULES.md R2.4).
+        // turn on to a hook, a retry, or a failure past it (RULES.md D6).
         // Steering that set the flag joins after the step's notes and reply,
         // as at the next step's start, when the turn can go on: another step
         // is allowed and no hook stopped the turn. Otherwise it stays queued
-        // for the next turn (RULES.md R3.8).
+        // for the next turn (RULES.md D9).
         if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
             runtime_telemetry.traceCancelObserved(step_ctx, true);
             try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);

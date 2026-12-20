@@ -31,7 +31,7 @@ const test_wait_seconds = 5;
 /// the socket it published in a `TransferInterrupt`. A socket receive timeout
 /// used to do this, but a blocking read that times out comes back as `EAGAIN`,
 /// which std reports as a programmer bug: a Debug build panics on it
-/// (RULES.md R3.1).
+/// (RULES.md S6).
 const IdleWatch = struct {
     slot: ?*TransferInterrupt = null,
     /// When the transfer last read something, or started, on the monotonic
@@ -515,7 +515,7 @@ const GetError = error{ Failed, Cancelled, SslCertFileUnusable };
 
 /// How a request that never opened ends an upgrade transfer. A cancel the
 /// person made stays a cancel, so it stops the transfer at once instead of
-/// reading as a failed fetch (RULES.md R2.4).
+/// reading as a failed fetch (RULES.md D6).
 fn openFailure(err: anyerror) GetError {
     return if (err == error.Canceled) error.Cancelled else error.Failed;
 }

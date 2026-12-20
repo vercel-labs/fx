@@ -731,7 +731,7 @@ async function sendAndSettle(current: Shell, prompt: string, sent: () => number)
 // The person's own choice in a session wins over a launch flag, also one
 // still waiting for its catalog: after `/provider remote`, no late catalog
 // moves the session back to the launch's provider, so no later run sends
-// the conversation there (R4.7).
+// the conversation there (RULES H7).
 test.skipIf(!tmuxAvailable())("a /provider switch before the catalog answers keeps the session on the provider the person chose", async () => {
   const remote = configuredProvider();
   try {

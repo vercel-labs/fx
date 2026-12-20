@@ -24,7 +24,7 @@ pub const HttpPool = struct {
     /// head, with its `Authorization` key, until `endRequest` wipes it from a
     /// connection kept idle; one closed sooner still holds it, so every block
     /// is wiped before it goes back to the allocator `init` was
-    /// given (RULES.md R4.8, `tests/tla/secret/SecretWipe.tla`
+    /// given (RULES.md S3, `tests/tla/secret/SecretWipe.tla`
     /// NoSecretReleased). It only reads its child after `init`, so the
     /// threads that share the pool share it safely.
     wiping: secret.Wiping,
@@ -320,7 +320,7 @@ pub fn endRequest(request: *std.http.Client.Request) void {
 
 /// A connection kept for the next request holds the last request's head,
 /// with its `Authorization` key, and the last answer, so those bytes are
-/// wiped while it waits (RULES.md R4.8). std reads the rest of the answer and
+/// wiped while it waits (RULES.md S3). std reads the rest of the answer and
 /// puts the connection back in the pool inside `deinit`, and another request
 /// can take it from there at once, so the wipe runs after `deinit`, under the
 /// pool's lock, and only on a connection still waiting there. The node is

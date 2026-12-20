@@ -586,7 +586,7 @@ const AcpContext = struct {
     /// Tool-call IDs already announced with a pending update, and where each
     /// card stands. Keys are owned copies of provider call ids so the ID
     /// stays stable from permission review through execution, and are freed
-    /// only in `deinitPublishedToolCalls` at turn end (`RULES.md` R3.9).
+    /// only in `deinitPublishedToolCalls` at turn end (`RULES.md` D7).
     published_tool_calls: collections.StringArrayMap(PublishedToolCall) = .empty,
     published_tool_calls_mutex: std.Io.Mutex = .init,
     /// Calls whose command output ended partway through a character. A
@@ -908,7 +908,7 @@ const AcpContext = struct {
     /// The identity of MCP tool `name`: from the catalog, else from the
     /// session's record of the tools it called, which outlives a tool that
     /// went away, as session/load reads it. Every card and every result of
-    /// a call names its tool by this one rule (R1.4). Lives in `arena`.
+    /// a call names its tool by this one rule (RULES A1). Lives in `arena`.
     fn knownMcpToolIdentity(self: *AcpContext, arena: Allocator, name: []const u8) Allocator.Error!?catalog_state.ToolIdentity {
         if (try self.mcpToolIdentity(arena, name)) |identity| return identity;
         const session = if (self.state.active_session) |*active| active else return null;
@@ -2324,7 +2324,7 @@ const Preclassified = union(enum) {
 /// fast-paths out without JSON parsing when neither command's name nor a
 /// `\u` escape, which could spell one, appears in `params_raw`, so the
 /// reader thread never touches the filesystem or decodes attachments
-/// (`RULES.md` R2.1, R2.4). A session whose store keeps no title takes
+/// (`RULES.md` H3, RULES D6). A session whose store keeps no title takes
 /// `/rename` as prompt text, and a libfx kernel `/compact`.
 pub fn promptCommand(
     state: *const server.ServerState,
@@ -3730,7 +3730,7 @@ fn initialDynamicTools(
         // The prompt's cancel came before the servers' tools loaded. The
         // turn goes on with the host's tools and ends at its first cancel
         // check, so the prompt ends cancelled, as a cancel anywhere else
-        // ends it, and its open turn closes the same way (R2.4).
+        // ends it, and its open turn closes the same way (RULES D6).
         if (err == error.Cancelled and session.cancel_flag.load(.seq_cst)) return host_tools;
         return err;
     } else return host_tools;
@@ -6514,7 +6514,7 @@ fn pushCommandOutputComplete(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifec
 fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // The CLI, the TUI, and subagents format the error the same way, which
-    // masks every key the provider quotes (R1.4, R4.8).
+    // masks every key the provider quotes (RULES A1, RULES S3).
     const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
     // An older fx changed the shared fx login, and fx could not check the
     // account: the turn ends asking the person to confirm it, not on the
@@ -8957,7 +8957,7 @@ test "a failed ACP send of turn text, a diff, or a system notice is traced on th
     const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
     defer alloc.free(trace);
     // Each line without its timestamp. The trace says the kind and size of
-    // what was dropped, never the text (RULES.md R3.8).
+    // what was dropped, never the text (RULES.md D9).
     var lines: std.ArrayList(u8) = .empty;
     defer lines.deinit(alloc);
     var it = std.mem.splitScalar(u8, trace, '\n');
@@ -11520,7 +11520,7 @@ const SignInRace = struct {
 
     /// Takes exactly `rounds` captures whatever order the threads run in: it
     /// waits for the first credential beside a running publisher, and it never
-    /// stops because the publisher finished (RULES.md R7.3: a signal, no sleep).
+    /// stops because the publisher finished (RULES.md V6: a signal, no sleep).
     fn runCapturer(self: *SignInRace) void {
         const alloc = std.testing.allocator;
         while (self.published.load(.acquire) == 0 and

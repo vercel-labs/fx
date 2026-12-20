@@ -29,7 +29,7 @@ fn permissionRank(mode: types.PermissionMode) u2 {
 }
 
 /// The mode a child that asks for `requested` runs in: never above `parent`, the mode of the session it works
-/// for, whoever wrote the profile that asks (`RULES.md` R4.3).
+/// for, whoever wrote the profile that asks (`RULES.md` S7).
 fn capChildMode(parent: types.PermissionMode, requested: types.PermissionMode) types.PermissionMode {
     return if (permissionRank(requested) > permissionRank(parent)) parent else requested;
 }
@@ -495,7 +495,7 @@ pub const Resolver = struct {
         // Without its parent's mode it keeps the one its work was sent
         // under, or ask with no work.
         const sent: types.PermissionMode = user_mode orelse if (child.active) |work| work.permission_mode else .ask;
-        // A read for the screen and the tool checks: it traces nothing (`RULES.md` R1.8), so a frame that asks for
+        // A read for the screen and the tool checks: it traces nothing (`RULES.md` A4), so a frame that asks for
         // the mode writes no line; the resolve that works the mode out does (`resolveWith`).
         return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent).mode;
     }

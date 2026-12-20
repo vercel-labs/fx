@@ -51,12 +51,12 @@ B1 to B11 have tests that failed first in their own round; the build keeps them 
 | B2 | `app_worker_runtime.zig`: "a cancel whose mark is not synced says Cancelled once the loop saved its turn's end (D108)"; `Resume.tla` `shows_cancelled_when_done` |
 | B3 | `tests/tla/drivers/tui_close/cancel_mark.test.ts`: "a /new after Esc never says Cancelled on the new session's screen, and the closed session keeps the cancel" |
 | B4 | `app_worker_runtime.zig`: "a cancel whose turn's end failed to save never says Cancelled without its synced mark (D108)" |
-| B5 | `worker_runtime.zig`: "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (R2.4, D108)" |
-| B6 | `tool_host.zig`: "the parent's stop of a running turn the user typed, while another prompt waits behind it, stops the running turn and not the waiting one (R2.4, D108)" |
-| B7 | `managed_owner.zig`: "a stop of a hosted work whose start failed before its prompt was queued leaves the child's next turn alone (R2.4)" |
+| B5 | `worker_runtime.zig`: "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (RULES D6; D108)" |
+| B6 | `tool_host.zig`: "the parent's stop of a running turn the user typed, while another prompt waits behind it, stops the running turn and not the waiting one (RULES D6; D108)" |
+| B7 | `managed_owner.zig`: "a stop of a hosted work whose start failed before its prompt was queued leaves the child's next turn alone (RULES D6)" |
 | B8 | `app_worker_runtime.zig`: "a later turn's synced mark never says Cancelled for an earlier cancel whose end failed to save (D108)" |
-| B9 | `app_agents_runtime.zig`: "a stopped run's wait leaves alone the question of a turn the run does not own (R2.4)" |
-| B10 | `worker_runtime.zig`: "a stop of a running turn cancels it and keeps its cancel in the same locked step, and reaches no later turn (R2.4, D108)" |
+| B9 | `app_agents_runtime.zig`: "a stopped run's wait leaves alone the question of a turn the run does not own (RULES D6)" |
+| B10 | `worker_runtime.zig`: "a stop of a running turn cancels it and keeps its cancel in the same locked step, and reaches no later turn (RULES D6; D108)" |
 | B11 | `session_adapter.zig`, renamed: "a turn that writes after a failed commit left a log turn open closes it as superseded, and its synced mark names only itself (D108)" |
 | B12 | `session_adapter.zig`, new: "a turn that writes after a marked log turn closes it as cancelled and never continues it, and resumes after a crash (D108)" |
 | B13 | `session_adapter.zig`, new: "a mark asked for a turn before its first write goes into that write, and the open log turn of the turn before stays unmarked (D108)" |

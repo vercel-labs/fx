@@ -123,7 +123,7 @@ pub const OwedBytes = struct {
     }
 
     /// Drops everything owed, and says so in the trace, for a caller that
-    /// gives up on the rest, such as fx ask's end after a Ctrl+C (R2.5).
+    /// gives up on the rest, such as fx ask's end after a Ctrl+C (RULES P2).
     /// Returns whether it dropped any byte: the terminal may then be inside
     /// a sequence that the dropped bytes would have ended.
     pub fn dropAll(self: *OwedBytes, reason: []const u8) bool {

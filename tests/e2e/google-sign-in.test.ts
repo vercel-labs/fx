@@ -2535,7 +2535,7 @@ const KEY_FIELD_PASTE_NOTE = "paste not added while a sign-in field is open; pas
 
 // The full transcript hides a key field whose line holds the composer, so
 // fx drops what is typed or pasted there and says so on the transcript's
-// footer (R3.8), never with the key's text (R4.8).
+// footer (RULES D9), never with the key's text (RULES S3).
 tmuxTest(
   "TUI: keys and pastes a subagent's Gemini key field drops under the full transcript show their note on its footer",
   async () => {

@@ -192,7 +192,7 @@ pub fn lastFailure(alloc: std.mem.Allocator, identity: [32]u8) std.mem.Allocator
 }
 
 /// Signals every running helper to stop and awaits every stored task so no
-/// helper process outlives fx (`RULES.md` R3.9). It returns only after every
+/// helper process outlives fx (`RULES.md` D7). It returns only after every
 /// start that was awaiting an earlier task has left that await, and no start
 /// after this one spawns a helper.
 pub fn shutdown() void {

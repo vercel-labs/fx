@@ -638,7 +638,7 @@ test "a subagent row keeps control characters out of what it shows" {
 }
 
 /// Fails unless `status` is text that a terminal shows as it is: whole
-/// characters, none of them a control character (R4.6).
+/// characters, none of them a control character (RULES S8).
 fn expectShowable(status: []const u8) !void {
     const view = try std.unicode.Utf8View.init(status);
     var characters = view.iterator();

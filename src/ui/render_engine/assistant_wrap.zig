@@ -114,7 +114,7 @@ const WordBreaks = struct {
 
 /// How many bytes `onlyEscapes` has looked at in tests, at the start of each
 /// escape and at the byte that ends its check, so a test can pin how much
-/// work a wrap does without reading a clock (`RULES.md` R7.3).
+/// work a wrap does without reading a clock (`RULES.md` V6).
 threadlocal var test_escape_checks: usize = 0;
 
 /// Whether `bytes` holds only whole escapes, which draw nothing.
@@ -215,7 +215,7 @@ const RowStarts = struct {
 };
 
 /// How many steps the wrap's loop has taken in tests, so a test can pin how
-/// much work a wrap does without reading a clock (`RULES.md` R7.3).
+/// much work a wrap does without reading a clock (`RULES.md` V6).
 threadlocal var test_wrap_steps: usize = 0;
 /// How many steps `zeroWidthLineStartEnd`'s loop has taken in tests.
 threadlocal var test_line_start_steps: usize = 0;
@@ -357,7 +357,7 @@ fn wrapAssistantTextFromRow(
         if (!row_has_content and !literal_command and at_line_marker) {
             if (infeasibleMarkerEnd(text, i, base_gutter, cols)) |marker_end| {
                 // The marker goes in one step, so its bytes count as work,
-                // past the first, which the loop's tick took (R2.1).
+                // past the first, which the loop's tick took (RULES H3).
                 try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(i + 1, marker_end));
                 i = marker_end;
                 at_line_marker = false;
@@ -391,7 +391,7 @@ fn wrapAssistantTextFromRow(
         if (ch == 0x1b) {
             // The sequence goes in one step, so its bytes count as work, past
             // the first, which the loop's tick took, and past the ones that a
-            // rest-of-line scan counted already (R2.1).
+            // rest-of-line scan counted already (RULES H3).
             const end = display_width.ansiSequenceEnd(text, i);
             if (end <= i) {
                 // Preserve an incomplete trailing escape without stalling the loop.
@@ -470,7 +470,7 @@ fn wrapAssistantTextFromRow(
             // At the row's last column each tab after this one writes
             // nothing, changes nothing, and starts no row, so the wrap steps
             // over the run at once. Its bytes still count as work
-            // (R2.1). A source map would record each of them, so a wrap with
+            // (RULES H3). A source map would record each of them, so a wrap with
             // one, which only prose has, steps one by one. Prose with none
             // steps over the run too.
             if (source_map == null and col >= cols and (!builtin.is_test or test_skip_tab_runs)) {
@@ -602,7 +602,7 @@ fn wrapAssistantTextFromRow(
                 if (!literal_command) {
                     // The run goes in one step, so its bytes count as work.
                     // A closed line's rest-of-line scan read them already,
-                    // but an open line makes none (R2.1).
+                    // but an open line makes none (RULES H3).
                     const run_end = skipWrappedSpaceRun(text, i, &sgr, &hyperlink);
                     try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(i, run_end));
                     i = run_end;
@@ -736,7 +736,7 @@ fn wrapAssistantTextFromRow(
         i += unit.byte_len;
         // The `?` takes the character's place, and its marks go with it, as
         // `transcript_blocks.unitOnRow` draws it. The bytes it drops count
-        // as work, so a long run of them still polls for input (R2.1).
+        // as work, so a long run of them still polls for input (RULES H3).
         if (replace_wide_unit) {
             const marks_end = display_width.marksRunEnd(text, i);
             try build_checkpoint.consume(checkpoint, marks_end - i);
@@ -802,7 +802,7 @@ pub fn gutterWidth(cols: u16) u16 {
 }
 
 /// Counts each line's bytes and its break as work for `checkpoint`, so a
-/// pending key stops a table or a code block of many rows (R2.1).
+/// pending key stops a table or a code block of many rows (RULES H3).
 pub fn prefixStructuralRows(alloc: Allocator, bytes: []const u8, gutter: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
     if (gutter == 0 or bytes.len == 0) return alloc.dupe(u8, bytes);
 
@@ -1345,7 +1345,7 @@ fn tabAndMarkRunEnd(text: []const u8, start: usize) usize {
 
 /// How many steps the scans for a rest of a line that draws no cell have
 /// taken in tests, so a test can pin how much work a wrap does without
-/// reading a clock (`RULES.md` R7.3).
+/// reading a clock (`RULES.md` V6).
 threadlocal var test_rest_of_line_steps: usize = 0;
 
 /// What a scan from `start` found in the rest of the line that holds it.
@@ -1380,7 +1380,7 @@ fn scanRestOfLine(text: []const u8, start: usize) RestOfLineScan {
 /// finds none too. A later scan from there reads nothing again, and the
 /// scans read each byte of a line once, where the wrap after a break goes on
 /// at the next tab. The bytes a scan reads count as
-/// work (R2.1).
+/// work (RULES H3).
 const RestOfLineScans = struct {
     none_until: ?usize = null,
     /// The end of the bytes that the scans read, which counted as work.
@@ -1417,7 +1417,7 @@ const BlankDrop = struct {
 /// dropped blank draws nothing, so a wrap with no source map, which would
 /// record each one, steps over the run of spaces and tabs that `drop` holds
 /// at once. The run's bytes still count as work, past the first, which the
-/// loop's tick took (R2.1).
+/// loop's tick took (RULES H3).
 fn droppedBlanksEnd(
     text: []const u8,
     start: usize,
@@ -1446,7 +1446,7 @@ const ProseLineStart = struct { continuation: ?AssistantContinuation, drop: Blan
 /// The scans of the line's marker or prose indent, and of the blanks after
 /// it, count as work, each once it ends, so a key pressed while they read a
 /// long marker or run of blanks stops the wrap before the next scan reads it
-/// again (R2.1).
+/// again (RULES H3).
 fn proseLineStart(
     text: []const u8,
     line_start: usize,
@@ -3708,7 +3708,7 @@ test "a command output prefix is the full wrap's first rows after a run of tabs 
 }
 
 // The wrap steps over the run at once, but its bytes still count as work, so
-// a key pressed while it reads a long run stops it there (R2.1).
+// a key pressed while it reads a long run stops it there (RULES H3).
 test "a pending key stops a literal wrap in a long run of tabs past the row's end" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -4834,7 +4834,7 @@ test "the retention map starts a row after the zero-width characters that a brea
 }
 
 // The wraps count as work the marks they drop after a `?`, as the Ctrl+O
-// rows do, so a key pressed while they drop a long run stops them (R2.1).
+// rows do, so a key pressed while they drop a long run stops them (RULES H3).
 test "a pending key stops the reply and tool wraps while they drop the marks after a ?" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -4876,7 +4876,7 @@ test "a pending key stops the reply and tool wraps while they drop the marks aft
 // does not fit in one step. On a closed line the rest-of-line scan at that
 // break counts those bytes, but an open line makes no such scan, so the wrap
 // counts them itself, and a key pressed while a streaming reply drops a long
-// run stops it (R2.1).
+// run stops it (RULES H3).
 test "a pending key stops the reply wrap while it drops a long run of spaces and marks at a break" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -4920,7 +4920,7 @@ test "a pending key stops the reply wrap while it drops a long run of spaces and
 // escape sequence, in one step that counts all of its bytes as work, so a
 // long marker, a long link, a long run of escapes after a wrapped space on a
 // streaming line, or a long escape cut short at a streaming line's end stops
-// for a key (R2.1).
+// for a key (RULES H3).
 test "a pending key stops the reply wrap in a long marker or escape that it steps over at once" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -5101,7 +5101,7 @@ fn expectOpenDrawsAsClosed(text: []const u8, cols: u16) !void {
 
 // Hand-written cases miss bugs that a seeded sweep of generated texts finds
 // at once, so these checks run on generated texts at small widths, in a
-// seeded test and in the `prose_wrap` fuzz target (R3.2).
+// seeded test and in the `prose_wrap` fuzz target (RULES H8).
 
 /// What a piece of a generated text draws: cells of its own, only blanks,
 /// marks, only escapes, or a line break, with the marker the next line
@@ -5636,7 +5636,7 @@ test "the rest-of-line scans read a long run of spaces and tabs once" {
 
 // The bytes that a rest-of-line scan reads count
 // as work, so a key pressed during a long scan stops the wrap there, not
-// after the wrap has read the run again on later rows (R2.1).
+// after the wrap has read the run again on later rows (RULES H3).
 test "a pending key stops the wrap at a long rest-of-line scan" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -5679,7 +5679,7 @@ fn expectRowsCloseLinks(wrapped: []const u8) !void {
     }
 }
 
-// The check reads OSC 8 with `link_rows`, the one parser (R1.8), so it reads
+// The check reads OSC 8 with `link_rows`, the one parser (RULES A4), so it reads
 // a link to `\` as a link, not as a close.
 test "the check that each row closes its links fails on a row that ends inside a link" {
     for ([_][]const u8{

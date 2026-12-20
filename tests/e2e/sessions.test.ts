@@ -938,7 +938,7 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
   }
 }, TIMEOUT * 3);
 
-test("fx session fork refuses a session with lines of a newer format after its last turn, as fx ask --resume does, and leaves it as it was (R3.5)", async () => {
+test("fx session fork refuses a session with lines of a newer format after its last turn, as fx ask --resume does, and leaves it as it was (RULES H2)", async () => {
   const fixture = createFixture("fx-newer-fork-");
   const gateway = startFakeGateway([fakeGatewayFinalText("NEWER_FIRST_ANSWER")]);
   const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: env(fixture, gateway), timeoutMs: TIMEOUT });
@@ -1127,7 +1127,7 @@ test("a session whose subagent role cannot be checked is listed and never cached
   }
 }, TIMEOUT * 3);
 
-test("a listing with a held index lock answers within one wait (D107, R2.3)", async () => {
+test("a listing with a held index lock answers within one wait (D107, RULES D10)", async () => {
   const fixture = createFixture("fx-v2-index-lock-");
   const gateway = startFakeGateway([
     fakeGatewayFinalText("LOCK_ONE"),
@@ -1187,7 +1187,7 @@ test("a listing with a held index lock answers within one wait (D107, R2.3)", as
   }
 }, TIMEOUT * 3);
 
-test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals the index once it can write (D107, R3.1)", async () => {
+test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals the index once it can write (D107, RULES S6)", async () => {
   const fixture = createFixture("fx-v2-index-readonly-");
   const gateway = startFakeGateway([fakeGatewayFinalText("READONLY_ANSWER")]);
   const store = storeRoot(fixture.home);
@@ -3142,7 +3142,7 @@ test("a whole session with turn lines and no message lists at its created time (
   }
 }, TIMEOUT * 2);
 
-test("a session at the largest turn number refuses a new turn and never writes one fx cannot read (R3.1)", async () => {
+test("a session at the largest turn number refuses a new turn and never writes one fx cannot read (RULES S6)", async () => {
   const fixture = createFixture("fx-v2-turn-top-");
   const gateway = replyToLatest([["First ask.", "First answer."], ["Next ask.", "Next answer."]]);
   try {
@@ -5998,7 +5998,7 @@ test("fx ask: main's stop refuses a subagent's approval request, and nothing run
 test("fx ask: main's approve is refused when main's own review holds the action", async () => {
   const fixture = createFixture("fx-v2-subagent-approval-caution-");
   // The same subagent as the approve test, but main's own safety review holds
-  // the child's command, so approve must refuse it (RULES.md R4.2, R4.3).
+  // the child's command, so approve must refuse it (RULES.md S1, RULES S7).
   const profileDir = join(fixture.home, ".fx", "agents", "asker");
   mkdirSync(profileDir, { recursive: true });
   writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"], permission_mode: "ask" }));

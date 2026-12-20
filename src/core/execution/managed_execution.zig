@@ -39,7 +39,7 @@ const captured_wait_poll_ms: i64 = 10;
 var test_captured_wait_poll_ms: ?i64 = null;
 /// How many captured waits ran a whole poll out in tests, so a test can tell
 /// a wait that the worker woke from one that only its poll ended, without
-/// reading a clock (`RULES.md` R7.3).
+/// reading a clock (`RULES.md` V6).
 var test_wait_poll_timeouts = std.atomic.Value(usize).init(0);
 /// Tests set a long termination grace, so on a loaded runner it runs out only
 /// when a stop grants it where it should kill at once, and the stop's `core`
@@ -3120,7 +3120,7 @@ test "steering yield returns a captured command running and keeps it running" {
     try std.testing.expect(io_mod.milliTimestamp() - started_ms >= steerYieldGraceMs());
     // Each poll the wait ran out lasted a whole poll, so a wait that yields
     // once the grace has passed runs out no more polls than the grace holds,
-    // on a runner of any speed (`RULES.md` R7.3).
+    // on a runner of any speed (`RULES.md` V6).
     const start_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - timeouts_before;
     try std.testing.expect(start_poll_timeouts <= @divTrunc(steerYieldGraceMs(), capturedWaitPollMs()) + 1);
     try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);

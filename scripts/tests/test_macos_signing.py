@@ -1414,7 +1414,7 @@ def signs_only_after_hash(job: str) -> bool:
     """Whether the job signs only after its hash check: the signing step's
     whole `run:` line comes after the hash step, and no other line before the
     hash step names the signing script, in any form, such as a second sign
-    step in a `run: |` block. A comment line is not a use (R7.4)."""
+    step in a `run: |` block. A comment line is not a use (RULES M2)."""
     hash_at = step_index(job, SIGN_FROM_RUN_HASH_STEP)
     return hash_at < sign_from_run_signs(job) and first_code_line(job, "sign-and-notarize-macos.sh", 0, hash_at) == -1
 GOOD_RUN_FIELDS = (
@@ -1467,7 +1467,7 @@ def in_code_order(job: str, marks: tuple[str, ...]) -> bool:
     whole name line (`      - name: ...\n`) is read with step_start, and
     any other mark at the first line that names it and is not a comment, in
     any form, so a comment left where a command was cannot stand in for it,
-    and a second real use of it still counts (R7.4). A missing mark of
+    and a second real use of it still counts (RULES M2). A missing mark of
     either kind is False."""
     positions = []
     for mark in marks:

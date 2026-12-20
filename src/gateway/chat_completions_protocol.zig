@@ -311,7 +311,7 @@ const HeldForms = struct {
 /// Masks each of `secrets`, the keys a request sent, in the whole of `text`,
 /// in place, in both forms a server can quote one: as sent and JSON-escaped.
 /// This is the one way error text is masked before it is bounded, trimmed,
-/// parsed, decoded or cut (RULES.md R4.8): a cut made first can split a key
+/// parsed, decoded or cut (RULES.md S3): a cut made first can split a key
 /// and leave its first bytes, which no mask finds after.
 fn maskHeldSecrets(alloc: Allocator, text: []u8, secrets: []const []const u8) Allocator.Error!void {
     if (text.len == 0 or secrets.len == 0) return;

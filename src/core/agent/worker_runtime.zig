@@ -2797,7 +2797,7 @@ pub const WorkerRuntime = struct {
 
         // A prompt that comes with its id was recorded before it reached the worker, such as one the submit gate
         // held (`acceptUserInput`), so its one record goes on with it, and a refusal leaves it to its caller.
-        // Recorded outside worker_mutex because the host writes to storage and must not stall UI snapshots (R2.1).
+        // Recorded outside worker_mutex because the host writes to storage and must not stall UI snapshots (RULES H3).
         var recorded_here: ?u64 = null;
         if (queued.input_id == null and
             queued.author == .user and
@@ -2919,7 +2919,7 @@ pub const WorkerRuntime = struct {
 
     /// Records a prompt the person typed that waits before this worker, such as one the submit gate holds while a
     /// hook check runs, through the same writer as the worker's own admission, so a crash during the wait keeps
-    /// it (R3.4). The caller keeps the id with the prompt, hands it on in `QueuedPrompt.input_id` so the prompt
+    /// it (RULES H1). The caller keeps the id with the prompt, hands it on in `QueuedPrompt.input_id` so the prompt
     /// gets no second record, and withdraws it if the prompt leaves first (`withdrawAcceptedInput`).
     pub fn acceptUserInput(self: *WorkerRuntime, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) ?u64 {
         if (comptime !runtime_profile.host.durable_sessions) return null;
@@ -3205,7 +3205,7 @@ pub const WorkerRuntime = struct {
 
     /// Whether turn `turn_id`'s model request may go on to open its connection, asked once as the provider
     /// admits it. False once the exit closed the queue and counted steering that no request carried: the
-    /// request would carry it, so it must not leave, and no counted prompt reaches the model (R3.8). It clears
+    /// request would carry it, so it must not leave, and no counted prompt reaches the model (RULES D9). It clears
     /// nothing: a cancel before the first byte leaves the steering unsent (`deliverModelRequest`).
     pub fn admitModelRequest(self: *WorkerRuntime, turn_id: u64) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -3230,7 +3230,7 @@ pub const WorkerRuntime = struct {
 
     /// Takes, for a session switch, the steering the session it leaves still owes, and clears it here: every
     /// request after the switch carries the next session's history, which holds none of it, so no count of it
-    /// may stay for those requests to drop or the exit to name in the wrong session (R3.8). Call it once the
+    /// may stay for those requests to drop or the exit to name in the wrong session (RULES D9). Call it once the
     /// worker is idle, when no request of the session it leaves can still leave.
     pub fn takeStrandedSteering(self: *WorkerRuntime) StrandedSteering {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -3259,7 +3259,7 @@ pub const WorkerRuntime = struct {
 
     /// The client judged that turn `turn_id`'s latest attempt never reached the provider, as on a pooled
     /// connection the server had closed, and sends the request again. The steering that attempt took at its
-    /// first byte is unsent again: the resend's own first byte drops it, or the exit counts it (R3.8).
+    /// first byte is unsent again: the resend's own first byte drops it, or the exit counts it (RULES D9).
     pub fn withdrawModelRequest(self: *WorkerRuntime, turn_id: u64) void {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -4444,7 +4444,7 @@ pub const WorkerRuntime = struct {
 
     /// As `snapshotState`, but never waits: null when another thread holds the
     /// worker lock, so a crash report can say so instead of blocking (`RULES.md`
-    /// R2.3).
+    /// RULES D10).
     pub fn trySnapshotState(
         self: *WorkerRuntime,
         alloc: std.mem.Allocator,
@@ -4599,7 +4599,7 @@ pub const WorkerRuntime = struct {
     /// (`countPendingUserPrompts`) and the steering a turn took but no model request carried (`steering_unsent`),
     /// also when a cancel already ended that turn, taken in the same step that closes the queue: from here no
     /// queued prompt starts or joins the running turn, and no request with that steering leaves
-    /// (`admitModelRequest`), so none counted is sent after (R3.8). Apart from them it counts the steering a request
+    /// (`admitModelRequest`), so none counted is sent after (RULES D9). Apart from them it counts the steering a request
     /// carried with no response byte back (`steering_in_flight`, `steering_unconfirmed`), which the caller names as
     /// steering that may not have reached the model.
     pub fn closeQueueForExit(self: *WorkerRuntime) ExitQueueCount {
@@ -5924,7 +5924,7 @@ pub const WorkerRuntime = struct {
     }
 
     /// As `snapshotPendingQuestionBatch`, but never waits: `error.WorkerBusy`
-    /// when another thread holds the worker lock (`RULES.md` R2.3). A busy lock
+    /// when another thread holds the worker lock (`RULES.md` D10). A busy lock
     /// is an error here, not null, because null already means "no batch".
     pub fn trySnapshotPendingQuestionBatch(self: *WorkerRuntime, alloc: std.mem.Allocator) !?PendingQuestionBatchSnapshot {
         if (!self.worker_mutex.tryLock()) return error.WorkerBusy;
@@ -6094,7 +6094,7 @@ fn queueTestPrompt(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn_id: u
     };
 }
 
-test "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (R2.4, D108)" {
+test "a stop of a turn that has not begun stops that turn from its start, however it begins, and no other turn (RULES D6; D108)" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
@@ -6133,7 +6133,7 @@ test "a stop of a turn that has not begun stops that turn from its start, howeve
     runtime.finishProcessing();
 }
 
-test "a stop of a running turn cancels it and keeps its cancel in the same locked step, and reaches no later turn (R2.4, D108)" {
+test "a stop of a running turn cancels it and keeps its cancel in the same locked step, and reaches no later turn (RULES D6; D108)" {
     // `tests/tla/subagent/TurnStop.tla` StopOnlyItsTurn: a stop that only read
     // that its turn ran, and cancelled after the lock, cancelled the turn that
     // ran by then.
@@ -6153,7 +6153,7 @@ test "a stop of a running turn cancels it and keeps its cancel in the same locke
     runtime.finishProcessing();
 }
 
-test "a ninth stop before its take never drops a stop that a take still reads (R2.4, D108)" {
+test "a ninth stop before its take never drops a stop that a take still reads (RULES D6; D108)" {
     // `tests/tla/turn_cancel/TurnCancel.tla` StopReachesItsTurn: a ninth
     // stop drops no older stop, so no turn begins as if never stopped.
     const alloc = std.testing.allocator;
@@ -6174,7 +6174,7 @@ test "a ninth stop before its take never drops a stop that a take still reads (R
     try std.testing.expectEqual(@as(usize, 0), runtime.stopped_turns.items.len);
 }
 
-test "an approval wait's cancel names the turn that waits, and reaches nothing once the request was answered (R2.4, D108)" {
+test "an approval wait's cancel names the turn that waits, and reaches nothing once the request was answered (RULES D6; D108)" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);

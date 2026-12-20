@@ -1282,7 +1282,7 @@ for (const [label, bytes] of [["garbage", "{not json\n"], ["empty", ""]] as cons
   );
 }
 
-// An index from a newer fx stays as it is (R3.5), and so does one larger than
+// An index from a newer fx stays as it is (RULES H2), and so does one larger than
 // fx reads: the sign-in is refused before the device sign-in starts, with the
 // file and what to do.
 const OVER_THE_CAP_INDEX = JSON.stringify({ version: 2, last: "team_b", keys: ["team_b"], pad: "x".repeat(30 * 1024) }) + "\n";

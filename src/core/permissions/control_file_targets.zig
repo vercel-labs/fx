@@ -1,5 +1,5 @@
 //! fx's own control files as file-tool targets: the files that hold the person's trust and limits, which only the
-//! person changes (`RULES.md` R4.3). A file tool that targets one always asks the person, in every permission mode,
+//! person changes (`RULES.md` S7). A file tool that targets one always asks the person, in every permission mode,
 //! and never runs where no person can answer. This file only names the targets and words the refusal; the admission
 //! in `tool_admission.zig` applies the rule. It reads no file and keeps no state.
 
@@ -75,7 +75,7 @@ const person_only_folder = "monitors";
 /// one file-tool call at a time.
 ///
 /// When fx cannot resolve a control location, such as one inside a folder it may not search, a link there can lead
-/// anywhere, so the target is `unchecked` and every change needs the person until fx can check it (`RULES.md` R4.2).
+/// anywhere, so the target is `unchecked` and every change needs the person until fx can check it (`RULES.md` S1).
 pub fn classify(alloc: std.mem.Allocator, workspace_root: []const u8, written: ?[]const u8, target: []const u8) !Control {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();

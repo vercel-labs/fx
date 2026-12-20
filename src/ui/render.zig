@@ -411,7 +411,7 @@ pub fn compactModelLabel(model: []const u8, out: []u8) []const u8 {
 }
 
 /// `compactModelLabel` as the status line draws it: a catalog's model id is
-/// outside text, so its escapes show as text (R4.6). Uses `compact_buf` and
+/// outside text, so its escapes show as text (RULES S8). Uses `compact_buf` and
 /// `out`.
 fn statusModelLabel(model: []const u8, routed: ?[]const u8, compact_buf: []u8, routed_buf: []u8, out: []u8) []const u8 {
     const requested = text_utils.writeTerminalSafePrefix(out, compactModelLabel(model, compact_buf));

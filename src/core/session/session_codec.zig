@@ -171,7 +171,7 @@ pub const ProviderModel = struct {
 /// The saved model of a new session whose provider the settings name with
 /// no model, where fx has none of its own (`model_provider.hasDefaultModel`),
 /// as a custom connection: the session keeps that provider, and neither an
-/// environment model nor another provider (R4.7). Each run takes its model
+/// environment model nor another provider (RULES H7). Each run takes its model
 /// for that provider as a new run does (`config_runtime.settingsModelFor`).
 /// It is a valid model id that no provider serves (`model_provider.no_model`),
 /// so a released fx opens the session as any other.

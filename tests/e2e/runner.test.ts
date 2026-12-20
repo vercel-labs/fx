@@ -1020,7 +1020,7 @@ async function acpRun(
 
 /// Closes the client's input and waits for `fx acp` to exit. Until it exits it
 /// holds the session's writer lock, and another `fx acp` that opens the session
-/// is told it is busy (R3.6).
+/// is told it is busy (RULES D2).
 async function endAcp(proc: ChildProcess): Promise<void> {
   const exited =
     proc.exitCode !== null || proc.signalCode !== null
@@ -3787,7 +3787,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     expectIsolatedRan(result.stderr, 1);
   }, TIMEOUT * 2);
 
-  test("AC-16: a core.fsmonitor in the repository's config never runs, in a remote run or an isolated one (V9, R4.4)", async () => {
+  test("AC-16: a core.fsmonitor in the repository's config never runs, in a remote run or an isolated one (V9, RULES S2)", async () => {
     const repo = makeRepo("fsmonitor");
     git(repo, ["init", "-q"]);
     const marker = join(runRoot, "fsmonitor-marker");

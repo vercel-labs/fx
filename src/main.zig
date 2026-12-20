@@ -1575,7 +1575,7 @@ const App = struct {
         // instance that saved nothing to one that saved a turn.
         AgentsAppRuntime.liftResumeIntent(self);
         // Counted now, so every end of the exit, a cut too, says which
-        // prompts it drops (R3.8). None starts from here on: only the event
+        // prompts it drops (RULES D9). None starts from here on: only the event
         // loop, which the exit ended, sends a waiting prompt, and each
         // worker's queue closes as it is counted.
         var dropped_prompts = AgentsAppRuntime.closeQueuesForExit(self);
@@ -1702,7 +1702,7 @@ const App = struct {
         if (comptime experiment_build.included and !host_target.is_wasm) {
             // The check above holds the hook runtime, so the runtime ends after it. Its deinit ends the SessionEnd
             // hooks of the sessions still open, within the exit's deadline, and stops the hook processes still
-            // running, such as a SessionEnd hook from /new (R3.9).
+            // running, such as a SessionEnd hook from /new (RULES D7).
             if (self.user_hooks) |*rt| rt.deinit();
             self.user_hooks = null;
         }
@@ -1821,7 +1821,7 @@ const App = struct {
         self.token_pass_check.deinit();
         _ = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown");
         // Before the children close, as process exit does: a child its slot thread keeps is closed but never
-        // freed, and its prompts and their image snapshots go here (R3.9).
+        // freed, and its prompts and their image snapshots go here (RULES D7).
         _ = AgentsAppRuntime.discardChildSubmissions(self);
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         shutdown_trace.beginCloseStage("children_close", "children_release");
@@ -1943,7 +1943,7 @@ const App = struct {
     /// `/trace` job stops before its write, and the shutdown awaits it. An
     /// MCP reload stops too and changes no host. A stalled paste's late
     /// drop that still goes on is traced first, since an end while a turn
-    /// runs never reaches `shutdownForProcessExit` (R3.8).
+    /// runs never reaches `shutdownForProcessExit` (RULES D9).
     pub fn closeOnHangup(self: *App) void {
         InputAppRuntime.endLatePasteForExit(self);
         self.trace_job.cancel();
@@ -2380,7 +2380,7 @@ const App = struct {
 
     /// Queues the message a subagent's parent sent to start its run. The
     /// parent wrote it, so the turn trusts only the user's words the run
-    /// carries from the parent, never this text (R4.4).
+    /// carries from the parent, never this text (RULES S2).
     pub fn enqueueParentMessage(self: *App, agent: *agents.Agent, message: []const u8) !bool {
         return self.enqueueAuthoredPrompt(agent, message, &.{}, .parent);
     }
@@ -2645,7 +2645,7 @@ const App = struct {
         try AgentAppRuntime.refreshProjectContext(self, agent);
         // The turn keeps who opened it. One a subagent's report opened stays
         // the subagent's, so its text never stands as the user's request in
-        // auto mode's review (R4.4).
+        // auto mode's review (RULES S2).
         var queued = try self.snapshotPrompt(agent, checkpoint.user.text, checkpoint.user.author, &.{}, checkpoint, null, 0, false);
         errdefer releaseUnadmittedPrompt(agent, queued);
         queued.resumed.request = resumed;
@@ -4699,7 +4699,7 @@ const App = struct {
             try SessionAppRuntime.pollPendingInputRestore(self, self.screenAgent());
             SessionAppRuntime.collectDraft(self);
         }
-        // Before the submit facts: a held prompt starts with the settings the gate decided in this same tick (R2.1).
+        // Before the submit facts: a held prompt starts with the settings the gate decided in this same tick (RULES H3).
         try app_commands.Handlers(App).collectHookGateFacts(self);
         InputSubmitRuntime.collectPendingSubmissionFacts(self, self.screenAgent());
         // After the agent on screen, so a hidden prompt reads the credential that agent's check chose.
@@ -7471,7 +7471,7 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
 
 fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerror!void {
     // Only the `fx acp` command installs the signal handlers. The libfx addon starts the server through
-    // `acp_server.runWithTransport` (napi_core_main.zig) and never reaches this function (R1.4, R3.9).
+    // `acp_server.runWithTransport` (napi_core_main.zig) and never reaches this function (RULES A1, RULES D7).
     // SIGTERM, SIGHUP, and SIGINT close fx: the closer saves every request in flight marked clean, then
     // stops the hook groups and ends fx by the signal (`tests/tla/recovery/HeadlessClose.tla`).
     // Every close asks the MCP servers to end before it kills them.
@@ -9737,7 +9737,7 @@ test "a run whose message reaches its child's worker tells its slot that the tur
     try std.testing.expectEqual(app_agents_runtime.Post.State.taken, start.state);
     try std.testing.expect(start.taken);
     // The slot learns the turn of the prompt the child's worker was given,
-    // so a stop of the work stops that turn and no other (R2.4).
+    // so a stop of the work stops that turn and no other (RULES D6).
     try std.testing.expect(start.named_turn != null);
     try std.testing.expectEqual(start.queued_turn, start.named_turn);
     try std.testing.expect(!start.fetch_started);
@@ -10089,7 +10089,7 @@ test "closing the agent that asked makes its clipboard read finish without it" {
 /// go, so work an admission queues for the agent starts no thread of its own
 /// and stays queued. `deinit` joins the thread when no close did, so a test
 /// that fails before its close never leaves the thread running on the
-/// test's stack (R3.9).
+/// test's stack (RULES D7).
 const BusyTestWorker = struct {
     done: std.Io.Event = .unset,
     /// The agent whose worker thread this is, until a close joins it and frees the agent.
@@ -10161,7 +10161,7 @@ test "the hidden pass visits each hidden agent's waiting prompt and leaves the o
     try giveTestAdmittedPrompt(alloc, &second.agent, 2);
 
     // The app holds no credential, so the hidden prompt's check no longer holds: the pass clears it, and the
-    // prompt waits for its screen (R4.8).
+    // prompt waits for its screen (RULES S3).
     try App.AgentsAppRuntime.visitHiddenWaitingPrompts(&app, {}, App.collectHiddenPendingSubmissionInContext);
 
     try std.testing.expect(!second.agent.submission.pending.?.credential_admitted);
@@ -10206,7 +10206,7 @@ test "a switch away and back with no hidden tick between clears a waiting prompt
     try giveTestAdmittedPrompt(alloc, &app.main_agent, 1);
 
     // The app holds no credential, so the check holds off screen for no provider; the switch clears it at once,
-    // and the prompt checks its credential again on screen (R4.8).
+    // and the prompt checks its credential again on screen (RULES S3).
     try App.AgentsAppRuntime.show(&app, second);
     try App.AgentsAppRuntime.show(&app, null);
 
@@ -10914,7 +10914,7 @@ const SwitchTestApp = struct {
 const SwitchCancel = enum { input_limit, resize_timeout, worker_timeout, ctrl_c_then_worker_timeout };
 
 /// Starts a deferred switch (`startDeferredSwitch`), cancels it by `how`, and checks that main and both
-/// subagents go on (`expectSubagentsGoOn`) (R3.8).
+/// subagents go on (`expectSubagentsGoOn`) (RULES D9).
 fn cancelDeferredSwitch(how: SwitchCancel) !void {
     var switch_app: SwitchTestApp = undefined;
     try switch_app.init(std.testing.allocator);
@@ -18457,7 +18457,7 @@ test "a /trace snapshot reads no file: the job reads the saved reports and setti
 
     var taken = try trace_report.snapshot(alloc, app);
     defer taken.deinit(alloc);
-    // Each file changes after the snapshot. A snapshot that read one would show it as it was before (R2.1).
+    // Each file changes after the snapshot. A snapshot that read one would show it as it was before (RULES H3).
     try writeTestProfileFile(shutdown_path, "{\"total_ms\":22,\"recorded_at_ms\":1700000000000,\"stages\":[]}");
     var crash_buf: [8192]u8 = undefined;
     try writeTestProfileFile(crash_path, crash_panic.formatRecord(&crash_buf, "9.9.9", "abc1234", io_mod.milliTimestamp(), "panic", "boom"));
@@ -22879,7 +22879,7 @@ test "an auth picker that opens on its own leaves every menu it closes clean, an
             try std.testing.expectEqualStrings(if (lends_draft) "keep my draft" else "", app.input_runtime.edit_state.input.items);
 
             // The next key goes to the picker or the composer, and nothing
-            // drops it to bring back a draft (R3.8).
+            // drops it to bring back a draft (RULES D9).
             try sendTerminalBytes(&app, "x");
             debug_trace.shutdown();
             var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
@@ -25758,7 +25758,7 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
     defer app.deinit();
     app.workspace_root = try alloc.dupe(u8, home);
     // A catalog fetched just now for this access, so the fork's warmup
-    // starts no fetch: a unit test has no network (R7.3). A fetch's open
+    // starts no fetch: a unit test has no network (RULES V6). A fetch's open
     // job would outlive the App and leak when its lookup ends late.
     app.model_cache.state = .ready;
     app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
@@ -27947,7 +27947,7 @@ test "monitor readmission native App restarts in every mode without a rule and h
     app.user_hooks = try hooks_host.Runtime.init(alloc, .{ .enabled = false, .home = home, .workspace_root = home });
 
     // 2. With no rule, ask and auto mode restart the saved monitor: the
-    // approval its start got covers it (R4.2). No prompt, no review.
+    // approval its start got covers it (RULES S1). No prompt, no review.
     const key_input: tool_admission.Input = .{
         .workspace_root = app.workspace_root,
         .tool_registry = app.toolRegistry(&app.main_agent),

@@ -745,7 +745,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The one rule for a write that reaches the composer after the act
         /// that asked for it: a paste's end, a terminal's reply, or a
-        /// clipboard read (`RULES.md` R1.8, R4.8). It lands only when no key
+        /// clipboard read (`RULES.md` A4, RULES S3). It lands only when no key
         /// entry holds the composer now and no key field opened since the
         /// act began. A paste or Ctrl+V the person makes while a turn hides
         /// a staged key field so lands in the composer they see, as typed
@@ -965,7 +965,7 @@ pub fn Runtime(comptime App: type) type {
             switch (choice) {
                 .switched => {},
                 // The refusal said why. A sign-in would change the credential
-                // just as the choice would, so none opens (R4.8).
+                // just as the choice would, so none opens (RULES S3).
                 .busy => {
                     app.shell.render_requests.request(.footer);
                     return .done;

@@ -2165,7 +2165,7 @@ pub fn monitorStartReadmissionOutcome(
     const mode: PermissionMode = if (input.permission_mode == .yolo) .yolo else .ask;
     var outcome = try requestPermissionOutcome(unattended, arena, call, mode, &.{});
     if (outcome.decision == .policy_denied or outcome.tool_failure != null) return outcome;
-    // R4.2: the approved action is the monitor, which runs until it ends. A
+    // RULES S1: the approved action is the monitor, which runs until it ends. A
     // reopen or Resume of the exact saved definition, in the same session,
     // workspace and placement, is not a new action, so the approval its start
     // got covers it. Only a deny rule or a changed placement holds it.
@@ -4086,7 +4086,7 @@ fn placementDestination(command: command_admission.CommandContext) command_envir
 /// Mode field for `session_permission_state.commandKeyV2`. Carried as its own
 /// length-prefixed key field so raw shell command text can never collide with
 /// monitor keys, while plain captured runs keep the
-/// existing `"foreground"` mode so saved keys stay readable (`RULES.md` R3.5).
+/// existing `"foreground"` mode so saved keys stay readable (`RULES.md` H2).
 fn commandStateMode(
     arena: Allocator,
     command: command_admission.CommandContext,
@@ -15269,7 +15269,7 @@ test "raw shell commands never collide with monitor keys, old plain-run keys sti
     try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_stream, k_real_5m));
     try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_5m, k_real_10m));
 
-    // R3.5: Old plain-run saved key ("foreground") still matches a plain shell run.
+    // RULES H2: Old plain-run saved key ("foreground") still matches a plain shell run.
     const legacy_plain_key = try session_permission_state.commandKeyV2(
         arena,
         "/bin/echo hi",
@@ -15794,7 +15794,7 @@ test "monitor readmission exact scheduled command, stream, reminder, configured 
         .{ .call = sched_call, .mode = .ask, .rules = configured_rules, .source = .configured_rule, .kind = .scheduled, .every = "5m" },
         .{ .call = sched_call, .mode = .yolo, .source = .yolo, .kind = .scheduled, .every = "5m" },
         // The approval a monitor got when it started covers its restart, so
-        // ask and auto mode need no rule and call no reviewer (R4.2).
+        // ask and auto mode need no rule and call no reviewer (RULES S1).
         .{ .call = sched_call, .mode = .ask, .source = .monitor_start, .kind = .scheduled, .every = "5m" },
         .{ .call = sched_call, .mode = .auto, .source = .monitor_start, .kind = .scheduled, .every = "5m" },
         .{ .call = stream_call, .mode = .auto, .source = .monitor_start, .kind = .stream, .every = null },

@@ -85,12 +85,12 @@ pub const ToolDetailRecord = struct {
     /// provider web search) rather than fx running it locally.
     provider_executed: bool = false,
     /// Reserved step ordinal so later known provisional rows keep model order
-    /// beside earlier non-provisional calls. Live memory only (R3.5).
+    /// beside earlier non-provisional calls. Live memory only (RULES H2).
     step_order: ?types.ToolStepOrder = null,
     /// True once an interactive question prompt opened for this provisional
     /// `ask_user_question` call, so its `● Writing a question` row hides instead
     /// of sitting above the open prompt or leaving `● Asked` / duplicate
-    /// `▪ Cancelled` behind. Live memory only (R3.5).
+    /// `▪ Cancelled` behind. Live memory only (RULES H2).
     superseded_by_question_prompt: bool = false,
     /// The first call of a child row already painted in the compact transcript.
     compact_row_shown: bool = false,
@@ -130,7 +130,7 @@ pub const ToolDetailRecord = struct {
     /// Where an admitted shell command ran, from admission's placement
     /// (`ToolLifecycleEvent.authoritative_started.command_placement` and
     /// `ToolResultMemory.command_placement`). Null for any other call or a
-    /// row restored from a saved session (R3.5).
+    /// row restored from a saved session (RULES H2).
     command_placement: ?types.CommandPlacement = null,
     /// The MCP server a call's tool is on and the tool's own name, as core
     /// knew them when the call started or the session recorded them
@@ -1077,7 +1077,7 @@ fn appendSgrTransitions(
 }
 
 /// Counts the bytes of `line` that each step reads as work for
-/// `checkpoint`, so a pending key stops one long line (R2.1).
+/// `checkpoint`, so a pending key stops one long line (RULES H3).
 fn reflowDiffRow(
     alloc: Allocator,
     out: *std.ArrayList(u8),
@@ -1183,7 +1183,7 @@ fn reflowDiffRow(
 /// link (`link_rows.appendRowText`): the sequences at the line's end, and the
 /// zero-width characters after them, draw no cell. The bytes it reads for the
 /// row's last cell, then the bytes it copies, count as work for `checkpoint`
-/// (R2.1).
+/// (RULES H3).
 fn leaveOutOpenersAfterLastCell(alloc: Allocator, out: *std.ArrayList(u8), row_start: usize, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     const written = out.items[row_start..];
     if (std.mem.find(u8, written, notice_osc8_prefix) == null) return;
@@ -1250,7 +1250,7 @@ fn markUnfitCharacters(alloc: Allocator, text: []const u8, cols: u16) Allocator.
 
 /// `markUnfitCharacters`, with the bytes that each step reads counted as work
 /// for `checkpoint`, the marks that a `?` drops with its character too, so a
-/// long text still polls for input (R2.1).
+/// long text still polls for input (RULES H3).
 pub fn markUnfitCharactersInterruptible(
     alloc: Allocator,
     text: []const u8,
@@ -1339,7 +1339,7 @@ fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
 /// `reflowDiffBlock` that counts its work for `checkpoint`: each line break,
 /// the bytes of each line as it reflows them, and the bytes that its pass for
 /// the characters no row holds reads, so a pending key stops a
-/// large diff or one long line (R2.1).
+/// large diff or one long line (RULES H3).
 pub fn reflowDiffBlockInterruptible(alloc: Allocator, text: []const u8, cols: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
     if (cols == 0 or text.len == 0) return alloc.dupe(u8, text);
 
@@ -1379,7 +1379,7 @@ pub fn reflowDiffBlockInterruptible(alloc: Allocator, text: []const u8, cols: u1
 /// `link_rows.appendRowText` that counts the bytes it reads as work for
 /// `checkpoint`, a step at a time while it looks for the row's last cell,
 /// then the bytes it copies before it copies them, so a pending key stops
-/// one long row (R2.1).
+/// one long row (RULES H3).
 fn appendRowTextCounted(
     alloc: Allocator,
     out: *std.ArrayList(u8),
@@ -1544,7 +1544,7 @@ test "a compact command status row closes only a link it holds, at every width" 
 }
 
 // The footer draws a running command's status row each frame, so it reads
-// the line only as far as it needs to see that it fits (R2.1).
+// the line only as far as it needs to see that it fits (RULES H3).
 test "a compact command status row reads a long line only up to the columns it has" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;
@@ -1573,7 +1573,7 @@ fn formatFullToolStatus(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
 
 /// `formatFullToolStatus` that counts its work for `checkpoint`: the call
 /// itself and the bytes of each row it writes, so a pending key stops a long
-/// row in Ctrl+O (R2.1).
+/// row in Ctrl+O (RULES H3).
 fn formatFullToolStatusInterruptible(
     alloc: Allocator,
     text: []const u8,
@@ -1703,7 +1703,7 @@ fn wrapFullToolStatus(
 
 /// `wrapFullToolStatus` that counts its work for `checkpoint`: the call
 /// itself, so that many empty lines count, and the bytes of each row it
-/// writes, so a pending key stops a long row (R2.1).
+/// writes, so a pending key stops a long row (RULES H3).
 pub fn wrapFullToolStatusInterruptible(
     alloc: Allocator,
     text: []const u8,
@@ -1792,7 +1792,7 @@ pub fn renderTableForTranscript(
 /// `renderTableForTranscript` that counts its work for `checkpoint`: in each
 /// pass over the rows, each row, cell, and column as the pass reaches it, and
 /// the bytes it reads there, so a pending key stops a large table, one huge
-/// cell, or a wide row of empty cells (R2.1).
+/// cell, or a wide row of empty cells (RULES H3).
 fn renderTableForTranscriptInterruptible(
     alloc: Allocator,
     table: assistant_presentation.TablePayload,
@@ -1844,12 +1844,12 @@ fn drawnTable(arena: Allocator, table: assistant_presentation.TablePayload, chec
 /// but a tab or a carriage return moves the terminal's cursor, so the rest of
 /// the row would not stand where the layout put it. A tab draws as a space,
 /// and every other control, and an escape that is not a style or a link, as
-/// the escape the markdown parser writes for a model's control (R4.6). A line
+/// the escape the markdown parser writes for a model's control (RULES S8). A line
 /// break stays: it is the cell's own (`table_cell_line_break`), and the
 /// layouts start a new line of the cell there. So a cell draws the same
 /// whatever built it. A long run of text goes out a piece at a time, each
 /// piece counted as work for `checkpoint`, and each tab and line break
-/// counts too, so a pending key stops a huge cell (R2.1).
+/// counts too, so a pending key stops a huge cell (RULES H3).
 fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     var escape_ends: EscapeEnds = .{};
     var start: usize = 0;
@@ -1904,7 +1904,7 @@ fn appendDrawnText(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, 
 /// Where each escape in one text ends (`display_width.ansiSequenceEnd`),
 /// with no byte read twice to find an OSC's end. An OSC ends at the first BEL
 /// or ST after its `ESC ]`, or at the end of the text, so every OSC that
-/// starts before the end of the last one read ends there too (R2.1).
+/// starts before the end of the last one read ends there too (RULES H3).
 const EscapeEnds = struct {
     osc_end: usize = 0,
 
@@ -2023,7 +2023,7 @@ fn renderCodeBlockForTranscript(
 }
 
 /// `checkpoint` counts the bytes of the code's rows as work, so a long code
-/// line still polls for input (R2.1).
+/// line still polls for input (RULES H3).
 fn renderCodeBlockForTranscriptWithTheme(
     alloc: Allocator,
     block: assistant_presentation.CodeBlockPayload,
@@ -2119,7 +2119,7 @@ const VisibleUnit = struct {
 
 /// The first character of `text` that draws a cell. The bytes of each escape
 /// and zero-width character it reads past count as work for `checkpoint`, so
-/// a long run of them, which draws nothing, counts as it reads it (R2.1).
+/// a long run of them, which draws nothing, counts as it reads it (RULES H3).
 fn countedFirstCodeGlyph(text: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) error{InputPending}!?VisibleUnit {
     var index: usize = 0;
     while (index < text.len) {
@@ -2339,7 +2339,7 @@ fn renderUnboxedCode(
 const grid_rule_cell = "─";
 
 /// Writes a boxed grid's border. Each column's bytes count as work for
-/// `checkpoint` as they go, so a pending key stops a wide border (R2.1).
+/// `checkpoint` as they go, so a pending key stops a wide border (RULES H3).
 fn appendTableBorder(alloc: Allocator, out: *std.ArrayList(u8), left: []const u8, middle: []const u8, right: []const u8, widths: []const usize, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     const rule = ansi.mark(shared_theme.current().rule_open, .plain);
     try out.appendSlice(alloc, rule.open);
@@ -2411,7 +2411,7 @@ fn renderBorderlessGrid(alloc: Allocator, table: assistant_presentation.TablePay
 }
 
 /// Copies `bytes` to `out` a quota at a time, each piece counted as work for
-/// `checkpoint` before it goes, so a pending key stops a long copy (R2.1).
+/// `checkpoint` before it goes, so a pending key stops a long copy (RULES H3).
 fn appendCounted(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     var start: usize = 0;
     while (start < bytes.len) {
@@ -2446,7 +2446,7 @@ fn appendBorderlessRow(
 
 /// Writes the rule under a borderless grid's header. Each column's bytes
 /// count as work for `checkpoint` as they go, so a pending key stops a wide
-/// rule (R2.1).
+/// rule (RULES H3).
 fn appendBorderlessRule(alloc: Allocator, out: *std.ArrayList(u8), widths: []const usize, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     const rule = ansi.mark(shared_theme.current().rule_open, .dim);
     try out.appendSlice(alloc, rule.open);
@@ -2551,7 +2551,7 @@ const TableCellLine = struct {
 /// then after a path mark, and inside a word only when no mark fits. Callers
 /// choose widths no narrower than the cell's widest display unit. Each of the
 /// cell's lines, and the bytes each wrapped line takes, count as work for
-/// `checkpoint`, so a pending key stops a huge cell (R2.1).
+/// `checkpoint`, so a pending key stops a huge cell (RULES H3).
 fn wrapTableCell(
     alloc: Allocator,
     cell: []const u8,
@@ -2642,7 +2642,7 @@ fn hasTableCellText(text: []const u8, checkpoint: ?*build_checkpoint.BuildCheckp
 /// continues with a space there, without the spaces before the cut. A word
 /// wider than the line breaks after its last path mark that fits
 /// (`tableTokenCut`). The bytes it reads count as work for `checkpoint`, so a
-/// long run of zero-width characters, which take no width, still polls (R2.1).
+/// long run of zero-width characters, which take no width, still polls (RULES H3).
 fn tableCellCut(text: []const u8, width: usize, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]const u8 {
     const work = build_checkpoint.work(checkpoint);
     const prefix = try display_width.countedPrefixByWidthIgnoringAnsi(text, width, work);
@@ -2930,7 +2930,7 @@ fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePaylo
 /// Writes the part of `text` that fits in `width` as one line. The cut can
 /// drop the closes of the styles and links that part opens, so the line
 /// closes them itself, as a wrapped cell line does (`appendTableCellLine`).
-/// The bytes it reads and copies count as work for `checkpoint` (R2.1).
+/// The bytes it reads and copies count as work for `checkpoint` (RULES H3).
 fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     // A line counts also when it is empty, so a table of many empty fields
     // draws them a quota at a time.
@@ -2992,7 +2992,7 @@ const notice_link_underline_off = "\x1b[24m";
 /// when it closes that link: a close that closes nothing changes no cell, as
 /// `trackNoticeTextStyle` keeps the underline then too. The bytes
 /// it reads for the row's last cell, then the bytes it copies, count as work
-/// for `checkpoint` (R2.1).
+/// for `checkpoint` (RULES H3).
 fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, held: *?[]const u8, open: ?[]const u8, underline: bool, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     const cells_end = try countedRowCellsEnd(text, checkpoint);
     try build_checkpoint.consume(checkpoint, text.len);
@@ -3071,7 +3071,7 @@ fn urlHost(url: []const u8) []const u8 {
     };
 }
 
-/// URL an OSC 8 opener carries, as the one OSC 8 parser reads it (R1.8).
+/// URL an OSC 8 opener carries, as the one OSC 8 parser reads it (RULES A4).
 fn noticeOpenerUrl(opener: []const u8) []const u8 {
     return link_rows.linkAddress(opener) orelse "";
 }
@@ -3092,7 +3092,7 @@ fn appendBareUrlLink(out: *std.ArrayList(u8), alloc: Allocator, url: []const u8,
 /// an OSC 8 link, labeled as appendBareUrlLink describes. In the full view, a
 /// link whose label is not its URL gets the URL after it, so the full
 /// transcript shows where the link goes. The bytes each step reads count as
-/// work for `checkpoint` (R2.1).
+/// work for `checkpoint` (RULES H3).
 fn appendLinkedNoticeText(
     out: *std.ArrayList(u8),
     alloc: Allocator,
@@ -3150,7 +3150,7 @@ fn appendLinkedNoticeText(
 
 /// Notice text with each fx OSC 8 link written as "label (url)", for
 /// plain-text views. The bytes each step reads count as work for
-/// `checkpoint`, so a pending key stops a long notice (R2.1). The
+/// `checkpoint`, so a pending key stops a long notice (RULES H3). The
 /// caller owns the result.
 pub fn noticeLinksAsText(alloc: Allocator, text: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -3524,7 +3524,7 @@ fn renderSemanticNoticeForPresentation(
 /// `renderSemanticNoticeForPresentation` that counts its work for
 /// `checkpoint`: the bytes its link pass reads, each row's bytes, and its
 /// pass for the characters no row holds, so a pending key stops a long notice
-/// (R2.1).
+/// (RULES H3).
 fn renderSemanticNoticeForPresentationInterruptible(
     alloc: Allocator,
     notice: types.SemanticNotice,
@@ -4874,7 +4874,7 @@ fn appendTailEntries(
                             .{ @tagName(block.kind), total_rows, max_rows, slot.preview_entry != null },
                         );
                     }
-                    // Paused: skip rendering the growing incoming block (R2.1)
+                    // Paused: skip rendering the growing incoming block (RULES H3)
                     // and keep the fitting portion of the frozen preview visible.
                     if (slot.preview_entry) |saved| {
                         if (try fitSavedPreview(alloc, saved, cols, styles, gap_rows, max_rows, checkpoint)) |fitted| {
@@ -4945,7 +4945,7 @@ pub fn renderEntriesToBytes(
     return (try renderEntries(alloc, entries, cols, styles, .{})).bytes;
 }
 
-/// `renderEntriesToBytes` that counts its work for `checkpoint` (R2.1).
+/// `renderEntriesToBytes` that counts its work for `checkpoint` (RULES H3).
 pub fn renderEntriesToBytesInterruptible(
     alloc: Allocator,
     entries: []const TranscriptEntry,
@@ -5244,7 +5244,7 @@ test "interruptible compact preparation checks inside one oversized assistant en
 // The raw rows, a diff, and a code block that draw a character as `?` drop
 // its marks, with the tabs before them, in one step, and count that run on
 // the checkpoint as the reply wrap does, so a key pressed while they read a
-// long run stops them (R2.1).
+// long run stops them (RULES H3).
 test "a pending key stops the raw rows, a diff, and a code block while they drop the marks after a ?" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -5287,7 +5287,7 @@ test "a pending key stops the raw rows, a diff, and a code block while they drop
 }
 
 // A code line that holds only escapes counts as work, so a key pressed
-// meanwhile stops the block (R2.1).
+// meanwhile stops the block (RULES H3).
 test "a pending key stops a code block whose line holds only escapes" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -5332,7 +5332,7 @@ test "a pending key stops a code block whose line holds only escapes" {
 }
 
 // An empty code line counts as work, so a key pressed while a block of
-// blank lines draws stops it (R2.1).
+// blank lines draws stops it (RULES H3).
 test "a pending key stops a code block of blank lines" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -12145,7 +12145,7 @@ test "sgrEndsStyles reads every short SGR of digits, semicolons, and colons by t
 // A diff's reflow counts all its work, not only its pass for the characters
 // no row holds, which runs at one column, and the full tool status wrap
 // counts its work too, so a pending key does not wait for a large diff or a
-// long row (R2.1).
+// long row (RULES H3).
 test "a pending key stops a diff's reflow and a full tool status wrap, which draw the same rows with no key pending" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -12207,7 +12207,7 @@ test "a pending key stops a diff's reflow and a full tool status wrap, which dra
 // Ctrl+O draws a tool status, a table, and an answered question with a
 // checkpoint, and a diff's reflow counts a line as it draws it, so a pending
 // key does not wait for a long row, a large table, many answers, or one long
-// diff line (R2.1).
+// diff line (RULES H3).
 /// Polls for input, and keeps the most display units read before a poll,
 /// between two polls, or after the last.
 const UnitReadProbe = struct {
@@ -12344,7 +12344,7 @@ fn testWords(arena: Allocator, bytes: usize, urls: TestUrls) ![]u8 {
 
 // A notice draws with the checkpoint, also in the compact transcript's
 // build, which passes one, so a pending key does not wait for a long notice
-// (R2.1).
+// (RULES H3).
 test "a notice polls for input within a bounded number of reads, and draws the same rows with no key pending" {
     const alloc = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
@@ -12385,7 +12385,7 @@ test "a notice polls for input within a bounded number of reads, and draws the s
 
 // Ctrl+O counts a table row, a Markdown question, and a diff line it cannot
 // fit as it reads them, so no huge cell, question, or linked line is read
-// whole between two polls (R2.1).
+// whole between two polls (RULES H3).
 test "Ctrl+O polls for input within a bounded number of reads inside one huge table cell, Markdown question, or diff line" {
     const alloc = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
@@ -12482,7 +12482,7 @@ test "Ctrl+O polls for input within a bounded number of reads inside one huge ta
 // Each layout draws every column of a row, also the ones a short row holds
 // no cell for, so a table row counts its columns and not only its cells'
 // bytes, and a pending key does not wait for a table of many columns and few
-// cells (R2.1).
+// cells (RULES H3).
 test "a pending key stops a table of many columns whose rows hold no cells" {
     const alloc = std.testing.allocator;
     const quota = build_checkpoint.work_quota;
@@ -12556,7 +12556,7 @@ fn testLinkedRow(alloc: Allocator, text_bytes: usize) ![]u8 {
 
 // A table cell's line, a cut field, a notice's topic, and a tool row count
 // as they read a linked row for its last cell, so a pending key does not
-// wait for one long linked row (R2.1).
+// wait for one long linked row (RULES H3).
 test "a table cell line, a cut field, a notice topic, and a tool row poll while they read a long linked row" {
     const alloc = std.testing.allocator;
     const text_bytes = 16 * build_checkpoint.work_quota;
@@ -12625,7 +12625,7 @@ const PollCountProbe = struct {
 };
 
 // A cell's tab or line break counts as work where the table draws or wraps
-// the cell, so one huge cell of them does not run between two polls (R2.1).
+// the cell, so one huge cell of them does not run between two polls (RULES H3).
 test "a table counts each tab and line break of one huge cell as it draws and wraps the cell" {
     const alloc = std.testing.allocator;
     const quota = build_checkpoint.work_quota;
@@ -12660,7 +12660,7 @@ fn testZeroWidthRun(arena: Allocator, bytes: usize) ![]u8 {
 
 // A cell's wrap counts the zero-width runs before and after a character it
 // draws in bounded steps, and does not cut and check the line from its start
-// again with no count, so a pending key never waits on them (R2.1).
+// again with no count, so a pending key never waits on them (RULES H3).
 test "a table cell's wrap polls within a bounded number of reads inside zero-width runs around its text" {
     const alloc = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
@@ -12696,7 +12696,7 @@ test "a table cell's wrap polls within a bounded number of reads inside zero-wid
 // On a screen of one or two columns, a field's cut counts the zero-width
 // characters of a label, or of a value after an empty label, and the field
 // counts its copy of the value, so a pending key does not wait for them
-// (R2.1).
+// (RULES H3).
 test "a table on a screen of one or two columns polls within a bounded number of reads inside a zero-width label or value" {
     const alloc = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
@@ -12738,7 +12738,7 @@ test "a table on a screen of one or two columns polls within a bounded number of
 }
 
 // A notice row that takes a link back, and a table cell's line that does,
-// count the zero-width characters before the row's first cell (R2.1).
+// count the zero-width characters before the row's first cell (RULES H3).
 test "a notice row and a table cell's line that take a link back poll within a bounded number of reads before their first cell" {
     const alloc = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
@@ -12789,7 +12789,7 @@ const OutputGrowthProbe = struct {
 
 // A boxed grid counts each border it writes, and a borderless grid its rule
 // and its body, so a pending key does not wait for a wide border or rule or
-// a long body (R2.1).
+// a long body (RULES H3).
 test "a grid polls for input while it writes a border, a rule, or its body" {
     const alloc = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
@@ -12831,7 +12831,7 @@ test "a grid polls for input while it writes a border, a rule, or its body" {
 }
 
 // A code row counts as it cuts its line and looks for its first character,
-// so a run of zero-width characters does not run between two polls (R2.1).
+// so a run of zero-width characters does not run between two polls (RULES H3).
 test "a code row polls within a bounded number of reads inside zero-width runs around its text" {
     const alloc = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
@@ -12868,7 +12868,7 @@ test "a code row polls within a bounded number of reads inside zero-width runs a
 }
 
 // A diff line's last row counts as it is read again for a link opener after
-// its last cell (R2.1).
+// its last cell (RULES H3).
 test "a diff line's last row polls within a bounded number of reads while it looks for an opener after its last cell" {
     const alloc = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
@@ -12901,7 +12901,7 @@ test "a diff line's last row polls within a bounded number of reads while it loo
 // A table header line with no link counts as it copies its text, a tool row
 // that stands for a character it has no room for counts as it copies the
 // bytes before it, and the check whether a tool row draws a cell counts as it
-// reads the row (R2.1).
+// reads the row (RULES H3).
 test "a table header line, a tool row's left-out character, and a tool row's draw check poll on a long row" {
     const alloc = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);

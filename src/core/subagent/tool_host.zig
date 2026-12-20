@@ -102,7 +102,7 @@ fn mailArrivedText(alloc: Allocator, senders: MailSenders, read: MailRead) ![]u8
 /// no reply with visible text came after it, and no model step has followed
 /// the result of a `wait` fx held back for it. fx knows that result by its
 /// own record, `held_wait_id`, since a tool result's words alone are data
-/// (R4.4). So every `wait` is held back until the model writes visible text
+/// (RULES S2). So every `wait` is held back until the model writes visible text
 /// or a model step follows a held result, whether a step's calls run one by
 /// one or together. After fx resumes an interrupted session it has no
 /// record, so it can hold back once more.
@@ -458,7 +458,7 @@ const UnansweredApprovalCheck = struct {
 /// person about an approval main's turn left unanswered.
 const unanswered_cancelled_approval_feedback = "The prompt was cancelled before this request was answered.";
 
-/// What a child reads when main's own check could not be made (R4.2).
+/// What a child reads when main's own check could not be made (RULES S1).
 const unchecked_approval_feedback = "fx could not check this request against your parent's permissions, so it was refused.";
 
 /// What a subagent reads when its parent stopped it before answering.
@@ -1571,7 +1571,7 @@ pub const Runtime = struct {
 
     /// fx ask's fallback: refuses every approval request main's turn left
     /// unanswered, with the reason the subagents read, and returns how many.
-    /// Logged so none is dropped silently (RULES.md R3.8).
+    /// Logged so none is dropped silently (RULES.md D9).
     pub fn refuseUnansweredApprovals(self: *Runtime) usize {
         const counts = self.approvals.refuseNoted(self.root_id, unanswered_approval_feedback);
         debug_trace.eventf("mailbox", "approvals_refused_unanswered", .{}, "owner={s} refused={d} gone={d}", .{ self.ownerName(), counts.accepted, counts.gone });
@@ -1591,7 +1591,7 @@ pub const Runtime = struct {
     /// acts on), without holding `admission_mutex` or the state-store lock
     /// while waiting for the person, and resolves each request with the answer
     /// (`tests/tla/subagent/ParentApproval.tla` `AskClient`). Logged so none is
-    /// dropped silently (RULES.md R3.8).
+    /// dropped silently (RULES.md D9).
     pub fn askUnansweredApprovals(
         self: *Runtime,
         cancel: ?*const std.atomic.Value(bool),
@@ -3405,10 +3405,10 @@ pub const Runtime = struct {
     }
 
     /// `approve` and `deny`: answers the one approval request `agent` waits
-    /// on. `approve` carries the parent's own authority (RULES.md R4.1,
-    /// R4.3): the subagent's exact call is checked as if the parent made it,
+    /// on. `approve` carries the parent's own authority (RULES.md S1,
+    /// RULES S7): the subagent's exact call is checked as if the parent made it,
     /// and a check that refuses, fails, or cannot be made refuses the request
-    /// (R4.2). `deny` only refuses, so it needs no check. The request is
+    /// (RULES S1). `deny` only refuses, so it needs no check. The request is
     /// allowed once, or refused with the reason the child reads.
     fn answerApproval(
         self: *Runtime,
@@ -4041,7 +4041,7 @@ pub const Runtime = struct {
 
     /// Tells the owner that child `child_id` needs the person for `reason`,
     /// such as an MCP server asking for input. `reason` is a fixed sentence
-    /// for the kind, never an item's text, a field value or a URL (R4.8).
+    /// for the kind, never an item's text, a field value or a URL (RULES S3).
     pub fn noteChildNeedsUser(self: *Runtime, child_id: []const u8, name: []const u8, reason: []const u8) void {
         const sink = self.report_sink orelse return debug_trace.logf("mailbox", "needs_user note dropped child={s} reason=no_parent", .{child_id});
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -5257,7 +5257,7 @@ pub const test_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .
 /// lets its holds go before they run out too.
 pub const test_hold_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
 
-/// A thread that a test starts, joined on every way out of the test (R3.9):
+/// A thread that a test starts, joined on every way out of the test (RULES D7):
 /// `defer thread.end()` goes right after `start`. On a way out before the
 /// test joined it, such as a failed check, `end` lets the thread go with
 /// `release` and joins it, so it never waits for a hold that the check left
@@ -7666,7 +7666,7 @@ test "the parent's stop ends a turn the user started on the child's screen, whic
     try std.testing.expect(!runtime.anyWorking());
 }
 
-test "the parent's stop of a running turn the user typed, while another prompt waits behind it, stops the running turn and not the waiting one (R2.4, D108)" {
+test "the parent's stop of a running turn the user typed, while another prompt waits behind it, stops the running turn and not the waiting one (RULES D6; D108)" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -7727,7 +7727,7 @@ test "the parent's stop of a running turn the user typed, while another prompt w
     worker.finishProcessing();
 }
 
-test "the parent's stop of a turn the user typed on the child's screen, before the child's worker takes it, stops that turn from its start (R2.4, D108)" {
+test "the parent's stop of a turn the user typed on the child's screen, before the child's worker takes it, stops that turn from its start (RULES D6; D108)" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -16550,7 +16550,7 @@ test "askUnansweredApprovals only asks approvals noted on entry and leaves new o
 }
 
 /// Posts a note to the owner as child `child_id`'s own message, and traces one
-/// the sink lost, naming the kind of note and the error (`R3.8`).
+/// the sink lost, naming the kind of note and the error (`RULES D9`).
 fn postNote(runtime: *Runtime, sink: ReportSink, child_id: []const u8, name: []const u8, text: []const u8, kind: []const u8) void {
     sink.post(runtime, .{ .message = .{ .to = .owner, .agent = name, .child_id = child_id, .text = text } }) catch |err|
         debug_trace.logf("mailbox", "note lost child={s} kind={s} err={s}", .{ child_id, kind, @errorName(err) });

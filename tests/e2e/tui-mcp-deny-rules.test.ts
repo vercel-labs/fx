@@ -183,7 +183,7 @@ test.skipIf(!tmuxAvailable())("in the TUI the menu leaves out a tool a deny rule
   expect(prompt).not.toContain("- fixture (1 tool)");
 }, 120_000);
 
-// A subagent works under its own admission, not main's mode (RULES.md R4.3):
+// A subagent works under its own admission, not main's mode (RULES.md S7):
 // its menu names only the servers its profile gives it, and its own mode's
 // deny rule hides a tool there though main, in full access, reads no rule.
 test.skipIf(!tmuxAvailable())("in the TUI a subagent's menu names only its profile's servers and leaves out a tool its own mode's deny rule hides, while main runs in full access", async () => {

@@ -20,7 +20,7 @@ const current_schema_version: u32 = 2;
 /// Hard cap for one session's monitor snapshot (2 MiB): fits all 16 max-valid
 /// entries even under worst-case 6x JSON control-character escaping across
 /// 4 KiB command/prompt, 32 KiB `start_args_json`, 1 KiB `until`, and 4 KiB
-/// `workspace_root` with zero silent truncation (RULES.md R3.7).
+/// `workspace_root` with zero silent truncation (RULES.md D8).
 pub const max_file_bytes: usize = 2 * 1024 * 1024;
 const max_fuzz_input_bytes: usize = 96 * 1024;
 pub const max_entries: usize = 16;
@@ -115,7 +115,7 @@ pub const Loaded = struct {
 };
 
 /// Result of loading a session's monitor record. Distinguishes missing files
-/// from damaged, oversized, wrong-session, and newer-version files (R3.5).
+/// from damaged, oversized, wrong-session, and newer-version files (RULES H2).
 const LoadStatus = union(enum) {
     missing,
     loaded: Loaded,
@@ -138,7 +138,7 @@ pub const PauseKind = enum {
     uncertain,
 };
 
-/// Pure pre-admission recovery plan for one saved entry (R1.5: no I/O, no
+/// Pure pre-admission recovery plan for one saved entry (RULES A2: no I/O, no
 /// clock, no allocation).
 const PreAdmissionPlan = union(enum) {
     needs_admission,
@@ -147,7 +147,7 @@ const PreAdmissionPlan = union(enum) {
     skip_invalid,
 };
 
-/// Pure pre-admission recovery check (R1.5). `approved` says whether fx's
+/// Pure pre-admission recovery check (RULES A2). `approved` says whether fx's
 /// approvals cover this exact entry; without one it never starts. Overdue
 /// schedules and reminders proceed to `.needs_admission` so normal polling
 /// performs one coalesced check after current authority is verified.
@@ -265,7 +265,7 @@ fn parseHexU64(raw: []const u8) ?u64 {
 
 /// Verifies that `args_json` is a reminder start call matching `entry`'s
 /// cadence and prompt (with no command), so tampered snapshot data cannot
-/// evade a saved-session permission rule (R4.2, R4.4).
+/// evade a saved-session permission rule (RULES S1, RULES S2).
 fn startArgsMatchesReminder(alloc: Allocator, args_json: []const u8, entry: Entry) bool {
     const expected_every = entry.every orelse return false;
     const expected_prompt = entry.prompt orelse return false;
@@ -371,7 +371,7 @@ const max_approvals_bytes: usize = 4096;
 /// SHA-256 digest of every field a start call names and of where it runs
 /// (workspace, placement, profile). A changed field, another session, or a
 /// moved monitor gives another digest, so an approval covers only the exact
-/// monitor fx started (R4.2).
+/// monitor fx started (RULES S1).
 fn approvalDigest(session_id: []const u8, entry: Entry) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     const kind: []const u8 = if (entry.kind) |k| @tagName(k) else "";
@@ -540,7 +540,7 @@ fn encode(alloc: Allocator, next_id: u64, entries: []const Entry) ![]u8 {
 /// Encodes either a v2 session-owned snapshot (when `session_id != null`) or
 /// an unversioned legacy record (when `session_id == null`). For v2 snapshots,
 /// never silently truncates any field: returns `error.RecordTooLarge` if any
-/// field, entry count, or total byte count exceeds its bound (R3.7).
+/// field, entry count, or total byte count exceeds its bound (RULES D8).
 /// Caller owns the result.
 noinline fn writeField(json: *std.json.Stringify, name: []const u8, value: anytype) std.Io.Writer.Error!void {
     try json.objectField(name);
@@ -666,7 +666,7 @@ fn writeEntry(json: *std.json.Stringify, entry: Entry, is_v2: bool) std.Io.Write
 /// Decodes `bytes` into a typed `LoadStatus`. When `expected_session_id` is
 /// given, a v2 snapshot whose `session_id` differs returns `.session_mismatch`.
 /// V2 snapshots are validated strictly with no silent truncation; older
-/// unversioned records stay readable as `.legacy` (R3.5).
+/// unversioned records stay readable as `.legacy` (RULES H2).
 fn decodeStatus(alloc: Allocator, bytes: []const u8, expected_session_id: ?[]const u8) LoadStatus {
     var loaded: Loaded = .{ .arena = .init(alloc), .entries = &.{} };
     var unsupported_version: i64 = 0;
@@ -907,7 +907,7 @@ fn parseBaseline(bval: std.json.Value) ?Baseline {
 /// The monitors `bytes` holds, or null when it is not a record. A
 /// current-format snapshot may hold no monitors; an older record with none
 /// is null. An entry without a command is skipped. Older records without
-/// `next_id`, `id`, or `until` (or with `shell-N` ids) stay readable (R3.5).
+/// `next_id`, `id`, or `until` (or with `shell-N` ids) stay readable (RULES H2).
 fn decode(alloc: Allocator, bytes: []const u8) ?Loaded {
     return switch (decodeStatus(alloc, bytes, null)) {
         .loaded => |loaded| loaded,
@@ -1268,7 +1268,7 @@ test "scheduled command and reminder records round-trip and stay compatible with
     try std.testing.expectEqualStrings("1d", loaded.entries[1].every.?);
     try std.testing.expectEqualStrings("", loaded.entries[1].command);
 
-    // Old pre-schedule shell-N record stays readable (RULES.md R3.5).
+    // Old pre-schedule shell-N record stays readable (RULES.md H2).
     var old = decode(alloc, "{\"monitors\":[{\"id\":\"shell-2\",\"label\":\"ci\",\"command\":\"gh pr checks 1 --watch\"}]}").?;
     defer old.deinit();
     try std.testing.expectEqual(@as(usize, 1), old.entries.len);
@@ -1351,7 +1351,7 @@ test "v2 snapshot encodes all recovery fields losslessly and validates session o
 
     // Wrong session owner is rejected cleanly.
     try std.testing.expectEqual(LoadStatus.session_mismatch, decodeStatus(alloc, text, "sess_other"));
-    // Newer unknown schema version is distinguished from malformed data (R3.5).
+    // Newer unknown schema version is distinguished from malformed data (RULES H2).
     const newer = "{\"schema_version\":99,\"session_id\":\"sess_alpha\",\"monitors\":[{\"id\":\"mon-1\",\"kind\":\"reminder\",\"label\":\"x\",\"every\":\"1d\",\"prompt\":\"y\"}]}";
     switch (decodeStatus(alloc, newer, "sess_alpha")) {
         .unsupported_version => |ver| try std.testing.expectEqual(@as(i64, 99), ver),

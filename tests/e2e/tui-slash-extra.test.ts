@@ -118,7 +118,7 @@ describe.skipIf(!tmuxAvailable())("tui: skills command recovery", () => {
         const fx = session.processPid();
 
         // TmuxSession runs fx with the strict input loop guard, so a clone the
-        // input loop waits for ends fx (RULES.md R2.1).
+        // input loop waits for ends fx (RULES.md H3).
         await session.sendText(`/skills install ${fixture.heldUrl}`);
         await session.waitForText(`Installing from ${fixture.heldUrl}...`, 5_000);
         await session.waitForPane(() => fixture.heldRequests() > 0 && cloneProcesses(fixture.heldUrl).length > 0, 10_000);
@@ -173,7 +173,7 @@ describe.skipIf(!tmuxAvailable())("tui: skills command recovery", () => {
         const heldClone = cloneProcesses(fixture.heldUrl);
 
         // The exit stops the clone through the process door and does not wait
-        // for its time limit (RULES.md R2.5).
+        // for its time limit (RULES.md P2).
         const quitAt = Date.now();
         await session.sendText("/quit");
         expect(await waitForCondition(() => !processRuns(fx), TIMEOUT)).toBe(true);

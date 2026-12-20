@@ -358,7 +358,7 @@ pub fn classifyHttpFailure(
     // The classify cuts the body's message at spaces and can quote a model
     // name from it, so the held key is masked over the whole body first: a
     // cut of a key that holds a space would leave a half no mask finds
-    // (RULES.md R4.8). Every step below reads this copy.
+    // (RULES.md S3). Every step below reads this copy.
     var key_slot: [1][]const u8 = undefined;
     const masked_body = try chat_completions_protocol.maskedForCut(alloc, raw_body, chat_completions_protocol.secretList(&key_slot, credential_secret));
     defer secret.zeroAndFree(alloc, masked_body);
@@ -537,7 +537,7 @@ fn extractRedactedRefusalDetail(
     const masked_body = try chat_completions_protocol.maskedForCut(alloc, body, secrets);
     defer secret.zeroAndFree(alloc, masked_body);
     // The bound keeps no start of a key fx does not hold, which only a mask
-    // of the shown text can find, and only whole (R4.8). The cut below adds
+    // of the shown text can find, and only whole (RULES S3). The cut below adds
     // a `...` marker, by which that mask finds a key the cut splits.
     const bounded = masked_body[0..text_utils.secretSafePrefixLen(masked_body, max_refusal_parse_bytes)];
     // The parse decodes escapes, so it and the message it copies out can

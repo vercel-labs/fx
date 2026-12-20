@@ -365,7 +365,7 @@ const fuzz_alias_bytes = 512;
 
 /// `words`, `guess`, and `missingText` on fuzzed bytes: an alias, then a
 /// server hint, a server name, and a tool name. Every line is terminal-safe
-/// text (R4.6). The words for a known MCP call are never empty and never hold
+/// text (RULES S8). The words for a known MCP call are never empty and never hold
 /// its alias, with or without a hint; with names a host gave they are never
 /// empty either. A guess that reads holds no alias either, and with no names
 /// the words are the guess, or "an MCP tool" when there is none.

@@ -141,7 +141,7 @@ pub fn read(alloc: Allocator, dir: []const u8, key: Key) !?[][]u8 {
 /// Replaces the names kept in the absolute folder `dir` for `key` with
 /// `names`, in a private folder. It renames a synced file into place, so a
 /// crash leaves the old names or the new ones, never part of them
-/// (`RULES.md` R3.4).
+/// (`RULES.md` H1).
 pub fn write(alloc: Allocator, dir: []const u8, key: Key, names: []const []const u8) !void {
     const bytes = try encodeAlloc(alloc, names);
     defer alloc.free(bytes);

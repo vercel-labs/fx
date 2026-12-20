@@ -148,7 +148,7 @@ fn restoreFoundTty(fd: std.posix.fd_t) void {
 /// among them, restores terminal state, installs the default disposition,
 /// and re-raises. A terminal is left to its launcher's watchdog, which ends
 /// the shell's group once fx's end closes its pipe. The closer reaches this
-/// too, so the TUI's close path stops hook groups as well (R3.9). Must remain
+/// too, so the TUI's close path stops hook groups as well (RULES D7). Must remain
 /// async-signal-safe: only `kill(2)`, `tcsetattr(3)`, `write(2)`,
 /// `sigaction(2)`, and `raise(3)`.
 fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.SIG) void {
@@ -305,7 +305,7 @@ pub fn noteExitSaveFailure() void {
 const ExitLastWords = struct {
     /// The notices no frame showed yet, one a line (`OwedNotices.take`).
     owed_notices: []const u8 = "",
-    /// The prompts the exit drops that no session keeps (R3.8).
+    /// The prompts the exit drops that no session keeps (RULES D9).
     dropped_prompts: ExitPrompts,
     /// The resume line the exit's close prints, in fx's own theme, or null
     /// when it prints none.
@@ -339,7 +339,7 @@ const owed_left_out_room = 64;
 /// another agent before a frame leaves them owed. An agent that closes leaves its own for the exit (`closed`): no frame
 /// can show them any more, and a session log keeps no such notice, so the exit is the one place left to show them. The
 /// exit writes the ones left first among its last words, so an input pass that writes a notice and then ends fx, such
-/// as a second `/close` right after the first, does not lose it (R3.8).
+/// as a second `/close` right after the first, does not lose it (RULES D9).
 pub const OwedNotices = struct {
     const max_entries = 64;
     /// The closing reset for a body with a style of its own, so none reaches the lines after it.
@@ -548,7 +548,7 @@ fn writeExitScreen(bytes: []const u8) void {
     _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
 }
 
-/// The prompts the person typed that the exit drops, by where they were, counted when the exit begins (R3.8). A
+/// The prompts the person typed that the exit drops, by where they were, counted when the exit begins (RULES D9). A
 /// queued prompt the session log keeps is not here: it comes back when its session is reopened.
 pub const ExitPrompts = struct {
     /// Prompts that had not started, which no worker had.
@@ -572,7 +572,7 @@ pub const ExitPrompts = struct {
 pub const exit_prompts_line_max_bytes = 512;
 
 /// The line that says which prompts the exit drops, one sentence for each group, written into `buffer`, or null
-/// for none (R3.8). Each sentence says what happens to its prompts, and only what is true for them.
+/// for none (RULES D9). Each sentence says what happens to its prompts, and only what is true for them.
 pub fn unsentPromptsLine(buffer: []u8, prompts: ExitPrompts) ?[]const u8 {
     if (!prompts.any()) return null;
     var w = std.Io.Writer.fixed(buffer);
@@ -1419,7 +1419,7 @@ test "the last shutdown report write traces its start, its failure, and its end 
 
     var trace = ShutdownStageTrace.init();
     trace.begin("session_close");
-    // Best effort: a write that fails never fails exit (R7.1).
+    // Best effort: a write that fails never fails exit (RULES V2).
     writeLastShutdownReport(alloc, &trace);
 
     const trace_text = switch (io_mod.readRegularFile(alloc, trace_path, 64 * 1024)) {
@@ -1481,7 +1481,7 @@ pub fn suspendToJobControl(
 
 /// Stops fx for Ctrl+Z. A stop the kernel discards still leads to the
 /// resume's redraw, so the person's key does nothing: before the raise, fx
-/// traces that this is likely and why (R3.8). The raise happens in every
+/// traces that this is likely and why (RULES D9). The raise happens in every
 /// case, so the trace never changes what Ctrl+Z does.
 fn stopForJobControl() void {
     if (job_stop.forecast()) |reason| job_stop.trace("app", reason);
@@ -2484,7 +2484,7 @@ fn uninstallWaitsAfterCloseForTest(sig: std.posix.SIG) !bool {
         }
     };
     var uninstaller = Uninstaller{};
-    // An owned task, awaited below (RULES.md R3.9).
+    // An owned task, awaited below (RULES.md D7).
     var task = try std.testing.io.concurrent(Uninstaller.run, .{&uninstaller});
     while (closer.heldClaimsForTest() == 0 and !uninstaller.returned.load(.seq_cst)) {
         // A failed yield only makes this wait look again sooner.

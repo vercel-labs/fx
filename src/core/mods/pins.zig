@@ -8,7 +8,7 @@
 //! the same pin file and keeps any version whose pin is held.
 //!
 //! Imports only `std` and `manifest.zig` so `store.zig` and TLA+ labs stay
-//! standalone (`RULES.md` R1.7, R3.9).
+//! standalone (`RULES.md` A3, RULES D7).
 
 const std = @import("std");
 const manifest = @import("manifest.zig");

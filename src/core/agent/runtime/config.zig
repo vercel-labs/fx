@@ -121,7 +121,7 @@ pub const Config = struct {
 };
 
 // The turn's settings have one owner, the job's `AgentTurnSettings`
-// (RULES.md R1.8): `Config`, the tool context and a tool call's request hold
+// (RULES.md A4): `Config`, the tool context and a tool call's request hold
 // none of them, so neither the loop nor a tool can read a second copy. A tool
 // call brings the job's own (`ToolExecutionRequest.agent_settings`), and the
 // tool context keeps them whole, in `agent_settings`.

@@ -121,10 +121,10 @@ const AckStatus = enum {
 pub const key_bytes = 32;
 pub const Key = [key_bytes]u8;
 const key_hex_bytes = key_bytes * 2;
-/// How long startup waits for the key (RULES.md R2.3).
+/// How long startup waits for the key (RULES.md D10).
 const key_read_timeout_ms: i64 = 2000;
 /// The most command ids one key takes, across the upgrade relaunches that
-/// keep it, to refuse replays (RULES.md R3.7). Bounded so a relaunch's
+/// keep it, to refuse replays (RULES.md D8). Bounded so a relaunch's
 /// handoff fits in one pipe buffer. Past it, only a quit that ends fx at
 /// once still applies (`pastCapAdmits`).
 const max_seen_commands: usize = 2000;
@@ -275,7 +275,7 @@ fn handoffField(word: ?[]const u8, name: []const u8) error{ControlKeyInvalid}!u6
 /// zeroes it before it frees it.
 fn encodeHandoff(alloc: Allocator, key: *const Key, wait_seq: u64, next_request_id: u64, seen: *const SeenSet) ![]u8 {
     // The writer gives back each block it grows out of, and the key is in
-    // each, so every block is wiped (R4.8). The result comes from `alloc`.
+    // each, so every block is wiped (RULES S3). The result comes from `alloc`.
     var wiping: secret.Wiping = .init(alloc);
     var out: std.Io.Writer.Allocating = .init(wiping.allocator());
     errdefer out.deinit();
@@ -627,7 +627,7 @@ fn decodeCommand(arena: Allocator, bytes: []const u8) !Command {
         else
             return error.InvalidCommand;
         // An allow without the prompt's wait id and the request's id could
-        // allow a request the caller never saw (RULES.md R4.2); a deny needs
+        // allow a request the caller never saw (RULES.md S1); a deny needs
         // neither.
         if (decision != .deny and (wait_id == null or request_id == null)) return error.InvalidCommand;
         return .{
@@ -870,7 +870,7 @@ fn hashField(hmac: *HmacSha256, value: ?[]const u8) void {
 }
 
 /// Whether wait.json can show what an allow would authorize: an MCP call
-/// needs its server, its tool, and its argument preview (RULES.md R4.2).
+/// needs its server, its tool, and its argument preview (RULES.md S1).
 fn approvalDetailsComplete(request: permission_request.PermissionRequest) bool {
     if (request.mcp_tool == null and request.tool_arguments_preview == null) return true;
     return request.mcp_tool != null and request.tool_arguments_preview != null;
@@ -1102,7 +1102,7 @@ pub fn Runtime(comptime App: type) type {
             if (!app.control.enabled()) return;
             // The first instance's close ended main's session for good, and
             // with it the control session: its wait.json goes, and commands
-            // stay in inbox/ (RULES.md R3.8, R3.9).
+            // stay in inbox/ (RULES.md D9, RULES D7).
             if (!AgentsRt.firstOpen(app)) {
                 app.control.leaveSession(app.alloc);
                 return;
@@ -1170,7 +1170,7 @@ pub fn Runtime(comptime App: type) type {
             const dirs = openSessionDirs(root_dir, session_id) catch |err| {
                 // The notice is main's, so the control dir stays on, and a
                 // later tick tries again at the poll's pace, until main's
-                // screen can take it (RULES.md R2.1).
+                // screen can take it (RULES.md H3).
                 if (!AgentsRt.mainReachable(app)) {
                     debug_trace.logf("control", "init_failed err={s} notice_deferred reason={s}", .{ @errorName(err), mainUnreachableReason(app) });
                     app.control.next_poll_ms = now + poll_interval_ms;
@@ -1195,7 +1195,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Says once, on main's own transcript, that the control dir cannot be
-        /// used (RULES.md R1.8, R2.3). Call it only while `mainReachable`.
+        /// used (RULES.md A4, RULES D10). Call it only while `mainReachable`.
         fn noteSetupFailed(app: *App, root_dir: []const u8, err: anyerror) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             var buffer: [512]u8 = undefined;
@@ -1411,7 +1411,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Moves a command fx did not apply from inbox/ to rejected/, after its
-        /// ack, so it is never dropped unseen (RULES.md R3.8). A command that
+        /// ack, so it is never dropped unseen (RULES.md D9). A command that
         /// cannot move is deleted, so it is not read again on every poll.
         fn keepRejected(dirs: SessionDirs, name: []const u8, reason: []const u8) void {
             const io = io_mod.getIo();
@@ -1464,7 +1464,7 @@ pub fn Runtime(comptime App: type) type {
                 };
                 defer app.alloc.free(output);
                 // From here the command is seen, so a later poll would take
-                // it for a replay: every failure acks it now (RULES.md R3.8).
+                // it for a replay: every failure acks it now (RULES.md D9).
                 const answered = answeredResult(app, agent, arena, open, output) catch |err| {
                     debug_trace.logf("control", "resumed_answer_unsaved id={s} err={s}", .{ cmd.id, @errorName(err) });
                     refuseResumedAnswer(app, dirs, cmd, name, "resume_failed");
@@ -1494,7 +1494,7 @@ pub fn Runtime(comptime App: type) type {
         /// The result `output`, the answer that waited for `open`, gives, as
         /// a live answer's result is made: within the turn's
         /// `max_tool_result_bytes`, its whole body in the session behind a
-        /// preview's handle when it is larger (RULES.md R3.7). Owned by
+        /// preview's handle when it is larger (RULES.md D8). Owned by
         /// `app.alloc`.
         fn answeredResult(app: *App, agent: *AppAgent, arena: Allocator, open: OpenAskCall, output: []const u8) !types.PersistedToolResult {
             const settings = try agent.worker.turnSettingsCopy(arena);

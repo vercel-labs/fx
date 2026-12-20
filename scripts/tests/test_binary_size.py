@@ -431,7 +431,7 @@ def keep_before_save(workflow: str) -> str:
     save. The save step must be there as its whole `uses:` line at its step
     key indent, so a save that is gone raises instead of ending the text at a
     comment of it. The text ends at the first other line that names a cache
-    save, in any form, so a second save before the copy cuts it short (R7.4);
+    save, in any form, so a second save before the copy cuts it short (RULES M2);
     a comment line is not a save."""
     keep = step_index(workflow, KEEP_STEP)
     step_index(workflow, SAVE_USES)

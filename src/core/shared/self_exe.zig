@@ -364,7 +364,7 @@ test "naming the installed fx never opens a named pipe at the marked path, and d
     try makePipeForTest(pipe);
 
     var watch: PipeWriterWatch = .{ .path = pipe };
-    // An owned task, awaited below (RULES.md R3.9).
+    // An owned task, awaited below (RULES.md D7).
     var task = try std.testing.io.concurrent(PipeWriterWatch.run, .{&watch});
     const named = withoutDeletedSuffix(pipe);
     watch.done.store(true, .release);
@@ -385,7 +385,7 @@ test "the peer path check never opens a named pipe at the marked path" {
     try makePipeForTest(pipe);
 
     var watch: PipeWriterWatch = .{ .path = pipe };
-    // An owned task, awaited below (RULES.md R3.9).
+    // An owned task, awaited below (RULES.md D7).
     var task = try std.testing.io.concurrent(PipeWriterWatch.run, .{&watch});
     const taken = onDiskPathIsThisFx(pipe);
     watch.done.store(true, .release);

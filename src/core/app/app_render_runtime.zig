@@ -677,7 +677,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             }
             if (!may_ask) {
-                // A reply would go into the paste or the probe (R3.8), so fx
+                // A reply would go into the paste or the probe (RULES D9), so fx
                 // writes no theme byte now. Once they end, the loop turns the
                 // notifications on and asks for the color scheme, and then
                 // writes the read's query (`main.zig` `collectThemeFacts`).
@@ -700,7 +700,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether fx writes no theme byte now: a paste or the native clear
         /// probe holds its input, and a reply would go into the held bytes
-        /// (R3.8), as would tmux's color-scheme report, which follows the
+        /// (RULES D9), as would tmux's color-scheme report, which follows the
         /// background a frame sets. The loop asks nothing then either
         /// (`main.zig` `collectThemeFacts`).
         pub fn themeWritesHeld(app: *const App) bool {
@@ -2538,7 +2538,7 @@ pub fn Runtime(comptime App: type) type {
             // it is owed its cleanup, and the rows it did not take go out
             // once it takes bytes again (`writeScreenFrame`), so a screen
             // larger than one write still reaches it whole. The request
-            // stays open: a busy terminal never decides it (R3.8).
+            // stays open: a busy terminal never decides it (RULES D9).
             const painted = app.shell.writeScreenFrame(app.alloc, &app.metrics, screen.bytes) catch |err|
                 return failApprovalScreen(app, agent, request.id, err);
             if (painted == .cut) return .{
@@ -2601,7 +2601,7 @@ pub fn Runtime(comptime App: type) type {
             };
             // The screen can show a request a subagent lent it, and that
             // request waits on the subagent's worker, so the deny goes to the
-            // worker that owns it (R1.8, `tests/tla/subagent/TuiParentApproval.tla`
+            // worker that owns it (RULES A4, `tests/tla/subagent/TuiParentApproval.tla`
             // NoAnswerToNonOwner).
             const worker = if (comptime @hasDecl(App, "approvalWorker"))
                 app.approvalWorker(agent)
@@ -2631,7 +2631,7 @@ pub fn Runtime(comptime App: type) type {
                     agent.approval_prompt.clearWithReason(app.alloc, "screen_failure");
                     app.approval_screen.clear();
                     // The answered request's registry binding goes with it, as
-                    // the key path's does (R1.8), so main's later answer reads
+                    // the key path's does (RULES A4), so main's later answer reads
                     // that it no longer waits instead of answering a binding
                     // whose worker is gone (`tests/tla/subagent/TuiParentApproval.tla`
                     // AnswerOnce).
@@ -3823,7 +3823,7 @@ const PinExitTestApp = struct {
 test "a switch out of a pinned theme during a paste or the native clear probe writes no theme byte until it ends" {
     // A settings change that leaves a pin during a bracketed paste holds the
     // theme notifications and the color-scheme request, so the terminal's
-    // `CSI ?997;1n` never goes into the paste (R3.8).
+    // `CSI ?997;1n` never goes into the paste (RULES D9).
     // After the paste the loop sends what the switch held, and then the read's
     // query, so the read's guess waits for the report.
     const alloc = std.testing.allocator;
@@ -4853,7 +4853,7 @@ test "prompts held behind a waiting prompt show as queued rows under its card, w
         const third = (try findGridRow(alloc, &physical, "┋ the third")) orelse return error.HeldPromptNotPainted;
         try std.testing.expect(card < second);
         try std.testing.expectEqual(second + 1, third);
-        // The escape shows as text instead of reaching the terminal (R4.6).
+        // The escape shows as text instead of reaching the terminal (RULES S8).
         try std.testing.expectEqual(@as(?u16, third), try findGridRow(alloc, &physical, "[31mprompt"));
     }
 }

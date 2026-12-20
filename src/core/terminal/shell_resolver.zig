@@ -30,7 +30,7 @@ pub fn shellKind(path: []const u8) ?ShellKind {
 
 /// Candidates for the shell that runs when the login shell is neither Bash nor
 /// Zsh, in the order fx tries them. Only fixed system paths belong here: the
-/// login shell's directory and `PATH` are never searched (`RULES.md` R4.4).
+/// login shell's directory and `PATH` are never searched (`RULES.md` S2).
 /// The last entry covers NixOS hosts without `/bin/bash`.
 const bash_fallbacks = [_][]const u8{
     "/bin/bash",

@@ -2319,7 +2319,7 @@ const CatalogRefreshTask = struct {
             return;
         }
         // An Io task reuses a worker of the process Io instead of starting a
-        // thread for each refresh (R3.9).
+        // thread for each refresh (RULES D7).
         self.future = try io_mod.getIo().concurrent(run, .{self});
     }
 
@@ -2680,7 +2680,7 @@ pub const Runtime = struct {
     draft_refresh_generation: ?u64 = null,
     /// The store cleanups of released generations' mod versions. Each may wait
     /// on another fx's store lock, so the owner never awaits them while it
-    /// runs; `deinit` cancels them (`RULES.md` R3.9).
+    /// runs; `deinit` cancels them (`RULES.md` D7).
     cleanups: std.Io.Group = .init,
 
     pub fn deinit(self: *Runtime, alloc: Allocator) void {

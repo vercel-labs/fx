@@ -1,6 +1,6 @@
 # Flight recorder TLA+ model
 
-`FlightRecorder.tla` models the always-on event recorder (`src/core/flight_recorder/`) against requirements R1 through R8 and the per-session size cap (R3.7), and proves which design preserves emitted events across crashes, power loss, full disks, size-cap eviction, bounded cursors, reservation holes, concurrent segment switches, atomic gap summary rewrites, and restarts. `FlightRecorderTrace.tla` replays scripted traces from `tests/tla/drivers/flight_recorder/trace.test.ts` against `FlightRecorder.tla`.
+`FlightRecorder.tla` models the always-on event recorder (`src/core/flight_recorder/`) against requirements R1 through R8 and the per-session size cap (RULES D8), and proves which design preserves emitted events across crashes, power loss, full disks, size-cap eviction, bounded cursors, reservation holes, concurrent segment switches, atomic gap summary rewrites, and restarts. `FlightRecorderTrace.tla` replays scripted traces from `tests/tla/drivers/flight_recorder/trace.test.ts` against `FlightRecorder.tla`.
 
 ## Designs
 
@@ -24,10 +24,10 @@ The `Design` constant selects one of three recorder architectures:
 | `SessionIsolated` | R6 | No recorder action or failure alters the conversation log count or status. |
 | `UiNeverWaitsOnDisk` | R7 | The `"ui"` thread never enters a state waiting on a disk action such as `Prealloc`. |
 | `DeleteRemovesAll` | R8 | After `SessionDelete`, no recorder segments, queues, rings, counters, exit records, or recovered data of that session remain. |
-| `EvictOnlySealed` | R3.7 | Eviction never removes the open (not sealed) segment, and never removes a segment that a thread still holds a reserved or copied frame in. |
+| `EvictOnlySealed` | RULES D8 | Eviction never removes the open (not sealed) segment, and never removes a segment that a thread still holds a reserved or copied frame in. |
 | `OneSwitchPerSegment` | — | Each full or sealed segment is sealed once and gets at most one successor from `SwitchCurrent` CAS. |
-| `CapNeverWedged` | R3.7 | Whenever segments plus gap metadata exceed the session cap (`OverCap`), an evictable sealed segment exists (no wedge from accumulating gap files). |
-| `NoDoubleCount` | R1, R3.7 | After `Reopen`, recovered events and gap-counted events are disjoint (`recoveredEvents \cap persistedGapSet = {}`), even after a crash between summary write and segment delete. |
+| `CapNeverWedged` | RULES D8 | Whenever segments plus gap metadata exceed the session cap (`OverCap`), an evictable sealed segment exists (no wedge from accumulating gap files). |
+| `NoDoubleCount` | R1, RULES D8 | After `Reopen`, recovered events and gap-counted events are disjoint (`recoveredEvents \cap persistedGapSet = {}`), even after a crash between summary write and segment delete. |
 
 ## Configs and mutants
 

@@ -937,7 +937,7 @@ pub const Auth = struct {
 
     /// Forgets what a refresh and a revocation need, the client secret among
     /// it: the credential's arena goes back wiped, none of it kept to be
-    /// written over (`RULES.md` R4.8).
+    /// written over (`RULES.md` S3).
     fn clearCredential(a: *Auth) void {
         a.cred = null;
         _ = a.cred_arena.reset(.free_all);
@@ -1001,7 +1001,7 @@ fn free(gpa: Allocator, slot: *?[]u8) void {
 }
 
 /// Zeroes a block that holds a token or its header before it goes back
-/// (`RULES.md` R4.8).
+/// (`RULES.md` S3).
 fn wipeAndFree(gpa: Allocator, s: []u8) void {
     std.crypto.secureZero(u8, s);
     gpa.free(s);

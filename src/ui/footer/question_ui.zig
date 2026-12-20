@@ -2381,7 +2381,7 @@ test "pasted freeform newlines render as measured continuation rows" {
 
 test "the question panel draws the control bytes of a question, its labels and descriptions as text" {
     // The panel draws a plain question, each label and a plain description
-    // as text, so no escape in one reaches the terminal (R4.6).
+    // as text, so no escape in one reaches the terminal (RULES S8).
     // `ask_user_question` makes its own text safe, but fx's own
     // questions can hold outside text, such as the daily limit's model name.
     const alloc = std.testing.allocator;

@@ -1,5 +1,5 @@
 //! Shared mod commands. Both `fx mod` / `fx mods` and `/mods` parse, execute,
-//! and format output through this module (`RULES.md` R1.4, R4.6).
+//! and format output through this module (`RULES.md` A1, RULES S8).
 
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");

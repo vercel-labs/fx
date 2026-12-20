@@ -572,7 +572,7 @@ fn fetchJson(
     defer response.deinit(alloc);
 
     // A redirect's body, such as `authorization_pending`, must not keep a
-    // device code poll going (RULES.md R4.8).
+    // device code poll going (RULES.md S3).
     if (response.redirected()) return OAuthError.OAuthRequestFailed;
     if (response.disposition == .accepted) return response.takeBody();
     try mapOAuthHttpError(alloc, response.body);
@@ -592,7 +592,7 @@ fn fetchMetadata(alloc: Allocator, transport: oauth_transport.Provider, url: []c
 
 fn mapOAuthHttpError(alloc: Allocator, body: []const u8) !void {
     // A refused reply can quote the device code or token it refused, so
-    // every block the parse gives back is wiped (R4.8).
+    // every block the parse gives back is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
     var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return OAuthError.OAuthRequestFailed;
     defer parsed.deinit();

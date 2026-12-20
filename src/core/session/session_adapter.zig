@@ -117,7 +117,7 @@ const Continuation = struct {
     crashes: u8,
     /// The yielded turn's log number, taken out of `turn_numbers` by
     /// `setContinuesYielded`: the number an `extends` continuation keeps
-    /// (RULES R1.8). Null when none was taken.
+    /// (RULES A4). Null when none was taken.
     from: ?u64,
     /// fx's cut when the continuation began: the cut its stopped turn has
     /// again if fx gives the continuation up (`givenUpStart`).
@@ -1539,7 +1539,7 @@ fn latestForkTurn(state: sm.State) u64 {
     return state.last_turn;
 }
 
-test "the latest fork turn reads counts at the top of the range without crashing (R3.1)" {
+test "the latest fork turn reads counts at the top of the range without crashing (RULES S6)" {
     const max = std.math.maxInt(u64);
     try testing.expectEqual(@as(u64, 5), latestForkTurn(.{ .committed = max, .interrupted = 1, .last_turn = 5 }));
     try testing.expectEqual(@as(u64, 0), latestForkTurn(.{}));
@@ -2365,7 +2365,7 @@ pub fn wakeCancelMarker() void {
 
 /// For a host's end, once its sessions ended: stops the cancel marker and
 /// awaits every marker task, which the end of a session only asked to stop
-/// (`RULES.md` R3.9). Never on the input loop.
+/// (`RULES.md` D7). Never on the input loop.
 pub fn stopCancelMarker() void {
     cancel_marker.stopAndAwait();
 }
@@ -2508,7 +2508,7 @@ pub const Session = struct {
     open_extends: bool = false,
     /// The open log turn carries a `turn_continued` marker, in either format,
     /// so a write that supersedes it gives its fresh copy the marker too
-    /// (`supersedeOpenTurn`, RULES R1.8).
+    /// (`supersedeOpenTurn`, RULES A4).
     open_continued: bool = false,
     /// The open log turn is a copy written after a supersede, once a
     /// compaction inside the turn cut steps, so it holds fx's view after the
@@ -3348,7 +3348,7 @@ pub const Session = struct {
         // Its end is synced: no launch resumes the turn.
         self.noteFinal(if (self.open_owner != 0) self.open_owner else self.writing_for);
         // An `extends` continuation numbers its turn as its chain's first turn
-        // (RULES R1.8). The copy format numbers it as its own log turn.
+        // (RULES A4). The copy format numbers it as its own log turn.
         const number = if (self.open_extends) self.continuedFrom() orelse self.last_turn else self.last_turn;
         self.clearContinuation();
         self.turn_numbers.appendAssumeCapacity(number);
@@ -3922,7 +3922,7 @@ pub const Session = struct {
     pub fn watchTurns(self: *Session, marks: *TurnMarks) void {
         self.turn_marks.store(marks, .release);
         // The sessions that watch a cancel own the marker: the end of the
-        // last one stops it (`destroyInner`, `RULES.md` R3.9).
+        // last one stops it (`destroyInner`, `RULES.md` D7).
         if (!self.watches_cancel) {
             self.watches_cancel = true;
             cancel_marker.hold();
@@ -4086,13 +4086,13 @@ pub const Session = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         const execution = base orelse {
-            // The caller put the yielded turn back into the history, so its number returns too (RULES R1.8).
+            // The caller put the yielded turn back into the history, so its number returns too (RULES A4).
             self.giveUpContinuation();
             return;
         };
         self.clearContinuation();
         // The caller took the yielded turn out of the history, so its number
-        // leaves `turn_numbers` too (RULES R1.8). Taken even in the copy format,
+        // leaves `turn_numbers` too (RULES A4). Taken even in the copy format,
         // which then numbers its own turn.
         var from: ?u64 = null;
         const newest = if (self.turn_numbers.items.len > 0) self.turn_numbers.items[self.turn_numbers.items.len - 1] else null;
@@ -4157,7 +4157,7 @@ pub const Session = struct {
     }
 
     /// Ends the continuation without its turn: the stopped turn's number goes
-    /// back into `turn_numbers`, as the caller puts the turn back (RULES R1.8).
+    /// back into `turn_numbers`, as the caller puts the turn back (RULES A4).
     fn giveUpContinuation(self: *Session) void {
         const from = self.continuedFrom();
         self.clearContinuation();
@@ -5302,7 +5302,7 @@ pub const Session = struct {
         self.turn_token = 0;
         self.clearStreamed();
         for (self.captures.items) |*capture| capture.written = false;
-        // RULES R1.8: the fresh turn that replaces a superseded continuation is a
+        // RULES A4: the fresh turn that replaces a superseded continuation is a
         // continuation too, in the copy format, so the reader drops the held
         // turn and the copy keeps its own number. The next write that opens a
         // turn reads the pending marker (`markedContinuation`, from
@@ -5369,7 +5369,7 @@ pub const Session = struct {
         // A failed turn left open is not the active turn: its fresh turn is
         // not on disk yet (D98).
         if (keep_from == null and active_prefix and self.turn_open and !self.turn_stale) {
-            // An open `extends` continuation is its chain's turn, numbered by its first turn (RULES R1.8).
+            // An open `extends` continuation is its chain's turn, numbered by its first turn (RULES A4).
             keep_from = if (self.open_extends) self.continuedFrom() orelse self.last_turn else self.last_turn;
             cut_turn = true;
         } else if (keep_from == null and active_prefix and !self.turn_open) {
@@ -8768,7 +8768,7 @@ const JoinedTurn = struct {
 
 /// Gives `turn`, a finished turn numbered `number`, its held turn when it
 /// continues one: they merge into one turn, numbered as the held turn is
-/// (RULES R1.8), and `held` is cleared. Otherwise `turn` and `number` are
+/// (RULES A4), and `held` is cleared. Otherwise `turn` and `number` are
 /// returned as they are.
 fn joinHeld(alloc: Allocator, held: *?HeldTurn, continues_held: *bool, turn: types.HistoryTurn, number: ?u64) !JoinedTurn {
     if (!continues_held.*) return .{ .turn = turn, .number = number };
@@ -9308,7 +9308,7 @@ noinline fn replay(
                             dropReplaced(alloc, &replaced);
                             const finished = try presentStoredResults(src, alloc, try builder.finishAssistant(value));
                             forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
-                            // Numbered as its chain's first turn when it continues one (RULES R1.8).
+                            // Numbered as its chain's first turn when it continues one (RULES A4).
                             try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, finished, lastStarted(entry), !passed_skip or open_kept, .final);
                         },
                         .interrupted => |value| {
@@ -9325,7 +9325,7 @@ noinline fn replay(
                             }
                             const finished = try presentStoredResults(src, alloc, turn);
                             forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
-                            // Numbered as its chain's first turn when it continues one (RULES R1.8).
+                            // Numbered as its chain's first turn when it continues one (RULES A4).
                             try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, finished, lastStarted(entry), !passed_skip or open_kept, .final);
                         },
                         .context_checkpoint => return error.InvalidConversationFrame,
@@ -9375,7 +9375,7 @@ noinline fn replay(
                     // it ended (`tests/tla/session/TurnStream.tla` Continue).
                     const stopped = ended.reason == .closed or ended.reason == .crash;
                     if (stopped) shown.interrupted.yielded = yield_item;
-                    // Numbered, or held, under its chain's first turn number when it continues one (RULES R1.8).
+                    // Numbered, or held, under its chain's first turn number when it continues one (RULES A4).
                     try endStayingTurn(alloc, sink, &held, &waiting, &continues_held, shown, ended.turn, !passed_skip or open_kept, if (stopped) .{ .held = ended.turn } else .final);
                 },
                 .compacted => |line| {
@@ -10761,7 +10761,7 @@ fn decodeToolDisplayOutput(a: Allocator, data: []const u8) error{OutOfMemory}!?T
 
 /// The inline view cap used when `result_store` cut a tool result above its
 /// 4 KiB saved preview, saved right after `tool_result` so older fx versions
-/// keep reading the unchanged `tool_result` piece (RULES R3.5).
+/// keep reading the unchanged `tool_result` piece (RULES H2).
 const tool_result_view_cap_type = "tool_result_view_cap";
 
 const ToolResultViewCapData = struct { call_id: []const u8, cap_bytes: usize };
@@ -14363,7 +14363,7 @@ test "plain fx's start check reads no other session's log" {
     // The other session's log moved on since its entry was written, as one
     // an older fx wrote does: a listing reads that log again and rewrites the
     // entry, but the check plain fx runs at every start must read only what
-    // it needs, so its cost does not grow with saved sessions (R2.2).
+    // it needs, so its cost does not grow with saved sessions (RULES P1).
     const other_log = try testing.allocator.print(".fx/sessions/v2/{s}/log.jsonl", .{other_id});
     defer testing.allocator.free(other_log);
     const log_bytes = try t.tmp.dir.readFileAlloc(io, other_log, testing.allocator, .limited(1 << 24));
@@ -14932,7 +14932,7 @@ test "a cancel that came before its turn's first write goes into that write, and
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
 }
 
-test "the end of the session that watches a cancel stops the cancel marker it started (RULES R3.9)" {
+test "the end of the session that watches a cancel stops the cancel marker it started (RULES D7)" {
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -17109,7 +17109,7 @@ test "a cut inside a closed turn, then a continuation, restores the turn from th
     try testing.expectEqualStrings(try restoredJson(&t, a, reference_id), try restoredJson(&t, a, id));
 }
 
-test "a compaction inside a turn, or of whole turns, writes every line in the first format, so an older fx resumes the session (R3.5)" {
+test "a compaction inside a turn, or of whole turns, writes every line in the first format, so an older fx resumes the session (RULES H2)" {
     const Case = enum { whole_turns, inside_turn };
     for ([_]Case{ .whole_turns, .inside_turn }) |case| {
         var t: TestHome = undefined;
@@ -17608,7 +17608,7 @@ test "a cut that covers every turn after a continuation keeps none" {
     c.close();
     try expectExtendsMarker(&t, id);
 
-    // Closed before the next resume: a session has one live writer (RULES R3.6).
+    // Closed before the next resume: a session has one live writer (RULES D2).
     const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
     var restored = try r.restore(testing.allocator);
     const history_len = restored.history.len;
@@ -26081,7 +26081,7 @@ test "doctor --fix told to halt removes no side folder after the halt, and one t
     try testing.expectError(error.FileNotFound, t.tmp.dir.access(io, files_orphan, .{}));
 }
 
-test "doctor takes a side folder's far time without a panic: one far past is old, one far future is young (R3.1)" {
+test "doctor takes a side folder's far time without a panic: one far past is old, one far future is young (RULES S6)" {
     const alloc = testing.allocator;
     const io = io_mod.getIo();
     var home = try testing_tmpfs.TmpfsDir.make(alloc, io, "fx-doctor-mtime");

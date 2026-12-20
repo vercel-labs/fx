@@ -759,7 +759,7 @@ fn modsDirFromPaths(alloc: Allocator, paths: Paths) !?[]u8 {
 
 /// Merges profile `settings.json` providers (first, winning on clashes) with
 /// enabled mod providers (in mod name order, dropping any name defined by two
-/// or more mods) into one bounded registry (`RULES.md` R1.8). Consumes
+/// or more mods) into one bounded registry (`RULES.md` A4). Consumes
 /// `settings_providers` on success and frees it on error.
 fn mergeProfileAndModProviders(
     alloc: Allocator,

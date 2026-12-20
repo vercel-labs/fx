@@ -824,7 +824,7 @@ fn loadStartupStateWithKeychainRead(
     // A provider the settings name with no model, which fx has none of its
     // own for, starts a new session with that provider and no model
     // (`session_codec.no_model`): never with this run's FX_MODEL, and never
-    // on another provider (R4.7).
+    // on another provider (RULES H7).
     const seed_provider = detailed.profile_provider orelse .gateway;
     const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, seed_provider, null) catch
         model_provider.ProviderSelection{ .provider = seed_provider, .model = model_provider.no_model };

@@ -888,7 +888,7 @@ function serveFakeGateway(
   // that carried completions.
   const completionPorts = new Set<number>();
   // The replies still out, each with a way to end it. `stop()` ends them, so a
-  // reply the test held and never released does not stay parked (RULES.md R3.9).
+  // reply the test held and never released does not stay parked (RULES.md D7).
   // A reply leaves the set as soon as it settles, so finished replies are not kept.
   const pending = new Set<() => void>();
   const handle = async (req: Request): Promise<Response> => {

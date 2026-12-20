@@ -725,7 +725,7 @@ pub const SessionPickerLoad = struct {
     /// The owner's end, such as an agent's close on the input loop: stops
     /// the listing, frees it if its worker ended, and otherwise hands it to
     /// `handed_off` with the store it lists through. The end never waits for
-    /// the worker (R2.1).
+    /// the worker (RULES H3).
     pub fn deinit(self: *SessionPickerLoad) void {
         self.requestStop();
         if (self.task) |task| {
@@ -1000,7 +1000,7 @@ pub fn prepareHistoryLinks(targets: *presentation.FileTargets, allocator: std.me
 }
 
 /// Opens the session the picker chose without the UI thread waiting on it
-/// (R2.1): a worker opens it, converting a v1 session first, decodes its
+/// (RULES H3): a worker opens it, converting a v1 session first, decodes its
 /// state, and reads its newest compaction cycle; the UI thread replays that
 /// cycle into a detached transcript a slice per loop turn; the worker
 /// finalizes the transcript; the UI thread installs it all in one step.
@@ -1244,7 +1244,7 @@ pub const SessionPickerOpen = struct {
         fn keepNotice(context: ?*anyopaque, text: []const u8) void {
             const self: *Task = @ptrCast(@alignCast(context.?));
             if (std.mem.eql(u8, text, session_adapter.slow_conversion_text)) return;
-            // It names files of the v1 folder, which is outside text (R4.6).
+            // It names files of the v1 folder, which is outside text (RULES S8).
             const owned = text_utils.dupeTerminalSafeText(alloc, text) catch {
                 debug_trace.logf("session", "event=picker_open_notice_dropped reason=out_of_memory bytes={d}", .{text.len});
                 return;
@@ -1276,7 +1276,7 @@ pub const SessionPickerOpen = struct {
         }
 
         /// Frees the task and all it still owns. Closing the session gives
-        /// its writer lock back (R3.9).
+        /// its writer lock back (RULES D7).
         pub fn destroy(self: *Task) void {
             std.debug.assert(self.future == null);
             if (self.notices.items.len > 0) {
@@ -1350,7 +1350,7 @@ pub const SessionPickerOpen = struct {
     task: ?*Task = null,
     /// An open Enter asked for while an abandoned one still ran: it starts
     /// once that one is freed, so the process never opens a session twice
-    /// at once (R3.6).
+    /// at once (RULES D2).
     pending: ?Request = null,
     question: ?Question = null,
 
@@ -1561,7 +1561,7 @@ pub const SessionPickerOpen = struct {
     /// the open, frees it if its worker ended, and otherwise hands it to
     /// `handed_off` with the store it reads through, since its last step may
     /// be one it cannot stop midway, such as a v1 conversion. The end never
-    /// waits for the worker (R2.1).
+    /// waits for the worker (RULES H3).
     pub fn deinit(self: *SessionPickerOpen) void {
         self.cancel("shutdown");
         if (self.task) |task| {
@@ -1813,7 +1813,7 @@ pub const TitleGenerationLoad = struct {
 
     /// Frees a request whose answer no one takes: at once when it ended or
     /// never started, and otherwise it is cancelled and goes to `handed_off`,
-    /// so the input loop never waits for its model call (R2.1).
+    /// so the input loop never waits for its model call (RULES H3).
     fn dropTask(task: *session_title_generation.Task) void {
         if (task.thread == null or task.isDone()) return task.destroy();
         task.cancel();
@@ -2095,7 +2095,7 @@ pub const TranscriptArchiveRead = struct {
     task: ?*Task = null,
     /// Reads a newer load or a drop asked to stop, which may still run. The
     /// main thread frees each once it ended (`reapRetired`), and `deinit`
-    /// awaits the rest, so a cancel never waits on the input loop (R2.1).
+    /// awaits the rest, so a cancel never waits on the input loop (RULES H3).
     retired_head: ?*Task = null,
 
     /// What a read is for, which the main thread checks when it finishes.
@@ -2330,7 +2330,7 @@ pub const TranscriptArchiveRead = struct {
     /// The owner's end, such as an agent's close on the input loop: stops
     /// every read, frees each that ended, and hands each that still runs to
     /// `handed_off` with the store it reads through, so the end never waits
-    /// for one (R2.1).
+    /// for one (RULES H3).
     pub fn deinit(self: *TranscriptArchiveRead) void {
         self.cancel();
         self.reapRetired();
@@ -2351,7 +2351,7 @@ const OwnedStore = hand_off.OwnedStore;
 /// freed, and goes with the last. The input loop frees the tasks that ended
 /// (`reapHandedOffTasks`), each of whose awaits finds its task done, and the
 /// exit awaits the rest (`awaitHandedOffTasks`), so no task is detached
-/// (R3.9). The process has one list, as it has one list of retired MCP
+/// (RULES D7). The process has one list, as it has one list of retired MCP
 /// hosts, since a closed agent's tasks outlive their owner.
 const HandedOffTasks = struct {
     mutex: std.Io.Mutex = .init,
@@ -2775,7 +2775,7 @@ pub const PendingInputRestore = struct {
     }
 
     /// For the owner's end, which never waits for a task that still runs
-    /// (R2.1): frees an ended one, and hands a running one to `handed_off`
+    /// (RULES H3): frees an ended one, and hands a running one to `handed_off`
     /// with the store its reader reads through.
     fn endOrHandOff(task: *Task) void {
         task.cancel_requested.store(true, .release);
@@ -2886,7 +2886,7 @@ pub const Persistence = struct {
     launch_pair_choice: ?session_codec.ProviderModel = null,
     /// Whether the person chose the provider and model in a session of this
     /// launch (`personChose`), so `FX_PROVIDER` no longer moves a session
-    /// it resumes (R4.7).
+    /// it resumes (RULES H7).
     chose_pair: bool = false,
     session_picker: SessionPicker = .{},
     session_picker_load: SessionPickerLoad = .{},
@@ -3067,7 +3067,7 @@ pub const Persistence = struct {
     /// every session this launch opens later. A launch pair that still waits
     /// for its catalog is dropped too, so it never moves the session back to
     /// the launch's provider, and `FX_PROVIDER` no longer moves a session
-    /// this launch resumes (R4.7).
+    /// this launch resumes (RULES H7).
     pub fn personChose(self: *Persistence, alloc: Allocator, choice: PersonChoice) void {
         switch (choice) {
             .pair => {

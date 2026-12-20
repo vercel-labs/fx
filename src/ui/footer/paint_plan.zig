@@ -1153,7 +1153,7 @@ fn composeTranscriptViewerFooterFrame(
     }
     // A status note says what happened to input the transcript did not
     // take, such as a key a hidden key field dropped, so it shows here too
-    // (R3.8). An armed Ctrl+C keeps its row.
+    // (RULES D9). An armed Ctrl+C keeps its row.
     try input_presentation.addStatusNote(alloc, &keys_row, input.ctx, width, input.ctx.ctrl_c_pending);
     try pushFooterBandRow(
         alloc,

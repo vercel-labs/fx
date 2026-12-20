@@ -2,7 +2,7 @@ name: Session compatibility
 
 # Every session this build writes must open in the last stable fx release,
 # and every session that release writes must open in this build (RULES.md
-# R3.5). tests/e2e/session-compat/run.sh downloads the release's Linux x86_64
+# RULES H2). tests/e2e/session-compat/run.sh downloads the release's Linux x86_64
 # binary, checks its checksum, and runs the scenario corpus in
 # tests/e2e/session-compat/ with both binaries and a fake gateway.
 #

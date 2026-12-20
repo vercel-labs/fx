@@ -1,9 +1,9 @@
-//! The MCP config's reload off the terminal's thread (`RULES.md` R2.1). A reload reads the config files and pins the
+//! The MCP config's reload off the terminal's thread (`RULES.md` H3). A reload reads the config files and pins the
 //! installed mods, and a pin that another fx's mod command holds waits up to `pins.default_lock_deadline_ms`. Only then
 //! does it hand the config to the host's owner thread. The reload runs as one `std.Io` task, so neither the terminal's
 //! thread nor the owner thread, which runs the servers' calls, waits on the files or the pins. One reload runs at a
 //! time. `app_mcp_runtime.State` owns it: it starts it, lets it change the host, takes its outcome on a later pass of
-//! the loop, and cancels and awaits it at exit (R3.9). The model is `tests/tla/mcp_host/ConfigEdit.tla` (`Reload`).
+//! the loop, and cancels and awaits it at exit (RULES D7). The model is `tests/tla/mcp_host/ConfigEdit.tla` (`Reload`).
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -2648,7 +2648,7 @@ pub fn renderFullDetailCommandOutputRecord(
 }
 
 /// `renderFullDetailCommandOutputRecord` that polls `checkpoint` while it
-/// wraps, so a pending key stops a long record (R2.1).
+/// wraps, so a pending key stops a long record (RULES H3).
 pub fn renderFullDetailCommandOutputRecordInterruptible(
     alloc: Allocator,
     styles: Styles,
@@ -2672,7 +2672,7 @@ pub fn renderFullDetailCommandRowsInterruptible(
     first_row_has_word: bool,
 ) ![]u8 {
     // The record counts as work even when it is empty, which its wrap does
-    // not count, so thousands of empty lines still poll (R2.1).
+    // not count, so thousands of empty lines still poll (RULES H3).
     try build_checkpoint.tick(checkpoint);
     const wrapped = try assistant_wrap.wrapLiteralToolOutputFromRowInterruptible(alloc, text, cols, checkpoint, first_row_has_word);
     defer alloc.free(wrapped);

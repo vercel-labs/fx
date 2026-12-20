@@ -454,7 +454,7 @@ pub const AgentRuntimeDeps = struct {
     /// Returns once every line the session wrote is on disk. The turn calls
     /// it right before each request leaves fx, so the prompt the request
     /// carries is never only in memory when the model has it (`RULES.md`
-    /// R3.4). Null on hosts that keep no session log.
+    /// RULES H1). Null on hosts that keep no session log.
     sync_session_log: ?*const fn (ctx: *anyopaque) anyerror!void = null,
     /// This turn, in the host's record of the turns whose cancel their log
     /// keeps (D108). A close writes no clean record for the request of a

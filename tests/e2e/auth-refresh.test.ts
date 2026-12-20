@@ -54,7 +54,7 @@ import { anyFxLoginStored, fxLoginStoreSnapshot, oldFxRecord, signInKeyedFxLogin
 
 // What a test here starts or makes is stopped or removed after the test, also
 // when the test throws before its own try reaches its finally or times out,
-// as Bun runs afterEach then too (RULES.md R3.9): each fake server, each temp
+// as Bun runs afterEach then too (RULES.md D7): each fake server, each temp
 // home, and each stalled listener. A test
 // that cleans up itself still does; stopping or removing twice does nothing.
 // Every cleanup runs, newest first, also when one throws; the first error is

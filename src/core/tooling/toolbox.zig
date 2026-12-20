@@ -298,7 +298,7 @@ pub fn namesToolbox(name: []const u8) bool {
 pub const FetchRun = enum { web_fetch, toolbox };
 
 /// What a call's arguments hold of a URL that web_fetch reads, the one rule
-/// for every place that shows or keeps them (R1.8): ACP, `fx ask`, Ctrl+O,
+/// for every place that shows or keeps them (RULES A4): ACP, `fx ask`, Ctrl+O,
 /// and `/trace`.
 pub const FetchUrlHold = union(enum) {
     /// None: a call of another tool, a toolbox open or search, or a toolbox

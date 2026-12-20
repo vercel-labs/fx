@@ -322,7 +322,7 @@ fn openWaitBeganForTest() bool {
     return true;
 }
 
-/// The most of a failed answer's body a Gateway stream keeps (R3.7). A longer
+/// The most of a failed answer's body a Gateway stream keeps (RULES D8). A longer
 /// body is dropped, and `err_body` holds `oversized_gateway_error_body`.
 const max_gateway_error_body_bytes: usize = 1024 * 1024;
 const oversized_gateway_error_body = "AI Gateway error response exceeded the local limit";
@@ -898,7 +898,7 @@ test "gateway JSON reader returns the gzip decoder's error for a body marked gzi
     ));
 }
 
-// --- Wiped catalog bodies (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased) ---
+// --- Wiped catalog bodies (RULES S3, `tests/tla/secret/SecretWipe.tla` NoSecretReleased) ---
 // A `ReleaseScan` tells a wipe from a free only in ReleaseFast and ReleaseSmall, where a free
 // does not overwrite the block.
 
@@ -3944,7 +3944,7 @@ test "a refused probe option is reported instead of failing the request" {
 }
 
 /// Starts the watch of one connected request as an Io task. Its owner sets
-/// `done` when the request ends and then awaits the task (R3.9), which reuses
+/// `done` when the request ends and then awaits the task (RULES D7), which reuses
 /// a worker of the process Io instead of starting a thread each request.
 /// The watch runs while its owner reads, so unlike the other turn tasks it
 /// cannot run inline in a single-threaded build, where `concurrent` fails at
@@ -4971,7 +4971,7 @@ const FailureDetail = struct {
     /// Owned, at most `provider_failure_detail_max_bytes`.
     text: ?[]u8 = null,
     /// The key the request sent. The detail masks it before the trim and the
-    /// cut, so a cut that splits it shows none of its bytes (RULES.md R4.8).
+    /// cut, so a cut that splits it shows none of its bytes (RULES.md S3).
     key: ?[]const u8 = null,
 };
 

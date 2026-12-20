@@ -229,7 +229,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* An action runs only after a clear or a person's approval (RULES.md R4.2).
+\* An action runs only after a clear or a person's approval (RULES.md S1).
 RunsOnlyApproved == phase = "ran" => approvedBy \in {"reviewer", "person"}
 
 \* Only a person, or a parent that answers through its own check, sees the

@@ -6931,8 +6931,8 @@ pub const TranscriptRuntime = struct {
     }
 
     /// Merges `oldest.prefix_delta` ahead of `next.prefix_delta` while bounding
-    /// the combined slice to `notebook.max_transcript_bytes` (`RULES.md` R3.7).
-    /// Logs dropped bytes on cap trim or allocation failure (`RULES.md` R3.1, R3.8).
+    /// the combined slice to `notebook.max_transcript_bytes` (`RULES.md` D8).
+    /// Logs dropped bytes on cap trim or allocation failure (`RULES.md` S6, RULES D9).
     fn mergeEvictedStagedPrefix(
         self: *TranscriptRuntime,
         oldest: StagedAssistantTail,
@@ -12372,7 +12372,7 @@ pub const TranscriptRuntime = struct {
         // flow order.
         // While a Ctrl+O open waits for its page, a frame writes none of
         // them: the full transcript takes the screen next, and rows written
-        // meanwhile only hold it back (RULES.md R2.1). The fill goes on once
+        // meanwhile only hold it back (RULES.md H3). The fill goes on once
         // the open ends (`endFullTranscriptOpenRequest`). A recovery still
         // restores the rows a frame the terminal took part of displaced.
         const fill_paused_for_open = history_behind_viewport and

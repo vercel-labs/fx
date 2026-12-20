@@ -8,7 +8,7 @@
 //! - `.locks/`                 advisory lock directory owned by the caller's `Ops`
 //!
 //! Imports only `std` and `manifest.zig` so tests and TLA+ labs can build this
-//! module standalone (`RULES.md` R1.7, R3.9).
+//! module standalone (`RULES.md` A3, RULES D7).
 
 const std = @import("std");
 const builtin = @import("builtin");

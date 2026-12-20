@@ -285,7 +285,7 @@ fn mergeNativeConfigs(
 /// `loaded`: profile wins over mods, and mods win over the project. All lists
 /// are consumed and the project's notes move with them so `workspace.deinit`
 /// frees only its list. Both the terminal app and an ACP session that asks for
-/// the profile's servers merge here (R1.4).
+/// the profile's servers merge here (RULES A1).
 pub fn mergeNativeConfigsWithMods(
     alloc: Allocator,
     loaded: *NativeConfigs,
@@ -305,7 +305,7 @@ pub fn mergeNativeConfigsWithMods(
 }
 
 /// What a host runs from the merged servers, the one place both start from: `loadHost` and an ACP session that asks
-/// for the profile's servers (`_meta.fx.profileMcpServers`) end here, so the two run the same servers (R1.4), and the
+/// for the profile's servers (`_meta.fx.profileMcpServers`) end here, so the two run the same servers (RULES A1), and the
 /// local inspection that `fx status` and `fx doctor` read composes here too (`composeForInspection`), so it lists them. A server
 /// whose name is in `first`, the servers an ACP client sends with its request, which come first and win a name, is left
 /// out. `${VAR}` is expanded in the profile's servers, and a server whose name a terminal can't print is skipped; each

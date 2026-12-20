@@ -832,7 +832,7 @@ test "a turn held for a cancelled restart sends its request in the same turn" {
 /// Every request in `order` (`FakeAgentRuntimeDeps.send_order`) left right
 /// after a sync of the session log, with no write between them, so nothing
 /// the turn wrote before a send was only in memory when it left
-/// (`RULES.md` R3.4).
+/// (`RULES.md` H1).
 fn expectEachSendSynced(order: []const u8) !void {
     try std.testing.expect(std.mem.findScalar(u8, order, 'R') != null);
     for (order, 0..) |kind, at| {

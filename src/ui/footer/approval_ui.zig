@@ -1470,7 +1470,7 @@ fn composeFileApprovalReasonRow(
     errdefer row.deinit(alloc);
     const text = explanation orelse return row;
     // `appendTerminalSafeClipped` takes encoded text, as a preview's path
-    // is; an explanation is not encoded until here (R4.6).
+    // is; an explanation is not encoded until here (RULES S8).
     const encoded = try alloc.print("{f}", .{text_utils.terminalSafe(text)});
     defer alloc.free(encoded);
     var remaining: usize = width;
@@ -2127,7 +2127,7 @@ fn approvalReasonLine(
 ) []const u8 {
     const dim = ui_render.dim_style;
     const r = ui_render.reset_style;
-    // An explanation is drawn as text: its controls show as escapes (R4.6).
+    // An explanation is drawn as text: its controls show as escapes (RULES S8).
     // Escapes can make it longer than `buf`, so it is cut between whole
     // escapes and keeps its start.
     if (explanation) |text| {

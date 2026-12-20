@@ -1907,7 +1907,7 @@ test "footer suppresses slash rows for streaming model-shaped input" {
 }
 
 // The hint row reads its left text only up to its columns to see whether it
-// fits, so a long hint costs a frame no more than a short one (R2.1).
+// fits, so a long hint costs a frame no more than a short one (RULES H3).
 test "the hint row reads its left text only up to the columns it has" {
     const alloc = std.testing.allocator;
     var reads: [2][2]usize = undefined;

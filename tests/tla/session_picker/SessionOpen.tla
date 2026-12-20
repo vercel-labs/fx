@@ -959,7 +959,7 @@ FairSpec ==
 -----------------------------------------------------------------------------
 (* Rules. *)
 
-(* R2.1: the UI thread never does the slow steps, so keys and paints go on. *)
+(* RULES H3: the UI thread never does the slow steps, so keys and paints go on. *)
 UiNeverSlow == ui = "free"
 
 (* design-a's flaw: the replay reads app state the UI thread changes. Nor *)
@@ -980,14 +980,14 @@ NoUseAfterFree ==
         /\ owner[r] \in {"freed", "asked"} => ~(task.stage # "none" /\ task.req = r)
         /\ owner[r] = "worker" => (task.stage # "none" /\ task.req = r)
 
-(* One writer per session (R3.6): this process never holds a lock twice. *)
+(* One writer per session (RULES D2): this process never holds a lock twice. *)
 OneLockPerSession == \A row \in Sessions : locks[row] <= 1
 
-(* R3.6: this process never holds the lock of a session another fx has   *)
+(* RULES D2: this process never holds the lock of a session another fx has   *)
 (* open: a fork copies such a session without it.                         *)
 NoLockOnHeld == \A row \in othersHold : locks[row] = 0
 
-(* R3.9: once nothing is in flight, the only lock left is the installed  *)
+(* RULES D7: once nothing is in flight, the only lock left is the installed  *)
 (* session's. A folder question has nothing in flight.                    *)
 Quiet == task.stage = "none" /\ pending = 0 /\ phase \in {"idle", "asking"}
 LocksOwned ==
@@ -1005,7 +1005,7 @@ ShellOutlivesWorker == shellFreed => (task.stage = "none" \/ task.done)
 (* drops the open too, so it never installs over what took the footer.   *)
 OpenNeedsPicker == phase # "idle" => pickerOpen
 
-(* A failure marks the row whose open failed, never another one (R2.3). *)
+(* A failure marks the row whose open failed, never another one (RULES D10). *)
 FailureOnItsRow == failMark[1] = failMark[2]
 
 (* No thread or lock outlives exit. *)

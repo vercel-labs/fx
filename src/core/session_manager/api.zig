@@ -494,7 +494,7 @@ pub const Manager = struct {
 
     /// `lastOpened`, from only the newest entries of the index, for a check
     /// that runs at every start: its cost does not grow with saved sessions
-    /// (R2.2). A session `host` last worked in long ago is not found, and no
+    /// (RULES P1). A session `host` last worked in long ago is not found, and no
     /// log is read to check an entry (`Catalog.resolveRecent`). The caller
     /// frees the id.
     pub fn lastOpenedRecently(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
@@ -655,7 +655,7 @@ pub const Session = struct {
         const result = try s.inner.appendReport(events, ts_ms);
         // A turn's start is written at once, one index line per turn, so `-c`
         // finds the session a host worked in last even when fx dies before
-        // the close and another window worked meanwhile (D104, R3.7). Its end
+        // the close and another window worked meanwhile (D104, RULES D8). Its end
         // is written at once too, so the list's time and turn count are final
         // without waiting for a close that a crash or a closed tab never
         // reaches (D107). A turn whose first message comes after its start
@@ -1454,7 +1454,7 @@ const api_tests = struct {
         try testing.expectEqualStrings(a_id, continued);
     }
 
-    test "a long turn writes the index at its start and its end, and at nothing else (D104, D107, R3.7)" {
+    test "a long turn writes the index at its start and its end, and at nothing else (D104, D107, RULES D8)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -2440,7 +2440,7 @@ const api_tests = struct {
         m.env.s.closeFile(file);
     }
 
-    test "a listing pays the store's lock wait once, however many entries need a write (D107, R2.3)" {
+    test "a listing pays the store's lock wait once, however many entries need a write (D107, RULES D10)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -3392,7 +3392,7 @@ const api_tests = struct {
     /// `io` with sleeps that return at once and move a fake monotonic clock
     /// `factor` times as far as they asked, as a loaded machine or a
     /// background process stretches every sleep. It never waits in real time
-    /// (`RULES.md` R7.3). The copied vtable and the clock are process
+    /// (`RULES.md` V6). The copied vtable and the clock are process
     /// storage, so one test uses it at a time.
     const SlowSleeps = struct {
         var vtable: std.Io.VTable = undefined;

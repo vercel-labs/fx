@@ -660,7 +660,7 @@ pub const ForkCopy = struct {
     /// The owner's teardown, which can run on the input loop, such as an
     /// agent's close: skips the copies not begun, and frees the task at once
     /// when it has run. A task still running joins `left_copies` instead of
-    /// being waited for (RULES.md R2.1): the next fork's start frees it once
+    /// being waited for (RULES.md H3): the next fork's start frees it once
     /// it has run, and the process's end awaits it (`finishLeftForkCopies`).
     pub fn leave(self: *ForkCopy) void {
         if (comptime !supported) return;

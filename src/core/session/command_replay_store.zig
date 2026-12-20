@@ -972,7 +972,7 @@ pub const Frame = struct {
 
 /// How many times `Reader.peekRun` looked for the next run in tests, so a
 /// test can pin that a caller takes the replay in runs, not a byte at a time,
-/// without reading a clock (`RULES.md` R7.3).
+/// without reading a clock (`RULES.md` V6).
 threadlocal var test_run_peeks: usize = 0;
 
 /// Bytes of one frame, in the reader's page, until the reader moves on.

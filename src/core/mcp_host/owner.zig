@@ -243,7 +243,7 @@ const Owner = struct {
     gpa: Allocator,
     /// `gpa`, wiping each block before it goes back, for the engine entries'
     /// arenas: each holds its server's environment and client secret
-    /// (`RULES.md` R4.8). Here, not in an entry, since the entries move as
+    /// (`RULES.md` S3). Here, not in an entry, since the entries move as
     /// their list grows.
     wiping: secret.Wiping,
     stop: *std.atomic.Value(bool),
@@ -647,7 +647,7 @@ const OwnedConfig = struct {
     },
 
     /// Frees the config. An env value and the client secret can be
-    /// credentials, so each goes back wiped (`RULES.md` R4.8).
+    /// credentials, so each goes back wiped (`RULES.md` S3).
     fn deinit(c: *OwnedConfig, gpa: Allocator) void {
         for (c.argv) |arg| gpa.free(arg);
         gpa.free(c.argv);

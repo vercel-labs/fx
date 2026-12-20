@@ -21,7 +21,7 @@ const call_limit_ms: i64 = 30_000;
 const bring_back_idle_limit_ms: i64 = 30_000;
 /// No limit. The exec and reattach streams have no total or idle deadline (V11).
 const no_limit_ms: i64 = std.math.maxInt(i64);
-/// The most bytes one log line may hold. A longer line is an error, not a growing buffer (R3.7).
+/// The most bytes one log line may hold. A longer line is an error, not a growing buffer (RULES D8).
 pub const max_log_line_bytes: usize = 256 * 1024;
 /// The buffer one request-body write copies through.
 const send_buffer_bytes: usize = 16 * 1024;
@@ -271,7 +271,7 @@ pub const Stream = struct {
     /// watch recorded none, the error is the one given, and a total deadline that
     /// has passed makes it a timeout: a shut socket can fail as any transport error.
     fn failure(self: *Stream, err: anyerror) StreamError {
-        // A transfer that fails after the caller cancelled is a cancel, whatever the socket reported (R2.4).
+        // A transfer that fails after the caller cancelled is a cancel, whatever the socket reported (RULES D6).
         if (self.cancel.load(.seq_cst)) return error.Cancelled;
         const cause = self.watch.failure(err);
         if (cause == err and self.totalExpired()) return error.Timeout;
@@ -291,7 +291,7 @@ pub const Stream = struct {
 
 /// Opens one call and waits for its head. The caller reads the body, calls
 /// `finish` at its end, and frees the stream with `close`. A failure is traced
-/// by step and status name only (U12, R4.8).
+/// by step and status name only (U12, RULES S3).
 pub fn open(
     alloc: std.mem.Allocator,
     cancel: *std.atomic.Value(bool),
@@ -947,7 +947,7 @@ test "a bring-back stream that goes silent is cut at its idle limit, as StreamSt
     try std.testing.expect(io_mod.milliTimestamp() - started < 3_000);
 }
 
-test "a cancel during an exec stream ends the read at once, as Cancelled (R2.4)" {
+test "a cancel during an exec stream ends the read at once, as Cancelled (RULES D6)" {
     var cancel = std.atomic.Value(bool).init(false);
     const reply: test_server.Reply = .{ .body = "{\"a\":1}\n", .mode = .lines_then_hold };
     var server: test_server.Server = .{ .replies = &.{reply} };

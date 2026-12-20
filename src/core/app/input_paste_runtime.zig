@@ -36,7 +36,7 @@ pub const PasteCaptureTarget = struct {
     /// (`provider_picker_runtime.Runtime.keyEntryHoldsComposer`), such as the
     /// inline `/provider` key field while its key saves. The paste may be
     /// that key, so it never lands, even when the entry lets the composer go
-    /// before the paste ends (`RULES.md` R4.8).
+    /// before the paste ends (`RULES.md` S3).
     key_entry_held: bool,
 };
 
@@ -178,7 +178,7 @@ pub fn droppedPasteNotice(owner: paste_framing.Owner) []const u8 {
 /// entry opened, a masked key field or a sign-in code entry: it is dropped,
 /// never held, so it can neither mix with the key nor land in the draft
 /// after it, and the person pastes again. "Sign-in field" names either
-/// entry, and no notice names the secret (`RULES.md` R4.8).
+/// entry, and no notice names the secret (`RULES.md` S3).
 pub const key_field_paste_notice = "paste not added while a sign-in field is open; paste again";
 pub const key_field_typing_notice = "typing not added while a sign-in field is open";
 const key_field_image_notice = "image not attached while a sign-in field is open; paste again";
@@ -487,7 +487,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// included while a continuation may follow it. Nothing else that
         /// lands then may touch the composer or the terminal's input: a
         /// terminal's clipboard reply, a paste event, or Ctrl+V's text is
-        /// dropped, and the person's paste keeps every byte (R3.8).
+        /// dropped, and the person's paste keeps every byte (RULES D9).
         pub fn pasteArriving(app: *const App) bool {
             return app.input_runtime.paste.active();
         }
@@ -539,7 +539,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // end marker embedded in the paste. The trace says what the bytes
             // were by kind. A terminal's report that came right after a paste
             // is no input the person typed, so only other bytes get a status
-            // note (RULES.md R3.8).
+            // note (RULES.md D9).
             var dropped_other_bytes: usize = 0;
             if (finish.dropped_suffix_bytes > 0) {
                 const shape = app.input_runtime.paste.suffixShape();

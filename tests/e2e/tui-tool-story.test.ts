@@ -875,7 +875,7 @@ test.skipIf(!tmuxAvailable())(
 
 // A provider's search whose query holds the C1 control U+009B, which a
 // terminal can read as the start of a control sequence, as a model can send
-// it. Core's status keeps it, so the row must show it as text (RULES.md R4.6).
+// it. Core's status keeps it, so the row must show it as text (RULES.md S8).
 const CONTROL_QUERY = "a\u009b31mred";
 const CONTROL_QUERY_SHOWN = "a\\u{009b}31mred";
 /// The end of the shown query, which the row writes as plain text.

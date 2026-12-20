@@ -2345,7 +2345,7 @@ pub const Grid = struct {
     /// the oldest one that holds this state. An fx from before revision four
     /// cannot restore a revision four checkpoint, and without an exact raw
     /// journal it loses the screen, so only a checkpoint taken inside an
-    /// escape with intermediate bytes uses it (R3.5).
+    /// escape with intermediate bytes uses it (RULES H2).
     pub fn checkpointRevision(self: Grid) u16 {
         if (self.state == .escape_intermediate) return checkpoint_escape_intermediate_revision;
         return checkpoint_last_column_revision;
@@ -3871,7 +3871,7 @@ const RawStyleSequence = struct {
 /// where the terminal ends it, at its BEL or ST, past an ESC that no `\`
 /// follows (`display_width.ansiSequenceEnd`). One that the terminal reads as
 /// no link, with no second `;`, is no hyperlink here either, so it passes as
-/// any other sequence does (`link_rows.linkAddress`, R1.8). Once an OSC 8
+/// any other sequence does (`link_rows.linkAddress`, RULES A4). Once an OSC 8
 /// runs to the end of `bytes` with no BEL or ST, `osc_unended` is set: every
 /// later one runs to the end too, so it is not read again.
 fn rawStyleSequence(bytes: []const u8, start: usize, osc_unended: *bool) ?RawStyleSequence {

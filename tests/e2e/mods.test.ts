@@ -2374,7 +2374,7 @@ describe("mods change a running fx", () => {
 
   test.skipIf(!tmuxAvailable())("/new while a prompt waits for a skill refresh says the prompt was not sent", async () => {
     // The worker does not have the waiting prompt yet, so no session log
-    // keeps it, and /new drops it with a notice (RULES.md R3.8).
+    // keeps it, and /new drops it with a notice (RULES.md D9).
     let replies = 0;
     const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
     const tracePath = join(f.home, "fx-trace.log");
@@ -2566,7 +2566,7 @@ describe("mods change a running fx", () => {
 
   test.skipIf(!tmuxAvailable())("a second Ctrl+C quits with the prompt that took the first one's place, and fx says it was not sent", async () => {
     // Each Ctrl+C arms the exit, so the second one quits while the promoted prompt waits. It never reached the
-    // worker, so fx says so after the terminal is restored, next to the resume line (R3.8).
+    // worker, so fx says so after the terminal is restored, next to the resume line (RULES D9).
     const f = fixture(body => completion(body.model, "locked reply"));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
@@ -2595,7 +2595,7 @@ describe("mods change a running fx", () => {
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     test.skipIf(!tmuxAvailable())(`a ${signal} that cuts the exit before it is done still says the prompt that had not started was not sent`, async () => {
       // The exit holds while it gives the terminal back, before its waits, and the signal cuts it there. A SIGINT
-      // is what a third Ctrl+C sends once the terminal is back. The cut's last words count the waiting prompt (R3.8).
+      // is what a third Ctrl+C sends once the terminal is back. The cut's last words count the waiting prompt (RULES D9).
       const f = fixture(body => completion(body.model, "locked reply"));
       const tracePath = join(f.home, "fx-trace.log");
       const heldPath = join(f.home, "shutdown.held");
@@ -2719,7 +2719,7 @@ describe("mods change a running fx", () => {
     // The prompt passed its credential check for the configured connection `local` and waits on screen for its
     // skill refresh. A source choice for AI Gateway now would replace that credential under it, so it waits, as a
     // provider switch does (`src/core/app/app_auth_runtime.zig` rejectCredentialChangeForWaitingPrompt). The prompt
-    // then goes to its own connection and never fails for want of that credential (R4.8).
+    // then goes to its own connection and never fails for want of that credential (RULES S3).
     const f = fixture();
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
@@ -2778,7 +2778,7 @@ describe("mods change a running fx", () => {
     // The prompt passed its credential check for the configured connection `local`. With no Google plan saved,
     // /provider google plan signs in to Google, and with one saved it chooses that plan. Either would change the
     // credential under the prompt, so each waits (`src/core/app/app_auth_runtime.zig` beginGoogleSignInForProviderPicker,
-    // `src/core/app/provider_picker_runtime.zig` commitGooglePlanSource), and the prompt then reaches its own connection (R4.8).
+    // `src/core/app/provider_picker_runtime.zig` commitGooglePlanSource), and the prompt then reaches its own connection (RULES S3).
     const f = fixture();
     Object.assign(f.settings, { experimental: { mods: true, google: true } });
     f.save();
@@ -2836,7 +2836,7 @@ describe("mods change a running fx", () => {
     // The prompt passed its credential check for the configured connection `local`. With no Vercel login saved,
     // /provider vercel oauth signs in to Vercel, which would change the credential under the prompt, so it waits
     // (`src/core/app/app_auth_runtime.zig` refuseCredentialChange). Once Ctrl+C withdrew the prompt, nothing holds
-    // the credential, and the same command opens the sign-in (R4.8).
+    // the credential, and the same command opens the sign-in (RULES S3).
     const f = fixture();
     const tracePath = join(f.home, "fx-trace.log");
     // A device-flow issuer whose code is never approved, so an opened sign-in waits for authorization.
@@ -2912,7 +2912,7 @@ describe("mods change a running fx", () => {
 
   test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh keeps its fx login from /logout: the sign-out waits, the login file stays, and the prompt goes out with the same bearer", async () => {
     // The prompt passed its credential check on the saved fx login. /logout would delete that login under it, so it
-    // waits (`src/core/app/app_auth_runtime.zig` refuseCredentialChange, `.sign_out`, R4.8).
+    // waits (`src/core/app/app_auth_runtime.zig` refuseCredentialChange, `.sign_out`, RULES S3).
     const f = fixture();
     const tracePath = join(f.home, "fx-trace.log");
     const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
@@ -3055,7 +3055,7 @@ describe("mods change a running fx", () => {
   }, 90000);
 
   test.skipIf(!tmuxAvailable())("/quit counts another instance's prompts that had not started in the exit line", async () => {
-    // Every agent's prompts that no worker had are counted, not only the first instance's (RULES.md R3.8).
+    // Every agent's prompts that no worker had are counted, not only the first instance's (RULES.md D9).
     const f = fixture(body => completion(body.model, "locked reply"));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
@@ -3083,7 +3083,7 @@ describe("mods change a running fx", () => {
   }, 90000);
 
   test.skipIf(!tmuxAvailable())("/close on an instance whose prompts wait for a skill refresh says on the instance left that they were not sent", async () => {
-    // The worker never had them, so no session keeps them (RULES.md R3.8).
+    // The worker never had them, so no session keeps them (RULES.md D9).
     const f = fixture(body => completion(body.model, "locked reply"));
     const tracePath = join(f.home, "fx-trace.log");
     let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;

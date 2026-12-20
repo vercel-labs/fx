@@ -995,7 +995,7 @@ pub const ApiKeySaveTicket = struct {
 pub const SavedApiKey = struct {
     /// Whether the save made the key the live credential. A save that a newer
     /// provider choice replaced only stores it, so it cancels no preparation
-    /// and replaces no credential that choice made (R4.7).
+    /// and replaces no credential that choice made (RULES H7).
     adopted: bool = true,
     /// Whether the live credential changed.
     changed: bool = false,
@@ -1604,7 +1604,7 @@ const KeptSignOutRetryTask = struct {
     told: std.atomic.Value(bool) = .init(false),
     /// Wakes the worker, which waits after its retries to end its holds on
     /// the dropped counts, once they were told or the TUI stops. The worker
-    /// writes the records, so the main thread never waits on them (R2.1).
+    /// writes the records, so the main thread never waits on them (RULES H3).
     told_or_stopping: std.Io.Event = .unset,
     /// Each source's outcome, in `sources` order. Only the worker reads and
     /// writes them.
@@ -1811,7 +1811,7 @@ pub const ProviderPreparationIntent = union(enum) {
 };
 
 /// How long team preparation waits for a slower `/credits` reply after
-/// `/models` finishes, so a stalled credits check never blocks login (`RULES.md` R2.3).
+/// `/models` finishes, so a stalled credits check never blocks login (`RULES.md` D10).
 pub const default_team_credits_wait_ms: i64 = 1_500;
 const team_credits_poll_ms: u64 = 10;
 
@@ -1979,7 +1979,7 @@ pub const ProviderPreparation = struct {
                         self.credits_cancel.store(true, .seq_cst);
                         break;
                     }
-                    // Poll the concurrent credits task until it finishes or hits the wait budget (RULES.md R2.3).
+                    // Poll the concurrent credits task until it finishes or hits the wait budget (RULES.md D10).
                     io_mod.sleep(team_credits_poll_ms * std.time.ns_per_ms);
                 }
             } else {
@@ -3298,7 +3298,7 @@ pub const Runtime = struct {
     selection_mutex: std.Io.Mutex = .init,
     /// The configured connection `selected_credential` was resolved for, or null. Every configured connection's
     /// credential has the source `.configured`, so only this says whose it is. `selectForProvider` sets it, and every
-    /// other adoption clears it (R4.8).
+    /// other adoption clears it (RULES S3).
     configured_for: ?model_provider.ProviderId = null,
     credential_failure: ?struct {
         failure: CredentialFailure,
@@ -5346,7 +5346,7 @@ pub const Runtime = struct {
     }
 
     /// Drops the selected credential, whose it was (`configured_for`), and its failure, so no part of the old
-    /// selection outlives it (R4.8).
+    /// selection outlives it (RULES S3).
     fn dropSelectedCredential(self: *Self, alloc: Allocator) void {
         {
             self.selection_mutex.lockUncancelable(io_mod.getIo());

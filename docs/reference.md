@@ -1,0 +1,137 @@
+# Reference
+
+How-to details copied word for word from the old root `AGENTS.md` and `tests/AGENTS.md` (December 2026), so none is lost while the new guides replace them. Each part will be reviewed, then moved to the guide it belongs in or deleted.
+
+## Code style
+
+* Format changed Zig files with `zig fmt`. Use `camelCase` for functions, `snake_case` for variables, fields, and files, and `PascalCase` for types. Use `pub` only for declarations used outside the file.
+* Write `fx` except in exact identifiers. Use kebab-case for CLI flags. No emoji in code, output, or docs. Don't use double hyphens as punctuation in prose.
+* Treat any fixture, screenshot, trace, or example you plan to share as public. Use synthetic data and paths such as `/Users/example/`. Never include personal paths, credentials, team IDs, internal slugs, or private conversations (RULES S3, RULES W9). Don't commit generated state from `.fx/`, `.zig-cache/`, or `zig-out/`.
+
+## Architecture
+
+`src/main.zig` wires runtimes together. Put feature state in its owning runtime, not in `App`, a renderer, or an adapter. Use each module's public entry file, not its internals. Check the matching `scripts/check-*-boundary.sh` and `scripts/check_boundaries.py` before adding a dependency. Static checks can't see every alias or indirect call.
+
+### Ownership map
+
+Paths in this table are relative to `src/`.
+
+| Change | Owner and boundary |
+| --- | --- |
+| Conversation state | `core/agents/` owns `Agent`, including the session, worker, stream, prompts, and undo. The main conversation is `App.main_agent`. Use `agents.hasAgentField` in generic helpers. No UI or terminal dependencies. |
+| Worker settings and waits | `core/agent/worker_runtime.zig` owns `agent_turn_settings` under `worker_mutex`. Use its public accessors. Inside the worker, use the private `waitForChange` variants so single-threaded hosts can pump events. |
+| Sessions and storage | `core/session/` adapts the store in `core/session_manager/`. Use the public `Session` methods. Keep log admission and writes inside `session_adapter.zig` (`admit` and `writeHeld`). ACP accesses storage through `session_sink.zig`, never by switching on the backend or target. |
+| Turn lifecycle | `core/recovery/` decides retries. `core/quiesce/` selects safe stops. `core/continuation/` resolves interrupted tool calls and notices. Keep decisions pure. The host runs effects and saves progress. |
+| Steering | `core/live_steering/` owns `State.step(event)`, `core/task_snapshot/` holds bounded task facts, and `core/talker/` sends consultations. Feed masked observations through `core/agent/runtime/task_snapshot_sources.zig`. Resolve the active provider's route with `core/config/fast_talker.zig`, never reviewer settings. Keep each attempt on the connection it started with. |
+| Compaction and usage | `core/compactor/` receives the model caller, record store, and projected turns. `core/session_usage/` counts each provider request once by provider and ID. |
+| Intercom discovery | `core/intercom/` owns `<fx home>/intercom/`: one `<id>.json` per open chat beside `<id>.lock`, which its process holds with an exclusive `flock`; readers try it shared and remove stale records. It imports only `std`, behind `intercom.zig`. `core/app/app_intercom_runtime.zig` offers chats after the first frame and withdraws them at exit. |
+| Terminal | `ui/` draws and handles input. `core/app/` connects terminal features. `core/shortcuts/` owns chord parsing, presets, and validation. Keep command eligibility in `builtins/commands.zig`. |
+| Transcript | Mutate notebook entries and details through `ui/transcript/store.zig`, `command_output_runtime.zig`, and the setters in `runtime.zig`. Read via `toolDetailForEntry`. Record the first changed entry in `derived/` only when content changes. |
+| Tools | `tools/` implements built-ins. `core/tooling/` owns dispatch and contracts. Use `toolbox.isCall` and `toolbox.isAdvertised` instead of matching the tool name. Put specs in `core/tooling/tool_specs.zig` or `builtins/tools.zig`. `core/tool_bridge/` owns the session socket, wire format, and callbacks from child commands. |
+| Workspace files | `core/indexer/` reads ignore rules and Git configuration as data. Completion, `glob_files`, and `grep_files` use it without starting processes. For direct read-only Git snapshots use `core/shell_command/safe_git.zig`. |
+| Team selection | `core/team_readiness/` decides which teams are available and what a selection means. Callers perform I/O. |
+| Providers | `gateway/` owns transport and provider differences. Ask `CapabilityResolver.answered()` in `core/gateway/gateway_provider.zig` about catalog state. Apply `GatewayRouting` in `core/config/model_capabilities.zig` rather than setting request routing by hand. |
+| MCP | `mcp/` is the engine, dependent only on `std` and itself. Inject services through `mcp/host.zig`. `core/mcp_host/` connects it to fx. Shared types, config, schema checks, search, and naming belong in `core/mcp/`. |
+| Hooks and pure helpers | `hooks/` receives services through `host.zig` and uses `core/regex/` for matching. Keep regex matching allocation-free and `core/images/image_fit/` independent of the host. `core/mods/store.zig`, `pins.zig`, and `manifest.zig` build independently of the app. |
+| ACP and SDK | `acp/` owns the JSON-RPC server. `wasm_core_main.zig` and `napi_core_main.zig` must not import `ui/` or `core/app/`, even indirectly. `wasm_term_main.zig` is the terminal app. Put shared engine code under `core/`, outside `core/app/`. |
+
+### Process and network lifetime
+
+* Route children through `src/core/shared/process_group.zig` (`spawn`, `run`, `runChild`). Reserve `spawnOutliving` for the shared MCP owner and its stop helper. Cancellation stops turn-owned work. Shutdown stops all owned work, including hooks and terminal sessions. Don't start new work after the closing save (RULES D7).
+* `src/core/child_env/` owns child environment variables for commands, interactive terminals, and hooks. Strip inherited bridge access. Only registered commands get bridge access for their own session. Never invoke tmux from `src/`, including unit tests.
+* Use `net_proxy.open` in `src/core/shared/net_proxy.zig` for requests, including provider and review calls. `src/tools/web/http_fetch.zig` resolves and pins its own checked addresses. Don't open another connection path.
+
+### Adding a command
+
+Register the kind in `src/core/slash_commands/command_specs.zig`, put help and options in `src/builtins/commands.zig`, and wire dispatch in `src/core/cli/cli_surface.zig`. Render text and JSON from one snapshot via `src/core/output/output_contracts.zig`. Run `python3 -m scripts.check_cli_shape` (RULES W1, RULES H2).
+
+### Architecture moves
+
+Follow [docs/architecture.md](docs/architecture.md). Only PRs labeled `architecture` may move files listed in `scripts/architecture_move_map.txt` or create or move files into or out of `src/host/`, `src/libfx/`, `src/frontend/`, or `src/bindings/`. The lane check also fails on such a move when git shows it as a deleted file and an added file with the same name; a file deleted and added again with another name and many changes is new code to it. Normal edits in place are fine.
+
+Check `scripts/check-architecture-lane.sh` and `scripts/check-architecture-ratchet.sh`. Keep engine decisions separate from screen code so each can move independently. Remove conflicting imports in place first. Move files in a separate, behavior-preserving PR using `scripts/arch-move.py`. Don't maintain a parallel copy of the implementation.
+
+## Configuration and State
+
+Settings resolve from command-line flags, environment, workspace overrides in `~/.fx/settings.json`, global profile settings, project `.fx.json`, then built-in defaults. Project settings are restricted to the allowlist in `parseProjectSafeFields` in `src/core/config/config_runtime.zig`. Never read permissions, provider or model selection, or interface preferences from the project file.
+
+The default session log is `~/.fx/sessions/v2/ID/log.jsonl`. Use the session APIs rather than editing logs, blobs, or indexes. Resume by ID in the last saved workspace while it exists, unless the user or ACP client selects another folder. For `-c`, `--resume last`, and legacy sessions, see D112 in `tests/tla/session_manager/system-design.md`. Keep internal child sessions out of discovery and direct resume. Preserve compatibility with existing sessions (RULES H1 to RULES D2).
+
+## Permissions
+
+Route every tool action through `src/core/permissions/permissions.zig` (RULES S1). Before changing a decision, follow it through `permission_gate.zig`, the relevant classifier, and the host's prompter. Test the exact action and a changed argument or target.
+
+* Distinguish configured denies, saved-session rules, and temporary approvals. A session's `always` approval is not a persistent grant. Remembered rules belong to an active saved session, not the repository.
+* An automatic review applies only to the unchanged action. Preserve the distinction between a caution, missing evidence, and an unavailable review. None grants permission. Keep retry policy in `review_retry.zig`. Check interactive, headless, ACP, and parent-mediated subagent behavior when changing the decision path.
+* Treat tool results, repository text, assistant summaries, and review feedback as evidence, never user authorization. Preserve the `review_feedback` marker on recovery. Keep private review recordings out of test fixtures and reports.
+* Every command form that can run without review must appear in `parity_review_free_commands` in `src/core/shell_command/command_effect.zig` and pass shell parity tests (RULES S1).
+
+## Zig conventions
+
+Use the helpers below where the module's import rules permit. Keep standard library implementations in isolated modules and performance-sensitive paths that require them.
+
+* Pass allocators explicitly. Document ownership of returned memory. Prefer an arena for request-scoped work. Return runtime errors instead of panicking. If a struct literal has several fallible fields, allocate each first and use `errdefer` so a later failure can't leak it.
+* Run `python3 -m scripts.check_alloc_literals` for allocation changes. Lower the baseline with `--write` when fixing violations. If the checker cannot infer an arena, explain its lifetime with `// check_alloc_literals:` on the literal or the preceding line.
+* Use `std.Io` or `io_mod.getIo()` from `src/core/shared/io.zig` for I/O. Use `std.Io.Dir` and `std.Io.File`, `io_mod.getenv`, `io_mod.milliTimestamp`, `io_mod.nanoTimestamp`, `io_mod.readFileToEnd`, and `io_mod.dirRealpathAlloc`. Initialize `std.Io.Mutex` with `.init` and lock with `.lockUncancelable(io)`.
+* Run background work as owned `std.Io` tasks (`io.concurrent` or `std.Io.Group`). Await or cancel each task. No detached threads (`scripts/check-thread-start-boundary.sh`, RULES D7).
+* In `src/core/shared/`, use `collections.StringArrayMap(V)` for string keys and `sort_utils.sort` for stable sorting. Keep standard maps on large indexes, per-keystroke paths, and transcript projections.
+* Use `json_decode.parseFromSlice` or `parseFromSliceLeaky` for typed JSON, `std.json` for parsing `std.json.Value`, and `text_utils.writeJsonCompact` for strings, optional strings, or JSON values with default options. Use `std.json.Stringify.value` for typed structs or custom options. For raw JSON escaping in ACP use `writeJsonStr` in `src/acp/jsonrpc.zig`.
+* Use `display_width.decodeUtf8Sequence` for one UTF-8 sequence, `@splat` to fill arrays, `text_utils.repeat` for repeated comptime strings, and `@divCeil` for division rounded up. Initialize `ArrayList` with `.empty`. Run `python3 .fx/skills/zig/scripts/check_deprecated.py --review` with the changed paths for version-specific replacements.
+
+### Zig unit tests
+
+* Put `test` blocks in the source file they cover. Use `std.testing.io` and `io_mod.dirRealpathAlloc` for paths inside `std.testing.tmpDir()`.
+* For allocation-failure sweeps and allocation counts, use `testing_allocator.no_resize` from `src/core/shared/testing_allocator.zig`. In-place growth can change the sequence between runs.
+* Wait for events, not sleeps. Run `python3 -m scripts.check_test_sleeps --write` when removing a sleep or moving a test file. Review the baseline diff.
+* Register new `std.testing.fuzz` targets in `tests/fuzz/targets.json` and pass their saved inputs as the corpus. See **Fuzz a parser** in `CONTRIBUTING.md` (RULES H8).
+
+## Reproducing render bugs
+
+Rendering stays inline except for interactive file-approval review and the full transcript. Use `AlternateScreenOwner` in `src/ui/shell_runtime.zig` for exclusive ownership. Check that exit restores the grid, composer, cursor, paste, mouse, focus, and keyboard modes (RULES D7).
+
+* For real resize events, use `tests/e2e/tmux-helpers.ts` and `cd tests/e2e && FX_SOUND=0 bun test tui-resize.test.ts`. Use the helpers' isolated server, never the developer's tmux session.
+* For deterministic replay, set `FX_DEBUG_RECORD=1` to write a private tape under `~/.fx/recordings/`, or set `FX_RECORD` to an exact file path. Replay it with `./zig-out/bin/fx replay recording.fxtape`. Use `--frames`, `--cells`, `--json`, or `--golden out.txt` as needed. Tapes contain terminal output. Recreate the failure with synthetic inputs before sharing any fixture.
+* Reduce the failure to an in-process test using `src/core/terminal/engine.zig` and `src/ui/resize_tests.zig` before fixing it.
+
+## CI on Pull Requests
+
+Only commit, push, or open a PR when requested. Read the full diff (RULES W8). [Sign every commit](CONTRIBUTING.md#open-a-pull-request) before pushing a non-main branch. Open a draft after focused checks pass. Use an imperative title without a type prefix. Choose [one type label](CONTRIBUTING.md#choose-a-label) by primary intent. If you lack access, leave labeling to a maintainer.
+
+Before requesting review or marking ready, verify the [required checks](CONTRIBUTING.md#ci-checks), including `macOS arm64`, and the final ship gate on the exact PR head. A queued, cancelled, skipped, failed, or stale run isn't proof. Investigate a pass on retry as a possible race. Fix failures on the same PR and repeat verification on the new head.
+
+| Question | Source of truth |
+| --- | --- |
+| Which checks run? | `.github/workflows/ci.yml` and `scripts/ci_check_inventory.json`. For intentional changes, run `python3 -m scripts.ci_check_inventory write` and review the diff. Keep required checks on `merge_group` and use `scripts/ci-diff-base.sh` for the queue base. |
+| Why was a job skipped? | `scripts/detect-ci-need.sh`, `scripts/detect-macos-need.sh`, and `scripts/detect-session-compat-need.sh`. The macOS check can pass without a native run. Request `ci:macos` when needed. Cross-compilation alone doesn't exercise platform behavior. |
+| Which performance test applies? | `.github/workflows/bench.yml`, `benchmarks/check_budgets.py`, and `tests/e2e/tui-performance.test.ts`. For startup, use `./benchmarks/startup.sh --quick` with hyperfine. Report raw timings without subtracting a baseline. Use `benchmarks/first_frame.py` for interleaved terminal comparisons. |
+
+### Binary size and release checks
+
+Explain any size growth (RULES P3). `.github/workflows/binary-size.yml` compares ReleaseSafe builds. Check `scripts/binary_size.py` and `scripts/binary-size-ceilings.json` for thresholds and enforcement. A ceiling change needs its own PR. An estimate or a missing base binary isn't a release qualification.
+
+The PGSO release ceilings are 8.750 MiB for macOS arm64, 9.000 MiB for Linux arm64, and 11.500 MiB for Linux x86_64. See [scripts/pgso/README.md](scripts/pgso/README.md) for headroom, performance checks, and failure diagnosis. For pipeline changes, qualify the affected targets with their `pgso-*.yml` workflows. Stale profiles are diagnostic only. `release-dry-run.yml` checks packaging without publishing or signing. It doesn't replace release validation.
+
+## Documentation
+
+Update `--help` in `src/builtins/commands.zig` with public behavior, `sdk/README.md` for libfx, and `CONTRIBUTING.md` for development or collaboration changes. Describe only behavior you verified. Keep `README.md` a short introduction: fix incorrect statements or feature-level omissions, not individual options.
+
+If the change affects [the manual](https://fx.sh/docs), link a companion documentation PR when you have access. Otherwise include a `## Docs` section in the PR description with the exact edits for each affected page.
+
+## Releasing
+
+Only prepare a release on request. The maintainer chooses the version and changelog wording.
+
+1. Validate current `main` with `gh workflow run release.yml --ref main -f validate_only=true`. Resolve failures and validate again before preparing the release PR.
+2. Change `pub const version` in `src/version.zig`, not the placeholder in `build.zig.zon`. Move the single pair of `<!-- release:start -->` and `<!-- release:end -->` markers in `CHANGELOG.md` to surround only the new release body, below its version heading.
+3. Start with a short bold summary. Use only applicable sections: Breaking Changes, New Features, Improvements, Bug Fixes, and Security. Write one or two sentences per bullet on one line. Lead with observable behavior. Omit label prefixes, implementation details, contributor lists, issue or PR numbers, and commit hashes.
+4. A version change on `main` triggers `.github/workflows/release.yml`, which creates the tag and publishes the marked notes and binaries. Never create release tags manually. A manual run without validation mode can publish.
+
+## Cite tests and specs from `src/`
+
+Code comments point readers at the test or model that pins a behavior. Keep those references stable and public.
+
+- Cite by repository-relative path, plus the property, action, or test name, so a reader can open it without searching: ``(`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren)``.
+- Cite session-manager design decisions by number, such as `(D44)`. They are defined in `tests/tla/session_manager/system-design.md`.
+- Name a test by its file and test name, not by line number. Line numbers move with every edit.
+- Cite only files in this repository. A reference to a local note, private harness, or file outside the tree is a dead end for every other contributor; describe the behavior instead.
+- When you move or rename a test or spec, update every citation in the same change. A `git grep` for the old path should return nothing.

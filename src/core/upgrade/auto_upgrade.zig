@@ -390,7 +390,7 @@ pub const AutoUpgrade = struct {
     }
 
     /// Whether a failed install is worth showing: a cancel the person made ends
-    /// the update without a failure to show (RULES.md R2.4).
+    /// the update without a failure to show (RULES.md D6).
     fn failureToShow(err: anyerror) bool {
         return err != error.Cancelled;
     }

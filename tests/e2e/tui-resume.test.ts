@@ -8960,7 +8960,7 @@ test.skipIf(!tmuxAvailable())(
       expect(second.filter((message) => message.role === "system").length).toBe(first.filter((message) => message.role === "system").length);
       // The resume starts once the resumed session's first frame is on
       // screen, so nothing reads the project instructions before the first
-      // paint (RULES.md R2.2).
+      // paint (RULES.md P1).
       const trace = readFileSync(tracePath, "utf8");
       const painted = trace.indexOf("unwritten flow owed rows=");
       const started = trace.indexOf("event=resume_start");
@@ -16055,7 +16055,7 @@ test.skipIf(!tmuxAvailable())(
       const review = gateway.classifierRequests.find((request) => request.body.includes("probe_8c"));
       expect(review).toBeTruthy();
       // The user's own request stands as the turn's request; the report,
-      // which a subagent wrote, never does (R4.4).
+      // which a subagent wrote, never does (RULES S2).
       expect(review!.body).toContain(userTask);
       expect(review!.body).not.toContain("REPORT_8C");
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
@@ -16125,7 +16125,7 @@ test.skipIf(!tmuxAvailable())(
       const review = gateway.classifierRequests.find((request) => request.body.includes("probe_9q"));
       expect(review).toBeTruthy();
       // The user's request stands as the turn's request; the report, which a
-      // subagent wrote, never does (R4.4).
+      // subagent wrote, never does (RULES S2).
       expect(review!.body).toContain(userTask);
       expect(review!.body).not.toContain("REPORT_9Q");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -16269,7 +16269,7 @@ test.skipIf(!tmuxAvailable())(
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
       // The resume starts once the resumed session's first frame is on
       // screen, so nothing reads the project instructions before the first
-      // paint (RULES.md R2.2).
+      // paint (RULES.md P1).
       const trace = readFileSync(tracePath, "utf8");
       const painted = trace.indexOf("unwritten flow owed rows=");
       const started = trace.indexOf("event=resume_start");
@@ -18442,7 +18442,7 @@ test.skipIf(!tmuxAvailable())(
   "a prompt queued behind an MCP call comes back after /quit, so the exit does not say it was lost",
   async () => {
     // The session log keeps the queued prompt, so the exit's last words leave it out, and the next launch gives it
-    // back (R3.8).
+    // back (RULES D9).
     const fixture = resumeFixture("fx-eb03-mcp-quit-");
     const mcpFixture = startModernMcpHttpFixture("stall_call");
     writeStalledMcpConfig(fixture.home, mcpFixture.url);
@@ -19731,7 +19731,7 @@ test.skipIf(!tmuxAvailable())(
 // sent again leaves the turn for the next launch, so its start capture runs on
 // (D98). Once the request ended, as when the person cancels the
 // out-of-credits card, the turn will not resume, so an exit during its end
-// capture stops the turn's captures at once (R2.5).
+// capture stops the turn's captures at once (RULES P2).
 test.skipIf(!tmuxAvailable())(
   "[dev-experiment:workspace_capture] /quit after the out-of-credits card is cancelled stops the turn's captures, with experimental.workspace_capture",
   async () => {

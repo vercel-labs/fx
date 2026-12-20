@@ -6,7 +6,7 @@
 //! best-effort cleanup only for changed or removed mods).
 //!
 //! Imports only `std` and the sibling mod-store modules so it stays outside
-//! libfx and builds standalone in unit tests (`RULES.md` R1.7, R3.9).
+//! libfx and builds standalone in unit tests (`RULES.md` A3, RULES D7).
 
 const std = @import("std");
 const collections = @import("../shared/collections.zig");
@@ -247,7 +247,7 @@ pub const ModPins = struct {
     }
 
     /// The first half of `releaseAndCollect`, for a loader on the input or
-    /// render path (`RULES.md` R2.1): releases every pin, which never waits,
+    /// render path (`RULES.md` H3): releases every pin, which never waits,
     /// and returns the names of the mods whose version `current` does not pin
     /// (with `current` null, every mod). The caller runs `collectNames` with
     /// them on another thread, then frees them with `freeCleanupNames`.
@@ -446,7 +446,7 @@ pub fn freeCleanupNames(alloc: std.mem.Allocator, names: [][]u8) void {
 /// Takes ownership of `root` and `names`, freeing both with `alloc` once
 /// done, and runs best-effort store cleanup as a task of `group`, so the
 /// caller never waits on another fx's store lock and the group's owner awaits
-/// or cancels it (`RULES.md` R3.9). `alloc` must be thread-safe. Logs under
+/// or cancels it (`RULES.md` D7). `alloc` must be thread-safe. Logs under
 /// `"mods"` when the task cannot start; the next change of the mod collects.
 pub fn collectInGroup(group: *std.Io.Group, io: std.Io, alloc: std.mem.Allocator, root: []u8, names: [][]u8, ops: ModPins.Ops) void {
     const job = CleanupJob.create(alloc, root, names, ops) orelse return;

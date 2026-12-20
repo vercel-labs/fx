@@ -279,7 +279,7 @@ fn composeItemRow(
     const option_count = settings_catalog.optionCount(&snapshot, item.id);
     if (option_count == 0) {
         // A value with no options is free text, such as the active model id,
-        // which can come from an outside catalog (R4.6).
+        // which can come from an outside catalog (RULES S8).
         try row.appendSlice(alloc, ui_render.selected_completion_style);
         try row_text.appendTerminalSafeSingleLine(alloc, &row, item.value, @as(usize, width) -| value_col);
         try row.appendSlice(alloc, ui_render.reset_style);

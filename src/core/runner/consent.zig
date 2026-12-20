@@ -1,6 +1,6 @@
 //! Per-repository consent record for copying a repository to a Vercel destination
 //! (`{fx_home}/sandbox/state/{repo_key}/consent.json`). Strict decoder with fuzz
-//! target (R3.2, R3.5); written atomically only after an explicit yes (R3.4).
+//! target (RULES H8, RULES H2); written atomically only after an explicit yes (RULES H1).
 
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");

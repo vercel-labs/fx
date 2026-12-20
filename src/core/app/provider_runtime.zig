@@ -187,7 +187,7 @@ pub fn providerOf(app: anytype, agent: anytype) model_provider.ProviderId {
 
 /// `agent`'s model: its own session's preference when it keeps one, else the
 /// app's selection. A view changes a waiting subagent's model with this, so
-/// the choice never reaches the agent on screen (`R6.5`). An agent that keeps
+/// the choice never reaches the agent on screen (`RULES A7`). An agent that keeps
 /// its own choice but has none yet changes nothing.
 pub fn replaceModelFor(app: anytype, agent: anytype, value: []const u8) !void {
     const App = @TypeOf(app.*);

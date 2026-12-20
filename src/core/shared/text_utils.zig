@@ -3798,7 +3798,7 @@ pub fn hasSecretTokenCutShort(text: []const u8) bool {
 /// own, with no key in front: an AWS access key ID, an API key with a known
 /// prefix, a Slack, GitHub, Vercel, or Google token, or a `Bearer ` token. It uses the
 /// matchers and prefix lists that `findSecretSpan` uses, so the token shapes
-/// live in one place (R1.8).
+/// live in one place (RULES A4).
 fn hasSecretToken(text: []const u8) bool {
     for (0..text.len) |start| {
         if (matchesAwsAccessKey(text, start) != null) return true;
@@ -3836,7 +3836,7 @@ const TokenShape = struct {
 };
 
 /// Every key and token `matchesInlineKey` finds by its start, the one list of
-/// them (R1.8). Each rule keeps ordinary words that share the start unmasked.
+/// them (RULES A4). Each rule keeps ordinary words that share the start unmasked.
 const inline_token_shapes = [_]TokenShape{
     .{ .prefix = "sk-", .body = .undotted, .min_bytes = 16 },
     .{ .prefix = "sk_live_", .body = .undotted, .min_bytes = 16 },
@@ -5455,7 +5455,7 @@ fn beforeQuoteEscape(text: []const u8, start: usize, end: usize) usize {
 }
 
 /// Whether `key`, the name before an `=`, names a secret value: the one key
-/// rule that `maskSecrets` and `url_reader` share (R1.8). Compared in any
+/// rule that `maskSecrets` and `url_reader` share (RULES A4). Compared in any
 /// case: the key is one of `secret_key_names`, or holds one of
 /// `secret_key_parts`.
 pub fn isSecretKey(key: []const u8) bool {

@@ -435,7 +435,7 @@ fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
 
 /// The control dir's root (`--control-dir`), absolute, or empty when it is
 /// off. No file tool writes under it: a command there acts for the person
-/// (RULES.md R4.4). The control runtime sets it once at startup, before any
+/// (RULES.md S2). The control runtime sets it once at startup, before any
 /// tool runs, and nothing changes it after.
 var control_root_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
 var control_root_len: usize = 0;
@@ -457,7 +457,7 @@ const ControlRootPlace = enum {
 
 /// Where `target`, a canonical path from the resolver, is against the control root. The root resolves the way a
 /// target does, so a symlinked parent cannot hide it, and names compare without case, as `namesHooksTrustFile` does.
-/// A root fx cannot resolve is `unchecked`, so no file tool writes until it can (`RULES.md` R4.2).
+/// A root fx cannot resolve is `unchecked`, so no file tool writes until it can (`RULES.md` S1).
 fn controlRootPlace(alloc: std.mem.Allocator, target: []const u8) !ControlRootPlace {
     if (control_root_len == 0) return .outside;
     const root = control_root_buf[0..control_root_len];

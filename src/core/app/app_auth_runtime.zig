@@ -515,7 +515,7 @@ const HeldCredential = struct {
 /// Whether a waiting prompt's passed credential check still holds while `app.auth` holds `held`. The worker gets
 /// that credential when the prompt is queued, and since the check another agent's check can have chosen one for
 /// another provider, or a source choice or a credential adoption on screen can have replaced it, so it must still
-/// serve the prompt's own `provider` (R4.8). Every configured connection's credential has the source
+/// serve the prompt's own `provider` (RULES S3). Every configured connection's credential has the source
 /// `.configured`, so a configured check also needs the credential to be the one resolved for this connection, and
 /// it holds only on screen: a tick off screen clears it, and the check runs again when the agent shows.
 fn credentialCheckHolds(provider: model_provider.ProviderId, held: HeldCredential, view: submission_state.PromptView) bool {
@@ -2019,7 +2019,7 @@ pub fn Runtime(comptime App: type) type {
             switched,
             /// Waiting work refused it: a prompt that passed its credential
             /// check, or a provider's preparation. Nothing else may change the
-            /// credential now either, a sign-in included (R4.8).
+            /// credential now either, a sign-in included (RULES S3).
             busy,
             /// The credential is gone; the current one stays.
             unavailable,
@@ -2516,7 +2516,7 @@ pub fn Runtime(comptime App: type) type {
             sign_out,
         };
 
-        /// The one admission for every sign-in and every change of the selected credential (R4.8). While a prompt
+        /// The one admission for every sign-in and every change of the selected credential (RULES S3). While a prompt
         /// that passed its credential check waits to start, or a provider's preparation runs, none opens and none
         /// changes the credential: the prompt keeps the credential its check chose, as a provider switch waits for
         /// it (`startProviderSwitch`). A sign-in also waits for active and queued work, as it would switch the
@@ -4112,7 +4112,7 @@ pub fn Runtime(comptime App: type) type {
         /// it is not that turn's, and the card it stands for is hidden while
         /// it is open. The footer draws by this rule and the input routes by
         /// it, so a picker on screen always takes what the person types or
-        /// pastes, a sign-in code too (R1.8, R4.8).
+        /// pastes, a sign-in code too (RULES A4, RULES S3).
         pub fn signInPickerShowsDuringTurn(app: *App, agent: *const AppAgent) bool {
             if (comptime @hasDecl(App, "signInShowsForSubagent")) {
                 if (app.signInShowsForSubagent()) return true;
@@ -4135,7 +4135,7 @@ pub fn Runtime(comptime App: type) type {
         /// with, so `agent`'s own waiting turn does not hold it back. Another
         /// agent's wait does not lift the admission, which guards `agent`'s own
         /// work, preparation, and admitted prompt (`refuseCredentialChange`,
-        /// R4.8); `renewsWaitingRequest` answers for a sign-in that completed.
+        /// RULES S3); `renewsWaitingRequest` answers for a sign-in that completed.
         fn renewsOwnWaitingRequest(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
             if (comptime !provider_runtime.supported(App)) return false;
             return provider_runtime.providerOf(app, agent).eql(provider) and requestWaitsForSignIn(app, agent);

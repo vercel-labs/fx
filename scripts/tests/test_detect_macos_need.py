@@ -1814,7 +1814,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
 
     def test_f2_label_guard_reads_headers_with_the_shared_patterns(self) -> None:
         # The guard shares workflow_text's trigger and job header patterns
-        # (R1.8): it reads triggers with TRIGGER_HEADER_LINE, whose group 2 is
+        # (RULES A4): it reads triggers with TRIGGER_HEADER_LINE, whose group 2 is
         # `{}`, and jobs only through workflow_jobs, so a refusal names the
         # workflow and the line.
         self.assertIs(workflow_text.TRIGGER_HEADER_LINE, TRIGGER_HEADER_LINE)

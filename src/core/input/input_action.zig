@@ -152,7 +152,7 @@ pub const TerminalInputIngress = struct {
     replay_byte_after_routing: ?u8 = null,
     /// Bytes the decoder dropped with no event, such as an escape sequence
     /// that its timeout cut short. A caller that counts dropped input counts
-    /// them too (R3.8).
+    /// them too (RULES D9).
     discarded: Discarded = .none,
 
     pub const Discarded = enum {

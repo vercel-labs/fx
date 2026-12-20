@@ -53,7 +53,7 @@ pub const Finish = std.posix.Sigaction.handler_fn;
 /// How long an exit may take, from its start until fx ends, in
 /// milliseconds. The app's own exit and every close share it: its SessionEnd
 /// hooks, its sign-out revocations, and this thread's save and stop
-/// (R2.5, `tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
+/// (RULES P2, `tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
 const exit_budget_ms: i64 = 2_000;
 
 /// The end of the budget that no wait takes: the end deadline that every

@@ -1,6 +1,6 @@
 //! Multi-account saved login store for Google AI Ultra plan OAuth + DPoP.
 //!
-//! Why `subscription_session.Store` is not used directly (`RULES.md` R6.5):
+//! Why `subscription_session.Store` is not used directly (`RULES.md` A7):
 //! `subscription_session.Store` hardcodes a single-account profile-file JSON
 //! schema and millisecond deadlines, whereas Google plan logins store a
 //! multi-account map keyed by `sub` with DPoP keys and nonces, use second
@@ -769,7 +769,7 @@ pub fn parse(alloc: Allocator, bytes: []const u8) ParseError!Record {
     if (bytes.len > max_record_bytes) return error.GoogleSessionTooLarge;
 
     // The parse decodes the tokens, the DPoP key, and the nonce, so its arena
-    // wipes every block it gives back, also when the parse fails (R4.8).
+    // wipes every block it gives back, also when the parse fails (RULES S3).
     // `Account.init` copies every field the record keeps onto `alloc`.
     var wiping: secret.Wiping = .init(alloc);
     var arena: std.heap.ArenaAllocator = .init(wiping.allocator());

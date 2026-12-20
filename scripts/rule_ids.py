@@ -1,0 +1,191 @@
+"""Keep the old rule names out of the repository.
+
+Until December 2026, RULES.md named its rules R0.1 to R8.4. The table in
+docs/rules-history.md gives each old name its new one: a rule name such as
+`H3`, a name followed by a note such as `REL1 (**meaning changed**)`, or
+`dropped`.
+
+`check` reads every text file that git tracks and fails when one names an old
+rule, with the file, the line, and the new name to use. The table itself and
+this script and its test are left out.
+
+`rewrite` replaces every old name with its new one, in place, with `RULES` in
+front, as RULES.md asks: the code uses short names such as `D6` for other
+things too. `(R2.4)` becomes `(RULES D6)`; `RULES.md R2.4` becomes
+`RULES.md D6`. Another name right after it, such as a design decision, is set
+off with a semicolon: `(R2.4, D108)` becomes `(RULES D6; D108)`. A dropped rule's name is removed with the comma or the
+parentheses around it. Two old names that became the same new name, such as
+`R1.1, R1.7`, become one, `RULES A3`.
+
+Usage:
+  python3 -m scripts.rule_ids check
+  python3 -m scripts.rule_ids rewrite
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import sys
+
+from scripts import child_process
+from scripts.zig_imports import display
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+HISTORY = pathlib.Path("docs") / "rules-history.md"
+EXEMPT = frozenset({HISTORY.as_posix(), "scripts/rule_ids.py", "scripts/tests/test_rule_ids.py"})
+DROPPED = "dropped"
+
+OLD_NAME = re.compile(r"(?<![\w.])R\d+\.\d+(?!\d)")
+NEW_NAME = r"(?:[A-Z]{1,3}\d+)"
+ROW = re.compile(r"^\|\s*(R\d+\.\d+)\s*\|.*\|\s*([^|]+?)\s*\|\s*$")
+NEW_CELL = re.compile(rf"^({NEW_NAME}|{DROPPED})\b")
+CITED_BEFORE = re.compile(r"(?:RULES\.md`?|RULES)\s+$")
+# A name after a comma that is not an old rule name, such as the design
+# decision in `(R2.4, D108)`. The list then gets a semicolon, `(RULES D6; D108)`,
+# so D108 does not read as a rule.
+OTHER_NAME_AFTER = re.compile(r",\s*(?!R\d+\.\d+(?!\d))[A-Z]{1,3}\d+(?![\w.])")
+REPEAT = re.compile(rf"\b({NEW_NAME})\s*(?:,\s*and|,|and)\s*(?:RULES\s+)?\1\b")
+
+
+class TableError(Exception):
+    pass
+
+
+def read_table(text: str) -> dict[str, str]:
+    """Each old name in the history table, with its new name or `dropped`."""
+    table: dict[str, str] = {}
+    for number, line in enumerate(text.splitlines(), start=1):
+        row = ROW.match(line)
+        if row is None:
+            continue
+        old, cell = row.groups()
+        new = NEW_CELL.match(cell)
+        if new is None:
+            raise TableError(f"{HISTORY}:{number}: {old} has no new name: {cell!r}")
+        if old in table:
+            raise TableError(f"{HISTORY}:{number}: {old} is in the table twice")
+        table[old] = new.group(1)
+    if not table:
+        raise TableError(f"{HISTORY}: no rows")
+    return table
+
+
+def drop(text: str, old: str) -> str:
+    """`text` without the old name `old`, and without the comma or the
+    parentheses that only held it."""
+    name = re.escape(old)
+    cite = rf"(?:RULES\.md\s+|`RULES\.md`\s+)?{name}(?!\d)"
+    for pattern in (rf"\s*\(\s*{cite}\s*\)", rf",\s*{cite}", rf"{cite}\s*,\s*", cite):
+        text = re.sub(pattern, "", text)
+    return text
+
+
+def rewrite_line(line: str, table: dict[str, str]) -> str:
+    """`line` with every old name in `table` replaced by its new name."""
+    for old, new in table.items():
+        if new == DROPPED:
+            line = drop(line, old)
+
+    def replace(match: re.Match[str]) -> str:
+        new = table.get(match.group(0))
+        if new is None:
+            return match.group(0)
+        if not CITED_BEFORE.search(line, 0, match.start()):
+            new = f"RULES {new}"
+        if OTHER_NAME_AFTER.match(line, match.end()):
+            new += ";"
+        return new
+
+    line = OLD_NAME.sub(replace, line)
+    line = line.replace(";,", ";")
+    while True:
+        collapsed = REPEAT.sub(r"\1", line)
+        if collapsed == line:
+            return line
+        line = collapsed
+
+
+def rewrite_text(text: str, table: dict[str, str]) -> str:
+    """`text` with every old name in `table` replaced. Only lines that name an
+    old rule change, so text elsewhere that happens to repeat a name stays."""
+    lines = text.splitlines(keepends=True)
+    return "".join(rewrite_line(line, table) if OLD_NAME.search(line) else line for line in lines)
+
+
+def tracked_text_files(root: pathlib.Path) -> list[pathlib.Path]:
+    """The files git tracks under `root`, without binary files and the exempt ones."""
+    listing = child_process.run(["git", "ls-files", "-z"], cwd=root, check=True, timeout_s=60).stdout
+    paths = []
+    for name in listing.decode("utf-8").split("\0"):
+        if not name or name in EXEMPT:
+            continue
+        path = root / name
+        if not path.is_file() or path.is_symlink():
+            continue
+        if b"\0" in path.read_bytes()[:8192]:
+            continue
+        paths.append(path)
+    return paths
+
+
+def check(root: pathlib.Path, table: dict[str, str]) -> list[str]:
+    """One problem for each old name that a tracked text file still has."""
+    problems = []
+    for path in tracked_text_files(root):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for number, line in enumerate(text.splitlines(), start=1):
+            for match in OLD_NAME.finditer(line):
+                old = match.group(0)
+                new = table.get(old)
+                if new is None:
+                    hint = f"add {old} to {HISTORY}"
+                elif new == DROPPED:
+                    hint = "the rule was dropped; remove the name"
+                else:
+                    hint = f"use {new}"
+                problems.append(f"{path.relative_to(root).as_posix()}:{number}: old rule name {old}: {hint}")
+    return problems
+
+
+def rewrite(root: pathlib.Path, table: dict[str, str]) -> list[str]:
+    """Rewrite every tracked text file that names an old rule. Returns the changed paths."""
+    changed = []
+    for path in tracked_text_files(root):
+        raw = path.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if not OLD_NAME.search(text):
+            continue
+        new_text = rewrite_text(text, table)
+        if new_text != text:
+            path.write_bytes(new_text.encode("utf-8"))
+            changed.append(path.relative_to(root).as_posix())
+    return changed
+
+
+def main(argv: list[str]) -> int:
+    if argv[1:] not in (["check"], ["rewrite"]):
+        print(__doc__.split("Usage:")[1].rstrip(), file=sys.stderr)
+        return 2
+    try:
+        table = read_table((REPO_ROOT / HISTORY).read_text(encoding="utf-8"))
+    except (OSError, TableError) as error:
+        print(display(f"rule_ids: {error}"), file=sys.stderr)
+        return 1
+    if argv[1] == "rewrite":
+        for path in rewrite(REPO_ROOT, table):
+            print(display(path))
+        return 0
+    problems = check(REPO_ROOT, table)
+    for problem in problems:
+        print(display(problem), file=sys.stderr)
+    if problems:
+        print(display(f"{len(problems)} old rule names; {HISTORY} gives each new name."), file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

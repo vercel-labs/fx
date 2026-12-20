@@ -1,4 +1,4 @@
-//! Front door for the mod store and manifest (`RULES.md` R1.1, R1.7).
+//! Front door for the mod store and manifest (`RULES.md` A3).
 //!
 //! Outside code imports only this file. It re-exports `manifest` and `store`
 //! contracts and provides the production `Ops` backed by `src/core/shared/io.zig`.

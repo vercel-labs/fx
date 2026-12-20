@@ -1681,7 +1681,7 @@ pub fn formatRunCommandPermissionLabel(
 }
 
 /// What a started call's transcript row says of its command. Every view
-/// that draws rows reads it here (R1.4): the TUI and `fx ask` while a call
+/// that draws rows reads it here (RULES A1): the TUI and `fx ask` while a call
 /// runs, and a resumed session from the saved call (`attachCommandDisplay`
 /// in src/core/app/app_session_runtime.zig).
 const StartedCommandRow = union(enum) {
@@ -2138,7 +2138,7 @@ pub fn bridgeCallRowSummary(alloc: Allocator, words: []const u8, outcome: types.
 /// The caller owns the returned allocation and must free it with `alloc`.
 /// A call's label value as its rows and status lines show it: a URL as
 /// `url_reader.writeDisplay` shows it, since saved sessions, Ctrl+O, ACP and
-/// `fx ask` show these lines (RULES.md R4.8), and any other value as the call
+/// `fx ask` show these lines (RULES.md S3), and any other value as the call
 /// names it. A URL lives in `alloc`; any other value is `value` itself.
 pub fn shownLabelValue(alloc: Allocator, kind: tool_dispatch.LabelArgKind, value: []const u8) Allocator.Error![]const u8 {
     if (kind != .url) return value;

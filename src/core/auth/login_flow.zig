@@ -395,7 +395,7 @@ fn checkTeamBatch(
         if (futures[slot] == null) jobs[slot].run();
     }
     // Every job of the batch lives in this frame, so all of them finish
-    // before any failure returns (RULES.md R3.9).
+    // before any failure returns (RULES.md D7).
     for (futures[0..batch.len]) |*slot_future| {
         if (slot_future.*) |*future| future.await(io_mod.getIo());
         slot_future.* = null;
@@ -896,7 +896,7 @@ const LateSignIn = struct {
 /// uses: its flow, its deps and their context, its own cancel flag, and the
 /// tokens it drops. The worker reaches the runtime only to publish, under the
 /// runtime's mutex, while the attempt is still the current one, so a cancel
-/// retires an attempt at once and never waits for its poll (R2.1).
+/// retires an attempt at once and never waits for its poll (RULES H3).
 const Attempt = struct {
     alloc: Allocator,
     deps: SignInRuntimeDeps,
@@ -1185,7 +1185,7 @@ pub const SignInRuntime = struct {
     }
 
     /// Stops the running sign-in and returns at once: its attempt goes on
-    /// `retired` and its worker ends on its own (R2.1). Whatever it gets
+    /// `retired` and its worker ends on its own (RULES H3). Whatever it gets
     /// after this is dropped, and any tokens its provider grants it reach
     /// `takeLate` once it ended, for the caller to revoke. A cancel after the
     /// save passed its gate is too late: it leaves the attempt current, which
@@ -2868,7 +2868,7 @@ fn realSleepMs(_: ?*anyopaque, ms: u64) void {
 
 /// Reads no input, so it sleeps out the wait and reports no Enter. Returning at
 /// once would spin `waitBetweenPolls` when a caller enables the prompt without
-/// a reader (RULES R3.9).
+/// a reader (RULES D7).
 fn unavailableWaitForEnter(_: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp}!bool {
     realSleepMs(null, timeout_ms);
     return false;
@@ -2969,7 +2969,7 @@ fn fetchTeams(
         const url = if (until) |cursor| try alloc.print("{s}?until={d}", .{ endpoint, cursor }) else try alloc.dupe(u8, endpoint);
         defer alloc.free(url);
         const body = try fetchTeamsPage(alloc, transport, access_token, url);
-        // The page can quote the access token (R4.8).
+        // The page can quote the access token (RULES S3).
         defer secret.zeroAndFree(alloc, body);
         const next = try parseTeamsPage(alloc, body, &teams);
         pages = page + 1;
@@ -3028,7 +3028,7 @@ fn fetchTeamsPage(
 fn parseTeamsPage(alloc: Allocator, bytes: []const u8, teams: *std.ArrayList(Team)) !?i64 {
     // The page can quote the access token, and a JSON escape decodes it
     // only in the parse, so the parse lives on a scratch arena that is wiped
-    // before it gives its blocks back (R4.8). `dupeTeam` copies every field
+    // before it gives its blocks back (RULES S3). `dupeTeam` copies every field
     // a team keeps onto `alloc`, so no team points into the scratch arena.
     var wiping: secret.Wiping = .init(alloc);
     var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());

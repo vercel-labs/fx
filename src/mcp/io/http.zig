@@ -406,7 +406,7 @@ pub const Client = struct {
     /// Frees `slot` for the next request. Its arena goes back now, through
     /// `wiping`, so the copies of a request's headers and body, its
     /// credential among them, go when it ends, not at the slot's next
-    /// request or the client's end (`RULES.md` R4.8).
+    /// request or the client's end (`RULES.md` S3).
     fn freeSlot(slot: *Slot) void {
         _ = slot.arena.reset(.free_all);
         slot.state = .free;
@@ -861,7 +861,7 @@ fn endRequest(req: *std.http.Client.Request) void {
 
 /// A connection kept for the next request holds the last request's head and
 /// body, with their credentials, and the last answer, such as a token
-/// endpoint's, so those bytes are wiped while it waits (`RULES.md` R4.8).
+/// endpoint's, so those bytes are wiped while it waits (`RULES.md` S3).
 /// `std.http` reads the rest of the answer and puts the connection back in
 /// the pool inside `deinit`, and another request can take it from there at
 /// once, so the wipe runs after `deinit`, under the pool's lock, and only on
@@ -966,7 +966,7 @@ pub fn isJson(media: []const u8) bool {
 /// Whether a failed reply head is a cancel. `receiveHead` reports a read the
 /// cancel interrupted as `ReadFailed`, and the connection's reader keeps the
 /// cancel it saw; a connect it makes itself returns the cancel as it is. A
-/// cancel ends the request with no word (RULES.md R2.4), not as a broken
+/// cancel ends the request with no word (RULES.md D6), not as a broken
 /// connection.
 fn headEndsAsCancel(err: anyerror, read_err: ?Io.net.Stream.Reader.Error) bool {
     if (err != error.ReadFailed) return err == error.Canceled;
@@ -1006,7 +1006,7 @@ const poll_step_ms = 20;
 const drop_poll_step_ms = 20;
 
 /// Waits for `event`, which a test server sets, and fails the test when it
-/// does not come (RULES.md R7.3).
+/// does not come (RULES.md V6).
 fn waitFor(event: *std.Io.Event) !void {
     event.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(test_wait_seconds), .clock = .awake } }) catch return error.TestSignalNeverCame;
 }
@@ -1856,7 +1856,7 @@ test "a large comment doesn't keep the large read from the next large event" {
     try c.send(1, .post, "{}", &.{});
     // Request 2 sends only once request 1 has its answer's head and the
     // server has flushed the whole comment, so the comment is being read
-    // before the next request starts (RULES.md R7.3).
+    // before the next request starts (RULES.md V6).
     while (true) switch (try c.next(test_wait_ms)) {
         .opened => |key| if (key == 1) break,
         .timeout => return error.TestTimeout,
@@ -1925,7 +1925,7 @@ fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32
             .reset => {
                 // Once the client has read the answer: a reset, not an end.
                 // The test sets `answered` once it has, so nothing waits on a
-                // clock (RULES.md R7.3).
+                // clock (RULES.md V6).
                 answered.wait(testing.io) catch {};
                 try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&std.posix.linger{ .onoff = 1, .linger = 0 }));
                 closed = true;
@@ -1982,7 +1982,7 @@ const Kept = struct {
 
     /// Waits until the server dropped the connection it answered on and the
     /// client's kept connection can see that, so no test guesses with a
-    /// sleep (RULES.md R7.3). The connection is the one the client keeps for
+    /// sleep (RULES.md V6). The connection is the one the client keeps for
     /// its next request.
     fn waitForDrop(k: *Kept, c: *Client) !void {
         try waitFor(&k.dropped);

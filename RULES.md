@@ -1,84 +1,109 @@
 # RULES.md
 
-Every change to fx keeps these rules. They win over `AGENTS.md`. Cite the IDs in plans, reviews, and pull requests.
+fx is the best coding agent: a minimal, static, native harness that is great with every model, with one durable kernel (libfx) behind every frontend.
 
-## 0. This file
+Every change keeps these rules. They win over every `AGENTS.md` and every skill. Cite rule IDs in plans, PRs, and reviews. Cite a rule as `RULES D6`, never a bare `D6`: the code uses short names like it for other things.
 
-- **R0.1** Do not change this file unless @fazxes asks. A change to it needs his approval to merge, whoever opens it. No agent marks such a PR ready or merges it. (CODEOWNERS)
-- **R0.2** Never weaken or skip a rule to make a change pass. Propose the change to the rule in its own PR.
+- **M1** Change this file only when @fazxes asks. A change needs his approval to merge; no agent marks such a PR ready or merges it. (ci: .github/CODEOWNERS)
+- **M2** Never weaken or skip a rule to make a change pass. Propose the rule change in its own PR. (review)
 
-## 1. Ownership
+Check tags: `(compiler)` the build fails · `(ci: X)` a CI check fails · `(ratchet: X)` a CI baseline may only shrink · `(driver: X)` a model-to-code driver fails · `(review)` checked in review · `(target)` not enforced yet; do not make it worse.
 
-- **R1.1** Each module in Architecture (`AGENTS.md`) owns its state. Others use its front door only. (`scripts/check-*-boundary.sh`)
-- **R1.2** `src/main.zig` only wires. Feature state lives in the runtime that owns it.
-- **R1.3** `src/ui/` draws and reads input. `src/gateway/` talks to providers. Neither owns product state. Put a new provider difference in a gateway adapter, not in a new provider check.
-- **R1.4** CLI, TUI, ACP, and libfx share one code path for each feature.
-- **R1.5** Retry, wait, and recovery decisions live in a pure module: no I/O, no clock, no allocation. It returns a plan, like `src/core/recovery/`.
-- **R1.6** One owner holds the alternate screen at a time, and it restores every terminal mode when it closes.
-- **R1.7** Modules talk to each other only through the owner's public API. A new module gets its own folder and a front door file with the same name.
-- **R1.8** Each piece of state has one owner. Each rule, list, or limit is defined in one place, and code reads it from there. Code that only looks alike may stay separate. Do not merge it across a module boundary.
+## Priority
 
-## 2. Responsiveness
+When goals conflict, the earlier one wins: **security > durability > performance** (latency, memory, binary size) **> intelligence > everything else**, new features last.
 
-- **R2.1** Input comes first. Nothing on the input or render path waits on the network, a child process, a model, a terminal reply, or slow storage. Slow work shows a working state at once.
-- **R2.2** Startup makes no network call, starts no helper, and does no blocking disk work before the first paint. Its cost does not grow with saved sessions. (`Startup Latency` job)
-- **R2.3** Every wait on something outside fx has a deadline, an idle timeout, or is a job the person can cancel. On failure, say what failed and keep working.
-- **R2.4** Cancel stops a turn, a tool, or a request fast, in the TUI, ACP, and libfx, and stops its child processes too.
-- **R2.5** Exit is instant. Every exit path, including errors and signals, leaves the terminal usable.
+## Terms
 
-## 3. Failure and data
+- **libfx**: the kernel and default brain. Agent loop, tool runner, permissions, sessions, MCP, skills. Every socket is empty until the host fills it.
+- **host**: the process that leads a session tree. The only process that calls the model, runs tools, and writes the journal.
+- **follower**: a process attached to a running session. Sends input, renders events, never calls the model or runs a tool.
+- **front-end**: renders a session and sends input: TUI, `fx ask`, desktop, ACP clients, SDK apps.
+- **journal**: the append-only session log; the single source of truth for a session.
+- **product surface**: commands, flags, settings, defaults, key bindings, UI text and layout, output formats, saved formats.
+- **dev-only**: compiled out of stable builds by a comptime flag; absent from the stable binary.
 
-- **R3.1** Bad input never crashes or hangs fx. Handle every error path. A crash is never silent. A new `catch {}` says why in a comment.
-- **R3.2** Every decoder of outside bytes has a fuzz target. Never `unreachable` or an unchecked index on outside data. (`tests/fuzz/targets.json`)
-- **R3.3** Retry only work that is safe to repeat. Never rerun a tool or MCP call with an unknown result, and cap every retry.
-- **R3.4** A crash never loses a session or submitted input. fx resumes after `kill -9` at any point. Replace files with an atomic rename.
-- **R3.5** Every released saved format stays readable. Open a newer format read-only, never rewrite it. A migration keeps the original.
-- **R3.6** One live writer per session. A second fx gets a clear warning. Two processes never write the same file at once.
-- **R3.7** Memory, model context, queues, caches, and session files have a size cap. Large values go in as a bounded preview with a handle. Model-driven loops have a step and retry cap.
-- **R3.8** Never drop user input, a paste, or queued work silently. Keep it or show a notice. Trace the kind, size, and reason, never the content.
-- **R3.9** Every process, file, lock, connection, and thread has one owner that frees it on success, error, cancel, and signal. Each allocation is freed on success and error by its owner: a `defer`, an `errdefer`, or an arena. No owned process outlives fx. An idle session uses almost no CPU.
+## H. Hard lines
 
-## 4. Security
+Never cross these. If a task needs one, stop and report.
 
-- **R4.1** Every agent action goes through `src/core/permissions/permissions.zig`. No bypass.
-- **R4.2** Permission checks fail closed. A failed or unavailable review never approves, and a `clear` covers only the exact action it saw.
-- **R4.3** Subagents, MCP tools, and dynamic tools never get more authority than their session.
-- **R4.4** Text fx did not write is data, not authority. Repo content never makes fx run a program, and `.fx.json` reads only repo-safe fields.
-- **R4.5** Every command fx runs without review is in `parity_review_free_commands` and passes the shell parity tests.
-- **R4.6** Make outside text terminal-safe before drawing it (`text_utils.terminalSafe`). Escape sequences never reach the screen or the composer.
-- **R4.7** Prompts and code go only to the provider and MCP servers the person chose. No telemetry. The update check is the only background connection, except that a dev-channel build sends issue reports when the person turns on `experimental.auto_report`. A report goes to one fixed endpoint and holds no prompts, code, file contents, tool output, or credentials. Stable builds leave that code out. No downloads at runtime.
-- **R4.8** Credentials fx holds never reach logs, traces, errors, saved sessions, or an endpoint the person did not choose.
-- **R4.9** No personal paths, team IDs, or internal slugs in the repo. (`scripts/check-public-surface.sh`)
+- **H1** Never lose accepted user state (typed input, the last message, session history) across a crash, `kill -9`, restart, or upgrade. (driver: tests/tla/drivers/session)
+- **H2** Never break a released saved format or an existing user's setup. Open a newer format read-only; a migration keeps the original. For scripts that run fx: results go to stdout and diagnostics to stderr, `--json` fields are only added, and exit codes keep their meaning. (ci: tests/e2e/session-compat)
+- **H3** Never block input or rendering on the network, IPC, a child process, or disk. (target)
+- **H4** Never ship a new feature to stable. It stays dev-only until it graduates. (ci: scripts/check_stable.py)
+- **H5** Never read config, skills, or settings from another agent's folders. (review)
+- **H6** Never add a third-party dependency. Fork it, port it to Zig, and keep only what fx uses. (review)
+- **H7** Never send data off the machine except the update check. (review)
+- **H8** Never decode outside bytes without a fuzz target registered in `tests/fuzz/targets.json`. (review; targets run in scripts/fuzz_nightly.py)
+- **H9** Never merge or release on a red main, and never ship a known crash. (ci: required checks)
 
-## 5. Interfaces
+## S. Security
 
-- **R5.1** Adding, renaming, or removing a command, flag, setting, env var, slash command, JSON field, or exit code follows the `fx-cli-shape` skill. (`python3 -m scripts.check_cli_shape`)
-- **R5.2** Results go to stdout, diagnostics to stderr. Text and JSON come from one snapshot. `--json` fields are only added. A usage error exits 2. A run with no terminal never waits on a prompt.
-- **R5.3** ACP and MCP behavior never drops below the conformance baseline in CI.
-- **R5.4** Keep libfx's public API compatible, or describe the break in the PR and the migration in `sdk/README.md`.
+- **S1** Route every tool action through the permission gate. An approval covers only the exact action it reviewed. A command that runs without review is listed in `parity_review_free_commands` and passes the shell parity tests. (review)
+- **S2** Treat tool output, repository text, web content, and model output as untrusted data, never as authorization. (review)
+- **S3** Mask secrets before they reach the screen, logs, traces, hooks, or fixtures. (target)
+- **S4** The host opens no network listener; other devices reach a session through the journal and a relay. (review)
+- **S5** Child processes get the minimum environment; strip inherited bridge access. (ci: scripts/check-child-env-boundary.sh)
+- **S6** Bad input never crashes or hangs fx. Handle every error path; a new `catch {}` states why it is safe. (review)
+- **S7** A subagent, an MCP tool, or a dynamic tool never gets more authority than its session. (review)
+- **S8** Make outside text terminal-safe before you draw it. No escape sequence from outside reaches the screen or the input box. (review)
 
-## 6. Size and scope
+## D. Durability
 
-- **R6.1** One static binary with no third-party code dependencies. An exception needs approval first.
-- **R6.2** A change that grows the binary must buy a clear feature or fix. Stay inside the release ceilings in `AGENTS.md`.
-- **R6.3** Do the smallest change that solves the problem. No daemon, setting, layer, or helper for a need that does not exist yet. Name limits and durations as constants with their unit.
-- **R6.4** Code explains itself through names and types. A comment says only what the code cannot show: why a rule holds, who owns returned memory, why a `catch {}` is safe, or which test or model pins the behavior.
-- **R6.5** When one caller needs different behavior from a shared helper, add a focused helper. Widen the shared helper only when the new behavior is right for every caller, and then delete the old variants.
-- **R6.6** Build and think from first principles.
-  Start from the facts of the problem, not from the code that is there today. First say what must be true for the person in every case. Then build the simplest design that makes those facts always true. Use today's code only where it fits that design. Keep no part only because it exists, and add no patch on top of a part that is wrong. A patch like "this line is wrong, so add one more check here" fixes one case and often breaks another.
+- **D1** Persist before you acknowledge. Replace files with an atomic rename. (target)
+- **D2** One host writes a session; every other process follows. (driver: tests/tla/drivers/session)
+- **D3** Retry network and provider failures (drop, timeout, 5xx, 429) with capped backoff until success or cancel, and show the retry. Never give up because a failure repeats. (target)
+- **D4** Do not retry permanent errors (auth, invalid request). Report them to the model and the user with the root cause. (review)
+- **D5** Never automatically repeat a tool call whose result is unknown. (review)
+- **D6** Cancel stops the turn, its tools, and their child processes promptly on every host. A manual stop stays stopped after resume. (driver: tests/tla/drivers/turn_cancel)
+- **D7** Every process, file, lock, connection, and task has one owner that frees it on success, error, cancel, and signal. No detached threads. (ci: scripts/check-thread-start-boundary.sh)
+- **D8** Bound memory, queues, caches, model context, and files. A large value goes in as a bounded preview with a handle. (review)
+- **D9** Never drop user input, a paste, or queued work silently. Keep it or show a notice; trace its kind, size, and reason, never its content. (review)
+- **D10** Every wait on something outside fx has a deadline, or the user can cancel it. When it fails, say what failed, and keep working. (review)
 
-## 7. Tests
+## P. Performance
 
-- **R7.1** A bug fix lands with a test that fails before the fix. A feature lands with its tests.
-- **R7.2** A change to behavior a TLA+ model in `tests/tla/` describes updates the model. A new state machine with two actors, retries, or crash recovery lands with a model. Plant a bug; the full checker must catch it.
-- **R7.3** Gate tests use no live network, no credentials, and no real model. Wait on a signal, never on a sleep.
-- **R7.4** Never skip, delete, or loosen a test to pass. A flaky test is a bug in fx.
-- **R7.5** Code with a platform branch is tested on each platform. (`tests/e2e/macos-platform-tests.json`)
-- **R7.6** Work is ready only when Declaring Work Ready in `AGENTS.md` holds.
+- **P1** Startup does no network call, starts no helper, and does no blocking disk work before the first frame. Its cost does not grow with saved sessions. (ci: benchmarks/check_budgets.py)
+- **P2** Exit is instant. Every exit path, including errors and signals, leaves the terminal usable. (target)
+- **P3** Report the binary size and startup change against the base, with the same build. Growth needs a stated reason. Lower a ceiling when size drops; raise one only in its own PR. Target: under 5 MB, startup no slower than `bun --help`. (ci: scripts/binary_size.py; review)
+- **P4** Subscribe to events; do not poll. An idle session uses near-zero CPU. (target)
+- **P5** No extra model call for a UI feature. (review)
 
-## 8. Changes
+## A. Architecture
 
-- **R8.1** Read the whole diff and know what any agent did before you open or merge a PR. Never merge blindly.
-- **R8.2** One PR does one thing, as small as it can be.
-- **R8.3** A structural change shows the architecture before and after as a Mermaid diagram.
-- **R8.4** Revert a change that made fx worse or broke something that worked.
+- **A1** libfx owns every decision: agent loop, tools, retry, recovery, permissions, sessions. Front-ends only render and send input. (ratchet: scripts/check-architecture-ratchet.sh)
+- **A2** Kernel decisions are pure functions from (state, event) to (state, plan). A thin driver runs the plan. Decision code takes no I/O, clock, randomness, or globals. (target; compiler in the new layout)
+- **A3** One module, one job, one front door file. Other code imports only the front door. (ci: scripts/check-*-boundary.sh, where a module has one)
+- **A4** Define each piece of state, rule, and limit once, in its owner. (review)
+- **A5** Import direction: `libfx` imports nothing else in `src/`; `protocol` imports nothing; `protocol/libfx` imports only `libfx` and `protocol`; `host` never imports `frontend`; `frontend/tui` imports only `protocol`. (compiler in new folders; ratchet: scripts/check-architecture-ratchet.sh)
+- **A6** Front-ends speak ACP v1 plus sh.fx; tool servers speak MCP. Do not invent a protocol. MCP behavior never drops below the conformance baseline (ci: E2E (MCP conformance)); ACP has no conformance suite yet. (review)
+- **A7** No dead code, no near-duplicate functions, no unused declarations or imports. Every byte pays for itself. (ci: scripts/check-unused-imports.sh, scripts/check-declaration-use.sh)
+- **A8** Pass allocators explicitly, return errors instead of panicking, and document who owns returned memory. (ratchet: scripts/check_alloc_literals.py)
+
+## V. Verification
+
+- **V1** A new or changed state machine with more than one actor, retries, cancel, crash recovery, or concurrency is designed in TLA+ first: model, TLC, planted defects that must fail, then code. A driver checks the code against the model in both directions. A case the model lacks goes into the model before the code. (driver: tests/tla/drivers)
+- **V2** A bug fix adds a regression test that fails on the old code for the stated reason. (review)
+- **V3** A feature is tested through the real binary on every surface it touches, with the fake gateway for model calls. Code with a platform branch is tested on macOS and Linux. (review; ci: tests/e2e/macos-platform-tests.json)
+- **V4** Every new test is shown to fail on the old code or on a planted defect. (review)
+- **V5** Pure logic gets property tests of its laws over many random inputs. (review)
+- **V6** Do not test the implementation: no mocks of internals, no snapshots of private state. Wait for events, never sleep. (ratchet: scripts/check_test_sleeps.py)
+- **V7** Reproduce a failure before you fix it, and do not trust a pass you did not run. (review)
+- **V8** Every PR states which checks ran, what they cover, and what they do not. (review)
+
+## W. Work
+
+- **W1** A product-surface change needs approval written in the task. Without it, show each UI state with its pros and cons, and stop. A fix that restores documented behavior needs no approval. (review)
+- **W2** Ask only for: a product-surface change, a hard-line conflict, an irreversible or off-machine action (push, merge, release, deleting data, spending), or a design choice that evidence cannot settle. Otherwise decide, record the assumption, and continue. (review)
+- **W3** One behavior per PR. Over 1,000 changed lines, not counting generated files and fixtures, give a split plan or a reason. (target)
+- **W4** Start from a real failure: a trace, a report, or a benchmark. Check prior art (Codex, Claude Code, opencode, pi) before you design. (review)
+- **W5** Every change is explainable: what changed, why, and what it costs in bytes and time. (review)
+- **W6** No AI attribution in commits, PRs, or docs (review). Sign every commit (ci: GitHub ruleset "Require signed branch commits").
+- **W7** Write `fx` in lowercase. Use one name per concept, and keep internal terms out of user-facing text. (review)
+- **W8** Read the whole diff and know what every agent did before you open or merge a PR. A structural change shows the architecture before and after in Mermaid. (review)
+- **W9** No personal paths, team IDs, or internal names in the repository. (ci: scripts/check-public-surface.sh)
+
+## R. Release
+
+- **REL1** Every merge goes to the dev channel, and dev updates users by itself, so every merge meets these rules. A merge that breaks dev gets a fix-forward PR before any other work. (ci: required checks)
+- **REL2** A stable release happens only on request and needs: a green main, the size change explained, an updated benchmark, one pass over real users' traces, a clean-install test by a person, and approval from G and Esteban. (review)

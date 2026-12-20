@@ -640,7 +640,7 @@ fn composeSignInPickerRow(
     var label_buf: [512]u8 = undefined;
     // The address and the code come from the sign-in server, so as text they
     // draw with visible escapes and never reach the terminal as sequences
-    // (R4.6).
+    // (RULES S8).
     const label = switch (row_index) {
         0 => if (source == .chatgpt_subscription)
             "   Sign in with Codex"
@@ -968,7 +968,7 @@ pub noinline fn composePickerOptionRowAnnotated(
     const base_style = if (selected) selected_style else ui_render.dim_style;
     const available = width_usize - @as(usize, start_col - 1);
     // An item can be outside text, such as a catalog's model id, so it is
-    // measured and drawn with its escapes shown as text (R4.6).
+    // measured and drawn with its escapes shown as text (RULES S8).
     const item_width = row_text.terminalSafeSingleLineWidth(item);
     const annotation_width = if (annotation.len == 0)
         0
@@ -2982,7 +2982,7 @@ test "each subscription's sign-in action links its address only while a terminal
 test "a sign-in address or code drawn as text shows its escapes and starts no sequence" {
     // When the Vercel address cannot be a link, its row and the code row show
     // their escapes as text, so no sequence from the sign-in server reaches
-    // the terminal (R4.6).
+    // the terminal (RULES S8).
     const alloc = std.testing.allocator;
     const sequences = "\x1b]8;;https://evil.example\x1b\\click\x1b]8;;\x1b\\\x07\x1b[2J";
     const snapshot: login_flow.SignInSnapshot = .{

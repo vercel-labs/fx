@@ -489,7 +489,7 @@ pub const Registry = struct {
 
     /// What `refuseNoted` dropped: the requests whose worker took the refusal,
     /// and those no longer waiting, whose worker was gone or already had its
-    /// answer (RULES.md R3.8: the trace must not undercount what was dropped).
+    /// answer (RULES.md D9: the trace must not undercount what was dropped).
     pub const RefusedCounts = struct { accepted: usize = 0, gone: usize = 0 };
 
     /// Refuses every noted request of `root_id`, as `resolve` refuses one.
@@ -510,13 +510,13 @@ pub const Registry = struct {
             const remaining = self.bindings.items.len;
             const owned_feedback = self.alloc.dupe(u8, feedback) catch |err| {
                 self.mutex.unlock(io_mod.getIo());
-                // R3.8: say what was left unrefused and why, never the request's text.
+                // RULES D9: say what was left unrefused and why, never the request's text.
                 debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} left={d} err={s}", .{ root_id, counts.accepted, counts.gone, remaining, @errorName(err) });
                 break;
             };
             var feedback_owned = true;
             const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned, .parent_unanswered) catch |err| {
-                // R3.8: the refusal stopped after `counts`; name the rest.
+                // RULES D9: the refusal stopped after `counts`; name the rest.
                 debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} err={s}", .{ root_id, counts.accepted, counts.gone, @errorName(err) });
                 break;
             };
@@ -536,7 +536,7 @@ pub const Registry = struct {
     /// worker (`resolveIndexLocked`), so a caller that holds no other lock
     /// cannot deadlock with a stopper (admission, then owner, then worker).
     /// The note path holds no worker lock (`WorkerRuntime.requestPermissionWhen`).
-    /// Logs the ids and counts, never the content (RULES.md R3.8).
+    /// Logs the ids and counts, never the content (RULES.md D9).
     pub fn refuseChild(self: *Registry, child_id: []const u8, feedback: []const u8) RefusedCounts {
         var counts: RefusedCounts = .{};
         var ids: [192]u8 = undefined;
@@ -650,7 +650,7 @@ pub const Registry = struct {
             if (changed > 0) self.notePendingChangeLocked();
         }
         if (changed > 0) {
-            // R3.8: the requests this call dropped, never their content.
+            // RULES D9: the requests this call dropped, never their content.
             debug_trace.logf("subagent", "approval requests dropped child={s} count={d} reason=child_invalidated", .{ child_id, changed });
         }
         // Outside the registry's mutex: `cancel` takes the owner's, and a stop

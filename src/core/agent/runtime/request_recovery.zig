@@ -955,7 +955,7 @@ pub const RequestRecovery = struct {
         if (!self.ticker_enabled or self.ticker != null) return;
         self.ticker_stop = false;
         // An Io task reuses a worker of the process Io instead of starting a
-        // thread for each send (R3.9).
+        // thread for each send (RULES D7).
         self.ticker = io_mod.getIo().concurrent(tickerMain, .{self}) catch |err| {
             // The status then refreshes at the next event instead.
             debug_trace.logf("recovery", "status ticker unavailable err={s}", .{@errorName(err)});
@@ -1881,7 +1881,7 @@ test "Esc and then the request's close while a resend is on the wire stop the ti
     var closed_flag = std.atomic.Value(bool).init(false);
     var request = RequestRecovery.init(&deps, &cancel_flag, .{});
     // An error before the timed close below still ends the ticker, which
-    // holds `request` (R3.9).
+    // holds `request` (RULES D7).
     var closed = false;
     defer if (!closed) request.deinit();
     try startSignInResend(&request, &closed_flag);

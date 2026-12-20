@@ -699,7 +699,7 @@ pub fn Bindings(comptime App: type) type {
             // other refreshed login must be the request's own source and
             // account. The app's selection, read under its lock, also decides
             // when it is on the same provider; a hidden agent's own provider
-            // can differ from the fork on screen's (R4.8).
+            // can differ from the fork on screen's (RULES S3).
             const own_key = if (refreshed.source == .fx_login) try oauth_session.processKey(alloc) else null;
             defer if (own_key) |key| alloc.free(key);
             const decision: auth_transition.WorkerRefresh = if (own_key) |key|
@@ -1754,7 +1754,7 @@ pub fn Bindings(comptime App: type) type {
         fn agentPushHookNotice(ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            // The hook's text is escaped where the notice is built (user_hooks.zig), so it is safe to draw here (R4.6).
+            // The hook's text is escaped where the notice is built (user_hooks.zig), so it is safe to draw here (RULES S8).
             try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "hooks",
                 .tone = switch (tone) {
@@ -2183,7 +2183,7 @@ pub fn Bindings(comptime App: type) type {
                 // another team or source on the same provider after the
                 // worker read the selection. The event is stale: the
                 // selection stays as the person left it, a sign-in the person
-                // opened since stays open, and the event loop goes on (R3.1).
+                // opened since stays open, and the event loop goes on (RULES S6).
                 .authority_changed => {
                     debug_trace.logf("auth", "refreshed login dropped source={t} reason=selection_changed", .{owned.source});
                     return .dropped;

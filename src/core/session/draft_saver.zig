@@ -1,6 +1,6 @@
 //! Keeps the input box's unsent text in its session's draft file
 //! (`draft_file.zig`) without the input path ever waiting on the disk
-//! (`RULES.md` R2.1): the loop notes each change, and once the box has been
+//! (`RULES.md` H3): the loop notes each change, and once the box has been
 //! still for `quiet_ms`, a task of its own writes it. One task runs at a
 //! time, and the loop takes it at its first tick after it ends, never
 //! waiting for it. A move to another folder waits the same way, then one

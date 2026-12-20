@@ -434,7 +434,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Ctrl+V reads the clipboard, which may hold the key a key entry
         /// takes or saves, so the rule for late composer writes decides
-        /// before any read (`RULES.md` R4.8;
+        /// before any read (`RULES.md` S3;
         /// `tests/tla/clipboard_read/ClipboardRead.tla` NoTextReadUnderKeyEntry).
         /// No key field opened since the press, so only an entry that holds
         /// the composer now refuses it: the inline field's line while its key
@@ -972,7 +972,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Counts the bytes the decoder dropped with no event in the late
-        /// rest of a stalled paste, so its trace and notice hold them (R3.8).
+        /// rest of a stalled paste, so its trace and notice hold them (RULES D9).
         fn noteDiscardedLatePasteBytes(app: *App, ingress: input_action.TerminalInputIngress) void {
             switch (ingress.discarded) {
                 .none => {},
@@ -1026,7 +1026,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// fx's exit ends a drop that still goes on and traces how many
-        /// bytes it dropped, never what they were (R3.8). Nothing draws after
+        /// bytes it dropped, never what they were (RULES D9). Nothing draws after
         /// the exit, so it shows no notice. Native exit never reaches
         /// `input.Runtime.deinit`, which traces the same for other hosts.
         pub fn endLatePasteForExit(app: *App) void {
@@ -1982,7 +1982,7 @@ pub fn Runtime(comptime App: type) type {
             // Every byte left is the composer's. Ctrl+L only redraws. A
             // prompt or the folder question keeps the bytes it lets through,
             // such as Ctrl+C, from a key field behind it, in the order
-            // `routeComposerShortcutAction` keeps for shortcuts (R1.8).
+            // `routeComposerShortcutAction` keeps for shortcuts (RULES A4).
             const redraws = if (raw.composer_shortcut) |shortcut| shortcut == .redraw else false;
             if (!redraws and !prompt_holds_keys and !pickerRowAsks(agent) and
                 try dropKeyOverKeyField(app, "byte", keyFieldNoteForByte(byte))) return;
@@ -2011,7 +2011,7 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 // Ctrl+D closed the fork menu on top, and goes no further:
                 // the menu under it would close too, or fx exit and drop the
-                // draft the menu set aside (R3.8).
+                // draft the menu set aside (RULES D9).
                 if (byte == ctrl_d_byte and covers_menu) return;
             }
             try handleComposerByte(
@@ -2450,7 +2450,7 @@ pub fn Runtime(comptime App: type) type {
                         },
                         .cancel => _ = try answerWaitCard(app, .cancel),
                         // The card keeps the keys, as a lent question does, and
-                        // says what it dropped (R3.8; the trace carries no text).
+                        // says what it dropped (RULES D9; the trace carries no text).
                         .ignore => debug_trace.logf("input", "wait card dropped key reason=card_holds_keys", .{}),
                         // Ctrl+O, Ctrl+X and the rest keep their own
                         // meanings while the card shows.
@@ -3102,7 +3102,7 @@ pub fn Runtime(comptime App: type) type {
         /// one the sign-in picker or `/fork`'s question covers, or a key
         /// field's line holds it, the composer shows no draft of the
         /// person's, and the staged images belong to the draft set aside
-        /// (R3.8).
+        /// (RULES D9).
         fn composerShowsDraft(app: *App, agent: *AppAgent) bool {
             if (paste_rt.composerBorrowedAsQuery(app) or provider_picker_rt.keyFieldTakesKeys(app)) return false;
             return app.input_runtime.edit_state.input.items.len > 0 or
@@ -3633,7 +3633,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The name a trace gives a key that a question drops: a control
         /// key by its name, and typed text only as `text`, never its byte
-        /// (R3.8).
+        /// (RULES D9).
         fn droppedKeyKind(byte: u8) []const u8 {
             return switch (byte) {
                 ctrl_v_byte => "ctrl_v",
@@ -3691,7 +3691,7 @@ pub fn Runtime(comptime App: type) type {
         /// note again (`status_note.showOn`), so it stays on screen while the
         /// person keeps typing; a newer note takes the older one's place. The
         /// trace names the kind of key, never the key, which may be part of
-        /// the secret (R4.8). `note` says what went nowhere: typing, or a
+        /// the secret (RULES S3). `note` says what went nowhere: typing, or a
         /// paste for Ctrl+V.
         fn dropKeyOverKeyField(app: *App, kind: []const u8, note: []const u8) !bool {
             if (!provider_picker_rt.keyFieldTakesKeys(app)) return false;
@@ -4770,7 +4770,7 @@ pub fn Runtime(comptime App: type) type {
         /// The menus follow an edit, a paste, or history browsing only when
         /// it changed the composer's text since `revision`: one that changed
         /// nothing, such as a dropped paste, leaves an open menu's selection
-        /// and view as they are (R1.8).
+        /// and view as they are (RULES A4).
         pub fn syncCatalogMenusIfTextChanged(app: *App, agent: *AppAgent, revision: u64) void {
             if (app.input_runtime.edit_state.text_revision != revision) syncCatalogMenus(app, agent);
         }
@@ -5168,7 +5168,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether `action` is no key at all: a mouse report or a paste
         /// marker. It ends no armed double press, in the agent list or
-        /// outside it, so both read this one list (R1.8).
+        /// outside it, so both read this one list (RULES A4).
         fn notAKey(action: input_action.Action) bool {
             return switch (action) {
                 .mouse_wheel, .mouse_pointer, .paste_start, .paste_end => true,
@@ -15410,7 +15410,7 @@ test "Ctrl+C and Ctrl+D on the session picker's busy row close the picker as on 
     }
 }
 
-test "the busy row, the folder question, and /fork's question trace the kind of a key they drop, never its byte (R3.8)" {
+test "the busy row, the folder question, and /fork's question trace the kind of a key they drop, never its byte (RULES D9)" {
     const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -16742,7 +16742,7 @@ fn deliverRoutingClipboardRead(app: *RoutingFakeApp, ok_meta: []const u8, mime_b
 }
 
 /// The input and clipboard trace of one test, in a temp folder, so a test
-/// can show that a secret never reached it (`RULES.md` R4.8).
+/// can show that a secret never reached it (`RULES.md` S3).
 const RoutingSecretTrace = struct {
     tmp: std.testing.TmpDir,
     path: []u8,
@@ -17566,7 +17566,7 @@ test "app_input_runtime ctrl+v attaches no image while ctrl+p inline stages borr
     try collectRoutingClipboardRead(&app);
 
     // Only the clipboard text is read, and a clipboard with no text says
-    // so without claiming it holds no image (R3.8).
+    // so without claiming it holds no image (RULES D9).
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
     try std.testing.expectEqualStrings("the search takes only text, and the clipboard holds no text", app.notice_body.items);
@@ -25283,7 +25283,7 @@ test "app_input_runtime a second Enter holds the newer prompt behind the first a
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     try Runtime(FakeSubmitApp).submit(&app, 100);
 
-    // The composer clears and Up history has the prompt at once; the worker gets it after the first (R3.8).
+    // The composer clears and Up history has the prompt at once; the worker gets it after the first (RULES D9).
     try std.testing.expectEqualStrings("pending first", app.agent().submission.pending.?.draft.prompt);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().submission.held.items.len);

@@ -15,7 +15,7 @@
 //! the time, so this module reads no clock and does no I/O.
 //!
 //! The held bytes keep where each delivery ended, so the input loop's paste
-//! guard reads them as it reads the terminal (`RULES.md` R3.8). Only a read
+//! guard reads them as it reads the terminal (`RULES.md` D9). Only a read
 //! ends a delivery, never a byte fx parsed: a delivery ends where the
 //! terminal had no byte ready (`endDelivery`), and at the last held byte, so
 //! a key typed after the launch is never part of a held paste's delivery. An

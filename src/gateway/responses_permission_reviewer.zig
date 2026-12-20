@@ -44,7 +44,7 @@ pub fn review(
     adapter: Adapter,
 ) !permission_auto_classifier.ParseOutcome {
     // The send below labels the credential with `adapter.source`, so a
-    // sign-in for another provider is refused here, before any request (R4.8).
+    // sign-in for another provider is refused here, before any request (RULES S3).
     if (permission_auto_classifier.refusedSignIn(adapter.provider, input.credential_source)) |refused| return refused;
     if (reviewInputFailure(input, adapter.require_account)) |reason| {
         return .{ .invalid = reason };

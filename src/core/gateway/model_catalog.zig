@@ -189,7 +189,7 @@ pub const Provider = struct {
     /// True only for providers whose `/model` menu shows `entry.name` instead of `entry.id`.
     shows_display_names: bool = false,
     /// True when fetching this catalog can run a sign-in helper, so startup
-    /// waits for the first frame (`RULES.md` R2.2).
+    /// waits for the first frame (`RULES.md` P1).
     fetch_starts_helper: bool = false,
 
     /// Returns owned catalog entries; the caller frees them with `freeModelCatalog`.

@@ -84,7 +84,7 @@ live session as a whole.
 - **`-c` returns to the session the interactive app last worked in (D104).**
   `fx ask` and ACP runs never change it.
 - **Portability.** Sessions are global and portable, and each tracks
-  `workspace_root` (fx `AGENTS.md`, Configuration and State).
+  `workspace_root` (fx `docs/reference.md`, Configuration and State).
 - **Children.** Child sessions stay out of discovery and cannot be resumed
   directly. The parent collects a child's result by work id.
 - **What survives resume.** Preferences, title, permissions, usage and the
@@ -442,7 +442,7 @@ reused as ideas; no v1 code is shared.
   - right before each model request of a turn leaves fx (`syncWritten`), so
     the prompt and the input lines it carries are durable before the model
     can have them, and a hard stop after the send loses nothing
-    (`RULES.md` R3.4). `input_accepted` itself stays unsynced on the input
+    (`RULES.md` H1). `input_accepted` itself stays unsynced on the input
     path;
   - right before a step's tools run, after the batch that saves its calls
     as `tool_running` (D124).
@@ -479,7 +479,7 @@ reused as ideas; no v1 code is shared.
   Readers accept every version up to their own, skip unknown kinds, and open
   newer versions read-only.
   - Every line the manager writes has `v` 1 (`schema.first_version`), so
-    every released fx reads every session it writes (R3.5). A `compacted`
+    every released fx reads every session it writes (RULES H2). A `compacted`
     line that leaves a turn in progress without its text, which the
     compactor's part records hold (`OpenTurn.last_part`), keeps a fixed
     marker as its text, so a turn an older fx saves from it says it is
@@ -1725,7 +1725,7 @@ only by quitting):
     and the totals go on counting past it. A record of another version, or
     one that breaks these rules, is a newer fx's or a damaged one: fx keeps
     its bytes as it read them, at any depth, and counts only the totals
-    (R3.5). A release from
+    (RULES H2). A release from
     before D121 reads the totals and passes over `providers`, and its next
     write drops the record, which leaves the rest unattributed again.
   - **Limits:** at most 44 rows: each built-in provider in every billing
@@ -2724,7 +2724,7 @@ not drop the cached prompt):
     child's work) only sets the turn's cancel
     flag and wakes one thread of the session adapter's own, the cancel
     marker, which appends the line and syncs it. No input or render path
-    waits on the disk (`RULES.md` R2.1). A close (a signal, the end of
+    waits on the disk (`RULES.md` H3). A close (a signal, the end of
     input, or an exit) wakes the marker too and waits for every cancelled
     turn's mark, all of them within one shared wait of at most a second
     (`io_mod.close_wait_ms`), and it writes neither a clean record nor
@@ -2975,7 +2975,7 @@ not drop the cached prompt):
   launch prompt waits frees the prompt, and the instance that takes over
   says the prompt was not sent. A composer that already holds the person's
   own text, such as keys typed before fx started, keeps it, and a notice
-  says the prompt was not sent (R3.8). An update's restart
+  says the prompt was not sent (RULES D9). An update's restart
   (`--upgrade-relaunch`) never asks: it resumes the session it handed over.
 
   **Why:** a resume from another folder ran the conversation against the
@@ -2994,7 +2994,7 @@ not drop the cached prompt):
     so the next list reads its log again once, as D107 does for an entry
     with no stamp. An `origin` that is not text makes the line damaged, as
     a bad `parent` does. A listing reads only the index for it, so its cost
-    does not grow per row (R2.2).
+    does not grow per row (RULES P1).
   - **Older fx:** an older fx ignores the field, and its own entries and
     rewrites drop it; the next list of a newer fx reads those logs again
     once. The first list after the upgrade reads every root's log once, as
@@ -3159,7 +3159,7 @@ not drop the cached prompt):
   its turn goes on. A question is an `ask_user_question` call,
   direct or through `toolbox`, whose result was not recorded when fx
   stopped, so a resume answers it as one that may have partly run (D28).
-  Asking has no effect outside fx, so asking again is safe (RULES.md R3.3).
+  Asking has no effect outside fx, so asking again is safe (RULES.md D5).
   - **When:** a continued turn asks each such call of its newest step
     before its first model request, on every host that continues a stopped
     turn: the terminal's resume (`fx -c`, `fx -r`, the picker, after a
@@ -3351,7 +3351,7 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   order, and `Catalog.tla` lets a
   rebuild write any order. `fx -c`, `--resume last`, `fx sessions`, and
   the picker still read the whole index as D107 says. **Why:** the check
-  runs at every launch, and R2.2 does not let its cost grow with saved
+  runs at every launch, and RULES P1 does not let its cost grow with saved
   sessions. **Alternative:** run the whole `resolve` off the UI thread,
   which keeps the input free but still costs every launch that CPU; a
   separate file of recent sessions that each index write keeps, which a

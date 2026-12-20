@@ -153,7 +153,7 @@ fn format_trace_notice(
 /// The transcript line that names a saved trace's file, or the folder it could not be written in, its cause, and
 /// the fix; null when the trace was copied. The person may need these after the status line's note has gone, so
 /// the transcript keeps them. The path comes from `TMPDIR` or `HOME`, outside text, so it is drawn terminal-safe
-/// (R4.6). The caller owns the returned bytes.
+/// (RULES S8). The caller owns the returned bytes.
 fn tracePathLine(alloc: std.mem.Allocator, disposition: TraceReportDisposition) !?[]u8 {
     return switch (disposition) {
         .copy_failed, .saved => |path| try alloc.print("Trace saved at {f}.", .{text_utils.terminalSafe(path)}),
@@ -503,7 +503,7 @@ pub fn Handlers(comptime App: type) type {
             };
         }
 
-        /// Applies or shows a finished hook check (R2.1). Each kind finishes where its change is applied. The tick calls it,
+        /// Applies or shows a finished hook check (RULES H3). Each kind finishes where its change is applied. The tick calls it,
         /// after the `/hook` job.
         pub fn collectHookGateFacts(app: *App) !void {
             if (comptime !experiment_build.included or !@hasField(App, "hook_gate")) return;
@@ -632,7 +632,7 @@ pub fn Handlers(comptime App: type) type {
 
         /// Takes the trace's snapshot here, with reads that never wait, and
         /// starts the job that runs git and `ps`, writes the file, and copies
-        /// it, off the terminal's thread (app_trace_job_runtime.zig, R2.1).
+        /// it, off the terminal's thread (app_trace_job_runtime.zig, RULES H3).
         /// The tick shows its result (`collectTraceFacts`).
         fn handleTraceReport(app: *App) !void {
             if (comptime !@hasField(App, "trace_job")) return;
@@ -1452,7 +1452,7 @@ pub fn Handlers(comptime App: type) type {
             const command = provider.parseCommand(rest);
 
             // An install that may clone runs as a job, so the composer stays
-            // live while it runs (R2.1).
+            // live while it runs (RULES H3).
             if (comptime @hasField(App, "skills_install_job")) switch (command) {
                 .install => |install| if (provider.install_fn) |install_fn| {
                     return startSkillsInstall(app, agents.screenAgentOf(app), install_fn, install);
@@ -1873,7 +1873,7 @@ pub fn Handlers(comptime App: type) type {
         }
 
         /// Closes what the footer shows for `agent` before it leaves the
-        /// screen, the one list of what an agent switch closes (R1.8): every
+        /// screen, the one list of what an agent switch closes (RULES A4): every
         /// menu that holds its composer but the agent list, so each gives the
         /// draft it set aside back to `agent`
         /// (`composer_menu.agent_switch_keeps`), and the panels, which showed
@@ -3014,7 +3014,7 @@ fn persistUserPreferencesSilently(
 }
 
 /// The notice for a level `model` does not offer. A catalog's model id is
-/// outside text, so its escapes show as text (R4.6). Caller owns the result.
+/// outside text, so its escapes show as text (RULES S8). Caller owns the result.
 fn effortUnavailableText(alloc: std.mem.Allocator, effort: types.ReasoningEffort, model: []const u8) ![]u8 {
     return alloc.print("{s} is not available for {f}", .{ effort.displayLabel(), text_utils.terminalSafe(model) });
 }
@@ -3157,7 +3157,7 @@ fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
     }
 }
 
-/// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the change still
+/// Applies or shows a finished ConfigChange check for a setting (RULES H3). The setting applies only when the change still
 /// reaches the agent it was made for (`gatedTarget`) and no hook refused it; a drop names its cause. A model pick's
 /// effort, once allowed, changes its model too.
 fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {

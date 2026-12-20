@@ -4063,7 +4063,7 @@ class CommandSafetyNetTests(unittest.TestCase):
         )
         for label, patch, run in cases:
             with self.subTest(label=label):
-                # The error is a diagnostic, so it goes to stderr (RULES.md R5.2).
+                # The error is a diagnostic, so it goes to stderr (RULES.md H2).
                 shown, stdout = self.run_streams(patch, run)
                 self.assertEqual("", stdout)
                 self.assert_one_entry(label, shown)

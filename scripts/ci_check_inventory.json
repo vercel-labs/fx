@@ -611,6 +611,20 @@
     },
     {
       "job": "checks",
+      "step": "Check that no old rule name comes back",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "python3 -m scripts.rule_ids check"
+    },
+    {
+      "job": "checks",
       "step": "Check that every required check runs in the merge queue",
       "job_if": "",
       "if": "",

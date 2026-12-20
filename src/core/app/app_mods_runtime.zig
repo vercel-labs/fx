@@ -1,5 +1,5 @@
 //! Runs `/mods` commands off the UI thread and queues output notices for the
-//! transcript (`RULES.md` R2.1, R3.9). Native builds only (`build_options.libfx`).
+//! transcript (`RULES.md` H3, RULES D7). Native builds only (`build_options.libfx`).
 
 const std = @import("std");
 const builtin = @import("builtin");
