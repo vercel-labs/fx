@@ -1132,9 +1132,6 @@ fn planGit(
         .ready => |ready| ready,
         .refused => return .{ .approval_required = .unsafe_git },
     };
-    // Safe git never fetches, so in a partial clone a read that needs a missing object would fail. The command takes
-    // the reviewed shell instead, where git fetches as it does for the person.
-    if (ready.partial_clone) return .{ .approval_required = .unsafe_git };
     return switch (subcommand) {
         .status => planGitStatus(alloc, ready, words[2..]),
         .diff => planGitDiff(alloc, ready, words[2..]),
@@ -1788,16 +1785,6 @@ test "planner blanks repository filters and falls back to review when safe git r
     // Subcommands that are never auto-run keep their own reason.
     try expectApprovalWithGit("git push origin HEAD", false, .linux, .command_owned_input, refused);
     try expectApprovalWithGit("git status --ignored", false, .linux, .unsupported_argument, test_git);
-}
-
-test "planner sends git in a partial clone to review, where it may fetch, and plans a full clone directly" {
-    const partial: GitSource = .{ .fixed = .{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{}, .partial_clone = true } } };
-    for ([_][]const u8{ "git status", "git diff --stat", "git log --stat -n 5", "git log --oneline" }) |command| {
-        try expectApprovalWithGit(command, false, .linux, .unsafe_git, partial);
-    }
-    var admission = try planWithGit(std.testing.allocator, "git log --stat -n 5", "/workspace", false, .linux, test_git);
-    defer admission.deinit(std.testing.allocator);
-    try std.testing.expect(admission == .direct_read_only);
 }
 
 test "planner limits bounded readers to pipeline input" {

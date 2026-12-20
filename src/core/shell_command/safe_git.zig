@@ -63,9 +63,6 @@ pub const Ready = struct {
     /// The git directory fx's discovery found for the directory, without
     /// running git; null when no repository holds it.
     git_dir: ?[]const u8 = null,
-    /// Whether config names a promisor remote, as a partial clone does: a read
-    /// there can need objects only a fetch brings, and safe git never fetches.
-    partial_clone: bool = false,
 };
 
 pub const Prepared = union(enum) {
@@ -166,24 +163,7 @@ pub fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) Check
         .names => |names| names,
         .unsupported => return refuse(.unsupported_hook_name, cwd),
     };
-    ready.partial_clone = namesPromisorRemote(listing);
     return .{ .ready = ready };
-}
-
-/// Whether the NUL-separated config names in `listing` make the repository a
-/// partial clone: `extensions.partialClone`, or a remote's `promisor` or
-/// `partialCloneFilter`. git prints section and key names in lowercase.
-fn namesPromisorRemote(listing: []const u8) bool {
-    var keys = std.mem.splitScalar(u8, listing, 0);
-    while (keys.next()) |key| {
-        if (std.ascii.eqlIgnoreCase(key, "extensions.partialclone")) return true;
-        if (!std.ascii.startsWithIgnoreCase(key, "remote.")) continue;
-        for ([_][]const u8{ ".promisor", ".partialclonefilter" }) |suffix| {
-            // `remote.<name><suffix>`: a key with no remote name names no remote.
-            if (key.len > "remote.".len + suffix.len and std.ascii.eqlIgnoreCase(key[key.len - suffix.len ..], suffix)) return true;
-        }
-    }
-    return false;
 }
 
 fn refuse(reason: Refusal, cwd: []const u8) Prepared {
@@ -299,9 +279,9 @@ fn blockLazyFetch(base: *std.process.Environ.Map) Allocator.Error!void {
 /// prompts, pagers, optional locks, or fetches, and only the variables that
 /// locate the user's own git config. Nothing else from fx's environment, such
 /// as `GIT_DIR` or `GIT_CONFIG_PARAMETERS`, reaches git. A fetch would start a
-/// transport the repository's config names, so no safe git command fetches;
-/// in a partial clone the agent's git goes to the reviewed shell instead
-/// (`Ready.partial_clone`).
+/// transport the repository's config names, so no safe git command fetches:
+/// in a partial clone, a read that needs an object the clone lacks fails with
+/// git's own error, and every other read works as before.
 pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
     var map = std.process.Environ.Map.init(alloc);
     errdefer map.deinit();
@@ -1825,14 +1805,6 @@ test "safe git never fetches a missing object, so a partial clone's remote start
     // A repository setting that would allow the transport again does not either.
     try repo.plain(clone, &.{ "config", "protocol.file.allow", "always" });
     try repo.expectBlocked(clone, .log, &.{"--stat"}, &.{ "log", "--stat" });
-}
-
-test "a promisor remote in the config listing marks a partial clone" {
-    try std.testing.expect(namesPromisorRemote("core.bare\x00remote.origin.url\x00remote.origin.promisor\x00"));
-    try std.testing.expect(namesPromisorRemote("remote.origin.partialclonefilter\x00"));
-    try std.testing.expect(namesPromisorRemote("extensions.partialclone\x00"));
-    try std.testing.expect(!namesPromisorRemote("core.bare\x00remote.origin.url\x00remote.origin.fetch\x00"));
-    try std.testing.expect(!namesPromisorRemote("remote.promisor\x00"));
 }
 
 test "safe git blocks a repository fsmonitor" {
