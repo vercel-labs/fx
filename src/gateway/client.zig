@@ -1845,9 +1845,185 @@ fn dupeUri(arena: std.mem.Allocator, uri: std.Uri) !std.Uri {
     return copy;
 }
 
-/// Opens a request's connection on a job (`OpenJob`): on the pool's client
-/// when `pool` is set, and otherwise on a client of the job's own. Esc and
-/// the setup deadline return at once, however long the lookup takes.
+/// When each open of a race starts, in milliseconds from the start of the
+/// first. A healthy open takes well under a second, so one still running
+/// after these waits has most likely lost a packet or sits in a stalled
+/// handshake, and a fresh open often connects at once. Only the setup
+/// races: nothing is sent until one open wins, so no request goes out twice.
+/// The setup deadline still bounds the whole race.
+const open_race_start_ms = [_]i64{ 0, 2_000, 6_000 };
+
+/// When the open after `launched` opens starts, in milliseconds from the
+/// first open's start, or null when the race has all its opens.
+fn openRaceNextStartMs(launched: usize) ?i64 {
+    const starts: []const i64 = if (builtin.is_test) test_open_race_start_ms orelse &open_race_start_ms else &open_race_start_ms;
+    return if (launched < starts.len) starts[launched] else null;
+}
+
+/// Tests only: replaces `open_race_start_ms`, so a race test need not wait
+/// seconds for its next open. At most `open_race_start_ms.len` entries.
+var test_open_race_start_ms: ?[]const i64 = null;
+
+test "an open race starts each later open after a longer wait, and stops at its limit" {
+    try std.testing.expectEqual(@as(?i64, 0), openRaceNextStartMs(0));
+    var previous: i64 = 0;
+    for (1..open_race_start_ms.len) |launched| {
+        const start_ms = openRaceNextStartMs(launched).?;
+        try std.testing.expect(start_ms > previous);
+        previous = start_ms;
+    }
+    try std.testing.expectEqual(@as(?i64, null), openRaceNextStartMs(open_race_start_ms.len));
+}
+
+/// The opens one request races (`open_race_start_ms`). The first that opens
+/// wins. The race stops the others, and each one closes, or gives back to
+/// the pool, what it opened when it finishes (`OpenJob.run`).
+const OpenRace = struct {
+    jobs: [open_race_start_ms.len]?*OpenJob = @splat(null),
+    launched: usize = 0,
+    /// The error of the newest open that failed.
+    last_error: ?anyerror = null,
+
+    fn launch(
+        self: *OpenRace,
+        pool: ?*http_pool.HttpPool,
+        uri: std.Uri,
+        options: std.http.Client.RequestOptions,
+        request_open_override: ?RequestOpenOverride,
+    ) !void {
+        const attempt = self.launched;
+        // Counted before the start, so a start that fails is not tried again
+        // in every poll.
+        self.launched += 1;
+        self.jobs[attempt] = try OpenJob.start(pool, .POST, uri, options, request_open_override);
+        if (attempt > 0) debug_trace.logf("gateway", "open_race attempt={d} started", .{attempt + 1});
+    }
+
+    fn liveCount(self: *const OpenRace) usize {
+        var count: usize = 0;
+        for (self.jobs) |slot| {
+            if (slot != null) count += 1;
+        }
+        return count;
+    }
+
+    /// The first open that finished with a connection, or null while every
+    /// open still runs. An open that failed leaves the race, and its error
+    /// becomes `last_error`.
+    fn takeOpened(self: *OpenRace, uri: std.Uri, options: std.http.Client.RequestOptions, reused: *bool) ?OpenedRequest {
+        for (&self.jobs, 0..) |*slot, index| {
+            const job = slot.* orelse continue;
+            switch (job.handoff.poll()) {
+                .wait => {},
+                .take => {
+                    slot.* = null;
+                    if (job.take(uri, options, reused)) |opened| {
+                        if (self.launched > 1) debug_trace.logf("gateway", "open_race attempt={d} won of {d}", .{ index + 1, self.launched });
+                        return opened;
+                    } else |err| {
+                        if (self.launched > 1) debug_trace.logf("gateway", "open_race attempt={d} failed err={s}", .{ index + 1, @errorName(err) });
+                        self.last_error = err;
+                    }
+                },
+            }
+        }
+        return null;
+    }
+
+    /// Stops every open still in the race. An open that finished as it was
+    /// stopped hands its connection over, and the race closes it here.
+    fn stopAll(self: *OpenRace, uri: std.Uri, options: std.http.Client.RequestOptions, reason: []const u8) void {
+        for (&self.jobs, 0..) |*slot, index| {
+            const job = slot.* orelse continue;
+            slot.* = null;
+            switch (job.handoff.stop()) {
+                .walk_away => debug_trace.logf("gateway", "open_job walked away attempt={d} reason={s}", .{ index + 1, reason }),
+                .close_handed => {
+                    var unused_reused = false;
+                    if (job.take(uri, options, &unused_reused)) |handed| {
+                        var closing = handed;
+                        closing.deinit();
+                        debug_trace.logf("gateway", "open_job closed a handed connection attempt={d} reason={s}", .{ index + 1, reason });
+                    } else |err| {
+                        debug_trace.logf("gateway", "open_job handed open failed attempt={d} err={s} reason={s}", .{ index + 1, @errorName(err), reason });
+                    }
+                },
+            }
+        }
+    }
+
+    /// Waits one poll slice for an open to finish, on the newest open's
+    /// event; an older open that finishes is seen at the next poll. Returns
+    /// true when the task the request runs in was cancelled.
+    fn waitSlice(self: *OpenRace) bool {
+        var newest: ?*OpenJob = null;
+        for (self.jobs) |slot| {
+            if (slot) |job| newest = job;
+        }
+        const job = newest orelse return false;
+        if (builtin.is_test and !job.finished.isSet()) _ = test_open_waits_while_running.fetchAdd(1, .monotonic);
+        // Once `run` set the event, this wait returns at once until publish
+        // lands: a short spin.
+        job.finished.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(openPollMs()), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => return true,
+        };
+        return false;
+    }
+};
+
+/// Races opens of one request's connection (`OpenRace`) and returns the
+/// first that opens, with the caller's URI and headers. Esc, a cancelled
+/// task, and `deadline` stop every open at once. When every open fails, the
+/// newest open's error is returned, as a single open would.
+fn raceOpens(
+    pool: ?*http_pool.HttpPool,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+    request_open_override: ?RequestOpenOverride,
+    started: std.Io.Clock.Timestamp,
+    deadline: std.Io.Clock.Timestamp,
+    cancel_flag: *std.atomic.Value(bool),
+    reused: *bool,
+) anyerror!OpenedRequest {
+    const zio = io_mod.getIo();
+    var race: OpenRace = .{};
+    try race.launch(pool, uri, options, request_open_override);
+    var task_cancelled = false;
+    while (true) {
+        const now = std.Io.Clock.Timestamp.now(zio, .awake);
+        const stop_reason: ?anyerror = if (task_cancelled)
+            error.Canceled
+        else if (cancel_flag.load(.seq_cst))
+            error.Cancelled
+        else if (!std.Io.Clock.Timestamp.compare(now, .lt, deadline))
+            error.ConnectionSetupTimedOut
+        else
+            null;
+        if (stop_reason) |err| {
+            race.stopAll(uri, options, @errorName(err));
+            return err;
+        }
+        if (race.takeOpened(uri, options, reused)) |opened| {
+            race.stopAll(uri, options, "lost the race");
+            return opened;
+        }
+        if (race.liveCount() == 0) return race.last_error orelse error.ConnectionSetupTimedOut;
+        if (openRaceNextStartMs(race.launched)) |start_ms| {
+            if (started.raw.durationTo(now.raw).toMilliseconds() >= start_ms) {
+                race.launch(pool, uri, options, request_open_override) catch |err| {
+                    debug_trace.logf("gateway", "open_race attempt={d} not started err={s}", .{ race.launched, @errorName(err) });
+                };
+                continue;
+            }
+        }
+        task_cancelled = race.waitSlice();
+    }
+}
+
+/// Opens a request's connection on racing jobs (`raceOpens`): on the pool's
+/// client when `pool` is set, and otherwise on clients of the jobs' own.
+/// Esc and the setup deadline return at once, however long a lookup takes.
 fn openGatewayRequestBounded(
     pool: ?*http_pool.HttpPool,
     uri: std.Uri,
@@ -1867,8 +2043,7 @@ fn openGatewayRequestBounded(
     }
 
     if (comptime !builtin.single_threaded) {
-        const job = try OpenJob.start(pool, .POST, uri, options, request_open_override);
-        var opened = try job.waitForOpen(uri, options, epoch.deadline, cancel_flag, reused);
+        var opened = try raceOpens(pool, uri, options, request_open_override, now, epoch.deadline, cancel_flag, reused);
         if (cancel_flag.load(.seq_cst)) {
             opened.deinit();
             return error.Cancelled;
@@ -15003,6 +15178,132 @@ const StuckLookupOpen = struct {
         }
     }
 };
+
+/// A connection open whose first try stalls, as a TLS handshake does when
+/// the network loses its packets, until the job that runs it cancels it;
+/// every later try connects for real.
+const FirstOpenStalls = struct {
+    tries: std.atomic.Value(u32) = .init(0),
+    /// Set once the stalled try was cancelled.
+    stalled_cancelled: std.atomic.Value(bool) = .init(false),
+
+    fn override(self: *FirstOpenStalls) RequestOpenOverride {
+        return .{ .ctx = self, .run = run };
+    }
+
+    fn run(
+        raw: *anyopaque,
+        client: *std.http.Client,
+        method: std.http.Method,
+        uri: std.Uri,
+        options: std.http.Client.RequestOptions,
+    ) anyerror!std.http.Client.Request {
+        const self: *FirstOpenStalls = @ptrCast(@alignCast(raw));
+        if (self.tries.fetchAdd(1, .seq_cst) > 0) return client.request(method, uri, options);
+        const zio = io_mod.getIo();
+        var waited_ms: usize = 0;
+        while (waited_ms < 10_000) : (waited_ms += 1) {
+            zio.sleep(.fromMilliseconds(1), .awake) catch |err| switch (err) {
+                error.Canceled => {
+                    self.stalled_cancelled.store(true, .seq_cst);
+                    return error.Canceled;
+                },
+            };
+        }
+        return error.TestStalledOpenNeverCancelled;
+    }
+};
+
+test "a stalled open loses the race to a later open, which connects, and the stalled one is stopped" {
+    const zio = io_mod.getIo();
+    var fixture: PooledOpenFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const pool = &fixture.pool;
+    const starts = [_]i64{ 0, 50, 400 };
+    test_open_race_start_ms = &starts;
+    defer test_open_race_start_ms = null;
+
+    var stalls: FirstOpenStalls = .{};
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 2_000 });
+    var reused = false;
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
+    var opened = try openGatewayRequestBounded(pool, try std.Uri.parse(fixture.url), .{}, stalls.override(), &epoch, &cancel_flag, &reused);
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    opened.deinit();
+
+    // The second open won long before the setup deadline, and no third open
+    // was needed.
+    try std.testing.expect(elapsed_ms < 400);
+    try std.testing.expectEqual(@as(u32, 2), stalls.tries.load(.seq_cst));
+    try waitForOpenJobs(pool);
+    try std.testing.expect(stalls.stalled_cancelled.load(.seq_cst));
+}
+
+test "an open race that never connects ends at the setup deadline with every open stopped" {
+    var fixture: PooledOpenFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const pool = &fixture.pool;
+    const starts = [_]i64{ 0, 10, 20 };
+    test_open_race_start_ms = &starts;
+    defer test_open_race_start_ms = null;
+
+    var stuck: StuckLookupOpen = .{};
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 150 });
+    var reused = false;
+    const result = openGatewayRequestBounded(pool, try std.Uri.parse(fixture.url), .{}, stuck.override(), &epoch, &cancel_flag, &reused);
+
+    try std.testing.expectError(error.ConnectionSetupTimedOut, result);
+    // Every open of the race was started and then left to its job.
+    try std.testing.expectEqual(@as(u32, @intCast(starts.len)), pool.open_jobs.load(.acquire));
+    stuck.release.store(true, .seq_cst);
+    try waitForOpenJobs(pool);
+    // An open that connected before its job saw the race end gives its
+    // unused connection to the pool; none is lost or kept twice.
+    try std.testing.expect(pool.freeConnectionCount() <= starts.len);
+}
+
+test "Esc during an open race returns at once and stops every open" {
+    var fixture: PooledOpenFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const pool = &fixture.pool;
+    const starts = [_]i64{ 0, 10, 20 };
+    test_open_race_start_ms = &starts;
+    defer test_open_race_start_ms = null;
+
+    var stuck: StuckLookupOpen = .{};
+    errdefer stuck.release.store(true, .seq_cst);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const Esc = struct {
+        fn run(open_pool: *http_pool.HttpPool, flag: *std.atomic.Value(bool)) void {
+            // Presses Esc once every open of the race has started.
+            var waited_ms: usize = 0;
+            while (open_pool.open_jobs.load(.acquire) < starts.len and waited_ms < 5_000) : (waited_ms += 1) {
+                io_mod.sleep(std.time.ns_per_ms);
+            }
+            flag.store(true, .seq_cst);
+        }
+    };
+    const esc = try std.Thread.spawn(.{}, Esc.run, .{ pool, &cancel_flag });
+    var epoch = ConnectionSetupEpoch.init(.{ .timeout_ms = 30_000 });
+    var reused = false;
+    const result = openGatewayRequestBounded(pool, try std.Uri.parse(fixture.url), .{}, stuck.override(), &epoch, &cancel_flag, &reused);
+    esc.join();
+
+    try std.testing.expectError(error.Cancelled, result);
+    // The request came back while every open still sat in its lookup.
+    try std.testing.expectEqual(@as(u32, @intCast(starts.len)), pool.open_jobs.load(.acquire));
+    try stuck.waitCancelled();
+    stuck.release.store(true, .seq_cst);
+    try waitForOpenJobs(pool);
+    // An open that connected before its job saw the Esc gives its unused
+    // connection to the pool; none is lost or kept twice.
+    try std.testing.expect(pool.freeConnectionCount() <= starts.len);
+}
 
 /// A loopback listener and the pool a pooled-open test opens through. Set up
 /// in place, since the pool's client must not move.
