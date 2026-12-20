@@ -12121,11 +12121,12 @@ test "compaction stays below a learned context window only where the catalog giv
 
     agent.learnContextWindow("gateway\x00private/model", 100_000);
     const learned = compactionSize(&agent, .{}, 80, .gateway, "private/model");
-    try std.testing.expectEqual(@as(?usize, 80_000), learned.compact_at_tokens);
+    // With no output limit, an eighth of the window stays for the reply.
+    try std.testing.expectEqual(@as(?usize, 70_000), learned.compact_at_tokens);
     // It sets when to compact, never a size that stops a send.
     try std.testing.expectEqual(@as(?usize, null), learned.usable_tokens);
     // The catalog's window wins, and another model learned nothing.
-    try std.testing.expectEqual(@as(?usize, 400_000), compactionSize(&agent, .{ .context_window = 500_000 }, 80, .gateway, "private/model").compact_at_tokens);
+    try std.testing.expectEqual(@as(?usize, 350_000), compactionSize(&agent, .{ .context_window = 500_000 }, 80, .gateway, "private/model").compact_at_tokens);
     try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "other/model").compact_at_tokens);
 }
 
