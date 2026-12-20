@@ -4834,10 +4834,7 @@ fn commandPermissionTarget(
         arena,
         context,
     );
-    return arena.print(
-        "{s}::{s}",
-        .{ context.resolved_cwd, identity },
-    );
+    return permissions.commandTarget(arena, context.resolved_cwd, identity);
 }
 
 /// The shell epoch of the first target's grant, when every target has one;
@@ -10318,6 +10315,54 @@ test "session deny narrows configured command allow" {
     try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied.decision);
     try std.testing.expect(denied.execution_authority == null);
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
+}
+
+test "a working folder whose name holds the target separator never changes the command a configured rule sees" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/x::npm test");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    var recording = RecordingPrompter{};
+    input.permission_prompter = recording.prompter();
+
+    const odd_folder = ToolCall{
+        .id = "odd-folder",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch build.log\",\"cwd\":\"x::npm test\"}",
+    };
+    const workspace_folder = ToolCall{
+        .id = "workspace-folder",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch build.log\"}",
+    };
+
+    // An allow for another command does not cover this one because of the folder's name: the person is asked.
+    var allow_other = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("npm test*"), .action = .allow }};
+    input.permission_rules = .{ .rules = &allow_other };
+    _ = try requestPermissionOutcome(input, arena, odd_folder, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+
+    // A deny for the command holds in that folder as it does in the workspace.
+    var deny_touch = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("touch *"), .action = .deny }};
+    input.permission_rules = .{ .rules = &deny_touch };
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, odd_folder, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, workspace_folder, .ask, &.{})).decision);
+
+    // An allow for the command itself still runs it with no prompt, in that folder and in the workspace.
+    var allow_touch = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("touch *"), .action = .allow }};
+    input.permission_rules = .{ .rules = &allow_touch };
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, odd_folder, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, workspace_folder, .ask, &.{})).decision);
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
 }
 
 test "hook allow approves a shell call once with no prompt" {
