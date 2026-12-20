@@ -640,6 +640,8 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Records each usage the agent loop saves, as a saved session would.
     record_usages: bool = false,
     recorded_usages: std.ArrayList(types.Usage) = .empty,
+    /// Usage reports sent to `deps.report_usage` (the context meter path).
+    reported_usages: std.ArrayList(types.Usage) = .empty,
     /// Who billed each recorded reply, its strings owned, or null for usage
     /// tied to no request.
     recorded_sources: std.ArrayList(?session_usage.Source) = .empty,
@@ -1155,6 +1157,7 @@ pub const FakeAgentRuntimeDeps = struct {
 
     pub fn deinit(self: *FakeAgentRuntimeDeps) void {
         self.recorded_usages.deinit(self.alloc);
+        self.reported_usages.deinit(self.alloc);
         for (self.recorded_sources.items) |recorded| if (recorded) |source| {
             self.alloc.free(source.provider);
             if (source.request_id) |id| self.alloc.free(id);
@@ -1332,6 +1335,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .format_tool_execution_error = formatError,
             .record_tool_call_rejected = recordRejected,
             .record_tool_call_failed = recordFailed,
+            .report_usage = reportCapturedUsage,
             .report_inner_tool_usage = reportCapturedInnerToolUsage,
             .cache_warmer = self.cache_warmer,
             .record_usage = if (self.record_usages) recordUsage else null,
@@ -2422,6 +2426,11 @@ pub const FakeAgentRuntimeDeps = struct {
         self.record("publish:committed_file", .{}) catch
             return .{ .diff = .failed, .tracker = .failed };
         return self.committed_publication_report;
+    }
+
+    fn reportCapturedUsage(raw: *anyopaque, usage: types.Usage) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.reported_usages.append(self.alloc, usage) catch return;
     }
 
     fn reportCapturedInnerToolUsage(raw: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void {

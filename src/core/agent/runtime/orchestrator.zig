@@ -15640,11 +15640,13 @@ fn processQueuedPromptLoop(
                             },
                         );
                         if (can_retry) {
-                            if (deps.report_usage) |report_fn| {
-                                if (attempt_completion.usage.input_tokens != null or
-                                    attempt_completion.usage.output_tokens != null)
-                                {
-                                    report_fn(deps.ctx, attempt_completion.usage);
+                            if (!completionRanProviderTools(attempt_completion, stream_ctx.saw_provider_tool_start)) {
+                                if (deps.report_usage) |report_fn| {
+                                    if (attempt_completion.usage.input_tokens != null or
+                                        attempt_completion.usage.output_tokens != null)
+                                    {
+                                        report_fn(deps.ctx, attempt_completion.usage);
+                                    }
                                 }
                             }
                             stream_ctx.drop_staged_response_language_candidate();
@@ -16033,6 +16035,9 @@ fn processQueuedPromptLoop(
         held_live_call = null;
 
         var completion = streamCompletion(stream_result);
+        // Capture before `filterMaterializedProviderCalls` can strip duplicate
+        // provider-executed calls from `completion.tool_calls` after recovery.
+        const ran_provider_tools = completionRanProviderTools(completion, stream_ctx.saw_provider_tool_start);
         var provider_replay: ?types.ProviderReplay = if (completion.provider_state_json) |parts| replay: {
             // Later requests borrow these turn-arena bytes after response cleanup.
             stream_result.completed.completion.provider_state_json = null;
@@ -16042,7 +16047,7 @@ fn processQueuedPromptLoop(
             if (completion.usage.input_tokens) |exact_input_tokens| {
                 if (trace_count_after_compaction) compactor.traceLog(false, "request after compaction exact_input_tokens={d} estimated_tokens={d}", .{ exact_input_tokens, request_cost.estimated_input_tokens });
                 trace_count_after_compaction = false;
-                if (!completionRanProviderTools(completion, stream_ctx.saw_provider_tool_start)) {
+                if (!ran_provider_tools) {
                     agent.storeRequestTokenCalibration(try model_provider.routeKey(arena, job.provider, successful_gateway_model), .{
                         .request = request_cost,
                         .exact_input_tokens = @intCast(@min(
@@ -16280,9 +16285,13 @@ fn processQueuedPromptLoop(
         recovery_cause = .network_interrupted;
         preserved_tool_evidence = .none;
 
-        if (deps.report_usage) |report_fn| {
-            if (completion.usage.input_tokens != null or completion.usage.output_tokens != null) {
-                report_fn(deps.ctx, completion.usage);
+        // Provider-executed tool steps sum input/output tokens across internal
+        // provider sub-rounds, so skip updating the context meter (`report_usage`).
+        if (!ran_provider_tools) {
+            if (deps.report_usage) |report_fn| {
+                if (completion.usage.input_tokens != null or completion.usage.output_tokens != null) {
+                    report_fn(deps.ctx, completion.usage);
+                }
             }
         }
 

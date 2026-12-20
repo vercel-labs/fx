@@ -5390,6 +5390,168 @@ test "filtered duplicate provider-executed call after recovery does not poison c
     try std.testing.expectEqual(@as(usize, 120), resumed.request_token_calibration.?.cost.exact_input_tokens);
 }
 
+test "provider-executed tool steps skip context meter report_usage while keeping billing" {
+    const alloc = std.testing.allocator;
+    const model = "fixture/provider-tool-context-meter";
+    const provider_calls = [_]ToolCall{.{
+        .id = "provider_meter_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"zig\"}",
+        .provider_result = "{\"results\":[]}",
+        .provenance = .provider_executed,
+    }};
+    var fixture = PromptFixture{};
+    const config = fixture.config();
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+
+    // Provider-executed tool_calls followed by a clean stop: only the clean step reaches report_usage.
+    {
+        const completions = [_]FakeCompletion{
+            .{
+                .tool_calls = &provider_calls,
+                .finish_reason = .tool_calls,
+                .usage = .{ .input_tokens = 800_000, .output_tokens = 4_000 },
+            },
+            .{
+                .content = "clean final answer",
+                .finish_reason = .stop,
+                .usage = .{ .input_tokens = 220, .output_tokens = 30 },
+            },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.record_usages = true;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        var job = fixture.job();
+        job.model = @constCast(model);
+        try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+
+        try std.testing.expectEqual(@as(usize, 1), hooks.reported_usages.items.len);
+        try std.testing.expectEqual(@as(?u64, 220), hooks.reported_usages.items[0].input_tokens);
+        try std.testing.expectEqual(@as(?u64, 30), hooks.reported_usages.items[0].output_tokens);
+
+        // Billing paths still count every step.
+        try std.testing.expectEqual(@as(?u64, 800_220), agent.turn_usage.input_tokens);
+        try std.testing.expectEqual(@as(?u64, 4_030), agent.turn_usage.output_tokens);
+        try std.testing.expectEqual(@as(usize, 2), hooks.recorded_usages.items.len);
+        try std.testing.expectEqual(@as(?u64, 800_000), hooks.recorded_usages.items[0].input_tokens);
+        try std.testing.expectEqual(@as(?u64, 220), hooks.recorded_usages.items[1].input_tokens);
+    }
+
+    // Single-step provider-executed stop (both returned call and start-only): report_usage is skipped.
+    const single_step_cases = [_]FakeCompletion{
+        .{
+            .content = "search answer",
+            .tool_calls = &provider_calls,
+            .finish_reason = .stop,
+            .usage = .{ .input_tokens = 800_000, .output_tokens = 2_000 },
+        },
+        .{
+            .content = "search answer after streamed start",
+            .streamed_tool_starts = &provider_calls,
+            .finish_reason = .stop,
+            .usage = .{ .input_tokens = 800_000, .output_tokens = 2_000 },
+        },
+    };
+    for (single_step_cases) |completion| {
+        const completions = [_]FakeCompletion{completion};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.record_usages = true;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        var job = fixture.job();
+        job.model = @constCast(model);
+        try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+
+        try std.testing.expectEqual(@as(usize, 0), hooks.reported_usages.items.len);
+        try std.testing.expectEqual(@as(?u64, 800_000), agent.turn_usage.input_tokens);
+        try std.testing.expectEqual(@as(?u64, 2_000), agent.turn_usage.output_tokens);
+        try std.testing.expectEqual(@as(usize, 1), hooks.recorded_usages.items.len);
+    }
+
+    // Clean local tool step + clean stop: report_usage receives both steps unchanged.
+    {
+        const local_calls = [_]ToolCall{toolCall("local_meter_1", "read_file", "{\"path\":\"a.txt\"}")};
+        const completions = [_]FakeCompletion{
+            .{
+                .tool_calls = &local_calls,
+                .finish_reason = .tool_calls,
+                .usage = .{ .input_tokens = 120, .output_tokens = 15 },
+            },
+            .{
+                .content = "done",
+                .finish_reason = .stop,
+                .usage = .{ .input_tokens = 180, .output_tokens = 25 },
+            },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.permission_decisions = &.{.once};
+        hooks.exec_plans = &.{.{ .result = .{ .model_output = "ok" } }};
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        var job = fixture.job();
+        job.model = @constCast(model);
+        try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+
+        try std.testing.expectEqual(@as(usize, 2), hooks.reported_usages.items.len);
+        try std.testing.expectEqual(@as(?u64, 120), hooks.reported_usages.items[0].input_tokens);
+        try std.testing.expectEqual(@as(?u64, 180), hooks.reported_usages.items[1].input_tokens);
+    }
+}
+
+test "filtered duplicate provider-executed call after recovery skips context meter report_usage" {
+    const alloc = std.testing.allocator;
+    const model = "fixture/provider-tool-dup-meter";
+    const provider_calls = [_]ToolCall{.{
+        .id = "provider_dup_meter_1",
+        .name = "exa_search",
+        .arguments_json = "{\"query\":\"zig\"}",
+        .provider_result = "{\"results\":[]}",
+        .provenance = .provider_executed,
+    }};
+    const completions = [_]FakeCompletion{
+        .{
+            .tool_calls = &provider_calls,
+            .omit_finish = true,
+            .usage = .{ .input_tokens = 100, .output_tokens = 10 },
+        },
+        .{
+            .content = "recovered reply",
+            .tool_calls = &provider_calls,
+            .finish_reason = .stop,
+            .usage = .{ .input_tokens = 800_000, .output_tokens = 3_000 },
+        },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_usages = true;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.gateway_retry_count = 2;
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    var job = fixture.job();
+    job.model = @constCast(model);
+
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqualStrings("recovered reply", hooks.finish_assistant_text.?);
+    try std.testing.expectEqual(@as(usize, 0), hooks.reported_usages.items.len);
+    try std.testing.expectEqual(@as(?u64, 800_100), agent.turn_usage.input_tokens);
+    try std.testing.expectEqual(@as(usize, 2), hooks.recorded_usages.items.len);
+}
+
 test "compaction can summarize the newest exchange when fixed context prevents retaining it" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_older_history| {
