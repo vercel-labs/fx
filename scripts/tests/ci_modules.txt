@@ -12,6 +12,7 @@ scripts.tests.test_check_static_tls
 scripts.tests.test_check_test_sleeps
 scripts.tests.test_child_process
 scripts.tests.test_ci_check_inventory
+scripts.tests.test_ci_gate
 scripts.tests.test_ci_job_limits
 scripts.tests.test_ci_modules
 scripts.tests.test_clean_git

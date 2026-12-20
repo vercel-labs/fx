@@ -6,13 +6,13 @@
 # about five minutes each. The last job, `CI`, passes only when every job it
 # needs passed, or was skipped because the plan chose nothing for it.
 #
-# The plan job runs scripts/select_checks.py: it reads the files the pull
-# request changes and the coverage map that the nightly run makes, and chooses
-# the end-to-end files that can see the change. Without a map, a change to a
-# Zig file under src/ runs every end-to-end file.
-#
-# Each job reads the Zig cache that the same job of ci.yml saves on main, and
-# saves none: only main's runs fill a cache.
+# The plan job runs scripts/select_checks.py: on a pull request it reads the
+# changed files, PR labels, and the coverage map that the nightly run makes,
+# and chooses the end-to-end files and check groups (from scripts/ci_checks/)
+# that can see the change. Without a map, a change to a Zig file under src/
+# runs every end-to-end file. On a push to main it runs with --all, choosing
+# every check group and every end-to-end file, and the jobs save their Zig
+# caches (pr-*) there.
 #
 # An end-to-end file that fails is not retried (FX_E2E_NO_RETRY): a pass on a
 # second try does not prove it works.
@@ -25,11 +25,13 @@
 name: PR
 
 on:
+  push:
+    branches: [main]
   pull_request:
 
 concurrency:
   group: pr-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
   contents: read
@@ -48,6 +50,7 @@ jobs:
     outputs:
       e2e: ${{ steps.plan.outputs.e2e }}
       e2e_count: ${{ steps.plan.outputs.e2e_count }}
+      groups: ${{ steps.plan.outputs.groups }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,11 +61,12 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-checks
+          cache-key: pr-checks
 
       # The newest coverage map from a green nightly run on main. Without one,
       # the plan runs every end-to-end file for a change to src/.
       - name: Download the coverage map
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -77,10 +81,16 @@ jobs:
       - name: Choose the checks
         id: plan
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
-          python3 -m scripts.select_checks "$BASE_SHA" "$HEAD_SHA" --map "$RUNNER_TEMP/map/coverage-map.json" > "$RUNNER_TEMP/plan.json"
+          if [ "$EVENT_NAME" = "push" ]; then
+            python3 -m scripts.select_checks --all > "$RUNNER_TEMP/plan.json"
+          else
+            python3 -m scripts.select_checks "$BASE_SHA" "$HEAD_SHA" --map "$RUNNER_TEMP/map/coverage-map.json" --labels "$PR_LABELS" > "$RUNNER_TEMP/plan.json"
+          fi
           python3 - "$RUNNER_TEMP/plan.json" <<'EOF' >> "$GITHUB_OUTPUT"
           import json, sys
           plan = json.load(open(sys.argv[1]))
@@ -88,11 +98,16 @@ jobs:
           jobs = [{"index": i, "label": f"{i + 1}/{len(shards)}", "units": " ".join(units)} for i, units in enumerate(shards)]
           print("e2e=" + json.dumps(jobs))
           print(f"e2e_count={len(jobs)}")
+          print("groups=" + json.dumps(sorted(plan["groups"])))
           EOF
           python3 - "$RUNNER_TEMP/plan.json" <<'EOF' >> "$GITHUB_STEP_SUMMARY"
           import json, sys
           plan = json.load(open(sys.argv[1]))
-          print(f"## Plan\n\nEvery end-to-end file: {plan['all']}. Chosen files: {len(plan['checks'])}, in {len(plan['shards'])} jobs.\n")
+          print(f"## Plan\n\nEvery end-to-end file: {plan['all']}. Chosen files: {len(plan['checks'])}, in {len(plan['shards'])} jobs. Chosen groups: {len(plan['groups'])}.\n")
+          if plan["groups"]:
+              for name, reasons in sorted(plan["groups"].items()):
+                  print(f"- group `{name}`: {'; '.join(reasons)}")
+              print()
           if not plan["all"]:
               for check in plan["checks"]:
                   print(f"- `{check}`: {'; '.join(plan['reasons'][check])}")
@@ -210,7 +225,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-checks
+          cache-key: pr-checks
 
       - name: Validate PGSO corpus classification
         run: |
@@ -362,6 +377,12 @@ jobs:
       - name: Check formatting
         run: zig fmt --check src/
 
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
   # scripts/tests/ci_modules.txt in four parts, each module in part
   # (line number % 4).
   script-tests:
@@ -380,7 +401,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-checks
+          cache-key: pr-checks
 
       - name: Test CI and release scripts
         env:
@@ -402,7 +423,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-checks
+          cache-key: pr-checks
 
       - name: Test the verified download script
         run: python3 -m unittest scripts.tests.test_download_verified
@@ -433,7 +454,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-checks
+          cache-key: pr-checks
 
       - name: Check fx for deprecated Zig declarations
         run: python3 .fx/skills/zig/scripts/check_deprecated.py src build.zig benchmarks tests
@@ -453,7 +474,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-build-ReleaseSafe
+          cache-key: pr-build-ReleaseSafe
 
       # Other runners execute this binary, and their CPUs can differ from this
       # one. A native build can emit instructions such as AVX-512 that those
@@ -475,6 +496,12 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
   stable:
     name: Stable feature set
     runs-on: ubuntu-24.04
@@ -487,7 +514,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-build-ReleaseSafe
+          cache-key: pr-build-ReleaseSafe
 
       - name: Check stable feature set
         run: |
@@ -522,7 +549,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-unit-ReleaseSafe-${{ matrix.shard }}
+          cache-key: pr-unit-ReleaseSafe-${{ matrix.shard }}
 
       # The zsh user profile tests in src/core/execution/command_runner.zig
       # skip without /bin/zsh. They start interactive zsh with no terminal,
@@ -567,6 +594,12 @@ jobs:
           # takes about a minute.
           timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 300s
 
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
   e2e:
     name: E2E (${{ matrix.label }})
     needs: [plan, build]
@@ -599,7 +632,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-e2e-fixtures
+          cache-key: pr-e2e-fixtures
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -691,6 +724,13 @@ jobs:
           printf '  %s\n' "${units[@]}"
           ./ci-run-files.sh "${units[@]}"
 
+      - name: Save Zig cache
+        if: matrix.index == 0
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
   evals-helpers:
     name: Eval helper tests
     needs: build
@@ -745,30 +785,51 @@ jobs:
             ./tool-schema-ab.test.ts \
             ./toolbox-ab.test.ts
 
-  # The one check a pull request needs. It passes only when every job above
-  # passed; the E2E jobs may be skipped only when the plan chose no file.
+  # ---- area: tla ---- start
+  # ---- area: tla ---- end
+
+  # ---- area: sdk ---- start
+  # ---- area: sdk ---- end
+
+  # ---- area: product ---- start
+  # ---- area: product ---- end
+
+  # ---- area: platform ---- start
+  # ---- area: platform ---- end
+
+  # The one check a pull request needs. It passes only when every always-on job
+  # passed, and every chosen group's jobs passed. A group's job may be skipped
+  # only when the plan did not choose its group.
   ci:
     name: CI
     if: always()
-    needs: [plan, shellcheck, static, script-tests, more-script-tests, deprecated, build, stable, unit, e2e, evals-helpers]
+    needs:
+      - plan
+      - shellcheck
+      - static
+      - script-tests
+      - more-script-tests
+      - deprecated
+      - build
+      - stable
+      - unit
+      - e2e
+      - evals-helpers
+      # ---- area: tla ---- start
+      # ---- area: tla ---- end
+      # ---- area: sdk ---- start
+      # ---- area: sdk ---- end
+      # ---- area: product ---- start
+      # ---- area: product ---- end
+      # ---- area: platform ---- start
+      # ---- area: platform ---- end
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v4
+
       - name: Require every job
         env:
           RESULTS: ${{ toJSON(needs) }}
-          E2E_COUNT: ${{ needs.plan.outputs.e2e_count }}
-        run: |
-          python3 - <<'EOF'
-          import json, os, sys
-          results = {name: job["result"] for name, job in json.loads(os.environ["RESULTS"]).items()}
-          bad = []
-          for name, result in sorted(results.items()):
-              allowed = {"success"} | ({"skipped"} if name == "e2e" and os.environ["E2E_COUNT"] == "0" else set())
-              print(f"{name}: {result}")
-              if result not in allowed:
-                  bad.append(name)
-          if bad:
-              print("Not passed: " + ", ".join(bad))
-              sys.exit(1)
-          EOF
+          GROUPS: ${{ needs.plan.outputs.groups }}
+        run: python3 -m scripts.ci_gate --workflow .github/workflows/pr.yml

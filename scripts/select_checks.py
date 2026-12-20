@@ -25,15 +25,29 @@ that every pull request runs. Without a coverage map every check runs.
 The checks are the end-to-end files, `e2e:<file>` for each
 tests/e2e/*.test.ts.
 
+Check groups, such as a TLA+ model and its drivers or the SDK jobs, are
+declared in JSON files under scripts/ci_checks/, each with the code it covers,
+its own files, labels, and pr.yml job ids. A pull request runs a group when it
+changes:
+
+- a file that changes how everything is built or run (EVERYTHING);
+- one of the group's own files, or a file one of them imports;
+- a file under a folder the group covers, or a Zig file that code there
+  imports, followed through the imports;
+
+or when it has one of the group's labels. The special group `e2e` runs when the
+plan chooses at least one end-to-end unit.
+
 Usage:
-  python3 -m scripts.select_checks <base> <head> [--map MAP] [--shard-seconds N]
+  python3 -m scripts.select_checks <base> <head> [--map MAP] [--shard-seconds N] [--labels L1,L2]
+  python3 -m scripts.select_checks --all [--shard-seconds N]
 
 It prints one JSON object: `all` (whether every check runs), `checks` (each
-check that runs), `reasons` (why each one runs), and `shards`: the chosen
-end-to-end files packed into parallel jobs of about N seconds each (300 by
-default), by their run times in tests/e2e/ci-shard-weights.json. A file split
-into parts there runs as `<file>#<part>/<parts>`, as tests/e2e/ci-run-files.sh
-takes it.
+check that runs), `reasons` (why each one runs), `groups` (each group that
+runs, with its reasons), and `shards`: the chosen end-to-end files packed into
+parallel jobs of about N seconds each (300 by default), by their run times in
+tests/e2e/ci-shard-weights.json. A file split into parts there runs as
+`<file>#<part>/<parts>`, as tests/e2e/ci-run-files.sh takes it.
 """
 
 from __future__ import annotations
@@ -53,9 +67,11 @@ from scripts.zig_imports import display, import_path
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 E2E = "tests/e2e"
+E2E_GROUP = "e2e"
 CHECK_SUFFIX = ".test.ts"
 GIT_SECONDS = 60
 WEIGHTS = "tests/e2e/ci-shard-weights.json"
+GROUPS = "scripts/ci_checks"
 SHARD_SECONDS = 300
 MAX_SHARDS = 64
 
@@ -68,6 +84,8 @@ EVERYTHING = (
     ".github/workflows/",
     ".github/actions/",
     "scripts/select_checks.py",
+    "scripts/ci_gate.py",
+    "scripts/ci_checks/",
     "scripts/coverage_map.py",
     "scripts/zig_facts.py",
     "scripts/zig_imports.py",
@@ -81,11 +99,14 @@ EVERYTHING = (
 NOTHING = ("docs/", ".fx/skills/", "LICENSE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md", "README.md", "CONTRIBUTING.md", "RULES.md")
 # Guides no check reads, wherever they are.
 GUIDE_NAMES = ("AGENTS.md", "LAWS.md", "README.md")
+# Guides never read even inside a group's own folder (sdk tests read sdk/README.md).
+ALWAYS_GUIDE_NAMES = ("AGENTS.md", "LAWS.md")
 # Under these, a changed file no check owns could still change a check.
 GUARDED = ("src/", "tests/")
 
+TS_SOURCE_SUFFIXES = (".ts", ".mts", ".tsx", ".js", ".mjs", ".cjs", ".jsx")
 TS_IMPORT = re.compile(r"""(?:^|[\s;])(?:import|export)\b[^'"]*?\bfrom\s*['"](\.{1,2}/[^'"]+)['"]|\bimport\s*\(\s*['"](\.{1,2}/[^'"]+)['"]\s*\)|^\s*import\s+['"](\.{1,2}/[^'"]+)['"]""", re.M)
-TS_EXTENSIONS = ("", ".ts", ".mts", ".js", ".mjs", "/index.ts")
+TS_EXTENSIONS = ("", ".ts", ".mts", ".js", ".mjs", ".cjs", "/index.ts", "/index.js", "/index.mjs")
 
 
 class SelectError(Exception):
@@ -162,6 +183,145 @@ def select(
     return selection
 
 
+@dataclass(frozen=True)
+class Group:
+    """A group of checks that run together: the code they cover, their own
+    files (folders end with a slash), labels that run them, and the pr.yml job
+    ids that belong to the group."""
+
+    name: str
+    covers: tuple[str, ...]
+    own: tuple[str, ...]
+    labels: tuple[str, ...] = ()
+    jobs: tuple[str, ...] = ()
+
+
+def _string_list(entry: dict[str, object], key: str, source: str, name: str) -> tuple[str, ...]:
+    value = entry.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+        raise SelectError(f"{source}: {name}.{key} must be a list of non-empty strings")
+    return tuple(value)
+
+
+def read_groups(data: dict[str, object], source: str = GROUPS) -> list[Group]:
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("groups"), dict):
+        raise SelectError(f"{source}: not a version 1 group list")
+    groups: list[Group] = []
+    seen_jobs: dict[str, str] = {}
+    for name, entry in data["groups"].items():
+        if not isinstance(name, str) or not name or not isinstance(entry, dict):
+            raise SelectError(f"{source}: invalid group entry {name!r}")
+        unknown = set(entry) - {"covers", "own", "labels", "jobs", "why"}
+        if unknown:
+            raise SelectError(f"{source}: {name} has unknown fields {sorted(unknown)}")
+        if "why" in entry and not isinstance(entry["why"], str):
+            raise SelectError(f"{source}: {name}.why must be a string")
+        covers = _string_list(entry, "covers", source, name)
+        own = _string_list(entry, "own", source, name)
+        labels = _string_list(entry, "labels", source, name)
+        jobs = _string_list(entry, "jobs", source, name)
+        if name != E2E_GROUP and not covers and not own and not labels:
+            raise SelectError(f"{source}: {name} names nothing that runs it")
+        for path in covers:
+            if not path.startswith("src/"):
+                raise SelectError(f"{source}: {name} covers {path}, which is not under src/")
+        for job in jobs:
+            if job in seen_jobs:
+                other = seen_jobs[job]
+                if other == name:
+                    raise SelectError(f"{source}: {name} lists job {job} more than once")
+                raise SelectError(f"{source}: job {job} is in both {other} and {name}")
+            seen_jobs[job] = name
+        groups.append(Group(name, covers, own, labels, jobs))
+    return groups
+
+
+def read_groups_dir(folder: pathlib.Path) -> list[Group]:
+    """Read every `*.json` group file in `folder`, sorted by name. Rejects
+    duplicate group names across files and any job id listed in more than one
+    group."""
+    if not folder.is_dir():
+        raise SelectError(f"{folder}: group folder not found")
+    groups: list[Group] = []
+    seen_groups: dict[str, str] = {}
+    seen_jobs: dict[str, str] = {}
+    for path in sorted(folder.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise SelectError(f"{path.name}: {error}") from error
+        for group in read_groups(data, source=path.name):
+            if group.name in seen_groups:
+                raise SelectError(f"{path.name}: duplicate group {group.name}, already in {seen_groups[group.name]}")
+            seen_groups[group.name] = path.name
+            for job in group.jobs:
+                if job in seen_jobs:
+                    raise SelectError(f"{path.name}: job {job} is in both {seen_jobs[job]} and {group.name}")
+                seen_jobs[job] = group.name
+            groups.append(group)
+    return sorted(groups, key=lambda group: group.name)
+
+
+def select_groups(
+    changed: Iterable[str],
+    groups: list[Group],
+    own_files: dict[str, set[str]],
+    importers_of: Callable[[str], set[str]],
+    labels: Iterable[str] = (),
+) -> dict[str, list[str]]:
+    """The groups that the changed files and labels run, each with its
+    reasons. `own_files` gives each group's own files with what they import.
+    This function reads nothing itself."""
+    chosen: dict[str, list[str]] = {}
+
+    def add(name: str, reason: str) -> None:
+        reasons = chosen.setdefault(name, [])
+        if reason not in reasons:
+            reasons.append(reason)
+
+    label_set = set(labels)
+    for group in groups:
+        for label in group.labels:
+            if label in label_set:
+                add(group.name, f"the pull request has the label {label}")
+    for path in sorted(set(changed)):
+        if starts_with(path, EVERYTHING):
+            for group in groups:
+                add(group.name, f"{path} changes how everything runs")
+            continue
+        base = posixpath.basename(path)
+        if starts_with(path, NOTHING) or base in ALWAYS_GUIDE_NAMES:
+            continue
+        importers: set[str] | None = None
+        for group in groups:
+            if path in own_files.get(group.name, ()) or starts_with(path, group.own):
+                add(group.name, f"its own file {path} changed")
+                continue
+            if base in GUIDE_NAMES:
+                continue
+            if starts_with(path, group.covers):
+                add(group.name, f"it covers {path}")
+                continue
+            if path.startswith("src/") and path.endswith(".zig") and group.covers:
+                if importers is None:
+                    importers = importers_of(path)
+                user = next((importer for importer in sorted(importers) if starts_with(importer, group.covers)), None)
+                if user is not None:
+                    add(group.name, f"it covers {user}, which uses {path}")
+    return chosen
+
+
+def group_own_files(root: pathlib.Path, groups: list[Group], tracked: list[str]) -> dict[str, set[str]]:
+    """Each group's own files: the files it lists, the tracked files under
+    the folders it lists, and every file those import, followed through the
+    imports."""
+    found = {}
+    for group in groups:
+        starts = {path for path in tracked if starts_with(path, group.own)}
+        found[group.name] = set().union(*own_files_of(root, {path: path for path in starts}).values()) if starts else set()
+    return found
+
+
 def git(*args: str) -> str:
     argv = git_command(REPO_ROOT, *args)
     result = child_process.run(argv, timeout_s=GIT_SECONDS, env=clean_git_environment())
@@ -184,6 +344,8 @@ def checks_in(root: pathlib.Path) -> dict[str, str]:
 
 def ts_imports(root: pathlib.Path, path: str) -> list[str]:
     """The repository files that the TypeScript or JavaScript file `path` imports by a relative path."""
+    if not path.endswith(TS_SOURCE_SUFFIXES):
+        return []
     try:
         text = (root / path).read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -236,8 +398,12 @@ def zig_importers(root: pathlib.Path) -> Callable[[str], set[str]]:
                     found.setdefault(named, set()).add(path)
         return found
 
+    cache: dict[str, set[str]] = {}
+
     def importers_of(path: str) -> set[str]:
         nonlocal reverse
+        if path in cache:
+            return cache[path]
         if reverse is None:
             reverse = load()
         seen: set[str] = set()
@@ -247,6 +413,7 @@ def zig_importers(root: pathlib.Path) -> Callable[[str], set[str]]:
                 if importer not in seen:
                     seen.add(importer)
                     todo.append(importer)
+        cache[path] = seen
         return seen
 
     return importers_of
@@ -303,23 +470,47 @@ def pack(units: list[tuple[str, int]], seconds: int, most: int = MAX_SHARDS) -> 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="select_checks", description="Choose a pull request's checks.")
-    parser.add_argument("base")
-    parser.add_argument("head")
+    parser.add_argument("base", nargs="?")
+    parser.add_argument("head", nargs="?")
     parser.add_argument("--map", type=pathlib.Path)
     parser.add_argument("--shard-seconds", type=int, default=SHARD_SECONDS)
+    parser.add_argument("--labels", default="")
+    parser.add_argument("--all", action="store_true", help="Choose every check and every group.")
+    parser.add_argument("--groups-dir", type=pathlib.Path, default=REPO_ROOT / GROUPS)
     options = parser.parse_args(argv[1:])
+    if not options.all and (options.base is None or options.head is None):
+        parser.error("base and head are required unless --all is given")
     try:
         checks = checks_in(REPO_ROOT)
-        selection = select(
-            changed_files(options.base, options.head),
-            own_files_of(REPO_ROOT, checks),
-            read_map(options.map, checks),
-            zig_importers(REPO_ROOT),
-        )
-        output = selection.as_json(checks)
+        groups = read_groups_dir(options.groups_dir)
+        if options.all:
+            selection = Selection(all=True)
+            output = selection.as_json(checks)
+            chosen_groups = {group.name: ["every group runs"] for group in groups}
+        else:
+            changed = changed_files(options.base, options.head)
+            importers_of = zig_importers(REPO_ROOT)
+            selection = select(changed, own_files_of(REPO_ROOT, checks), read_map(options.map, checks), importers_of)
+            output = selection.as_json(checks)
+            tracked = [line for line in git("ls-files", "-z").split("\0") if line]
+            chosen_groups = select_groups(
+                changed,
+                groups,
+                group_own_files(REPO_ROOT, groups, tracked),
+                importers_of,
+                [label for label in options.labels.split(",") if label],
+            )
         manifest = json.loads((REPO_ROOT / WEIGHTS).read_text(encoding="utf-8"))
         files = [checks[name].rsplit("/", 1)[1] for name in output["checks"]]
         output["shards"] = pack(units_of(manifest, files), options.shard_seconds)
+        if output["shards"]:
+            chosen_groups.setdefault(
+                E2E_GROUP,
+                ["every end-to-end file runs" if output["all"] else f"{len(output['checks'])} end-to-end files chosen"],
+            )
+        else:
+            chosen_groups.pop(E2E_GROUP, None)
+        output["groups"] = dict(sorted(chosen_groups.items()))
     except (SelectError, zig_facts.FactsError, OSError, ValueError, KeyError) as error:
         print(display(f"select_checks: {error}"), file=sys.stderr)
         return 1

@@ -161,5 +161,198 @@ class ImportTests(unittest.TestCase):
             select_checks.read_map(root / "map.json", [])
 
 
+class GroupTests(unittest.TestCase):
+    GROUPS = [
+        select_checks.Group(
+            name="tla-mcp",
+            covers=("src/mcp/", "src/core/mcp_host/"),
+            own=("tests/tla/mcp/", "tests/tla/drivers/mcp/driver.ts"),
+            labels=("ci:tla-mcp",),
+            jobs=("tla-mcp",),
+        ),
+        select_checks.Group(
+            name="sdk",
+            covers=("src/acp/",),
+            own=("sdk/",),
+            labels=("ci:sdk",),
+            jobs=("sdk-wasm", "sdk-napi"),
+        ),
+        select_checks.Group(
+            name="macos",
+            covers=("src/core/hosts/native_keychain.zig",),
+            own=(),
+            labels=("macos", "ci:macos"),
+            jobs=("macos",),
+        ),
+    ]
+    OWN_FILES = {
+        "tla-mcp": {
+            "tests/tla/mcp/Client.tla",
+            "tests/tla/drivers/mcp/driver.ts",
+            "tests/e2e/tmux-helpers.ts",
+            "tests/e2e/fx-spawn.ts",
+        },
+        "sdk": {"sdk/engine.js", "sdk/README.md"},
+        "macos": set(),
+    }
+    GROUP_IMPORTERS = {
+        "src/core/shared/net_connect.zig": {"src/mcp/transport.zig", "src/main.zig"},
+        "src/core/shared/unrelated.zig": {"src/ui/shell.zig"},
+    }
+
+    def importers(self, path: str) -> set[str]:
+        return self.GROUP_IMPORTERS.get(path, set())
+
+    def chosen(self, changed: list[str], labels: list[str] = []) -> dict[str, list[str]]:
+        return select_checks.select_groups(changed, self.GROUPS, self.OWN_FILES, self.importers, labels)
+
+    def tree(self, files: dict[str, str]) -> pathlib.Path:
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, text in files.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text, encoding="utf-8")
+        return root
+
+    def test_a_covered_folder_change_runs_the_group(self) -> None:
+        result = self.chosen(["src/mcp/client.zig"])
+        self.assertEqual(list(result), ["tla-mcp"])
+        self.assertEqual(result["tla-mcp"], ["it covers src/mcp/client.zig"])
+
+    def test_an_import_from_a_covered_folder_runs_the_group(self) -> None:
+        result = self.chosen(["src/core/shared/net_connect.zig"])
+        self.assertEqual(list(result), ["tla-mcp"])
+        self.assertEqual(result["tla-mcp"], ["it covers src/mcp/transport.zig, which uses src/core/shared/net_connect.zig"])
+
+    def test_an_unrelated_zig_file_runs_no_group(self) -> None:
+        self.assertEqual(self.chosen(["src/core/shared/unrelated.zig"]), {})
+
+    def test_an_own_file_change_runs_the_group(self) -> None:
+        result = self.chosen(["tests/tla/mcp/Client.tla"])
+        self.assertEqual(list(result), ["tla-mcp"])
+        self.assertEqual(result["tla-mcp"], ["its own file tests/tla/mcp/Client.tla changed"])
+
+    def test_a_ts_import_of_an_own_file_runs_the_group(self) -> None:
+        root = self.tree(
+            {
+                "tests/tla/drivers/mcp/driver.ts": 'import { start } from "../../../e2e/tmux-helpers";\n',
+                "tests/e2e/tmux-helpers.ts": 'import { spawn } from "./fx-spawn";\n',
+                "tests/e2e/fx-spawn.ts": "export const spawn = 1;\n",
+                "tests/tla/mcp/Client.tla": "---- MODULE Client ----\n",
+            }
+        )
+        tracked = [
+            "tests/tla/drivers/mcp/driver.ts",
+            "tests/e2e/tmux-helpers.ts",
+            "tests/e2e/fx-spawn.ts",
+            "tests/tla/mcp/Client.tla",
+        ]
+        own = select_checks.group_own_files(root, self.GROUPS, tracked)
+        self.assertIn("tests/e2e/fx-spawn.ts", own["tla-mcp"])
+        result = select_checks.select_groups(["tests/e2e/fx-spawn.ts"], self.GROUPS, own, self.importers)
+        self.assertEqual(list(result), ["tla-mcp"])
+        self.assertEqual(result["tla-mcp"], ["its own file tests/e2e/fx-spawn.ts changed"])
+
+    def test_a_label_runs_the_group(self) -> None:
+        result = self.chosen(["docs/reference.md"], labels=["macos"])
+        self.assertEqual(list(result), ["macos"])
+        self.assertEqual(result["macos"], ["the pull request has the label macos"])
+
+    def test_everything_runs_every_group(self) -> None:
+        for path in ("build.zig", ".github/workflows/pr.yml", "scripts/select_checks.py", "scripts/ci_gate.py", "scripts/ci_checks/tla.json"):
+            with self.subTest(path=path):
+                result = self.chosen([path])
+                self.assertEqual(sorted(result), ["macos", "sdk", "tla-mcp"])
+
+    def test_docs_and_guides_run_no_group(self) -> None:
+        self.assertEqual(
+            self.chosen(["docs/reference.md", "README.md", "RULES.md", "src/mcp/AGENTS.md", "src/mcp/LAWS.md", "src/mcp/README.md", "sdk/AGENTS.md"]),
+            {},
+        )
+
+    def test_sdk_readme_inside_own_folder_still_runs_sdk(self) -> None:
+        # sdk/tests/test-durable-core.mjs reads sdk/README.md directly.
+        self.assertEqual(list(self.chosen(["sdk/README.md"])), ["sdk"])
+
+    def test_read_groups_dir_reads_sorted_files_and_validates_uniqueness(self) -> None:
+        root = self.tree(
+            {
+                "ci_checks/b.json": '{"version": 1, "groups": {"sdk": {"own": ["sdk/"], "jobs": ["sdk-wasm"]}}}',
+                "ci_checks/a.json": '{"version": 1, "groups": {"e2e": {"jobs": ["e2e"]}, "mcp": {"covers": ["src/mcp/"], "jobs": ["tla-mcp"], "why": "MCP model"}}}',
+            }
+        )
+        groups = select_checks.read_groups_dir(root / "ci_checks")
+        self.assertEqual([group.name for group in groups], ["e2e", "mcp", "sdk"])
+        self.assertEqual(groups[1].jobs, ("tla-mcp",))
+
+    def test_duplicate_group_across_files_is_an_error(self) -> None:
+        root = self.tree(
+            {
+                "ci_checks/a.json": '{"version": 1, "groups": {"mcp": {"covers": ["src/mcp/"], "jobs": ["a"]}}}',
+                "ci_checks/b.json": '{"version": 1, "groups": {"mcp": {"covers": ["src/acp/"], "jobs": ["b"]}}}',
+            }
+        )
+        with self.assertRaisesRegex(select_checks.SelectError, "duplicate group mcp"):
+            select_checks.read_groups_dir(root / "ci_checks")
+
+    def test_duplicate_job_across_files_or_groups_is_an_error(self) -> None:
+        root = self.tree(
+            {
+                "ci_checks/a.json": '{"version": 1, "groups": {"g1": {"covers": ["src/mcp/"], "jobs": ["shared-job"]}}}',
+                "ci_checks/b.json": '{"version": 1, "groups": {"g2": {"covers": ["src/acp/"], "jobs": ["shared-job"]}}}',
+            }
+        )
+        with self.assertRaisesRegex(select_checks.SelectError, "job shared-job is in both g1 and g2"):
+            select_checks.read_groups_dir(root / "ci_checks")
+
+        with self.assertRaisesRegex(select_checks.SelectError, "lists job dup more than once"):
+            select_checks.read_groups({"version": 1, "groups": {"g1": {"covers": ["src/mcp/"], "jobs": ["dup", "dup"]}}})
+
+        with self.assertRaisesRegex(select_checks.SelectError, "job dup is in both g1 and g2"):
+            select_checks.read_groups(
+                {
+                    "version": 1,
+                    "groups": {
+                        "g1": {"covers": ["src/mcp/"], "jobs": ["dup"]},
+                        "g2": {"covers": ["src/acp/"], "jobs": ["dup"]},
+                    },
+                }
+            )
+
+    def test_invalid_group_entries_are_refused(self) -> None:
+        bad = [
+            {"version": 2, "groups": {}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "extra": []}}},
+            {"version": 1, "groups": {"g": {"jobs": ["j"]}}},
+            {"version": 1, "groups": {"g": {"covers": ["sdk/"]}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "jobs": "not-a-list"}}},
+        ]
+        for data in bad:
+            with self.subTest(data=data), self.assertRaises(select_checks.SelectError):
+                select_checks.read_groups(data)
+
+    def test_the_real_groups_folder_loads_with_e2e(self) -> None:
+        groups = select_checks.read_groups_dir(select_checks.REPO_ROOT / select_checks.GROUPS)
+        by_name = {group.name: group for group in groups}
+        self.assertIn("e2e", by_name)
+        self.assertEqual(by_name["e2e"].jobs, ("e2e",))
+
+
+class CliAllTests(unittest.TestCase):
+    def test_all_flag_chooses_every_check_and_every_group(self) -> None:
+        import io
+        import json
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = select_checks.main(["select_checks", "--all"])
+        self.assertEqual(code, 0)
+        plan = json.loads(buf.getvalue())
+        self.assertTrue(plan["all"])
+        self.assertGreater(len(plan["checks"]), 0)
+        self.assertGreater(len(plan["shards"]), 0)
+        self.assertIn("e2e", plan["groups"])
+
+
 if __name__ == "__main__":
     unittest.main()
