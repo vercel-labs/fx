@@ -4,6 +4,7 @@ const token_estimate = @import("../../shared/token_estimate.zig");
 const types = @import("../../shared/types.zig");
 const stream_provider = @import("../stream_provider.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const image_data = @import("../../images/image_data.zig");
 const json_decode = @import("../../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
@@ -91,32 +92,91 @@ const ImagePart = struct {
     image_url: ?ImageUrl = null,
 };
 
-const MessageContent = struct {
-    parts: []const ImagePart = &.{},
-
-    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !MessageContent {
-        if (try source.peekNextTokenType() == .array_begin) {
-            return .{ .parts = try json_decode.innerParse([]const ImagePart, alloc, source, options) };
-        }
-        try source.skipValue();
-        return .{};
-    }
+// Responses can replay provider-defined fields named source or content.
+// Only the messages envelope gives those fields the image block shape.
+const ImageSource = struct {
+    type: []const u8 = "",
+    media_type: []const u8 = "",
+    data: ?[]const u8 = null,
 };
+
+const ToolResultBlock = struct {
+    type: []const u8 = "",
+    source: ?ImageSource = null,
+};
+
+const MessageBlock = struct {
+    type: []const u8 = "",
+    image_url: ?ImageUrl = null,
+    mediaType: ?[]const u8 = null,
+    mime_type: ?[]const u8 = null,
+    detail: ?[]const u8 = null,
+    source: ?ImageSource = null,
+    content: Content(ToolResultBlock) = .{},
+};
+
+// Both message and tool result content can be plain text or an array of blocks.
+fn Content(comptime Part: type) type {
+    return struct {
+        parts: []const Part = &.{},
+
+        pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+            if (try source.peekNextTokenType() == .array_begin) {
+                return .{ .parts = try json_decode.innerParse([]const Part, alloc, source, options) };
+            }
+            try source.skipValue();
+            return .{};
+        }
+    };
+}
 
 const CostMessage = struct {
     role: []const u8 = "",
     type: []const u8 = "",
-    content: MessageContent = .{},
-    output: MessageContent = .{},
+    content: Content(ImagePart) = .{},
+    output: Content(ImagePart) = .{},
 };
 
 const CostRequest = struct {
     prompt: ?[]const CostMessage = null,
     input: ?[]const CostMessage = null,
-    messages: ?[]const CostMessage = null,
+    messages: ?[]const struct {
+        role: []const u8 = "",
+        content: Content(MessageBlock) = .{},
+    } = null,
 };
 
 const MeasurementError = error{ OutOfMemory, InvalidRequestMeasurement };
+
+const ImageMeasurement = struct {
+    body: []const u8,
+    estimator: token_estimate.StreamingEstimator = .{},
+    identity: std.crypto.hash.sha2.Sha256 = std.crypto.hash.sha2.Sha256.init(.{}),
+    cursor: usize = 0,
+    found_image: bool = false,
+
+    fn addAnthropicImage(self: *ImageMeasurement, maybe_source: ?ImageSource) MeasurementError!void {
+        const source = maybe_source orelse return error.InvalidRequestMeasurement;
+        if (!std.mem.eql(u8, source.type, "base64") or !image_data.supportedMediaType(source.media_type))
+            return error.InvalidRequestMeasurement;
+        try self.add("image", source.media_type, "", source.data orelse return error.InvalidRequestMeasurement);
+    }
+
+    fn add(self: *ImageMeasurement, kind: []const u8, media_type: []const u8, detail: []const u8, payload: []const u8) MeasurementError!void {
+        const body = self.body;
+        const address = @intFromPtr(payload.ptr);
+        if (address < @intFromPtr(body.ptr)) return error.InvalidRequestMeasurement;
+        const offset = address - @intFromPtr(body.ptr);
+        if (offset < self.cursor or offset > body.len or payload.len > body.len - offset) return error.InvalidRequestMeasurement;
+        self.estimator.consume(body[self.cursor..offset]);
+        self.cursor = offset + payload.len;
+        for ([_][]const u8{ kind, media_type, detail, payload }) |value| {
+            self.identity.update(std.mem.asBytes(&value.len));
+            self.identity.update(value);
+        }
+        self.found_image = true;
+    }
+};
 
 /// Borrows the prepared body and request; releases parsing scratch before returning.
 /// Image payloads are transport bytes, not text. Their initial token cost is unknown.
@@ -125,9 +185,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
         if (request.verified_images) |images| if (images.len != 0) break :image_input true;
         for (request.messages) |message| {
             if (message.images.len != 0) break :image_input true;
-            // Retained tool images serialize as follow-up user-message file
-            // parts, so they never appear in message.images. Count them as
-            // image input or their base64 payloads are priced as text.
+            // Retained tool images are separate from message.images on every protocol.
             if (message.tool_result_memory) |memory| if (memory.tool_images.len != 0) break :image_input true;
         }
         break :image_input false;
@@ -150,17 +208,23 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
         @intFromBool(parsed.value.input != null) +
         @intFromBool(parsed.value.messages != null);
     if (envelopes > 1) return error.InvalidRequestMeasurement;
-    const messages = parsed.value.prompt orelse parsed.value.input orelse parsed.value.messages orelse {
-        // Unrecognized envelope: degrade to the conservative text estimate
-        // rather than fail the request over a shape this measurer does not know.
-        const tokens = textTokens(body);
-        return .{ .serialized_bytes = body.len, .text_tokens = tokens, .estimated_input_tokens = tokens };
-    };
-    var estimator = token_estimate.StreamingEstimator{};
-    var identity = std.crypto.hash.sha2.Sha256.init(.{});
-    var cursor: usize = 0;
-    var found_image = false;
-    for (messages) |message| {
+    var measurement = ImageMeasurement{ .body = body };
+    for (parsed.value.messages orelse &.{}) |message| {
+        if (!std.mem.eql(u8, message.role, "user")) continue;
+        for (message.content.parts) |part| {
+            if (std.mem.eql(u8, part.type, "image_url")) {
+                const url = part.image_url orelse return error.InvalidRequestMeasurement;
+                try measurement.add(part.type, part.mediaType orelse part.mime_type orelse "", part.detail orelse "", url.url);
+            } else if (std.mem.eql(u8, part.type, "image")) {
+                try measurement.addAnthropicImage(part.source);
+            } else if (std.mem.eql(u8, part.type, "tool_result")) {
+                for (part.content.parts) |block| {
+                    if (std.mem.eql(u8, block.type, "image")) try measurement.addAnthropicImage(block.source);
+                }
+            }
+        }
+    }
+    for (parsed.value.prompt orelse parsed.value.input orelse &.{}) |message| {
         // Retained tool images never land in user-message content on
         // input-style bodies: the responses protocol writes them as
         // input_image parts inside function_call_output items, which carry no
@@ -181,34 +245,22 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
                 const data = part.data orelse return error.InvalidRequestMeasurement;
                 if (data != .bare) return error.InvalidRequestMeasurement;
                 break :payload data.bare;
-            } else if (parsed.value.messages != null and std.mem.eql(u8, part.type, "image_url"))
-                (part.image_url orelse return error.InvalidRequestMeasurement).url
-            else if (parsed.value.prompt != null and std.mem.eql(u8, part.type, "file") and
+            } else if (parsed.value.prompt != null and std.mem.eql(u8, part.type, "file") and
                 std.mem.startsWith(u8, part.mediaType orelse "", "image/"))
             payload: {
                 const data = part.data orelse return error.InvalidRequestMeasurement;
                 if (data != .wrapped or !std.mem.eql(u8, data.wrapped.type, "data")) return error.InvalidRequestMeasurement;
                 break :payload data.wrapped.data orelse return error.InvalidRequestMeasurement;
             } else continue;
-            const address = @intFromPtr(payload.ptr);
-            if (address < @intFromPtr(body.ptr)) return error.InvalidRequestMeasurement;
-            const offset = address - @intFromPtr(body.ptr);
-            if (offset < cursor or offset > body.len or payload.len > body.len - offset) return error.InvalidRequestMeasurement;
-            estimator.consume(body[cursor..offset]);
-            cursor = offset + payload.len;
-            for ([_][]const u8{ part.type, part.mediaType orelse part.mime_type orelse "", part.detail orelse "", payload }) |value| {
-                identity.update(std.mem.asBytes(&value.len));
-                identity.update(value);
-            }
-            found_image = true;
+            try measurement.add(part.type, part.mediaType orelse part.mime_type orelse "", part.detail orelse "", payload);
         }
     }
-    estimator.consume(body[cursor..]);
-    const tokens: usize = @intCast(@min(estimator.estimate(), std.math.maxInt(usize)));
+    measurement.estimator.consume(body[measurement.cursor..]);
+    const tokens: usize = @intCast(@min(measurement.estimator.estimate(), std.math.maxInt(usize)));
     return .{
         .serialized_bytes = body.len,
         .text_tokens = tokens,
-        .image_identity = if (found_image) identity.finalResult() else null,
+        .image_identity = if (measurement.found_image) measurement.identity.finalResult() else null,
         .estimated_input_tokens = tokens,
     };
 }
@@ -578,6 +630,56 @@ test "provider request measurement excludes chat-completions image payloads" {
     try std.testing.expectEqual(textTokens(without_image_payload), measured.text_tokens);
 }
 
+test "provider request leaves source fields in Responses reasoning replay as text" {
+    const replay =
+        \\{"input":[{"type":"reasoning","encrypted_content":"opaque","content":[{"type":"reasoning_text","source":"model","text":"earlier"}]},{"role":"user","content":[{"type":"input_image","image_url":"
+    ;
+    const end = "\"}]}]}";
+    const cost = try measureProviderRequest(std.testing.allocator, replay ++ "data:image/png;base64,AAAA" ++ end, measurement_test_request(true));
+    try std.testing.expectEqual(textTokens(replay ++ end), cost.text_tokens);
+}
+
+test "provider request measures Anthropic user and tool images in wire order" {
+    const alloc = std.testing.allocator;
+    const request = measurement_test_request(true);
+    const prefix =
+        \\{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"before AAAABBBB"},
+    ;
+    const middle =
+        \\]},{"type":"text","text":"between"},{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"AAAABBBB"}},
+    ;
+    const suffix =
+        \\,{"type":"text","text":"after CCCCDDDD"}]}]}
+    ;
+    const png =
+        \\{"type":"image","source":{"type":"base64","media_type":"image/png","data":"
+    ;
+    const jpeg =
+        \\{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"
+    ;
+    const end = "\"}}";
+    const tool = png ++ "AAAABBBB" ++ end;
+    const user = png ++ "CCCCDDDD" ++ end;
+    const body = prefix ++ tool ++ middle ++ user ++ suffix;
+    const cost = try measureProviderRequest(alloc, body, request);
+    try std.testing.expectEqual(body.len, cost.serialized_bytes);
+    try std.testing.expectEqual(textTokens(prefix ++ png ++ end ++ middle ++ png ++ end ++ suffix), cost.text_tokens);
+    try std.testing.expect(cost.image_identity != null);
+
+    const calibration = RequestTokenCalibration{ .request = cost, .exact_input_tokens = 1000 };
+    const extra = ",{\"type\":\"text\",\"text\":\"more text\"}";
+    const more_text = try measureProviderRequest(alloc, prefix ++ tool ++ middle ++ user ++ extra ++ suffix, request);
+    try std.testing.expectEqual(1000 + more_text.text_tokens - cost.text_tokens, calibrateProviderRequest(more_text, calibration).estimated_input_tokens);
+    for ([_][]const u8{
+        prefix ++ user ++ middle ++ tool ++ suffix,
+        prefix ++ tool ++ middle ++ tool ++ suffix,
+        prefix ++ user ++ middle ++ user ++ suffix,
+        prefix ++ jpeg ++ "AAAABBBB" ++ end ++ middle ++ user ++ suffix,
+    }) |changed| {
+        try std.testing.expect(!calibration.applies(try measureProviderRequest(alloc, changed, request)));
+    }
+}
+
 test "provider request measurement degrades to text estimate on unknown envelopes" {
     const body =
         \\{"model":"fixture/model","contents":[{"role":"user","parts":[{"inline_data":{"data":"AAAA"}}]}]}
@@ -702,6 +804,10 @@ test "provider request image accounting handles allocation and malformed input f
         "{\"prompt\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"url\",\"url\":\"https://x/y.png\"}}]}]}",
         "{\"prompt\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"data\"}}]}]}",
         "{\"prompt\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"escaped\\nimage\"}}]}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\"}}]}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}}]}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"text/plain\",\"data\":\"AAAA\"}}]}]}",
+        "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"escaped\\nimage\"}}]}]}]}",
         // Gemini Interactions image parts must carry the bare base64 string.
         "{\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"image\",\"mime_type\":\"image/png\"}]}]}",
         "{\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"image\",\"mime_type\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"AAAA\"}}]}]}",
