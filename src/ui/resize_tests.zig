@@ -19778,3 +19778,46 @@ test "cancel after late command output freezes partial live reply once and ignor
     try h.flush();
     try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "STALE_FAILED_ATTEMPT_TAIL"));
 }
+
+test "agents menu empty search renders cleanly in 5 to 11 row terminals and after resizing into them" {
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    try input.edit_state.input.appendSlice(alloc, "z");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    const ctx: render_input.RenderContext = .{
+        .stream = .{},
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+        .agents_menu = .{ .search = "z" },
+    };
+
+    // Start directly at short heights (5..12 rows) and widths down to 20 cols.
+    for ([_][2]u16{ .{ 60, 11 }, .{ 20, 5 }, .{ 40, 8 }, .{ 60, 12 } }) |size| {
+        var h = try Harness.init(alloc, size[0], size[1], 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+        h.frame_redraw = true;
+        try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
+        try h.flush();
+        try expectGridContains(&h, "Agents 0");
+    }
+
+    // Start roomy at 80x24 with the empty search open, then resize into 60x11 and 20x5.
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    h.frame_redraw = true;
+    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
+    try h.flush();
+    try expectGridContains(&h, "Agents 0");
+
+    try resizeLiveThenSettled(&h, &approval, ctx, 60, 11);
+    try expectGridContains(&h, "Agents 0");
+    try resizeLiveThenSettled(&h, &approval, ctx, 20, 5);
+    try expectGridContains(&h, "Agents 0");
+}
