@@ -21240,6 +21240,101 @@ test "app_input_runtime full transcript page wheel and alternate-scroll keys scr
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
 }
 
+/// Gives the routing app's full transcript a tail page of `entries` rows
+/// that measures `total_rows`, as its worker would.
+fn installRoutingFullTranscriptPage(app: *RoutingFakeApp, entries: usize, total_rows: u32) !void {
+    for (0..entries) |_| _ = try app.shell.appendRawTranscriptEntryClassified(app.alloc, "row\n", .unknown_raw);
+    const held = app.shell.notebook.entries.items;
+    app.shell.full_transcript_installed_page = .{
+        .source = .{
+            .request = .{
+                .content_revision = app.shell.notebook.full_transcript_content_revision,
+                .cols = app.shell.layout.cols,
+                .anchor = .tail,
+            },
+            .range = .{ .start = 0, .end = held.len },
+        },
+        .projection = .{ .styles = .{} },
+    };
+    const page = &app.shell.full_transcript_installed_page.?;
+    const rows_per_entry = total_rows / @as(u32, @intCast(held.len));
+    for (held, 0..) |entry, index| {
+        try page.projection.measured_item_rows.append(std.heap.c_allocator, .{
+            .entry_id = entry.id(),
+            .row = @as(u32, @intCast(index)) * rows_per_entry,
+        });
+    }
+    page.projection.measured_total_rows = total_rows;
+}
+
+test "app_input_runtime Home and End take the full transcript to its first and last rows, not the composer under it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-home-end.log", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+    // A short transcript, and one as tall as a 4 MiB line of tabs and
+    // zero-width spaces draws at 80 columns.
+    for ([_]u32{ 60, 15_052 }) |total_rows| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        try feedRoutingBytes(&app, "hi");
+        try feedRoutingBytes(&app, "\x1b[H");
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.cursor);
+
+        activateFullTranscriptForRoutingTest(&app);
+        try installRoutingFullTranscriptPage(&app, 3, total_rows);
+        const max_offset = total_rows - app.shell.fullTranscriptPageBottom();
+        app.shell.full_transcript.scroll_rows = max_offset;
+
+        // Each encoding of End and Home: CSI, SS3, and the rxvt and VT forms.
+        for ([_][2][]const u8{
+            .{ "\x1b[F", "\x1b[H" },
+            .{ "\x1bOF", "\x1bOH" },
+            .{ "\x1b[4~", "\x1b[1~" },
+            .{ "\x1b[8~", "\x1b[7~" },
+        }) |keys| {
+            try feedRoutingBytes(&app, "\x1b[5~");
+            try std.testing.expectEqual(max_offset - 22, app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(!app.shell.full_transcript.follow_tail);
+
+            app.shell.render_requests.clearReason(.modal);
+            try feedRoutingBytes(&app, keys[0]);
+            try std.testing.expect(app.shell.full_transcript.follow_tail);
+            try std.testing.expectEqual(max_offset, app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(app.shell.full_transcript_page_anchor == .tail);
+            try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+
+            try feedRoutingBytes(&app, keys[1]);
+            try std.testing.expectEqual(@as(u32, 0), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(!app.shell.full_transcript.follow_tail);
+            // The page on screen starts at the first entry, so it stays.
+            try std.testing.expect(app.shell.full_transcript_page_anchor == .tail);
+            const selected = app.shell.full_transcript.select_visual_offset(
+                total_rows,
+                app.shell.fullTranscriptPageBottom(),
+                app.shell.full_transcript_installed_page.?.projection.measured_item_rows.items,
+            );
+            try std.testing.expectEqual(@as(u32, 0), selected.offset);
+
+            try feedRoutingBytes(&app, keys[0]);
+            try std.testing.expectEqual(max_offset, app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(app.shell.full_transcript.follow_tail);
+        }
+
+        // The composer under the full transcript never saw the keys.
+        try std.testing.expectEqualStrings("hi", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.cursor);
+
+        // Closed, End moves the composer's cursor again.
+        try Runtime(RoutingFakeApp).handleByte(&app, 15, RoutingFakeApp.input_byte_limit, 100);
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try feedRoutingBytes(&app, "\x1b[F");
+        try std.testing.expectEqual(@as(usize, 2), app.input_runtime.edit_state.cursor);
+    }
+}
+
 test "app_input_runtime ctrl-o opens full detail and closes it from each encoding" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

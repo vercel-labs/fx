@@ -159,6 +159,16 @@ pub const State = struct {
         return next;
     }
 
+    /// End: the view goes back to the last row and follows the tail, even
+    /// over a reading position a resize or a page move left to restore.
+    pub fn select_tail(self: State) State {
+        var next = self;
+        next.follow_tail = true;
+        next.anchor_pending = false;
+        next.bookmark_pending = false;
+        return next;
+    }
+
     pub fn scroll(self: State, direction: ScrollDirection, rows: u32) State {
         var next = self;
         next.follow_tail = false;
@@ -453,6 +463,23 @@ test "transcript presentation scroll saturates and leaves follow tail" {
     const near_end = State{ .scroll_rows = std.math.maxInt(u32) - 1 };
     const at_end = near_end.scroll(.down, 3);
     try std.testing.expectEqual(std.math.maxInt(u32), at_end.scroll_rows);
+}
+
+test "transcript presentation select_tail goes to the last row over a pending bookmark or anchor" {
+    const item_rows = [_]ItemRow{
+        .{ .entry_id = 10, .row = 0 },
+        .{ .entry_id = 30, .row = 8 },
+    };
+    const pending = [_]State{
+        .{ .scroll_rows = 3, .follow_tail = false, .bookmark_entry_id = 10, .bookmark_pending = true },
+        .{ .scroll_rows = 3, .follow_tail = false, .anchor_entry_id = 10, .anchor_pending = true },
+        .{ .scroll_rows = 3, .follow_tail = false },
+    };
+    for (pending) |state| {
+        const selected = state.select_tail().select_visual_offset(40, 10, &item_rows);
+        try std.testing.expectEqual(@as(u32, 30), selected.offset);
+        try std.testing.expect(selected.state.follow_tail);
+    }
 }
 
 test "transcript presentation deferred full open retains its exact offset" {

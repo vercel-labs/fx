@@ -2297,6 +2297,92 @@ test "full transcript page boundaries preserve monotonic navigation" {
     try std.testing.expect(after_page_down > before_page_down);
 }
 
+test "full transcript End goes back to the tail page and Home to the first page from a page above" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        },
+        .owned_top_row = 1,
+        .full_transcript = .{ .depth = .full },
+    };
+    defer runtime.deinit(alloc);
+    for (0..1_000) |_| _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row\n", .unknown_raw);
+    const entries = runtime.notebook.entries.items;
+
+    // Builds the page the anchor asks for, one row per entry, as the worker
+    // would, and selects the offset the next frame shows.
+    const Frame = struct {
+        fn show(current: *TranscriptRuntime) !struct { range: full_transcript_page.SourceRange, offset: u32 } {
+            const request = current.desiredFullTranscriptPageRequest();
+            const range = full_transcript_page.sourceRange(request, current.notebook.entries.items.len);
+            if (current.full_transcript_installed_page == null) {
+                current.full_transcript_installed_page = .{
+                    .source = .{ .request = request, .range = range },
+                    .projection = .{ .styles = .{} },
+                };
+            }
+            const page = &current.full_transcript_installed_page.?;
+            page.source.request = request;
+            page.source.range = range;
+            page.projection.measured_item_rows.clearRetainingCapacity();
+            for (range.start..range.end) |entry_index| {
+                try page.projection.measured_item_rows.append(std.heap.c_allocator, .{
+                    .entry_id = current.notebook.entries.items[entry_index].id(),
+                    .row = @intCast(entry_index - range.start),
+                });
+            }
+            page.projection.measured_total_rows = @intCast(range.len());
+            const selected = current.full_transcript.select_visual_offset(
+                page.projection.measured_total_rows,
+                current.fullTranscriptPageBottom(),
+                page.projection.measured_item_rows.items,
+            );
+            current.full_transcript = selected.state;
+            return .{ .range = range, .offset = selected.offset };
+        }
+    };
+
+    const tail = try Frame.show(&runtime);
+    try std.testing.expectEqual(entries.len, tail.range.end);
+    const tail_last_offset = tail.offset;
+
+    // PgUp from the top of the tail page goes to the page above it.
+    runtime.full_transcript.scroll_rows = 0;
+    runtime.full_transcript.follow_tail = false;
+    runtime.scrollFullTranscript(.up, .page);
+    try std.testing.expect(runtime.full_transcript_page_anchor == .entry_index);
+    const above = try Frame.show(&runtime);
+    try std.testing.expect(above.range.end < entries.len);
+
+    runtime.scrollFullTranscript(.down, .whole);
+    try std.testing.expect(runtime.full_transcript_page_anchor == .tail);
+    const ended = try Frame.show(&runtime);
+    try std.testing.expectEqual(entries.len, ended.range.end);
+    try std.testing.expectEqual(tail_last_offset, ended.offset);
+    try std.testing.expect(runtime.full_transcript.follow_tail);
+
+    runtime.scrollFullTranscript(.up, .whole);
+    try std.testing.expectEqual(@as(usize, 0), runtime.full_transcript_page_anchor.entry_index);
+    const top = try Frame.show(&runtime);
+    try std.testing.expectEqual(@as(usize, 0), top.range.start);
+    try std.testing.expectEqual(@as(u32, 0), top.offset);
+    try std.testing.expectEqual(@as(?u32, entries[0].id()), runtime.full_transcript.bookmark_entry_id);
+
+    // A wheel step down from the top, then End again.
+    runtime.scrollFullTranscript(.down, .wheel);
+    runtime.scrollFullTranscript(.down, .whole);
+    const back_at_tail = try Frame.show(&runtime);
+    try std.testing.expectEqual(entries.len, back_at_tail.range.end);
+    try std.testing.expectEqual(tail_last_offset, back_at_tail.offset);
+}
+
 test "page down on tail full transcript keeps following tail when entries grow before rebuild" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
@@ -6363,6 +6449,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "transcript_archive_unread_back",
     "transcript_archive_boundary",
     "transcript_archive_land_index",
+    "full_transcript_seeking_top",
     "collapse_tool_calls",
     "file_link_root",
     "saved_calls_root",
@@ -6630,6 +6717,9 @@ pub const TranscriptRuntime = struct {
     /// The page store index Ctrl+O lands on once the whole cycle loads, for
     /// a move into the part a trimmed cycle let go.
     transcript_archive_land_index: ?usize = null,
+    /// Home walks Ctrl+O back to its oldest cycle, which loads one cycle at
+    /// a time (`seekFullTranscriptTop`).
+    full_transcript_seeking_top: bool = false,
     full_transcript_installed_page: ?InstalledFullTranscriptPage = null,
     full_transcript_installed_page_retired: bool = false,
     full_transcript_failed_request: ?full_transcript_page.Request = null,
@@ -10681,6 +10771,14 @@ pub const TranscriptRuntime = struct {
             self.keepTranscriptArchiveForNewestPage();
             return;
         }
+        self.landOnInstalledArchive(back);
+        // Home goes on to the next older cycle, or lands on the oldest.
+        if (self.full_transcript_seeking_top) self.seekFullTranscriptTop();
+    }
+
+    /// Lands Ctrl+O on the cycle `back` just installed, when a page move
+    /// waited for it.
+    fn landOnInstalledArchive(self: *TranscriptRuntime, back: u32) void {
         if (self.transcript_archive_land_index) |land_index| {
             const land = self.transcript_archive_boundary orelse .first;
             self.transcript_archive_land_index = null;
@@ -10756,6 +10854,7 @@ pub const TranscriptRuntime = struct {
     }
 
     fn endTranscriptArchiveRequest(self: *TranscriptRuntime) void {
+        self.full_transcript_seeking_top = false;
         self.transcript_archive_request = null;
         self.transcript_archive_boundary = null;
         self.transcript_archive_land_index = null;
@@ -10851,6 +10950,7 @@ pub const TranscriptRuntime = struct {
 
     fn resetFullTranscriptPageNavigation(self: *TranscriptRuntime) void {
         self.full_transcript_page_anchor = .tail;
+        self.full_transcript_seeking_top = false;
         self.keepTranscriptArchiveForNewestPage();
         self.transcript_archive_request = null;
         self.transcript_archive_boundary = null;
@@ -10896,21 +10996,35 @@ pub const TranscriptRuntime = struct {
             );
             return;
         }
+        // Any scroll key ends the walk to the oldest cycle that Home began.
+        self.full_transcript_seeking_top = false;
         const rows = switch (unit) {
             .wheel => full_transcript_wheel_rows,
             .page => self.fullTranscriptPageRows(),
+            .whole => {
+                switch (direction) {
+                    .up => self.seekFullTranscriptTop(),
+                    .down => self.followFullTranscriptTail(),
+                }
+                debug_trace.logf(
+                    "full_transcript_cache",
+                    "scroll depth={s} direction={s} unit=whole anchor={s} after={d}",
+                    .{
+                        @tagName(self.full_transcript.depth),
+                        @tagName(direction),
+                        @tagName(self.full_transcript_page_anchor),
+                        self.full_transcript.scroll_rows,
+                    },
+                );
+                return;
+            },
         };
         const before = self.full_transcript.scroll_rows;
         self.full_transcript = self.full_transcript.scroll(switch (direction) {
             .up => .up,
             .down => .down,
         }, rows);
-        const local_visible_rows = @max(@as(u32, 1), self.fullTranscriptPageBottom());
-        const local_total_rows = if (self.full_transcript_installed_page) |*page|
-            self.installedPageMeasurement(page).total_rows
-        else
-            0;
-        const local_max_offset = local_total_rows -| local_visible_rows;
+        const local_max_offset = self.installedPageMaxOffset();
         const adjacent_anchor: ?full_transcript_page.Anchor = switch (direction) {
             .up => if (before == 0 and self.full_transcript.scroll_rows == 0)
                 if (self.full_transcript_installed_page) |*page|
@@ -10954,7 +11068,73 @@ pub const TranscriptRuntime = struct {
     pub const FullTranscriptScrollUnit = enum {
         wheel,
         page,
+        /// Home and End: to the first or last row of the whole transcript.
+        whole,
     };
+
+    /// The last scroll offset of the page on screen, or 0 with none.
+    fn installedPageMaxOffset(self: *const TranscriptRuntime) u32 {
+        const page = if (self.full_transcript_installed_page) |*value| value else return 0;
+        const visible_rows = @max(@as(u32, 1), self.fullTranscriptPageBottom());
+        return self.installedPageMeasurement(page).total_rows -| visible_rows;
+    }
+
+    /// End: Ctrl+O goes to its last row, on the newest page, and follows
+    /// the tail again. A cycle that an earlier page move asked for lands
+    /// without moving the view.
+    fn followFullTranscriptTail(self: *TranscriptRuntime) void {
+        self.full_transcript_page_anchor = .tail;
+        self.transcript_archive_boundary = null;
+        self.transcript_archive_land_index = null;
+        self.full_transcript = self.full_transcript.select_tail();
+        // A key read before the next frame scrolls from the last row.
+        if (self.full_transcript_installed_page) |*page| {
+            if (page.source.request.anchor == .tail) {
+                self.full_transcript.scroll_rows = self.installedPageMaxOffset();
+            }
+        }
+    }
+
+    /// Home: Ctrl+O goes to its first row, the top of its oldest page. An
+    /// older cycle that is only in the session log loads first, one cycle
+    /// at a time as PgUp loads them, and `installTranscriptArchive` goes on
+    /// with the walk until the oldest cycle is in.
+    fn seekFullTranscriptTop(self: *TranscriptRuntime) void {
+        self.full_transcript_seeking_top = true;
+        while (true) {
+            const first = pageAnchorInStore(self.full_transcript_page_anchor, 0);
+            if (self.pageStoreLen(first) == null) {
+                self.moveToFullTranscriptPage(first, .first);
+                return;
+            }
+            self.full_transcript_page_anchor = self.olderPageAnchor(first, .{ .start = 0, .end = 0 }) orelse break;
+        }
+        self.full_transcript_seeking_top = false;
+        const first = pageAnchorInStore(self.full_transcript_page_anchor, 0);
+        if (self.installedPageStartingAt(first)) |page_anchor| {
+            if (self.pageStoreEntryId(first, 0)) |entry_id| {
+                // The page on screen starts at that entry: no other page loads.
+                self.full_transcript_page_anchor = page_anchor;
+                self.full_transcript = self.full_transcript.select_page_boundary(entry_id);
+                return;
+            }
+        }
+        self.moveToFullTranscriptPage(first, .first);
+    }
+
+    /// The anchor of the page on screen when it starts at `first`, the first
+    /// entry of a page store, or null.
+    fn installedPageStartingAt(self: *const TranscriptRuntime, first: full_transcript_page.Anchor) ?full_transcript_page.Anchor {
+        if (self.full_transcript_installed_page_retired) return null;
+        const page = if (self.full_transcript_installed_page) |*value| value else return null;
+        if (page.source.range.start != 0) return null;
+        const anchor = page.source.request.anchor;
+        const same_store = switch (anchor) {
+            .tail, .entry_index => first != .archive,
+            .archive => |archive| first == .archive and first.archive.back == archive.back,
+        };
+        return if (same_store) anchor else null;
+    }
 
     const full_transcript_wheel_rows: u32 = 3;
 
