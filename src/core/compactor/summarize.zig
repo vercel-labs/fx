@@ -426,7 +426,7 @@ fn keptTexts(alloc: Allocator, kept: []const Turn) Allocator.Error![]const []con
 /// and the labels between messages. A folded compaction adds its text, its
 /// label and the request for its summary. A test checks both cover the
 /// longest request.
-const request_overhead_tokens = 596;
+const request_overhead_tokens = 646;
 const fold_overhead_tokens = 120;
 const item_label_tokens = 8;
 

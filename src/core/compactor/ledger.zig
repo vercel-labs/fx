@@ -98,7 +98,7 @@ pub fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Al
     });
     try text.appendSlice(alloc, "Facts:\nF1, F2, ...: facts the work depends on, from these turns: names, paths, values, results, causes.\n\n" ++
         "Decisions:\nD1, D2, ...: each decision and why. When it changes an earlier entry, end with \"replaces\" and that entry's ID.\n\n" ++
-        "Status:\nS1, S2, ...: where each part of the work stands now. When it updates an earlier entry, or answers or finishes an earlier open entry, end with \"replaces\" and that entry's ID.\n\n" ++
+        "Status:\nS1, S2, ...: where each part of the work stands as of the last tool call listed above, as its results show. A call whose results the assistant has not acted on yet is not done: say what it returned, and put what is left under Open. When it updates an earlier entry, or answers or finishes an earlier open entry, end with \"replaces\" and that entry's ID.\n\n" ++
         "Open:\nO1, O2, ...: questions waiting on the user, and next steps the user asked for.\n\n");
     if (asked.fold > 0) try writeEarlierSection(alloc, text, asked.fold, asked.after_conversation);
     try text.appendSlice(alloc, "Never repeat or rewrite an entry that already exists; add a new one that replaces it. Write \"none\" under a section with nothing new.");
@@ -1199,6 +1199,22 @@ test "the request asks only for the new turns and numbers entries after the high
     try testing.expect(std.mem.find(u8, text.items, "will not be available later") != null);
     try testing.expect(std.mem.find(u8, text.items, "in progress") == null);
     try testing.expect(std.mem.find(u8, text.items, "Under each heading") == null);
+}
+
+test "the request asks for status as of the last tool call listed, and a call not acted on yet is not done" {
+    // A summary that wrote a read file as processed made the model skip it:
+    // the assistant had not yet acted on the read when the turn was compacted.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    const turns = [_]Heading{.{ .number = 1, .first_tool = 1, .last_tool = 2 }};
+    for ([_]bool{ true, false }) |after_conversation| {
+        text.clearRetainingCapacity();
+        try writeRequest(testing.allocator, &text, .{ .turns = &turns, .open = .{ .number = 0, .first_tool = 3, .last_tool = 4 }, .saved = true, .after_conversation = after_conversation });
+        try testing.expect(std.mem.find(u8, text.items, "\nStatus:\nS1, S2, ...: where each part of the work stands as of the last tool call listed above, as its results show. A call whose results the assistant has not acted on yet is not done: say what it returned, and put what is left under Open.") != null);
+        try testing.expect(std.mem.find(u8, text.items, "stands now") == null);
+        // An update still closes the entry it replaces.
+        try testing.expect(std.mem.find(u8, text.items, "or answers or finishes an earlier open entry, end with \"replaces\" and that entry's ID.") != null);
+    }
 }
 
 test "a heading counts with its tool calls or a title after it, but not inside a sentence" {
