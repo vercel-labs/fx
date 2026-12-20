@@ -2562,15 +2562,16 @@ pub fn turnPreferencesForDurable(
         .provider = preferences.provider,
         .model = preferences.model,
         .effort = preferences.effort,
+        .fast_mode = preferences.fast_mode,
         .ultrafast_mode = preferences.ultrafast_mode,
     };
 }
 
-test "resumed child turn preferences preserve explicit ultrafast disable" {
+test "resumed child turn preferences preserve explicit fast and ultrafast disable" {
     const enabled = turnPreferencesForDurable(.{
         .model = @constCast("child"),
         .effort = .auto,
-        .fast_mode = false,
+        .fast_mode = true,
         .ultrafast_mode = true,
     });
     const disabled = turnPreferencesForDurable(.{
@@ -2579,7 +2580,9 @@ test "resumed child turn preferences preserve explicit ultrafast disable" {
         .fast_mode = false,
         .ultrafast_mode = false,
     });
+    try std.testing.expect(enabled.fast_mode);
     try std.testing.expect(enabled.ultrafast_mode);
+    try std.testing.expect(!disabled.fast_mode);
     try std.testing.expect(!disabled.ultrafast_mode);
 }
 
