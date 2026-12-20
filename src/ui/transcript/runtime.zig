@@ -7147,26 +7147,14 @@ pub const TranscriptRuntime = struct {
         return switch (paused_kind) {
             .assistant_table => switch (current[paused_index]) {
                 .assistant_table => |cur| switch (candidate[paused_index]) {
-                    .table => |cand| blk: {
-                        if (cur.table.column_count != cand.column_count) break :blk false;
-                        if (cur.table.rows.len == 0 or cand.rows.len < cur.table.rows.len) break :blk false;
-                        const cur_hdr = cur.table.rows[0].cells;
-                        const cand_hdr = cand.rows[0].cells;
-                        if (cur_hdr.len != cand_hdr.len) break :blk false;
-                        for (cur_hdr, cand_hdr) |a, b| {
-                            if (!std.mem.eql(u8, a, b)) break :blk false;
-                        }
-                        break :blk true;
-                    },
+                    .table => |cand| render_engine.transcript_blocks.TailBlockPreviewState.isTableContinuation(cur.table, cand),
                     else => false,
                 },
                 else => false,
             },
             .assistant_code_block => switch (current[paused_index]) {
                 .assistant_code_block => |cur| switch (candidate[paused_index]) {
-                    .code_block => |cand| std.mem.eql(u8, cur.block.language, cand.language) and
-                        cand.code.len >= cur.block.code.len and
-                        std.mem.startsWith(u8, cand.code, cur.block.code),
+                    .code_block => |cand| render_engine.transcript_blocks.TailBlockPreviewState.isCodeBlockContinuation(cur.block, cand),
                     else => false,
                 },
                 else => false,
@@ -12386,9 +12374,10 @@ pub const TranscriptRuntime = struct {
             !anchor.normal_buffer_recovery_pending and
             self.render_requests.input_awaits_frame;
         const tail_commit_replay = anchor.sealed_header_id != null or anchorHasProvisionalBlockTail(anchor);
+        const empty_view_replay = self.anchorHasEmptyView(anchor);
         const owed_slice_end: u32 = if (fill_paused_for_open or fill_yields_to_input)
             anchor.history_visual_offset
-        else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay)
+        else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay or empty_view_replay)
             anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes orelse history_bytes_per_frame)
         else
             std.math.maxInt(u32);
@@ -12433,7 +12422,13 @@ pub const TranscriptRuntime = struct {
                 replay_end,
             ) != null;
         const geometry_history_rows: u32 = if (geometry_rebase and
-            ((source_compatible and source_visual_growth) or
+            ((source_compatible and source_visual_growth and
+                (!empty_view_replay or self.compatibleCommittedHistoryReplayRange(
+                    prepared,
+                    anchor,
+                    prepared.bytes,
+                    geometry_history_end,
+                ) != null)) or
                 displaced_history_replay != null))
             geometry_history_end -| anchor.history_visual_offset
         else if (geometry_catchup_replay)
@@ -12466,13 +12461,26 @@ pub const TranscriptRuntime = struct {
                     replay_advance
                 else
                     0
+            else if (empty_view_replay)
+                // Plain append cannot resume from an empty screen view with
+                // prior flow already in scrollback (`resolveTransitionAppendBase`),
+                // so new rows leaving the top must materialize via history replay.
+                if (self.compatibleCommittedHistoryReplayRange(
+                    prepared,
+                    anchor,
+                    prepared.bytes,
+                    replay_end,
+                ) != null)
+                    replay_advance
+                else
+                    0
             else
                 // Rows leaving the screen top are [visual..visual+scroll);
                 // the floor clamps that range, so the budget is measured
                 // from the committed viewport, not from history.
                 releasable_offset -| anchor.visual_offset
         else if (((!history_behind_viewport and !history_beyond_screen) or
-            stableHistoryReplayWanted(anchor, false, releasable_offset)) and
+            self.stableHistoryReplayWanted(anchor, false, releasable_offset)) and
             self.compatibleCommittedHistoryReplayRange(
                 prepared,
                 anchor,
@@ -12487,7 +12495,7 @@ pub const TranscriptRuntime = struct {
         // that had permission to release but no ability to materialize;
         // geometry-driven recovery (resize, reflow) owns its own debt.
         const finality_hold = releasable_offset < target_offset or
-            (recovery_rebase and
+            ((recovery_rebase or empty_view_replay) and
                 width_stable and
                 self.committed_frame_layout.terminal_rows == self.layout.rows and
                 self.resize_history_row_delta == null and
@@ -12526,7 +12534,14 @@ pub const TranscriptRuntime = struct {
             !geometry_rebase and
             resize_reflow_rows == 0 and
             semantic_rows > 0;
-        const writes_behind_live_view = replay_behind_live_view or geometry_replay_behind_live_view or tail_replay_behind_live_view;
+        const empty_view_replay_behind_live_view = empty_view_replay and
+            !geometry_rebase and
+            resize_reflow_rows == 0 and
+            semantic_rows > 0;
+        const writes_behind_live_view = replay_behind_live_view or
+            geometry_replay_behind_live_view or
+            tail_replay_behind_live_view or
+            empty_view_replay_behind_live_view;
         // Owed rows written behind the live view leave the view where it is,
         // so they count as written rows only, never as rows the view moved;
         // a frame the terminal took part of then cannot move the view past
@@ -13555,11 +13570,30 @@ pub const TranscriptRuntime = struct {
         return false;
     }
 
+    /// Whether a stable anchor has non-empty flow already in scrollback and
+    /// zero visible rows on screen (e.g. when a provisional block preview was
+    /// omitted or dropped on shrink). Plain append cannot resume from the
+    /// screen cursor in that state (`resolveTransitionAppendBase`), so new
+    /// rows leaving the top must materialize via history replay.
+    fn anchorHasEmptyView(
+        self: *const TranscriptRuntime,
+        anchor: CommittedTranscriptAnchor,
+    ) bool {
+        return anchor.flow.len > 0 and
+            !self.committed_frame_layout.transcript_area.isEmpty() and
+            projectionVisualRowsInArea(
+                anchor.total_visual_rows,
+                committedProjectionVisualOffset(anchor),
+                self.committed_frame_layout.transcript_area,
+            ) == 0;
+    }
+
     /// Whether a stable frame replays history to reach `target_history_visual_offset`.
     /// The plan grants rows past the viewport only when this holds, and the
     /// append base replays them under the same rule, so no frame scrolls rows
     /// that nothing writes.
     fn stableHistoryReplayWanted(
+        self: *const TranscriptRuntime,
         anchor: CommittedTranscriptAnchor,
         geometry_rebase: bool,
         target_history_visual_offset: u32,
@@ -13569,7 +13603,8 @@ pub const TranscriptRuntime = struct {
                 anchor.normal_buffer_recovery_pending or
                 anchor.history_catchup_pending or
                 anchor.sealed_header_id != null or
-                anchorHasProvisionalBlockTail(anchor));
+                anchorHasProvisionalBlockTail(anchor) or
+                self.anchorHasEmptyView(anchor));
     }
 
     /// Whether the shadow shows no character from row `top` to `bottom`.
@@ -14120,7 +14155,7 @@ pub const TranscriptRuntime = struct {
         if (self.terminal_reset_pending) return null;
         switch (self.transcript_commit_state) {
             .stable => |anchor| {
-                const replay_from_history = stableHistoryReplayWanted(
+                const replay_from_history = self.stableHistoryReplayWanted(
                     anchor,
                     scroll_facts.geometry_rebase,
                     target_history_visual_offset,

@@ -4107,6 +4107,246 @@ test "cancelling a paused table with committed rows in scrollback does not hit I
     _ = try findRowContaining(&h, "Cancelled");
 }
 
+test "held 60-line code block streamed in 8-byte chunks at 80x24 keeps preview and commits all 60 lines once in order" {
+    const alloc = std.testing.allocator;
+    inline for (.{ true, false }) |close_fence| {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+        var probe = try PhysicalHistoryProbe.init(h.vt.cols, h.vt.rows);
+        defer probe.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval: approval_prompt.ApprovalPrompt = .{};
+        defer approval.deinit(alloc);
+
+        const renderFrame = struct {
+            fn call(
+                harness: *Harness,
+                p: *PhysicalHistoryProbe,
+                inp: *const InputRuntime,
+                app: *const approval_prompt.ApprovalPrompt,
+                generating: bool,
+            ) !void {
+                var ctx = defaultFooterContext(inp);
+                ctx.transcript_depth = harness.shell.transcriptPresentationDepth();
+                ctx.stream.active = generating;
+                if (generating) ctx.activity = .{ .turn_thinking = .{ .label = "Generating" } };
+                harness.frame_redraw = true;
+                try renderTestFooterWithContext(harness, app, &harness.frame_redraw, ctx);
+                try capturePhysicalFrame(harness, p);
+            }
+        }.call;
+
+        _ = try h.shell.appendRawTranscriptEntry(alloc, "banner\n\n");
+        _ = try h.shell.appendRawTranscriptEntry(alloc, "┃ first turn please\n\n");
+        try renderFrame(&h, &probe, &input, &approval, true);
+
+        var payload: std.ArrayList(u8) = .empty;
+        defer payload.deinit(alloc);
+        try payload.appendSlice(alloc, "Intro text BEFORE-BLOCK.\n\n```python\n");
+        for (1..61) |i| {
+            var line_buf: [32]u8 = undefined;
+            try payload.appendSlice(alloc, try std.mem.print(&line_buf, "CLN{d:0>2} code line\n", .{i}));
+        }
+        if (close_fence) {
+            try payload.appendSlice(alloc, "```\n\nAfter block prose AFTER-BLOCK.\n");
+        }
+
+        var stream = DocumentStream{ .h = &h };
+        defer stream.deinit();
+        var table_cb = assistant_presentation.TableCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverTable };
+        var code_cb = assistant_presentation.CodeBlockCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverCode };
+        const completions = assistant_presentation.MarkdownCompletions{ .table = &table_cb, .code = &code_cb };
+
+        var saw_pause = false;
+        var pos: usize = 0;
+        while (pos < payload.items.len) {
+            const end = @min(pos + 8, payload.items.len);
+            try stream.processor.pushWithCompletions(alloc, payload.items[pos..end], &stream.formatted, completions);
+            try stream.commitText(&stream.formatted);
+            try applyProvisionalTail(&h, &stream.processor);
+            try renderFrame(&h, &probe, &input, &approval, true);
+            if (h.shell.tail_block_previews.pausedBlock()) |paused| {
+                saw_pause = true;
+                const slot = h.shell.tail_block_previews.slotAt(paused.index) orelse return error.TestUnexpectedResult;
+                // A paused block that had a fitting preview must not reset and drop its preview mid-line.
+                try std.testing.expect(slot.preview_entry != null);
+                _ = try findRowContaining(&h, "CLN01");
+            }
+            pos = end;
+        }
+        try std.testing.expect(saw_pause);
+
+        try stream.processor.flushWithCompletions(alloc, &stream.formatted, completions);
+        try stream.commitText(&stream.formatted);
+        try applyProvisionalTail(&h, &stream.processor);
+        try renderFrame(&h, &probe, &input, &approval, false);
+        for (0..8) |_| {
+            if (!h.shell.render_requests.hasPending()) break;
+            try renderFrame(&h, &probe, &input, &approval, false);
+        }
+
+        try expectMarkersOnceInOrder(alloc, &h, &probe, "CLN", 60);
+        if (close_fence) _ = try findRowContaining(&h, "AFTER-BLOCK");
+    }
+}
+
+test "dropped stream during held table at 40x12 with wrapped retry banner commits received rows without blank scrollback" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var probe = try PhysicalHistoryProbe.init(h.vt.cols, h.vt.rows);
+    defer probe.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(alloc);
+
+    const renderFrame = struct {
+        fn call(
+            harness: *Harness,
+            p: *PhysicalHistoryProbe,
+            inp: *const InputRuntime,
+            app: *const approval_prompt.ApprovalPrompt,
+            generating: bool,
+            label: ?[]const u8,
+            tone: activity_runtime.ActivityProjection.Tone,
+        ) !void {
+            var ctx = defaultFooterContext(inp);
+            ctx.transcript_depth = harness.shell.transcriptPresentationDepth();
+            ctx.stream.active = generating;
+            if (label) |text| ctx.activity = .{ .turn_thinking = .{ .label = text, .tone = tone } };
+            harness.frame_redraw = true;
+            try renderTestFooterWithContext(harness, app, &harness.frame_redraw, ctx);
+            try capturePhysicalFrame(harness, p);
+        }
+    }.call;
+
+    _ = try h.shell.appendRawTranscriptEntry(alloc, "banner\n\n");
+    _ = try h.shell.appendRawTranscriptEntry(alloc, "┃ first turn please\n\n");
+    try renderFrame(&h, &probe, &input, &approval, true, "Generating", .thinking);
+
+    var stream = DocumentStream{ .h = &h };
+    defer stream.deinit();
+    var table_cb = assistant_presentation.TableCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverTable };
+    var code_cb = assistant_presentation.CodeBlockCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverCode };
+    const completions = assistant_presentation.MarkdownCompletions{ .table = &table_cb, .code = &code_cb };
+
+    try stream.processor.pushWithCompletions(alloc, "Intro text BEFORE-BLOCK.\n\n| Key | Value |\n| --- | --- |\n", &stream.formatted, completions);
+    try stream.commitText(&stream.formatted);
+    try applyProvisionalTail(&h, &stream.processor);
+    try renderFrame(&h, &probe, &input, &approval, true, "Generating", .thinking);
+
+    for (1..41) |i| {
+        var row_buf: [64]u8 = undefined;
+        const row = try std.mem.print(&row_buf, "| DRP{d:0>2} | alpha {d:0>2} |\n", .{ i, i });
+        try stream.processor.pushWithCompletions(alloc, row, &stream.formatted, completions);
+        try stream.commitText(&stream.formatted);
+        try applyProvisionalTail(&h, &stream.processor);
+        try renderFrame(&h, &probe, &input, &approval, true, "Generating", .thinking);
+    }
+    try std.testing.expect(h.shell.tail_block_previews.pausedBlock() != null);
+
+    // At 40x12, the wrapped warning retry notice shrinks the reply area by one row so even a 1-row
+    // table preview cannot fit, leaving an empty-view anchor (total_visual_rows == visual_offset).
+    try renderFrame(&h, &probe, &input, &approval, true, "⚠ Connection lost · retrying in 1s (try 2)", .warning);
+    try std.testing.expect(!try gridHasText(&h, "DRP01"));
+
+    // Freeze the held table on drop and append the restart notice (as retry recovery does).
+    try h.shell.freezeAssistantTail(alloc, "drop");
+    _ = try h.shell.appendRawTranscriptEntry(alloc, "↻ Restarted the answer\n");
+    try renderFrame(&h, &probe, &input, &approval, true, "Connection lost · retrying (try 2)", .thinking);
+    for (0..8) |_| {
+        if (!h.shell.render_requests.hasPending()) break;
+        try renderFrame(&h, &probe, &input, &approval, true, "Connection lost · retrying (try 2)", .thinking);
+    }
+
+    try expectMarkersOnceInOrder(alloc, &h, &probe, "DRP", 40);
+    _ = try findRowContaining(&h, "Restarted the answer");
+}
+
+test "empty-view anchor with history_slice_bytes cap settles multi-slice held code block without losing lines" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    h.shell.history_slice_bytes = 512;
+    var probe = try PhysicalHistoryProbe.init(h.vt.cols, h.vt.rows);
+    defer probe.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(alloc);
+
+    const renderFrame = struct {
+        fn call(
+            harness: *Harness,
+            p: *PhysicalHistoryProbe,
+            inp: *const InputRuntime,
+            app: *const approval_prompt.ApprovalPrompt,
+            generating: bool,
+        ) !void {
+            var ctx = defaultFooterContext(inp);
+            ctx.transcript_depth = harness.shell.transcriptPresentationDepth();
+            ctx.stream.active = generating;
+            if (generating) ctx.activity = .{ .turn_thinking = .{ .label = "Generating" } };
+            harness.frame_redraw = true;
+            try renderTestFooterWithContext(harness, app, &harness.frame_redraw, ctx);
+            try capturePhysicalFrame(harness, p);
+        }
+    }.call;
+
+    _ = try h.shell.appendRawTranscriptEntry(alloc, "banner\n\n");
+    _ = try h.shell.appendRawTranscriptEntry(alloc, "┃ go\n\n");
+    try renderFrame(&h, &probe, &input, &approval, true);
+
+    var stream = DocumentStream{ .h = &h };
+    defer stream.deinit();
+    var table_cb = assistant_presentation.TableCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverTable };
+    var code_cb = assistant_presentation.CodeBlockCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverCode };
+    const completions = assistant_presentation.MarkdownCompletions{ .table = &table_cb, .code = &code_cb };
+
+    // Push intro + 15 code lines to scroll the intro rows into scrollback, then clear the tail
+    // so the anchor has zero visible rows on screen while anchor.flow.len > 0.
+    try stream.processor.pushWithCompletions(alloc, "Intro prose.\n\n```python\n", &stream.formatted, completions);
+    try stream.commitText(&stream.formatted);
+    for (1..16) |i| {
+        var buf: [32]u8 = undefined;
+        try stream.processor.pushWithCompletions(alloc, try std.mem.print(&buf, "MSC{d:0>2} code line\n", .{i}), &stream.formatted, completions);
+        try stream.commitText(&stream.formatted);
+        try applyProvisionalTail(&h, &stream.processor);
+        try renderFrame(&h, &probe, &input, &approval, true);
+    }
+    h.shell.clearAssistantTail(alloc);
+    try renderFrame(&h, &probe, &input, &approval, true);
+    try std.testing.expect(!try gridHasText(&h, "MSC01"));
+
+    // Now commit the full 60-line code block and settle across multiple history slices.
+    for (16..61) |i| {
+        var buf: [32]u8 = undefined;
+        try stream.processor.pushWithCompletions(alloc, try std.mem.print(&buf, "MSC{d:0>2} code line\n", .{i}), &stream.formatted, completions);
+        try stream.commitText(&stream.formatted);
+    }
+    try stream.processor.pushWithCompletions(alloc, "```\n\nDONE_MULTI\n", &stream.formatted, completions);
+    try stream.commitText(&stream.formatted);
+    try stream.processor.flushWithCompletions(alloc, &stream.formatted, completions);
+    try stream.commitText(&stream.formatted);
+    try applyProvisionalTail(&h, &stream.processor);
+    try renderFrame(&h, &probe, &input, &approval, false);
+    for (0..32) |_| {
+        if (!h.shell.render_requests.hasPending()) break;
+        try renderFrame(&h, &probe, &input, &approval, false);
+    }
+
+    try expectMarkersOnceInOrder(alloc, &h, &probe, "MSC", 60);
+    _ = try findRowContaining(&h, "DONE_MULTI");
+}
+
 const s4_chunks = blk: {
     @setEvalBranchQuota(2000000);
     var chunks: [105][]const u8 = undefined;
