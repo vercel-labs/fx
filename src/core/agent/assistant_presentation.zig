@@ -443,7 +443,11 @@ const OpenOrderedItem = struct {
     shift: usize,
 };
 
+pub const FileTargets = @import("../file_links/file_links.zig").Targets;
+pub const prepareFileLinks = inline_render.prepareFileLinks;
+
 pub const MarkdownProcessor = struct {
+    file_links: ?*const FileTargets = null,
     line_buf: std.ArrayList(u8) = .empty,
     /// The current line with its control sequences written as visible text.
     safe_line: std.ArrayList(u8) = .empty,
@@ -510,6 +514,7 @@ pub const MarkdownProcessor = struct {
     fn cloneForPreview(self: *const MarkdownProcessor, alloc: Allocator, link_ids: *u32) !MarkdownProcessor {
         var copy = MarkdownProcessor{
             .link_ids = link_ids,
+            .file_links = self.file_links,
             .in_code_block = self.in_code_block,
             .code_fence = self.code_fence,
             .in_pipe_block = self.in_pipe_block,
@@ -1105,7 +1110,7 @@ pub const MarkdownProcessor = struct {
     }
 
     fn footnoteSink(self: *MarkdownProcessor) payload.FootnoteSink {
-        return .{ .ctx = self, .register = registerFootnoteThunk };
+        return .{ .ctx = self, .register = registerFootnoteThunk, .file_links = self.file_links };
     }
 
     fn registerFootnoteReference(self: *MarkdownProcessor, alloc: Allocator, label: []const u8) !usize {
@@ -6437,7 +6442,8 @@ const open_cases = [_]OpenCase{
     .{ .input = "Check out [this lin", .visible = "Check out", .source = "an unfinished link waits" },
     .{ .input = "Text [partial", .visible = "Text", .source = "an unfinished link waits" },
     .{ .input = "[link with [brackets] inside](https://example.com)", .visible = "[link with [brackets]", .source = "a bracket that a blank follows is text" },
-    .{ .input = "[link1](url1) and [link2](url2)", .visible = "link1 and", .source = "a complete link shows" },
+    .{ .input = "[link1](https://example.com/1) and [link2](https://example.com/2)", .visible = "link1 and", .source = "a complete link shows" },
+    .{ .input = "[link1](url1) and [link2](url2)", .visible = "[link1](url1) and", .source = "an unresolved file link stays literal" },
     .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar", .visible = "", .source = "the destination stays open until its parenthesis closes" },
     .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar))", .visible = "", .source = "the only word is the last word, which waits" },
     .{ .input = "snake_case_name", .visible = "", .source = "the only word is the last word, which waits" },
