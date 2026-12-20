@@ -127,6 +127,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 },
                 .current => {},
             }
+            try app.ensureCompactionWorker(agent);
             const queued = try app.enqueueContextCompaction(agent, agent.submission.compaction_operation.?);
             if (!queued) settle_pending_compaction(agent, .{ .outcome = .busy });
             agent.submission.compaction_pending = false;
@@ -2777,6 +2778,8 @@ const CompactionAdmissionFake = struct {
     has_context: bool = true,
     readiness: enum { pending, current, rejected } = .pending,
     readiness_error: ?anyerror = null,
+    worker_error: ?anyerror = null,
+    worker_checks: usize = 0,
     enqueue_error: ?anyerror = null,
     credential_checks: usize = 0,
     enqueue_count: usize = 0,
@@ -2802,6 +2805,11 @@ const CompactionAdmissionFake = struct {
         self.credential_checks += 1;
         if (self.readiness_error) |err| return err;
         return self.readiness;
+    }
+    pub fn ensureCompactionWorker(self: *CompactionAdmissionFake, target: anytype) !void {
+        std.debug.assert(target == self.agent());
+        self.worker_checks += 1;
+        if (self.worker_error) |err| return err;
     }
     pub fn enqueueContextCompaction(self: *CompactionAdmissionFake, _: anytype, id: compaction_activity.OperationId) !bool {
         if (self.enqueue_error) |err| return err;
@@ -2833,15 +2841,34 @@ test "manual compaction admission waits for authentication and enqueues once" {
     try std.testing.expect(app.agent().submission.compaction_pending);
     try std.testing.expectEqual(@as(usize, 1), app.credential_checks);
     try std.testing.expectEqual(@as(usize, 0), app.enqueue_count);
+    try std.testing.expectEqual(@as(usize, 0), app.worker_checks);
     app.readiness = .current;
     Runtime.collect_context_compaction(&app, (&app).agent());
     Runtime.collect_context_compaction(&app, (&app).agent());
     try std.testing.expect(!app.agent().submission.compaction_pending);
+    try std.testing.expectEqual(@as(usize, 1), app.worker_checks);
     try std.testing.expectEqual(@as(usize, 1), app.enqueue_count);
     try std.testing.expectEqual(@as(usize, 0), app.auth.cancelled);
     try std.testing.expectEqual(accepted.operation.?.id, app.agent().worker.activity.snapshot.operation.?.id);
     try std.testing.expectEqual(@as(i64, 10), app.agent().worker.activity.snapshot.operation.?.started_at_ms);
     try std.testing.expectEqual(@as(?u64, 1), app.agent().worker.activity.snapshot.operation.?.turn_id);
+}
+
+test "manual compaction can retry after worker startup fails without queuing work" {
+    var app: CompactionAdmissionFake = .{ .readiness = .current, .worker_error = error.SystemResources };
+    defer app.deinit();
+    const Runtime = SubmitRuntime(CompactionAdmissionFake);
+    try Runtime.request_context_compaction(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 0), app.enqueue_count);
+    try std.testing.expect(!app.agent().submission.compaction_pending);
+    try std.testing.expect(app.agent().submission.compaction_operation == null);
+    const feedback = app.agent().worker.activity.snapshot.operation.?.phase.terminal;
+    try std.testing.expectEqual(compaction_activity.Outcome.failed, feedback.outcome);
+    try std.testing.expectEqual(error.SystemResources, feedback.err.?);
+
+    app.worker_error = null;
+    try Runtime.request_context_compaction(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), app.enqueue_count);
 }
 
 test "manual compaction empty and busy admission does not prepare authentication" {

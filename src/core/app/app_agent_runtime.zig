@@ -1955,7 +1955,9 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, job.model);
-            const settings = agent.worker.effectiveAgentTurnSettings();
+            // A message queued during a restored child's first compaction can replace
+            // its worker settings. Keep the summary's routing until the request ends.
+            const settings = try agent.worker.turnSettingsCopy(arena);
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
             provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
             // The summary carries the whole conversation, so it is routed as

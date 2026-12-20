@@ -895,10 +895,9 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         await terminal.sendInterruptEscapePair(10_000);
         if (trigger === "auto") {
           await terminal.waitForText("Compaction cancelled.", 10_000);
-          // An empty composer already exists while feedback is visible. Wait
-          // for Escape's visible acknowledgement, not a fixed sendKeys delay,
-          // so the slash in /quit cannot become part of a Meta key sequence.
-          terminal.sendKeysImmediate(["Escape"]);
+          // Send an unambiguous Escape. A bare Esc can take the slash in
+          // /quit as a Meta key if the feedback disappears before fx reads it.
+          terminal.sendLiteralImmediate("\x1b[27u");
         } else {
           await terminal.waitForText("Cancelled", 10_000);
         }
