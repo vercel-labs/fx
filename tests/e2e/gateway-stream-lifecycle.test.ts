@@ -20503,6 +20503,120 @@ describe("confirmed Gateway charges", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 40_000);
+
+  async function runCompactionLateStop(label: string, experiment: boolean) {
+    const root = createFixtureRoot(label);
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(experiment ? { experimental: { provider_usage: true } } : {}));
+    const tracePath = join(root.root, "trace.log");
+    const stopTracePath = join(root.root, "stop-trace.log");
+    let closeBody = () => {};
+    let compactionStarted = false;
+    const compactModel = "fixture/compaction";
+    const turn1Reply = Array.from({ length: 400 }, (_, n) => `Turn 1 reference line ${n}: older work kept only by the compaction summary.\n`).join("");
+    const turn2Reply = Array.from({ length: 1_000 }, (_, n) => `Turn 2 reference line ${n}: newer work pushing the next turn past the window.\n`).join("");
+    let phase: "seed1_tool" | "seed1_text" | "seed2_tool" | "seed2_text" | "compact" = "seed1_tool";
+    const gateway = startDynamicFakeGateway((body: string) => {
+      const request = JSON.parse(body);
+      const isCompaction = request.tools?.length === 0 && request.toolChoice?.type === "none";
+      if (isCompaction) {
+        compactionStarted = true;
+        const frames = [
+          { type: "text-delta", id: "c", delta: "Turn 1\nIn between: ran check." },
+          finish("stop", generation(31), receipt),
+        ];
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("")));
+            closeBody = () => { try { controller.close(); } catch { /* already closed */ } };
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (phase === "seed1_tool") {
+        phase = "seed1_text";
+        return fakeGatewaySse([
+          shellCall("compact_seed_1"),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      if (phase === "seed1_text") {
+        phase = "seed2_tool";
+        return fakeGatewaySse([
+          { type: "text-delta", id: "s1", delta: turn1Reply },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }
+      if (phase === "seed2_tool") {
+        phase = "seed2_text";
+        return fakeGatewaySse([
+          shellCall("compact_seed_2"),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      phase = "compact";
+      return fakeGatewaySse([
+        { type: "text-delta", id: "s2", delta: turn2Reply },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: { inputTokens: { total: 29_000 }, outputTokens: { total: 7 } },
+          providerMetadata: { gateway: { generationId: generation(30), cost: "0.004", gatewayCost: "0.004" } },
+        },
+      ]);
+    }, { models: [{ id: compactModel, type: "language", tags: ["tool-use"], context_window: 32_000, max_tokens: 4_096 }] });
+    const baseEnv = {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_MODEL: compactModel,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    const stopEnv = {
+      ...fixtureEnv(root, gateway, stopTracePath),
+      FX_MODEL: compactModel,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    let stopped: ReturnType<typeof bunSpawnFx> | null = null;
+    try {
+      const seed1 = await runFx(["ask", "--yolo", "--json", "--", "Acknowledge."], { cwd: root.workspace, env: baseEnv, timeoutMs: 30_000 });
+      expect(seed1.code).toBe(0);
+      const id = parseAskJson(seed1.stdout).session_id;
+      const seed2 = await runFx(["ask", "--yolo", "--json", "--resume", id, "--", "Run the seed check."], { cwd: root.workspace, env: baseEnv, timeoutMs: 30_000 });
+      expect(seed2.code).toBe(0);
+      expect(compactionStarted).toBe(false);
+      stopped = bunSpawnFx(["ask", "--yolo", "--json", "--resume", id, "--", "Continue with the task."], {
+        cwd: root.workspace,
+        env: stopEnv,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      await waitForFileState(stopTracePath, (trace) => {
+        if (!compactionStarted || !trace) return false;
+        return trace.indexOf("termination cause=valid_finish") >= 0;
+      }, { timeoutMs: 15_000, describe: "the compaction request's finish" });
+      stopped.kill("SIGINT");
+      await stopped.exited;
+      return savedRecord(root.home, id);
+    } finally {
+      if (stopped && stopped.exitCode === null) stopped.kill("SIGKILL");
+      if (stopped) await stopped.exited;
+      closeBody();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test("[dev-experiment:provider_usage] a stop while fx drains a finished compaction reply's open body keeps the confirmed price", async () => {
+    const saved = await runCompactionLateStop("charges-compact-late-stop", true);
+    expect(prices(saved)).toEqual({
+      [generation(30)]: "reported 0.004",
+      [generation(31)]: "reported 0.012",
+    });
+  }, 60_000);
+
+  test("a stop while fx drains a finished compaction reply's open body leaves session totals unchanged when provider_usage is off", async () => {
+    const saved = await runCompactionLateStop("charges-compact-late-stop-off", false);
+    expect(saved?.providers).toBeUndefined();
+    expect(saved?.input_tokens).toBe(29_000);
+  }, 60_000);
 });
 
 async function runHeldThreeToolParity(options: {

@@ -9,6 +9,8 @@ const model_call_record = @import("model_call_record.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const runtime_gateway_step = @import("gateway_step.zig");
 const compactor = @import("../../compactor/compactor.zig");
+const experiment_build = @import("../../config/experiment_build.zig");
+const experiments = @import("../../config/experiments.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const token_pass_team = @import("../../gateway/token_pass_team.zig");
@@ -53,6 +55,10 @@ pub const Request = struct {
     conversation: ?agent_stream_provider.RequestData = null,
     /// Receives the completed request's receipt when the provider finishes.
     receipt_out: ?*?session_usage.Receipt = null,
+    /// Receives a stopped request's confirmed price receipt when a cancel ends
+    /// the stream after finish (`tests/tla/gateway_charge/GatewayCharge.tla`
+    /// StopKeepsConfirmed).
+    stopped_receipt_out: ?*?session_usage.Receipt = null,
     /// Takes the request's record once it settles, for Ctrl+O.
     model_calls: ?model_call_record.Sink = null,
     /// The catalog gives `model` no context window.
@@ -171,6 +177,13 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             .cooperative_pulse = request.cooperative_pulse,
         },
     ) catch |err| {
+        if (comptime experiment_build.included) {
+            if (request.cancel_flag.load(.seq_cst)) {
+                if (request.stopped_receipt_out) |out| {
+                    if (attempt_evidence.stopped_receipt) |stopped| out.* = stopped;
+                }
+            }
+        }
         if (request.model_calls) |sink| sink.record(model_call_record.ofError(
             sink.provider,
             request.model,
@@ -372,13 +385,26 @@ fn onEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
     }
 }
 
-/// Takes each completed compaction request's receipt as it arrives.
+/// Takes each completed compaction request's receipt as it arrives, and
+/// optionally a confirmed price kept through a stop
+/// (`tests/tla/gateway_charge/GatewayCharge.tla` StopKeepsConfirmed).
 pub const UsageSink = struct {
     context: *anyopaque,
     record_fn: *const fn (context: *anyopaque, receipt: *const session_usage.Receipt) void,
+    /// Records a stopped request's confirmed price into the session's providers
+    /// record only; never adds to turn or prompt totals. Invoked only when
+    /// `experimental.provider_usage` is included and enabled.
+    record_stopped_fn: ?*const fn (context: *anyopaque, receipt: *const session_usage.Receipt) void = null,
 
     fn record(self: UsageSink, receipt: *const session_usage.Receipt) void {
         self.record_fn(self.context, receipt);
+    }
+
+    fn recordStopped(self: UsageSink, receipt: *const session_usage.Receipt) void {
+        if (comptime !experiment_build.included) return;
+        const callback = self.record_stopped_fn orelse return;
+        if (!experiments.on(.provider_usage)) return;
+        callback(self.context, receipt);
     }
 };
 
@@ -444,6 +470,11 @@ pub const CompactorCaller = struct {
     fn noteReceipt(self: *const CompactorCaller, receipt: *const session_usage.Receipt) void {
         if (self.usage_total) |total| total.add(receipt.usage);
         if (self.usage_sink) |sink| sink.record(receipt);
+    }
+
+    fn noteStoppedReceipt(self: *const CompactorCaller, receipt: *const session_usage.Receipt) void {
+        if (comptime !experiment_build.included) return;
+        if (self.usage_sink) |sink| sink.recordStopped(receipt);
     }
 
     pub fn deinit(self: *CompactorCaller) void {
@@ -617,6 +648,11 @@ pub const CompactorCaller = struct {
                 .cooperative_pulse = self.cooperative_transport_pulse,
             },
         ) catch |err| {
+            if (comptime experiment_build.included) {
+                if (call.cancel_flag.load(.seq_cst)) {
+                    if (attempt_evidence.stopped_receipt) |*stopped| self.noteStoppedReceipt(stopped);
+                }
+            }
             if (self.model_calls) |sink| sink.record(model_call_record.ofError(sink.provider, self.model, .compaction, started_ms, io_mod.milliTimestamp(), err == error.Cancelled, err));
             return switch (err) {
                 error.Cancelled => error.Cancelled,
@@ -674,6 +710,7 @@ pub const CompactorCaller = struct {
         conversation: ?agent_stream_provider.RequestData,
         options: model_capabilities.ResolvedProviderOptions,
         receipt: *?session_usage.Receipt,
+        stopped_receipt: *?session_usage.Receipt,
     ) Error!Outcome {
         const own = std.mem.eql(u8, call.model, self.model);
         return complete(alloc, .{
@@ -702,6 +739,7 @@ pub const CompactorCaller = struct {
             .user = call.user,
             .conversation = conversation,
             .receipt_out = receipt,
+            .stopped_receipt_out = stopped_receipt,
             .model_calls = self.model_calls,
             .window_unknown = self.capabilities_fn(self.capabilities_context, call.model).context_window == null,
             .last_taken_bytes = if (own) self.last_taken_bytes else null,
@@ -760,14 +798,16 @@ pub const CompactorCaller = struct {
         if (conversation == null) options.reasoning = call.reasoning;
         options.ultrafast = false;
         var receipt: ?session_usage.Receipt = null;
-        defer if (receipt) |*settled| self.noteReceipt(settled);
-        var outcome = try self.completeCall(alloc, call, conversation, options, &receipt);
+        var stopped_receipt: ?session_usage.Receipt = null;
+        defer if (receipt) |*settled| self.noteReceipt(settled) else if (stopped_receipt) |*stopped| self.noteStoppedReceipt(stopped);
+        var outcome = try self.completeCall(alloc, call, conversation, options, &receipt, &stopped_receipt);
         // Another fx process may have renewed the sign-in since the compaction
         // read it: one more send with the renewed credential.
         if (outcome == .failed and outcome.failed.unauthorized and try self.renewCredential(call.trace_ctx, outcome.failed.renews_credential_on_replay)) {
             alloc.free(outcome.failed.detail);
             receipt = null;
-            outcome = try self.completeCall(alloc, call, conversation, options, &receipt);
+            stopped_receipt = null;
+            outcome = try self.completeCall(alloc, call, conversation, options, &receipt, &stopped_receipt);
         }
         const usage: types.Usage = if (receipt) |settled| settled.usage else .{};
         compactor.traceLog(false, "compaction model call model={s} after_conversation={} input_tokens={any} cache_read_tokens={any} cache_write_tokens={any} output_tokens={any}", .{
@@ -1954,5 +1994,171 @@ test "CompactorCaller records completed usage once even when rejected or cancell
         try testing.expectEqual(types.Usage{ .input_tokens = 700, .output_tokens = 20 }, total);
         try testing.expectEqual(@as(usize, 1), captured.count);
         try testing.expectEqualStrings("gen_p1", captured.last.reply("gateway", .metered).source.?.request_id.?);
+    }
+}
+
+test "CompactorCaller forwards stopped confirmed price through record_stopped_fn only when cancelled and provider_usage is on" {
+    const testing = std.testing;
+    const debit = try session_usage.parseDecimal("0.012");
+    const stopped_usage: types.Usage = .{ .input_tokens = 600, .output_tokens = 35 };
+    const Fake = struct {
+        set_cancel: bool = true,
+        err: anyerror = error.Cancelled,
+        receipt: session_usage.Receipt,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            if (self.set_cancel) request.cancel_flag.store(true, .seq_cst);
+            request.attempt_evidence.stopped_receipt = self.receipt;
+            return self.err;
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .anthropic;
+        }
+    };
+    const SinkCapture = struct {
+        record_count: usize = 0,
+        stopped_count: usize = 0,
+        last_stopped: session_usage.Receipt = .{},
+
+        fn sink(self: *@This()) UsageSink {
+            return .{
+                .context = self,
+                .record_fn = record,
+                .record_stopped_fn = recordStopped,
+            };
+        }
+
+        fn record(raw: *anyopaque, _: *const session_usage.Receipt) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.record_count += 1;
+        }
+
+        fn recordStopped(raw: *anyopaque, receipt: *const session_usage.Receipt) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.stopped_count += 1;
+            self.last_stopped = receipt.*;
+        }
+    };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "sys" }};
+    const history = [_]types.ChatMessage{.{ .role = .user, .content = "hi" }};
+    defer experiments.forceForTest(.provider_usage, true);
+
+    const cases = [_]struct {
+        provider_usage_on: bool,
+        set_cancel: bool,
+        err: anyerror,
+        expect_stopped: bool,
+    }{
+        .{ .provider_usage_on = true, .set_cancel = true, .err = error.Cancelled, .expect_stopped = true },
+        .{ .provider_usage_on = false, .set_cancel = true, .err = error.Cancelled, .expect_stopped = false },
+        .{ .provider_usage_on = true, .set_cancel = true, .err = error.ReadFailed, .expect_stopped = true },
+        .{ .provider_usage_on = true, .set_cancel = false, .err = error.ReadFailed, .expect_stopped = false },
+    };
+
+    for (cases) |tc| {
+        experiments.forceForTest(.provider_usage, tc.provider_usage_on);
+        const expected_count: usize = if (tc.expect_stopped) 1 else 0;
+
+        // Summary call (`send` -> `sendAndRead`).
+        {
+            var fake: Fake = .{
+                .set_cancel = tc.set_cancel,
+                .err = tc.err,
+                .receipt = session_usage.Receipt.init(stopped_usage, .{ .reported = .{ .unit = .usd, .value = debit } }, "gen_stop_s1"),
+            };
+            var cancel: std.atomic.Value(bool) = .init(false);
+            var total: types.Usage = .{};
+            var captured: SinkCapture = .{};
+            var summary_model: CompactorCaller = .{
+                .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+                .provider = .gateway,
+                .model = "m",
+                .api_key = "k",
+                .retry_count = 0,
+                .capabilities_context = &fake,
+                .capabilities_fn = Fake.capabilities,
+                .usage_total = &total,
+                .usage_sink = captured.sink(),
+            };
+            const caller = summary_model.caller();
+            const result = caller.vtable.send(caller.context, testing.allocator, .{
+                .model = "m",
+                .reasoning = types.ReasoningEffort.literal("none"),
+                .system = "s",
+                .user = "u",
+                .max_bytes = 256,
+                .cancel_flag = &cancel,
+                .trace_ctx = .{},
+            });
+            if (tc.set_cancel) {
+                try testing.expectError(error.Cancelled, result);
+            } else {
+                const reply = try result;
+                defer testing.allocator.free(reply.failed.detail);
+                try testing.expectEqual(compactor.FailureReason.transport, reply.failed.reason);
+            }
+            try testing.expectEqual(types.Usage{}, total);
+            try testing.expectEqual(@as(usize, 0), captured.record_count);
+            try testing.expectEqual(expected_count, captured.stopped_count);
+            if (tc.expect_stopped) {
+                const reply = captured.last_stopped.reply("gateway", .metered);
+                try testing.expectEqual(stopped_usage, reply.usage);
+                try testing.expectEqualStrings("gen_stop_s1", reply.source.?.request_id.?);
+                try testing.expectEqual(session_usage.Price{ .reported = .{ .unit = .usd, .value = debit } }, reply.source.?.price);
+            }
+        }
+
+        // Provider compaction call (`compactWithProvider` -> `sendProviderCompaction`).
+        {
+            var fake: Fake = .{
+                .set_cancel = tc.set_cancel,
+                .err = tc.err,
+                .receipt = session_usage.Receipt.init(stopped_usage, .{ .reported = .{ .unit = .usd, .value = debit } }, "gen_stop_p1"),
+            };
+            var cancel: std.atomic.Value(bool) = .init(false);
+            var total: types.Usage = .{};
+            var captured: SinkCapture = .{};
+            var summary_model: CompactorCaller = .{
+                .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream, .provider_compaction_fn = Fake.providerCompaction },
+                .provider = .gateway,
+                .model = "m",
+                .api_key = "k",
+                .retry_count = 0,
+                .capabilities_context = &fake,
+                .capabilities_fn = Fake.capabilities,
+                .conversation = .{ .model = "m", .instructions = &instructions, .messages = &history, .tools = .{}, .tool_choice = .none, .provider_options = .{} },
+                .usage_total = &total,
+                .usage_sink = captured.sink(),
+            };
+            const caller = summary_model.caller();
+            const result = caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{
+                .older = null,
+                .cancel_flag = &cancel,
+                .trace_ctx = .{},
+            });
+            if (tc.set_cancel) {
+                try testing.expectError(error.Cancelled, result);
+            } else {
+                const reply = try result;
+                defer testing.allocator.free(reply.failed.detail);
+                try testing.expectEqual(compactor.FailureReason.transport, reply.failed.reason);
+            }
+            try testing.expectEqual(types.Usage{}, total);
+            try testing.expectEqual(@as(usize, 0), captured.record_count);
+            try testing.expectEqual(expected_count, captured.stopped_count);
+            if (tc.expect_stopped) {
+                const reply = captured.last_stopped.reply("gateway", .metered);
+                try testing.expectEqual(stopped_usage, reply.usage);
+                try testing.expectEqualStrings("gen_stop_p1", reply.source.?.request_id.?);
+                try testing.expectEqual(session_usage.Price{ .reported = .{ .unit = .usd, .value = debit } }, reply.source.?.price);
+            }
+        }
     }
 }

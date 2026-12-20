@@ -3858,6 +3858,80 @@ test "in-turn provider compaction counts once without double-counting the cut re
     try std.testing.expectEqualStrings("gen_block", hooks.recorded_sources.items[1].?.request_id.?);
 }
 
+test "in-turn automatic compaction records a stopped confirmed price only with provider_usage on" {
+    const experiments = @import("../../../config/experiments.zig");
+    const alloc = std.testing.allocator;
+    const old_user = try alloc.alloc(u8, 48_000);
+    defer alloc.free(old_user);
+    @memset(old_user, 'u');
+    const old_assistant = try alloc.alloc(u8, 48_000);
+    defer alloc.free(old_assistant);
+    @memset(old_assistant, 'a');
+    var old_steps = [_]types.ToolExecutionStep{.{ .assistant = old_assistant }};
+    var history = [_]HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = old_user },
+            .assistant = @constCast("old final reply"),
+            .execution = .{ .tool_steps = &old_steps },
+        } },
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("recent user") },
+            .assistant = @constCast("recent assistant"),
+        } },
+    };
+    const overrides = [_]ModelCapabilityOverride{.{
+        .model = "test-model",
+        .capabilities = .{ .context_window = 32_000, .max_output_tokens = 16_000 },
+    }};
+    const debit = try session_usage.parseDecimal("0.012");
+    const stopped_usage: types.Usage = .{ .input_tokens = 4_000, .output_tokens = 300, .cache_read_tokens = 2_500 };
+    const stopped_receipt = session_usage.Receipt.init(
+        stopped_usage,
+        .{ .reported = .{ .unit = .usd, .value = debit } },
+        "gen_compact_stop",
+    );
+    defer experiments.forceForTest(.provider_usage, true);
+
+    for ([_]bool{ true, false }) |provider_usage_on| {
+        experiments.forceForTest(.provider_usage, provider_usage_on);
+        const completions = [_]FakeCompletion{.{
+            .cancel_after_chunks = true,
+            .stream_error_after_chunks = error.Cancelled,
+            .stopped_receipt = stopped_receipt,
+        }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.record_usages = true;
+        var fixture = PromptFixture{};
+        const config = fixture.config();
+        var job = fixture.job();
+        job.model = @constCast("test-model");
+        job.history = &history;
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+        try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+        // Stopped receipts must never alter turn_usage (observeUsage).
+        try std.testing.expectEqual(types.Usage{}, agent.turn_usage);
+        if (provider_usage_on) {
+            try std.testing.expectEqual(@as(usize, 1), hooks.recorded_usages.items.len);
+            try std.testing.expectEqual(stopped_usage, hooks.recorded_usages.items[0]);
+            const source = hooks.recorded_sources.items[0] orelse return error.TestExpectedRequestSource;
+            try std.testing.expectEqualStrings("gateway", source.provider);
+            try std.testing.expectEqual(@as(?session_usage.Billing, .metered), source.billing);
+            try std.testing.expectEqualStrings("gen_compact_stop", source.request_id.?);
+            try std.testing.expectEqual(session_usage.Price{ .reported = .{ .unit = .usd, .value = debit } }, source.price);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), hooks.recorded_usages.items.len);
+        }
+    }
+}
+
 test "processQueuedPrompt compacts with the selected working model" {
     const alloc = std.testing.allocator;
     const old_user = try alloc.alloc(u8, 48_000);

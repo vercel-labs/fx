@@ -7908,12 +7908,23 @@ const TurnCompactionUsage = struct {
     job: *const QueuedPrompt,
 
     fn sink(self: *TurnCompactionUsage) runtime_text_completion.UsageSink {
-        return .{ .context = self, .record_fn = record };
+        return .{
+            .context = self,
+            .record_fn = record,
+            .record_stopped_fn = if (comptime experiment_build.included) recordStopped else null,
+        };
     }
 
     fn record(context: *anyopaque, receipt: *const session_usage.Receipt) void {
         const self: *TurnCompactionUsage = @ptrCast(@alignCast(context));
         self.agent.observeUsage(receipt.usage);
+        recordReply(self.deps, self.job, receipt);
+    }
+
+    fn recordStopped(context: *anyopaque, receipt: *const session_usage.Receipt) void {
+        if (comptime !experiment_build.included) return;
+        if (!experiments.on(.provider_usage)) return;
+        const self: *TurnCompactionUsage = @ptrCast(@alignCast(context));
         recordReply(self.deps, self.job, receipt);
     }
 };

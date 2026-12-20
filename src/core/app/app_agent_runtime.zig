@@ -1897,7 +1897,11 @@ pub fn Runtime(comptime App: type) type {
             credential_source: ?types.CredentialSource,
 
             fn sink(self: *ManualCompactionUsage) agent_runtime.UsageSink {
-                return .{ .context = self, .record_fn = record };
+                return .{
+                    .context = self,
+                    .record_fn = record,
+                    .record_stopped_fn = if (comptime experiment_build.included) record else null,
+                };
             }
 
             fn record(context: *anyopaque, receipt: *const session_usage.Receipt) void {
@@ -4569,6 +4573,126 @@ test "TUI manual compaction records attributed usage in the session ledger once 
     try std.testing.expectEqual(compact_usage, ledger.total(0).usage);
     try std.testing.expectEqual(@as(usize, 1), ledger.openRequests().len);
     try std.testing.expectEqualStrings("gen_tui_compact", ledger.openRequests()[0].requestId());
+}
+
+test "TUI manual /compact records a stopped confirmed price only with provider_usage on" {
+    const experiments = @import("../config/experiments.zig");
+    const session_adapter = @import("../session/session_adapter.zig");
+    const debit = try session_usage.parseDecimal("0.012");
+    const compact_usage: types.Usage = .{
+        .input_tokens = 3_200,
+        .output_tokens = 180,
+        .cache_read_tokens = 2_000,
+    };
+    const stopped_receipt = session_usage.Receipt.init(
+        compact_usage,
+        .{ .reported = .{ .unit = .usd, .value = debit } },
+        "gen_tui_compact_stop",
+    );
+    const Gateway = struct {
+        request_count: usize = 0,
+        stopped_receipt: session_usage.Receipt,
+
+        fn stream(
+            raw: ?*anyopaque,
+            _: Allocator,
+            request: agent_stream_provider.ModelRequest,
+        ) !agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.request_count += 1;
+            request.cancel_flag.store(true, .seq_cst);
+            request.attempt_evidence.stopped_receipt = self.stopped_receipt;
+            return error.Cancelled;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    defer experiments.forceForTest(.provider_usage, true);
+
+    for ([_]bool{ true, false }) |provider_usage_on| {
+        experiments.forceForTest(.provider_usage, provider_usage_on);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+
+        var app = try FakeApp.init(alloc);
+        defer app.deinit();
+        defer app.agent().session_persistence.deinit(alloc);
+        _ = try app.agent().session_persistence.adoptStore(alloc, try session_adapter.Store.open(alloc, home));
+        var seed_model = "test-model".*;
+        app.agent().session_persistence.v2 = try session_adapter.Session.create(alloc, app.agent().session_persistence.v2_store.?, home, .app, .{
+            .preferences = .{ .model = &seed_model, .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+
+        var gateway: Gateway = .{ .stopped_receipt = stopped_receipt };
+        var provider = testAgentStreamProvider(Gateway.stream);
+        provider.context = &gateway;
+        app.agent_stream_provider = provider;
+
+        var job = worker_runtime.ContextCompactionTask{
+            .model = try alloc.dupe(u8, "test-model"),
+            .api_key = try alloc.dupe(u8, "api-key"),
+            .credential_source = .ai_gateway_api_key,
+            .history = try alloc.alloc(types.HistoryTurn, 2),
+        };
+        defer worker_runtime.freeContextCompactionTask(alloc, job);
+        const calls = [_]types.ToolCall{.{ .id = "read-1", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" }};
+        const results = [_]types.PersistedToolResult{.{
+            .tool_call_id = @constCast("read-1"),
+            .tool_name = @constCast("read_file"),
+            .status = .success,
+            .output = @constCast("notes"),
+            .output_handle = @constCast("tool-results/read-1.txt"),
+            .output_bytes = 5,
+            .stored_output_bytes = 5,
+        }};
+        const steps = [_]types.ToolExecutionStep{.{ .tool_calls = @constCast(&calls), .tool_results = @constCast(&results) }};
+        job.history[0] = try types.dupeHistoryTurn(alloc, .{ .assistant = .{
+            .user = .{ .text = @constCast("exact user request") },
+            .assistant = @constCast("exact completed response\n" ++ text_utils.repeat("evidence ", 1_000)),
+            .execution = .{ .tool_steps = @constCast(&steps) },
+        } });
+        job.history[1] = try types.dupeHistoryTurn(alloc, .{ .assistant = .{
+            .user = .{ .text = @constCast("second user request") },
+            .assistant = @constCast("second response"),
+        } });
+        for (job.history) |turn| {
+            try app.agent().session.appendHistoryEntry(alloc, turn);
+            try app.agent().session_persistence.v2.?.commitTurn(turn, types.ConversationLanguage.default());
+        }
+
+        try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
+        var events = app.agent().worker.takeEvents();
+        defer events.deinit(std.heap.c_allocator);
+        defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        app.agent().worker.finishProcessing();
+
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_count);
+        const v2 = app.agent().session_persistence.v2.?;
+        const raw = (try v2.handle.state(arena)).usage;
+        if (provider_usage_on) {
+            const saved = try session_usage.decode(arena, raw orelse return error.TestExpectedUsage);
+            try std.testing.expect(saved == .ledger);
+            const ledger = &saved.ledger;
+            try std.testing.expectEqual(@as(usize, 1), ledger.rows().len);
+            try std.testing.expectEqualStrings("gateway", ledger.rows()[0].provider());
+            try std.testing.expectEqual(@as(?session_usage.Billing, .metered), ledger.rows()[0].billing);
+            try std.testing.expectEqual(@as(u32, 1), ledger.total(0).requests);
+            try std.testing.expectEqual(debit, ledger.total(0).usd.?);
+            try std.testing.expectEqual(@as(usize, 1), ledger.openRequests().len);
+            try std.testing.expectEqualStrings("gen_tui_compact_stop", ledger.openRequests()[0].requestId());
+        } else {
+            try std.testing.expect(raw == null);
+            try std.testing.expect(v2.usage == null);
+        }
+    }
 }
 
 test "a manual compaction summarizes the one turn fx's summary kept with reasoning the route binds" {
