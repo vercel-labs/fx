@@ -129,6 +129,20 @@ pub fn build(b: *std.Build) void {
 
     attachColdBlobs(b, exe.root_module);
     attachProtocol(b, exe.root_module);
+    // The nightly coverage map's build (src/coverage_runtime.zig).
+    if (b.option([]const u8, "coverage", "Record which code each fx process runs, into this folder")) |coverage_dir| {
+        const coverage_options = b.addOptions();
+        coverage_options.addOption([]const u8, "dir", coverage_dir);
+        const coverage_runtime = b.createModule(.{
+            .root_source_file = b.path("src/coverage_runtime.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        coverage_runtime.addImport("coverage_options", coverage_options.createModule());
+        exe.sanitize_coverage_trace_pc_guard = true;
+        exe.root_module.addObject(b.addObject(.{ .name = "coverage_runtime", .root_module = coverage_runtime }));
+    }
     b.installArtifact(exe);
 
     // A single-threaded build that reaches the gateway's cancel watcher must

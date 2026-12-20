@@ -1,0 +1,774 @@
+# The pull request CI: three waves and one gate.
+#
+# Wave 1 needs nothing: the plan, Shellcheck, the static checks, and the
+# script tests. Wave 2 builds the release fx once and runs the unit tests.
+# Wave 3 runs the end-to-end files that the plan chose, in parallel jobs of
+# about five minutes each. The last job, `CI`, passes only when every job it
+# needs passed, or was skipped because the plan chose nothing for it.
+#
+# The plan job runs scripts/select_checks.py: it reads the files the pull
+# request changes and the coverage map that the nightly run makes, and chooses
+# the end-to-end files that can see the change. Without a map, a change to a
+# Zig file under src/ runs every end-to-end file.
+#
+# Each job reads the Zig cache that the same job of ci.yml saves on main, and
+# saves none: only main's runs fill a cache.
+#
+# An end-to-end file that fails is not retried (FX_E2E_NO_RETRY): a pass on a
+# second try does not prove it works.
+#
+# This workflow runs beside ci.yml and the other pull request workflows and is
+# not required yet. The TLA+ models and drivers, the SDK, the benchmarks, the
+# binary size, session compatibility, the real-path corpus, MCP conformance,
+# and Linux arm64 come to it in later changes; until then the old workflows run
+# them.
+name: PR
+
+on:
+  pull_request:
+
+concurrency:
+  group: pr-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  FX_E2E_BUILD_CHANNEL: dev
+  # The number of unit test shards; each runs in its own unit job.
+  UNIT_SHARD_COUNT: 8
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      e2e: ${{ steps.plan.outputs.e2e }}
+      e2e_count: ${{ steps.plan.outputs.e2e_count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-checks
+
+      # The newest coverage map from a green nightly run on main. Without one,
+      # the plan runs every end-to-end file for a change to src/.
+      - name: Download the coverage map
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/map"
+          run_id="$(gh run list -R "$GITHUB_REPOSITORY" -w nightly.yml -b main -s success -L 1 --json databaseId -q '.[0].databaseId' 2>/dev/null || true)"
+          if [ -n "$run_id" ] && gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n coverage-map -D "$RUNNER_TEMP/map"; then
+            printf 'Coverage map from nightly run %s\n' "$run_id"
+          else
+            printf 'No coverage map yet; a change to src/ runs every end-to-end file\n'
+          fi
+
+      - name: Choose the checks
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -m scripts.select_checks "$BASE_SHA" "$HEAD_SHA" --map "$RUNNER_TEMP/map/coverage-map.json" > "$RUNNER_TEMP/plan.json"
+          python3 - "$RUNNER_TEMP/plan.json" <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, sys
+          plan = json.load(open(sys.argv[1]))
+          shards = plan["shards"]
+          jobs = [{"index": i, "label": f"{i + 1}/{len(shards)}", "units": " ".join(units)} for i, units in enumerate(shards)]
+          print("e2e=" + json.dumps(jobs))
+          print(f"e2e_count={len(jobs)}")
+          EOF
+          python3 - "$RUNNER_TEMP/plan.json" <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          plan = json.load(open(sys.argv[1]))
+          print(f"## Plan\n\nEvery end-to-end file: {plan['all']}. Chosen files: {len(plan['checks'])}, in {len(plan['shards'])} jobs.\n")
+          if not plan["all"]:
+              for check in plan["checks"]:
+                  print(f"- `{check}`: {'; '.join(plan['reasons'][check])}")
+          EOF
+
+  shellcheck:
+    name: Shellcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shellcheck Fx scripts
+        run: |
+          scripts=(
+            benchmarks/startup.sh
+            scripts/check-agents-boundary.sh
+            scripts/check-architecture-lane.sh
+            scripts/check-architecture-ratchet.sh
+            scripts/check-capability-resolver-boundary.sh
+            scripts/check-child-env-boundary.sh
+            scripts/check-compactor-boundary.sh
+            scripts/check-continuation-boundary.sh
+            scripts/check-declaration-use.sh
+            scripts/check-gateway-routing-boundary.sh
+            scripts/check-hooks-boundary.sh
+            scripts/check-image-fit-boundary.sh
+            scripts/check-indexer-boundary.sh
+            scripts/check-libfx-boundary.sh
+            scripts/check-live-steering-boundary.sh
+            scripts/check-mods-store-boundary.sh
+            scripts/check-process-door-boundary.sh
+            scripts/check-provider-versions.sh
+            scripts/check-public-surface.sh
+            scripts/check-recovery-boundary.sh
+            scripts/check-request-door-boundary.sh
+            scripts/check-session-log-writer-boundary.sh
+            scripts/check-session-store-boundary.sh
+            scripts/check-session-usage-boundary.sh
+            scripts/check-task-snapshot-boundary.sh
+            scripts/check-team-readiness-boundary.sh
+            scripts/check-thread-start-boundary.sh
+            scripts/check-tmux-door-boundary.sh
+            scripts/check-tool-bridge-boundary.sh
+            scripts/check-toolbox-boundary.sh
+            scripts/check-transcript-derived-boundary.sh
+            scripts/check-transcript-write-boundary.sh
+            scripts/check-turn-settings-boundary.sh
+            scripts/check-unused-imports.sh
+            scripts/check-worker-wait-boundary.sh
+            scripts/ci-diff-base.sh
+            scripts/clean-git.sh
+            scripts/delete-older-caches.sh
+            scripts/detect-ci-need.sh
+            scripts/detect-macos-need.sh
+            scripts/detect-session-compat-need.sh
+            scripts/dev-channel-forward.sh
+            scripts/download-tla2tools.sh
+            scripts/download-verified.sh
+            scripts/pgso/collect-crash-reports.sh
+            scripts/sdk-model-check.sh
+            scripts/sdk-package-size-base.sh
+            scripts/sign-and-notarize-macos.sh
+            scripts/smoke-binary.sh
+            tests/e2e/ci-run-files.sh
+            tests/e2e/session-compat/run.sh
+            tests/tla/acp/check.sh
+            tests/tla/acp_eof/check.sh
+            tests/tla/agent_runtime/check.sh
+            tests/tla/agents/check.sh
+            tests/tla/auth/check.sh
+            tests/tla/cli_hangup/check.sh
+            tests/tla/compaction_progress/check.sh
+            tests/tla/configured_provider/check.sh
+            tests/tla/gateway_charge/check.sh
+            tests/tla/gateway_open/check.sh
+            tests/tla/hooks/check.sh
+            tests/tla/live_steering/check.sh
+            tests/tla/managed_execution/check.sh
+            tests/tla/mcp_call/check.sh
+            tests/tla/mods/check.sh
+            tests/tla/recovery/check.sh
+            tests/tla/sdk/check.sh
+            tests/tla/session/check.sh
+            tests/tla/session_title/check.sh
+            tests/tla/session_usage/check.sh
+            tests/tla/subagent/check.sh
+            tests/tla/submit_gate/check.sh
+            tests/tla/talker/check.sh
+            tests/tla/task_snapshot/check.sh
+            tests/tla/team_readiness/check.sh
+            tests/tla/terminal/check.sh
+            tests/tla/terminal_hangup/check.sh
+            tests/tla/transcript_window/check.sh
+            tests/tla/tui_close/check.sh
+            tests/tla/turn_cancel/check.sh
+            tests/tla/web_fetch_dns/check.sh
+          )
+          # bash -n parses only its first argument, so check each script.
+          for script in "${scripts[@]}"; do
+            bash -n "$script"
+          done
+          # -x follows the files a script sources.
+          shellcheck -x "${scripts[@]}"
+
+  static:
+    name: Static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-checks
+
+      - name: Validate PGSO corpus classification
+        run: |
+          python3 -m scripts.pgso.corpus --manifest scripts/pgso/corpus.json --list
+          python3 -m unittest scripts.pgso.tests.test_corpus
+
+      - name: Audit public surface
+        run: ./scripts/check-public-surface.sh
+
+      - name: Test the public surface audit
+        run: python3 -m unittest scripts.tests.test_check_public_surface
+
+      - name: Check compactor boundary
+        run: ./scripts/check-compactor-boundary.sh
+
+      - name: Check indexer boundary
+        run: ./scripts/check-indexer-boundary.sh
+
+      - name: Check agents boundary
+        run: ./scripts/check-agents-boundary.sh
+
+      - name: Check image fit boundary
+        run: ./scripts/check-image-fit-boundary.sh
+
+      - name: Check recovery boundary
+        run: ./scripts/check-recovery-boundary.sh
+
+      - name: Check continuation boundary
+        run: ./scripts/check-continuation-boundary.sh
+
+      - name: Check live steering boundary
+        run: ./scripts/check-live-steering-boundary.sh
+
+      - name: Check session usage boundary
+        run: ./scripts/check-session-usage-boundary.sh
+
+      - name: Check task snapshot boundary
+        run: ./scripts/check-task-snapshot-boundary.sh
+
+      - name: Check child environment boundary
+        run: ./scripts/check-child-env-boundary.sh
+
+      - name: Check team readiness boundary
+        run: ./scripts/check-team-readiness-boundary.sh
+
+      - name: Check toolbox name boundary
+        run: ./scripts/check-toolbox-boundary.sh
+
+      - name: Check tool bridge boundary
+        run: ./scripts/check-tool-bridge-boundary.sh
+
+      - name: Check hooks boundary
+        run: ./scripts/check-hooks-boundary.sh
+
+      - name: Check request door boundary
+        run: ./scripts/check-request-door-boundary.sh
+
+      - name: Check session log writer boundary
+        run: ./scripts/check-session-log-writer-boundary.sh
+
+      - name: Check session store boundary
+        run: ./scripts/check-session-store-boundary.sh
+
+      - name: Check gateway routing boundary
+        run: ./scripts/check-gateway-routing-boundary.sh
+
+      - name: Check process door boundary
+        run: ./scripts/check-process-door-boundary.sh
+
+      - name: Check thread start boundary
+        run: ./scripts/check-thread-start-boundary.sh
+
+      - name: Check tmux door boundary
+        run: ./scripts/check-tmux-door-boundary.sh
+
+      - name: Check transcript write boundary
+        run: ./scripts/check-transcript-write-boundary.sh
+
+      - name: Check transcript derived state boundary
+        run: ./scripts/check-transcript-derived-boundary.sh
+
+      - name: Check turn settings boundary
+        run: ./scripts/check-turn-settings-boundary.sh
+
+      - name: Check worker wait boundary
+        run: ./scripts/check-worker-wait-boundary.sh
+
+      - name: Check capability resolver boundary
+        run: ./scripts/check-capability-resolver-boundary.sh
+
+      - name: Check libfx boundary
+        run: ./scripts/check-libfx-boundary.sh
+
+      - name: Test the libfx boundary check
+        run: python3 -m unittest scripts.tests.test_check_libfx_boundary
+
+      - name: Check mod store boundary
+        run: ./scripts/check-mods-store-boundary.sh
+
+      - name: Check for unused imports
+        run: ./scripts/check-unused-imports.sh
+
+      - name: Test the unused import check
+        run: python3 -m unittest scripts.tests.test_check_unused_imports
+
+      - name: Check declaration use
+        run: ./scripts/check-declaration-use.sh
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Check CLI shape
+        run: python3 -m scripts.check_cli_shape
+
+      - name: Check that every unit test is in exactly one shard
+        run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"
+
+      - name: Check that Zig tests sleep no more than before
+        run: python3 -m scripts.check_test_sleeps
+
+      - name: Check that no new struct literal leaves an allocation on an error
+        run: python3 -m scripts.check_alloc_literals
+
+      - name: Check that every required check runs in the merge queue
+        run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
+
+      # A pull request without the `architecture` label may not create
+      # src/host/, src/libfx/, src/frontend/ or src/bindings/, or move a file
+      # on the move map (scripts/check-architecture-lane.sh). Build & Test
+      # needs this job, so such a pull request cannot merge. The check and
+      # the scripts it imports come from the base commit, the merge commit's
+      # first parent, checked out beside this one, so a pull request cannot
+      # pass by editing them. The labels come from the event, so adding or
+      # removing the label takes a new push. Task 11 of the fx-architect v2
+      # plan removes this step with ci/arch-v2.
+      - name: Check the architecture lane
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'architecture')
+        run: |
+          git fetch --quiet --no-tags --depth=2 origin "$GITHUB_SHA"
+          base="$(git rev-parse --verify 'HEAD^1^{commit}')"
+          head="$(git rev-parse --verify 'HEAD^{commit}')"
+          lane="$RUNNER_TEMP/architecture-lane-base"
+          git worktree add --quiet --detach --no-checkout "$lane" "$base"
+          git -C "$lane" checkout --quiet "$base" -- scripts
+          "$lane/scripts/check-architecture-lane.sh" --base "$base" --head "$head"
+
+      - name: Check formatting
+        run: zig fmt --check src/
+
+  # scripts/tests/ci_modules.txt in four parts, each module in part
+  # (line number % 4).
+  script-tests:
+    name: Script tests (part ${{ matrix.part }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-checks
+
+      - name: Test CI and release scripts
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          mapfile -t modules < <(awk -v part="$PART" 'NR % 4 == part % 4' scripts/tests/ci_modules.txt)
+          test "${#modules[@]}" -gt 0
+          python3 -m unittest "${modules[@]}"
+
+  more-script-tests:
+    name: PGSO, benchmark, and zig skill script tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-checks
+
+      - name: Test the verified download script
+        run: python3 -m unittest scripts.tests.test_download_verified
+
+      # Every PGSO driver test but test_build_step, which builds fx's IR in
+      # ReleaseSafe for about 8 minutes. The nightly and release PGSO
+      # workflows run them all (`unittest discover -s scripts/pgso/tests`).
+      - name: Test the PGSO driver
+        run: |
+          mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\.py$||')
+          python3 -m unittest "${modules[@]}"
+
+      - name: Test benchmark scripts
+        run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test benchmarks.startup_saved_sessions_test benchmarks.agent_capacity_test benchmarks.long_turn_memory_test
+
+      - name: Test the zig skill's scripts and examples
+        run: python3 -m unittest discover -s .fx/skills/zig/scripts
+
+  deprecated:
+    name: Deprecated Zig declarations
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-checks
+
+      - name: Check fx for deprecated Zig declarations
+        run: python3 .fx/skills/zig/scripts/check_deprecated.py src build.zig benchmarks tests
+
+  build:
+    name: Build fx (ReleaseSafe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-build-ReleaseSafe
+
+      # Other runners execute this binary, and their CPUs can differ from this
+      # one. A native build can emit instructions such as AVX-512 that those
+      # runners lack, so target the baseline CPU like the release builds do.
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+
+      - name: Smoke test fresh binary
+        run: scripts/smoke-binary.sh zig-out/bin/fx
+
+      - name: Check the binary's static thread-local storage
+        run: python3 -m scripts.check_static_tls zig-out/bin/fx
+
+      - name: Share the binary with E2E jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin/fx
+          if-no-files-found: error
+          retention-days: 1
+
+  stable:
+    name: Stable feature set
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-build-ReleaseSafe
+
+      - name: Check stable feature set
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix zig-out/stable
+          python3 -m scripts.check_stable --run zig-out/stable/bin/fx
+
+  unit:
+    name: Unit tests (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {shard: 0, label: "1/8"}
+          - {shard: 1, label: "2/8"}
+          - {shard: 2, label: "3/8"}
+          - {shard: 3, label: "4/8"}
+          - {shard: 4, label: "5/8"}
+          - {shard: 5, label: "6/8"}
+          - {shard: 6, label: "7/8"}
+          - {shard: 7, label: "8/8"}
+          - {shard: other, label: "other builds"}
+    env:
+      UNIT_SHARD: ${{ matrix.shard }}
+      TEST_TIMEOUT_SECONDS: 2100
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-unit-ReleaseSafe-${{ matrix.shard }}
+
+      # The zsh user profile tests in src/core/execution/command_runner.zig
+      # skip without /bin/zsh. They start interactive zsh with no terminal,
+      # where Ubuntu's global zshrc runs compinit, and on this runner compinit
+      # aborts and writes an error to stderr, so the job turns it off. The
+      # shell parity tests in src/core/shell_command/command_effect.zig use
+      # zsh too.
+      - name: Install zsh
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+
+      - name: Test
+        env:
+          # Ubuntu has sh, dash, and bash, and the step above adds zsh, so the
+          # shell parity tests fail here if any of them is missing.
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
+        run: |
+          started_at=$SECONDS
+          trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
+          # The builds of `zig build test` besides fx's own unit tests, which
+          # the shards run (build.zig `addTestOtherStep`).
+          if [ "$UNIT_SHARD" = other ]; then
+            printf 'Unit test builds besides fx'"'"'s own: zig build test-other\n'
+            # The same --test-timeout as the shards below, for the same reason
+            # (scripts/unit_test_shards.py `timeout_problems`).
+            timeout "${TEST_TIMEOUT_SECONDS}s" zig build test-other -Doptimize=ReleaseSafe --summary all --test-timeout 300s
+            exit 0
+          fi
+          # The list of every test file, so each shard compiles all of its
+          # tests; see scripts/unit_test_shards.py.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
+          mapfile -t filters < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          # The test binary prints nothing until it ends, so --test-timeout
+          # names a test that hangs, stops it, and runs the rest, instead of
+          # leaving the job silent until TEST_TIMEOUT_SECONDS. The slowest test
+          # takes about a minute.
+          timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 300s
+
+  e2e:
+    name: E2E (${{ matrix.label }})
+    needs: [plan, build]
+    if: needs.plan.outputs.e2e_count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.e2e) }}
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_REQUIRE_TMUX: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      # Some E2E files build their own Zig fixtures.
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-e2e-fixtures
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install E2E system dependencies
+        # Covers the worst case of the mirror fallback: every apt call with its
+        # retries and kill delay, one after another.
+        timeout-minutes: 24
+        run: |
+          missing=()
+          command -v tmux >/dev/null 2>&1 || missing+=(tmux)
+          command -v zsh >/dev/null 2>&1 || missing+=(zsh)
+          # cli.test.ts runs the fish completion script only where fish is installed.
+          command -v fish >/dev/null 2>&1 || missing+=(fish)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            retry() {
+              local attempt
+              for attempt in 1 2; do
+                if "$@"; then
+                  return 0
+                fi
+                if [ "$attempt" -lt 2 ]; then
+                  printf 'Dependency install attempt %s failed; retrying in 5s\n' "$attempt" >&2
+                  sleep 5
+                fi
+              done
+              return 1
+            }
+            apt_update() {
+              sudo timeout --kill-after=15s 4m apt-get \
+                -o Acquire::Retries=3 \
+                -o Acquire::http::Timeout=30 \
+                -o Acquire::https::Timeout=30 \
+                update
+            }
+            apt_install() {
+              sudo timeout --kill-after=15s 3m apt-get \
+                -o Dpkg::Use-Pty=0 \
+                install -y "${missing[@]}"
+            }
+            use_runner_mirrors() {
+              printf 'The direct Ubuntu mirror failed; updating with the runner mirror list\n' >&2
+              sudo cp "$RUNNER_TEMP/apt-mirrors.txt" "$mirrors"
+              retry apt_update
+            }
+            # Installs the missing packages. When the runner's mirror list has a
+            # direct Ubuntu mirror, the update and the first install use only that
+            # mirror, because the Azure mirror can stall after APT fetched its
+            # metadata from the direct one. If either fails, the full runner list
+            # is restored, the update runs again with retries, and the install is
+            # retried. Without that list, the update and the install use retries.
+            mirrors=/etc/apt/apt-mirrors.txt
+            if [ -f "$mirrors" ] &&
+              grep -Eq '^https?://(archive|ports)\.ubuntu\.com/' "$mirrors"
+            then
+              cp "$mirrors" "$RUNNER_TEMP/apt-mirrors.txt"
+              sudo sed -i '/:\/\/azure\..*ubuntu\.com\//d' "$mirrors"
+              if apt_update; then
+                apt_install || { use_runner_mirrors; retry apt_install; }
+              else
+                use_runner_mirrors
+                retry apt_install
+              fi
+            else
+              retry apt_update
+              retry apt_install
+            fi
+          fi
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+          zsh --version
+          fish --version
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Run the chosen E2E files
+        working-directory: tests/e2e
+        env:
+          UNITS: ${{ matrix.units }}
+          FX_E2E_NO_RETRY: "1"
+        run: |
+          read -r -a units <<< "$UNITS"
+          test "${#units[@]}" -gt 0
+          printf 'Running E2E job %s (%s units):\n' "${{ matrix.label }}" "${#units[@]}"
+          printf '  %s\n' "${units[@]}"
+          ./ci-run-files.sh "${units[@]}"
+
+  evals-helpers:
+    name: Eval helper tests
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Run deterministic eval helper and A/B harness tests
+        working-directory: tests/evals
+        env:
+          FX_SOUND: "0"
+          FX_AB_BASELINE_BIN: ""
+          FX_AB_CANDIDATE_BIN: ""
+          FX_AB_MODEL: ""
+          FX_CACHE_AB_BASELINE_BIN: ""
+          FX_CACHE_AB_CANDIDATE_BIN: ""
+          FX_CACHE_AB_MODELS: ""
+          FX_TOOLBOX_AB_BASELINE_BIN: ""
+          FX_TOOLBOX_AB_CANDIDATE_BIN: ""
+          FX_TOOLBOX_AB_MODELS: ""
+        run: |
+          bun test \
+            ./agent-quality-ab.test.ts \
+            ./agent-quality-matrix.test.ts \
+            ./auto-permission-reliability.test.ts \
+            ./eval-helpers.test.ts \
+            ./length-resend.test.ts \
+            ./prompt-cache-ab.test.ts \
+            ./shell-path-ab.test.ts \
+            ./tool-schema-ab.test.ts \
+            ./toolbox-ab.test.ts
+
+  # The one check a pull request needs. It passes only when every job above
+  # passed; the E2E jobs may be skipped only when the plan chose no file.
+  ci:
+    name: CI
+    if: always()
+    needs: [plan, shellcheck, static, script-tests, more-script-tests, deprecated, build, stable, unit, e2e, evals-helpers]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          E2E_COUNT: ${{ needs.plan.outputs.e2e_count }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys
+          results = {name: job["result"] for name, job in json.loads(os.environ["RESULTS"]).items()}
+          bad = []
+          for name, result in sorted(results.items()):
+              allowed = {"success"} | ({"skipped"} if name == "e2e" and os.environ["E2E_COUNT"] == "0" else set())
+              print(f"{name}: {result}")
+              if result not in allowed:
+                  bad.append(name)
+          if bad:
+              print("Not passed: " + ", ".join(bad))
+              sys.exit(1)
+          EOF
