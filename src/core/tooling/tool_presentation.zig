@@ -2396,7 +2396,7 @@ fn encodeSourceLabel(alloc: Allocator, raw: []const u8) ![]const u8 {
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
-pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) ![]const u8 {
+fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) ![]const u8 {
     const label = try formatPermissionLabelWithRiskNote(alloc, registry, call);
     if (label.risk_note) |note| alloc.free(note);
     return label.text;
