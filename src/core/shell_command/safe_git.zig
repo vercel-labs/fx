@@ -63,6 +63,9 @@ pub const Ready = struct {
     /// The git directory fx's discovery found for the directory, without
     /// running git; null when no repository holds it.
     git_dir: ?[]const u8 = null,
+    /// Whether config names a promisor remote, as a partial clone does: a read
+    /// there can need objects only a fetch brings, and safe git never fetches.
+    partial_clone: bool = false,
 };
 
 pub const Prepared = union(enum) {
@@ -163,7 +166,24 @@ pub fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) Check
         .names => |names| names,
         .unsupported => return refuse(.unsupported_hook_name, cwd),
     };
+    ready.partial_clone = namesPromisorRemote(listing);
     return .{ .ready = ready };
+}
+
+/// Whether the NUL-separated config names in `listing` make the repository a
+/// partial clone: `extensions.partialClone`, or a remote's `promisor` or
+/// `partialCloneFilter`. git prints section and key names in lowercase.
+fn namesPromisorRemote(listing: []const u8) bool {
+    var keys = std.mem.splitScalar(u8, listing, 0);
+    while (keys.next()) |key| {
+        if (std.ascii.eqlIgnoreCase(key, "extensions.partialclone")) return true;
+        if (!std.ascii.startsWithIgnoreCase(key, "remote.")) continue;
+        for ([_][]const u8{ ".promisor", ".partialclonefilter" }) |suffix| {
+            // `remote.<name><suffix>`: a key with no remote name names no remote.
+            if (key.len > "remote.".len + suffix.len and std.ascii.eqlIgnoreCase(key[key.len - suffix.len ..], suffix)) return true;
+        }
+    }
+    return false;
 }
 
 fn refuse(reason: Refusal, cwd: []const u8) Prepared {
@@ -265,16 +285,23 @@ fn appendCapturePrelude(arena: Allocator, argv: *std.ArrayList([]const u8), read
     try argv.appendSlice(arena, &.{ "-c", "protocol.allow=never" });
 }
 
-/// Turns off lazy fetch in `base`, for fx's own capture reads and store
-/// commands.
+/// Turns off fetching in `base`: no lazy fetch of an object a partial clone
+/// lacks, and no transport at all, which the repository's config cannot allow
+/// again (`protocol.<name>.allow` does not override `GIT_ALLOW_PROTOCOL`).
+/// git before 2.45 ignores `GIT_NO_LAZY_FETCH`; an empty allow list still
+/// stops the transport before it starts a program or a connection.
 fn blockLazyFetch(base: *std.process.Environ.Map) Allocator.Error!void {
     try base.put("GIT_NO_LAZY_FETCH", "1");
+    try base.put("GIT_ALLOW_PROTOCOL", "");
 }
 
 /// The child environment for every safe git call: a fixed PATH and locale, no
-/// prompts, pagers or optional locks, and only the variables that locate the
-/// user's own git config. Nothing else from fx's environment, such as
-/// `GIT_DIR` or `GIT_CONFIG_PARAMETERS`, reaches git.
+/// prompts, pagers, optional locks, or fetches, and only the variables that
+/// locate the user's own git config. Nothing else from fx's environment, such
+/// as `GIT_DIR` or `GIT_CONFIG_PARAMETERS`, reaches git. A fetch would start a
+/// transport the repository's config names, so no safe git command fetches;
+/// in a partial clone the agent's git goes to the reviewed shell instead
+/// (`Ready.partial_clone`).
 pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
     var map = std.process.Environ.Map.init(alloc);
     errdefer map.deinit();
@@ -285,6 +312,7 @@ pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
     try map.put("GIT_TERMINAL_PROMPT", "0");
     try map.put("GIT_PAGER", "cat");
     try map.put("PAGER", "cat");
+    try blockLazyFetch(&map);
     var key_iter: packed_words.Iter = .{ .bytes = &inherited_env_keys };
     while (key_iter.next()) |key| {
         if (io_mod.getenv(key)) |value| try map.put(key, value);
@@ -1573,7 +1601,8 @@ test "safe git environment keeps only fixed values and user config locations" {
     try std.testing.expectEqualStrings("0", env.get("GIT_OPTIONAL_LOCKS").?);
     try std.testing.expectEqualStrings("0", env.get("GIT_TERMINAL_PROMPT").?);
     try std.testing.expectEqualStrings("cat", env.get("GIT_PAGER").?);
-    try std.testing.expect(env.get("GIT_NO_LAZY_FETCH") == null);
+    try std.testing.expectEqualStrings("1", env.get("GIT_NO_LAZY_FETCH").?);
+    try std.testing.expectEqualStrings("", env.get("GIT_ALLOW_PROTOCOL").?);
     for ([_][]const u8{ "GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_EXEC_PATH" }) |key| {
         try std.testing.expect(env.get(key) == null);
     }
@@ -1771,6 +1800,40 @@ const SentinelRepo = struct {
         try std.testing.expect(try self.runs() > 0);
     }
 };
+
+test "safe git never fetches a missing object, so a partial clone's remote starts no program" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
+    // A second commit, so a history diff of the clone needs the first commit's blob, which the clone lacks.
+    try repo.write("repo/a.txt", "two\n");
+    try repo.plain(repo.repo, &.{ "add", "a.txt" });
+    try repo.commit(repo.repo);
+    try repo.plain(repo.repo, &.{ "config", "uploadpack.allowFilter", "true" });
+    const clone = try repo.path("clone");
+    try repo.plain(repo.root, &.{ "clone", "-q", "--filter=blob:none", try repo.arena.print("file://{s}", .{repo.repo}), clone });
+    // The remote's transport program records each start and fails, so a fetch never hangs the test.
+    const probe = try repo.path("transport.sh");
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = probe,
+        .data = try repo.arena.print("#!/bin/sh\necho ran >> '{s}'\nexit 1\n", .{repo.log}),
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    try repo.plain(clone, &.{ "config", "remote.origin.uploadpack", probe });
+    // A repository setting that would allow the transport again does not either.
+    try repo.plain(clone, &.{ "config", "protocol.file.allow", "always" });
+    try repo.expectBlocked(clone, .log, &.{"--stat"}, &.{ "log", "--stat" });
+}
+
+test "a promisor remote in the config listing marks a partial clone" {
+    try std.testing.expect(namesPromisorRemote("core.bare\x00remote.origin.url\x00remote.origin.promisor\x00"));
+    try std.testing.expect(namesPromisorRemote("remote.origin.partialclonefilter\x00"));
+    try std.testing.expect(namesPromisorRemote("extensions.partialclone\x00"));
+    try std.testing.expect(!namesPromisorRemote("core.bare\x00remote.origin.url\x00remote.origin.fetch\x00"));
+    try std.testing.expect(!namesPromisorRemote("remote.promisor\x00"));
+}
 
 test "safe git blocks a repository fsmonitor" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
