@@ -108,6 +108,7 @@ pub fn deinitTableRows(alloc: Allocator, rows: []TableRow) void {
 }
 
 pub const FootnoteSink = struct {
+    file_links: ?*const @import("../../file_links/file_links.zig").Targets = null,
     ctx: *anyopaque,
     register: *const fn (ctx: *anyopaque, alloc: Allocator, label: []const u8) anyerror!usize,
 };

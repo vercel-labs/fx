@@ -265,6 +265,7 @@ test {
     _ = @import("core/execution/router.zig");
     _ = @import("core/execution/yield_test_controls.zig");
     _ = @import("core/feedback/runtime.zig");
+    _ = @import("core/file_links/file_links.zig");
     _ = @import("core/flight_recorder/flight_recorder.zig");
     _ = @import("core/flight_recorder/format.zig");
     _ = @import("core/flight_recorder/gaps.zig");
