@@ -6218,6 +6218,85 @@ test "retained tool images stay out of the measured text estimate" {
     try std.testing.expectEqual(raw_text_tokens, blind.estimated_input_tokens);
 }
 
+test "a second screenshot keeps the provider's count and compacts before the request outgrows the window" {
+    // The provider counts 1.4 times fx's text estimate, as Anthropic does on
+    // replayed reasoning. Each step replays about 50,000 text tokens of
+    // reasoning. The first tool result keeps one image, the third a second
+    // one. When the second image joins, the provider had counted 140,000 for
+    // the request before, so the next one is about 190,000 of a 200,000-token
+    // window: it must compact instead of going out at the text estimate.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const image_len = try std.base64.standard.Decoder.calcSizeForSlice(test_image_base64);
+    const original = try alloc.alloc(u8, image_len);
+    defer alloc.free(original);
+    try std.base64.standard.Decoder.decode(original, test_image_base64);
+    const second = try png_downscale.testPaddedPng(alloc, original, 2 * 1024);
+    defer alloc.free(second);
+    const first_payload = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(original.len));
+    defer alloc.free(first_payload);
+    _ = std.base64.standard.Encoder.encode(first_payload, original);
+    const second_payload = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(second.len));
+    defer alloc.free(second_payload);
+    _ = std.base64.standard.Encoder.encode(second_payload, second);
+    const first_images = [_]types.ToolImage{.{ .data = first_payload, .mime_type = @constCast("image/png") }};
+    const second_images = [_]types.ToolImage{.{ .data = second_payload, .mime_type = @constCast("image/png") }};
+
+    const ids = [_][]const u8{ "screenshot-step-1", "screenshot-step-2", "screenshot-step-3" };
+    // The first body is a few hundred bytes; then 1.4 times the text estimate.
+    const inputs = [_]u64{ 100, 70_000, 140_000 };
+    var calls: [3][1]ToolCall = undefined;
+    var states: [3][]u8 = undefined;
+    var initialized: usize = 0;
+    defer for (states[0..initialized]) |state| alloc.free(state);
+    var completions: [6]FakeCompletion = undefined;
+    for (ids, 0..) |id, index| {
+        calls[index] = .{toolCall(id, "read_file", "{\"path\":\"screen.png\"}")};
+        states[index] = try alloc.print("[{{\"type\":\"reasoning\",\"text\":\"{s}\"}},{{\"type\":\"tool-call\",\"toolCallId\":\"{s}\"}}]", .{ text_utils.repeat("r", 200_000), id });
+        initialized += 1;
+        completions[index] = .{ .tool_calls = &calls[index], .provider_state_json = states[index], .usage = .{ .input_tokens = inputs[index] } };
+    }
+    completions[3] = .{ .content = "first reply after the second screenshot" };
+    completions[4] = .{ .content = "second reply" };
+    completions[5] = .{ .content = "third reply" };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const model = "provider/second-screenshot";
+    hooks.available_capability_overrides = &.{.{ .model = model, .capabilities = .{
+        .context_window = 200_000,
+        .image_input_support = .native,
+        .supports_vision = true,
+        .supports_file_input = true,
+    } }};
+    hooks.capability_overrides = hooks.available_capability_overrides;
+    hooks.permission_decisions = &.{ .once, .once, .once };
+    hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "captured screen", .tool_result_memory = .{ .tool_images = &first_images } } },
+        .{ .result = .{ .model_output = "read the screen notes" } },
+        .{ .result = .{ .model_output = "captured screen again", .tool_result_memory = .{ .tool_images = &second_images } } },
+    };
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // Requests 0 to 2 are sent as they are; the one after the second image
+    // is compacted first.
+    for (gateway.request_bodies.items[0..3], 0..) |_, index| try expectBodyNotContains(&gateway, index, "compacted_conversation");
+    var compacted = false;
+    for (gateway.request_bodies.items[3..]) |body| {
+        if (std.mem.find(u8, body, "compacted_conversation") != null) compacted = true;
+    }
+    try std.testing.expectEqual(true, compacted);
+}
+
 test "cancelled automatic compaction is retried by the next prompt" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
