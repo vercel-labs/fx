@@ -789,6 +789,794 @@ jobs:
   # ---- area: tla ---- end
 
   # ---- area: sdk ---- start
+  sdk-wasm:
+    name: SDK build (WASM)
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-sdk-wasm
+
+      - name: Build WASM surfaces (ReleaseSmall)
+        run: |
+          zig build fx-core-wasm -Dwasm-surface=core -Doptimize=ReleaseSmall
+          zig build fx-term-wasm -Dwasm-surface=term -Doptimize=ReleaseSmall
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # The SDK jobs test the modules the package ships, after wasm-opt.
+      - name: Shrink WASM surfaces with wasm-opt
+        run: |
+          npm ci --prefix sdk/tools
+          node sdk/scripts/optimize-wasm.mjs zig-out/bin/fx-core.wasm zig-out/bin/fx-term.wasm
+
+      - name: Share WASM surfaces with SDK jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-wasm
+          path: |
+            zig-out/bin/fx-core.wasm
+            zig-out/bin/fx-term.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+      # The SDK package guards job reports code size per area from this
+      # build, which keeps the function names the shipped module leaves out.
+      - name: Build fx-core.wasm with function names
+        run: zig build fx-core-wasm -Dwasm-surface=core -Doptimize=ReleaseSmall -Dlibfx-symbols=true --prefix zig-out/size-report
+
+      - name: Share it with SDK package guards
+        uses: actions/upload-artifact@v4
+        with:
+          name: size-report-wasm
+          path: zig-out/size-report/bin/fx-core.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  sdk-napi:
+    name: SDK build (N-API, ${{ matrix.platform }})
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            target_flags: -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline
+          - platform: linux-arm64
+            target_flags: -Dtarget=aarch64-linux-gnu.2.34 -Dcpu=baseline
+          - platform: darwin-x64
+            target_flags: -Dtarget=x86_64-macos -Dcpu=baseline
+          - platform: darwin-arm64
+            target_flags: -Dtarget=aarch64-macos -Dcpu=baseline
+    steps:
+      - uses: actions/checkout@v4
+
+      # build.zig locates node_api.h through the node on PATH.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-sdk-napi-${{ matrix.platform }}
+
+      - name: Build N-API addon
+        run: |
+          zig build libfx-napi -Dnapi-surface=core ${{ matrix.target_flags }}
+          mkdir -p native-addons
+          cp zig-out/lib/libfx.node native-addons/libfx.${{ matrix.platform }}.node
+
+      - name: Share the addon with SDK jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-napi-${{ matrix.platform }}
+          path: native-addons/libfx.${{ matrix.platform }}.node
+          if-no-files-found: error
+          retention-days: 1
+
+      # The SDK package guards job reports code size per area from this
+      # build, which keeps the function names the shipped module leaves out.
+      - name: Build the addon with function names
+        if: matrix.platform == 'linux-x64'
+        run: zig build libfx-napi -Dnapi-surface=core ${{ matrix.target_flags }} -Dlibfx-symbols=true --prefix zig-out/size-report
+
+      - name: Share it with SDK package guards
+        if: matrix.platform == 'linux-x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: size-report-napi
+          path: zig-out/size-report/lib/libfx.node
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  # The Linux addons publish-libfx.yml ships: ReleaseSafe, then made smaller
+  # with a profile trained on the runner (scripts/pgso/addon.py). Training runs
+  # the instrumented addon, so each one builds on a runner of its architecture.
+  # The macOS addons ship the ReleaseSafe build that sdk-napi builds.
+  sdk-napi-pgso:
+    name: SDK build (N-API PGSO, ${{ matrix.platform }})
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The pinned LLVM's linker needs Ubuntu 24.04's libxml2, as in the PGSO workflows.
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target_flags: -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target_flags: -Dtarget=aarch64-linux-gnu.2.34 -Dcpu=baseline
+    steps:
+      - uses: actions/checkout@v4
+
+      # build.zig locates node_api.h through the node on PATH.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-sdk-napi-pgso-${{ matrix.platform }}
+
+      - name: Setup LLVM
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
+      - name: Train and build the addon
+        run: python3 -m scripts.pgso.addon build --llvm-bin "${{ steps.llvm.outputs.llvm-bin }}" --output-dir "$RUNNER_TEMP/addon" --target-flags "${{ matrix.target_flags }}"
+
+      - name: Test the addon
+        run: |
+          mkdir -p zig-out/lib
+          cp "$RUNNER_TEMP/addon/candidate/libfx.node" zig-out/lib/libfx.node
+          npm run --prefix sdk test:node-napi
+
+      - name: Hold the addon within 10% of the ReleaseSafe build's speed
+        run: python3 -m scripts.pgso.addon measure --control "$RUNNER_TEMP/addon/control/libfx.node" --candidate "$RUNNER_TEMP/addon/candidate/libfx.node" --output-dir "$RUNNER_TEMP/addon-speed"
+
+      - name: Name the addon for package discovery
+        run: |
+          mkdir -p native-addons
+          cp "$RUNNER_TEMP/addon/candidate/libfx.node" native-addons/libfx.${{ matrix.platform }}.node
+
+      - name: Share the addon with SDK package guards
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-addon-pgso-${{ matrix.platform }}
+          path: native-addons/libfx.${{ matrix.platform }}.node
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Keep the build and speed evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: addon-pgso-evidence-${{ matrix.platform }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/addon/manifest.json
+            ${{ runner.temp }}/addon/logs
+            ${{ runner.temp }}/addon-speed/manifest.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Save Zig cache
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
+
+  sdk-node-wasm:
+    name: SDK (Node + WASM)
+    needs: [plan, sdk-wasm]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download WASM surfaces
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Install terminal test dependencies
+        run: npm ci --prefix sdk/node
+
+      - name: Install the durable Worlds
+        run: npm ci --prefix sdk/durable
+
+      - name: Test Node + WASM
+        run: npm run --prefix sdk test:node-wasm
+
+      - name: Test libfx Wasm integrations
+        run: |
+          node --experimental-wasm-jspi sdk/tests/test-host-tools.mjs wasm
+          node --experimental-wasm-jspi sdk/tests/test-hooks.mjs wasm
+          env LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-agent-steering.mjs wasm
+          node --experimental-wasm-jspi sdk/tests/test-core-steering-close.mjs
+          node --experimental-wasm-jspi sdk/tests/test-core-steering-tools.mjs
+          node --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm
+          node --experimental-wasm-jspi sdk/tests/test-mcp-adapter.mjs http wasm
+          node --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm
+          node --experimental-wasm-jspi sdk/tests/test-wasm-stderr.mjs
+          node --experimental-wasm-jspi sdk/tests/test-wasm-abort-effects.mjs
+          node --experimental-wasm-jspi sdk/tests/test-wasm-stream-cancel.mjs
+
+      - name: Test durable sessions on Wasm
+        run: |
+          node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm
+          env LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm
+          node --experimental-wasm-jspi sdk/tests/test-durable.mjs local wasm
+          node --experimental-wasm-jspi sdk/tests/test-agent-steering-tool.mjs wasm
+          node --experimental-wasm-jspi sdk/tests/test-durable-provider-crash.mjs wasm
+
+      - name: Type-check the TypeScript declarations
+        run: node sdk/tests/test-types.mjs
+
+  sdk-node-napi:
+    name: SDK (Node + N-API)
+    needs: [plan, sdk-napi]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download Linux addon
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-napi-linux-x64
+          path: native-addons
+
+      - name: Install the addon
+        run: |
+          mkdir -p zig-out/lib
+          cp native-addons/libfx.linux-x64.node zig-out/lib/libfx.node
+
+      - name: Test Node + N-API
+        run: npm run --prefix sdk test:node-napi
+
+      - name: Test minimal native integrations
+        run: |
+          node sdk/tests/test-minimal-api.mjs
+          node sdk/tests/test-host-tools.mjs native
+          node sdk/tests/test-hooks.mjs native
+          env LIBFX_TEST_HOOKS=1 node sdk/tests/test-agent-steering.mjs native
+          node sdk/tests/test-host-tool-cancel.mjs native
+          node sdk/tests/test-mcp-adapter.mjs stdio native
+          node sdk/tests/test-skills-adapter.mjs disk native
+
+      - name: Install the durable Worlds
+        run: npm ci --prefix sdk/durable
+
+      - name: Test durable sessions on N-API
+        run: |
+          node sdk/tests/test-vercel-storage.mjs
+          node sdk/tests/test-durable.mjs memory native
+          env LIBFX_TEST_HOOKS=1 node sdk/tests/test-durable.mjs memory native
+          node sdk/tests/test-durable.mjs local native
+          node sdk/tests/test-agent-steering-tool.mjs native
+          node sdk/tests/test-durable.mjs world native
+          node sdk/tests/test-durable-provider-crash.mjs native
+          node sdk/tests/test-durable-core.mjs memory
+          node sdk/tests/test-durable-core.mjs local
+          node sdk/tests/test-durable-core.mjs world
+          node sdk/tests/test-durable-core.mjs queue
+
+  sdk-bun:
+    name: SDK (Bun + N-API/WASM)
+    needs: [plan, sdk-wasm, sdk-napi]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ubuntu-latest
+    # About 9 minutes since the durable model check moved to sdk-model.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Download WASM surfaces
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Download native addons
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-napi-*
+          path: native-addons
+          merge-multiple: true
+
+      - name: Install the Linux addon
+        run: |
+          mkdir -p zig-out/lib
+          cp native-addons/libfx.linux-x64.node zig-out/lib/libfx.node
+
+      - name: Install terminal test dependencies
+        run: npm ci --prefix sdk/node
+
+      - name: Install the durable Worlds
+        run: npm ci --prefix sdk/durable
+
+      - name: Test Bun + N-API
+        run: bun sdk/tests/test-node-napi.mjs
+
+      - name: Test Bun + WASM
+        run: bun sdk/tests/test-node-wasm.mjs
+
+      - name: Test Bun benchmark path
+        run: |
+          bun sdk/tests/test-libfx-benchmark.mjs
+          bun sdk/tests/test-durable-harness.mjs
+
+      - name: Test durable sessions on Bun
+        run: |
+          bun sdk/tests/test-durable.mjs memory native
+          bun sdk/tests/test-durable.mjs local native
+          bun sdk/tests/test-durable-core.mjs memory
+          bun sdk/tests/test-durable-core.mjs local
+          node sdk/tests/test-durable-sigterm.mjs
+
+      - name: Test libfx on a World
+        run: |
+          # The World libfx bundles, installed above from its lockfile.
+          world_root=sdk/durable
+          node sdk/tests/test-world-persistence.mjs "$world_root" native
+          node --experimental-wasm-jspi sdk/tests/test-world-persistence.mjs "$world_root" wasm
+          bun sdk/tests/test-world-persistence.mjs "$world_root" native
+          bun sdk/tests/test-world-persistence.mjs "$world_root" wasm
+
+      - name: Test Bun cross-backend integrations
+        run: |
+          bun sdk/tests/test-agent-bootstrap.mjs auto
+          bun sdk/tests/test-checkpoint.mjs native wasm
+          bun sdk/tests/test-checkpoint.mjs wasm native
+          bun sdk/tests/test-journal.mjs native wasm
+          bun sdk/tests/test-journal.mjs wasm native
+          bun sdk/tests/test-tool-contract.mjs native
+          bun sdk/tests/test-tool-contract.mjs wasm
+          bun sdk/tests/test-host-tools.mjs native
+          bun sdk/tests/test-host-tools.mjs wasm
+          bun sdk/tests/test-host-tool-cancel.mjs native
+          bun sdk/tests/test-host-tool-cancel.mjs wasm
+          bun sdk/tests/test-mcp-adapter.mjs stdio native
+          bun sdk/tests/test-mcp-adapter.mjs http wasm
+          bun sdk/tests/test-skills-adapter.mjs disk native
+          bun sdk/tests/test-skills-adapter.mjs host wasm
+
+      - name: Check Linux addon compatibility
+        run: |
+          python3 sdk/tests/test-linux-abi.py
+          python3 sdk/scripts/check-linux-abi.py zig-out/lib/libfx.node
+          docker run --rm --network none --entrypoint /bin/bash \
+            --volume "$PWD:/workspace:ro" --workdir /workspace \
+            public.ecr.aws/lambda/nodejs@sha256:2472f0273d8848d8b2aa6528f5526b8a514b70703596199efe5a4b84d3d59b0b -euc '
+              node sdk/tests/test-native-core-ready.mjs
+              node sdk/tests/test-host-tools.mjs native
+              node sdk/tests/test-host-tool-cancel.mjs native
+            '
+
+      - name: Test Node package and backend diagnostics
+        run: |
+          node --experimental-wasm-jspi sdk/tests/test-backend-info.mjs
+          node --experimental-wasm-jspi sdk/tests/test-node-bundled-assets.mjs
+          node sdk/tests/test-node-package.mjs
+          node sdk/tests/test-term-demo-package.mjs
+          node sdk/scripts/package-libfx.mjs sdk/dist native-addons/libfx.linux-x64.node native-addons/libfx.linux-arm64.node native-addons/libfx.darwin-x64.node native-addons/libfx.darwin-arm64.node
+          node --experimental-wasm-jspi sdk/tests/test-node-async-assets.mjs sdk/dist/libfx
+          npm pack ./sdk/dist/libfx --ignore-scripts --json > "$RUNNER_TEMP/libfx-pack.json"
+          mv "$(node -p 'require(process.env.RUNNER_TEMP + "/libfx-pack.json")[0].filename')" "$RUNNER_TEMP/libfx-package.tgz"
+          mkdir -p "$RUNNER_TEMP/libfx-native"
+          for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination "$RUNNER_TEMP/libfx-native"; done
+          node sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" native esm --native-dir "$RUNNER_TEMP/libfx-native"
+          node sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" native cjs --native-dir "$RUNNER_TEMP/libfx-native"
+          node --experimental-wasm-jspi sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" wasm esm
+          node --experimental-wasm-jspi sdk/tests/test-packed-example.mjs "$RUNNER_TEMP/libfx-package.tgz" wasm cjs
+
+      - name: Test package recovery and lifecycle boundaries
+        run: |
+          node sdk/tests/test-package-resilience.mjs --package "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" \
+            --cheap-cycles 100 --tool-workflows 20 --duration-ms 5000 --concurrency 4 \
+            --json-out "${{ runner.temp }}/libfx-package-evidence/resilience.json"
+
+      - name: Install Next fixture package manager
+        run: npm install --global pnpm@11.1.1
+
+      - name: Test installed package through Next
+        env:
+          LIBFX_TEST_ARTIFACT_ROOT: ${{ runner.temp }}/libfx-package-evidence
+        run: |
+          node sdk/tests/test-next-package.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
+          node sdk/tests/test-next-package.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" --webpack
+          node sdk/tests/test-next-package.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" --next15
+
+      - name: Retain package qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libfx-next-package-evidence
+          path: |
+            ${{ runner.temp }}/libfx-package-evidence/resilience.json
+            ${{ runner.temp }}/libfx-package-evidence/libfx-next-*/*.log
+            ${{ runner.temp }}/libfx-package-evidence/libfx-next-*/results.json
+            ${{ runner.temp }}/libfx-package-evidence/libfx-trace-*/*.log
+            ${{ runner.temp }}/libfx-package-evidence/libfx-trace-*/results.json
+          if-no-files-found: ignore
+
+  # Model-checks tests/tla/sdk/ once in parallel with the SDK builds and shares
+  # the generated state graphs with the ten sdk-model driver shards.
+  sdk-model-tlc:
+    name: SDK durable models (TLC)
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk-model')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check durable sessions and write state graphs
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/sdk/check.sh
+
+      - name: Share state graphs with driver shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-model-graphs
+          path: tests/tla/sdk/graphs
+          if-no-files-found: error
+          retention-days: 1
+
+  # Drives libfx along the durable-session state graphs in ten balanced shards
+  # side by side, each about 4 to 5 minutes; see scripts/sdk-model-check.sh.
+  sdk-model:
+    name: SDK durable model drivers (shard ${{ matrix.shard }}/10)
+    needs: [plan, sdk-wasm, sdk-napi, sdk-model-tlc]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk-model')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Download WASM surfaces
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Download native addons
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-napi-*
+          path: native-addons
+          merge-multiple: true
+
+      - name: Download TLC state graphs
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-model-graphs
+          path: tests/tla/sdk/graphs
+
+      - name: Install the Linux addon
+        run: |
+          mkdir -p zig-out/lib
+          cp native-addons/libfx.linux-x64.node zig-out/lib/libfx.node
+
+      - name: Install terminal test dependencies
+        run: npm ci --prefix sdk/node
+
+      - name: Install the durable Worlds
+        run: npm ci --prefix sdk/durable
+
+      - name: Drive libfx along the durable-session models
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" scripts/sdk-model-check.sh --shard "$SHARD"
+
+  sdk-package-guards:
+    name: SDK package guards
+    needs: [plan, sdk-wasm, sdk-napi, sdk-napi-pgso]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The size check downloads the base commit's sizes (actions) and reads a
+    # pull request's labels (pull-requests).
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The size check diffs a pull request against its first parent.
+          fetch-depth: 2
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # test-package-size.mjs reads Zig's standard library for the TLS marker.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          # This job builds nothing with Zig, so it restores a small cache that
+          # the static job saves on main.
+          cache-key: pr-checks
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Download WASM surfaces
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Download the macOS addons
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-napi-darwin-*
+          path: native-addons
+          merge-multiple: true
+
+      # The profile-guided builds publish-libfx.yml ships for Linux.
+      - name: Download the Linux addons
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-addon-pgso-*
+          path: native-addons
+          merge-multiple: true
+
+      - name: Install the durable Worlds and the package test tools
+        run: |
+          npm ci --prefix sdk/durable
+          npm ci --prefix sdk/tests/tools
+
+      - name: Package libfx and its platform packages
+        run: |
+          node sdk/scripts/package-libfx.mjs sdk/dist native-addons/libfx.linux-x64.node native-addons/libfx.linux-arm64.node native-addons/libfx.darwin-x64.node native-addons/libfx.darwin-arm64.node
+          npm pack ./sdk/dist/libfx --ignore-scripts --json > "$RUNNER_TEMP/libfx-pack.json"
+          mv "$(node -p 'require(process.env.RUNNER_TEMP + "/libfx-pack.json")[0].filename')" "$RUNNER_TEMP/libfx-package.tgz"
+          mkdir -p "$RUNNER_TEMP/libfx-native"
+          for package in sdk/dist/libfx-*/; do npm pack "./$package" --ignore-scripts --pack-destination "$RUNNER_TEMP/libfx-native"; done
+
+      # With the platform package, Node.js loads no WebAssembly host code;
+      # with only the macOS package, libfx names the Linux one it needs.
+      - name: Check what Node.js loads from libfx
+        run: node sdk/tests/test-node-load-graph.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native"
+
+      - name: Check browser bundles
+        run: node sdk/tests/test-browser-bundles.mjs "$RUNNER_TEMP/libfx-package.tgz"
+
+      - name: Test the package size rules
+        run: node sdk/tests/test-package-size-rules.mjs
+
+      # Each push to main uploads its sizes below. A pull request or a merge
+      # queue commit checks its growth against the sizes of its base.
+      - name: Find the base package sizes
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/sdk-package-size-base.sh "$RUNNER_TEMP/package-size-base.json"
+
+      # The rules are in sdk/tests/package-size-rules.mjs, and the ceilings in
+      # sdk/tests/package-size-ceilings.json.
+      - name: Check package sizes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          args=(--event "$GITHUB_EVENT_NAME" --sizes-out "$RUNNER_TEMP/package-sizes.json")
+          if [ -f "$RUNNER_TEMP/package-size-base.json" ]; then
+            args+=(--base "$RUNNER_TEMP/package-size-base.json")
+          fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # Read the labels now: a re-run of the job keeps the old event payload.
+            labels="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"
+            if grep -qxF ci:size-growth <<< "$labels"; then
+              args+=(--growth-label)
+            fi
+            git diff --name-status --no-renames "$(scripts/ci-diff-base.sh)" HEAD > "$RUNNER_TEMP/changed-files.txt"
+            args+=(--changed-files "$RUNNER_TEMP/changed-files.txt")
+          fi
+          node sdk/tests/test-package-size.mjs "$RUNNER_TEMP/libfx-package.tgz" --native-dir "$RUNNER_TEMP/libfx-native" "${args[@]}"
+
+      # The sizes are written before they are judged, so a main commit over a
+      # ceiling still gives the pull requests after it a base.
+      - name: Upload the package sizes of this main commit
+        if: ${{ !cancelled() && github.event_name == 'push' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-package-sizes-${{ github.sha }}
+          path: ${{ runner.temp }}/package-sizes.json
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: warn
+
+      # Information only: which areas the libfx builds ship, as code bytes
+      # per Zig namespace, in the job summary.
+      - name: Download the builds with function names
+        uses: actions/download-artifact@v4
+        with:
+          pattern: size-report-*
+          path: size-report
+          merge-multiple: true
+
+      # The report below is information only, but this test is not: it
+      # checks that the script still reads small valid and malformed files.
+      - name: Test the code size report
+        run: node sdk/tests/test-report-namespace-sizes.mjs
+
+      # The check below must refuse a file without the names it searches.
+      - name: Test the left-out code check
+        run: node sdk/tests/test-left-out-symbols-check.mjs
+
+      # The function names in that build show code the shipped addon leaves
+      # out, even after LLVM inlines it into a caller.
+      - name: Check that the addon leaves out code libfx never runs
+        run: node sdk/tests/test-left-out-symbols.mjs size-report/libfx.node
+
+      - name: Report code size per area
+        continue-on-error: true
+        run: node sdk/scripts/report-namespace-sizes.mjs size-report/fx-core.wasm size-report/libfx.node
+
+      # The subpaths other than libfx and libfx/node have always been ES
+      # modules only, which require() loads on the Node.js versions libfx
+      # supports.
+      - name: Lint the package and its types
+        run: |
+          sdk/tests/tools/node_modules/.bin/publint "$RUNNER_TEMP/libfx-package.tgz"
+          sdk/tests/tools/node_modules/.bin/attw "$RUNNER_TEMP/libfx-package.tgz" --profile node16 --ignore-rules cjs-resolves-to-esm
+
+  sdk-browser-wasm:
+    name: SDK (Browser + WASM)
+    needs: [plan, sdk-wasm]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'sdk')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Chrome
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@v2
+
+      - name: Download WASM surfaces
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Test Browser + WASM
+        env:
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+        run: npm run --prefix sdk test:browser-wasm
+
+  examples:
+    name: Examples (${{ matrix.example }})
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.groups), 'examples')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        example: [node-chat, browser-agent, nextjs-agent, nuxt-agent]
+    defaults:
+      run:
+        working-directory: examples/${{ matrix.example }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: examples/${{ matrix.example }}/package-lock.json
+
+      - run: npm ci
+
+      - if: matrix.example == 'node-chat'
+        run: node --experimental-vm-modules --test ../shared/*.test.mjs page.test.mjs
+
+      - if: matrix.example == 'browser-agent'
+        run: node --experimental-vm-modules --test main.test.mjs
+
+      - if: matrix.example == 'nextjs-agent'
+        run: node --experimental-vm-modules --test page.test.mjs route.test.mjs
+
+      - if: matrix.example == 'nuxt-agent'
+        run: node --experimental-vm-modules --test dev.test.mjs app.test.mjs chat.test.mjs
+
+      - if: matrix.example != 'node-chat'
+        run: npm run build
   # ---- area: sdk ---- end
 
   # ---- area: product ---- start
@@ -1460,6 +2248,17 @@ jobs:
       # ---- area: tla ---- start
       # ---- area: tla ---- end
       # ---- area: sdk ---- start
+      - sdk-wasm
+      - sdk-napi
+      - sdk-napi-pgso
+      - sdk-node-wasm
+      - sdk-node-napi
+      - sdk-bun
+      - sdk-model-tlc
+      - sdk-model
+      - sdk-package-guards
+      - sdk-browser-wasm
+      - examples
       # ---- area: sdk ---- end
       # ---- area: product ---- start
       - bench-startup

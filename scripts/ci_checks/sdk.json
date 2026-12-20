@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "groups": {
+    "sdk": {
+      "covers": [
+        "src/wasm_core_main.zig",
+        "src/napi_core_main.zig",
+        "src/napi_fetch_state.zig",
+        "src/acp/",
+        "src/protocol/jsonrpc_codec.zig",
+        "src/core/hosts/",
+        "src/core/session_manager/",
+        "src/core/auth/js_host_auth.zig",
+        "src/tools/shell/browser_shell.zig",
+        "src/ui/terminal/wasm_terminal.zig"
+      ],
+      "own": [
+        "sdk/",
+        "tests/tla/sdk/",
+        "tests/tla/drivers/sdk/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/agent-process.mjs",
+        "tests/tla/drivers/drive-agents.mjs",
+        "tests/tla/drivers/drive-images.mjs",
+        "tests/tla/drivers/drive-intake.mjs",
+        "tests/tla/drivers/drive-steer.mjs",
+        "tests/tla/drivers/drive-tenants.mjs",
+        "tests/tla/drivers/drive.mjs",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/drivers/session-process.mjs",
+        "tests/tla/drivers/shared-set.mjs",
+        "tests/tla/lib/",
+        "scripts/sdk-model-check.sh",
+        "scripts/sdk-package-size-base.sh",
+        "scripts/pgso/addon.py",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "labels": [
+        "ci:sdk",
+        "ci:sdk-model"
+      ],
+      "jobs": [
+        "sdk-wasm",
+        "sdk-napi",
+        "sdk-napi-pgso",
+        "sdk-node-wasm",
+        "sdk-node-napi",
+        "sdk-bun",
+        "sdk-package-guards",
+        "sdk-browser-wasm"
+      ],
+      "why": "libfx WebAssembly and Node-API builds, Node/Bun/Browser test suites, PGSO addon qualification, and package guards."
+    },
+    "sdk-model": {
+      "covers": [
+        "src/wasm_core_main.zig",
+        "src/napi_core_main.zig",
+        "src/napi_fetch_state.zig",
+        "src/acp/",
+        "src/protocol/jsonrpc_codec.zig",
+        "src/core/hosts/",
+        "src/core/session_manager/"
+      ],
+      "own": [
+        "sdk/",
+        "tests/tla/sdk/",
+        "tests/tla/drivers/sdk/",
+        "tests/tla/drivers/lib/",
+        "tests/tla/drivers/agent-process.mjs",
+        "tests/tla/drivers/drive-agents.mjs",
+        "tests/tla/drivers/drive-images.mjs",
+        "tests/tla/drivers/drive-intake.mjs",
+        "tests/tla/drivers/drive-steer.mjs",
+        "tests/tla/drivers/drive-tenants.mjs",
+        "tests/tla/drivers/drive.mjs",
+        "tests/tla/drivers/graph.mjs",
+        "tests/tla/drivers/session-process.mjs",
+        "tests/tla/drivers/shared-set.mjs",
+        "tests/tla/lib/",
+        "scripts/sdk-model-check.sh",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh"
+      ],
+      "labels": [
+        "ci:sdk-model"
+      ],
+      "jobs": [
+        "sdk-model-tlc",
+        "sdk-model"
+      ],
+      "why": "libfx durable-session TLA+ model checks and state-graph drivers, split across ten parallel driver shards."
+    },
+    "examples": {
+      "covers": [],
+      "own": [
+        "examples/"
+      ],
+      "labels": [
+        "ci:sdk"
+      ],
+      "jobs": [
+        "examples"
+      ],
+      "why": "Standalone libfx example apps (node-chat, browser-agent, nextjs-agent, nuxt-agent)."
+    }
+  }
+}

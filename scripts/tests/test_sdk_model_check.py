@@ -13,11 +13,17 @@ from scripts.tests.workflow_text import workflow_job
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "sdk-model-check.sh"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
+PR = ROOT / ".github" / "workflows" / "pr.yml"
 LIBFX_GATE = "if: needs.ci-need.outputs.libfx == 'true'"
 
 
 def parts() -> list[tuple[str, str]]:
     listed = subprocess.run([str(SCRIPT), "--list"], cwd=ROOT, capture_output=True, text=True, check=True)
+    return [tuple(line.split("\t", 1)) for line in listed.stdout.splitlines()]
+
+
+def shards() -> list[tuple[str, str]]:
+    listed = subprocess.run([str(SCRIPT), "--list-shards"], cwd=ROOT, capture_output=True, text=True, check=True)
     return [tuple(line.split("\t", 1)) for line in listed.stdout.splitlines()]
 
 
@@ -92,6 +98,31 @@ class SdkModelCheckTests(unittest.TestCase):
         for argument in ("0", "5", "x"):
             with self.subTest(argument):
                 result = subprocess.run([str(SCRIPT), argument], cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(2, result.returncode)
+
+    def test_shards_cover_every_command_once_and_pr_runs_every_shard(self) -> None:
+        part_commands = [command for _, command in parts()]
+        shard_entries = shards()
+        shard_commands = [command for _, command in shard_entries]
+        self.assertEqual(part_commands, shard_commands)
+        expected_shards = {str(index) for index in range(1, 11)}
+        self.assertEqual(expected_shards, {shard for shard, _ in shard_entries})
+
+        pr_workflow = PR.read_text(encoding="utf-8")
+        tlc_job = workflow_job(pr_workflow, "sdk-model-tlc")
+        self.assertIn("tests/tla/sdk/check.sh", tlc_job)
+        self.assertIn("name: sdk-model-graphs", tlc_job)
+
+        pr_job = workflow_job(pr_workflow, "sdk-model")
+        matrix = re.search(r"^        shard: \[(.*)\]$", pr_job, re.MULTILINE)
+        self.assertIsNotNone(matrix)
+        self.assertEqual(sorted(expected_shards), sorted(s.strip() for s in matrix.group(1).split(",")))
+        self.assertIn('scripts/sdk-model-check.sh --shard "$SHARD"', pr_job)
+
+    def test_a_shard_out_of_range_is_refused(self) -> None:
+        for argument in ("0", "11", "x"):
+            with self.subTest(argument):
+                result = subprocess.run([str(SCRIPT), "--shard", argument], cwd=ROOT, capture_output=True, text=True)
                 self.assertEqual(2, result.returncode)
 
 

@@ -335,6 +335,14 @@ class GroupTests(unittest.TestCase):
         by_name = {group.name: group for group in groups}
         self.assertIn("e2e", by_name)
         self.assertEqual(by_name["e2e"].jobs, ("e2e",))
+        self.assertIn("sdk", by_name)
+        self.assertIn("sdk-model", by_name)
+        self.assertIn("examples", by_name)
+        # sdk-model downloads sdk-wasm and sdk-napi, which belong to sdk, so
+        # every trigger of sdk-model must also choose sdk.
+        self.assertTrue(set(by_name["sdk-model"].covers).issubset(by_name["sdk"].covers))
+        self.assertTrue(set(by_name["sdk-model"].own).issubset(by_name["sdk"].own))
+        self.assertTrue(set(by_name["sdk-model"].labels).issubset(by_name["sdk"].labels))
 
 
 class CliAllTests(unittest.TestCase):
