@@ -10903,7 +10903,7 @@ test "an unconfigured skill description is cut to the catalog's 200 characters i
 }
 
 /// Clears stale saved `ultrafast_mode` on a resumed subagent whose model's
-/// resolved catalog entry confirms it has no Ultrafast tier (R3.5). Leaves
+/// resolved catalog entry confirms it has no Ultrafast tier (RULES H2). Leaves
 /// unknown/unconfirmed catalog states alone so Ultrafast still fails closed
 /// when the catalog is unavailable.
 fn clearUnsupportedSubagentUltrafast(
