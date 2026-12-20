@@ -2444,12 +2444,25 @@ const ManualCompactUsage = struct {
     credential_source: ?types.CredentialSource,
 
     fn sink(self: *ManualCompactUsage) agent_runtime.UsageSink {
-        return .{ .context = self, .record_fn = record };
+        return .{
+            .context = self,
+            .record_fn = record,
+            .record_stopped_fn = if (comptime experiment_build.included) recordStopped else null,
+        };
     }
 
     fn record(raw: *anyopaque, receipt: *const session_usage.Receipt) void {
         const self: *ManualCompactUsage = @ptrCast(@alignCast(raw));
         self.usage_total.add(receipt.usage);
+        self.writeSession(receipt);
+    }
+
+    fn recordStopped(raw: *anyopaque, receipt: *const session_usage.Receipt) void {
+        const self: *ManualCompactUsage = @ptrCast(@alignCast(raw));
+        self.writeSession(receipt);
+    }
+
+    fn writeSession(self: *const ManualCompactUsage, receipt: *const session_usage.Receipt) void {
         const write = self.deps.record_usage orelse return;
         write(self.deps.ctx, receipt.reply(self.provider.label(), types.billingOf(self.credential_source))) catch |err| {
             debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=acp err={s}", .{@errorName(err)});
@@ -13089,4 +13102,136 @@ test "ACP manual /compact records attributed usage once in usage_total and sessi
     try std.testing.expectEqual(compact_usage, ledger.total(0).usage);
     try std.testing.expectEqual(@as(usize, 1), ledger.openRequests().len);
     try std.testing.expectEqualStrings("gen_acp_compact", ledger.openRequests()[0].requestId());
+}
+
+test "ACP manual /compact records a stopped confirmed price only with provider_usage on" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const experiments = @import("../core/config/experiments.zig");
+    const debit = try session_usage.parseDecimal("0.012");
+    const compact_usage: types.Usage = .{
+        .input_tokens = 4_500,
+        .output_tokens = 240,
+        .cache_read_tokens = 3_100,
+    };
+    const stopped_receipt = session_usage.Receipt.init(
+        compact_usage,
+        .{ .reported = .{ .unit = .usd, .value = debit } },
+        "gen_acp_compact_stop",
+    );
+    const Gateway = struct {
+        request_count: usize = 0,
+        stopped_receipt: session_usage.Receipt,
+
+        fn stream(
+            raw: ?*anyopaque,
+            _: Allocator,
+            request: agent_stream_provider.ModelRequest,
+        ) anyerror!agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.request_count += 1;
+            request.cancel_flag.store(true, .seq_cst);
+            request.attempt_evidence.stopped_receipt = self.stopped_receipt;
+            return error.Cancelled;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    defer experiments.forceForTest(.provider_usage, true);
+
+    for ([_]bool{ true, false }) |provider_usage_on| {
+        experiments.forceForTest(.provider_usage, provider_usage_on);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+
+        var store = try session_adapter.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        var state = try initTestAcpState(alloc, workspace, .auto);
+        defer state.deinit();
+        const Silent = struct {
+            fn write(_: ?*anyopaque, _: []const u8) !void {}
+        };
+        state.writer = jsonrpc.Writer.initCallback(null, Silent.write);
+
+        var gateway: Gateway = .{ .stopped_receipt = stopped_receipt };
+        state.cfg.provider_set.gateway.agent_stream = .{
+            .context = &gateway,
+            .stream_fn = Gateway.stream,
+            .trace_name = "test-gateway",
+        };
+
+        const session = &state.active_session.?;
+        session.sink = .{ .v2 = try session_adapter.Session.create(alloc, &store, workspace, .acp, .{
+            .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        }) };
+
+        const calls = [_]types.ToolCall{.{ .id = "read-1", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" }};
+        const results = [_]types.PersistedToolResult{.{
+            .tool_call_id = @constCast("read-1"),
+            .tool_name = @constCast("read_file"),
+            .status = .success,
+            .output = @constCast("notes"),
+            .output_handle = @constCast("tool-results/read-1.txt"),
+            .output_bytes = 5,
+            .stored_output_bytes = 5,
+        }};
+        const steps = [_]types.ToolExecutionStep{.{ .tool_calls = @constCast(&calls), .tool_results = @constCast(&results) }};
+        const turns = [_]types.HistoryTurn{
+            .{ .assistant = .{
+                .user = .{ .text = @constCast("exact user request") },
+                .assistant = @constCast("exact completed response\n" ++ text_utils.repeat("evidence ", 1_000)),
+                .execution = .{ .tool_steps = @constCast(&steps) },
+            } },
+            .{ .assistant = .{
+                .user = .{ .text = @constCast("second user request") },
+                .assistant = @constCast("second response"),
+            } },
+        };
+        for (turns) |turn| {
+            try session.session_rt.appendHistoryEntry(alloc, turn);
+            try session.sink.v2.commitTurn(turn, types.ConversationLanguage.default());
+        }
+
+        var msg = jsonrpc.Message{
+            .id = .{ .integer = 11 },
+            .method = "session/prompt",
+            .params_raw = "{\"sessionId\":\"session_1\",\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}]}",
+        };
+        const prompt_input: ParsedPromptInput = .{ .text = @constCast("/compact") };
+        var usage_total: types.Usage = .{};
+        const outcome = try handleManualCompact(&state, alloc, &msg, session, "normal", .auto, &prompt_input, &usage_total);
+        try std.testing.expect(outcome == .stop_reason);
+        try std.testing.expectEqual(acp_types.StopReason.cancelled, outcome.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_count);
+        // Stopped receipts must never alter ACP prompt usage_total.
+        try std.testing.expectEqual(types.Usage{}, usage_total);
+
+        const v2 = session.sink.v2;
+        const raw = (try v2.handle.state(arena)).usage;
+        if (provider_usage_on) {
+            const saved = try session_usage.decode(arena, raw orelse return error.TestExpectedUsage);
+            try std.testing.expect(saved == .ledger);
+            const ledger = &saved.ledger;
+            try std.testing.expectEqual(@as(usize, 1), ledger.rows().len);
+            try std.testing.expectEqualStrings("gateway", ledger.rows()[0].provider());
+            try std.testing.expectEqual(@as(?session_usage.Billing, .metered), ledger.rows()[0].billing);
+            try std.testing.expectEqual(@as(u32, 1), ledger.total(0).requests);
+            try std.testing.expectEqual(debit, ledger.total(0).usd.?);
+            try std.testing.expectEqual(@as(usize, 1), ledger.openRequests().len);
+            try std.testing.expectEqualStrings("gen_acp_compact_stop", ledger.openRequests()[0].requestId());
+        } else {
+            try std.testing.expect(raw == null);
+            try std.testing.expect(v2.usage == null);
+        }
+    }
 }

@@ -237,6 +237,9 @@ pub const FakeCompletion = struct {
     cancel_before_output: bool = false,
     cancel_after_chunks: bool = false,
     cancel_during_tool_stream: bool = false,
+    /// Confirmed price receipt kept on `attempt_evidence.stopped_receipt` when
+    /// `stream_error_after_chunks` ends the stream.
+    stopped_receipt: ?session_usage.Receipt = null,
     /// Set while this request is on the wire, before its answer, as when
     /// the user signs in during a resend.
     set_before_answer: ?*std.atomic.Value(bool) = null,
@@ -484,6 +487,7 @@ pub const FakeGateway = struct {
         }
         if (completion.cancel_after_chunks) request.cancel_flag.store(true, .seq_cst);
         if (completion.stream_error_after_chunks) |err| {
+            if (completion.stopped_receipt) |receipt| request.attempt_evidence.stopped_receipt = receipt;
             recordNetworkFailureEvidence(request, err);
             return err;
         }
@@ -2447,7 +2451,7 @@ pub const FakeAgentRuntimeDeps = struct {
         errdefer self.alloc.free(provider);
         const request_id: ?[]const u8 = if (source.request_id) |id| try self.alloc.dupe(u8, id) else null;
         errdefer if (request_id) |id| self.alloc.free(id);
-        try self.recorded_sources.append(self.alloc, .{ .provider = provider, .billing = source.billing, .request_id = request_id });
+        try self.recorded_sources.append(self.alloc, .{ .provider = provider, .billing = source.billing, .request_id = request_id, .price = source.price });
     }
 
     fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8, _: debug_trace.TraceContext) !void {
