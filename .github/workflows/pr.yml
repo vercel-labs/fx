@@ -4515,9 +4515,11 @@ jobs:
       - name: Run Debug fuzz search
         run: python3 -m scripts.fuzz_nightly check --target url_policy --iterations 1000
 
-  # Turns the chosen fuzz:<target> groups into a matrix of at most 256 jobs for
-  # fuzz-search. When the fuzz group ran because the fuzzing setup changed (or
-  # ci:fuzz was set) with no specific target group, every target runs 1 round.
+  # Packs the chosen fuzz:<target> groups into at most 40 jobs for fuzz-search
+  # (about 8 targets per job; 1 job for up to 8 targets), balancing runner setup
+  # against per-target compile time so all 263 targets finish in ~12-16 minutes.
+  # When the fuzz group ran because the fuzzing setup changed (or ci:fuzz was
+  # set) with no specific target group, every target runs 1 round.
   fuzz-plan:
     name: Plan fuzz search
     needs: [plan]
@@ -4535,7 +4537,7 @@ jobs:
           GROUPS: ${{ needs.plan.outputs.groups }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
-          import json, os
+          import json, math, os
 
           groups = json.loads(os.environ["GROUPS"])
           targets = sorted(g[len("fuzz:"):] for g in groups if g.startswith("fuzz:"))
@@ -4543,33 +4545,35 @@ jobs:
               registry = json.load(open("tests/fuzz/targets.json", encoding="utf-8"))
               targets = [entry["name"] for entry in registry["targets"]]
 
-          max_jobs = 256
-          if len(targets) <= max_jobs:
-              include = [{"label": name, "artifact": name, "targets": name} for name in targets]
-          else:
-              buckets = [[] for _ in range(max_jobs)]
-              for index, name in enumerate(targets):
-                  buckets[index % max_jobs].append(name)
-              include = [
-                  {
-                      "label": f"batch {index + 1}/{max_jobs}",
-                      "artifact": f"batch-{index + 1}",
-                      "targets": " ".join(bucket),
-                  }
-                  for index, bucket in enumerate(buckets)
-              ]
+          max_jobs = 40
+          targets_per_job = 8
+          job_count = min(max_jobs, max(1, math.ceil(len(targets) / targets_per_job)))
+          buckets = [[] for _ in range(job_count)]
+          for index, name in enumerate(targets):
+              buckets[index % job_count].append(name)
+          include = []
+          for index, bucket in enumerate(buckets):
+              if job_count == 1 and len(bucket) == 1:
+                  label, artifact = bucket[0], bucket[0]
+              elif job_count == 1:
+                  label, artifact = f"{len(bucket)} targets", "batch-1"
+              else:
+                  label, artifact = f"batch {index + 1}/{job_count}", f"batch-{index + 1}"
+              include.append({"label": label, "artifact": artifact, "targets": " ".join(bucket)})
           print("matrix=" + json.dumps(include))
           EOF
 
-  # Runs 1 fuzzing round per chosen decoder target (ported from the PR part of
-  # fuzz.yml and fuzz-targets.yml). Passing --budget-seconds 1 stops after the
-  # first full round once the instrumented binary finishes building.
+  # Runs 1 fuzzing round per chosen decoder target sequentially inside each
+  # batch (ported from the PR part of fuzz.yml and fuzz-targets.yml). Targets
+  # run one after another because scripts/fuzz_nightly.py owns `.zig-cache/f/`
+  # and `.zig-cache/v/` and each instrumented LLVM build already uses all CPUs
+  # and ~6 GiB RAM. Passing --budget-seconds 1 stops after the first full round.
   fuzz-search:
     name: Fuzz (${{ matrix.label }})
     needs: [plan, fuzz-plan]
     if: contains(fromJSON(needs.plan.outputs.groups), 'fuzz')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -4595,12 +4599,26 @@ jobs:
         run: |
           read -r -a targets <<< "$TARGETS"
           test "${#targets[@]}" -gt 0
+          failed=()
           for target in "${targets[@]}"; do
-            python3 -m scripts.fuzz_nightly run \
+            printf '::group::Fuzz %s\n' "$target"
+            printf '=== Fuzz target: %s ===\n' "$target"
+            if python3 -m scripts.fuzz_nightly run \
               --target "$target" \
               --out "fuzz-output/$target" \
               --budget-seconds 1
+            then
+              rm -rf "fuzz-output/$target"
+            else
+              printf '::error title=Fuzz target failed::%s\n' "$target"
+              failed+=("$target")
+            fi
+            printf '::endgroup::\n'
           done
+          if [ "${#failed[@]}" -gt 0 ]; then
+            printf 'Failed fuzz targets (%s): %s\n' "${#failed[@]}" "${failed[*]}" >&2
+            exit 1
+          fi
 
       - name: Upload failure evidence
         if: failure()

@@ -185,9 +185,45 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Builds the coverage-instrumented fuzz replay test binaries
+  # (`fuzz-coverage-fx` and `fuzz-coverage-session-manager`) in parallel with
+  # coverage-build so nightly coverage wall time stays flat.
+  coverage-fuzz-build:
+    name: Build fuzz coverage tests
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'coverage'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Name the coverage folder
+        run: printf 'COVERAGE_FOLDER=%s/fx-coverage\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Build fuzz coverage binaries
+        run: zig build install-fuzz-coverage -Doptimize=ReleaseSafe -Dcpu=baseline -Dstrip=false -Dcoverage="$COVERAGE_FOLDER"
+
+      - name: Share the fuzz coverage binaries with the coverage jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-coverage-binaries
+          path: |
+            zig-out/bin/fuzz-coverage-fx
+            zig-out/bin/fuzz-coverage-session-manager
+          if-no-files-found: error
+          retention-days: 1
+
   coverage:
     name: Coverage (${{ strategy.job-index }})
-    needs: coverage-build
+    needs: [coverage-build, coverage-fuzz-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -210,8 +246,14 @@ jobs:
           name: fx-linux-x86_64-coverage
           path: zig-out/bin
 
+      - name: Download fuzz coverage binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: fuzz-coverage-binaries
+          path: zig-out/bin
+
       - name: Restore executable mode
-        run: chmod +x zig-out/bin/fx
+        run: chmod +x zig-out/bin/fx zig-out/bin/fuzz-coverage-fx zig-out/bin/fuzz-coverage-session-manager
 
       # Some E2E files build their own Zig fixtures.
       - name: Setup Zig

@@ -40,12 +40,14 @@ class RecordedTests(unittest.TestCase):
 
 
 class SourceFileTests(unittest.TestCase):
-    def test_every_inlined_frame_under_src_counts(self) -> None:
+    def test_every_inlined_frame_under_src_counts_and_harness_files_are_excluded(self) -> None:
         output = "\n".join(
             [
                 "0x0000000000401000",
                 "/work/fx/src/core/shared/io.zig:12",
                 "/work/fx/src/core/session/session.zig:40 (discriminator 2)",
+                "/work/fx/src/coverage_test_runner.zig:125",
+                "/work/fx/src/coverage_runtime.zig:76",
                 "/opt/zig/lib/std/debug.zig:511",
                 "0x0000000000402000",
                 "??:0",
@@ -120,7 +122,7 @@ class MergeTests(unittest.TestCase):
 
 
 class GroupCoverageTests(unittest.TestCase):
-    def test_plan_packs_commands_and_libfx_groups_and_skips_other_measure_kinds(self) -> None:
+    def test_plan_packs_commands_libfx_and_zig_test_groups_and_skips_e2e_and_unmeasured(self) -> None:
         manifest = [{"file": "a.test.ts", "weight": 400}, {"file": "b.test.ts", "weight": 400}]
         groups = [
             select_checks.Group("tla-agents", ("src/core/agents/",), (), measure=select_checks.Measure("commands", ("bun test ./x",)), seconds=500),
@@ -131,7 +133,7 @@ class GroupCoverageTests(unittest.TestCase):
         ]
         jobs = coverage_map.plan(manifest, ["a.test.ts", "b.test.ts"], 900, groups)
         flat = sorted(check for job in jobs for check in job)
-        self.assertEqual(flat, ["e2e:a.test.ts", "e2e:b.test.ts", "group:sdk", "group:tla-agents"])
+        self.assertEqual(flat, ["e2e:a.test.ts", "e2e:b.test.ts", "group:fuzz:x", "group:sdk", "group:tla-agents"])
 
     def test_check_commands_handles_group_commands_and_libfx_and_refuses_others(self) -> None:
         groups = {
@@ -225,6 +227,84 @@ class GroupCoverageTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(result["checks"], {"group:tla-x": ["src/a.zig", "src/b.zig"]})
         self.assertEqual(result["failed"], ["group:tla-x"])
+
+    def test_zig_test_spec_routes_fx_and_session_manager_and_refuses_unknown(self) -> None:
+        groups = {
+            "fuzz:url_policy": select_checks.Group("fuzz:url_policy", (), (), measure=select_checks.Measure("zig-test", "url_policy")),
+            "fuzz:snapshot_state": select_checks.Group("fuzz:snapshot_state", (), (), measure=select_checks.Measure("zig-test", "snapshot_state")),
+            "fuzz:missing": select_checks.Group("fuzz:missing", (), (), measure=select_checks.Measure("zig-test", "missing")),
+        }
+        targets = {
+            "url_policy": ("fx", "url policy test"),
+            "snapshot_state": ("session_manager", "snapshot state test"),
+        }
+        fx_bin, fx_argv = coverage_map.zig_test_spec("group:fuzz:url_policy", groups, targets, pathlib.Path("zig-out/bin/fx"))
+        self.assertEqual(fx_bin, pathlib.Path("zig-out/bin/fuzz-coverage-fx"))
+        self.assertEqual(fx_argv, ["zig-out/bin/fuzz-coverage-fx", "--test-filter", "url policy test"])
+
+        sm_bin, sm_argv = coverage_map.zig_test_spec("group:fuzz:snapshot_state", groups, targets, pathlib.Path("zig-out/bin/fx"))
+        self.assertEqual(sm_bin, pathlib.Path("zig-out/bin/fuzz-coverage-session-manager"))
+        self.assertEqual(sm_argv, ["zig-out/bin/fuzz-coverage-session-manager", "--test-filter", "snapshot state test"])
+
+        with self.assertRaises(coverage_map.MapError):
+            coverage_map.zig_test_spec("group:fuzz:missing", groups, targets, pathlib.Path("zig-out/bin/fx"))
+
+    def test_run_measures_zig_test_groups_with_isolated_dirs_and_per_binary_symbolize(self) -> None:
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        folder = root / "cov"
+        folder.mkdir()
+        (root / "tests" / "fuzz").mkdir(parents=True)
+        (root / "tests" / "fuzz" / "targets.json").write_text(
+            '{"targets": ['
+            '{"name": "t_fx", "module": "fx", "test": "fx fuzz test", "iterations": 10},'
+            '{"name": "t_sm", "module": "session_manager", "test": "sm fuzz test", "iterations": 10}'
+            ']}\n',
+            encoding="utf-8",
+        )
+        groups = [
+            select_checks.Group("fuzz:t_fx", ("src/a.zig",), (), measure=select_checks.Measure("zig-test", "t_fx")),
+            select_checks.Group("fuzz:t_sm", ("src/sm.zig",), (), measure=select_checks.Measure("zig-test", "t_sm")),
+        ]
+        seen_dirs: set[str] = set()
+        symbolized_bins: list[pathlib.Path] = []
+
+        def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            env = kwargs["env"]
+            assert isinstance(env, dict)
+            cov_dir = pathlib.Path(env["FX_COVERAGE_DIR"])
+            seen_dirs.add(str(cov_dir))
+            if argv[0].endswith("fuzz-coverage-fx"):
+                (cov_dir / "10.cov").write_bytes(struct.pack("<Q", 0x100))
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            (cov_dir / "11.cov").write_bytes(struct.pack("<Q", 0x200))
+            return subprocess.CompletedProcess(argv, 1, b"", b"")
+
+        def fake_symbolize(binary: pathlib.Path, addrs: set[int]) -> dict[int, set[str]]:
+            symbolized_bins.append(binary)
+            if binary.name == "fuzz-coverage-fx":
+                return {0x100: {"src/a.zig"}}
+            return {0x200: {"src/sm.zig"}}
+
+        err = io.StringIO()
+        with mock.patch.object(coverage_map.child_process, "run", side_effect=fake_run), mock.patch.object(
+            coverage_map, "symbolize", side_effect=fake_symbolize
+        ), redirect_stderr(err):
+            result = coverage_map.run(
+                pathlib.Path("zig-out/bin/fx"),
+                folder,
+                ["group:fuzz:t_fx", "group:fuzz:t_sm"],
+                groups=groups,
+                root=root,
+                workers=2,
+            )
+        self.assertEqual(len(seen_dirs), 2)
+        self.assertEqual(sorted(b.name for b in symbolized_bins), ["fuzz-coverage-fx", "fuzz-coverage-session-manager"])
+        self.assertEqual(
+            result["checks"],
+            {"group:fuzz:t_fx": ["src/a.zig"], "group:fuzz:t_sm": ["src/sm.zig"]},
+        )
+        self.assertEqual(result["failed"], ["group:fuzz:t_sm"])
+        self.assertEqual(list(folder.iterdir()), [])
 
 
 if __name__ == "__main__":

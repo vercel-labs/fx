@@ -395,6 +395,8 @@ class GroupTests(unittest.TestCase):
             {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"commands": []}}}},
             {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"libfx": []}}}},
             {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"libfx": ["   "]}}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"zig-test": ""}}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"zig-test": ["a"]}}}},
             {"version": 1, "groups": {"g": {"covers": ["src/a/"], "seconds": 0}}},
             {"version": 1, "groups": {"g": {"covers": ["src/a/"], "seconds": True}}},
         ]

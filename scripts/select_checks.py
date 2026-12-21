@@ -249,15 +249,11 @@ def _parse_measure(raw: object, source: str, name: str) -> Measure:
         if not isinstance(value, list) or not value or not all(isinstance(item, str) and item.strip() for item in value):
             raise SelectError(f"{source}: {name}.measure.{kind} must be a non-empty list of non-empty shell commands")
         return Measure(kind, tuple(value))
-    # Reserved kind ("zig-test"): accept string, list of strings, or dict
-    # so the next helper can populate it without changing the selector schema.
-    if isinstance(value, str):
-        return Measure(kind, value)
-    if isinstance(value, list) and all(isinstance(item, str) and item for item in value):
-        return Measure(kind, tuple(value))
-    if isinstance(value, dict):
-        return Measure(kind, value)
-    raise SelectError(f"{source}: {name}.measure.{kind} must be a string, list of strings, or object")
+    if kind == "zig-test":
+        if isinstance(value, str) and value.strip():
+            return Measure(kind, value)
+        raise SelectError(f"{source}: {name}.measure.zig-test must be a non-empty fuzz target name")
+    raise SelectError(f"{source}: {name}.measure has unknown kind {kind!r}")
 
 
 def resolve_e2e_measure(root: pathlib.Path, value: object, source: str = GROUPS) -> list[str]:

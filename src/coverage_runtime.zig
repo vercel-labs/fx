@@ -49,6 +49,7 @@ const DlPhdrInfo = extern struct {
 const DlIterateCallback = *const fn (*DlPhdrInfo, usize, ?*anyopaque) callconv(.c) c_int;
 
 extern "c" fn getpid() c_int;
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 extern "c" fn open(path: [*:0]const u8, flags: c_int, ...) c_int;
 extern "c" fn ftruncate(fd: c_int, length: i64) c_int;
 extern "c" fn mmap(addr: ?*anyopaque, length: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) *anyopaque;
@@ -99,12 +100,16 @@ fn openTable() void {
     opened = true;
     if (builtin.target.os.tag != .linux or @sizeOf(usize) != 8) return;
     load_slide = detectLoadSlide();
-    const dir: [:0]const u8 = coverage_options.dir ++ "";
+    const default_dir: [:0]const u8 = coverage_options.dir ++ "";
+    const dir_ptr: [*:0]const u8 = if (getenv("FX_COVERAGE_DIR")) |env_dir|
+        (if (env_dir[0] != 0) env_dir else default_dir.ptr)
+    else
+        default_dir.ptr;
     var path: [4096]u8 = undefined;
     const written = if (load_slide == 0)
-        snprintf(&path, path.len, "%s/%d.cov", dir.ptr, getpid())
+        snprintf(&path, path.len, "%s/%d.cov", dir_ptr, getpid())
     else
-        snprintf(&path, path.len, "%s/%d-%zx.cov", dir.ptr, getpid(), load_slide);
+        snprintf(&path, path.len, "%s/%d-%zx.cov", dir_ptr, getpid(), load_slide);
     if (written <= 0 or written >= path.len) return;
     const o_rdwr = 0o2;
     const o_creat = 0o100;

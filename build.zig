@@ -136,7 +136,7 @@ pub fn build(b: *std.Build) void {
     attachColdBlobs(b, exe.root_module);
     attachProtocol(b, exe.root_module);
     if (coverage_dir) |dir| {
-        attachCoverage(b, exe, target, optimize, dir, false);
+        attachCoverage(b, exe, target, optimize, dir, null);
     }
     b.installArtifact(exe);
 
@@ -282,23 +282,36 @@ pub fn build(b: *std.Build) void {
         "fuzz",
         "Replay the fuzz targets' saved inputs; add --fuzz=N to search N new inputs",
     );
-    const fuzz_root = b.createModule(.{
-        .root_source_file = b.path("src/fuzz_targets.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    attachColdBlobs(b, fuzz_root);
-    attachProtocol(b, fuzz_root);
-    fuzz_root.addImport("build_options", build_options.createModule());
-    fuzz_root.addImport("fuzz_corpus", fuzz_corpus);
-    fuzz_root.addImport("fuzz_seed", fuzz_seed);
-    fuzz_root.addImport("session_manager", session_manager);
-    fuzz_root.addImport("test_paths", test_paths_module);
+    const build_options_module = build_options.createModule();
+    const fuzz_root = createFuzzFxRoot(b, target, optimize, build_options_module, fuzz_corpus, fuzz_seed, session_manager, test_paths_module);
     addFuzzStep(b, fuzz_step, fuzz_corpora, fuzz_target, .{
         .fx = fuzz_root,
         .session_manager = session_manager,
     });
+
+    // Nightly coverage measurement builds one test executable per fuzz module
+    // (fx and session_manager) with the coverage recorder linked in and a
+    // runtime `--test-filter` runner, so every fuzz target replays its saved
+    // corpus in normal test mode without recompiling or linking libfuzzer.
+    const fuzz_coverage_step = b.step(
+        "install-fuzz-coverage",
+        "Install the coverage-instrumented fuzz replay test binaries",
+    );
+    const fuzz_coverage_session_manager = sessionManagerModule(b, target, optimize, null, false, fuzz_corpora);
+    const fuzz_coverage_fx_root = createFuzzFxRoot(
+        b,
+        target,
+        optimize,
+        build_options_module,
+        fuzz_corpus,
+        fuzz_seed,
+        session_manager,
+        test_paths_module,
+    );
+    addFuzzCoverageStep(b, fuzz_coverage_step, fuzz_corpora, .{
+        .fx = fuzz_coverage_fx_root,
+        .session_manager = fuzz_coverage_session_manager,
+    }, target, optimize, coverage_dir);
 
     if (wasm_surface != .none) {
         addWasmArtifact(b, wasm_surface, git_commit, app_version, update_channel, libfx_symbols);
@@ -669,7 +682,7 @@ fn attachCoverage(
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
     coverage_dir: []const u8,
-    pic: bool,
+    pic: ?bool,
 ) void {
     const coverage_options = b.addOptions();
     coverage_options.addOption([]const u8, "dir", coverage_dir);
@@ -1124,6 +1137,81 @@ fn addFuzzStep(
             .use_llvm = true,
         });
         step.dependOn(&runTests(b, tests).step);
+    }
+}
+
+fn createFuzzFxRoot(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    build_options_module: *std.Build.Module,
+    fuzz_corpus: *std.Build.Module,
+    fuzz_seed: *std.Build.Module,
+    session_manager: *std.Build.Module,
+    test_paths_module: *std.Build.Module,
+) *std.Build.Module {
+    const fuzz_root = b.createModule(.{
+        .root_source_file = b.path("src/fuzz_targets.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    attachColdBlobs(b, fuzz_root);
+    attachProtocol(b, fuzz_root);
+    fuzz_root.addImport("build_options", build_options_module);
+    fuzz_root.addImport("fuzz_corpus", fuzz_corpus);
+    fuzz_root.addImport("fuzz_seed", fuzz_seed);
+    fuzz_root.addImport("session_manager", session_manager);
+    fuzz_root.addImport("test_paths", test_paths_module);
+    return fuzz_root;
+}
+
+/// Installs one coverage-instrumented test binary per fuzz module
+/// (`fuzz-coverage-fx` and `fuzz-coverage-session-manager`) with
+/// `src/coverage_test_runner.zig` so `scripts/coverage_map.py` can replay each
+/// fuzz target's saved corpus individually via `--test-filter`.
+fn addFuzzCoverageStep(
+    b: *std.Build,
+    step: *std.Build.Step,
+    corpora: []const FuzzCorpus,
+    roots: FuzzRoots,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    coverage_dir: ?[]const u8,
+) void {
+    var fx_filters: std.ArrayList([]const u8) = .empty;
+    var session_manager_filters: std.ArrayList([]const u8) = .empty;
+    for (corpora) |corpus| {
+        const filters = switch (corpus.target.module) {
+            .fx => &fx_filters,
+            .session_manager => &session_manager_filters,
+        };
+        filters.append(b.allocator, corpus.target.@"test") catch |err|
+            std.process.fatal("could not collect the fuzz coverage tests: {t}", .{err});
+    }
+
+    const binaries = [_]struct {
+        name: []const u8,
+        root: *std.Build.Module,
+        filters: []const []const u8,
+    }{
+        .{ .name = "fuzz-coverage-fx", .root = roots.fx, .filters = fx_filters.items },
+        .{ .name = "fuzz-coverage-session-manager", .root = roots.session_manager, .filters = session_manager_filters.items },
+    };
+    for (binaries) |binary| {
+        if (binary.filters.len == 0) continue;
+        const tests = b.addTest(.{
+            .name = binary.name,
+            .root_module = binary.root,
+            .filters = binary.filters,
+            .test_runner = .{ .path = b.path("src/coverage_test_runner.zig"), .mode = .simple },
+            .use_llvm = true,
+        });
+        if (coverage_dir) |dir| {
+            attachCoverage(b, tests, target, optimize, dir, null);
+        }
+        const install = b.addInstallArtifact(tests, .{ .dest_sub_path = binary.name });
+        step.dependOn(&install.step);
     }
 }
 
