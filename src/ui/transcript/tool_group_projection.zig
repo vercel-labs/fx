@@ -8418,13 +8418,16 @@ fn writeGroupBlock(
     }
 
     // A group left with one row needs no summary above it: the row is the
-    // header, so nothing is said twice. A subagent start keeps its header so
-    // an immediately following wait row never shifts `Started <agent>` down
-    // by one row (UI-9.1). Collapsed groups also keep their header when the
-    // lone row lists names or combines commands.
+    // header, so nothing is said twice. A named subagent row keeps its header
+    // across streaming, completion, failure, and follow-up calls so an
+    // immediately following wait never shifts `Started <agent>` down (UI-9.1)
+    // and flipping `row.starts` from true to false never drops the header and
+    // shrinks the live group (`ToolRows.tla` LinesNeverShrink, UI-3.6).
+    // Collapsed groups also keep their header when the lone row lists names or
+    // combines commands.
     const lone = if (rows.items.len == 1) &rows.items[0] else null;
     const single_row: ?*const StoryRow = if (lone) |row|
-        if (!focused_in_group and !row.starts and (!collapse_tool_calls or (row.identity.kind != .commands and !rowListsNames(row)))) row else null
+        if (!focused_in_group and row.identity.kind != .subagent and (!collapse_tool_calls or (row.identity.kind != .commands and !rowListsNames(row)))) row else null
     else
         null;
     const single_text: ?StoryRowText = if (single_row) |row| try storyRowText(scratch, row, style, cols) else null;
@@ -17222,7 +17225,7 @@ test "a wait the user stopped reads as stopping the wait, never as cancelling th
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         try std.testing.expect(std.mem.find(u8, text, "Stopped waiting") == null);
-        try std.testing.expect(std.mem.startsWith(u8, std.mem.trim(u8, text, "\n"), "● Cancelled lander"));
+        try std.testing.expect(std.mem.find(u8, text, "└ Cancelled lander") != null);
     }
 }
 
@@ -17675,7 +17678,7 @@ test "messages keep their own lines when no row of the group reads as a wait" {
         subagentDetailForTest(4, "{\"action\":\"message\",\"agent\":\"lander\",\"message\":\"Merge it\"}", .completed),
     };
     details[0].subagent_started = true;
-    try expectLiveAndResumedRowsForTest(alloc, &entries, &details, "● Messaged lander\n● Message from lander");
+    try expectLiveAndResumedRowsForTest(alloc, &entries, &details, "● Messaged a subagent\n└ Messaged lander\n● Message from lander");
 }
 
 test "a wait with no presentation group is alone in its run only when no call follows it, past any report" {
@@ -19800,14 +19803,14 @@ test "single-agent and multi-agent batch close rows fold consistently and collap
         details[0].subagent_started = true;
         const running_text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(running_text);
-        try std.testing.expectEqualStrings("● Closing a", std.mem.trim(u8, running_text, "\n"));
+        try std.testing.expectEqualStrings("● Used a subagent\n└ Closing a", std.mem.trim(u8, running_text, "\n"));
 
         details[1].outcome = .completed;
         var done_entries = entries;
         done_entries[1].raw_bytes.bytes = "● closed a\n";
         const done_text = try groupTextForTest(alloc, &done_entries, &details);
         defer alloc.free(done_text);
-        try std.testing.expectEqualStrings("● Closed a", std.mem.trim(u8, done_text, "\n"));
+        try std.testing.expectEqualStrings("● Used a subagent\n└ Closed a", std.mem.trim(u8, done_text, "\n"));
     }
 
     // A failed batch close retried with the same `agents` collapses to the 2nd try.
@@ -20887,5 +20890,79 @@ test "compact tool group spec: queued call is either a visible row or counted in
             "● Ran commands · preparing 1 call\n├ Ran ./tst110-fast.sh\n└ Running ./tst110-stream.sh",
             std.mem.trim(u8, capped.entry_actions.items[0].override.bytes, "\n"),
         );
+    }
+}
+
+test "compact tool group spec: named subagent row never shrinks from 2 lines to 1 across completion, failure, or follow-up" {
+    const alloc = std.testing.allocator;
+    const msg_args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"go\"}";
+
+    // 1. Running message (guessed as starting) -> completed with subagent_started=false
+    // (e.g. after compaction when the agent was already open): stays 2 lines (UI-3.6).
+    {
+        var entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Messaging reviewer\n", .class = .tool_status } },
+        };
+        var details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, msg_args, null),
+        };
+        const running = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(running);
+        try std.testing.expectEqualStrings("● Starting a subagent\n└ Starting reviewer", std.mem.trim(u8, running, "\n"));
+
+        entries[0].raw_bytes.bytes = "● Messaged reviewer\n";
+        details[0].outcome = .completed;
+        const done = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(done);
+        try std.testing.expectEqualStrings("● Messaged a subagent\n└ Messaged reviewer", std.mem.trim(u8, done, "\n"));
+    }
+
+    // 2. Starting a subagent that fails: stays 2 lines with ✗ · 1 failed (UI-3.6, UI-4.8).
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Failed subagent · not found\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, msg_args, .failed),
+        };
+        const failed = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(failed);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, std.mem.trim(u8, failed, "\n"), "\n") + 1);
+        try std.testing.expect(std.mem.find(u8, failed, "✗ · 1 failed") != null);
+    }
+
+    // 3. Starting a subagent then sending a second message to it in the same group: stays 2 lines.
+    {
+        const entries = [_]TranscriptEntry{
+            waitChainEntryForTest(1, "sent to reviewer · go"),
+            waitChainEntryForTest(2, "sent to reviewer · follow up"),
+        };
+        var details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, msg_args, .completed),
+            subagentDetailForTest(2, msg_args, .completed),
+        };
+        details[0].subagent_started = true;
+        const before = try groupTextForTest(alloc, entries[0..1], details[0..1]);
+        defer alloc.free(before);
+        const after = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(after);
+        try std.testing.expectEqualStrings("● Started a subagent\n└ Started reviewer", std.mem.trim(u8, before, "\n"));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, std.mem.trim(u8, after, "\n"), "\n") + 1);
+    }
+
+    // 4. Starting a subagent then closing it in the same group: stays 2 lines.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Messaged reviewer\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● closed reviewer\n", .class = .tool_status } },
+        };
+        var details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, msg_args, .completed),
+            subagentDetailForTest(2, "{\"action\":\"close\",\"agents\":[\"reviewer\"]}", .completed),
+        };
+        details[0].subagent_started = true;
+        const after = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(after);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, std.mem.trim(u8, after, "\n"), "\n") + 1);
     }
 }
