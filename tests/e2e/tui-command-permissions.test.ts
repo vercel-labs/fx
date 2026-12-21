@@ -21,7 +21,7 @@ import {
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
@@ -585,7 +585,7 @@ function expectTraceOrder(trace: string, markers: string[]) {
 }
 
 function createIsolatedRoot(baseDir = tmpdir()): IsolatedRoot {
-  const root = realpathSync(mkdtempSync(join(baseDir, "fx-command-permissions-e2e-")));
+  const root = makeSkillFixtureRoot("0-", baseDir);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const hostileBin = join(root, "hostile-bin");

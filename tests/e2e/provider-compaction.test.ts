@@ -9,7 +9,7 @@ process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers, blockKeyOf } = await import("./provider-compaction-gateway");
 const { TmuxSession, shellQuote, tmuxAvailable } = await import("./tmux-helpers");
 const { bunSpawnFx, bunSpawnFxSync } = await import("./fx-spawn");
-const { FX_BIN } = await import("../evals/eval-helpers");
+const { FX_BIN, makeSkillFixtureRoot } = await import("../evals/eval-helpers");
 type Gateway = ReturnType<typeof startProviderGateway>;
 
 // Claude 4.6 and later, and OpenAI GPT-6 and later, bind each reply's
@@ -47,7 +47,7 @@ type Session = {
 };
 
 function fixture(model: string) {
-  const root = mkdtempSync(join(tmpdir(), `fx-provider-compaction-${model.replace(/\W+/g, "-")}-`));
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home"), cwd = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
   mkdirSync(cwd, { mode: 0o700 });
