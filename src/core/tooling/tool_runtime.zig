@@ -6915,7 +6915,7 @@ test "executeToolCall searches large files in normal runtime" {
 
     // A 260 KiB file, its second line one long run, is searched in full.
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
-    try std.testing.expectEqualStrings("[grep] 1 matches for needle\n - oversized/huge.txt:1: needle hidden\n", result.model_output);
+    try std.testing.expectEqualStrings("[grep] 1 matches for needle\noversized/huge.txt\n  1: needle hidden\n", result.model_output);
 
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
@@ -6996,7 +6996,7 @@ test "executeToolCall preserves explicit ignored directory grep roots" {
     });
 
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
-    try expectContains(result.model_output, "node_modules/pkg/index.js:1: needle module");
+    try expectContains(result.model_output, "node_modules/pkg/index.js\n  1: needle module\n");
 }
 
 test "effective command timeout uses the earlier remaining budget" {

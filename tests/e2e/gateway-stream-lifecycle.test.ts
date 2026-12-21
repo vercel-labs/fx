@@ -5413,7 +5413,7 @@ describe("gateway stream lifecycle", () => {
       expect(globOutput).toContain("made-in-batch/found.txt");
       expect(globOutput).not.toContain("Not executed");
       const grepOutput = toolResultOutput(gateway.requests[1]!.body, "grep_made");
-      expect(grepOutput).toContain(`made-in-batch/found.txt:1: ${marker}`);
+      expect(grepOutput).toContain(`made-in-batch/found.txt\n  1: ${marker}`);
       expect(grepOutput).not.toContain("Not executed");
       expect(withoutCallDetails(parseAskJson(result.stdout).tool_calls)).toEqual([
         expect.objectContaining({ name: "shell", status: "success" }),
