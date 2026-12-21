@@ -509,6 +509,17 @@ fn tokenize(
                 literal_start = i;
                 continue;
             }
+            // In a table cell, an unfinished angle autolink that already has
+            // its `:` or `@` would drop `<` when `>` arrives, narrowing the
+            // cell (`expectOpenCellNeverNarrows`). Skip `<` now, just as
+            // `openEndLinkOpener` skips `[`.
+            if (mode.isOpenEnd() and table_cell and limit == text.len and angleAutolinkHasDelimiter(text[0..limit], i)) {
+                try flushLiteral(alloc, text, tokens, literal_start, i);
+                i += 1;
+                literal_start = i;
+                rule_fired = true;
+                continue;
+            }
             if (first_unfinished == null and angleBracketStillOpen(text, i)) first_unfinished = i;
             link_gate.extend(i, angleAutolinkCandidateEnd(text, i));
         }
@@ -1872,6 +1883,61 @@ fn isValidAngleAutolinkEmailDomainLabel(label: []const u8) bool {
     return true;
 }
 
+/// True when `text[i..]` starts with `<`, already holds its URI `:` or email
+/// `@`, and can still finish as a valid angle autolink (`parseAngleAutolink`)
+/// once a closing `>` arrives.
+fn angleAutolinkHasDelimiter(text: []const u8, i: usize) bool {
+    if (i >= text.len or text[i] != '<') return false;
+    const value = text[i + 1 ..];
+    if (value.len == 0 or value.len > ansi.max_link_url_bytes) return false;
+    const uri_ok = isValidAngleAutolinkUriPrefixWithColon(value);
+    const email_ok = value.len + "mailto:".len <= ansi.max_link_url_bytes and isValidAngleAutolinkEmailPrefixWithAt(value);
+    if (!uri_ok and !email_ok) return false;
+    return text_utils.isLinkAddressText(value);
+}
+
+fn isValidAngleAutolinkUriPrefixWithColon(value: []const u8) bool {
+    var colon: usize = 0;
+    while (colon < value.len and value[colon] != ':') : (colon += 1) {}
+    if (colon < 2 or colon > 32 or colon == value.len or !tu.isAsciiAlpha(value[0])) return false;
+    for (value[1..colon]) |byte| {
+        if (!tu.isAsciiAlphaNumeric(byte) and byte != '+' and byte != '-' and byte != '.') return false;
+    }
+    for (value[colon + 1 ..]) |byte| {
+        if (byte <= ' ' or byte == '<' or byte == '>') return false;
+    }
+    return true;
+}
+
+fn isValidAngleAutolinkEmailPrefixWithAt(value: []const u8) bool {
+    var at_index: ?usize = null;
+    for (value, 0..) |byte, index| {
+        if (byte == '@') {
+            if (at_index != null) return false;
+            at_index = index;
+        }
+    }
+    const at = at_index orelse return false;
+    if (at == 0) return false;
+    for (value[0..at]) |byte| if (!isAngleAutolinkEmailLocalByte(byte)) return false;
+
+    const domain = value[at + 1 ..];
+    var label_start: usize = 0;
+    for (domain, 0..) |byte, index| {
+        if (byte == '.') {
+            if (!isValidAngleAutolinkEmailDomainLabel(domain[label_start..index])) return false;
+            label_start = index + 1;
+        }
+    }
+    const tail = domain[label_start..];
+    if (tail.len == 0) return true;
+    if (tail.len > 63 or !tu.isAsciiAlphaNumeric(tail[0])) return false;
+    for (tail[1..]) |byte| {
+        if (!tu.isAsciiAlphaNumeric(byte) and byte != '-') return false;
+    }
+    return true;
+}
+
 fn codeSpanUrlEnd(content: []const u8) ?usize {
     const scheme_len: usize = if (std.mem.startsWith(u8, content, "https://"))
         "https://".len
@@ -2083,6 +2149,12 @@ test "an open table cell holds what the next bytes can still turn into narrower 
         .{ .in = "a ``b`", .prose = "a b`", .cell = "a b" },
         .{ .in = "a ``b``", .prose = "a b", .cell = "a b" },
         .{ .in = "a ``b```", .prose = "a b```", .cell = "a b```" },
+        .{ .in = "see <https://fx.sh", .prose = "see <https://fx.sh", .cell = "see https://fx.sh" },
+        .{ .in = "see <https://fx.sh>", .prose = "see https://fx.sh", .cell = "see https://fx.sh" },
+        .{ .in = "see <user@example.com", .prose = "see <user@example.com", .cell = "see user@example.com" },
+        .{ .in = "see <user@example.com>", .prose = "see user@example.com", .cell = "see user@example.com" },
+        .{ .in = "x < y", .prose = "x < y", .cell = "x < y" },
+        .{ .in = "x <a:b", .prose = "x <a:b", .cell = "x <a:b" },
     };
     for (cases) |case| for ([_]bool{ false, true }) |table_cell| {
         const out = if (table_cell) try renderCellMode(alloc, case.in, true) else try renderMode(alloc, case.in, true);
@@ -2094,6 +2166,18 @@ test "an open table cell holds what the next bytes can still turn into narrower 
             return err;
         };
     };
+}
+
+test "open table cell never narrows when a closing angle bracket finishes an autolink" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "see <https://fx.sh>",
+        "see <user@example.com>",
+        "<ab:cd>",
+        "<TW:x>",
+    }) |cell| {
+        try expectOpenCellNeverNarrows(alloc, cell);
+    }
 }
 
 test "committed mode keeps unclosed marks, brackets, and backticks as text" {
