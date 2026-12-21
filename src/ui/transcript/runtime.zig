@@ -13647,8 +13647,7 @@ pub const TranscriptRuntime = struct {
         destructive_invalidation: bool,
         activity_overlay_active: bool,
     ) ?RetainedTranscriptBody {
-        if (!self.stableViewShown(prepared, anchor)) return null;
-        return render_engine.frame_retention.stableRetainedTranscriptBody(.{
+        const retained = render_engine.frame_retention.stableRetainedTranscriptBody(.{
             .full_transcript_active = self.fullTranscriptActive(),
             .committed_layout_id = anchor.layout_id,
             .committed_flow = anchor.flow,
@@ -13659,7 +13658,9 @@ pub const TranscriptRuntime = struct {
             .scroll_plan = scroll_plan,
             .destructive_invalidation = destructive_invalidation,
             .activity_overlay_active = activity_overlay_active,
-        });
+        }) orelse return null;
+        if (!self.stableViewShown(prepared, anchor)) return null;
+        return retained;
     }
 
     fn paintedStableTargetWouldRewind(
@@ -15174,6 +15175,17 @@ pub const TranscriptRuntime = struct {
         };
     }
 
+    fn preparedPaintStartFlowOffset(
+        prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
+    ) ?usize {
+        const lines = prepared.sourceVisibleLines();
+        if (prepared.selection.start_line == 0 or prepared.selection.start_line >= lines.len) return null;
+        return switch (lines[prepared.selection.start_line]) {
+            .transcript => |t| t.ref.ref.start,
+            .folded_line => null,
+        };
+    }
+
     pub fn prepareTranscriptScrollFactsForFrame(
         self: *const TranscriptRuntime,
         alloc: Allocator,
@@ -15181,6 +15193,14 @@ pub const TranscriptRuntime = struct {
         footer_reservation_changed: bool,
         replay_displaced_footer_history: bool,
     ) !TranscriptScrollFacts {
+        if (prepared.projection_seed == null and self.transcript_commit_state == .stable) {
+            const anchor = self.transcript_commit_state.stable;
+            if (preparedPaintStartFlowOffset(prepared)) |paint_start| {
+                if (anchor.flow_boundaries.heldAtOrBefore(anchor.flow, anchor.flow_prefix, prepared.bytes, prepared.flow_prefix, paint_start, self.layout.cols)) |kept| {
+                    try transcript_painter.seedPreparedPresentationBoundary(alloc, prepared, kept.offset, kept.presentation());
+                }
+            }
+        }
         switch (self.transcript_commit_state) {
             // Seed the kept state where the last append started, so a
             // projection resume at or after it advances from there instead
@@ -15660,7 +15680,22 @@ pub const TranscriptRuntime = struct {
                 if (known) |value| value.known() else null,
             );
             defer start.deinit(alloc);
-            var prepared_append = try transcript_painter.prepareResumeDocumentAppend(
+            const view_start_offset: ?usize = if (target.visual_offset > 0)
+                transcript_painter.preparedTranscriptFlowOffsetForVisualOffset(prepared, self.layout.cols, target.visual_offset)
+            else
+                null;
+            const append_skip_spare_rows: u32 = 4;
+            const skip_end_raw: ?usize = if (scroll_plan.terminal_scroll_rows > target_layout.terminal_rows + append_skip_spare_rows) blk: {
+                const end_visual_row = preparedVisualRowsForFlowOffset(prepared, projected_flow_end.?);
+                const keep_rows = @as(u32, target_layout.terminal_rows) + append_skip_spare_rows;
+                if (end_visual_row <= keep_rows) break :blk null;
+                break :blk transcript_painter.preparedTranscriptFlowOffsetForVisualOffset(
+                    prepared,
+                    self.layout.cols,
+                    end_visual_row - keep_rows,
+                );
+            } else null;
+            var prepared_append = try transcript_painter.prepareResumeDocumentAppendWithOptions(
                 alloc,
                 target_flow,
                 self.layout.cols,
@@ -15673,9 +15708,15 @@ pub const TranscriptRuntime = struct {
                     .pending_wrap = start.pending_wrap,
                 },
                 true,
+                .{
+                    .checkpoint_offset = view_start_offset,
+                    .skip_end_raw = skip_end_raw,
+                    .screen_rows = target_layout.terminal_rows,
+                },
             );
             defer prepared_append.deinit(alloc);
             append_pending_wrap = prepared_append.start_pending_wrap;
+            const prepared_doc = prepared_append.document();
             document_append_bytes = prepared_append.bytes;
             prepared_append.bytes = &.{};
             const start_kept: FlowBoundary = .{
@@ -15687,6 +15728,17 @@ pub const TranscriptRuntime = struct {
             };
             if (base.history_replay != null) flow_boundaries.replay = start_kept else flow_boundaries.start = start_kept;
             start.resume_bytes = &.{};
+            if (prepared_append.checkpoint_captured) {
+                if (flow_boundaries.proof) |*old| old.deinit(alloc);
+                flow_boundaries.proof = .{
+                    .offset = view_start_offset.?,
+                    .cols = self.layout.cols,
+                    .resume_bytes = prepared_append.checkpoint_resume_bytes,
+                    .cursor_col = prepared_append.checkpoint_cursor_col,
+                    .pending_wrap = prepared_append.checkpoint_pending_wrap,
+                };
+                prepared_append.checkpoint_resume_bytes = &.{};
+            }
             flow_boundaries.end = .{
                 .offset = projected_flow_end.?,
                 .cols = self.layout.cols,
@@ -15696,8 +15748,8 @@ pub const TranscriptRuntime = struct {
             };
             prepared_append.endpoint_resume_bytes = &.{};
             document_append = .{
-                .bytes = if (document_append_bytes.len > 0)
-                    document_append_bytes
+                .bytes = if (prepared_doc.len > 0)
+                    prepared_doc
                 else
                     raw_append,
                 .start_row = base.cursor_row,
@@ -15709,6 +15761,7 @@ pub const TranscriptRuntime = struct {
                     .{ .rows = replay.clear_rows }
                 else
                     .remainder,
+                .skip = prepared_append.skip,
             };
             debug_trace.logf(
                 "scroll",

@@ -1068,3 +1068,44 @@ test "a trimmed output line whose entry had another class reaches its tool group
     try prepare(alloc, &runtime);
     _ = try expectSameAsFull(alloc, &runtime);
 }
+
+test "reply finish: incremental assistant turn wrap reuses completed prefix on stream append and turn summary" {
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    // Include a preceding user prompt card so the first preparation captures a
+    // frozen prefix before the trailing assistant turn (`capture_at < entries.len`).
+    const prompt = try alloc.dupe(u8, "explain the system");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..400) |i| {
+        try reply.print(alloc, "Line {d}: the quick brown fox jumps over the lazy dog for padding.\n", .{i});
+    }
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, reply.items);
+
+    const first_before = assistant_wrap.test_wrap_steps;
+    try prepare(alloc, &runtime);
+    const first_steps = assistant_wrap.test_wrap_steps - first_before;
+    try std.testing.expect(first_steps > 10_000);
+
+    // Appending one more line during streaming wraps only the newly appended line.
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Final streamed line.\n");
+    const stream_before = assistant_wrap.test_wrap_steps;
+    try prepare(alloc, &runtime);
+    const stream_steps = assistant_wrap.test_wrap_steps - stream_before;
+    try std.testing.expect(stream_steps < first_steps / 10);
+
+    // Appending the turn summary at turn end reuses the wrapped assistant turn without re-wrapping it.
+    _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 500 });
+    const summary_before = assistant_wrap.test_wrap_steps;
+    try prepare(alloc, &runtime);
+    const summary_steps = assistant_wrap.test_wrap_steps - summary_before;
+    try std.testing.expectEqual(@as(usize, 0), summary_steps);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
