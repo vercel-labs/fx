@@ -115,6 +115,33 @@ pub const LaunchCursor = struct {
     /// Whether `launch_cursor_unknown` was already traced for `miss`.
     miss_traced: bool = false,
 
+    /// Clears the previous query outcome so the same `LaunchCursor` can ask
+    /// again (such as after a job-control resume), keeping any unread held
+    /// bytes and their delivery boundaries in order (R3.8).
+    pub fn prepareRequery(self: *LaunchCursor) void {
+        const remaining = self.held_len - self.held_taken;
+        var next_delivery_ends: std.bit_set.Static(held_capacity) = .empty;
+        if (remaining > 0) {
+            @memmove(self.held[0..remaining], self.held[self.held_taken..self.held_len]);
+            var i: u16 = 0;
+            while (i < remaining) : (i += 1) {
+                if (self.delivery_ends.isSet(self.held_taken + i)) {
+                    next_delivery_ends.set(i);
+                }
+            }
+        }
+        self.probe = .{};
+        self.asked = false;
+        self.position = null;
+        self.miss = null;
+        self.held_len = remaining;
+        self.held_taken = 0;
+        self.delivery_ends = next_delivery_ends;
+        self.taken_ends_delivery = false;
+        if (remaining == 0) self.continues_in_terminal = false;
+        self.owed.end();
+    }
+
     /// The query went out at `now_ms`; the wait ends
     /// `cursor_reply_deadline_ms` later.
     pub fn noteAsked(self: *LaunchCursor, now_ms: i64) void {
@@ -367,6 +394,37 @@ pub const LaunchCursor = struct {
 
 const testing = std.testing;
 const answer_row_3 = "\x1b[3;1R\x1b[3;2R";
+
+test "prepareRequery clears prior answer while keeping unread held bytes and delivery ends" {
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(100);
+    feedAll(&launch, "a" ++ answer_row_3);
+    launch.endDelivery();
+    feedAll(&launch, "bc");
+    launch.endDelivery();
+    try testing.expectEqual(@as(?Position, .{ .row = 3, .col = 1 }), launch.position);
+    try testing.expectEqual(@as(?u8, 'a'), launch.takeHeldByte());
+    try testing.expect(launch.takeDeliveryEnd());
+
+    launch.prepareRequery();
+    try testing.expect(!launch.asked);
+    try testing.expectEqual(@as(?Position, null), launch.position);
+    try testing.expectEqual(@as(?Miss, null), launch.miss);
+    try testing.expectEqualStrings("bc", launch.heldBytes());
+
+    launch.noteAsked(200);
+    feedAll(&launch, "\x1b[12;1R\x1b[12;2Rd");
+    launch.endDelivery();
+    try testing.expectEqual(@as(?Position, .{ .row = 12, .col = 1 }), launch.position);
+    try testing.expectEqualStrings("bcd", launch.heldBytes());
+    try testing.expectEqual(@as(?u8, 'b'), launch.takeHeldByte());
+    try testing.expect(!launch.takeDeliveryEnd());
+    try testing.expectEqual(@as(?u8, 'c'), launch.takeHeldByte());
+    try testing.expect(launch.takeDeliveryEnd());
+    try testing.expectEqual(@as(?u8, 'd'), launch.takeHeldByte());
+    try testing.expect(launch.takeDeliveryEnd());
+    try testing.expectEqual(@as(?u8, null), launch.takeHeldByte());
+}
 
 fn feedAll(launch: *LaunchCursor, bytes: []const u8) void {
     for (bytes) |byte| launch.feed(byte);

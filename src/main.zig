@@ -1553,6 +1553,15 @@ const App = struct {
         // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
         // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
         self.should_exit = true;
+        // Before taking owed notices and handing the terminal back, write any
+        // transcript rows still owed to the primary screen/scrollback (for
+        // example Ctrl+D directly from Ctrl+O after text streamed while it was
+        // open, UI-7.1, R1.8). Running before `owed_notices.take()` lets any
+        // committed frame mark its notices painted so shutdown never prints
+        // them a second time.
+        if (self.holdsTerminal() and upgrade == null) {
+            RenderAppRuntime.flushOwedTranscriptForExit(self, flushRequestedFrame);
+        }
         // The notices the input pass that ended fx wrote, which no frame showed. Taken before the exit writes its
         // own, which its last words already say.
         const owed_notices = self.owed_notices.take();
@@ -2752,7 +2761,9 @@ const App = struct {
     }
 
     pub fn commitStartupResumeReplayAnchor(self: *App) !void {
-        try RenderAppRuntime.flushStartupResumeAnchorFrame(self, self.screenAgent());
+        self.shell.suppress_input_pending_abort = true;
+        defer self.shell.suppress_input_pending_abort = false;
+        try self.flushRequestedFrame();
     }
 
     fn snapshotAndAdmitInteractivePromptWithSkillBindings(
