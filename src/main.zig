@@ -9024,6 +9024,7 @@ test {
     _ = @import("core/app/app_input_runtime.zig");
     _ = input_submit_runtime;
     _ = @import("core/app/app_lifecycle.zig");
+    _ = @import("core/app/side_question.zig");
     _ = @import("core/app/model_cache_runtime.zig");
     _ = @import("core/app/app_process_runtime.zig");
     _ = @import("core/app/app_render_runtime.zig");
