@@ -12158,22 +12158,24 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.code).toBe(1);
       expect(output.exit_code).toBe(1);
       // A 413 refuses the request as too large, so the summary is asked for
-      // again smaller three times, each time from the conversation's model
-      // and then the fallback. Every one is rejected, so the turn fails
-      // without running the completed tool again.
+      // again smaller three times from the conversation's model; only the
+      // last, smallest request also goes to the fallback model. Every one is
+      // rejected, so the turn fails without running the completed tool again.
       expect(serializedError).toContain("ModelFailed");
       expect(output.tool_calls).toHaveLength(1);
       expect(output.tool_calls[0]?.name).toBe("shell");
       expect(output.tool_calls[0]?.status).toBe("success");
       expect(readFileSync(sideEffectPath, "utf8")).toBe("once\n");
-      expect(gateway.requestCount()).toBe(10);
-      for (let index = 2; index < 10; index += 1) {
+      expect(gateway.requestCount()).toBe(7);
+      for (let index = 2; index < 7; index += 1) {
         const summaryRequest = JSON.parse(gateway.requests[index]!.body);
         expect(summaryRequest.tools).toEqual([]);
         expect(summaryRequest.toolChoice).toEqual({ type: "none" });
         const fallback = gateway.requests[index]!.headers.get("ai-language-model-id") === "anthropic/claude-sonnet-5";
-        expect(fallback).toBe(index % 2 === 1);
+        expect(fallback).toBe(index === 6);
       }
+      // The fallback model gets the same smallest request.
+      expect(JSON.parse(gateway.requests[6]!.body).prompt).toEqual(JSON.parse(gateway.requests[5]!.body).prompt);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });

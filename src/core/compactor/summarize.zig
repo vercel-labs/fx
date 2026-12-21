@@ -131,6 +131,9 @@ pub const Prompt = struct {
     system: []const u8,
     user: []const u8,
     after_conversation: bool = false,
+    /// When the provider refuses this request as too long, the summary step
+    /// sends the same model a smaller one, so no other model is asked yet.
+    smaller_follows: bool = false,
 };
 
 pub const ModelError = error{
@@ -141,6 +144,8 @@ pub const ModelError = error{
     /// The provider refused the request as longer than the model's context
     /// window. The summary step writes the turns out smaller and asks again.
     SummaryTooLong,
+    /// The request never reached the provider: the network path was down.
+    SummaryUnreachable,
     Cancelled,
     OutOfMemory,
 };
@@ -731,7 +736,7 @@ fn askFirstNotes(alloc: Allocator, out: Allocator, scratch: Allocator, plan: Pla
     var smaller_requests: usize = 0;
     while (true) {
         const transcript = try fittingTranscript(alloc, scratch, plan, .{}, system_text, max_tokens);
-        const prompt: Prompt = .{ .model = request.model, .system = system_text, .user = transcript };
+        const prompt: Prompt = .{ .model = request.model, .system = system_text, .user = transcript, .smaller_follows = smaller_requests < max_smaller_requests };
         const asked = askNotes(out, model, prompt, known, plan.earlier.entries, checkpoint.highestIds(plan.earlier)) catch |err| switch (err) {
             error.SummaryTooLong => {
                 const refused = tokens(&.{ system_text, transcript });
