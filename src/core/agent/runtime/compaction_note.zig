@@ -19,13 +19,16 @@ const CancelHint = enum {
 };
 
 /// The note a manual compaction shows before it starts, on a model OpenAI or
-/// Anthropic made, as `route` says. Null for every other model. The caller
+/// Anthropic made, as `route` says. Null for every other model. A null
+/// `hint` names no way to cancel, for a compaction that waits for an ACP
+/// client's next prompt after the `/compact` prompt has ended. The caller
 /// owns the returned text.
-pub fn manualCompactionNote(alloc: Allocator, route: stream_provider.Provider, model: []const u8, hint: CancelHint) Allocator.Error!?[]u8 {
+pub fn manualCompactionNote(alloc: Allocator, route: stream_provider.Provider, model: []const u8, hint: ?CancelHint) Allocator.Error!?[]u8 {
     if (!route.fromOpenAIOrAnthropic(model)) return null;
+    const cancel = if (hint) |how| how.sentence() else "";
     return try alloc.print(
-        "Compaction can drop the saved thinking of {f}, so the next reply may miss some context. {s}",
-        .{ text_utils.terminalSafe(model), hint.sentence() },
+        "Compaction can drop the saved thinking of {f}, so the next reply may miss some context.{s}{s}",
+        .{ text_utils.terminalSafe(model), if (cancel.len > 0) " " else "", cancel },
     );
 }
 
@@ -47,6 +50,9 @@ test "a manual compaction on an OpenAI or Anthropic model notes that their saved
     const editor = (try manualCompactionNote(alloc, TestRoute.route, "openai/gpt-6.1-sol", .stop_prompt)).?;
     defer alloc.free(editor);
     try std.testing.expectEqualStrings("Compaction can drop the saved thinking of openai/gpt-6.1-sol, so the next reply may miss some context. Stop this prompt to cancel.", editor);
+    const waiting = (try manualCompactionNote(alloc, TestRoute.route, "openai/gpt-6.1-sol", null)).?;
+    defer alloc.free(waiting);
+    try std.testing.expectEqualStrings("Compaction can drop the saved thinking of openai/gpt-6.1-sol, so the next reply may miss some context.", waiting);
 }
 
 test "a manual compaction on another maker's model, or on a route that names no maker, shows no note" {

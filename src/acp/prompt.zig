@@ -2479,9 +2479,35 @@ fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_str
         debug_trace.logf("acp", "manual compaction note not built: {s}", .{@errorName(err)});
         return;
     } orelse return;
-    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, note) else ctx.sendNoticeAsText(ctx.operationalMessageId(), note);
-    // A closed client or no memory drops the note; the compaction still answers its prompt.
-    sent catch |err| debug_trace.logf("acp", "dropped the manual compaction note: bytes={d}: {s}", .{ note.len, @errorName(err) });
+    sendManualCompactionInfo(ctx, note);
+}
+
+/// `text` as an `info` Session Notice for a client that set
+/// `session.notices`, and as agent text inside the `/compact` prompt for any
+/// other. The model never reads it.
+fn sendManualCompactionInfo(ctx: *AcpContext, text: []const u8) void {
+    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, text) else ctx.sendNoticeAsText(ctx.operationalMessageId(), text);
+    // A closed client or no memory drops the text; the compaction still answers its prompt.
+    sent catch |err| debug_trace.logf("acp", "dropped manual compaction text: bytes={d}: {s}", .{ text.len, @errorName(err) });
+}
+
+/// A `/compact` on a model whose provider writes the compaction block waits
+/// for the next prompt, as the terminal's does: that prompt's first request
+/// goes to the provider exactly as the conversation went before, so the
+/// provider compacts it (`Agent.requestCompaction`). Sends no request. The
+/// `/compact` prompt ends now, so the note names no way to cancel.
+fn deferManualCompaction(arena: Allocator, ctx: *AcpContext, session: *server.ActiveSessionState, route: agent_stream_provider.Provider) void {
+    const agent = &session.session_rt.agent;
+    // A /compact that repeats the one waiting on the same model adds no compaction, so no second note.
+    if (!agent.compactionRequestedFor(session.model)) {
+        const note = agent_runtime.manualCompactionNote(arena, route, session.model, null) catch |err| note: {
+            debug_trace.logf("acp", "manual compaction note not built: {s}", .{@errorName(err)});
+            break :note null;
+        };
+        if (note) |text| sendManualCompactionInfo(ctx, text);
+    }
+    agent.requestCompaction(session.model);
+    sendManualCompactionInfo(ctx, activity_status.compactionFeedbackLabel(.{ .outcome = .no_op, .scheduled = true }));
 }
 
 fn handleManualCompact(
@@ -2536,6 +2562,11 @@ fn handleManualCompact(
     defer types.freeHistoryTurnSlice(alloc, history);
 
     const deps = agentRuntimeDeps(&ctx);
+    if (deps.agent_stream_provider.providerCompaction(session.model) != null) {
+        deferManualCompaction(arena, &ctx, session, deps.agent_stream_provider);
+        observer_outcome = .completed;
+        return .{ .stop_reason = .end_turn };
+    }
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
     const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, session.model);
     // The summary request takes the session's turn settings, as its prompts

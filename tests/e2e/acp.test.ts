@@ -72,6 +72,7 @@ import {
   tokenPassUsedUpRouting,
   turnSettled,
 } from "./tmux-helpers";
+import { FAMILIES, blockKeyOf, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers } from "./provider-compaction-gateway";
 import {
   MODERN_HTTP_TOOL_RESULT,
   MODERN_MCP_VERSION,
@@ -7575,50 +7576,78 @@ describe("acp: model-independent", () => {
     );
   }
 
-  // A /compact runs outside a request, so a model whose provider writes
-  // compaction blocks gets fx's own summary, and fx says so first.
-  for (const notices of [true, false]) {
+  // A /compact on a model whose provider writes compaction blocks waits for
+  // the next prompt, as the terminal's does: that prompt's first request
+  // goes to the provider as the conversation went before, so the provider
+  // compacts it, and fx writes no summary of its own.
+  for (const { family, notices } of [
+    { family: FAMILIES.anthropic, notices: true },
+    { family: FAMILIES.openai, notices: false },
+  ]) {
     test(
-      `ACP /compact on GPT-6 ${notices ? "with" : "without"} client notices says the provider compacts only right before a request`,
+      `ACP /compact on ${family.model} ${notices ? "with" : "without"} client notices waits for the next prompt, which the provider compacts`,
       async () => {
-        const model = "openai/gpt-6.1-sol";
-        const warning = "The provider compacts only right before a request, so fx is writing its own summary of every turn. This can take a few minutes.";
-        const root = createIsolatedRoot("fx-acp-manual-compact-own-summary-");
-        writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_OWN_SUMMARY_LINE\n".repeat(3_500));
-        const gateway = startFakeGateway([
-          fakeGatewayToolCall("compact_own_summary_read", "read_file", { path: "notes.txt" }),
-          finalText("Read notes.txt."),
-          finalText("Second reply."),
-          finalText("Condensed notes from reading notes.txt."),
-          finalText("Condensed notes from reading notes.txt."),
-          finalText("ACP_AFTER_COMPACT_OWN_SUMMARY"),
-        ], {
-          models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 128_000 }],
+        const note = `Compaction can drop the saved thinking of ${family.model}, so the next reply may miss some context.`;
+        const scheduled = "Context will be compacted before your next message.";
+        const root = createIsolatedRoot("fx-acp-manual-compact-native-");
+        // Turn 1 reads a large file, so fx's own summary of it would need a
+        // request of its own.
+        writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_NATIVE_LINE\n".repeat(3_500));
+        const { gateway, edits, observed, counts } = startProviderGateway({
+          models: [{ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
+          defaultModel: family.model,
+          step: (request) => {
+            const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+            if (turn === 1 && request.body.prompt.at(-1)?.role !== "tool") return { kind: "read", path: "notes.txt" };
+            return { kind: "final", text: `Turn ${turn} done.` };
+          },
+          compaction: () => ({ kind: "block" }),
         });
+        const compactedLines = () => savedSessionIds(root.home).flatMap((id) => logLines(root.home, id)).filter((line) => line.kind === "compacted").length;
+        const shownOf = (turn: Awaited<ReturnType<typeof noticeTurn>>) =>
+          [...turn.notices.map((notice) => notice.title), ...turn.messages.map((message) => message.text)].map((text) => text.trim());
         try {
-          client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: model } });
+          client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: family.model } });
           await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
-          expect((await noticeTurn(client, "Read notes.txt.")).stopReason).toBe("end_turn");
-          expect((await noticeTurn(client, "Short follow-up.")).stopReason).toBe("end_turn");
-          const before = gateway.requests.length;
+          // /compact keeps the four newest turns, so six leave older ones to compact.
+          for (let turn = 1; turn <= 6; turn += 1) {
+            expect((await noticeTurn(client, `TURN ${turn} Continue.`)).stopReason).toBe("end_turn");
+          }
+          const sixth = observed.at(-1)!.body;
+          const sixthConversation = sixth.prompt.slice(leadingSystem(sixth.prompt));
+          const sixthKept = sixthConversation.slice(sixthConversation.findIndex((message) => message.role === "user" && JSON.stringify(message.content).includes("TURN 4")));
+          const before = observed.length;
 
           const compact = await noticeTurn(client, "/compact");
           expect(compact.stopReason).toBe("end_turn");
-          const shown = [...compact.notices.map((notice) => notice.title), ...compact.messages.map((message) => message.text)];
-          // Without client notices the warning joins the turn's text after a blank line.
-          expect(shown.filter((text) => text.trim() === warning)).toHaveLength(1);
-          if (notices) expect(compact.notices.filter((notice) => notice.title === warning).map((notice) => notice.severity)).toEqual(["warning"]);
+          // Nothing is sent now: no summary of fx's own, and no provider request.
+          expect({ fx: counts.fx, provider: counts.provider, requests: observed.length - before, compacted: compactedLines() }).toEqual({ fx: 0, provider: 0, requests: 0, compacted: 0 });
+          expect(shownOf(compact)).toEqual([note, scheduled]);
+          if (notices) expect(compact.notices).toEqual([{ severity: "info", title: note }, { severity: "info", title: scheduled }]);
           else expect(compact.notices).toEqual([]);
-          const summaries = gateway.requests.slice(before);
-          expect(summaries.length).toBeGreaterThanOrEqual(1);
-          for (const request of summaries) expect(request.body).not.toContain("compacts only right before a request");
 
-          const afterCompact = gateway.requests.length;
-          const next = await noticeTurn(client, "Continue after compact.");
+          // A /compact that repeats the waiting one adds no second note.
+          const again = await noticeTurn(client, "/compact");
+          expect(again.stopReason).toBe("end_turn");
+          expect(shownOf(again)).toEqual([scheduled]);
+          expect(observed.length).toBe(before);
+
+          const next = await noticeTurn(client, "TURN 7 Continue.");
           expect(next.stopReason).toBe("end_turn");
-          expect(gateway.requests).toHaveLength(afterCompact + 1);
-          expect(gateway.requests[afterCompact]!.body).not.toContain("compacts only right before a request");
-          expect(next.messages.map((message) => message.text).join("")).toContain("ACP_AFTER_COMPACT_OWN_SUMMARY");
+          expect(next.messages.map((message) => message.text).join("")).toContain("Turn 7 done.");
+          expect({ fx: counts.fx, provider: counts.provider, compacted: compactedLines() }).toEqual({ fx: 0, provider: 1, compacted: 1 });
+          const after = observed.slice(before);
+          const compaction = after.findIndex((request) => request.kind === "compaction");
+          const turn = after.findIndex((request) => request.kind === "agent" && lastUserText(request.body).includes("TURN 7"));
+          expect(compaction).toBeGreaterThanOrEqual(0);
+          expect(compaction).toBeLessThan(turn);
+          // The block leads the next prompt's request, then the turns it kept, unchanged.
+          const conversation = after[turn]!.body.prompt.slice(leadingSystem(after[turn]!.body.prompt));
+          expect(blockKeyOf(conversation[0]!)).toBe(after[compaction]!.block!);
+          const kept = conversation.slice(1, 1 + sixthKept.length);
+          expect(kept.map(withoutCacheMarkers)).toEqual(sixthKept.map(withoutCacheMarkers));
+          for (const request of observed) expect(JSON.stringify(request.body)).not.toContain(scheduled);
+          expect(edits).toEqual([]);
           expect(client.stderr).toBe("");
         } finally {
           await client?.close();
@@ -7626,9 +7655,79 @@ describe("acp: model-independent", () => {
           rmSync(root.root, { recursive: true, force: true });
         }
       },
-      TIMEOUT,
+      // Nine prompts, each well within TIMEOUT.
+      LIVE_TIMEOUT,
     );
   }
+
+  // The waiting /compact runs inside the next prompt, so stopping that prompt
+  // while the provider compacts cancels it, as Esc does in the terminal, and
+  // nothing waits after it. It lives in this fx process only: a session
+  // loaded again has none waiting, as after the terminal quits.
+  test(
+    "ACP /compact on a native model ends with the next prompt's cancel, and a session loaded again has none waiting",
+    async () => {
+      const family = FAMILIES.anthropic;
+      const root = createIsolatedRoot("fx-acp-manual-compact-native-cancel-");
+      let holdCompaction = true;
+      const held = Promise.withResolvers<void>();
+      const { gateway, observed, counts } = startProviderGateway({
+        models: [{ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
+        defaultModel: family.model,
+        step: (request) => ({ kind: "final", text: `Turn ${lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0} done.` }),
+        compaction: () => (holdCompaction ? { kind: "hold" } : { kind: "block" }),
+        onHold: () => held.resolve(),
+      });
+      const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: family.model };
+      const compactedLines = () => savedSessionIds(root.home).flatMap((id) => logLines(root.home, id)).filter((line) => line.kind === "compacted").length;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+        for (let turn = 1; turn <= 6; turn += 1) {
+          expect((await noticeTurn(client, `TURN ${turn} Continue.`)).stopReason).toBe("end_turn");
+        }
+        expect((await noticeTurn(client, "/compact")).stopReason).toBe("end_turn");
+
+        // The next prompt compacts first; stop it while the provider writes.
+        const promptId = 7_001;
+        client.send({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: { prompt: [{ type: "text", text: "TURN 7 Continue." }] } });
+        await held.promise;
+        client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+        let answer: any = null;
+        while (!answer) {
+          const line = await client.readLine(TIMEOUT) as any;
+          if (line.id === promptId) answer = line;
+        }
+        expect(answer.result?.stopReason).toBe("cancelled");
+        expect({ provider: counts.provider, fx: counts.fx, compacted: compactedLines() }).toEqual({ provider: 1, fx: 0, compacted: 0 });
+
+        // Nothing waits after the cancel: the next prompt sends no compaction.
+        holdCompaction = false;
+        let before = observed.length;
+        expect((await noticeTurn(client, "TURN 8 Continue.")).stopReason).toBe("end_turn");
+        expect(observed.slice(before).map((request) => request.kind)).toEqual(["agent"]);
+
+        // A /compact that waits, then the session closes before its next prompt.
+        expect((await noticeTurn(client, "/compact")).stopReason).toBe("end_turn");
+        const [sessionId] = savedSessionIds(root.home);
+        await client.close();
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        expect((await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }) as any).error).toBeUndefined();
+        expect((await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }) as any).error).toBeUndefined();
+        await client.request("session/set_mode", { modeId: "auto" });
+        before = observed.length;
+        expect((await noticeTurn(client, "TURN 9 Continue.")).stopReason).toBe("end_turn");
+        expect(observed.slice(before).map((request) => request.kind)).toEqual(["agent"]);
+        expect({ provider: counts.provider, fx: counts.fx, compacted: compactedLines() }).toEqual({ provider: 1, fx: 0, compacted: 0 });
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
 
   test(
     "ACP /compact that names calls to rerun is an ordinary prompt, not a compaction",
