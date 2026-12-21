@@ -15,6 +15,7 @@
 //! render against a full one.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
 
@@ -28,7 +29,24 @@ const PreparationResume = transcript_blocks.PreparationResume;
 /// tool groups, the store keeps when a command's output changes.
 pub const Mode = enum { prepared, plain, compact };
 
-var next_slot_id: std.atomic.Value(u64) = .init(1);
+/// Process-wide monotonic slot identity so flows from different `FrozenPrefix`
+/// instances never collide (R1.8). Single-threaded targets (including
+/// `wasm32-wasi`, which lacks 64-bit atomics) use a plain `u64`.
+var next_slot_id: if (builtin.single_threaded) u64 else std.atomic.Value(u64) =
+    if (builtin.single_threaded) 1 else .init(1);
+
+fn takeSlotId() u64 {
+    if (comptime builtin.single_threaded) {
+        const id = next_slot_id;
+        next_slot_id +%= 1;
+        if (next_slot_id == 0) next_slot_id = 1;
+        return id;
+    }
+    while (true) {
+        const id = next_slot_id.fetchAdd(1, .monotonic);
+        if (id != 0) return id;
+    }
+}
 
 pub const Slot = struct {
     id: u64 = 0,
@@ -83,7 +101,7 @@ pub const FrozenPrefix = struct {
         const slot = &self.slots[@backingInt(mode)];
         clear(slot);
         slot.* = .{
-            .id = next_slot_id.fetchAdd(1, .monotonic),
+            .id = takeSlotId(),
             .key = slot_key,
             .state = state,
             .alloc = alloc,
