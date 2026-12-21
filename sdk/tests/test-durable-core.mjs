@@ -434,6 +434,70 @@ test("a step cut off at the deadline continues in the next delivery", async () =
   await agent.close();
 });
 
+test("a deadline that fires after a cancelled turn's end record lands still writes turn_end", async () => {
+  const durability = await durabilityFor();
+  let agent;
+  let sessionId;
+  let fired = false;
+  let markStarted;
+  const started = new Promise((resolve) => { markStarted = resolve; });
+  const harness = {
+    async open({ sessionId: id, store }) {
+      sessionId = id;
+      let seq = 0;
+      const append = (marks) => store.append({ idempotencyKey: `late-cancel:${seq++}`, data: encoder.encode("{}"), marks });
+      const turn = (turnId) => {
+        let cancelFn;
+        let finished = false;
+        const result = (async () => {
+          await append([{ start: turnId }]);
+          markStarted();
+          await new Promise((resolve) => { cancelFn = resolve; });
+          await append([{ end: true }]);
+          if (!fired) {
+            fired = true;
+            agent[Symbol.for("libfx.durableInternals")].stopAtDeadline(sessionId);
+          }
+          finished = true;
+          return { stopReason: "cancelled", usage: {} };
+        })();
+        return {
+          result,
+          cancel() { if (!finished) cancelFn?.(); },
+          async *[Symbol.asyncIterator]() { await result; },
+        };
+      };
+      return {
+        openTurn: null,
+        prompt: (_input, options) => turn(options.turnId),
+        resume: () => turn("turn-cancel-deadline"),
+        settled: () => Promise.resolve(),
+        saveCheckpoint: () => Promise.resolve(),
+        close: () => Promise.resolve(),
+      };
+    },
+  };
+  const createLateCancelAgent = createDurableAgentFactory({
+    harness: () => harness,
+    defaultDurability: async () => memory(),
+    name: "createLateCancelAgent",
+  });
+  agent = createLateCancelAgent({ durability });
+  const session = agent.session();
+  const turn = session.prompt("cancel-then-deadline", { messageId: "turn-cancel-deadline" });
+  await started;
+  await session.cancel();
+  let timer;
+  const outcome = await Promise.race([
+    textOf(turn),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timed out waiting for turn_end after late deadline on cancelled turn")), 5000); }),
+  ]);
+  clearTimeout(timer);
+  assert.equal(fired, true, "the deadline fired right after the cancelled turn's end record landed");
+  assert.equal(outcome.result.stopReason, "cancelled");
+  await agent.close();
+});
+
 // local() keeps each World's queue in its process, so a message that comes back
 // stays with the agent that handed off; a resume continues the turn there (next test).
 if (durabilityKind !== "local") {
