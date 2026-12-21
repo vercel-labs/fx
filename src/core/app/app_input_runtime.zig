@@ -1952,13 +1952,17 @@ pub fn Runtime(comptime App: type) type {
             if (!app.sideChatOwnsInput()) return false;
             defer app.shell.render_requests.request(.footer);
             const chat = &app.side_chat;
+            if (raw.byte != ' ') chat.close_armed_until_ms = null;
             if (!chat.editing and raw.byte == 22) {
                 chat.notice = "Use your terminal's Paste command here.";
                 return true;
             }
             if (!chat.editing) {
                 switch (raw.byte) {
-                    '\r', '\n', ' ' => chat.close(),
+                    '\r', '\n' => if (!chat.double_space_to_close) chat.close(),
+                    ' ' => if (!chat.pressSpaceToClose(io_mod.milliTimestamp())) {
+                        app.showStatusNote(.{ .topic = "btw", .tone = .information, .body = "Press Space again to close." });
+                    } else if (chat.double_space_to_close) app.status_note.clear(),
                     '[' => chat.navigate(.previous, false),
                     ']' => chat.navigate(.next, false),
                     '\t' => chat.navigate(.previous, true),
@@ -1992,7 +1996,12 @@ pub fn Runtime(comptime App: type) type {
             if (!app.sideChatOwnsInput()) return false;
             switch (action) {
                 .paste_start, .paste_end, .remapped_byte => return false,
-                .escape => app.side_chat.close(),
+                .escape => {
+                    if (app.side_chat.double_space_to_close) {
+                        app.side_chat.close_armed_until_ms = null;
+                        app.side_chat.editing = false;
+                    } else app.side_chat.close();
+                },
                 .mouse_wheel => |direction| scrollSideChat(app, direction == .up),
                 .cursor_up => scrollSideChat(app, false),
                 .cursor_down => scrollSideChat(app, true),

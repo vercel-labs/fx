@@ -31,34 +31,9 @@ const text_utils = @import("../shared/text_utils.zig");
 const max_history = 20;
 const fork_hint_after: u16 = 5;
 const fork_hint = "you may want to fork this to its own chat!";
-pub const usage = "Usage: /btw <your question>";
-
-pub const Exchange = struct {
-    id: u64 = 0,
-    parent: ?u64 = null,
-    followups: u16 = 0,
-    question: []const u8,
-    answer: ?[]const u8 = null,
-    failed: bool = false,
-
-    fn deinit(self: Exchange, allocator: Allocator) void {
-        allocator.free(self.question);
-        if (self.answer) |answer| allocator.free(answer);
-    }
-};
-
-pub const Pane = struct {
-    history: []const Exchange,
-    selected: ?usize,
-    editing: bool,
-    scroll_back: usize,
-    notice: []const u8,
-
-    pub fn current(self: Pane) ?Exchange {
-        const index = self.selected orelse return null;
-        return self.history[index];
-    }
-};
+const view_types = @import("../input/side_chat_view.zig");
+pub const Pane = view_types.Pane;
+pub const Exchange = view_types.Exchange;
 
 /// Session-local UI/model state. The main composer, accepted inputs and saved
 /// conversation never see a side exchange unless the user makes a separate fork.
@@ -74,6 +49,8 @@ pub const Chat = struct {
     next_id: u64 = 1,
     open: bool = false,
     editing: bool = false,
+    double_space_to_close: bool = false,
+    close_armed_until_ms: ?i64 = null,
     scroll_back: usize = 0,
     notice: []const u8 = "",
     job: ?*Job = null,
@@ -95,6 +72,7 @@ pub const Chat = struct {
         self.pending = null;
         self.open = false;
         self.editing = false;
+        self.close_armed_until_ms = null;
         self.scroll_back = 0;
         self.notice = "";
     }
@@ -120,12 +98,25 @@ pub const Chat = struct {
             .editing = self.editing,
             .scroll_back = self.scroll_back,
             .notice = self.notice,
+            .double_space_to_close = self.double_space_to_close,
         };
     }
 
     pub fn close(self: *Chat) void {
         self.open = false;
+        self.close_armed_until_ms = null;
         input_reset.resetPendingTextScalarWithTrace(&self.composer.text_scalar, "side_chat_closed");
+    }
+
+    pub const close_window_ms: i64 = 1_500;
+
+    pub fn pressSpaceToClose(self: *Chat, now_ms: i64) bool {
+        if (!self.double_space_to_close or self.close_armed_until_ms != null and now_ms < self.close_armed_until_ms.?) {
+            self.close();
+            return true;
+        }
+        self.close_armed_until_ms = now_ms + close_window_ms;
+        return false;
     }
 
     pub fn show(self: *Chat) void {
@@ -396,6 +387,9 @@ pub fn Runtime(comptime App: type) type {
             const matched = chat.matches(agent.screen_id, session_id);
             const had_pending = matched and chat.pending != null;
             const lost_draft = !matched and chat.scope_tab == agent.screen_id and chat.composer.edit_state.input.items.len > 0;
+            if (chat.close_armed_until_ms) |until_ms| {
+                if (io.milliTimestamp() >= until_ms) chat.close_armed_until_ms = null;
+            }
             const update = try chat.poll(app.alloc, agent.screen_id, session_id);
             if (update.changed) {
                 app.shell.render_requests.request(.footer);
