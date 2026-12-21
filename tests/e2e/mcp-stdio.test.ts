@@ -2117,8 +2117,11 @@ describe("modern MCP stdio compatibility", () => {
             const color = `\x1b[38;2;${imageId >> 16};${(imageId >> 8) & 0xff};${imageId & 0xff}m`;
             const painted = out.slice(out.indexOf(transmits[0]![0]));
             const rowMarks = ["\u0305", "\u030D", "\u030E", "\u0310", "\u0312", "\u033D", "\u033E", "\u033F", "\u0346", "\u034A"];
+            // Each row is exactly thirty cells: no placeholder cell follows its thirtieth, whatever bytes do.
             for (const mark of rowMarks) {
-              expect(painted).toContain(`${color}${`\u{10EEEE}${mark}`.repeat(30)}\x1b[0m`);
+              const row = `\u{10EEEE}${mark}`.repeat(30);
+              expect(painted).toContain(`${color}${row}`);
+              expect(painted).not.toContain(`${row}\u{10EEEE}`);
             }
             expect(painted).not.toContain("\u{10EEEE}\u034B");
             // The terminal's answer never reaches the composer.
