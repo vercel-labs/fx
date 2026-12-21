@@ -782,6 +782,22 @@ fn isProfileConfigError(err: anyerror) bool {
     return std.mem.startsWith(u8, @errorName(err), "McpConfig");
 }
 
+/// Whether a session can start without MCP after loading its config failed
+/// with `err`: every failure but running out of memory or a cancel, so a
+/// broken MCP config never stops work that needs no server.
+pub fn startsWithoutMcp(err: anyerror) bool {
+    return err != error.OutOfMemory and err != error.Canceled and err != error.Cancelled;
+}
+
+/// What fx says when a session starts without MCP because loading the
+/// config failed with `err` (`startsWithoutMcp`): what is wrong, that fx left
+/// the file as it was, and the command that checks it. The terminal app and
+/// `fx ask` say it alike (R1.4). The caller owns the text, in `alloc`.
+pub fn startedWithoutMcpNotice(alloc: Allocator, err: anyerror) Allocator.Error![]u8 {
+    if (profileConfigNotice(err)) |why| return fmt_rt.allocPrint(alloc, "fx started without MCP: {s}. fx left the file as it is; run fx doctor mcp to see what to fix.", .{why});
+    return fmt_rt.allocPrint(alloc, "fx started without MCP: the MCP config couldn't be loaded ({s}). fx left the files as they are; run fx doctor mcp to see what to fix.", .{describe(err)});
+}
+
 const Paths = struct { profile: []const u8, project: []const u8, mods_dir: []const u8 = "" };
 
 fn paths(c: Context, arena: Allocator) !Paths {
@@ -2086,6 +2102,24 @@ test "a refused add names a misspelled key by how it starts when it is too long 
         "the key \"mcp_servers\" looks like a misspelling of \"mcpServers\", so fx doesn't read it. Move its servers into \"mcpServers\", then delete \"mcp_servers\", and run the command again",
         try refusalWords(arena, .{ .misspelled = small }),
     );
+}
+
+test "a session that starts without MCP says what is wrong, that the file is as it was, and fx doctor mcp" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try testing.expectEqualStrings(
+        profile_paths.displayText("fx started without MCP: ~/.fx/mcp.json isn't valid JSON. fx left the file as it is; run fx doctor mcp to see what to fix."),
+        try startedWithoutMcpNotice(a, error.McpConfigInvalidJson),
+    );
+    try testing.expectEqualStrings(
+        "fx started without MCP: the MCP config couldn't be loaded (permission denied). fx left the files as they are; run fx doctor mcp to see what to fix.",
+        try startedWithoutMcpNotice(a, error.AccessDenied),
+    );
+    try testing.expect(startsWithoutMcp(error.McpConfigInvalidJson));
+    try testing.expect(startsWithoutMcp(error.AccessDenied));
+    try testing.expect(!startsWithoutMcp(error.OutOfMemory));
+    try testing.expect(!startsWithoutMcp(error.Canceled));
 }
 
 test "an MCP file fx can't read gets fx's words, and only mcp.json's own errors name it" {

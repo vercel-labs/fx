@@ -180,12 +180,27 @@ pub const State = struct {
         // Read before the load, for a load that stamps nothing, so a change
         // between the two loads again at the next check.
         self.host_config_stamp = configStamp(alloc, home, workspace_root);
-        // The stamp of what the load read, also when it then failed on it.
+        // The stamp of what the load read, also when it then failed on it, so
+        // the next check after the file is fixed loads it (`refreshHost`).
         var read: ?u64 = null;
         defer if (read) |stamp| {
             self.host_config_stamp = stamp;
         };
-        self.replaceHost(try load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true, .read_stamp = &read }));
+        const loaded = load(alloc, workspace_root, registry, .{ .questions = questions, .notify = self.host_sink.?.notify(), .slash_commands = true, .read_stamp = &read }) catch |err| {
+            if (!mcp_verbs.startsWithoutMcp(err)) return err;
+            // A broken MCP config stops no work that needs no server: the
+            // session starts with no host and says why.
+            debug_trace.logf("mcp", "MCP host not loaded at startup err={s}", .{@errorName(err)});
+            self.pushStartFailure(err);
+            return;
+        };
+        self.replaceHost(loaded);
+    }
+
+    fn pushStartFailure(self: *State, err: anyerror) void {
+        const sink = self.host_sink orelse return;
+        // Out of memory, the notice is dropped; the trace keeps the failure.
+        sink.push(mcp_verbs.startedWithoutMcpNotice(std.heap.c_allocator, err) catch return, true);
     }
 
     pub const RefreshCheck = enum {
@@ -2278,6 +2293,66 @@ test "the host loads again when its config files change outside the session, onc
     try std.testing.expect(notices[0].warning);
     try std.testing.expectEqualStrings("The MCP config changed, but fx couldn't load it: ~/.fx/mcp.json isn't valid JSON. Your current servers are still active.", notices[0].text);
 }
+
+test "a startup load that fails starts with no host, says why once, and loads again once the file changes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(root);
+    try writeTestFile(&tmp, "home/.fx/mcp.json", "{\"mcp\": ");
+    TestLoader.loads = 0;
+    TestLoader.fail = true;
+    defer TestLoader.fail = false;
+    const registry: tool_dispatch.Registry = .{ .tools = &.{} };
+    var state: State = .{};
+    defer state.deinit();
+
+    try state.loadHost(TestLoader.load, alloc, home, root, registry, .{});
+    try std.testing.expectEqual(@as(usize, 1), TestLoader.loads);
+    try std.testing.expect(state.leaseHost() == null);
+    {
+        const notices = state.takeHostNotices();
+        defer {
+            for (notices) |n| std.heap.c_allocator.free(n.text);
+            std.heap.c_allocator.free(notices);
+        }
+        try std.testing.expectEqual(@as(usize, 1), notices.len);
+        try std.testing.expect(notices[0].warning);
+        try std.testing.expectEqualStrings("fx started without MCP: ~/.fx/mcp.json isn't valid JSON. fx left the file as it is; run fx doctor mcp to see what to fix.", notices[0].text);
+    }
+    // Checks with the file as it was load nothing and say nothing more.
+    try std.testing.expect(!state.refreshHost(alloc, home, root, registry, .files));
+    try std.testing.expect(!state.refreshHost(alloc, home, root, registry, .prompt));
+
+    // Fixed, the file loads at the next check.
+    TestLoader.fail = false;
+    try writeTestFile(&tmp, "home/.fx/mcp.json",
+        \\{"mcp":{"linear":{"url":"https://mcp.linear.app/mcp"}}}
+    );
+    try std.testing.expect(state.refreshHost(alloc, home, root, registry, .files));
+    try landReload(&state);
+    try std.testing.expectEqual(@as(usize, 2), TestLoader.loads);
+    const after = state.takeHostNotices();
+    defer std.heap.c_allocator.free(after);
+    try std.testing.expectEqual(@as(usize, 0), after.len);
+
+    // Running out of memory still ends the start.
+    TestLoader.loads = 0;
+    var oom: State = .{};
+    defer oom.deinit();
+    try std.testing.expectError(error.OutOfMemory, oom.loadHost(OomLoader.load, alloc, home, root, registry, .{}));
+}
+
+const OomLoader = struct {
+    fn load(_: Allocator, _: []const u8, _: tool_dispatch.Registry, _: mcp_host.Extras) anyerror!?*mcp_host.Host {
+        return error.OutOfMemory;
+    }
+};
 
 test "a reload that lands rebuilds the MCP status line at once, not after its 250 ms wait" {
     const alloc = std.testing.allocator;

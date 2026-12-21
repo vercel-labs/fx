@@ -1967,6 +1967,30 @@ describe("/mcp in the shell", () => {
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.slow).toBeDefined();
   }, 90_000);
 
+  test.skipIf(!tmuxAvailable())("a broken ~/.fx/mcp.json starts the shell without MCP, says why once, answers a prompt, and loads the servers once the file is fixed", async () => {
+    const broken = '{"mcpServers": {"fixture": ';
+    const root = createRoot(broken);
+    gateway = startFakeGateway([fakeGatewayFinalText("Answered without MCP.")], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 160,
+      height: 36,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    const warning = "fx started without MCP: ~/.fx/mcp.json isn't valid JSON. fx left the file as it is; run fx doctor mcp to see what to fix.";
+    await tui.waitForText(warning, 10_000);
+    await tui.sendText("hello");
+    await tui.waitForReplyAndTurnEnd("Answered without MCP.", 15_000);
+    expect(readFileSync(root.profilePath, "utf8")).toBe(broken);
+    // Fixed, the file loads at the next /mcp, and its server starts.
+    writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { fixture: fixtureServer() } }));
+    await tui.sendText("/mcp");
+    await tui.waitForText(/fixture +(• )?ready · 1 tool/, 15_000);
+    expect((await tui.captureFullScrollback()).split("fx started without MCP").length - 1).toBe(1);
+  }, 90_000);
+
   test.skipIf(!tmuxAvailable())("/mcp: an approval shows a long target whole where the terminal has room, and a short terminal names the lines it hides", async () => {
     // 120 words: at 40 columns the question takes 2 lines and the target 18,
     // more than the menu's own 14 rows hold.
