@@ -3504,12 +3504,7 @@ fn runNonInteractiveWithDeps(
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
 
             const channel = opts.channel orelse startup.update_channel;
-            if (opts.format == .text and stdoutIsTerminal(deps)) {
-                const header = try output_contracts.oneOffHeaderMessageStyled(alloc, !terminal_env.colorDisabled());
-                defer alloc.free(header);
-                try writeStdout(deps, header);
-                try writeStdout(deps, "\n");
-            }
+            if (opts.format == .text) try writeVersionBanner(deps, .stdout);
             if (opts.channel) |selected| {
                 var outcome = config_runtime.setUserPreferences(alloc, .{ .update_channel = selected }) catch |err| {
                     if (opts.format == .json) {
@@ -4359,9 +4354,61 @@ fn writeConfigDiagnostics(
 
 fn writeFormattedOutput(deps: RunDeps, text: []const u8, format: output_contracts.OutputFormat) !void {
     switch (format) {
-        .text => try writeStdout(deps, text),
+        .text => {
+            try writeVersionBanner(deps, .stdout);
+            try writeStdout(deps, text);
+        },
         .json => try writeJsonLine(deps, text),
     }
+}
+
+/// On a terminal, a command's text output starts with fx's build in gray, so a
+/// screenshot shows which fx wrote it. Piped, redirected, and `--json` output
+/// stays only the command's own.
+fn writeVersionBanner(deps: RunDeps, destination: TopLevelHelpDestination) !void {
+    const terminal = switch (destination) {
+        .stdout => stdoutIsTerminal(deps),
+        .stderr => !builtin.is_test and stderrIsTerminal(),
+    };
+    if (!terminal) return;
+    var buf: [output_contracts.one_off_header_bytes + 1]u8 = undefined;
+    var line: std.Io.Writer = .fixed(&buf);
+    try output_contracts.writeOneOffHeader(&line, !terminal_env.colorDisabled());
+    try line.writeByte('\n');
+    switch (destination) {
+        .stdout => try writeStdout(deps, line.buffered()),
+        .stderr => try writeStderr(deps, line.buffered()),
+    }
+}
+
+test "text output on a terminal starts with fx's build, and json or piped output does not" {
+    var header_buf: [output_contracts.one_off_header_bytes]u8 = undefined;
+    var header: std.Io.Writer = .fixed(&header_buf);
+    try output_contracts.writeOneOffHeader(&header, !terminal_env.colorDisabled());
+    const expected = try std.mem.concat(std.testing.allocator, u8, &.{ header.buffered(), "\nreport\n" });
+    defer std.testing.allocator.free(expected);
+
+    var capture = CaptureOutput.init(std.testing.allocator);
+    defer capture.deinit();
+    var deps = capture.deps();
+    deps.stdout_is_tty = true;
+    try writeFormattedOutput(deps, "report\n", .text);
+    try std.testing.expectEqualStrings(expected, capture.stdout.written());
+    try std.testing.expect(std.mem.find(u8, capture.stdout.written(), "𝒇x") != null);
+
+    var json_capture = CaptureOutput.init(std.testing.allocator);
+    defer json_capture.deinit();
+    var json_deps = json_capture.deps();
+    json_deps.stdout_is_tty = true;
+    try writeFormattedOutput(json_deps, "{}", .json);
+    try std.testing.expectEqualStrings("{}\n", json_capture.stdout.written());
+
+    var piped_capture = CaptureOutput.init(std.testing.allocator);
+    defer piped_capture.deinit();
+    var piped_deps = piped_capture.deps();
+    piped_deps.stdout_is_tty = false;
+    try writeFormattedOutput(piped_deps, "report\n", .text);
+    try std.testing.expectEqualStrings("report\n", piped_capture.stdout.written());
 }
 
 fn writeJsonLine(deps: RunDeps, text: []const u8) !void {
@@ -6982,6 +7029,7 @@ fn writeDoctorAreaProblem(alloc: Allocator, cfg: Config, deps: RunDeps, problem:
     }
     const text = try usage_error.renderText(alloc);
     defer alloc.free(text);
+    try writeVersionBanner(deps, .stderr);
     try writeStderr(deps, text);
 }
 
@@ -7753,13 +7801,46 @@ test "DoctorProgress writes plain throttled lines without erase and cuts wide gl
 
 fn writeDoctorReport(alloc: Allocator, deps: RunDeps, snapshot: output_contracts.DoctorSnapshot, format: output_contracts.OutputFormat) !void {
     if (format == .json) return writeDoctorJsonLine(alloc, deps, snapshot);
-    const terminal = !builtin.is_test and terminal_env.stdoutIsTerminal();
-    const text = try snapshot.renderTextStyled(alloc, .{
+    const terminal = stdoutIsTerminal(deps);
+    // On a terminal the version banner above the report names fx's build, so
+    // the heading drops its own copy. A piped report keeps it.
+    var shown = snapshot;
+    if (terminal) shown.version = "";
+    const text = try shown.renderTextStyled(alloc, .{
         .color = terminal and !terminal_env.colorDisabled(),
         .columns = if (terminal) terminal_env.stdoutColumns() else null,
     });
     defer alloc.free(text);
     try writeFormattedOutput(deps, text, format);
+}
+
+test "doctor names its version once: in the banner on a terminal, in the heading when piped" {
+    const snapshot: output_contracts.DoctorSnapshot = .{
+        .version = "0.0.16",
+        .workspace_root = "/tmp/fx",
+        .model = "alpha",
+        .auth = .{ .active_source = .ai_gateway_api_key },
+        .permission_mode = .ask,
+        .agent_step_limit = 24,
+        .checks = &.{},
+    };
+
+    var terminal_capture = CaptureOutput.init(std.testing.allocator);
+    defer terminal_capture.deinit();
+    var terminal_deps = terminal_capture.deps();
+    terminal_deps.stdout_is_tty = true;
+    try writeDoctorReport(std.testing.allocator, terminal_deps, snapshot, .text);
+    const shown = terminal_capture.stdout.written();
+    try std.testing.expect(std.mem.startsWith(u8, shown, if (terminal_env.colorDisabled()) "𝒇x v" else "\x1b[1m𝒇x\x1b[0m "));
+    try std.testing.expect(std.mem.find(u8, shown, "fx 0.0.16") == null);
+    try std.testing.expect(std.mem.find(u8, shown, "fx doctor") != null);
+
+    var piped_capture = CaptureOutput.init(std.testing.allocator);
+    defer piped_capture.deinit();
+    var piped_deps = piped_capture.deps();
+    piped_deps.stdout_is_tty = false;
+    try writeDoctorReport(std.testing.allocator, piped_deps, snapshot, .text);
+    try std.testing.expect(std.mem.startsWith(u8, piped_capture.stdout.written(), "fx doctor  fx 0.0.16\n\n"));
 }
 
 const UpgradeFlag = enum { channel, json };

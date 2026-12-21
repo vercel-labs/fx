@@ -8548,8 +8548,14 @@ pub fn writePlainBuildLabel(
     });
 }
 
-/// Caller owns the returned slice.
-pub fn oneOffHeaderMessageStyled(alloc: Allocator, color: bool) ![]u8 {
+/// Room for `writeOneOffHeader`'s line: the build label, the mark, and its styles.
+pub const one_off_header_bytes: usize = plain_build_label_bytes + 64;
+/// Gray, the shade `fx help` uses for its version.
+const one_off_header_muted_style = "\x1b[38;5;243m";
+
+/// The line a command's terminal output starts with: fx's mark, then its
+/// build in gray, like the interactive header.
+pub fn writeOneOffHeader(writer: *std.Io.Writer, color: bool) !void {
     const channel = update_target.Channel.parse(build_options.update_channel) orelse .stable;
     var label_buf: [plain_build_label_bytes]u8 = undefined;
     const build_label = try writePlainBuildLabel(
@@ -8558,8 +8564,8 @@ pub fn oneOffHeaderMessageStyled(alloc: Allocator, color: bool) ![]u8 {
         build_options.app_version,
         build_options.git_commit,
     );
-    if (!color) return alloc.print("𝒇x {s}\n", .{build_label});
-    return alloc.print("\x1b[1m𝒇x\x1b[0m {s}\n", .{build_label});
+    if (!color) return writer.print("𝒇x {s}\n", .{build_label});
+    try writer.print("\x1b[1m𝒇x\x1b[0m " ++ one_off_header_muted_style ++ "{s}\x1b[0m\n", .{build_label});
 }
 
 test "writePlainBuildLabel keeps dev builds free of embedded dim escapes" {
@@ -8569,7 +8575,7 @@ test "writePlainBuildLabel keeps dev builds free of embedded dim escapes" {
     try std.testing.expectEqualStrings("v0.0.5 [dev]", try writePlainBuildLabel(&buf, .dev, "0.0.5", "unknown"));
 }
 
-test "oneOffHeaderMessageStyled uses adaptive bold brand without help hint" {
+test "writeOneOffHeader shows a bold mark and a gray build without help hint" {
     const alloc = std.testing.allocator;
     const channel = update_target.Channel.parse(build_options.update_channel) orelse .stable;
     var label_buf: [plain_build_label_bytes]u8 = undefined;
@@ -8580,19 +8586,21 @@ test "oneOffHeaderMessageStyled uses adaptive bold brand without help hint" {
         build_options.git_commit,
     );
 
-    const styled = try oneOffHeaderMessageStyled(alloc, true);
-    defer alloc.free(styled);
-    const expected_styled = try alloc.print("\x1b[1m𝒇x\x1b[0m {s}\n", .{build_label});
+    var styled_buf: [one_off_header_bytes]u8 = undefined;
+    var styled: std.Io.Writer = .fixed(&styled_buf);
+    try writeOneOffHeader(&styled, true);
+    const expected_styled = try alloc.print("\x1b[1m𝒇x\x1b[0m \x1b[38;5;243m{s}\x1b[0m\n", .{build_label});
     defer alloc.free(expected_styled);
-    try std.testing.expectEqualStrings(expected_styled, styled);
-    try std.testing.expect(std.mem.find(u8, styled, "Run /help for commands") == null);
+    try std.testing.expectEqualStrings(expected_styled, styled.buffered());
+    try std.testing.expect(std.mem.find(u8, styled.buffered(), "Run /help for commands") == null);
 
-    const plain = try oneOffHeaderMessageStyled(alloc, false);
-    defer alloc.free(plain);
+    var plain_buf: [one_off_header_bytes]u8 = undefined;
+    var plain: std.Io.Writer = .fixed(&plain_buf);
+    try writeOneOffHeader(&plain, false);
     const expected_plain = try alloc.print("𝒇x {s}\n", .{build_label});
     defer alloc.free(expected_plain);
-    try std.testing.expectEqualStrings(expected_plain, plain);
-    try std.testing.expect(std.mem.findScalar(u8, plain, '\x1b') == null);
+    try std.testing.expectEqualStrings(expected_plain, plain.buffered());
+    try std.testing.expect(std.mem.findScalar(u8, plain.buffered(), '\x1b') == null);
 }
 
 test "status omits Vercel AI Gateway when only Google plan or key is connected" {
