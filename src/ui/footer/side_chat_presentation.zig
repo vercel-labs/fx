@@ -1,6 +1,6 @@
 //! A bottom overlay for the selected /btw exchange and its recent history.
 const std = @import("std");
-const side = @import("../../core/app/side_question.zig");
+const side = @import("../../core/input/side_chat_view.zig");
 const display = @import("../../core/shared/display_width.zig");
 const row_text = @import("row_text.zig");
 const render = @import("../render.zig");
@@ -125,7 +125,13 @@ pub const Rows = struct {
                 (if (can_fork) "tab browse · c copy · f fork · x clear · esc close" else "tab browse · c copy · x clear · esc close")
             else
                 full_keys;
-            try append(alloc, &out, "  ", if (pane.notice.len > 0) pane.notice else keys, width, render.hint_style);
+            var hint: [128]u8 = undefined;
+            const close = if (pane.editing) "esc to leave input" else "space twice to close";
+            const configured = if (pane.double_space_to_close)
+                std.mem.print(&hint, "{s}{s}", .{ keys[0 .. std.mem.find(u8, keys, "esc") orelse keys.len], close }) catch close
+            else
+                keys;
+            try append(alloc, &out, "  ", if (pane.notice.len > 0) pane.notice else configured, width, render.hint_style);
         } else if (current == null) {
             if (row == 1) try append(alloc, &out, "  ", side.usage, width, render.hint_style);
         } else if (row <= window.len) {
