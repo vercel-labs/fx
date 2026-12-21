@@ -5728,7 +5728,7 @@ test.skipIf(!tmuxAvailable())(
 
     function expectDeferredPresentation(scrollback: string): void {
       // The failure control ran last, and the deferred call does not count.
-      expect(scrollback).toContain("● Ran commands, read a file ✗");
+      expect(scrollback).toContain("● Ran commands, read a file ✗ · 1 failed");
       expect(scrollback).not.toContain("command not run");
       expect(scrollback).not.toContain("1 deferred");
       // The hold for project instructions gets no row in the compact view.
@@ -16179,7 +16179,10 @@ test.skipIf(!tmuxAvailable())(
       const expectedRows = [
         "» session resumed: Plan the trip.",
         "┃ Plan the trip.",
-        "● Ran echo · 3 calls",
+        "● Ran commands",
+        "├ Ran echo step-1",
+        "├ Ran echo step-2",
+        "└ Ran echo step-3",
         "! fx stopped before this turn finished",
         "» session: Resuming the interrupted request",
         answer,

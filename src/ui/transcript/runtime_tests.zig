@@ -10679,12 +10679,13 @@ test "current compact projection groups tool rows without mutating entries" {
     const entry_count = runtime.notebook.entries.items.len;
     var compact = try runtime.prepareTranscriptSource(alloc, null);
     defer compact.deinit(alloc);
-    // The failed edit is not a command, so its row says only that it failed,
-    // in the failure style, and the header does not count it.
+    // The failed edit marks the header with ✗ · 1 failed (UI-4.8), and its row
+    // stays in the failure style without mutating entries.
     try std.testing.expect(std.mem.find(
         u8,
         compact.bytes,
-        shared_theme.fx_dark.user_card_marker_style ++ "●\x1b[0m " ++ shared_theme.fx_dark.statusline_style ++ "Read a file\x1b[0m\n" ++
+        shared_theme.fx_dark.user_card_marker_style ++ "●\x1b[0m " ++ shared_theme.fx_dark.statusline_style ++ "Read a file " ++
+            shared_theme.fx_dark.dim_style ++ "✗\x1b[0m" ++ shared_theme.fx_dark.statusline_style ++ " · 1 failed\x1b[0m\n" ++
             shared_theme.fx_dark.statusline_style ++ "├ Read file\x1b[0m\n" ++
             shared_theme.fx_dark.statusline_style ++ "└ " ++ shared_theme.fx_dark.dim_style ++ "Edit failed\x1b[0m" ++ shared_theme.fx_dark.statusline_style ++ "\x1b[0m",
     ) != null);
@@ -11959,7 +11960,7 @@ test "model call full-only notice sits after prose and before early pending loca
     try std.testing.expect(std.mem.find(u8, plain[prose_index..call_index], "\n\n") == null);
 }
 
-test "early provisional tool started before streamed prose repositions after that prose on authoritative start" {
+test "early provisional tool started before streamed prose stays above that prose on authoritative start" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(100, 24, 20),
@@ -12002,12 +12003,13 @@ test "early provisional tool started before streamed prose repositions after tha
         .outcome = .{ .kind = .completed, .summary = "Ran pwd" },
     } });
 
+    // Once drawn before prose, command_1 stays above that prose (UI-4.13).
     const entries = runtime.notebook.entries.items;
     try std.testing.expectEqual(@as(usize, 4), entries.len);
-    try std.testing.expect(entries[0] == .assistant_turn);
-    try std.testing.expect(entries[1] == .semantic_notice);
-    try std.testing.expectEqual(RawEntryClass.tool_status, entries[2].raw_bytes.class);
-    try std.testing.expect(std.mem.find(u8, entries[2].raw_bytes.bytes, "Ran pwd") != null);
+    try std.testing.expectEqual(RawEntryClass.tool_status, entries[0].raw_bytes.class);
+    try std.testing.expect(std.mem.find(u8, entries[0].raw_bytes.bytes, "Ran pwd") != null);
+    try std.testing.expect(entries[1] == .assistant_turn);
+    try std.testing.expect(entries[2] == .semantic_notice);
     try std.testing.expectEqual(RawEntryClass.tool_status, entries[3].raw_bytes.class);
 }
 
@@ -13703,12 +13705,9 @@ fn expectUnfencedToolGroup(first_running: bool) !void {
     try commitPreparedForTest(&runtime, alloc, &live_source, &live_prepared);
 
     const held = runtime.transcript_commit_state.stable;
-    if (first_running) {
-        try std.testing.expect(held.visual_offset > held.history_visual_offset);
-    } else {
-        try std.testing.expect(held.visual_offset > 0);
-        try std.testing.expectEqual(held.visual_offset, held.history_visual_offset);
-    }
+    // An unclosed live tool group holds its finality floor so it never splits
+    // into multiple headers mid-turn (UI-4.11).
+    try std.testing.expect(held.visual_offset > held.history_visual_offset);
 
     // A quiet tick must neither replay finished rows nor release an active call.
     var quiet_source = try runtime.prepareTranscriptSource(alloc, null);
@@ -13719,9 +13718,9 @@ fn expectUnfencedToolGroup(first_running: bool) !void {
     try std.testing.expect(quiet_facts.source_compatible);
     if (!first_running) {
         try std.testing.expectEqual(@as(u32, 0), quiet_facts.semantic_rows);
-        try std.testing.expect(!quiet_facts.finality_hold);
+        try std.testing.expect(quiet_facts.finality_hold);
         try commitPreparedForTest(&runtime, alloc, &quiet_source, &quiet_prepared);
-        try std.testing.expectEqual(held.visual_offset, runtime.transcript_commit_state.stable.history_visual_offset);
+        try std.testing.expectEqual(held.history_visual_offset, runtime.transcript_commit_state.stable.history_visual_offset);
         return;
     }
     try std.testing.expectEqual(@as(u32, 0), quiet_facts.semantic_rows);
@@ -16029,4 +16028,200 @@ test "omitting a pending file tool hides only the reviewed call and preserves no
     }
     try std.testing.expectEqual(@as(?u32, null), runtime.pendingFileToolEntryId(alloc, "write_file", "dir/alpha.txt"));
     try std.testing.expectEqual(w2_id, runtime.pendingFileToolEntryId(alloc, "write_file", "beta.txt").?);
+}
+
+test "compact tool group spec: drawn provisional tool group never moves below late prose" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(80, 24, 20) };
+    defer runtime.deinit(alloc);
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+
+    // 1. Provisional call 1 starts before late prose arrives.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = .{ .turn_id = 1, .step_id = 1, .call_id = "call-1" },
+        .presentation_group_id = group_id,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo first\"}",
+        .step_order = .{ .step_id = 1, .ordinal = 0 },
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{
+        .id = .{ .turn_id = 1, .step_id = 1, .call_id = "call-1" },
+        .text = "Writing a command: echo",
+    } });
+
+    // 2. Late prose arrives in the same step after call 1 was already drawn.
+    var metrics: Metrics = .{};
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Middle prose.\n");
+
+    // 3. Call 1 promotes to authoritative_started. It must stay ABOVE Middle prose (UI-4.13).
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .step_id = 1, .call_id = "call-1" },
+        .presentation_group_id = group_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo first\"}",
+        .step_order = .{ .step_id = 1, .ordinal = 0 },
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = .{ .turn_id = 1, .step_id = 1, .call_id = "call-1" },
+        .outcome = .{ .kind = .completed, .summary = "Ran echo first" },
+    } });
+
+    var source = try runtime.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    const tool_pos = std.mem.find(u8, source.bytes, "Ran ") orelse return error.TestUnexpectedResult;
+    const prose_pos = std.mem.find(u8, source.bytes, "Middle prose.") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(tool_pos < prose_pos);
+}
+
+test "compact tool group spec: tall live tool group keeps one header with total failure count" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(80, 24, 18) };
+    defer runtime.deinit(alloc);
+    runtime.tail_preview_max_rows = 18;
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+
+    var id_buf: [20][16]u8 = undefined;
+    var cmd_buf: [20][64]u8 = undefined;
+    var sum_buf: [20][64]u8 = undefined;
+    for (0..20) |i| {
+        const call_id = try std.mem.print(&id_buf[i], "sh-{d:0>2}", .{i});
+        const fail = i % 2 == 1;
+        const cmd = try std.mem.print(&cmd_buf[i], "{{\"action\":\"run\",\"command\":\"echo step-{d:0>2}\"}}", .{i});
+        const summary = if (fail)
+            try std.mem.print(&sum_buf[i], "Exited 1 echo step-{d:0>2}", .{i})
+        else
+            try std.mem.print(&sum_buf[i], "Ran echo step-{d:0>2}", .{i});
+        const lid = types.ToolLifecycleId{ .turn_id = 1, .step_id = 1, .call_id = call_id };
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = lid,
+            .presentation_group_id = group_id,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = cmd,
+            .step_order = .{ .step_id = 1, .ordinal = @intCast(i) },
+        } });
+        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = lid,
+            .outcome = .{
+                .kind = if (fail) .failed else .completed,
+                .summary = summary,
+            },
+            .result_memory = .{ .command_process_presentation = .{ .exit_code = if (fail) 1 else 0 } },
+        } });
+        // Prepare a frame after each call just like live rendering does.
+        var frame_source = try runtime.prepareTranscriptSource(alloc, null);
+        frame_source.deinit(alloc);
+    }
+
+    var final_source = try runtime.prepareTranscriptSource(alloc, null);
+    defer final_source.deinit(alloc);
+    // Must have ONE header with · 10 failed, never split into two headers (UI-4.11).
+    var header_count: usize = 0;
+    var lines = std.mem.splitScalar(u8, final_source.bytes, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "Ran commands") != null) header_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), header_count);
+    try std.testing.expect(std.mem.find(u8, final_source.bytes, "· 10 failed") != null);
+}
+
+test "compact tool group spec: paint frame clears stale normal buffer recovery so tall open group respects finality floor" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(80, 14, 8),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+
+    // 1. Seed a few committed lines before the tool group (history == view == 0).
+    for (0..3) |i| {
+        var buf: [32]u8 = undefined;
+        _ = try runtime.appendRawTranscriptEntry(alloc, try std.mem.print(&buf, "intro line {d}\n", .{i}));
+    }
+    {
+        var src = try runtime.prepareTranscriptSource(alloc, null);
+        defer src.deinit(alloc);
+        var prep = try prepareTestSourceForCurrentArea(&runtime, alloc, &src);
+        defer prep.deinit(alloc);
+        try commitPreparedForTest(&runtime, alloc, &src, &prep);
+    }
+
+    // 2. Simulate an early in-place rewrite (e.g. command output consolidation
+    // on shell 0 while history_visual_offset == visual_offset) setting
+    // normal_buffer_recovery_pending = true, followed by a normal .paint frame
+    // that repaints the viewport with zero rows owed behind it.
+    runtime.transcript_commit_state.stable.normal_buffer_recovery_pending = true;
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    var id_buf: [14][16]u8 = undefined;
+    var cmd_buf: [14][64]u8 = undefined;
+    var sum_buf: [14][64]u8 = undefined;
+    for (0..12) |i| {
+        const call_id = try std.mem.print(&id_buf[i], "c-{d:0>2}", .{i});
+        const cmd = try std.mem.print(&cmd_buf[i], "{{\"action\":\"run\",\"command\":\"echo s-{d:0>2}\"}}", .{i});
+        const sum = try std.mem.print(&sum_buf[i], "Ran echo s-{d:0>2}", .{i});
+        const lid = types.ToolLifecycleId{ .turn_id = 1, .step_id = 1, .call_id = call_id };
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = lid,
+            .presentation_group_id = group_id,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = cmd,
+            .step_order = .{ .step_id = 1, .ordinal = @intCast(i) },
+        } });
+        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = lid,
+            .outcome = .{ .kind = .completed, .summary = sum },
+            .result_memory = .{ .command_process_presentation = .{ .exit_code = 0 } },
+        } });
+        // Commit a frame after each call so the early .paint frame clears the stale flag
+        // and later calls grow visual_offset past the finality floor.
+        var src = try runtime.prepareTranscriptSource(alloc, null);
+        defer src.deinit(alloc);
+        var prep = try prepareTestSourceForCurrentArea(&runtime, alloc, &src);
+        defer prep.deinit(alloc);
+        try commitPreparedForTest(&runtime, alloc, &src, &prep);
+    }
+
+    // 3. Add a still-running call so the group is open and taller than the 8-row area.
+    const pending_id = types.ToolLifecycleId{ .turn_id = 1, .step_id = 1, .call_id = "c-12" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = pending_id,
+        .presentation_group_id = group_id,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo s-12\"}",
+        .step_order = .{ .step_id = 1, .ordinal = 12 },
+    } });
+    {
+        var src = try runtime.prepareTranscriptSource(alloc, null);
+        defer src.deinit(alloc);
+        var prep = try prepareTestSourceForCurrentArea(&runtime, alloc, &src);
+        defer prep.deinit(alloc);
+        try commitPreparedForTest(&runtime, alloc, &src, &prep);
+    }
+
+    // 4. On the next quiet tick (source_compatible == true) while the group is
+    // still open and taller than the viewport, the finality floor MUST hold:
+    // semantic_rows == 0 and history_visual_offset stays at or below the group floor.
+    const held_history = runtime.transcript_commit_state.stable.history_visual_offset;
+    const held_view = runtime.transcript_commit_state.stable.visual_offset;
+    const held_recovery = runtime.transcript_commit_state.stable.normal_buffer_recovery_pending;
+    errdefer std.debug.print("held_view={d} held_history={d} held_recovery={}\n", .{ held_view, held_history, held_recovery });
+    try std.testing.expect(held_view > held_history);
+    try std.testing.expect(!held_recovery);
+    var quiet_src = try runtime.prepareTranscriptSource(alloc, null);
+    defer quiet_src.deinit(alloc);
+    var quiet_prep = try prepareTestSourceForCurrentArea(&runtime, alloc, &quiet_src);
+    defer quiet_prep.deinit(alloc);
+    const facts = runtime.planTranscriptScroll(&quiet_prep);
+    errdefer std.debug.print("facts: compat={} hold={} sem={d} plan={d}\n", .{ facts.source_compatible, facts.finality_hold, facts.semantic_rows, facts.planned_rows });
+    try std.testing.expect(facts.source_compatible);
+    try std.testing.expect(facts.finality_hold);
+    try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
+    try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
 }
