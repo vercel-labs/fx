@@ -34,12 +34,13 @@ const c = @import("node_api");
 
 const Allocator = std.mem.Allocator;
 
-/// Node.js and Bun own process signal handlers; skipping Zig's default 256 KiB
-/// thread-local alternate signal stack keeps the addon's TLS segment tiny so
-/// `dlopen` succeeds even with sanitizer coverage static TLS and multiple loads.
-pub const std_options: std.Options = .{
+/// In coverage builds only, omit Zig's default 256 KiB thread-local alternate
+/// signal stack so `libfx.node`'s TLS segment stays tiny enough for `dlopen`
+/// alongside LLVM's `initialexec` `__sancov_lowest_stack` relocation (including
+/// loading two copies in one process). Normal builds keep Zig's default options.
+pub const std_options: std.Options = if (build_options.coverage) .{
     .signal_stack_size = null,
-};
+} else .{};
 const max_drain_bytes = 1024 * 1024;
 const max_input_bytes = 8 * 1024 * 1024;
 const max_output_bytes = 8 * 1024 * 1024;

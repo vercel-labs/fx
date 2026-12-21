@@ -709,6 +709,7 @@ fn addNapiArtifact(
     // libfx agents run only the host's tools, so the addon leaves fx's out.
     napi_options.addOption(bool, "builtin_tools", false);
     napi_options.addOption(bool, "libfx_kernel", true);
+    napi_options.addOption(bool, "coverage", coverage_dir != null);
     napi_options.addOption([]const u8, "google_oauth_client_secret", "");
 
     const root = switch (surface) {
