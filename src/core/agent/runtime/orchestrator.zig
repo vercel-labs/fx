@@ -1264,6 +1264,7 @@ fn joinSteeringAfter(
 /// restores the text nor delivers it as the reply, and does not send that
 /// run's request again or resume it.
 const EarlierRun = struct {
+    workspace_root: []const u8 = "",
     checkpoint: ?session_codec.RecoveryCheckpoint,
     /// The record the turn's first request resumes from.
     resumed: ?types.RecoveryResume,
@@ -1324,7 +1325,7 @@ const EarlierRun = struct {
     fn show(self: *EarlierRun, deps: *const AgentRuntimeDeps, semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink, turn_id: u64, step_id: u64) !void {
         if (self.shown) return;
         self.shown = true;
-        try showEarlierText(deps, semantic_presentation, turn_id, step_id, self.text());
+        try showEarlierText(deps, semantic_presentation, turn_id, step_id, self.text(), self.workspace_root);
     }
 
     /// Steering that set the cancel flag joins the turn after the text.
@@ -1770,10 +1771,12 @@ fn showEarlierText(
     turn_id: u64,
     step_id: u64,
     text: []const u8,
+    workspace_root: []const u8,
 ) !void {
     if (text.len == 0) return;
     var shown: runtime_assistant_stream.StreamChunkContext = .{
         .hooks = deps,
+        .workspace_root = workspace_root,
         .flush_assistant_stream_per_content_chunk = deps.flush_assistant_stream_per_content_chunk,
         .semantic_presentation = semantic_presentation,
         .turn_id = turn_id,
@@ -9713,6 +9716,28 @@ fn pushUnsafeNoRetryStatus(
     });
 }
 
+const unnamed_os_error_text = "OS error, see /trace";
+
+/// Sentence-case retry label for a network failure from `types.knownErrorText`.
+/// Returns null for bare `ReadFailed` / `WriteFailed`, `.unreadable_reply`, and
+/// errors without a known phrase so `recovery.zig` keeps its default label.
+/// Output comes strictly from comptime ASCII phrases (terminal-safe, R4.6).
+/// Borrows `buf`.
+fn networkRetryCauseText(
+    buf: *[runtime_request_recovery.max_cause_text_bytes]u8,
+    evidence: agent_stream_provider.NetworkFailureEvidence,
+    err: anyerror,
+) ?[]const u8 {
+    if (evidence.cause == .unreadable_reply) return null;
+    if (evidence.cause == .unnamed_os_error) return unnamed_os_error_text;
+    if (err == error.ReadFailed or err == error.WriteFailed) return null;
+    const words = types.knownErrorText(@errorName(err)) orelse return null;
+    if (words.len == 0 or words.len > buf.len) return null;
+    @memcpy(buf[0..words.len], words);
+    buf[0] = std.ascii.toUpper(words[0]);
+    return buf[0..words.len];
+}
+
 /// fx's words for why it could not send a request, cut to what the status
 /// line takes, with a mark where it was cut, so a long reason still shows.
 /// Borrows `buf`.
@@ -9723,6 +9748,23 @@ fn notSentCause(buf: *[runtime_request_recovery.max_cause_text_bytes]u8, words: 
     @memcpy(buf[0..prefix.len], prefix);
     @memcpy(buf[prefix.len..][0..marker.len], marker);
     return buf[0 .. prefix.len + marker.len];
+}
+
+test "networkRetryCauseText capitalizes known phrases and leaves generic or unreadable causes to recovery" {
+    var buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
+    const dropped: agent_stream_provider.NetworkFailureEvidence = .{ .cause = .transport_interrupted, .delivery = .possibly_sent };
+    const offline: agent_stream_provider.NetworkFailureEvidence = .{ .cause = .connectivity_lost, .delivery = .definitely_unsent };
+    try std.testing.expectEqualStrings("Connection reset", networkRetryCauseText(&buf, dropped, error.ConnectionResetByPeer).?);
+    try std.testing.expectEqualStrings("Connection closed", networkRetryCauseText(&buf, dropped, error.SocketUnconnected).?);
+    try std.testing.expectEqualStrings("Network changed", networkRetryCauseText(&buf, dropped, error.LocalAddressGone).?);
+    try std.testing.expectEqualStrings("Response ended early", networkRetryCauseText(&buf, dropped, error.HttpChunkTruncated).?);
+    try std.testing.expectEqualStrings("Cannot resolve host", networkRetryCauseText(&buf, offline, error.UnknownHostName).?);
+    try std.testing.expectEqualStrings("DNS lookup failed", networkRetryCauseText(&buf, offline, error.NameServerFailure).?);
+    try std.testing.expectEqualStrings("DNS returned no address", networkRetryCauseText(&buf, offline, error.NoAddressReturned).?);
+    try std.testing.expectEqualStrings(unnamed_os_error_text, networkRetryCauseText(&buf, .{ .cause = .unnamed_os_error, .delivery = .possibly_sent }, error.Unexpected).?);
+    try std.testing.expect(networkRetryCauseText(&buf, dropped, error.ReadFailed) == null);
+    try std.testing.expect(networkRetryCauseText(&buf, dropped, error.WriteFailed) == null);
+    try std.testing.expect(networkRetryCauseText(&buf, .{ .cause = .unreadable_reply, .delivery = .possibly_sent }, error.HttpChunkInvalid) == null);
 }
 
 test "a reason too long for the status line is cut at a whole character, with a mark" {
@@ -10913,6 +10955,50 @@ test "an unconfigured skill description is cut to the catalog's 200 characters i
     try std.testing.expectEqual(@as(usize, 50), configured_entries.items[0].description.len);
 }
 
+/// Clears stale saved `ultrafast_mode` on a resumed subagent whose model's
+/// resolved catalog entry confirms it has no Ultrafast tier (R3.5). Leaves
+/// unknown/unconfirmed catalog states alone so Ultrafast still fails closed
+/// when the catalog is unavailable.
+fn clearUnsupportedSubagentUltrafast(
+    job: *QueuedPrompt,
+    origin: runtime_config.TurnOrigin,
+    capabilities: model_capabilities.Capabilities,
+) void {
+    if (!shouldClearSubagentUltrafast(job.agent_settings.ultrafast_mode, origin, job.provider, job.model, capabilities)) return;
+    debug_trace.logf(
+        "agent",
+        "subagent ultrafast cleared provider={s} model={s} reason=model_unsupported",
+        .{ @tagName(job.provider), job.model },
+    );
+    job.agent_settings.ultrafast_mode = false;
+}
+
+fn shouldClearSubagentUltrafast(
+    ultrafast_mode: bool,
+    origin: runtime_config.TurnOrigin,
+    provider: model_provider.ProviderId,
+    model: []const u8,
+    capabilities: model_capabilities.Capabilities,
+) bool {
+    return origin == .subagent and
+        ultrafast_mode and
+        model_capabilities.ultrafastAvailability(capabilities, provider, model) == .missing;
+}
+
+test "shouldClearSubagentUltrafast drops confirmed unsupported subagent models while keeping unknown and root strict" {
+    const listed_no_ultra = model_capabilities.Capabilities{ .catalog_listed = true, .supports_ultrafast_mode = false };
+    const listed_ultra = model_capabilities.Capabilities{ .catalog_listed = true, .supports_ultrafast_mode = true };
+    const unconfirmed = model_capabilities.Capabilities{ .catalog_listed = false, .supports_ultrafast_mode = false };
+
+    try std.testing.expect(shouldClearSubagentUltrafast(true, .subagent, .gateway, "deepseek/deepseek-v4.1-flash", unconfirmed));
+    try std.testing.expect(shouldClearSubagentUltrafast(true, .subagent, .gateway, "openai/gpt-5-mini", listed_no_ultra));
+    try std.testing.expect(shouldClearSubagentUltrafast(true, .subagent, .codex, "openai/gpt-6.2-sol", listed_ultra));
+    try std.testing.expect(!shouldClearSubagentUltrafast(true, .subagent, .gateway, "openai/gpt-6.2-sol", listed_ultra));
+    try std.testing.expect(!shouldClearSubagentUltrafast(true, .subagent, .gateway, "openai/gpt-6.2-sol", unconfirmed));
+    try std.testing.expect(!shouldClearSubagentUltrafast(true, .root, .gateway, "openai/gpt-5-mini", listed_no_ultra));
+    try std.testing.expect(!shouldClearSubagentUltrafast(false, .subagent, .gateway, "openai/gpt-5-mini", listed_no_ultra));
+}
+
 /// Turn-level resources owned by `processQueuedPromptInner`. Grouping the real
 /// cleanup steps in one out-of-line helper avoids repeating defer and errdefer
 /// chains at every early exit, and the function-scoped `arena_state` reclaims
@@ -11056,6 +11142,7 @@ fn processQueuedPromptInner(
     var completed_tool_names: std.ArrayList([]u8) = .empty;
     var interrupted_persisted = false;
     var earlier_run = EarlierRun.init(job);
+    earlier_run.workspace_root = config.workspace_root;
     // The crash-loop guard is a resumed turn's first decision: at it the turn
     // takes no step, whatever waits, such as steering or a saved reply
     // (`tests/tla/recovery/Resume.tla` CrashLoopStops).
@@ -11158,6 +11245,7 @@ fn processQueuedPromptInner(
             break :resolve_capabilities;
         }
     }
+    clearUnsupportedSubagentUltrafast(&job, config.origin, request_capabilities);
     // A resumed turn's image snapshot reads above are host waits that a
     // one-thread host does not pulse.
     if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
@@ -13478,6 +13566,7 @@ fn processQueuedPromptLoop(
         debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
 
         var stream_ctx = runtime_assistant_stream.StreamChunkContext{
+            .workspace_root = config.workspace_root,
             .hooks = deps,
             .flush_assistant_stream_per_content_chunk = deps.flush_assistant_stream_per_content_chunk,
             .semantic_presentation = semantic_presentation,
@@ -13744,6 +13833,9 @@ fn processQueuedPromptLoop(
                         read_cancelled = true;
                     }
                 }
+                clearUnsupportedSubagentUltrafast(&job, config.origin, request_capabilities);
+                route_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
+                selected_fast_mode = route_fast_mode;
                 // While no step of the turn has a reply, the turn decides its
                 // effort again for the picked model, as after a compaction
                 // (D106). A model that takes effort changes as messages gets
@@ -14747,10 +14839,16 @@ fn processQueuedPromptLoop(
                 // Its name says nothing; /trace has the errno (`os_errors.zig`).
                 const named_wait = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitDiagnostic(expired) else null;
                 const named_failure = named_wait orelse if (gateway_attempt_evidence.unreachable_text) |text| types.ModelFailureDiagnostic.init(text) else null;
-                const failure_diagnostic = named_failure orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
-                // The retry status names the wait, or the connection fx could not make, in the same words.
+                const failure_diagnostic = named_failure orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) unnamed_os_error_text else @errorName(err));
+                // The retry status names the wait, unreachable endpoint, or known network error.
                 var cause_text_buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
-                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else gateway_attempt_evidence.unreachable_text;
+                const cause_text = (if (gateway_attempt_evidence.expired_wait) |expired|
+                    agent_stream_provider.expiredWaitCause(&cause_text_buf, expired)
+                else
+                    null) orelse gateway_attempt_evidence.unreachable_text orelse if (network_failure) |evidence|
+                    networkRetryCauseText(&cause_text_buf, evidence, err)
+                else
+                    null;
                 const failure_tool_evidence = settledAttemptToolEvidence(
                     deps.tool_registry,
                     preserved_tool_evidence,
@@ -15865,7 +15963,11 @@ fn processQueuedPromptLoop(
                     );
                     // Only a content filter's block gets a send back at once;
                     // every other failure here waits.
-                    const resend_now = try request_recovery.failed(.{ .kind = failure_kind.? }) != null;
+                    const stream_cause_text = if (cause == .provider_stream_timeout or cause == .response_interrupted)
+                        types.RouteRecoveryStatus.causeDisplayName(cause)
+                    else
+                        null;
+                    const resend_now = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = stream_cause_text }) != null;
                     if (content_filtered) traceRouteFailure(
                         arena,
                         step_ctx,

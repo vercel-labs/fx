@@ -5051,6 +5051,81 @@ describe("fx ask's late probe answers and pasted text", () => {
     for (const pty of ptys.splice(0)) await pty.dispose();
   });
 
+  test("assistant file links resolve a source location without changing the label", async () => {
+    const { root, home, workspace } = createShortRoot();
+    const folder = "packages/next/src/server/route-modules";
+    const path = `${folder}/route-module.ts`;
+    mkdirSync(join(workspace, folder), { recursive: true });
+    writeFileSync(join(workspace, path), "\n".repeat(899));
+    writeFileSync(join(workspace, "a #%é.ts"), "");
+    writeFileSync(join(workspace, "run.command"), "");
+    writeFileSync(join(root, "outside.ts"), "");
+    symlinkSync("../outside.ts", join(workspace, "escape.ts"));
+    symlinkSync("run.command", join(workspace, "alias.ts"));
+    const gateway = startFakeGateway([fakeGatewayFinalText(
+      `[RouteModule.prepare()](${path}#L899) [column](${path}:42:8) [range](${path}#L42-L58)\n` +
+      `[absolute](${workspace}/${path}) [uri](file://${workspace}/${path}#L7)\n` +
+      "[spaces](<a #%é.ts>) [encoded](a%20%23%25%C3%A9.ts#L5)\n" +
+      "[unsafe](alias.ts) [escape](escape.ts) [missing](missing.ts) [web](https://example.com/#L42)",
+    )]);
+    gateways.push(gateway);
+    const dir = join(root, "pty");
+    mkdirSync(dir);
+    const pty = await PtySession.launch({
+      bin: FX_BIN, args: ["ask", "--no-save", "show links"], cwd: workspace, dir,
+      env: ptyAskEnv(home, gateway, join(root, "trace.log")),
+    });
+    ptys.push(pty);
+    await answerProbe(pty);
+    await exitsZero(pty);
+    const output = pty.output();
+    expect(output).toContain("RouteModule.prepare()");
+    const targets = [...output.matchAll(/\x1b\]8;[^;]*;([^\x1b\x07]+)/g)].map(match => match[1]);
+    const file = `file://${workspace}/${path}`;
+    const special = `file://${workspace}/a%20%23%25%C3%A9.ts`;
+    expect(new Set(targets)).toEqual(new Set([
+      `${file}#899`, `${file}#42:8`, `${file}#42`, file, `${file}#7`,
+      special, `${special}#5`, "https://example.com/#L42",
+    ]));
+    expect(output).toContain("alias.ts");
+    expect(output).toContain("missing.ts");
+  }, TIMEOUT);
+
+  test("assistant file links survive a saved reply, restart and terminal resize", async () => {
+    const { root, home, workspace } = createShortRoot();
+    writeFileSync(join(workspace, "app.ts"), "// source line\n".repeat(60));
+    const reply = "[jump](app.ts:42:8) [range](app.ts#L42-L58)";
+    const gateway = startFakeGateway([fakeGatewayFinalText(reply)]);
+    gateways.push(gateway);
+    const options = { cwd: workspace, env: gatewayEnv(home, gateway) };
+    const result = await runFx(["ask", "--json", "show links"], options);
+    expect(result.code, result.stderr).toBe(0);
+    const saved = JSON.parse(result.stdout);
+    expect(saved.output).toContain(reply);
+    const dir = join(root, "pty");
+    mkdirSync(dir);
+    const pty = await PtySession.launch({
+      bin: FX_BIN, args: ["--resume", saved.session_id], cwd: workspace, dir,
+      env: { ...ptyAskEnv(home, gateway, join(root, "trace.log")), TERM_PROGRAM: "vscode" },
+    });
+    ptys.push(pty);
+    const file = `file://${workspace}/app.ts`;
+    const linked = (text: string) => text.includes(`${file}#42:8`) && text.includes(`${file}#42:1-58.1`);
+    expect(await pty.waitForOutput(linked, TIMEOUT)).toBe(true);
+    const before = pty.output().length;
+    pty.resize(48, 20);
+    // The PTY is not the controlling terminal, so also send the resize notification.
+    process.kill(pty.pid, "SIGWINCH");
+    expect(await pty.waitForOutput(output => linked(output.slice(before)), TIMEOUT)).toBe(true);
+    const full = pty.output().length;
+    pty.write("\x0f");
+    expect(await pty.waitForOutput(output => linked(output.slice(full)), TIMEOUT)).toBe(true);
+    pty.write("\x1b");
+    expect(await pty.waitForOutput(output => output.slice(full).includes("\x1b[?1049l"), TIMEOUT)).toBe(true);
+    pty.write("\x04");
+    await exitsZero(pty);
+  }, TIMEOUT * 3);
+
   /// The environment of fx ask on a test terminal: only these names reach it.
   function ptyAskEnv(home: string, gateway: ReturnType<typeof startFakeGateway>, trace: string): Record<string, string> {
     const env: Record<string, string> = {
