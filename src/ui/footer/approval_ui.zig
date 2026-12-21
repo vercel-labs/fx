@@ -1268,8 +1268,16 @@ fn composeFileApprovalChoiceRowWithBlocked(
         remaining,
     );
     const label_width = display_width.visibleWidthIgnoringAnsi(label.items);
+    const label_has_ansi = std.mem.findScalar(u8, label.items, 0x1b) != null;
     if (label_width <= remaining) {
         try row.appendSlice(alloc, label.items);
+    } else if (label_has_ansi) {
+        try row_text.appendClippedEllipsized(
+            alloc,
+            &row,
+            label.items,
+            @intCast(@min(remaining, std.math.maxInt(u16))),
+        );
     } else {
         _ = try appendTerminalSafeClipped(
             alloc,
@@ -1287,7 +1295,7 @@ fn composeFileApprovalChoiceRowWithBlocked(
             remaining,
         );
     }
-    if (row_style.len > 0 or !selected) {
+    if (row_style.len > 0 or !selected or label_has_ansi) {
         try row.appendSlice(alloc, ui_render.reset_style);
     }
     return row;
@@ -1534,8 +1542,9 @@ const Clip = struct {
     fits: bool,
 };
 
-/// Fits terminal-safe `text` into `width` columns: whole when it fits,
-/// otherwise a prefix and `clip_marker`, or nothing in zero columns.
+/// Fits plain terminal-safe `text` (no raw ANSI escapes; styled text uses
+/// `row_text.appendClippedEllipsized`) into `width` columns: whole when it
+/// fits, otherwise a prefix and `clip_marker`, or nothing in zero columns.
 fn clipTerminalSafe(text: []const u8, width: usize) Clip {
     if (display_width.visibleWidth(text) <= width) return .{ .visible = text, .marked = false, .fits = true };
     if (width == 0) return .{ .visible = "", .marked = false, .fits = false };
@@ -1840,14 +1849,16 @@ fn writeApprovalDraft(
 
 fn writeApprovalPlaceholder(writer: *std.Io.Writer, placeholder: []const u8) !void {
     if (placeholder.len == 0) return;
+    const first = display_width.displayUnitAt(placeholder, 0);
+    const first_len = if (first.byte_len > 0) first.byte_len else 1;
     try writer.writeAll(ui_render.reset_style);
     try writer.writeAll(ui_render.statusline_style);
     try writer.writeAll("\x1b[7m");
-    try writer.writeByte(placeholder[0]);
+    try writer.writeAll(placeholder[0..first_len]);
     try writer.writeAll(ui_render.reset_style);
-    if (placeholder.len > 1) {
+    if (placeholder.len > first_len) {
         try writer.writeAll(ui_render.statusline_style);
-        try writer.writeAll(placeholder[1..]);
+        try writer.writeAll(placeholder[first_len..]);
     }
 }
 
@@ -3812,4 +3823,238 @@ test "approval UI discloses scheduled command cadence, reminder cadence, and str
         "2. Yes, and don't ask again for this reminder",
         approvalAlwaysChoice(.{ .label = "monitor.reminder 1d Triage CVEs" }),
     );
+}
+
+fn expectRowHasOnlyCompleteEscapes(row: []const u8) !void {
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, row, i, 0x1b)) |start| {
+        const end = display_width.ansiSequenceEnd(row, start);
+        if (!display_width.ansiSequenceComplete(row, start, end)) {
+            return error.CutEscapeSequence;
+        }
+        // A valid CSI sequence must contain only parameter bytes (0x30..0x3F),
+        // intermediate bytes (0x20..0x2F), and a single final byte (0x40..0x7E).
+        if (start + 1 < end and row[start + 1] == '[') {
+            var j = start + 2;
+            while (j + 1 < end and row[j] >= 0x30 and row[j] <= 0x3f) : (j += 1) {}
+            while (j + 1 < end and row[j] >= 0x20 and row[j] <= 0x2f) : (j += 1) {}
+            if (j + 1 != end or row[j] < 0x40 or row[j] > 0x7e) {
+                return error.CutEscapeSequence;
+            }
+        }
+        i = end;
+    }
+}
+
+test "file approval amendment rows never emit cut escape sequences at narrow widths" {
+    const alloc = std.testing.allocator;
+    const preview = diff_mod.FileChangePreview{
+        .path = "notes.txt",
+        .lines = &.{.{ .op = .addition, .new_line = 1, .text = "BETA EDITED" }},
+        .additions = 1,
+        .deletions = 0,
+        .truncated = false,
+    };
+    const file_req: permission_request.FileApprovalRequest = .{
+        .kind = .edit,
+        .intent = .mutation,
+        .scope = .workspace_files,
+        .preview = preview,
+    };
+    const drafts = [_][]const u8{
+        "",
+        "please also update all callers across the repository carefully",
+        "日本語テスト😀👩‍💻e\u{0301}🚀",
+        "strip\x1b[31mcontrols\nand\ttabs",
+    };
+
+    for ([_]u8{ 0, 2 }) |choice| {
+        for (drafts) |draft_text| {
+            var prompt = ApprovalPrompt{};
+            defer prompt.deinit(alloc);
+            try std.testing.expect(try prompt.syncRequest(alloc, .{
+                .label = "edit_file notes.txt",
+                .file = file_req,
+            }));
+            if (choice == 2) {
+                _ = try prompt.decision.apply(alloc, .{ .move_choice = .next }, prompt.request.?.amendment_allowed, null);
+                _ = try prompt.decision.apply(alloc, .{ .move_choice = .next }, prompt.request.?.amendment_allowed, null);
+            }
+            _ = try prompt.decision.apply(alloc, .tab, prompt.request.?.amendment_allowed, null);
+            if (draft_text.len > 0) {
+                try std.testing.expectEqual(
+                    approval_decision.InsertResult.inserted,
+                    try prompt.decision.insertAmendmentSlice(alloc, draft_text, 4096),
+                );
+            }
+            const proj = prompt.projection().?;
+
+            var width: u16 = 0;
+            while (width <= 64) : (width += 1) {
+                var inline_row = try composeFileApprovalChoiceRowWithBlocked(
+                    alloc,
+                    file_req,
+                    choice,
+                    choice,
+                    proj,
+                    width,
+                    false,
+                );
+                defer inline_row.deinit(alloc);
+
+                try expectRowHasOnlyCompleteEscapes(inline_row.items);
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(inline_row.items) <= width);
+
+                if (width > 0) {
+                    var grid = try vt_emulator.Grid.init(alloc, width, 1);
+                    defer grid.deinit();
+                    try grid.feed(inline_row.items);
+                    for (1..@as(usize, width) + 1) |col| {
+                        const cell = grid.cellAt(1, @intCast(col)).?;
+                        try std.testing.expect(cell.codepoint != 0xfffd);
+                    }
+                    // Verify no open style or hyperlink bleeds past the row.
+                    var probe_grid = try vt_emulator.Grid.init(alloc, width + 1, 1);
+                    defer probe_grid.deinit();
+                    try probe_grid.feed(inline_row.items);
+                    try probe_grid.feed("X");
+                    const col_after = @min(@as(usize, width) + 1, display_width.visibleWidthIgnoringAnsi(inline_row.items) + 1);
+                    const probe_cell = probe_grid.cellAt(1, @intCast(col_after)).?;
+                    try std.testing.expect(probe_cell.style.eql(.{}));
+                }
+            }
+        }
+    }
+
+    // Specifically verify 44 columns on choice 0 empty placeholder: shows the
+    // fitting placeholder prefix with a reverse-video cursor on 'a', no leaked
+    // "0m", and an unreversed trailing ellipsis.
+    var prompt44 = ApprovalPrompt{};
+    defer prompt44.deinit(alloc);
+    try std.testing.expect(try prompt44.syncRequest(alloc, .{
+        .label = "edit_file notes.txt",
+        .file = file_req,
+    }));
+    _ = try prompt44.decision.apply(alloc, .tab, prompt44.request.?.amendment_allowed, null);
+    var row44 = try composeFileApprovalChoiceRowWithBlocked(
+        alloc,
+        file_req,
+        0,
+        0,
+        prompt44.projection().?,
+        44,
+        false,
+    );
+    defer row44.deinit(alloc);
+    try expectRowHasOnlyCompleteEscapes(row44.items);
+    var grid44 = try vt_emulator.Grid.init(alloc, 44, 1);
+    defer grid44.deinit();
+    try grid44.feed(row44.items);
+    var rendered44: std.ArrayList(u8) = .empty;
+    defer rendered44.deinit(alloc);
+    for (1..45) |col| {
+        const cell = grid44.cellAt(1, @intCast(col)).?;
+        var utf8_buf: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(cell.codepoint, &utf8_buf) catch 0;
+        try rendered44.appendSlice(alloc, utf8_buf[0..len]);
+    }
+    try std.testing.expectEqualStrings("  ❯ 1  Apply once, and tell fx what to do n…", rendered44.items);
+    try std.testing.expect(grid44.cellAt(1, 20).?.style.flags.reverse);
+    try std.testing.expect(!grid44.cellAt(1, 44).?.style.flags.reverse);
+
+    // Command approval amendment panel rows across narrow widths and wide
+    // drafts (with cursor moved into the middle of CJK/emoji text) also emit
+    // only complete escape sequences and leave no open style.
+    for ([_]u8{ 0, 2 }) |choice| {
+        for (drafts) |draft_text| {
+            var cmd_prompt = ApprovalPrompt{};
+            defer cmd_prompt.deinit(alloc);
+            try std.testing.expect(try cmd_prompt.syncRequest(alloc, .{
+                .label = "shell.run printf done",
+            }));
+            if (choice == 2) {
+                _ = try cmd_prompt.decision.apply(alloc, .{ .move_choice = .next }, cmd_prompt.request.?.amendment_allowed, null);
+                _ = try cmd_prompt.decision.apply(alloc, .{ .move_choice = .next }, cmd_prompt.request.?.amendment_allowed, null);
+            }
+            _ = try cmd_prompt.decision.apply(alloc, .tab, cmd_prompt.request.?.amendment_allowed, null);
+            if (draft_text.len > 0) {
+                try std.testing.expectEqual(
+                    approval_decision.InsertResult.inserted,
+                    try cmd_prompt.decision.insertAmendmentSlice(alloc, draft_text, 4096),
+                );
+                _ = try cmd_prompt.decision.apply(alloc, .{ .edit_draft = .cursor_left }, cmd_prompt.request.?.amendment_allowed, null);
+                _ = try cmd_prompt.decision.apply(alloc, .{ .edit_draft = .cursor_left }, cmd_prompt.request.?.amendment_allowed, null);
+            }
+            const panel_row_index: u16 = if (choice == 0) 6 else 8;
+            var width: u16 = 0;
+            while (width <= 64) : (width += 1) {
+                var row = try composeApprovalPanelRow(
+                    alloc,
+                    cmd_prompt.projection().?,
+                    width,
+                    panel_row_index,
+                    interaction_state.approval_panel_rows_spacious,
+                );
+                defer row.deinit(alloc);
+                try expectRowHasOnlyCompleteEscapes(row.items);
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+                if (width > 0) {
+                    var probe_grid = try vt_emulator.Grid.init(alloc, width + 1, 1);
+                    defer probe_grid.deinit();
+                    try probe_grid.feed(row.items);
+                    try probe_grid.feed("X");
+                    const col_after = @min(@as(usize, width) + 1, display_width.visibleWidthIgnoringAnsi(row.items) + 1);
+                    try std.testing.expect(probe_grid.cellAt(1, @intCast(col_after)).?.style.eql(.{}));
+                }
+            }
+        }
+    }
+}
+
+test "file approval amendment resets styles even when tag style is empty" {
+    const alloc = std.testing.allocator;
+    const saved_tag = ui_render.tag_style;
+    defer ui_render.tag_style = saved_tag;
+    ui_render.tag_style = "";
+
+    const preview = diff_mod.FileChangePreview{
+        .path = "notes.txt",
+        .lines = &.{.{ .op = .addition, .new_line = 1, .text = "BETA" }},
+        .additions = 1,
+        .deletions = 0,
+        .truncated = false,
+    };
+    const file_req: permission_request.FileApprovalRequest = .{
+        .kind = .edit,
+        .intent = .mutation,
+        .scope = .workspace_files,
+        .preview = preview,
+    };
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    try std.testing.expect(try prompt.syncRequest(alloc, .{
+        .label = "edit_file notes.txt",
+        .file = file_req,
+    }));
+    _ = try prompt.decision.apply(alloc, .tab, prompt.request.?.amendment_allowed, null);
+
+    for ([_]u16{ 80, 44, 21 }) |width| {
+        var row = try composeFileApprovalChoiceRowWithBlocked(
+            alloc,
+            file_req,
+            0,
+            0,
+            prompt.projection().?,
+            width,
+            false,
+        );
+        defer row.deinit(alloc);
+        try expectRowHasOnlyCompleteEscapes(row.items);
+        var grid = try vt_emulator.Grid.init(alloc, width + 1, 1);
+        defer grid.deinit();
+        try grid.feed(row.items);
+        try grid.feed("X");
+        const col_after = display_width.visibleWidthIgnoringAnsi(row.items) + 1;
+        try std.testing.expect(grid.cellAt(1, @intCast(col_after)).?.style.eql(.{}));
+    }
 }
