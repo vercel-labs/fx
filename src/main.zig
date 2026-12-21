@@ -1608,6 +1608,12 @@ const App = struct {
         if (comptime experiment_build.included and !host_target.is_wasm) {
             if (self.user_hooks) |*rt| rt.setExitDeadline(handover_ms);
         }
+        // Before handing the terminal back, write any transcript rows still
+        // owed to the primary screen/scrollback (for example Ctrl+D directly
+        // from Ctrl+O after text streamed while it was open, UI-7.1, R1.8).
+        if (was_interactive and upgrade == null) {
+            RenderAppRuntime.flushOwedTranscriptForExit(self, self.screenAgent(), handover_ms);
+        }
         // Hand the terminal back first; nothing below renders. Keep close
         // handlers installed until the exit's own save and stop
         // (`TuiClose.tla` CloseSavesRequest). An update restart leaves the

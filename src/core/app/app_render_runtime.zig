@@ -1389,6 +1389,108 @@ pub fn Runtime(comptime App: type) type {
             return columns.speedSelection(columns.speedInUse(app)).?;
         }
 
+        const max_exit_transcript_replay_frames: usize = 64;
+        const max_exit_transcript_replay_ms: i64 = 250;
+
+        /// Writes any transcript rows still owed to the primary screen or
+        /// scrollback before process exit hands the terminal back and prints
+        /// the resume hint (UI-7.1, R1.8). Leaves `Ctrl+O` through the same
+        /// `closeFullTranscript` + `flow_unwritten` / `historyCatchupPending`
+        /// replay that interactive close uses, bounded in frames and time so
+        /// exit stays instant on busy terminals (R2.5).
+        pub fn flushOwedTranscriptForExit(app: *App, agent: *AppAgent, handover_ms: i64) void {
+            if (comptime !@hasField(App, "terminal")) return;
+            if (!app.shell.has_committed_frame and
+                !app.shell.footer_viewport.has_frame and
+                app.terminal.alternate_screen_owner == .none)
+            {
+                return;
+            }
+            if (app.shell.terminal_dimensions_invalid or
+                app.shell.layout.rows == 0 or
+                app.shell.layout.cols == 0)
+            {
+                return;
+            }
+            if (app.shell.owedOutputHandle() != null or app.shell.hasOwedBytes()) return;
+            if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
+            if (app.shell.sessionScrollbackHandoffPending()) return;
+
+            if (app.terminal.fullTranscriptScreenActive() or app.shell.fullTranscriptActive()) {
+                if (!app.shell.fullTranscriptOwesPrimaryRows()) return;
+                // Best effort: if closing the alternate screen fails on exit,
+                // `shutdownInteractiveShellForProcessExit` still restores modes.
+                app_lifecycle.closeFullTranscript(
+                    app.alloc,
+                    &app.terminal,
+                    &app.shell,
+                    &app.metrics,
+                ) catch return;
+            } else if (app.terminal.alternate_screen_owner != .none) {
+                return;
+            } else if (!app.shell.flow_unwritten and !app.shell.historyCatchupPending()) {
+                return;
+            }
+
+            app.shell.render_requests.input_awaits_frame = false;
+            if (!app.shell.render_requests.hasPending()) {
+                app.shell.render_requests.request(.transcript);
+            }
+            const replay_deadline_ms = @min(
+                handover_ms,
+                io_mod.awakeMilliTimestamp() + max_exit_transcript_replay_ms,
+            );
+            var frames: usize = 0;
+            while (frames < max_exit_transcript_replay_frames) : (frames += 1) {
+                if (io_mod.awakeMilliTimestamp() >= replay_deadline_ms) break;
+                if (app.shell.owedOutputHandle() != null or app.shell.hasOwedBytes()) break;
+                if (app.terminal.alternate_screen_owner != .none) break;
+
+                const before_diag = app.shell.transcriptCommitDiagnostic();
+                const before_unwritten = app.shell.flow_unwritten;
+                const before_dirty = app.shell.transcript_band_dirty;
+                const before_catchup = app.shell.historyCatchupPending();
+
+                if (!before_unwritten and
+                    !before_dirty and
+                    !before_catchup and
+                    !app.shell.render_requests.hasPending())
+                {
+                    break;
+                }
+
+                // Best effort: a write failure or hangup during exit stops the
+                // flush immediately so terminal restore still runs (R2.5).
+                flushRequestedFrame(app, agent) catch break;
+
+                if (app.shell.owedOutputHandle() != null or app.shell.hasOwedBytes()) break;
+                const after_diag = app.shell.transcriptCommitDiagnostic();
+                if (!app.shell.flow_unwritten and
+                    !app.shell.transcript_band_dirty and
+                    !app.shell.historyCatchupPending())
+                {
+                    break;
+                }
+
+                const progressed = before_unwritten != app.shell.flow_unwritten or
+                    before_dirty != app.shell.transcript_band_dirty or
+                    before_catchup != app.shell.historyCatchupPending() or
+                    before_diag.state != after_diag.state or
+                    before_diag.history_visual_offset != after_diag.history_visual_offset or
+                    before_diag.visual_offset != after_diag.visual_offset;
+                if (!progressed) break;
+
+                if (!app.shell.render_requests.hasPending()) {
+                    app.shell.render_requests.request(.transcript);
+                }
+            }
+            debug_trace.logf(
+                "shutdown",
+                "exit_transcript_flush frames={d} flow_unwritten={} catchup={}",
+                .{ frames, app.shell.flow_unwritten, app.shell.historyCatchupPending() },
+            );
+        }
+
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
             // A frame kept the terminal's background for a read or a hold
             // that no longer needs it, so the theme's goes out now, also when
@@ -1629,6 +1731,9 @@ pub fn Runtime(comptime App: type) type {
 
         fn transcriptBuildCheckpoint(app: *App) ?build_checkpoint.BuildCheckpoint {
             if (comptime !@hasField(App, "terminal")) return null;
+            if (comptime @hasField(App, "should_exit")) {
+                if (app.should_exit) return null;
+            }
             if (comptime @hasField(App, "shell")) {
                 const render_requests = activeRenderRequests(app);
                 if (!render_requests.permitsInputPendingAbort()) {
