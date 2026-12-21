@@ -71,6 +71,8 @@ pub const Source = struct {
     request: full_transcript_page.Request,
     range: full_transcript_page.SourceRange,
     entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+    tail: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+    tail_last_line: transcript_blocks.LastLine = .closed,
     details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
     command_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
     full_diffs: std.ArrayList(FullDiffSnapshot) = .empty,
@@ -83,6 +85,8 @@ pub const Source = struct {
     pub fn deinit(self: *Source, alloc: Allocator) void {
         for (self.entries.items) |*entry| entry.deinit(alloc);
         self.entries.deinit(alloc);
+        for (self.tail.items) |*entry| entry.deinit(alloc);
+        self.tail.deinit(alloc);
         for (self.details.items) |*detail| detail.deinit(alloc);
         self.details.deinit(alloc);
         for (self.command_blocks.items) |*block| block.deinit(alloc);
@@ -286,7 +290,7 @@ pub const Task = struct {
             self,
             Task.cancelled,
         );
-        var projection = full_transcript_screen.buildProjectionWithDiffResolverInterruptible(
+        var projection = full_transcript_screen.buildProjectionWithDiffResolverAndTailInterruptible(
             alloc,
             self.source.entries.items,
             self.source.details.items,
@@ -295,6 +299,10 @@ pub const Task = struct {
             self.source.request.cols,
             null,
             self.source.fullDiffResolver(),
+            .{
+                .entries = self.source.tail.items,
+                .last_line = self.source.tail_last_line,
+            },
             &checkpoint,
         ) catch |err| {
             self.failure = err;
