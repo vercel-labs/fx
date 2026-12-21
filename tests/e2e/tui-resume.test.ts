@@ -12007,7 +12007,8 @@ for (const mode of ["idle", "ctrl+g", "missing executable"] as const) {
         expect(pane.paneStatus().dead).toBe(false);
         await pane.waitForReplyAndTurnEnd(mode === "ctrl+g" ? "CONTINUED_WITH_RESULT" : "SAVED_BEFORE_UPDATE", TIMEOUT);
         expect(readFileSync(argv, "utf8").trim().split("\n")).toEqual([`${exe}\tresume\t${id}\t--upgrade-relaunch`]);
-        expect(await pane.captureFullScrollback()).not.toContain(RESUME_LABEL);
+        const scrollback = stripAnsi(await pane.captureFullScrollback({ joinWrapped: true }));
+        expect(scrollback).not.toMatch(/^Resume (?:this session|"[^\n]*") with:/m);
         if (mode === "ctrl+g") {
           const pids = readFileSync(ran, "utf8").trim().split("\n");
           expect(pids).toHaveLength(1);
