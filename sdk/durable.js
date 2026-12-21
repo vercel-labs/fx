@@ -2280,9 +2280,10 @@ class SessionWorker {
     });
     const log = gatedLog(raw, ready, () => failed);
     let chain = ready;
-    // The turns a record this worker stored started, and the open turn's
-    // cut-offs as this worker's own records leave them.
+    // The turns a record this worker stored started, how many turn ends it
+    // stored, and the open turn's cut-offs as this worker's own records leave them.
     const started = new Set();
+    let endsStored = 0;
     let cut = early?.cut ?? noCutoffs;
     // Every chained entry, the harness's records included, continues the
     // newest one this worker wrote.
@@ -2292,7 +2293,10 @@ class SessionWorker {
         if (failed) throw failed;
         try {
           head = await log.append({ ...entry, a: head });
-          for (const mark of entry.marks ?? []) if (typeof mark.start === "string") started.add(mark.start);
+          for (const mark of entry.marks ?? []) {
+            if (typeof mark.start === "string") started.add(mark.start);
+            else if (mark.end === true) endsStored += 1;
+          }
           return head;
         } catch (error) {
           failed = error;
@@ -2401,8 +2405,11 @@ class SessionWorker {
     // stores nothing.
     void ready.then((landed) => { if (!landed) turnNow?.cancel({ reason: "handoff" }); });
     // A World's deadline can lie further off than a timer waits; stopping
-    // sooner is safe, since the next delivery continues the turn.
-    const hardStop = stopMargin > 0 && deadline - stopMargin > Date.now()
+    // sooner is safe, since the next delivery continues the turn. If claiming
+    // the session already ran past the hard-stop margin, yield immediately
+    // rather than running a step with no deadline timer.
+    const pastHardStop = stopMargin > 0 && deadline - stopMargin <= Date.now();
+    const hardStop = stopMargin > 0 && !pastHardStop
       ? setTimeout(this.stopNow, Math.min(maxTimerDelayMs, deadline - stopMargin - Date.now()))
       : null;
     // A host handing this process off (agent.handOff()) stops the turn at its
@@ -2450,6 +2457,10 @@ class SessionWorker {
         }
         await ui.settle();
         return "done";
+      }
+      if (pastHardStop) {
+        await release();
+        return failed ? broken() : "yielded";
       }
       try {
         // What the turn it runs first runs with: the open turn's context and
@@ -2500,6 +2511,7 @@ class SessionWorker {
           return failed ? broken() : "yielded";
         }
         const open = harness.openTurn;
+        const endsBefore = endsStored;
         let turn = null;
         let messageId = null;
         let fresh = false;
@@ -2592,7 +2604,7 @@ class SessionWorker {
         else if (this.handingOff) this.yielding = askToYield(turn);
         // A new turn takes the steers sent while it waited to start.
         const joining = fresh ? { ...state, steers: state.pending[0]?.joiners ?? [], endOpen: state.pending[0]?.ends === true } : state;
-        const outcome = await this.drive(log, harness, turn, messageId, joining, ui);
+        const outcome = await this.drive(log, harness, turn, messageId, joining, ui, () => endsStored > endsBefore);
         turnNow = null;
         if (outcome === "fenced") return "fenced";
         if (outcome === "yielded") {
@@ -2690,7 +2702,7 @@ class SessionWorker {
   // cancels the log receives while it runs. Returns "fenced", "yielded",
   // `{ stopped }` when its harness stopped under it, or `{ result }` for a
   // turn that ended, whose end the caller writes.
-  async drive(log, harness, turn, messageId, state, ui) {
+  async drive(log, harness, turn, messageId, state, ui, endedInLog) {
     // The inputs `state` was folded from are placed already: the fold gave
     // each a turn, joined it to one, or spent it. The poll applies only the
     // inputs stored after them. After an early start, that includes this
@@ -2789,8 +2801,8 @@ class SessionWorker {
       throw error;
     }
     // A turn handed back at the deadline continues in the next delivery,
-    // like one that yielded.
-    if (result.stopReason === "yielded" || (this.stopping && result.stopReason === "cancelled")) {
+    // like one that yielded, unless its end already landed in the log.
+    if (!endedInLog() && (result.stopReason === "yielded" || (this.stopping && result.stopReason === "cancelled"))) {
       ui.push({ type: "turn_yield", messageId });
       await ui.settle();
       return "yielded";
