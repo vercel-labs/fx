@@ -2673,13 +2673,13 @@ test "footer paint plan suppresses transient activity when footer clamps into it
 test "footer paint plan composes a 2000-model menu search under budget" {
     const alloc = std.testing.allocator;
     const io_mod = @import("../../core/shared/io.zig");
-    const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
+    const ModelMenuItem = std.meta.Child(@FieldType(render_input.ModelMenuProjection, "items"));
     var input = InputRuntime{};
     defer input.deinit(alloc);
 
     const model_count = 2000;
     const words = [_][]const u8{ "alpha", "bravo", "delta", "echo" };
-    var items: std.ArrayList(model_cache_runtime.ModelMenuItem) = .empty;
+    var items: std.ArrayList(ModelMenuItem) = .empty;
     defer {
         for (items.items) |item| alloc.free(item.id);
         items.deinit(alloc);
