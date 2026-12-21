@@ -17589,6 +17589,7 @@ fn processQueuedPromptLoop(
         var settled_vision_ids: std.ArrayList(usize) = .empty;
         step_scope.settled_vision_ids = &settled_vision_ids;
         var parallel_skip_until: usize = 0;
+        var steering_yielded = false;
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
             // What the model called, which an interrupted turn saves; the
@@ -17604,7 +17605,8 @@ fn processQueuedPromptLoop(
                 null,
             );
 
-            const parallel_group = if (successful_vision_mode != .required and
+            const parallel_group = if (!steering_yielded and
+                successful_vision_mode != .required and
                 !context_delta and
                 deps.live_tool_authority == null)
                 runtime_parallel_execution.leadingParallelGroup(
@@ -18262,6 +18264,24 @@ fn processQueuedPromptLoop(
                     &within_turn_suffix,
                     &completed_tool_names,
                     &step_batch,
+                );
+                continue;
+            }
+            if (steering_yielded) {
+                try appendNotExecutedToolResult(
+                    deps,
+                    &stream_ctx.provisional_statuses,
+                    stream_ctx.alloc,
+                    arena,
+                    turn_id,
+                    tool_call,
+                    advertised_dynamic_tool_names,
+                    step_ctx,
+                    &within_turn_suffix,
+                    &completed_tool_names,
+                    &step_batch,
+                    "steering_yield_deferred",
+                    types.deferred_tool_result_output,
                 );
                 continue;
             }
@@ -19851,6 +19871,7 @@ fn processQueuedPromptLoop(
                     &.{feedback},
                 );
             }
+            if (execution.yielded_for_steering) steering_yielded = true;
         }
         if (successful_vision_route == .text_only and settled_vision_ids.items.len > 0) {
             const transition = try runtime_vision_contracts.transition_pending_images(
