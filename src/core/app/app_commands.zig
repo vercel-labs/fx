@@ -1637,10 +1637,11 @@ pub fn Handlers(comptime App: type) type {
             try skill_runtime.writeDiagnosticSummary(app.alloc, &out.writer, app.skills.diagnostics);
             const body = try out.toOwnedSlice();
             defer app.alloc.free(body);
-            if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "claimContextNotice")) {
-                _ = try agent.session.claimContextNotice(app.alloc, body);
-            }
-            const inline_notice = skill_runtime.hasUnreadableDiagnostic(app.skills.diagnostics);
+            const claimed = if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "claimContextNotice"))
+                try agent.session.claimContextNotice(app.alloc, body)
+            else
+                true;
+            const inline_notice = claimed and skill_runtime.hasUnreadableDiagnostic(app.skills.diagnostics);
             try app.writeDomainNotice(.{
                 .topic = "skills",
                 .tone = .warning,
@@ -3458,7 +3459,9 @@ const ClipboardCommandFakeApp = struct {
 };
 
 const SkillsInstallReplayApp = struct {
-    main_agent: struct {} = .{},
+    main_agent: struct {
+        session: @FieldType(agents.Agent, "session") = @FieldType(agents.Agent, "session").init(0),
+    } = .{},
     alloc: std.mem.Allocator,
     input_runtime: core_input_runtime.Runtime = .{},
     skills: skill_runtime.Runtime = .{},
@@ -3472,6 +3475,7 @@ const SkillsInstallReplayApp = struct {
     }
 
     fn deinit(self: *SkillsInstallReplayApp) void {
+        self.main_agent.session.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
     }
@@ -4153,6 +4157,66 @@ test "skills list keeps a bounded discovery warning in the full transcript only"
     const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "skill discovery warning:") == null);
+}
+
+test "skills list shows an unreadable root warning inline once per session and keeps repeats full-only" {
+    const alloc = std.testing.allocator;
+    const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
+        .path = "/Users/example/.fx/skills",
+        .source = .global_fx,
+        .scope = .root,
+        .cause = .unreadable,
+        .reason = "permission denied",
+    }};
+    var app = SkillsInstallReplayApp{
+        .alloc = alloc,
+        .skills = .{ .diagnostics = @constCast(&skill_diagnostics) },
+    };
+    defer app.deinit();
+
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+
+    try std.testing.expectEqual(@as(usize, 3), app.write_count);
+    try std.testing.expectEqual(@as(usize, 3), app.shell.notebook.entries.items.len);
+    try std.testing.expectEqual(types.NoticeVisibility.compact_and_full, app.shell.notebook.entries.items[0].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[1].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[2].semantic_notice.visibility);
+
+    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 120, .{});
+    defer alloc.free(rendered);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "skill discovery warning:"));
+}
+
+test "skills list keeps an already-claimed unreadable root warning full-only after startup or refresh" {
+    const alloc = std.testing.allocator;
+    const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
+        .path = "/Users/example/.fx/skills",
+        .source = .global_fx,
+        .scope = .root,
+        .cause = .unreadable,
+        .reason = "permission denied",
+    }};
+    var app = SkillsInstallReplayApp{
+        .alloc = alloc,
+        .skills = .{ .diagnostics = @constCast(&skill_diagnostics) },
+    };
+    defer app.deinit();
+
+    try app_bootstrap_runtime.Runtime(SkillsInstallReplayApp).writeSkillDiagnosticsNotice(&app, app.agent());
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+
+    try std.testing.expectEqual(@as(usize, 3), app.write_count);
+    try std.testing.expectEqual(@as(usize, 3), app.shell.notebook.entries.items.len);
+    try std.testing.expectEqual(types.NoticeVisibility.compact_and_full, app.shell.notebook.entries.items[0].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[1].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[2].semantic_notice.visibility);
+
+    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 120, .{});
+    defer alloc.free(rendered);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "skill discovery warning:"));
 }
 
 test "skills show focuses matching menu row without transcript body" {
