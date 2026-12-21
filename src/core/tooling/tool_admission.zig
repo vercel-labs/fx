@@ -1630,6 +1630,62 @@ fn traceAttemptsOmitted(request: permission_auto_classifier.ReviewRequest) u16 {
     return log.omitted;
 }
 
+fn reviewCancelled(input: Input) bool {
+    const flag = input.auto_classifier.provider_input.cancel_flag orelse return false;
+    return flag.load(.seq_cst);
+}
+
+fn runAutomaticReviewWithAuthRefresh(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    request: permission_auto_classifier.ReviewRequest,
+) !permission_auto_classifier.ParseOutcome {
+    const review = try input.auto_classifier.review(arena, request);
+    if (review != .invalid or review.invalid != .transport_permanent) return review;
+    const log = request.attempt_log orelse return review;
+    const last = log.last() orelse return review;
+    if (!last.authentication_rejected) return review;
+    const refresher = request.review_turn.credential_refresher orelse return review;
+    const source = input.auto_classifier.provider_input.credential_source orelse return review;
+    if (source == .host_managed) return review;
+    if (reviewCancelled(input)) return error.Cancelled;
+
+    // A host may zero and free its borrowed API key, account ID, and tenant
+    // during refresh (`Credential.deinit`), so copy all three into `arena` first.
+    const rejected_copy = try arena.dupe(u8, input.auto_classifier.provider_input.credential);
+    defer std.crypto.secureZero(u8, rejected_copy);
+    const account_id_copy: ?[]const u8 = if (input.auto_classifier.provider_input.account_id) |id|
+        try arena.dupe(u8, id)
+    else
+        null;
+    const tenant_copy: ?[]const u8 = if (input.auto_classifier.provider_input.tenant) |tenant|
+        try arena.dupe(u8, tenant)
+    else
+        null;
+
+    const renewed = try refresher.renew_fn(
+        refresher.context,
+        source,
+        account_id_copy,
+        rejected_copy,
+    );
+    if (reviewCancelled(input)) return error.Cancelled;
+    const refreshed = renewed orelse return review;
+    if (refreshed.token.len == 0 or std.mem.eql(u8, refreshed.token, rejected_copy)) return review;
+
+    debug_trace.logf(
+        "permission",
+        "event=auto_review_auth_refresh tool_name={s} call_id={s}",
+        .{ call.name, call.id },
+    );
+    var retry_classifier = input.auto_classifier;
+    retry_classifier.provider_input.credential = refreshed.token;
+    retry_classifier.provider_input.account_id = account_id_copy;
+    retry_classifier.provider_input.tenant = refreshed.tenant orelse tenant_copy;
+    return retry_classifier.review(arena, request);
+}
+
 fn runAutomaticReview(
     input: Input,
     arena: Allocator,
@@ -1642,7 +1698,7 @@ fn runAutomaticReview(
         "event=auto_review_start tool_name={s} action_kind={s} call_id={s}",
         .{ call.name, @tagName(std.meta.activeTag(request.action)), call.id },
     );
-    const review = input.auto_classifier.review(arena, request) catch |err| {
+    const review = runAutomaticReviewWithAuthRefresh(input, arena, call, request) catch |err| {
         debug_trace.logf(
             "permission",
             "event=auto_review_result tool_name={s} decision=cancelled_or_error fallback_reason={s} elapsed_ms={d} execution_started=false call_id={s}",
@@ -16042,5 +16098,259 @@ test "monitor readmission admits without a rule in ask and auto mode, and holds 
         try std.testing.expect(out.decision.isDenied());
         try std.testing.expect(out.tool_failure != null);
         try std.testing.expect(out.execution_authority == null);
+    }
+}
+
+test "automatic review refreshes once on refreshable 401 before prompting and skips 403, identical token, and cancel" {
+    const ScriptedProvider = struct {
+        mode: enum { unauth_then_clear, unauth_twice, forbidden, host_managed },
+        sends: usize = 0,
+        last_token: []const u8 = "",
+        last_tenant: ?[]const u8 = null,
+
+        fn review(
+            raw: ?*anyopaque,
+            alloc: Allocator,
+            provider_input: permission_auto_classifier.ProviderInput,
+            request: permission_auto_classifier.ReviewRequest,
+        ) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.sends += 1;
+            self.last_token = try alloc.dupe(u8, provider_input.credential);
+            self.last_tenant = provider_input.tenant;
+            const log = request.attempt_log.?;
+            switch (self.mode) {
+                .unauth_then_clear => if (self.sends == 1) {
+                    log.items[log.len] = .{ .result = .permanent_failure, .elapsed_ms = 1, .http_status = 401, .authentication_rejected = true };
+                    log.len += 1;
+                    return .{ .invalid = .transport_permanent };
+                } else return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = "ok" } },
+                .unauth_twice, .host_managed => {
+                    log.items[log.len] = .{ .result = .permanent_failure, .elapsed_ms = 1, .http_status = 401, .authentication_rejected = true };
+                    log.len += 1;
+                    return .{ .invalid = .transport_permanent };
+                },
+                .forbidden => {
+                    log.items[log.len] = .{ .result = .permanent_failure, .elapsed_ms = 1, .http_status = 403, .authentication_rejected = false };
+                    log.len += 1;
+                    return .{ .invalid = .transport_permanent };
+                },
+            }
+        }
+    };
+    const ScriptedRefresher = struct {
+        calls: usize = 0,
+        return_token: ?[]const u8 = "fresh-token",
+        return_tenant: ?[]const u8 = "team-new",
+        cancel_during: ?*std.atomic.Value(bool) = null,
+
+        fn renew(
+            raw: *anyopaque,
+            _: ?types.CredentialSource,
+            _: ?[]const u8,
+            _: []const u8,
+        ) error{OutOfMemory}!?permission_auto_classifier.RefreshedCredential {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.cancel_during) |flag| {
+                flag.store(true, .seq_cst);
+                return null;
+            }
+            const token = self.return_token orelse return null;
+            return .{ .token = token, .tenant = self.return_tenant };
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const call = ToolCall{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"touch x\"}" };
+
+    // 1. 401 -> refresh returns new token -> replays once and clears without prompting.
+    {
+        var provider = ScriptedProvider{ .mode = .unauth_then_clear };
+        var refresher = ScriptedRefresher{};
+        var prompter = RecordingPrompter{};
+        var input = testInputWithClassifier(&worker, .{
+            .provider = .{ .context = &provider, .review_fn = ScriptedProvider.review },
+            .provider_input = .{ .credential = "stale-token", .credential_source = .fx_login, .tenant = "team-old" },
+        });
+        input.permission_prompter = prompter.parentPrompter();
+        input.permission_review_turn.?.credential_refresher = .{ .context = &refresher, .renew_fn = ScriptedRefresher.renew };
+        const out = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+        try std.testing.expectEqual(@as(usize, 1), refresher.calls);
+        try std.testing.expectEqual(@as(usize, 2), provider.sends);
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+        try std.testing.expectEqualStrings("fresh-token", provider.last_token);
+        try std.testing.expectEqualStrings("team-new", provider.last_tenant.?);
+    }
+
+    // 2. 401 -> refresh returns identical token -> no replay, prompts once.
+    {
+        var provider = ScriptedProvider{ .mode = .unauth_twice };
+        var refresher = ScriptedRefresher{ .return_token = "stale-token", .return_tenant = null };
+        var prompter = RecordingPrompter{};
+        var input = testInputWithClassifier(&worker, .{
+            .provider = .{ .context = &provider, .review_fn = ScriptedProvider.review },
+            .provider_input = .{ .credential = "stale-token", .credential_source = .fx_login },
+        });
+        input.permission_prompter = prompter.parentPrompter();
+        input.permission_review_turn.?.credential_refresher = .{ .context = &refresher, .renew_fn = ScriptedRefresher.renew };
+        _ = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+        try std.testing.expectEqual(@as(usize, 1), refresher.calls);
+        try std.testing.expectEqual(@as(usize, 1), provider.sends);
+        try std.testing.expectEqual(@as(usize, 1), prompter.calls);
+    }
+
+    // 3. 401 -> refresh returns new token -> replay still 401 -> stops at 2 sends, 1 refresh, prompts once.
+    {
+        var provider = ScriptedProvider{ .mode = .unauth_twice };
+        var refresher = ScriptedRefresher{ .return_token = "still-bad", .return_tenant = null };
+        var prompter = RecordingPrompter{};
+        var input = testInputWithClassifier(&worker, .{
+            .provider = .{ .context = &provider, .review_fn = ScriptedProvider.review },
+            .provider_input = .{ .credential = "stale-token", .credential_source = .fx_login, .tenant = "keep-team" },
+        });
+        input.permission_prompter = prompter.parentPrompter();
+        input.permission_review_turn.?.credential_refresher = .{ .context = &refresher, .renew_fn = ScriptedRefresher.renew };
+        _ = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+        try std.testing.expectEqual(@as(usize, 1), refresher.calls);
+        try std.testing.expectEqual(@as(usize, 2), provider.sends);
+        try std.testing.expectEqual(@as(usize, 1), prompter.calls);
+        try std.testing.expectEqualStrings("keep-team", provider.last_tenant.?);
+    }
+
+    // 4. 403 forbidden -> never calls refresher.
+    {
+        var provider = ScriptedProvider{ .mode = .forbidden };
+        var refresher = ScriptedRefresher{};
+        var input = testInputWithClassifier(&worker, .{
+            .provider = .{ .context = &provider, .review_fn = ScriptedProvider.review },
+            .provider_input = .{ .credential = "stale-token", .credential_source = .fx_login },
+        });
+        input.permission_review_turn.?.credential_refresher = .{ .context = &refresher, .renew_fn = ScriptedRefresher.renew };
+        _ = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+        try std.testing.expectEqual(@as(usize, 0), refresher.calls);
+        try std.testing.expectEqual(@as(usize, 1), provider.sends);
+    }
+
+    // 5. host_managed credential -> never calls refresher.
+    {
+        var provider = ScriptedProvider{ .mode = .host_managed };
+        var refresher = ScriptedRefresher{};
+        var input = testInputWithClassifier(&worker, .{
+            .provider = .{ .context = &provider, .review_fn = ScriptedProvider.review },
+            .provider_input = .{ .credential = "", .credential_source = .host_managed },
+        });
+        input.permission_review_turn.?.credential_refresher = .{ .context = &refresher, .renew_fn = ScriptedRefresher.renew };
+        _ = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+        try std.testing.expectEqual(@as(usize, 0), refresher.calls);
+        try std.testing.expectEqual(@as(usize, 1), provider.sends);
+    }
+
+    // 6. cancel_flag set during refresh -> returns error.Cancelled without replaying or prompting.
+    {
+        var cancel = std.atomic.Value(bool).init(false);
+        var provider = ScriptedProvider{ .mode = .unauth_twice };
+        var refresher = ScriptedRefresher{ .cancel_during = &cancel };
+        var prompter = RecordingPrompter{};
+        var input = testInputWithClassifier(&worker, .{
+            .provider = .{ .context = &provider, .review_fn = ScriptedProvider.review },
+            .provider_input = .{ .credential = "stale-token", .credential_source = .fx_login, .cancel_flag = &cancel },
+        });
+        input.permission_prompter = prompter.parentPrompter();
+        input.permission_review_turn.?.credential_refresher = .{ .context = &refresher, .renew_fn = ScriptedRefresher.renew };
+        try std.testing.expectError(error.Cancelled, requestPermissionOutcome(input, arena, call, .auto, &.{}));
+        try std.testing.expectEqual(@as(usize, 1), refresher.calls);
+        try std.testing.expectEqual(@as(usize, 1), provider.sends);
+        try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+    }
+
+    // 7. renew_fn frees the caller's old heap-allocated credential, account_id, and tenant
+    // (as cli_ask / agent_adapter Credential.deinit does); replay still sees valid copies.
+    {
+        const FreeingRefresher = struct {
+            alloc: Allocator,
+            old_token: []u8,
+            old_account: []u8,
+            old_tenant: []u8,
+            freed: bool = false,
+
+            fn renew(
+                raw: *anyopaque,
+                _: ?types.CredentialSource,
+                _: ?[]const u8,
+                _: []const u8,
+            ) error{OutOfMemory}!?permission_auto_classifier.RefreshedCredential {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.alloc.free(self.old_token);
+                self.alloc.free(self.old_account);
+                self.alloc.free(self.old_tenant);
+                self.freed = true;
+                return .{ .token = "fresh-after-free", .tenant = null };
+            }
+        };
+        const AccountCheckProvider = struct {
+            sends: usize = 0,
+            replay_account: []const u8 = "",
+            replay_tenant: []const u8 = "",
+
+            fn review(
+                raw: ?*anyopaque,
+                alloc: Allocator,
+                provider_input: permission_auto_classifier.ProviderInput,
+                request: permission_auto_classifier.ReviewRequest,
+            ) anyerror!permission_auto_classifier.ParseOutcome {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                self.sends += 1;
+                if (self.sends == 1) {
+                    const log = request.attempt_log.?;
+                    log.items[log.len] = .{ .result = .permanent_failure, .elapsed_ms = 1, .http_status = 401, .authentication_rejected = true };
+                    log.len += 1;
+                    return .{ .invalid = .transport_permanent };
+                }
+                self.replay_account = try alloc.dupe(u8, provider_input.account_id.?);
+                self.replay_tenant = try alloc.dupe(u8, provider_input.tenant.?);
+                return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = "ok" } };
+            }
+        };
+        const old_token = try std.testing.allocator.dupe(u8, "old-heap-token");
+        const old_account = try std.testing.allocator.dupe(u8, "old-heap-account");
+        const old_tenant = try std.testing.allocator.dupe(u8, "old-heap-tenant");
+        var refresher = FreeingRefresher{ .alloc = std.testing.allocator, .old_token = old_token, .old_account = old_account, .old_tenant = old_tenant };
+        errdefer if (!refresher.freed) {
+            std.testing.allocator.free(old_token);
+            std.testing.allocator.free(old_account);
+            std.testing.allocator.free(old_tenant);
+        };
+        var provider = AccountCheckProvider{};
+        var input = testInputWithClassifier(&worker, .{
+            .provider = .{ .context = &provider, .review_fn = AccountCheckProvider.review },
+            .provider_input = .{ .credential = old_token, .credential_source = .fx_login, .account_id = old_account, .tenant = old_tenant },
+        });
+        input.permission_review_turn.?.credential_refresher = .{ .context = &refresher, .renew_fn = FreeingRefresher.renew };
+        const out = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+        try std.testing.expect(refresher.freed);
+        try std.testing.expectEqualStrings("old-heap-account", provider.replay_account);
+        try std.testing.expectEqualStrings("old-heap-tenant", provider.replay_tenant);
+    }
+
+    // 8. cancel_flag already set before refresh -> returns error.Cancelled without calling renew_fn.
+    {
+        var cancel = std.atomic.Value(bool).init(true);
+        var provider = ScriptedProvider{ .mode = .unauth_twice };
+        var refresher = ScriptedRefresher{};
+        var input = testInputWithClassifier(&worker, .{
+            .provider = .{ .context = &provider, .review_fn = ScriptedProvider.review },
+            .provider_input = .{ .credential = "stale-token", .credential_source = .fx_login, .cancel_flag = &cancel },
+        });
+        input.permission_review_turn.?.credential_refresher = .{ .context = &refresher, .renew_fn = ScriptedRefresher.renew };
+        try std.testing.expectError(error.Cancelled, requestPermissionOutcome(input, arena, call, .auto, &.{}));
+        try std.testing.expectEqual(@as(usize, 0), refresher.calls);
+        try std.testing.expectEqual(@as(usize, 1), provider.sends);
     }
 }
