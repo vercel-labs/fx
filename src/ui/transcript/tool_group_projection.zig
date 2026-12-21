@@ -1778,11 +1778,6 @@ fn diffTotalsOfPhrase(phrase: []const u8) DiffTotals {
     return totals;
 }
 
-fn storyCommandFailed(record: *const ToolDetailRecord) bool {
-    if (record.outcome) |outcome| if (outcome == .failed) return true;
-    return commandProcessFailed(record);
-}
-
 const StoryTally = struct {
     changed_paths: std.ArrayList([]const u8) = .empty,
     change_calls: usize = 0,
@@ -3222,7 +3217,7 @@ fn clipAtWordEnd(scratch: std.mem.Allocator, lead: []const u8, body: []const u8,
 /// since no row shows them. Returns null when
 /// the group has nothing the story can name, so the caller keeps the count
 /// summary. The parts live in `scratch`.
-fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Summary, style: SummaryStyle, collapsed: bool) !?StoryHeader {
+fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Summary, style: SummaryStyle, collapsed: bool, header_pending: usize) !?StoryHeader {
     var kinds: std.ArrayList(WorkKind) = .empty;
     for (std.enums.values(WorkKind)) |kind| {
         const amount = workAmount(tally, kind);
@@ -3280,7 +3275,7 @@ fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Sum
         try writeResultMark(&mark.writer, tally, style);
     }
     const failed = tally.failed_rows;
-    const pending_state = if (lead_says_pending) 0 else tally.pending;
+    const pending_state = if (lead_says_pending) 0 else header_pending;
     const states = try formatHeaderStates(scratch, failed, tally.timed_out_rows, pending_state, summary);
     const states_without_mark = states;
     return .{
@@ -3637,15 +3632,6 @@ fn combinedCommandRowLabel(scratch: std.mem.Allocator, label: []const u8, combin
 fn ranFamily(label: []const u8) bool {
     return std.mem.eql(u8, label, "Ran ") or std.mem.eql(u8, label, "Running ") or
         std.mem.eql(u8, label, still_running_label ++ " ");
-}
-
-/// Whether a call of this tool joins a row by one of its arguments, such as
-/// a read by its path or a subagent call by its agent or its wait, so a call
-/// whose row is its own was still waiting for that argument.
-fn joinsByArgument(record: *const ToolDetailRecord) bool {
-    const names = [_][]const u8{ "read_file", "grep_files", "glob_files", "edit_file", "write_file", "subagent" };
-    for (names) |name| if (std.mem.eql(u8, record.tool_name, name)) return true;
-    return false;
 }
 
 /// Whether a started call has not said what it does yet: its status is still
@@ -8463,6 +8449,28 @@ fn writeGroupBlock(
         pending_rows;
     const skip_pending_rows: usize = pending_rows -| max_pending_visible;
     const visible_row_count: usize = rows.items.len - skip_pending_rows;
+    // A pending call is either shown as its own visible row or counted in the
+    // header's `preparing N` count, never both (UI-4.1, UI-4.14).
+    var visible_pending_calls: usize = 0;
+    if (!collapse_tool_calls) {
+        if (single_row) |row| {
+            if (row.detail != null and isPendingRequest(row.detail.?)) {
+                visible_pending_calls = row.preparing;
+            }
+        } else {
+            var skipped: usize = 0;
+            for (rows.items) |*row| {
+                if (row.detail != null and isPendingRequest(row.detail.?)) {
+                    if (skipped < skip_pending_rows) {
+                        skipped += 1;
+                        continue;
+                    }
+                    visible_pending_calls += row.preparing;
+                }
+            }
+        }
+    }
+    const header_pending: usize = tally.pending -| visible_pending_calls;
     const header = if (single_row) |row| blk: {
         const text = single_text.?;
         // The ✓ waits for the model to move on, as `writeResultMark`'s does.
@@ -8492,13 +8500,13 @@ fn writeGroupBlock(
             }
         }
         const base_mark = if (succeeded_command) " ✓" else if (unnamed_failure) try std.mem.concat(scratch, u8, &.{ " ", try inFailureStyle(scratch, "✗", style) }) else "";
-        const pending_note = if (tally.pending > 0 and (row.detail == null or !isPendingRequest(row.detail.?)))
-            try countNote(scratch, " · preparing ", tally.pending, pluralWord(tally.pending, " call", " calls"))
+        const pending_note = if (header_pending > 0)
+            try countNote(scratch, " · preparing ", header_pending, pluralWord(header_pending, " call", " calls"))
         else
             "";
         const mark = if (runner_note.len > 0 or pending_note.len > 0) try std.mem.concat(scratch, u8, &.{ runner_note, base_mark, pending_note }) else base_mark;
         break :blk try applySummaryStyle(scratch, try clipStoryRow(scratch, "● ", row, &single_text_value, mark, cols, style), style);
-    } else if (try formatStoryHeader(scratch, tally, summary, style, collapse_tool_calls)) |story| blk: {
+    } else if (try formatStoryHeader(scratch, tally, summary, style, collapse_tool_calls, header_pending)) |story| blk: {
         var visible = story;
         if (skip_pending_rows > 0 and non_pending_rows == 0 and visible_row_count > 0 and !collapse_tool_calls) {
             const suffix = try countNote(scratch, " · showing last ", visible_row_count, "");
@@ -10919,7 +10927,7 @@ pub fn incrementalRebuildStart(
 
 /// Only calls before the first unfinished one may leave the live group. A
 /// child of an older group at the screen top says nothing about this one.
-pub fn clippedGroupPrefix(
+fn clippedGroupPrefix(
     entries: []const TranscriptEntry,
     details: []const ToolDetailRecord,
     clipped_id: u32,
@@ -16229,7 +16237,9 @@ test "a repeat after a read keeps call order and updates in place through pendin
     const pending = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(pending);
     try std.testing.expectEqualStrings("├ Ran sh check.sh\n├ Read a.txt\n└ Writing a command: sh check.sh", childLinesForTest(pending));
-    try std.testing.expect(std.mem.find(u8, pending, "· preparing 1 call") != null);
+    // Visible pending row is not double-counted in the header (UI-4.1, UI-4.14).
+    try std.testing.expect(std.mem.find(u8, pending, "preparing") == null);
+    try std.testing.expect(std.mem.find(u8, pending, "✓") == null);
 
     entries[2].raw_bytes.bytes = "● Running sh check.sh\n";
     details[2].streaming = false;
@@ -19754,7 +19764,7 @@ test "a turn with only a batch close tallies every agent name like single closes
     for (single_tally.subagent_names.items, batch_tally.subagent_names.items) |want_name, got_name| {
         try std.testing.expectEqualStrings(want_name, got_name);
     }
-    const header = (try formatStoryHeader(scratch, batch_tally, .{}, .{}, true)).?;
+    const header = (try formatStoryHeader(scratch, batch_tally, .{}, .{}, true, batch_tally.pending)).?;
     try std.testing.expectEqualStrings("● Used subagents", header.lead);
 
     // Together with another tool in a group, the multi-row header says Used subagents.
@@ -19909,7 +19919,7 @@ test "B1879 U2: subagentTarget and story rows handle empty, invalid, null, dupli
     const dup_detail = subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":[\"alpha\",\"alpha\"]}", .completed);
     var dup_tally: StoryTally = .{};
     try dup_tally.observe(scratch, dup_entry, &dup_detail);
-    const dup_header = (try formatStoryHeader(scratch, dup_tally, .{}, .{}, true)).?;
+    const dup_header = (try formatStoryHeader(scratch, dup_tally, .{}, .{}, true, dup_tally.pending)).?;
     try std.testing.expectEqualStrings("● Used a subagent", dup_header.lead);
 
     // Request-wrapped object and JSON-string batch closes give the same rows as unwrapped `agents`.
@@ -20371,7 +20381,8 @@ test "a command uses the same row before and after paint" {
     };
     const joined = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(joined);
-    try std.testing.expectEqualStrings("● Ran a command · preparing 1 call\n├ Ran ls\n└ Writing a command: pwd", std.mem.trim(u8, joined, "\n"));
+    // Visible pending row is not double-counted as `· preparing 1 call` in the header (UI-4.1, UI-4.14).
+    try std.testing.expectEqualStrings("● Ran a command\n├ Ran ls\n└ Writing a command: pwd", std.mem.trim(u8, joined, "\n"));
     // Promotion keeps the streamed phrase until the running label arrives.
     details[1].streaming = false;
     const promoted = try groupTextForTest(alloc, &entries, &details);
@@ -20511,7 +20522,7 @@ test "pending retry of an already-completed search keeps row height stable witho
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         try std.testing.expectEqualStrings(
-            "● Searched ✗ · 1 failed · preparing 1 call\n├ Preparing to search needle · 2 completed\n└ Couldn't search needle",
+            "● Searched ✗ · 1 failed\n├ Preparing to search needle · 2 completed\n└ Couldn't search needle",
             std.mem.trim(u8, text, "\n"),
         );
     }
@@ -20816,4 +20827,65 @@ test "compact tool group spec: subagent start followed by wait keeps stable row 
     // Started app must keep the exact same row index (no jump from row 0 to row 1).
     try std.testing.expect(before_app_row != null);
     try std.testing.expectEqual(before_app_row, after_app_row);
+}
+
+test "compact tool group spec: queued call is either a visible row or counted in header preparing, never both" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran ./tst110-fast.sh\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Running ./tst110-stream.sh\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Writing a command\n", .class = .tool_status } },
+    };
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    var fast = storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"./tst110-fast.sh\"}", 0, null);
+    fast.command_display = @constCast("./tst110-fast.sh");
+    fast.origin = .live;
+    fast.presentation_group_id = group_id;
+    var stream = storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"./tst110-stream.sh\"}", 0, null);
+    stream.command_display = @constCast("./tst110-stream.sh");
+    stream.outcome = null;
+    stream.command_process_presentation = null;
+    stream.origin = .live;
+    stream.presentation_group_id = group_id;
+    const queued = ToolDetailRecord{
+        .entry_id = 3,
+        .origin = .live,
+        .presentation_group_id = group_id,
+        .tool_name = @constCast("shell"),
+        .activity_kind = .command,
+        .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"./tst110-failed.sh\"}"),
+        .streaming = true,
+    };
+    const details = [_]ToolDetailRecord{ fast, stream, queued };
+
+    // 1. Expanded with room: queued call shows as its row and is NOT double-counted in the header.
+    {
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings(
+            "● Ran commands\n├ Ran ./tst110-fast.sh\n├ Running ./tst110-stream.sh\n└ Writing a command: ./tst110-failed.sh",
+            std.mem.trim(u8, text, "\n"),
+        );
+    }
+
+    // 2. Collapsed: no child rows, so the queued call counts once in the header.
+    {
+        var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null, null);
+        defer collapsed.deinit(alloc);
+        try std.testing.expectEqualStrings(
+            "● Ran commands · preparing 1 call",
+            std.mem.trim(u8, collapsed.entry_actions.items[0].override.bytes, "\n"),
+        );
+    }
+
+    // 3. Viewport-capped (live_rows = 3: header + 2 non-pending rows): queued row
+    // is hidden by budget and counted once in the header (UI-4.14).
+    {
+        var capped = try buildStyled(alloc, &entries, &details, 120, .{ .live_rows = 3 }, .{});
+        defer capped.deinit(alloc);
+        try std.testing.expectEqualStrings(
+            "● Ran commands · preparing 1 call\n├ Ran ./tst110-fast.sh\n└ Running ./tst110-stream.sh",
+            std.mem.trim(u8, capped.entry_actions.items[0].override.bytes, "\n"),
+        );
+    }
 }

@@ -1200,12 +1200,13 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForReplyAndTurnEnd("direct auto complete", TIMEOUT);
 
       const scrollback = await activeSession.captureFullScrollback();
-      // The group's only call is its header.
+      // The provisional tool row was drawn before the streamed text; per UI-4.13
+      // a drawn group never moves below prose that arrives later in the step.
       const completedIndex = scrollback.indexOf("● Ran pwd");
       const streamTextIndex = scrollback.indexOf(streamText);
       expect(completedIndex).toBeGreaterThanOrEqual(0);
       expect(streamTextIndex).toBeGreaterThanOrEqual(0);
-      expect(completedIndex).toBeGreaterThan(streamTextIndex);
+      expect(completedIndex).toBeLessThan(streamTextIndex);
       expect(scrollback).not.toContain("Preparing command");
       expect(scrollback).not.toContain("Auto agent approved this request");
       expect(gateway.requests).toHaveLength(2);
@@ -1328,9 +1329,16 @@ describe("effect-aware command permissions", () => {
       const runningRow = "├ Running ./tst110-stream.sh";
       await activeSession.waitForText(runningRow, TIMEOUT);
       const running = await activeSession.captureFullScrollback();
-      expect(running).toContain("├ Ran ./tst110-fast.sh");
-      expect(running).toContain(runningRow);
-      expect(running).not.toContain("└ Writing a command");
+      // While command 2 runs and command 3 awaits serial execution, command 3
+      // is shown once as its pending row (not double-counted as `· preparing 1 call`
+      // in the header, UI-4.1 / UI-4.14).
+      expect(running).toContain([
+        "● Ran commands",
+        "├ Ran ./tst110-fast.sh",
+        runningRow,
+        "└ Writing a command: ./tst110-failed.sh",
+      ].join("\n"));
+      expect(running).not.toContain("· preparing ");
       expectNoOutputRows(running);
 
       // The last command failed, so the group ends in ✗ · 1 failed, and each

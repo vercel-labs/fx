@@ -13707,11 +13707,18 @@ test "a repeated short command label never adds a child while its arguments arri
                 .arguments_json = input,
             } });
             _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = second, .text = "● Writing a command" } });
-            try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
-            // Until its command comes, the call has no row, and the row it
-            // will wait on keeps what it says.
-            try std.testing.expectEqual(row, try findRowContaining(&h, if (input == null) "├ Ran python3" else "Writing a command"));
-            try std.testing.expectEqual(row + 1, try findRowContaining(&h, "└ Read fixed-point fixture"));
+            if (input == null) {
+                // Until its command comes, the call has no row, and earlier rows stay in place.
+                try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+                try std.testing.expectEqual(row, try findRowContaining(&h, "├ Ran python3"));
+                try std.testing.expectEqual(row + 1, try findRowContaining(&h, "└ Read fixed-point fixture"));
+            } else {
+                // Once its arguments arrive, the second command gets its own row in call order (UI-4.2, UI-4.7).
+                try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
+                try std.testing.expectEqual(row, try findRowContaining(&h, "├ Ran python3"));
+                try std.testing.expectEqual(row + 1, try findRowContaining(&h, "├ Read fixed-point fixture"));
+                try std.testing.expectEqual(row + 2, try findRowContaining(&h, "└ Writing a command: python3"));
+            }
         }
         try expectGridContains(&h, "Writing a command: python3");
         _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
@@ -13723,15 +13730,22 @@ test "a repeated short command label never adds a child while its arguments arri
             .arguments_json = args,
         } });
         try h.shell.setToolCommandMetadata(alloc, second, b, "Ran");
-        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+        // Promoting, running, and finishing update row + 2 in place without adding an extra child.
+        try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
         _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = second, .text = "● Running " ++ b } });
-        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
-        try std.testing.expectEqual(row, try findRowContaining(&h, "├ Running python3 · 2 calls"));
+        try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
+        try std.testing.expectEqual(row + 2, try findRowContaining(&h, "└ Running python3"));
         _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = second, .outcome = .{ .kind = .completed, .summary = "Ran " ++ b } } });
-        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
-        try std.testing.expectEqual(row, try findRowContaining(&h, "├ Ran python3 · 2 calls"));
+        try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
+        try std.testing.expectEqual(row, try findRowContaining(&h, "├ Ran python3"));
+        try std.testing.expectEqual(row + 1, try findRowContaining(&h, "├ Read fixed-point fixture"));
+        try std.testing.expectEqual(row + 2, try findRowContaining(&h, "└ Running python3"));
+        try showReplyTail(&h);
+        try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
+        try std.testing.expectEqual(row + 2, try findRowContaining(&h, "└ Ran python3"));
         try h.driveResize(70, 22, 4, true);
-        try expectGridContains(&h, "└ Read fixed-point fixture");
+        try expectGridContains(&h, "├ Read fixed-point fixture");
+        try expectGridContains(&h, "└ Ran python3");
     }
 }
 
