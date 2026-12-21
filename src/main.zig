@@ -2181,13 +2181,19 @@ const App = struct {
 
     fn loopTimeoutFacts(self: *App) loop_timeout.Facts {
         const render_pending = self.shell.render_requests.hasPending();
+        const first_frame_pending = self.shell.render_requests.hasReason(.first_frame);
+        const first_frame_ready = first_frame_pending and
+            !self.shell.has_committed_frame and
+            !self.shell.terminal_dimensions_invalid and
+            !shell_runtime.resizeBlocksFrameCommit(&self.shell);
         const listing_pending = InputAppRuntime.fileListingHoldPending(self, app_permission_runtime.monotonicMillis());
         return .{
             .next_iteration_due = self.takeDrainContinuationDue() or
+                first_frame_ready or
                 self.screenAgent().session_persistence.session_picker_open.replayDue() or
                 self.screenAgent().session_persistence.session_picker_load.takePageFrameDue() or
                 (render_pending and !listing_pending and self.replyFrameReadyForPoll()),
-            .first_frame_pending = self.shell.render_requests.hasReason(.first_frame),
+            .first_frame_pending = first_frame_pending,
             .auth_refresh_active = self.auth.sourceInventoryRefreshActive(),
             .skills_refresh_active = self.skills.refreshActive(),
             .transcript_page_work_active = self.fullTranscriptFocusedWorkActive(),
@@ -4623,7 +4629,7 @@ const App = struct {
                 if (update.light) "true" else "false",
                 if (update.rgb == null) "fallback" else "terminal",
             });
-            try RenderAppRuntime.applyThemeUpdate(self, update.light, update.rgb);
+            try RenderAppRuntime.applyThemeUpdateWithOrigin(self, update.light, update.rgb, update.from_launch_probe);
         }
         if (RenderAppRuntime.themeWritesHeld(self)) return;
         if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
@@ -4669,6 +4675,22 @@ const App = struct {
         };
     }
 
+    fn collectLaunchCursorFacts(self: *App) void {
+        const launch = &self.terminal_input_runtime.terminal_launch_cursor;
+        if (launch.pollEventLoop(io_mod.milliTimestamp()) != null) {
+            app_lifecycle.traceLaunchCursorUnknown(&self.shell, launch);
+            self.shell.launch_provisional_top_row = null;
+        }
+    }
+
+    fn noteLaunchCursorFence(self: *App) void {
+        const launch = &self.terminal_input_runtime.terminal_launch_cursor;
+        if (launch.noteFenceInEventLoop()) {
+            app_lifecycle.traceLaunchCursorUnknown(&self.shell, launch);
+            self.shell.launch_provisional_top_row = null;
+        }
+    }
+
     fn collectHiddenPendingSubmissionInContext(_: void, self: *App, agent: *agents.Agent) anyerror!void {
         InputSubmitRuntime.collectHiddenPendingSubmissionFacts(self, agent);
     }
@@ -4711,6 +4733,7 @@ const App = struct {
         try InputAppRuntime.collectComposerClipboardFacts(self);
 
         try self.collectThemeFacts();
+        self.collectLaunchCursorFacts();
         self.collectBracketedPasteFacts();
         if (self.status_note.expire(io_mod.milliTimestamp())) self.shell.render_requests.request(.footer);
         if (comptime !host_target.is_wasm) try TerminalClipboardAppRuntime.collectFacts(self);
@@ -5354,6 +5377,33 @@ const App = struct {
 
     fn handleAfterThemeMonitorByte(self: *App, byte: u8) !void {
         if (try self.routeActivePasteTransportByte(byte)) return;
+        const launch = &self.terminal_input_runtime.terminal_launch_cursor;
+        if (launch.waiting()) {
+            switch (launch.feedEventLoop(byte, io_mod.milliTimestamp())) {
+                .pending => return,
+                .position => |position| {
+                    try app_lifecycle.applyLateLaunchCursorPosition(&self.shell, &self.metrics, position, false);
+                    return;
+                },
+                .forward => |forwarded| {
+                    const batch = forwarded.slice();
+                    for (batch, 0..) |forwarded_byte, index| {
+                        try self.handleAfterLaunchCursorByte(forwarded_byte);
+                        if (self.should_exit) {
+                            traceForwardedDropAfterExit("launch cursor", batch.len - index - 1);
+                            return;
+                        }
+                    }
+                    return;
+                },
+                .late_response => unreachable,
+            }
+        }
+        try self.handleAfterLaunchCursorByte(byte);
+    }
+
+    fn handleAfterLaunchCursorByte(self: *App, byte: u8) !void {
+        if (try self.routeActivePasteTransportByte(byte)) return;
         if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
             if (try self.beginNativeClearProbe(byte)) return;
             try self.handleTerminalInputByte(byte);
@@ -5413,7 +5463,9 @@ const App = struct {
         }
         self.noteOwnBackground();
         switch (monitor.feed(byte, now_ms)) {
-            .pending, .consumed => {},
+            .pending, .consumed => {
+                if (monitor.takeResponseFence()) self.noteLaunchCursorFence();
+            },
             // The WebAssembly hosts never ask for the clipboard.
             .clipboard_packet => if (comptime !host_target.is_wasm) {
                 self.terminal_input_runtime.terminal_clipboard_reader.beginPacket(self.alloc, now_ms);
@@ -5448,6 +5500,9 @@ const App = struct {
                 .cursor_probe => {
                     if (try self.routeActivePasteTransportByte(byte)) return;
                     try self.handleCursorDeferredInputByte(byte);
+                },
+                .launch_cursor => {
+                    try self.handleAfterLaunchCursorByte(byte);
                 },
                 .theme_monitor => try self.handleAfterThemeMonitorByte(byte),
             }

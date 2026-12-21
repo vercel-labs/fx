@@ -799,7 +799,9 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         },
         .named => |name| {
             shared_theme.setSource(name, .none);
-            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal, cfg.launch_cursor);
+            const probe = ui_render.beginLaunchThemeDetection(cfg.terminal);
+            const detected = probe.detection;
+            state.theme_background_probe_asked = probe.probe_asked;
             if (detected.known) ui_render.noteTerminalMode(detected.light);
             const resolved = state.theme_source.resolve(cfg.alloc, cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
                 debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
@@ -815,7 +817,9 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         },
         .fx => {
             shared_theme.setSource(null, .none);
-            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal, cfg.launch_cursor);
+            const probe = ui_render.beginLaunchThemeDetection(cfg.terminal);
+            const detected = probe.detection;
+            state.theme_background_probe_asked = probe.probe_asked;
             if (detected.known) ui_render.noteTerminalMode(detected.light);
             ui_render.initTheme(detected.light, detected.rgb);
         },
@@ -841,16 +845,26 @@ const LaunchViewportConfig = struct {
     takes_over_screen: bool = false,
 };
 
-/// Places fx's first row, right before the first frame: where the launch
-/// cursor answer puts it, the row below the shell's text. Only when the
-/// terminal did not answer within `launch_cursor.cursor_reply_deadline_ms`
-/// of the query, or answered the theme probe's later query first, does fx
-/// put it at the footer row, and it traces
-/// `launch_cursor_unknown` (`tests/tla/flow_ledger/FlowLedger.tla`
-/// `NoInventedRows`). The interactive terminal modes are already on
-/// (`bootstrapInteractiveApp`).
+/// Places fx's first row, right before the first frame, without waiting on
+/// any terminal reply (`RULES.md` R2.1). If the terminal already answered the
+/// launch cursor query during startup work, fx places its first row directly
+/// below the shell's text. Otherwise fx opens a provisional viewport without
+/// scrolling the shell, and the event loop corrects the layout if a late reply
+/// arrives before the viewport scrolls (`applyLateLaunchCursorPosition`).
 pub fn finishLaunchViewport(cfg: LaunchViewportConfig) !void {
-    const cursor = launchCursorPosition(cfg);
+    const resolved = nonBlockingLaunchCursor(cfg);
+    if (resolved.provisional) {
+        const reserve_rows = @min(cfg.startup_min_body_rows, cfg.shell.layout.content_bottom);
+        const provisional_row = if (reserve_rows > 0)
+            cfg.shell.layout.content_bottom - reserve_rows + 1
+        else
+            cfg.shell.layout.content_bottom;
+        try cfg.shell.initViewportWithReservedRows(cfg.metrics, provisional_row, cfg.startup_min_body_rows);
+        cfg.shell.launch_provisional_top_row = if (cfg.takes_over_screen) null else cfg.shell.owned_top_row;
+        return;
+    }
+
+    const cursor = resolved.position;
     const start_row = shell_runtime.normalizeStartCursor(cfg.shell.layout, cursor).row;
     if (cursor.row == 0 or cursor.row > cfg.shell.layout.rows) {
         debug_trace.logf("render", "launch_cursor_clamped raw_row={d} raw_col={d} clamped_row={d} rows={d}", .{
@@ -872,29 +886,93 @@ pub fn finishLaunchViewport(cfg: LaunchViewportConfig) !void {
         &launch_start_row,
         cfg.startup_min_body_rows,
     );
+    cfg.shell.launch_provisional_top_row = null;
     try cfg.shell.initViewportWithReservedRows(cfg.metrics, launch_start_row, effective_startup_min_body_rows);
 }
 
-/// The launch cursor answer, read until it comes or its deadline passes, or
-/// the footer row when there is none.
-fn launchCursorPosition(cfg: LaunchViewportConfig) CursorPosition {
+/// Applies a launch cursor reply that arrived in the event loop after
+/// `finishLaunchViewport` opened a provisional viewport. Before the first frame
+/// commits, this pushes scrollback if the shell was near the bottom; after the
+/// first frame commits, it reanchors inline if nothing has scrolled yet.
+pub fn applyLateLaunchCursorPosition(
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    cursor: CursorPosition,
+    takes_over_screen: bool,
+) !void {
+    if (shell.launch_provisional_top_row == null) return;
+    const start_row = shell_runtime.normalizeStartCursor(shell.layout, cursor).row;
+    if (cursor.row == 0 or cursor.row > shell.layout.rows) {
+        debug_trace.logf("render", "launch_cursor_clamped raw_row={d} raw_col={d} clamped_row={d} rows={d}", .{
+            cursor.row,
+            cursor.col,
+            start_row,
+            shell.layout.rows,
+        });
+    }
+    if (!shell.has_committed_frame) {
+        var launch_start_row = start_row;
+        const effective_min = if (takes_over_screen) kept: {
+            debug_trace.logf("render", "launch_scrollback_push skipped start_row={d} reason=first_frame_clears_terminal", .{start_row});
+            break :kept shell.min_visible_viewport_rows;
+        } else try prepareStartupViewport(
+            shell,
+            metrics,
+            &launch_start_row,
+            shell.min_visible_viewport_rows,
+        );
+        shell.launch_provisional_top_row = null;
+        try shell.initViewportWithReservedRows(metrics, launch_start_row, effective_min);
+        return;
+    }
+    _ = shell.reanchorLaunchViewport(metrics, start_row);
+}
+
+/// Traces `launch_cursor_unknown` once when the launch cursor listener gives up
+/// without an answer.
+pub fn traceLaunchCursorUnknown(
+    shell: *const TranscriptRuntime,
+    launch: *LaunchCursor,
+) void {
+    const miss = launch.takeMissToTrace() orelse return;
+    debug_trace.logf("render", "launch_cursor_unknown reason={s} deadline_ms={d} fallback_row={d} held_bytes={d}", .{
+        @tagName(miss),
+        launch_cursor.cursor_reply_deadline_ms,
+        shell.layout.content_bottom,
+        launch.heldBytes().len,
+    });
+}
+
+const LaunchCursorResolution = struct {
+    position: CursorPosition,
+    provisional: bool = false,
+};
+
+/// Reads any bytes already ready in the terminal without blocking (`poll(0)`
+/// only). Returns the cursor position when known, `provisional = true` when
+/// the query is still waiting for the event loop, or the fallback row when
+/// the query was not sent or already ended without an answer.
+fn nonBlockingLaunchCursor(cfg: LaunchViewportConfig) LaunchCursorResolution {
     const fallback: CursorPosition = .{ .row = cfg.shell.layout.content_bottom, .col = 1 };
     const launch = cfg.launch_cursor orelse {
         debug_trace.logf("render", "launch_cursor_unknown reason=not_asked fallback_row={d}", .{fallback.row});
-        return fallback;
+        return .{ .position = fallback };
     };
-    if (launch.waiting()) cfg.terminal.awaitLaunchCursorAnswer(launch);
+    if (launch.waiting()) {
+        cfg.terminal.readLaunchBytesWhileReady(launch);
+        if (launch.waiting() and !launch.canTakeByte()) {
+            launch.giveUp(.hold_full);
+            const after = cfg.terminal.pollInput(0) catch null;
+            if (after) |poll| if (poll.readable) launch.continuesInTerminal();
+        }
+    }
     if (!launch.asked and launch.position == null) launch.giveUp(.not_asked);
     // The input loop reads these bytes before any it reads itself.
     record_tape.recordStdin(launch.heldBytes());
-    if (launch.position) |position| return position;
-    debug_trace.logf("render", "launch_cursor_unknown reason={s} deadline_ms={d} fallback_row={d} held_bytes={d}", .{
-        @tagName(launch.miss.?),
-        launch_cursor.cursor_reply_deadline_ms,
-        fallback.row,
-        launch.heldBytes().len,
-    });
-    return fallback;
+    if (launch.position) |position| return .{ .position = position };
+    if (launch.waiting()) return .{ .position = fallback, .provisional = true };
+    traceLaunchCursorUnknown(cfg.shell, launch);
+    return .{ .position = fallback };
 }
 
 fn prepareStartupViewport(
@@ -3058,6 +3136,60 @@ test "prepare startup viewport with welcome reservation does not push ten blank 
     try std.testing.expectEqual(@as(u16, 2), ui_render.welcome_message_reserved_rows);
     try std.testing.expectEqual(@as(u16, 44), launch_row);
     try std.testing.expectEqualStrings("\x1b[49;1H\n", bytes);
+}
+
+test "finishLaunchViewport does not wait for a silent terminal before the first frame" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer {
+        _ = std.c.close(pipe[0]);
+        _ = std.c.close(pipe[1]);
+    }
+
+    const out_path = "silent_launch.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 49,
+            .cols = 146,
+            .content_bottom = 45,
+            .divider_top_row = 46,
+            .input_row = 47,
+            .divider_bottom_row = 48,
+            .hint_row = 49,
+        },
+    };
+    defer shell.deinit(alloc);
+
+    var terminal = TerminalState{ .stdin_fd = pipe[0] };
+    var metrics = Metrics{};
+    var launch: LaunchCursor = .{};
+    const started_ms = io_mod.milliTimestamp();
+    launch.noteAsked(started_ms);
+
+    try finishLaunchViewport(.{
+        .terminal = &terminal,
+        .shell = &shell,
+        .metrics = &metrics,
+        .launch_cursor = &launch,
+        .startup_min_body_rows = ui_render.welcome_message_reserved_rows,
+    });
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 1024);
+    defer alloc.free(bytes);
+
+    try std.testing.expect(elapsed_ms < 200);
+    try std.testing.expect(launch.waiting());
+    try std.testing.expectEqual(@as(u16, 44), shell.owned_top_row);
+    try std.testing.expectEqualStrings("", bytes);
 }
 
 test "shutdown cleanup erases from footer frame top after frame commit" {

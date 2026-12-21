@@ -33,6 +33,9 @@ const max_candidate_bytes = 64;
 const ThemeUpdate = struct {
     light: bool,
     rgb: ?theme_protocol.Rgb = null,
+    /// True when this update settled from the interactive startup background
+    /// probe rather than a later live terminal theme change.
+    from_launch_probe: bool = false,
 };
 
 pub const ForwardBytes = struct {
@@ -66,6 +69,7 @@ pub const QueryRequest = enum {
 const BackgroundQuery = struct {
     deadline_ms: i64,
     background: ?ThemeUpdate = null,
+    from_launch_probe: bool = false,
 };
 
 const QueryState = union(enum) {
@@ -138,6 +142,9 @@ pub const Monitor = struct {
     /// A frame kept the terminal's background for a read
     /// (`noteBackgroundKept`), so the theme's still owes the terminal.
     background_kept: bool = false,
+    /// A complete primary device attributes fence was consumed since the last
+    /// `takeResponseFence` call.
+    saw_response_fence: bool = false,
 
     pub fn start(self: *Monitor) void {
         self.enabled = true;
@@ -161,6 +168,10 @@ pub const Monitor = struct {
     /// color-scheme request a switch held, once.
     pub fn takeHeldSchemeRequest(self: *Monitor) bool {
         if (!self.enabled) return false;
+        switch (self.query_state) {
+            .awaiting_background => |query| if (query.from_launch_probe) return false,
+            else => {},
+        }
         const held = self.scheme_request_held;
         self.scheme_request_held = false;
         return held;
@@ -236,6 +247,26 @@ pub const Monitor = struct {
         }
         self.query_state = .{ .awaiting_background = .{ .deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms) } };
         return .write_query;
+    }
+
+    /// Records that interactive startup already wrote
+    /// `theme_background_query_with_fence` before the event loop began, so the
+    /// monitor owns its OSC 11 reply and DA1 fence without writing a second
+    /// query or blocking the first frame (`RULES.md` R2.1).
+    pub fn noteLaunchBackgroundQuerySent(self: *Monitor, unanswered: ?bool, now_ms: i64) void {
+        if (!self.enabled) return;
+        self.unanswered_light = unanswered;
+        self.query_state = .{ .awaiting_background = .{
+            .deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms),
+            .from_launch_probe = true,
+        } };
+    }
+
+    /// Returns true once after a complete DA1 response fence was consumed.
+    pub fn takeResponseFence(self: *Monitor) bool {
+        const saw = self.saw_response_fence;
+        self.saw_response_fence = false;
+        return saw;
     }
 
     /// Whether a frame must keep the background the terminal has, not give
@@ -401,6 +432,7 @@ pub const Monitor = struct {
             .complete => {
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
+                self.saw_response_fence = true;
                 self.finishResponseFence();
                 return .consumed;
             },
@@ -586,7 +618,14 @@ pub const Monitor = struct {
         switch (self.query_state) {
             .awaiting_response_fence => self.query_state = .background_ready,
             .awaiting_background => |query| {
-                const update = query.background orelse return;
+                var update = query.background orelse {
+                    if (query.from_launch_probe) {
+                        self.query_state = .idle;
+                        self.unanswered_light = null;
+                    }
+                    return;
+                };
+                update.from_launch_probe = query.from_launch_probe;
                 self.query_state = .idle;
                 // A report of the same mode that came first leaves the
                 // reply, with its color, to settle.
@@ -612,6 +651,10 @@ pub const Monitor = struct {
     /// report that comes now (`tests/tla/theme/TerminalColors.tla` FxGiveUp,
     /// NoOwnEcho).
     fn settleNotificationFallback(self: *Monitor) void {
+        const from_launch_probe = switch (self.query_state) {
+            .awaiting_background => |query| query.from_launch_probe,
+            else => false,
+        };
         self.query_state = .idle;
         // A switch during a hold left its read to the loop, which has not
         // started it, so the mark stays whatever settles now
@@ -636,7 +679,7 @@ pub const Monitor = struct {
                     return;
                 }
                 debug_trace.logf("theme", "theme_read_unanswered settled=environment light={s}", .{if (guess) "true" else "false"});
-                self.settled_update = .{ .light = guess };
+                self.settled_update = .{ .light = guess, .from_launch_probe = from_launch_probe };
             }
             return;
         };
@@ -645,7 +688,7 @@ pub const Monitor = struct {
             debug_trace.logf("theme", "theme_report_dropped reason=own_background", .{});
             return;
         }
-        self.settled_update = .{ .light = light };
+        self.settled_update = .{ .light = light, .from_launch_probe = from_launch_probe };
     }
 
     /// A clipboard reply start that stops matching is a broken reply, not
@@ -1965,4 +2008,35 @@ test "theme monitor still reads device attributes while a clipboard request is o
     for (rest[0 .. rest.len - 1]) |byte| try std.testing.expect(monitor.feed(byte, 500) == .pending);
     try std.testing.expect(monitor.feed(rest[rest.len - 1], 500) == .consumed);
     try std.testing.expect(monitor.takeDroppedClipboardStart() == null);
+}
+
+test "theme monitor settles launch background probe asynchronously and releases held scheme request on DA1" {
+    // Terminal answers OSC 11 + DA1.
+    var answered = Monitor{};
+    answered.start();
+    answered.noteLaunchBackgroundQuerySent(null, 1_000);
+    answered.holdSchemeRequest();
+    try std.testing.expect(!answered.takeHeldSchemeRequest());
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c") |byte| {
+        _ = answered.feed(byte, 1_010);
+    }
+    try std.testing.expect(answered.takeResponseFence());
+    try std.testing.expect(!answered.takeResponseFence());
+    const update = answered.takeSettledUpdate().?;
+    try std.testing.expect(update.light);
+    try std.testing.expect(update.from_launch_probe);
+    try std.testing.expect(answered.takeHeldSchemeRequest());
+
+    // Terminal answers only DA1 (no OSC 11): probe closes immediately on DA1.
+    var fence_only = Monitor{};
+    fence_only.start();
+    fence_only.noteLaunchBackgroundQuerySent(null, 2_000);
+    fence_only.holdSchemeRequest();
+    for ("\x1b[?62;22c") |byte| {
+        _ = fence_only.feed(byte, 2_010);
+    }
+    try std.testing.expect(fence_only.takeResponseFence());
+    try std.testing.expect(!fence_only.ownsInput());
+    try std.testing.expect(fence_only.takeSettledUpdate() == null);
+    try std.testing.expect(fence_only.takeHeldSchemeRequest());
 }

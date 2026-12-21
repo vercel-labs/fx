@@ -8262,6 +8262,45 @@ test "a terminal that never answers the launch cursor query leaves fx at the foo
     try std.testing.expectEqual(@as(usize, h.shell.layout.content_bottom - 2), try emptyRowsBelowShellLine(&h, &launch));
 }
 
+test "provisional first frame draws before the launch cursor answer, then reanchors right below the shell line with no stale rows" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    const shell_line = "$ fx";
+    h.vt.cursor_row = 1;
+    h.vt.cursor_col = 1;
+    try h.vt.feed(shell_line ++ "\r\n");
+
+    // First frame draws provisionally without waiting for CPR (at content_bottom - 1 = 19).
+    const provisional = h.shell.layout.content_bottom - ui_render.welcome_message_reserved_rows + 1;
+    try h.initStartupViewport(provisional, ui_render.welcome_message_reserved_rows);
+    h.shell.launch_provisional_top_row = h.shell.owned_top_row;
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "Run /help for commands\n", .welcome);
+    try h.renderTranscriptFrame();
+    try std.testing.expectEqual(@as(u16, 0), try flushCountingScrolls(&h));
+
+    // Late CPR arrives reporting row 2: reanchor moves fx up under row 1 and clears the provisional band.
+    try std.testing.expect(h.shell.reanchorLaunchViewport(&h.metrics, 2));
+    try h.renderTranscriptFrame();
+    try std.testing.expectEqual(@as(u16, 0), try flushCountingScrolls(&h));
+
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(h.alloc);
+    try h.vt.rowTextTrimmed(1, &row_text);
+    try std.testing.expectEqualStrings(shell_line, row_text.items);
+
+    row_text.clearRetainingCapacity();
+    try h.vt.rowTextTrimmed(2, &row_text);
+    try std.testing.expect(std.mem.find(u8, row_text.items, "Run /help for commands") != null);
+
+    // Old provisional rows below the reanchored frame are blank.
+    var row: u16 = provisional;
+    while (row <= h.shell.layout.rows) : (row += 1) {
+        row_text.clearRetainingCapacity();
+        try h.vt.rowTextTrimmed(row, &row_text);
+        try std.testing.expectEqualStrings("", row_text.items);
+    }
+}
+
 test "settled resize reflows recorded entries instead of a poisoned cache" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 48, 16, 4);

@@ -543,6 +543,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
                 // Own theme protocol bytes even under FX_THEME; probing stays gated.
                 app.terminal_input_runtime.terminal_theme_monitor.start();
+                if (startup.theme_background_probe_asked) {
+                    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, shared_io.milliTimestamp());
+                }
                 // tmux answers the color-scheme report from its pane's
                 // background, which fx's own OSC 11 sets.
                 app.terminal_input_runtime.terminal_theme_monitor.report_follows_background = shared_io.getenv("TMUX") != null;
@@ -557,12 +560,20 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (startup.theme_monitor_enabled) {
-                    app.terminal.enableThemeNotifications() catch |err| {
-                        debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
-                    };
-                    app.terminal.requestThemeColorScheme() catch |err| {
-                        debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
-                    };
+                    if (startup.theme_background_probe_asked) {
+                        // Send mode 2031 and the color-scheme query once the
+                        // launch background probe's DA1 fence (or deadline)
+                        // finishes, keeping the terminal's launch replies in
+                        // order without blocking the first frame.
+                        app.terminal_input_runtime.terminal_theme_monitor.holdSchemeRequest();
+                    } else {
+                        app.terminal.enableThemeNotifications() catch |err| {
+                            debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+                        };
+                        app.terminal.requestThemeColorScheme() catch |err| {
+                            debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+                        };
+                    }
                 }
             }
             var prompt_history_unavailable = false;

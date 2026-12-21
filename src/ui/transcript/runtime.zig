@@ -6394,6 +6394,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "layout",
     "viewport_top_row",
     "owned_top_row",
+    "launch_provisional_top_row",
     "pending_scroll_compact",
     "min_visible_viewport_rows",
     "reflow_clear_guard_rows",
@@ -6587,6 +6588,10 @@ pub const TranscriptRuntime = struct {
     /// belong to pre-fx terminal content and must not be touched by
     /// resize/layout repair.
     owned_top_row: u16 = 1,
+    /// Non-null while startup drew provisionally without waiting for the
+    /// terminal's launch cursor reply; cleared once the reply reanchors the
+    /// viewport or gives up.
+    launch_provisional_top_row: ?u16 = null,
     /// Set when a resize leaves no drawable rows below `owned_top_row`.
     /// The next successful repaint uses natural terminal scroll to
     /// compact older visible rows into scrollback before drawing the
@@ -11049,6 +11054,170 @@ pub const TranscriptRuntime = struct {
         // A viewport that starts on this terminal has written none of the flow.
         self.flow_unwritten = true;
         return transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, min_body_rows);
+    }
+
+    /// Moves a provisional launch viewport up to `requested_start_row` once a
+    /// late launch cursor reply arrives, provided no rows have scrolled off the
+    /// screen and the terminal size has not changed. Returns true when the
+    /// viewport moved.
+    pub fn reanchorLaunchViewport(self: *TranscriptRuntime, metrics: *Metrics, requested_start_row: u16) bool {
+        _ = metrics;
+        const provisional = self.launch_provisional_top_row orelse return false;
+        self.launch_provisional_top_row = null;
+        if (self.fullTranscriptActive() or self.terminal_reset_pending) return false;
+        if (self.layout.rows == 0 or self.layout.content_bottom == 0) return false;
+
+        var target_row = requested_start_row;
+        if (target_row < 1) target_row = 1;
+        if (target_row > self.layout.rows) target_row = self.layout.rows;
+        const reserve_rows = @min(self.min_visible_viewport_rows, self.layout.content_bottom);
+        const max_start_row = if (reserve_rows > 0)
+            self.layout.content_bottom - reserve_rows + 1
+        else
+            self.layout.rows;
+        if (target_row > max_start_row) target_row = max_start_row;
+
+        if (!self.has_committed_frame) {
+            self.cursor_row = target_row;
+            self.cursor_col = 1;
+            self.viewport_top_row = target_row;
+            self.owned_top_row = target_row;
+            self.pending_scroll_compact = false;
+            self.invalidateTranscriptAnchor("launch_cursor_before_first_frame");
+            self.markTranscriptDirty();
+            self.recordFrameInvalidation(.{
+                .reason = .viewport_reanchor,
+                .top = target_row,
+                .bottom = self.layout.rows,
+            }) catch |err| {
+                debug_trace.logf("frame_plan", "launch_reanchor_invalidation_drop top={d} bottom={d} err={s}", .{ target_row, self.layout.rows, @errorName(err) });
+            };
+            return true;
+        }
+
+        if (self.owned_top_row != provisional) return false;
+        if (target_row >= self.owned_top_row) return false;
+        const diagnostic = self.transcriptCommitDiagnostic();
+        if (diagnostic.history_visual_offset != 0 or diagnostic.visual_offset != 0) return false;
+        if (self.committed_frame_layout.terminal_rows != self.layout.rows or
+            self.committed_frame_layout.terminal_cols != self.layout.cols)
+        {
+            return false;
+        }
+
+        debug_trace.logf(
+            "render",
+            "launch_cursor_reanchor from={d} to={d} layout={d}x{d}",
+            .{ self.owned_top_row, target_row, self.layout.cols, self.layout.rows },
+        );
+        self.cursor_row = target_row;
+        self.cursor_col = 1;
+        self.viewport_top_row = target_row;
+        self.owned_top_row = target_row;
+        self.pending_scroll_compact = false;
+        self.invalidateTranscriptAnchor("launch_cursor_reanchor");
+        self.markTranscriptDirty();
+        self.footer_viewport.has_frame = false;
+        self.recordFrameInvalidation(.{
+            .reason = .viewport_reanchor,
+            .top = target_row,
+            .bottom = self.layout.rows,
+        }) catch |err| {
+            debug_trace.logf("frame_plan", "launch_reanchor_invalidation_drop top={d} bottom={d} err={s}", .{ target_row, self.layout.rows, @errorName(err) });
+        };
+        self.render_requests.request(.transcript);
+        self.render_requests.request(.footer);
+        return true;
+    }
+
+    /// Before the first frame of a provisional launch (such as `--resume` when
+    /// the terminal's cursor reply has not arrived yet), raises the provisional
+    /// top row enough to fit a short initial transcript without scrolling blank
+    /// rows into native scrollback, while leaving row 1 untouched.
+    pub fn adjustProvisionalLaunchTopBeforeFirstFrame(self: *TranscriptRuntime) void {
+        if (self.has_committed_frame or self.launch_provisional_top_row == null) return;
+        if (self.min_visible_viewport_rows != 0) return;
+        if (self.layout.content_bottom <= 1 or self.layout.cols == 0) return;
+        const text = self.notebook.transcript.items;
+        if (text.len == 0) return;
+
+        // Bound work to `content_bottom` visual rows so long resumes stay O(viewport).
+        const cols: usize = self.layout.cols;
+        const limit: u16 = self.layout.content_bottom;
+        var rows: u16 = 0;
+        var line_len: usize = 0;
+        var in_escape = false;
+        for (text) |byte| {
+            if (in_escape) {
+                if ((byte >= '@' and byte <= '~') or byte == 0x07) in_escape = false;
+                continue;
+            }
+            if (byte == 0x1b) {
+                in_escape = true;
+                continue;
+            }
+            if (byte == '\n') {
+                const wrapped: u16 = @intCast(@min(@as(usize, limit), @max(@as(usize, 1), std.math.divCeil(usize, line_len, cols) catch 1)));
+                rows +|= wrapped;
+                line_len = 0;
+                if (rows >= limit) return;
+            } else if (byte != '\r') {
+                line_len += 1;
+            }
+        }
+        if (line_len > 0) {
+            const wrapped: u16 = @intCast(@min(@as(usize, limit), std.math.divCeil(usize, line_len, cols) catch 1));
+            rows +|= wrapped;
+        }
+        // Leave one extra row for any footer-boundary gap so the first frame does not scroll.
+        rows +|= 1;
+        if (rows == 0 or rows >= limit) return;
+
+        const desired = self.layout.content_bottom - rows + 1;
+        if (desired >= self.owned_top_row) return;
+        self.cursor_row = desired;
+        self.cursor_col = 1;
+        self.viewport_top_row = desired;
+        self.owned_top_row = desired;
+        self.launch_provisional_top_row = desired;
+        self.invalidateTranscriptAnchor("launch_provisional_resume_fit");
+        self.markTranscriptDirty();
+        self.recordFrameInvalidation(.{
+            .reason = .viewport_reanchor,
+            .top = desired,
+            .bottom = self.layout.rows,
+        }) catch |err| {
+            debug_trace.logf("frame_plan", "launch_provisional_invalidation_drop top={d} bottom={d} err={s}", .{ desired, self.layout.rows, @errorName(err) });
+        };
+    }
+
+    /// True when no transcript rows have been pushed into native scrollback yet
+    /// so an initial launch theme reply can repaint inline without clearing
+    /// pre-fx shell scrollback.
+    pub fn canRepaintLaunchThemeInline(self: *const TranscriptRuntime) bool {
+        if (!self.has_committed_frame) return true;
+        if (self.fullTranscriptActive() or self.terminal_reset_pending) return false;
+        const diagnostic = self.transcriptCommitDiagnostic();
+        return diagnostic.history_visual_offset == 0 and diagnostic.visual_offset == 0;
+    }
+
+    /// Repaints the currently owned viewport inline in updated styles without
+    /// clearing pre-fx terminal scrollback.
+    pub fn repaintInlineInActiveStyles(self: *TranscriptRuntime) void {
+        self.markTranscriptContentDirty();
+        if (!self.has_committed_frame) return;
+        const top = if (self.owned_top_row == 0 or self.owned_top_row > self.layout.rows) 1 else self.owned_top_row;
+        self.invalidateTranscriptAnchor("launch_theme_inline_repaint");
+        self.footer_viewport.has_frame = false;
+        self.recordFrameInvalidation(.{
+            .reason = .viewport_reanchor,
+            .top = top,
+            .bottom = self.layout.rows,
+        }) catch |err| {
+            debug_trace.logf("frame_plan", "launch_theme_invalidation_drop top={d} bottom={d} err={s}", .{ top, self.layout.rows, @errorName(err) });
+        };
+        self.render_requests.request(.transcript);
+        self.render_requests.request(.footer);
     }
 
     /// Starts the viewport at `start_row` as a committed view of no rows, so

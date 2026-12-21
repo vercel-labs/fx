@@ -19,6 +19,13 @@ pub const Detection = struct {
     known: bool = false,
 };
 
+pub const LaunchThemeProbe = struct {
+    detection: Detection,
+    /// Whether startup wrote `theme_background_query_with_fence` for the event
+    /// loop's theme monitor to collect asynchronously.
+    probe_asked: bool = false,
+};
+
 const TerminalBackground = theme_protocol.Background;
 
 pub fn explicitThemeOverride() ?bool {
@@ -27,6 +34,26 @@ pub fn explicitThemeOverride() ?bool {
         .light => true,
         .dark => false,
         else => null,
+    };
+}
+
+/// Starts background detection for an interactive launch without waiting for
+/// any terminal reply (`RULES.md` R2.1). Writes OSC 11 plus its DA1 fence so
+/// `theme_monitor.Monitor` owns the reply asynchronously, and returns the
+/// immediate initial theme from `FX_THEME`, `COLORFGBG`, or the dark fallback.
+pub fn beginLaunchThemeDetection(terminal_state: *shell_runtime.TerminalState) LaunchThemeProbe {
+    if (explicitThemeOverride()) |light| return .{ .detection = .{ .light = light, .rgb = null } };
+    if (comptime builtin.target.os.tag == .wasi) return .{ .detection = .{ .light = false, .rgb = null } };
+    const probe_asked = if (terminal_state.requestThemeBackground()) true else |_| false;
+    if (environmentMode()) |light| {
+        return .{
+            .detection = .{ .light = light, .rgb = null, .known = true },
+            .probe_asked = probe_asked,
+        };
+    }
+    return .{
+        .detection = .{ .light = false, .rgb = null },
+        .probe_asked = probe_asked,
     };
 }
 

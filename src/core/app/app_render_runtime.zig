@@ -589,10 +589,19 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyThemeUpdate(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !void {
+            try applyThemeUpdateWithOrigin(app, light, rgb, false);
+        }
+
+        pub fn applyThemeUpdateWithOrigin(
+            app: *App,
+            light: bool,
+            rgb: ?ui_render.TerminalRgb,
+            from_launch_probe: bool,
+        ) !void {
             const needs_update = ui_render.themeNeedsUpdate(light, rgb);
             ui_render.noteTerminalMode(light);
             if (!needs_update) return;
-            _ = try redrawInTheme(app, light, rgb);
+            _ = try redrawInThemeFromWithOrigin(app, light, rgb, shared_theme.currentSource(), false, from_launch_probe);
         }
 
         /// Applies a `theme` setting value now, as `/theme` does: `light` or
@@ -785,6 +794,17 @@ pub fn Runtime(comptime App: type) type {
         /// failed switch keeps the prior theme's files and mod pin. The
         /// terminal's light and dark flips keep the source.
         fn redrawInThemeFrom(app: *App, light: bool, rgb: ?ui_render.TerminalRgb, prior_source: shared_theme.Source, switching: bool) !bool {
+            return redrawInThemeFromWithOrigin(app, light, rgb, prior_source, switching, false);
+        }
+
+        fn redrawInThemeFromWithOrigin(
+            app: *App,
+            light: bool,
+            rgb: ?ui_render.TerminalRgb,
+            prior_source: shared_theme.Source,
+            switching: bool,
+            from_launch_probe: bool,
+        ) !bool {
             const has_source = comptime @hasField(App, "theme_source");
             var picked: if (has_source) @FieldType(App, "theme_source") else void = if (has_source) .{} else {};
             var picked_taken = false;
@@ -861,6 +881,18 @@ pub fn Runtime(comptime App: type) type {
             // Each hidden agent keeps its own transcript and paced text.
             if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
                 @import("app_agents_runtime.zig").Runtime(App).retintHiddenScreens(app, prior_theme, target);
+            }
+            if (from_launch_probe and !switching and comptime @hasDecl(@TypeOf(app.shell), "canRepaintLaunchThemeInline")) {
+                if (app.shell.canRepaintLaunchThemeInline()) {
+                    app.shell.redrawEntriesInActiveStyles(app.alloc) catch |err| {
+                        debug_trace.logf("theme", "styles_redraw_failed err={s} kept=old_rows reason=launch_theme_probe", .{@errorName(err)});
+                    };
+                    if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
+                        @import("app_agents_runtime.zig").Runtime(App).redrawHiddenTranscripts(app);
+                    }
+                    app.shell.repaintInlineInActiveStyles();
+                    return resolved_target != null;
+                }
             }
             try redrawTranscriptsInNewStyles(app, "transcript_redrawn_in_new_theme");
             return resolved_target != null;
@@ -1385,6 +1417,25 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
+            // Apply any launch background probe reply that arrived during the
+            // first pass's input read before painting frame 1, and fit short
+            // provisional resumes so frame 1 does not scroll blank rows.
+            if (!app.shell.has_committed_frame) {
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    if (!ui_render.themeInputLocked()) {
+                        if (app.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate()) |update| {
+                            debug_trace.logf("theme", "theme_update_settled light={s} rgb={s}", .{
+                                if (update.light) "true" else "false",
+                                if (update.rgb == null) "fallback" else "terminal",
+                            });
+                            try applyThemeUpdateWithOrigin(app, update.light, update.rgb, update.from_launch_probe);
+                        }
+                    }
+                }
+                if (comptime @hasDecl(@TypeOf(app.shell), "adjustProvisionalLaunchTopBeforeFirstFrame")) {
+                    app.shell.adjustProvisionalLaunchTopBeforeFirstFrame();
+                }
+            }
             // A frame kept the terminal's background for a read or a hold
             // that no longer needs it, so the theme's goes out now, also when
             // the read's answer changes nothing.
