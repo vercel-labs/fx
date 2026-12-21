@@ -2454,6 +2454,92 @@ test "page down on tail full transcript keeps following tail when entries grow b
     try std.testing.expectEqual(@as(u32, 80 - visible_rows), selected.offset);
 }
 
+test "full transcript edge scroll jumps to top and bottom across single and multi-page transcripts" {
+    const alloc = std.testing.allocator;
+    const rows: u16 = 24;
+    var runtime = TranscriptRuntime{
+        .layout = testLayoutWithRows(rows),
+        .full_transcript = .{ .depth = .full, .follow_tail = true },
+    };
+    defer runtime.deinit(alloc);
+
+    const visible_rows = runtime.fullTranscriptPageBottom();
+    const entry_count: usize = full_transcript_page.max_source_entries + 40;
+    for (0..entry_count) |_| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row\n", .unknown_raw);
+    }
+
+    const installPage = struct {
+        fn call(
+            current: *TranscriptRuntime,
+            anchor: full_transcript_page.Anchor,
+            range: full_transcript_page.SourceRange,
+            total_rows: u32,
+        ) !void {
+            const request: full_transcript_page.Request = .{
+                .content_revision = current.notebook.full_transcript_content_revision,
+                .cols = current.layout.cols,
+                .anchor = anchor,
+            };
+            if (current.full_transcript_installed_page == null) {
+                current.full_transcript_installed_page = .{
+                    .source = .{ .request = request, .range = range },
+                    .projection = .{ .styles = .{} },
+                };
+            }
+            const page = &current.full_transcript_installed_page.?;
+            page.source.request = request;
+            page.source.range = range;
+            page.projection.measured_item_rows.clearRetainingCapacity();
+            for (range.start..range.end) |entry_index| {
+                try page.projection.measured_item_rows.append(std.heap.c_allocator, .{
+                    .entry_id = current.notebook.entries.items[entry_index].id(),
+                    .row = @as(u32, @intCast(entry_index - range.start)),
+                });
+            }
+            page.projection.measured_total_rows = total_rows;
+        }
+    }.call;
+
+    // Single-page case (range starts at 0 and covers all entries): Home -> row 0, End -> max_offset + follow_tail.
+    try installPage(&runtime, .tail, .{ .start = 0, .end = entry_count }, 100);
+    runtime.full_transcript.scroll_rows = 100 - visible_rows;
+    runtime.scrollFullTranscript(.up, .edge);
+    try std.testing.expectEqual(@as(u32, 0), runtime.full_transcript.scroll_rows);
+    try std.testing.expect(!runtime.full_transcript.follow_tail);
+    try std.testing.expect(runtime.full_transcript_page_anchor == .tail);
+
+    runtime.scrollFullTranscript(.down, .edge);
+    try std.testing.expectEqual(@as(u32, 100 - visible_rows), runtime.full_transcript.scroll_rows);
+    try std.testing.expect(runtime.full_transcript.follow_tail);
+
+    // Multi-page case: anchored at tail with earlier entries before range.start.
+    // Home jumps straight to entry 0, and End from that older page jumps straight back to .tail.
+    const tail_start = entry_count - full_transcript_page.max_source_entries;
+    try installPage(&runtime, .tail, .{ .start = tail_start, .end = entry_count }, 300);
+    runtime.full_transcript.scroll_rows = 300 - visible_rows;
+    runtime.full_transcript.follow_tail = true;
+
+    runtime.scrollFullTranscript(.up, .edge);
+    try std.testing.expectEqual(full_transcript_page.Anchor{ .entry_index = 0 }, runtime.full_transcript_page_anchor);
+    try std.testing.expect(!runtime.full_transcript.follow_tail);
+    try std.testing.expect(runtime.full_transcript.bookmark_pending);
+    try std.testing.expectEqual(
+        @as(?u32, runtime.notebook.entries.items[0].id()),
+        runtime.full_transcript.bookmark_entry_id,
+    );
+
+    try installPage(&runtime, .{ .entry_index = 0 }, .{ .start = 0, .end = full_transcript_page.max_source_entries }, 300);
+    runtime.full_transcript.scroll_rows = 0;
+    runtime.full_transcript.follow_tail = false;
+    runtime.full_transcript.bookmark_pending = false;
+
+    runtime.scrollFullTranscript(.down, .edge);
+    try std.testing.expect(runtime.full_transcript_page_anchor == .tail);
+    try std.testing.expect(runtime.full_transcript.follow_tail);
+    try std.testing.expect(!runtime.full_transcript.bookmark_pending);
+}
+
 test "rebuilt full transcript page keeps the entry the viewer was reading" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
@@ -11508,6 +11594,7 @@ pub const TranscriptRuntime = struct {
         const rows = switch (unit) {
             .wheel => full_transcript_wheel_rows,
             .page => self.fullTranscriptPageRows(),
+            .edge => std.math.maxInt(u32),
         };
         const before = self.full_transcript.scroll_rows;
         self.full_transcript = self.full_transcript.scroll(switch (direction) {
@@ -11520,31 +11607,72 @@ pub const TranscriptRuntime = struct {
         else
             0;
         const local_max_offset = local_total_rows -| local_visible_rows;
-        const adjacent_anchor: ?full_transcript_page.Anchor = switch (direction) {
-            .up => if (before == 0 and self.full_transcript.scroll_rows == 0)
-                if (self.full_transcript_installed_page) |*page|
-                    self.olderPageAnchor(page.source.request.anchor, page.source.range)
+        if (unit == .edge) {
+            switch (direction) {
+                .up => {
+                    if (self.full_transcript_installed_page) |*page| {
+                        if (page.source.range.start > 0) {
+                            self.moveToFullTranscriptPage(
+                                pageAnchorInStore(page.source.request.anchor, 0),
+                                .first,
+                            );
+                        } else if (before == 0) {
+                            if (self.olderPageAnchor(page.source.request.anchor, page.source.range)) |anchor| {
+                                self.moveToFullTranscriptPage(anchor, .first);
+                            }
+                        }
+                    }
+                },
+                .down => {
+                    const has_newer_page = if (self.full_transcript_installed_page) |*page|
+                        self.newerPageAnchor(page.source.request.anchor, page.source.range) != null
+                    else
+                        false;
+                    if (has_newer_page) {
+                        self.full_transcript_page_anchor = .tail;
+                        self.transcript_archive_request = null;
+                        self.transcript_archive_boundary = null;
+                        self.transcript_archive_land_index = null;
+                        self.full_transcript.scroll_rows = 0;
+                        self.full_transcript.follow_tail = true;
+                        self.full_transcript.anchor_pending = false;
+                        self.full_transcript.bookmark_pending = false;
+                        self.full_transcript.bookmark_at_end = false;
+                    } else {
+                        if (self.full_transcript_installed_page != null) {
+                            self.full_transcript.scroll_rows = local_max_offset;
+                        }
+                        self.full_transcript.follow_tail = true;
+                    }
+                },
+            }
+        } else {
+            const adjacent_anchor: ?full_transcript_page.Anchor = switch (direction) {
+                .up => if (before == 0 and self.full_transcript.scroll_rows == 0)
+                    if (self.full_transcript_installed_page) |*page|
+                        self.olderPageAnchor(page.source.request.anchor, page.source.range)
+                    else
+                        null
                 else
-                    null
-            else
-                null,
-            .down => if (before >= local_max_offset and
-                self.full_transcript_installed_page != null)
-                self.newerPageAnchor(
-                    self.full_transcript_installed_page.?.source.request.anchor,
-                    self.full_transcript_installed_page.?.source.range,
-                )
-            else
-                null,
-        };
-        if (adjacent_anchor) |anchor| {
-            self.moveToFullTranscriptPage(anchor, if (direction == .up) .last else .first);
-        } else if (direction == .down and
-            self.full_transcript_installed_page != null and
-            self.full_transcript.scroll_rows >= local_max_offset)
-        {
-            self.full_transcript.scroll_rows = local_max_offset;
-            self.full_transcript.follow_tail = true;
+                    null,
+                .down => if (before >= local_max_offset and
+                    self.full_transcript_installed_page != null)
+                    self.newerPageAnchor(
+                        self.full_transcript_installed_page.?.source.request.anchor,
+                        self.full_transcript_installed_page.?.source.range,
+                    )
+                else
+                    null,
+            };
+            if (adjacent_anchor) |anchor| {
+                self.moveToFullTranscriptPage(anchor, if (direction == .up) .last else .first);
+            } else if (direction == .down and
+                self.full_transcript_installed_page != null and
+                self.full_transcript.scroll_rows >= local_max_offset)
+            {
+                self.full_transcript.scroll_rows = local_max_offset;
+                self.full_transcript.follow_tail = true;
+            }
         }
         debug_trace.logf(
             "full_transcript_cache",
@@ -11563,6 +11691,7 @@ pub const TranscriptRuntime = struct {
     pub const FullTranscriptScrollUnit = enum {
         wheel,
         page,
+        edge,
     };
 
     const full_transcript_wheel_rows: u32 = 3;

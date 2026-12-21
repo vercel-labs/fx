@@ -2281,7 +2281,7 @@ const ParityShell = struct {
     flags: []const []const u8,
     guards_special_builtins: bool,
     /// Runs before anything else in the script. fx turns off zsh's `equals`
-    /// option before every command (`zsh_command_prelude` in
+    /// and `nomatch` options before every command (`zsh_command_prelude` in
     /// `src/core/terminal/shell_resolver.zig`), so zsh here does too.
     prelude: []const u8 = "",
     /// Whether this shell stands in for options a user's startup files can
@@ -2308,14 +2308,14 @@ const parity_shells = [_]ParityShell{
         .paths = &.{ "/bin/zsh", "/usr/bin/zsh" },
         .flags = &.{ "-f", "-c" },
         .guards_special_builtins = true,
-        .prelude = "\\builtin unsetopt equals\n",
+        .prelude = "\\builtin unsetopt equals nomatch\n",
     },
     .{
         .name = "zsh with extendedglob",
         .paths = &.{ "/bin/zsh", "/usr/bin/zsh" },
         .flags = &.{ "-f", "-c" },
         .guards_special_builtins = true,
-        .prelude = "\\builtin unsetopt equals\n\\builtin setopt extendedglob\n",
+        .prelude = "\\builtin unsetopt equals nomatch\n\\builtin setopt extendedglob\n",
         .user_options = true,
     },
 };

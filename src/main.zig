@@ -985,6 +985,9 @@ const App = struct {
             app_secret_store,
             auth_mode,
         );
+        // Wired here rather than only in `run` so a resume prewarm started
+        // during init also wakes the loop when it finishes.
+        app.auth.wakeLoopOnPromptRefresh(shell_runtime.wakeLoop);
         app.usage_dashboard = usage.Dashboard.init(
             std.heap.c_allocator,
             usage_host.host(io_mod.homeDir() orelse ""),
