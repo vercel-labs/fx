@@ -803,6 +803,7 @@ pub const Runtime = struct {
             .code_block = pushCodeBlock,
             .thematic_rule = pushThematicRule,
             .assistant_tail = pushAssistantTail,
+            .text_and_tail = pushTextAndAssistantTail,
             .open_line_preview = .decided,
         };
     }
@@ -834,6 +835,28 @@ pub const Runtime = struct {
         defer self.unlock();
         // On an error `update` stays the caller's, as `SemanticPresentationSink.assistant_tail` says.
         try self.checkPendingError();
+        const id = self.shell.stageAssistantTailUpdate(alloc, update.mode, update.prefix_delta, update.events);
+        self.shell.applyStagedAssistantTail(self.alloc, id);
+        self.render() catch |err| self.rememberFailure(err);
+    }
+
+    /// Applies committed text and its replacement open tail under one lock and
+    /// one render, so `fx ask` never paints a blanked-tail frame between them.
+    fn pushTextAndAssistantTail(
+        raw: *anyopaque,
+        alloc: std.mem.Allocator,
+        text: []const u8,
+        update: assistant_presentation.AssistantTailUpdate,
+    ) !void {
+        const self: *Runtime = @ptrCast(@alignCast(raw));
+        self.lock();
+        defer self.unlock();
+        // On an error `update` stays the caller's, as `SemanticPresentationSink.text_and_tail` says.
+        try self.checkPendingError();
+        if (text.len > 0) {
+            self.activity_row = .hidden;
+            _ = self.shell.streamAssistantChunk(self.alloc, &self.metrics, text) catch |err| return self.failWith(err);
+        }
         const id = self.shell.stageAssistantTailUpdate(alloc, update.mode, update.prefix_delta, update.events);
         self.shell.applyStagedAssistantTail(self.alloc, id);
         self.render() catch |err| self.rememberFailure(err);
@@ -3967,4 +3990,64 @@ test "a stop request wakes the wait for an open paste at exit at once" {
     const result = readOpenPasteToEnd(pipes[0][0], &marks, false, pipes[2][0], &stop, pipes[1][1]);
     try std.testing.expectEqual(.stopped, result.end);
     try std.testing.expect(marks.inside);
+}
+
+test "ask presentation semantic text_and_tail commits and replaces tail in one frame without blanking" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-text-and-tail.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+
+    var runtime = try Runtime.initConfigured(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        zeroFooterLayout(.{
+            .rows = 12,
+            .cols = 48,
+            .content_bottom = 12,
+            .divider_top_row = 12,
+            .input_row = 12,
+            .divider_bottom_row = 12,
+            .hint_row = 12,
+        }),
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer runtime.deinit();
+
+    const sink = runtime.semanticSink();
+    const initial_events = try alloc.alloc(assistant_presentation.Event, 1);
+    initial_events[0] = .{ .text = try alloc.dupe(u8, "Line one\nLine two partial") };
+    try sink.assistant_tail.?(sink.ctx, alloc, .{ .events = initial_events });
+
+    const before_len = try output.length(io_mod.getIo());
+    const next_events = try alloc.alloc(assistant_presentation.Event, 1);
+    next_events[0] = .{ .text = try alloc.dupe(u8, "Line two complete\nLine three with enough words") };
+    try sink.text_and_tail.?(sink.ctx, alloc, "Line one\n", .{ .events = next_events });
+
+    const after_len = try output.length(io_mod.getIo());
+    const delta_len: usize = @intCast(after_len - before_len);
+    const delta = try alloc.alloc(u8, delta_len);
+    defer alloc.free(delta);
+    const n = try output.readPositionalAll(io_mod.getIo(), delta, before_len);
+    // One atomic synchronized render (never an intermediate frame that erases Line two).
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, delta[0..n], "\x1b[?2026h"));
+
+    const shadow = runtime.shell.shadow_vt orelse return error.TestExpectedShadowVt;
+    var saw_one = false;
+    var saw_two = false;
+    var saw_three = false;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    for (1..13) |row| {
+        buf.clearRetainingCapacity();
+        try shadow.rowTextTrimmed(@intCast(row), &buf);
+        if (std.mem.find(u8, buf.items, "Line one") != null) saw_one = true;
+        if (std.mem.find(u8, buf.items, "Line two complete") != null) saw_two = true;
+        if (std.mem.find(u8, buf.items, "Line three") != null) saw_three = true;
+    }
+    try std.testing.expect(saw_one and saw_two and saw_three);
 }

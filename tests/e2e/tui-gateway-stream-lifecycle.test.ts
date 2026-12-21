@@ -26,7 +26,7 @@ import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, FX_LOGIN_TEAM_ID, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { signInKeyedFxLogin } from "./fx-login-store";
-import { FX_BIN, fxChildEnv, REPO_ROOT } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, REPO_ROOT } from "../evals/eval-helpers";
 import { closePanel, waitForPanel } from "./info-panel";
 import {
   AUTO_EXA_SERIALIZED_TOOL_NAMES,
@@ -10652,7 +10652,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   test(
     "reads of more of two saved files share one compact row live and on resume",
     async () => {
-      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-read-more-rows-")));
+      root = makeSkillFixtureRoot();
       const home = join(root, "home");
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
@@ -11008,8 +11008,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The provider's search is a web search, and the header names the site
       // it kept to, live and after a resume. A narrow header keeps its
       // states and cuts the site.
-      const liveHeader = "● Searched agentclientprotocol.com, searched · 1 denied";
-      const resumedHeader = (width: number) => (width >= liveHeader.length ? liveHeader : "● Searched agentclientprotocol.c… · 1 denied");
+      // Any failed fetch marks the header with ✗ and the exact failure count
+      // alongside the 1 denied fetch (UI-4.8).
+      const liveHeader = "● Searched agentclientprotocol.com, searched ✗ · 8 failed · 1 denied";
+      const resumedHeader = (width: number) => (width >= liveHeader.length ? liveHeader : "● Searched agentclientprotocol.com ✗ · 8 fa…");
       const expectRows = (rows: string[], header: string, cols = Infinity) => {
         const clip = (row: string) => (row.length + 2 <= cols ? row : `${row.slice(0, cols - 3)}…`);
         expect(rows).toContain(header);
@@ -11870,10 +11872,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the supported call after the unknown call.");
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
-      // The failed call is not a command, so the header keeps the command's
-      // mark. The turn went on after it, so its row says only that it
-      // failed, and the header does not count it.
-      const header = "● Ran a command ✓";
+      // Any failed tool call in a group marks the header ✗ · N failed (UI-4.8),
+      // never ✓.
+      const header = "● Ran a command ✗ · 1 failed";
       const failedRow = `├ Couldn't run ${unsupportedToolName}`;
       const completedRow = `└ Ran ${supportedCommand}`;
       const compact = await session.captureFullScrollback();
@@ -12711,8 +12712,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
 
       const compact = await session.captureFullScrollback();
-      // Live and resumed group all three commands into one compact row.
-      const liveRows = "● Ran pwd, printf · 3 calls ✓";
+      // Live and resumed keep one header and one row per distinct command in call order (UI-4.2, UI-4.7).
+      const liveRows = [
+        "● Ran commands ✓",
+        "├ Ran printf",
+        "├ Ran pwd",
+        `└ Ran ${thirdCommand}`,
+      ].join("\n");
       expect(compact).toContain(liveRows);
       expect(withoutWorkspaceStatusline(compact)).not.toContain(workspace);
       expect(compact).not.toContain(`Ran ${firstCommand}`);
@@ -12781,7 +12787,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       });
       await session.waitForText(finalText, TIMEOUT);
       const resumed = await session.captureFullScrollback();
-      expect(resumed).toContain("● Ran pwd, printf · 3 calls ✓\n");
+      expect(resumed).toContain(`${liveRows}\n`);
       expect(resumed).not.toContain(`Ran ${firstCommand}`);
       expect(withoutWorkspaceStatusline(resumed)).not.toContain(workspace);
       expect(summaryGateway.requests).toHaveLength(2);
@@ -13709,7 +13715,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
   ];
   const problems: string[] = [];
   for (const steer of cases) {
-    root = realpathSync(mkdtempSync(join(tmpdir(), `fx-steer-resize-${steer.name}-`)));
+    root = makeSkillFixtureRoot();
     const home = join(root, "home");
     const workspace = join(root, "workspace");
     const skillDir = join(home, ".fx", "skills", "my-skill");
@@ -13858,7 +13864,7 @@ test.skipIf(!tmuxAvailable())("queued steering keeps every row above the thinkin
 }, 180_000);
 
 test.skipIf(!tmuxAvailable())("a message submitted while a turn runs stays visible on every frame across tool boundary, skill handoff, and queued order", async () => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-steer-visible-")));
+  root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const skillDir = join(home, ".fx", "skills", "my-skill");

@@ -7,7 +7,7 @@ import { writeChatGptLogin, writeGrokLogin } from "./usage-fakes";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { answeredToolRun, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 
@@ -24,7 +24,7 @@ type Root = { root: string; home: string; workspace: string; bin: string };
 
 function makeRoot(): Root {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", "fx-doctor-")));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   cleanups.push(() => cleanupIsolatedTestHome(root));
   const home = join(root, "home");
   const workspace = join(root, "workspace");

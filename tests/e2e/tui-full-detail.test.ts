@@ -14,7 +14,7 @@ const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewaySse, startFakeGa
   hasEmptyComposer,
 } = await import("./tmux-helpers");
 
-const { FX_BIN } = await import("../evals/eval-helpers");
+const { FX_BIN, makeSkillFixtureRoot } = await import("../evals/eval-helpers");
 const TIMEOUT = 30_000;
 // The hint row Ctrl+O shows at the bottom; it also says Ctrl+O is open.
 const HINT = "esc close · pgup/pgdn scroll";
@@ -141,7 +141,7 @@ function setup(
   responses: (Response | ((body: string) => Response | Promise<Response>))[],
   options: Parameters<typeof startFakeGateway>[1] = {},
 ) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-full-detail-")));
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);

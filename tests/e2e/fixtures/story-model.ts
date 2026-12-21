@@ -2,10 +2,9 @@
 // many tool results the request already carries, so the script does not
 // depend on how many requests fx makes between steps. A subagent child's
 // first request is answered from its task instead.
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { runTeardownSync } from "../../evals/eval-helpers";
+import { makeSkillFixtureRoot, runTeardownSync } from "../../evals/eval-helpers";
 import { fakeGatewaySse, startDynamicFakeGateway } from "../tmux-helpers";
 
 export type StoryCall = { name: string; input: Record<string, unknown> };
@@ -181,7 +180,7 @@ esac
 export type StoryRoot = { root: string; home: string; workspace: string };
 
 export function createStoryRoot(settings: Record<string, unknown> = {}): StoryRoot {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tool-story-e2e-")));
+  const root = makeSkillFixtureRoot();
   try {
     const home = join(root, "home");
     const workspace = join(root, "workspace");

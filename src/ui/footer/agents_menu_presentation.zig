@@ -79,6 +79,7 @@ fn indentWidth(width: u16) usize {
 }
 
 fn headingRowCountForCount(row_count: usize, row_budget: u16) u16 {
+    if (row_count == 0) return @min(row_budget, heading_rows);
     const beside = @min(row_count, agents_beside_heading);
     return if (row_budget >= heading_rows + beside) heading_rows else 0;
 }
@@ -460,6 +461,14 @@ test "a search counts what it matched, and keeps the list open when nothing does
 
     try expectRows(.{ .search = "nobody" }, 80, max_inline_rows, &.{ "  Agents 0", "" });
     try std.testing.expect(!(AgentsMenuProjection{}).active());
+}
+
+test "agents menu empty search keeps the zero count row in a one-row budget" {
+    const empty_search: AgentsMenuProjection = .{ .search = "nobody" };
+    try std.testing.expectEqual(@as(u16, 0), menuRowCount(empty_search, 0));
+    try expectRows(empty_search, 80, 1, &.{"  Agents 0"});
+    try expectRows(empty_search, 80, 2, &.{ "  Agents 0", "" });
+    try std.testing.expectEqual(@as(usize, 0), windowStart(empty_search, 1));
 }
 
 test "the agent list draws an unselected row dim, with its name plain and a state that waits for the user bright" {

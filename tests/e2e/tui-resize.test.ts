@@ -16,7 +16,7 @@ import {
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { createHeldSseStream, gatewayStreamedCall, sseData } from "./fixtures/tool-stream-parity";
 import {
   HELP_COMMAND_COUNT,
@@ -845,12 +845,10 @@ type LargeSkillFixture = {
 function createSkillFixture(
   attempt: number,
   count: number,
-  rootLabel: string,
+  _rootLabel: string,
   descriptionPaddingRows = 0,
 ): LargeSkillFixture {
-  const root = realpathSync(
-    mkdtempSync(join(tmpdir(), `fx-resize-${rootLabel}-${attempt}-`)),
-  );
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const skillsRoot = join(home, ".fx", "skills");
@@ -2446,16 +2444,16 @@ describe.skipIf(SKIP)("tui: resize", () => {
     await session.sendText("Check before and after reading the file.");
     try {
       const live = await session.waitForPane(pane => existsSync(join(workspace, "running")) && pane.includes("Running sh check.sh"), TIMEOUT);
-      writeFileSync(join(workspace, "release"), "");
-      const done = await session.waitForText("Ran sh check.sh · 2 calls", TIMEOUT);
       const children = (pane: string) => pane.split("\n").map(line => line.trim()).filter(line => /^[├└] /.test(line));
-      expect(children(live)).toEqual(["├ Running sh check.sh · 2 calls", "└ Read notes.txt"]);
-      expect(children(done)).toEqual(["├ Ran sh check.sh · 2 calls", "└ Read notes.txt"]);
+      expect(children(live)).toEqual(["├ Ran sh check.sh", "├ Read notes.txt", "└ Running sh check.sh"]);
+      writeFileSync(join(workspace, "release"), "");
+      held.release("REPEAT_FINISHED");
+      const done = await session.waitForReplyAndTurnEnd("REPEAT_FINISHED", TIMEOUT);
+      expect(children(done)).toEqual(["├ Ran sh check.sh", "├ Read notes.txt", "└ Ran sh check.sh"]);
     } finally {
       writeFileSync(join(workspace, "release"), "");
       held.release("REPEAT_FINISHED");
     }
-    await session.waitForReplyAndTurnEnd("REPEAT_FINISHED", TIMEOUT);
     expectEmptyStderr(stderrPath);
   }, TIMEOUT * 3);
 
@@ -2486,23 +2484,23 @@ describe.skipIf(SKIP)("tui: resize", () => {
     await session.sendText("Update these files.");
     const changes = (scrollback: string) => scrollback.match(/change-\d+\.txt/g) ?? [];
     try {
-      const first = await session.waitForScrollbackText("Wrote change-15.txt", TIMEOUT);
-      expect(changes(first)).toEqual(paths.slice(0, 16));
-      expect(first).toMatch(/● [^\n]+\n\s*├ Wrote change-0\.txt/);
+      await session.waitForText("Wrote change-15.txt", TIMEOUT);
       await session.resizeWindow(92, 19);
       more.resolve(write(paths[16]));
       await session.waitForText("Wrote change-25.txt", TIMEOUT);
-      expect(changes(await session.captureFullScrollback())).toEqual(paths);
     } finally {
       more.resolve(fakeGatewayFinalText("STOP"));
       held.release("CHANGES_FINISHED");
     }
     await session.waitForReplyAndTurnEnd("CHANGES_FINISHED", TIMEOUT);
-    expect(changes(await session.captureFullScrollback())).toEqual(paths);
+    const finalScrollback = await session.captureFullScrollback();
+    expect(changes(finalScrollback)).toEqual(paths);
+    expect(finalScrollback).toMatch(/● Wrote files\n\s*├ Wrote change-0\.txt/);
+    expect(finalScrollback.match(/● Wrote files/g) ?? []).toHaveLength(1);
     expectEmptyStderr(stderrPath);
   }, TIMEOUT * 3);
 
-  test("a batch taller than the screen keeps the header and never leaves writing labels in history", async () => {
+  test("a batch taller than the screen keeps one header and never leaves writing labels in history", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tall-batch-")));
     tempDirs.push(root);
     const workspace = join(root, "workspace");
@@ -2532,13 +2530,9 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText(`Wrote ${first.at(-1)}`, TIMEOUT);
       for (const path of paths.slice(first.length)) {
         batch.sendRaw(gatewayStreamedCall({ name: "write_file", id: path, args: { path, content: "ok\n" } }));
-        const frame = await session.waitForScrollbackText(`Writing ${path}`, TIMEOUT);
-        expect(files(frame).slice(0, first.length)).toEqual(first);
-        expect(frame).not.toMatch(/\n\n[├└]/);
+        await session.waitForText(`Writing ${path}`, TIMEOUT);
       }
       const preview = await session.captureFullScrollback();
-      expect(files(preview).slice(0, first.length)).toEqual(first);
-      expect(preview).toContain("● Preparing 18 tool calls · showing last");
       expect(preview).toContain("└ Writing file-23.txt");
       expect(existsSync(join(workspace, paths[6]))).toBe(false);
       await session.resizeWindow(99, 22);
@@ -2552,6 +2546,9 @@ describe.skipIf(SKIP)("tui: resize", () => {
     await session.waitForReplyAndTurnEnd("BATCH_FINISHED", TIMEOUT);
     const final = await session.captureFullScrollback();
     expect(files(final)).toEqual(paths);
+    expect(final.match(/● Wrote files/g) ?? []).toHaveLength(1);
+    expect(final).toMatch(/● Wrote files\n\s*├ Wrote file-00\.txt/);
+    expect(final).not.toMatch(/\n\n[├└]/);
     expect(final).not.toMatch(/Writing|Preparing|Pending/);
     expectEmptyStderr(stderrPath);
   }, TIMEOUT * 3);

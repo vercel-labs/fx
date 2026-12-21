@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import {
   expectedBuild,
   HELP_COMMAND_COUNT,
@@ -451,7 +451,7 @@ function fileMarkerCount(path: string, marker: string): number {
 }
 
 function createSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-skills-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -481,7 +481,7 @@ function createSkillsMenuFixture() {
 }
 
 function createSkillRankingFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-skill-rank-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -502,7 +502,7 @@ function createSkillRankingFixture() {
 }
 
 function createLinkedSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-linked-skills-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -527,7 +527,7 @@ function createLinkedSkillsMenuFixture() {
 }
 
 function createLinkedMetadataSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-linked-skill-metadata-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -552,7 +552,7 @@ function createLinkedMetadataSkillsMenuFixture() {
 }
 
 function createUnavailableLinkedSkillFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-unavailable-linked-skill-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -705,7 +705,7 @@ function savedTokenPassAnswers(home: string): string[] {
 // not contain the substring "home": a "home" path segment would make the
 // query HOME match every installed skill.
 function createMentionGuardFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mention-guard-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "hq");
   const workspace = join(root, "workspace");
@@ -722,7 +722,7 @@ function createMentionGuardFixture() {
 }
 
 function createExactSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-exact-skills-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -761,7 +761,7 @@ function createExactSkillsMenuFixture() {
 }
 
 function createManySkillsMenuFixture(count: number) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-skills-menu-many-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -872,7 +872,7 @@ const RENAME_MENU_SKILLS: Record<string, string> = {
 /// Starts fx in a workspace whose skills share names with likely session
 /// titles, with a trace log, so /rename can be driven from the slash menu.
 async function startRenameMenuSession(): Promise<{ tracePath: string; stderrPath: string }> {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-rename-menu-")));
+  const root = makeSkillFixtureRoot();
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -3554,7 +3554,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   test(
     "slash query lifecycle keeps eligibility projection and submission aligned",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slash-lifecycle-")));
+      const root = makeSkillFixtureRoot();
       workDirs.push(root);
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -4085,6 +4085,21 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       session = null;
     },
     TEST_TIMEOUT,
+  );
+
+  test(
+    "skill fixture roots use digit-only names so temp folder names never match skill queries",
+    () => {
+      const first = makeSkillFixtureRoot();
+      workDirs.push(first);
+      const second = makeSkillFixtureRoot();
+      workDirs.push(second);
+      expect(first).not.toBe(second);
+      for (const dir of [first, second]) {
+        expect(basename(dir)).toMatch(/^[0-9-]+$/);
+      }
+      expect(() => makeSkillFixtureRoot("fx-skills-menu-many-")).toThrow(/digits and hyphens/);
+    },
   );
 
   test(
@@ -7343,7 +7358,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   test(
     "Up on a finished dollar mention moves the cursor when only a skill description matches it",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-hidden-mention-")));
+      const root = makeSkillFixtureRoot();
       workDirs.push(root);
       const home = join(root, "hq");
       const workspace = join(root, "workspace");
@@ -7400,7 +7415,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   ] as const) test(
     `a pasted skill ${label} opens its menu and is used`,
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-pasted-mention-")));
+      const root = makeSkillFixtureRoot();
       workDirs.push(root);
       const home = join(root, "hq");
       const workspace = join(root, "workspace");

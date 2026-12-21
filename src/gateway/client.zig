@@ -175,6 +175,40 @@ fn connectionReadError(conn: *const std.http.Client.Connection) ?anyerror {
     return conn.stream_reader.err;
 }
 
+/// Checks `SO_ERROR` for `ECONNRESET` after a write returned `EPIPE`
+/// (`error.SocketUnconnected`). On BSD/macOS, `send()` checks `SS_CANTSENDMORE`
+/// before consuming `so_error`, so a peer TCP RST that arrived before `send()`
+/// returns `EPIPE` while leaving `ECONNRESET` pending on the socket.
+fn pendingSocketResetError(fd: std.Io.net.Socket.Handle) ?anyerror {
+    if (builtin.target.os.tag == .windows) return null;
+    var value: c_int = 0;
+    var length: std.posix.socklen_t = @sizeOf(c_int);
+    if (std.posix.errno(std.posix.system.getsockopt(
+        fd,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.ERROR,
+        @ptrCast(&value),
+        &length,
+    )) != .SUCCESS or value == 0) return null;
+    const Backing = @typeInfo(std.posix.E).@"enum".tag_type;
+    const backing = std.math.cast(Backing, value) orelse return null;
+    const sock_err: std.posix.E = @fromBackingInt(backing);
+    return switch (sock_err) {
+        .CONNRESET => error.ConnectionResetByPeer,
+        else => null,
+    };
+}
+
+fn connectionWriteError(conn: *const std.http.Client.Connection) ?anyerror {
+    const err = conn.stream_writer.err orelse return null;
+    if (err == error.SocketUnconnected) {
+        if (pendingSocketResetError(conn.stream_writer.stream.socket.handle)) |reset_err| {
+            return reset_err;
+        }
+    }
+    return err;
+}
+
 /// Extracts the underlying socket, TLS-record, or chunk-framing error after
 /// `ReadFailed` / `WriteFailed`. Pass `response` only for body reads so a
 /// `WriteFailed` from a downstream callback never inspects `stream_writer.err`.
@@ -191,7 +225,7 @@ fn transportErrorDetail(
     const conn = req.connection orelse return null;
     return switch (err) {
         error.ReadFailed => connectionReadError(conn),
-        error.WriteFailed => conn.stream_writer.err,
+        error.WriteFailed => connectionWriteError(conn),
         else => null,
     };
 }
@@ -257,6 +291,113 @@ test "unwrapTransportError exposes classified causes without overriding watch or
     try std.testing.expectEqual(error.StreamStalled, unwrapTransportError(error.StreamStalled, error.ConnectionResetByPeer));
     try std.testing.expectEqual(error.Timeout, unwrapTransportError(error.Timeout, error.ConnectionTimedOut));
     try std.testing.expectEqual(error.LocalAddressGone, unwrapTransportError(error.LocalAddressGone, error.SocketUnconnected));
+}
+
+test "transportErrorDetail promotes SocketUnconnected to ConnectionResetByPeer when SO_ERROR is ECONNRESET" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const addr = server.socket.address;
+
+    // 1. Peer closes with SO_LINGER(1, 0) TCP RST while client writer holds
+    // SocketUnconnected (matching BSD/macOS send() returning EPIPE before
+    // consuming SO_ERROR = ECONNRESET).
+    {
+        var client_stream = try addr.connect(io, .{ .mode = .stream });
+        defer client_stream.close(io);
+        var server_stream = try server.accept(io);
+        const reset_on_close: std.posix.linger = .{ .onoff = 1, .linger = 0 };
+        try std.posix.setsockopt(
+            server_stream.socket.handle,
+            std.posix.SOL.SOCKET,
+            std.posix.SO.LINGER,
+            std.mem.asBytes(&reset_on_close),
+        );
+        server_stream.close(io);
+
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = client_stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 2_000));
+
+        var conn: std.http.Client.Connection = undefined;
+        conn.protocol = .plain;
+        conn.stream_writer.stream = client_stream;
+        conn.stream_writer.err = error.SocketUnconnected;
+        var req: std.http.Client.Request = undefined;
+        req.connection = &conn;
+
+        try std.testing.expectEqual(
+            @as(?anyerror, error.ConnectionResetByPeer),
+            transportErrorDetail(&req, null, error.WriteFailed),
+        );
+    }
+
+    // 2. Plain close (TCP FIN, SO_ERROR == 0) keeps SocketUnconnected so
+    // callers still report "Connection closed".
+    {
+        var client_stream = try addr.connect(io, .{ .mode = .stream });
+        defer client_stream.close(io);
+        var server_stream = try server.accept(io);
+        server_stream.close(io);
+
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = client_stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 2_000));
+
+        var conn: std.http.Client.Connection = undefined;
+        conn.protocol = .plain;
+        conn.stream_writer.stream = client_stream;
+        conn.stream_writer.err = error.SocketUnconnected;
+        var req: std.http.Client.Request = undefined;
+        req.connection = &conn;
+
+        try std.testing.expectEqual(
+            @as(?anyerror, error.SocketUnconnected),
+            transportErrorDetail(&req, null, error.WriteFailed),
+        );
+    }
+
+    // 3. Cancellation on the writer is never overwritten by a pending RST.
+    {
+        var client_stream = try addr.connect(io, .{ .mode = .stream });
+        defer client_stream.close(io);
+        var server_stream = try server.accept(io);
+        const reset_on_close: std.posix.linger = .{ .onoff = 1, .linger = 0 };
+        try std.posix.setsockopt(
+            server_stream.socket.handle,
+            std.posix.SOL.SOCKET,
+            std.posix.SO.LINGER,
+            std.mem.asBytes(&reset_on_close),
+        );
+        server_stream.close(io);
+
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = client_stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 2_000));
+
+        var conn: std.http.Client.Connection = undefined;
+        conn.protocol = .plain;
+        conn.stream_writer.stream = client_stream;
+        conn.stream_writer.err = error.Canceled;
+        var req: std.http.Client.Request = undefined;
+        req.connection = &conn;
+
+        try std.testing.expectEqual(
+            @as(?anyerror, error.Canceled),
+            transportErrorDetail(&req, null, error.WriteFailed),
+        );
+    }
 }
 
 test "all TLS ReadError variants unwrap as retryable agent errors without altering gateway or stale-pool retries" {
@@ -13481,6 +13622,7 @@ test "agent-owned provider attempts return immediate peer resets without transpo
         success.deinit(std.testing.allocator);
         return error.TestExpectedPeerReset;
     } else |err| {
+        try std.testing.expectEqual(error.ConnectionResetByPeer, err);
         const evidence = networkFailureEvidence(
             err,
             delivery.load(),

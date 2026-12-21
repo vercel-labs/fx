@@ -403,7 +403,13 @@ done
 
   const gateway = startDynamicFakeGateway((body) => {
     const request = JSON.parse(body);
-    if (request.toolChoice?.type === "none" && request.tools?.length === 0) {
+    // A compaction's summary request: the turns written out with no tools,
+    // or the request after the conversation, which keeps them.
+    if (
+      (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+      body.includes("Write the compaction notes") ||
+      body.includes("Your notes on the turns above left some out")
+    ) {
       return fakeGatewayFinalText(
         "Continue the prepared mixed-history workload without repeating completed tools, then run the requested live command.",
       );
