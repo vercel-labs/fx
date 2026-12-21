@@ -948,6 +948,57 @@ async function clearRenameComposer(current: TmuxSession): Promise<void> {
 }
 
 describe.skipIf(SKIP)("tui: slash menu", () => {
+  test("/btw answers alongside a running turn without adding to model history", async () => {
+    const fixture = createModelsMenuFixture();
+    const main = heldFakeGatewayFinalText();
+    const side = heldFakeGatewayFinalText();
+    gateway = startFakeGateway([main.response, side.response, fakeGatewayFinalText("FOLLOWUP_DONE")]);
+    const fake = gateway;
+    session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: fixture.stderrPath,
+      env: {
+        HOME: fixture.home,
+        AI_GATEWAY_API_KEY: "side-question-test-fixture",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+      },
+      width: 105,
+      height: 35,
+    });
+    await session.waitForComposer(10_000);
+    await session.sendText("/btw");
+    await session.waitForText("Usage: /btw <question>", 5_000);
+    expect(fake.requestCount()).toBe(0);
+    await session.sendText("Plant an orchid in the test garden.");
+    expect(await waitForCondition(() => fake.requestCount() === 1, 10_000)).toBe(true);
+    await session.sendText("/btw What plant did I pick?");
+    expect(await waitForCondition(() => fake.requestCount() === 2, 10_000)).toBe(true);
+    expect(fake.requests[1]!.body).toContain("Plant an orchid in the test garden.");
+    expect(fake.requests[1]!.body).toContain("What plant did I pick?");
+    expect(JSON.parse(fake.requests[1]!.body)).toMatchObject({ tools: [], toolChoice: { type: "none" } });
+
+    await session.sendText("/btw another question");
+    await session.waitForText("A side question is already running.", 5_000);
+    expect(fake.requestCount()).toBe(2);
+    side.release("ORCHID_SIDE_ANSWER");
+    const pane = await session.waitForText("ORCHID_SIDE_ANSWER", 10_000);
+    expect(pane).not.toContain("MAIN_TURN_DONE");
+    main.release("MAIN_TURN_DONE");
+    await session.waitForReplyAndTurnEnd("MAIN_TURN_DONE", 10_000);
+
+    await session.sendText("Keep going.");
+    await session.waitForReplyAndTurnEnd("FOLLOWUP_DONE", 10_000);
+    expect(fake.requestCount()).toBe(3);
+    const followup = fake.requests[2]!.body;
+    expect(followup).toContain("MAIN_TURN_DONE");
+    expect(followup).not.toContain("What plant did I pick?");
+    expect(followup).not.toContain("ORCHID_SIDE_ANSWER");
+  }, TEST_TIMEOUT);
+
   test(
     "a command that needs an argument waits for it when chosen from the slash menu, and /rename runs without one",
     async () => {
