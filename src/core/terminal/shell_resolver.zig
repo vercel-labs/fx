@@ -253,11 +253,12 @@ const bash_unshadow_builtin = "\\unset -f builtin; ";
 
 /// zsh's `equals` option expands an unquoted word that starts with `=`, such
 /// as a `======` separator or the `==` in `[ a == b ]`, to the path of the
-/// command it names, and a word that names no command aborts the rest of the
-/// command line. Commands are written for POSIX shells, so every zsh launch
-/// turns the option off right before the command, after startup files or a
-/// snapshot replay have run.
-const zsh_command_prelude = zsh_unshadow_builtin ++ "\\builtin unsetopt equals; ";
+/// command it names, and its `nomatch` option aborts a command line when an
+/// unquoted glob such as `*.nope` or `https://example.com?a=1` matches no file.
+/// Commands are written for POSIX shells, so every zsh launch turns both
+/// options off right before the command, after startup files or a snapshot
+/// replay have run.
+const zsh_command_prelude = zsh_unshadow_builtin ++ "\\builtin unsetopt equals nomatch; ";
 
 const runner_launch_shell = "/bin/sh";
 
@@ -886,7 +887,7 @@ test "captured profiles use exact non-PTY argv" {
         "/bin/zsh",
         "-f",
         "-c",
-        "(( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals; printf clean",
+        "(( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals nomatch; printf clean",
     };
     try std.testing.expectEqual(expected_zsh_clean.len, zsh_clean.argv().len);
     for (&expected_zsh_clean, zsh_clean.argv()) |expected, actual| {
@@ -898,7 +899,7 @@ test "captured profiles use exact non-PTY argv" {
         "-l",
         "-i",
         "-c",
-        "(( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals; \\builtin trap - TERM; printf user",
+        "(( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals nomatch; \\builtin trap - TERM; printf user",
     };
     try std.testing.expectEqual(expected_zsh_user.len, zsh_user.argv().len);
     for (&expected_zsh_user, zsh_user.argv()) |expected, actual| {
@@ -913,17 +914,17 @@ test "captured invocation provider projection shell-quotes every argv word" {
     const invocation = try capturedInvocation(arena, .{ .clean = "/bin/zsh" }, "printf '%s' ok");
     const command = try formatInvocationCommand(arena, &invocation);
     try std.testing.expectEqualStrings(
-        "'/bin/zsh' '-f' '-c' '(( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals; printf '\"'\"'%s'\"'\"' ok'",
+        "'/bin/zsh' '-f' '-c' '(( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals nomatch; printf '\"'\"'%s'\"'\"' ok'",
         command,
     );
 }
 
-test "snapshot script turns off zsh equals expansion after the replay" {
-    const zsh = try snapshotScript(std.testing.allocator, .zsh, "builtin setopt equals", "echo ======");
+test "snapshot script turns off zsh equals and nomatch after the replay" {
+    const zsh = try snapshotScript(std.testing.allocator, .zsh, "builtin setopt equals nomatch", "echo ======");
     defer std.testing.allocator.free(zsh);
     try std.testing.expectEqualStrings(
-        "builtin setopt equals\n__fx_snapshot_restored=1\n" ++
-            "(( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals; \\builtin eval -- 'echo ======' </dev/null 2>&9 9>&-\n",
+        "builtin setopt equals nomatch\n__fx_snapshot_restored=1\n" ++
+            "(( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals nomatch; \\builtin eval -- 'echo ======' </dev/null 2>&9 9>&-\n",
         zsh,
     );
 
@@ -1089,7 +1090,7 @@ test "bootstrap quotes private paths and separates command completion" {
         std.mem.find(u8, command, "'command-started'") != null,
     );
     try std.testing.expect(
-        std.mem.find(u8, command, "|| exit 125; (( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals; builtin eval --") != null,
+        std.mem.find(u8, command, "|| exit 125; (( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals nomatch; builtin eval --") != null,
     );
     try std.testing.expect(
         std.mem.find(u8, command, "exit \"$fx_terminal_status\"") != null,

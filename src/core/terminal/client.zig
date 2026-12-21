@@ -2163,6 +2163,42 @@ test "zsh terminal commands keep words that start with = literal" {
     try std.testing.expect(std.mem.find(u8, output, "after") != null);
 }
 
+test "zsh terminal commands keep unmatched globs literal" {
+    std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/zsh", .{}) catch
+        return error.SkipZigTest;
+    var fixture: LiveTerminalFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const alloc = std.testing.allocator;
+
+    const session_id = try fixture.startInShell(
+        "/bin/zsh",
+        "echo before; echo *.nope https://example.com?a=1; echo after",
+    );
+    defer alloc.free(session_id);
+    try std.testing.expectEqual(
+        contracts.ReturnOutcome{ .exited = 0 },
+        try fixture.waitForExit(session_id),
+    );
+
+    var read = try fixture.run(.{ .read = .{
+        .session_id = session_id,
+        .cursor = .{ .segment = 1, .offset = 0 },
+        .authority = fixture.claim(),
+    } });
+    defer read.deinit(alloc);
+    const output = switch (read.view()) {
+        .success => |success| switch (success) {
+            .read => |value| value.output,
+            else => return error.TestUnexpectedResult,
+        },
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.find(u8, output, "*.nope") != null);
+    try std.testing.expect(std.mem.find(u8, output, "https://example.com?a=1") != null);
+    try std.testing.expect(std.mem.find(u8, output, "after") != null);
+}
+
 test "closing owned terminals for exit leaves no orphan and records them ended" {
     var fixture: LiveTerminalFixture = undefined;
     try fixture.init();
