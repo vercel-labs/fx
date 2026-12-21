@@ -263,7 +263,7 @@ pub fn writeImageNote(writer: *std.Io.Writer, id: usize, saved_path: ?[]const u8
 
 /// The most image notes the summary of earlier compactions keeps in view.
 /// Older ones stay word for word in their saved turns.
-pub const max_image_notes = 20;
+const max_image_notes = 20;
 
 /// Heads the image notes at the end of the summary of earlier compactions.
 const image_notes_heading = "Images in earlier turns:\n";

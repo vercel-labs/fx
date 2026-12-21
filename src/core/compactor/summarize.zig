@@ -3688,12 +3688,9 @@ fn testImageNote(arena: Allocator, n: usize) Allocator.Error![]const u8 {
     return arena.print("[There was an image here (Image #{d}), saved at \"/Users/example/.fx/sessions/v2/s/blobs/b{d}\"; read_file it to see it again.]", .{ n, n });
 }
 
-/// Fails, naming `needle`, unless `text` shows it exactly `times` times.
+/// Fails unless `text` shows `needle` exactly `times` times.
 fn expectShown(text: []const u8, needle: []const u8, times: usize) !void {
-    const found = std.mem.count(u8, text, needle);
-    if (found == times) return;
-    std.debug.print("shown {d} times, expected {d}: {s}\n", .{ found, times, needle });
-    return error.TestUnexpectedResult;
+    try std.testing.expectEqual(times, std.mem.count(u8, text, needle));
 }
 
 /// `count` turns numbered from `first`, each opened by a message that
