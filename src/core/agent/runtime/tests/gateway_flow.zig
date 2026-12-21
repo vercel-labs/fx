@@ -8295,9 +8295,10 @@ test "retained context automatic compaction archives oversized parallel results 
     const model = "provider/retained-context";
     const old_tokens = estimateTextTokens(old_text);
     const recent_tokens = estimateTextTokens(result_a) + estimateTextTokens(result_b);
-    // The input room the window leaves; with no output limit it keeps an
-    // eighth of the window for the reply.
-    const usable = (old_tokens + recent_tokens / 2) * 5 / 4;
+    // The input room the window leaves, with 100 more tokens for the notes
+    // request's own instructions, so one request notes both turns; with no
+    // output limit the window keeps an eighth of itself for the reply.
+    const usable = (old_tokens + recent_tokens / 2) * 5 / 4 + 100;
     const context_window = usable * 8 / 7;
     const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast(context_window) } }};
     hooks.available_capability_overrides = &capabilities;
@@ -8382,8 +8383,10 @@ test "a turn whose step a compaction summarized hands the session its whole turn
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         const model = "provider/retained-context";
-        // With no output limit, an eighth of the window stays for the reply.
-        const context_window = (estimateTextTokens(old_text) + (estimateTextTokens(result_a) + estimateTextTokens(result_b)) / 2) * 5 / 4 * 8 / 7;
+        // 100 more tokens for the notes request's own instructions, so one
+        // request notes both turns; with no output limit, an eighth of the
+        // window stays for the reply.
+        const context_window = ((estimateTextTokens(old_text) + (estimateTextTokens(result_a) + estimateTextTokens(result_b)) / 2) * 5 / 4 + 100) * 8 / 7;
         const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast(context_window) } }};
         hooks.available_capability_overrides = &capabilities;
         hooks.permission_decisions = &.{ .once, .once };
