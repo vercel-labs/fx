@@ -22,7 +22,7 @@ import {
 import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
-import { FX_BIN, fxChildEnv, runFx, runTeardownSync } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
   AMBIGUOUS_CAPABILITY_CLAUSES,
   AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
@@ -40,6 +40,7 @@ import { completion as configuredCompletion, createConfiguredProviderFixture } f
 import { completion as responsesCompletion, path as responsesPath } from "./fixtures/responses";
 import { completion as anthropicCompletion, path as anthropicPath } from "./fixtures/anthropic-messages";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { startPeerResetServer } from "./fixtures/peer-reset-server";
 import {
   anthropicCall,
   anthropicFinishToolCalls,
@@ -78,6 +79,8 @@ import {
   tmuxAvailable,
   turnSettled,
   shellQuote,
+  RUNNING_ROW,
+  toolRowLines,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { collectFiles, ipv6LoopbackAvailable, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
@@ -155,12 +158,12 @@ type FixtureRoot = {
 
 type GatewayFixture = ReturnType<typeof startDynamicFakeGateway>;
 
-function createFixtureRoot(label: string): FixtureRoot {
+function createFixtureRoot(_label: string, workspaceName = "workspace"): FixtureRoot {
   // Keep the root under /tmp with a short prefix so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", `fx-gw-${label}-`)));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   try {
     const home = join(root, "home");
-    const workspace = join(root, "workspace");
+    const workspace = join(root, workspaceName);
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace, { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), "{}");
@@ -1269,7 +1272,7 @@ async function waitForMcpServerReady(
 }
 
 describe("gateway stream lifecycle", () => {
-  test("FXC-2612: a skill resource that is a FIFO fails at once through the built binary", async () => {
+  test("a skill resource that is a FIFO fails at once through the built binary", async () => {
     const root = createFixtureRoot("skill-fifo-resource");
     const directory = join(root.workspace, ".agents", "skills", "fifo-workflow");
     mkdirSync(directory, { recursive: true });
@@ -1460,8 +1463,8 @@ describe("gateway stream lifecycle", () => {
       expect(mixed).not.toContain("tool call");
       await tui.sendKeys("C-o");
       await tui.waitForText("Could not load status-duplicate", 5_000);
-      const details = await tui.waitForText("duplicate-a", 5_000);
       // At 48 columns a long path wraps inside itself under the indent.
+      const details = await tui.waitForPane((pane) => pane.replace(/\n {4}/g, "").includes("duplicate-a"), 5_000);
       expect(details.replace(/\n {4}/g, "")).toContain("duplicate-b");
       await tui.sendKeys("C-o");
       await tui.waitForComposer(5_000);
@@ -3184,21 +3187,26 @@ describe("gateway stream lifecycle", () => {
         expect(gateway.requests).toHaveLength(2);
 
         await tui.sendKeys("C-o");
-        const full = await tui.waitForPane(
-          (text) =>
-            text.includes(" (too large); ") &&
-            text.includes(" (too many files apply); "),
+        const normalize = (text: string) => text.replace(/\s+/g, " ");
+        const full = normalize(await tui.waitForPane(
+          (text) => {
+            const flat = normalize(text);
+            return flat.includes(" (too large); ") &&
+              flat.includes(" (too many files apply); ");
+          },
           15_000,
-        );
+        ));
         expect(full.indexOf(" (too large); ")).toBeLessThan(
           full.indexOf(" (too many files apply); "),
         );
         await tui.sendKeys("C-o");
         await tui.waitForPane(
-          (text) =>
-            text.includes("PROJECT_OMISSION_TUI_COMPLETE") &&
-            !text.includes(" (too large); ") &&
-            !text.includes(" (too many files apply); "),
+          (text) => {
+            const flat = normalize(text);
+            return flat.includes("PROJECT_OMISSION_TUI_COMPLETE") &&
+              !flat.includes(" (too large); ") &&
+              !flat.includes(" (too many files apply); ");
+          },
           15_000,
         );
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -4063,10 +4071,15 @@ describe("gateway stream lifecycle", () => {
           await tui.sendText(attached
             ? `$${skillName} read its supporting resource.`
             : "Load streamed-workflow and read its supporting resource.");
-          // An unnamed call keeps the previous skill row in place. An
-          // attachment has no tool row, so its first call gets a placeholder.
+          // An unnamed call has no row and nothing counts it: the previous
+          // skill row stays as it was, and after an attachment, which has no
+          // tool row, only the attachment's own line shows.
           await tui.waitForPane(() => stream !== undefined, 15_000);
-          const pending = await tui.waitForText(attached ? "Preparing a tool call" : `● Read skill ${skillName}`, 10_000);
+          const pending = await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane) && (attached || pane.includes(`● Read skill ${skillName}`)),
+            10_000,
+          );
+          expect(toolRowLines(pending)).toEqual([attached ? `└ Loaded skill ${skillName}` : `● Read skill ${skillName}`]);
+          expect(pending).not.toContain("Preparing");
           expect(pending).not.toMatch(/● Using\b/);
           expect(gateway.requestCount()).toBe(heldRequestCount);
 
@@ -4143,6 +4156,7 @@ describe("gateway stream lifecycle", () => {
 
   test("dynamic model-context values stay data", async () => {
     const root = createFixtureRoot(
+      "dynamic-context",
       "dynamic-context<workspace>\ninjected_workspace",
     );
     const tracePath = join(root.root, "trace.log");
@@ -10681,7 +10695,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
                 { type: "reasoning-start", id: "retained_reasoning" },
                 { type: "reasoning-end", id: "retained_reasoning", providerMetadata: { openai: { reasoningEncryptedContent: replaySignature } } },
                 { type: "tool-call", toolCallId: "retrieval-follow-up", toolName: "read_file", input: { path: "small.txt" } },
-                { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 120000 }, outputTokens: { total: 10 } } } : {}) },
+                // Past the compaction point of the 128,000-token window, which
+                // keeps an eighth for the reply with no output limit, and with
+                // room after the conversation for the summary request.
+                { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 100000 }, outputTokens: { total: 10 } } } : {}) },
               ]);
             }
             case 3:
@@ -11047,7 +11064,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           const request = JSON.parse(body);
           if (request.tools.length === 0) {
             compactions++;
-            summarizedFollowUp = body.includes("FOLLOW_UP_FACT");
+            // The first summary request shows every turn. A follow-up shows
+            // whole only the turns the first reply left out: here the
+            // cancelled turn, since a reply without notes is taken as the
+            // notes of the turn in progress, which holds the read.
+            summarizedFollowUp ||= body.includes("FOLLOW_UP_FACT");
             // The cancelled wait reaches the summarizer as it happened and is saved as T2.
             expect(body).toContain("[Tool result T2: subagent]");
             expect(body).toContain("aborted by user");
@@ -11307,7 +11328,22 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(JSON.parse(gateway.requests[6]!.body).prompt).toEqual(JSON.parse(gateway.requests[5]!.body).prompt);
         expect(gateway.requests[5]!.headers.get("ai-language-model-id")).toBe(MODEL);
         expect(gateway.requests[6]!.headers.get("ai-language-model-id")).toBe("anthropic/claude-sonnet-5");
-        expect(readFileSync(eventsPath, "utf8")).toBe(beforeFailure);
+        // Both empty-summary replies completed on the gateway, so the session
+        // records their usage (and flushes any pending compaction records per
+        // D50) without writing a checkpoint or history item.
+        const afterFailureLog = readFileSync(eventsPath, "utf8");
+        expect(afterFailureLog.startsWith(beforeFailure)).toBe(true);
+        expect(compactionCount(afterFailureLog)).toBe(0);
+        const addedLines = afterFailureLog
+          .slice(beforeFailure.length)
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { kind: string; key?: string; value?: { input_tokens?: number; output_tokens?: number } });
+        expect(addedLines.every((line) => line.kind === "set" && (line.key === "usage" || line.key === "compaction_records"))).toBe(true);
+        const usageLines = addedLines.filter((line) => line.key === "usage");
+        expect(usageLines).toHaveLength(2);
+        expect(usageLines.at(-1)?.value).toMatchObject({ input_tokens: 15, output_tokens: 25 });
         const afterFailure = await runFx(["session", "--id", sessionId, "--json"], {
           cwd: root.workspace, env: { HOME: root.home },
         });
@@ -11521,71 +11557,167 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 30_000);
 
+  test("peer reset fixture sends a TCP RST instead of a clean FIN", async () => {
+    const server = await startPeerResetServer([{ kind: "reset" }]);
+    try {
+      const probe = execFileSync(
+        "python3",
+        [
+          "-c",
+          [
+            "import errno, socket, sys",
+            "c = socket.create_connection(('127.0.0.1', int(sys.argv[1])))",
+            "try:",
+            "    data = c.recv(1024)",
+            "    print(f'EOF:{len(data)}')",
+            "except OSError as err:",
+            "    print(f'ERR:{errno.errorcode.get(err.errno, err.errno)}')",
+            "finally:",
+            "    c.close()",
+          ].join("\n"),
+          String(server.port),
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      expect(probe).toBe("ERR:ECONNRESET");
+      await server.stop();
+      expect(server.connections()).toBe(1);
+      expect(server.failure()).toBeUndefined();
+    } finally {
+      await server.stop();
+    }
+  }, 15_000);
+
+  test("peer reset fixture rejects negative Content-Length without answering", async () => {
+    const server = await startPeerResetServer([
+      {
+        kind: "response",
+        raw: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+      },
+    ]);
+    try {
+      const received = execFileSync(
+        "python3",
+        [
+          "-c",
+          [
+            "import socket, sys",
+            "c = socket.create_connection(('127.0.0.1', int(sys.argv[1])))",
+            "try:",
+            "    c.sendall(b'POST / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: -5\\r\\n\\r\\n')",
+            "    chunks = []",
+            "    while True:",
+            "        data = c.recv(4096)",
+            "        if not data: break",
+            "        chunks.append(data)",
+            "    print(len(b''.join(chunks)))",
+            "finally:",
+            "    c.close()",
+          ].join("\n"),
+          String(server.port),
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      expect(received).toBe("0");
+      await server.stop();
+      expect(server.connections()).toBe(1);
+      expect(server.requests()).toBe(0);
+      expect(server.failure()?.message).toContain("negative content-length");
+    } finally {
+      await server.stop();
+    }
+  }, 15_000);
+
+  test("peer reset fixture rejects requests over 1 MiB without answering", async () => {
+    for (const kind of ["headers", "body"] as const) {
+      const server = await startPeerResetServer([
+        {
+          kind: "response",
+          raw: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        },
+      ]);
+      try {
+        const received = execFileSync(
+          "python3",
+          [
+            "-c",
+            [
+              "import socket, sys",
+              "port, kind = int(sys.argv[1]), sys.argv[2]",
+              "limit = 1024 * 1024",
+              "if kind == 'headers':",
+              "    prefix = b'POST / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nX-Pad: '",
+              "    suffix = b'\\r\\n\\r\\n'",
+              "    raw = prefix + (b'a' * (limit - len(prefix) - len(suffix) + 1)) + suffix",
+              "else:",
+              "    header_tpl = 'POST / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: {}\\r\\n\\r\\n'",
+              "    body_len = limit - len(header_tpl.format(limit)) + 1",
+              "    head = header_tpl.format(body_len).encode()",
+              "    while len(head) + body_len <= limit:",
+              "        body_len += 1",
+              "        head = header_tpl.format(body_len).encode()",
+              "    raw = head + (b'x' * body_len)",
+              "c = socket.create_connection(('127.0.0.1', port))",
+              "try:",
+              "    try:",
+              "        c.sendall(raw)",
+              "    except OSError:",
+              "        pass",
+              "    chunks = []",
+              "    while True:",
+              "        try:",
+              "            data = c.recv(4096)",
+              "        except OSError:",
+              "            break",
+              "        if not data: break",
+              "        chunks.append(data)",
+              "    print(len(b''.join(chunks)))",
+              "finally:",
+              "    c.close()",
+            ].join("\n"),
+            String(server.port),
+            kind,
+          ],
+          { encoding: "utf8" },
+        ).trim();
+        expect(received).toBe("0");
+        await server.stop();
+        expect(server.connections()).toBe(1);
+        expect(server.requests()).toBe(0);
+        expect(server.failure()?.message).toContain("exceeded 1 MiB");
+      } finally {
+        await server.stop();
+      }
+    }
+  }, 15_000);
+
   test("default fx ask recovers after an immediate peer reset", async () => {
     const expectedOutput = "Recovered after immediate peer reset.";
     const responseBody = await fakeGatewayFinalText(expectedOutput).text();
+    const okResponse =
+      "HTTP/1.1 200 OK\r\n" +
+      "Content-Type: text/event-stream\r\n" +
+      `Content-Length: ${Buffer.byteLength(responseBody)}\r\n` +
+      "Connection: close\r\n\r\n" +
+      responseBody;
 
     for (let iteration = 1; iteration <= 12; iteration += 1) {
       const root = createFixtureRoot(`immediate-peer-reset-${iteration}`);
       const tracePath = join(root.root, "trace.log");
-      const sockets = new Set<Socket>();
-      let connections = 0;
-      let requests = 0;
-      let socketFailure: Error | undefined;
-      const server = createServer((socket) => {
-        sockets.add(socket);
-        socket.on("close", () => sockets.delete(socket));
-        socket.on("error", (error) => {
-          socketFailure ??= error;
-        });
-        connections += 1;
-        // The first connection is usually the one fx warms at launch. A
-        // pooled connection reset before use is resent silently on a fresh
-        // connection, so the second reset is the one that lands on a fresh
-        // connection, which fx reports and the turn retries.
-        if (connections <= 2) {
-          socket.resetAndDestroy();
-          return;
-        }
-
-        let request = Buffer.alloc(0);
-        let requestHandled = false;
-        socket.on("data", (chunk) => {
-          if (requestHandled) return;
-          if (request.length + chunk.length > 1024 * 1024) {
-            socketFailure ??= new Error("reset fixture request exceeded 1 MiB");
-            socket.destroy();
-            return;
-          }
-          request = Buffer.concat([request, chunk]);
-          const headerEnd = request.indexOf("\r\n\r\n");
-          if (headerEnd < 0) return;
-          const headers = request.subarray(0, headerEnd).toString("utf8");
-          const lengthMatch = /\r\ncontent-length:\s*(\d+)/i.exec(`\r\n${headers}`);
-          const contentLength = lengthMatch ? Number.parseInt(lengthMatch[1]!, 10) : 0;
-          if (request.length < headerEnd + 4 + contentLength) return;
-
-          requestHandled = true;
-          requests += 1;
-          const response =
-            "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: text/event-stream\r\n" +
-            `Content-Length: ${Buffer.byteLength(responseBody)}\r\n` +
-            "Connection: close\r\n\r\n" +
-            responseBody;
-          socket.end(response);
-        });
-      });
+      // The first connection is the one fx warms at launch. A pooled connection
+      // reset before any response byte is resent silently on a fresh
+      // connection, so the second reset is the one that lands on a fresh
+      // connection, which fx reports and the turn retries. Use SO_LINGER(1, 0)
+      // on first request byte via startPeerResetServer rather than Bun's
+      // socket.resetAndDestroy(), which closes with a clean FIN when the
+      // receive buffer is empty.
+      const server = await startPeerResetServer([
+        { kind: "reset_on_data" },
+        { kind: "reset_on_data" },
+        { kind: "response", raw: okResponse },
+      ]);
 
       try {
-        await new Promise<void>((resolve, reject) => {
-          server.once("error", reject);
-          server.listen(0, "127.0.0.1", resolve);
-        });
-        const address = server.address();
-        if (address === null || typeof address === "string") {
-          throw new Error("missing reset fixture address");
-        }
         const result = await runFx(
           ["ask", "--json", "--auto", "--no-save", "Recover after the immediate reset."],
           {
@@ -11595,7 +11727,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               AI_GATEWAY_API_KEY: "fake-gateway-lifecycle-key",
               VERCEL_OIDC_TOKEN: undefined,
               FX_TEST_GATEWAY_CHAT_URL:
-                `http://127.0.0.1:${address.port}/v1/ai/chat/completions`,
+                `http://127.0.0.1:${server.port}/v1/ai/chat/completions`,
               FX_MODEL: MODEL,
               FX_TRACE_LOG: tracePath,
               FX_TRACE_SCOPES: "agent,core,gateway,stream",
@@ -11618,17 +11750,18 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(result.code).toBe(0);
         expect(result.signal).toBeNull();
         expect(result.stderr).toMatch(
-          /^\[notice\] Connection lost · retrying in 1s \(try 2\)$/m,
+          /^\[notice\] Connection reset · retrying in 1s \(try 2\)$/m,
         );
         expect(result.stderr).toMatch(
-          /^\[notice\] Connection lost · retrying \(try 2\)$/m,
+          /^\[notice\] Connection reset · retrying \(try 2\)$/m,
         );
         expect(json.exit_code).toBe(0);
         expect(json.output).toBe(expectedOutput);
         expect(json.recovery).toEqual({ state: "recovered", attempt: 2, cause: "dropped" });
-        expect(connections).toBe(3);
-        expect(requests).toBe(1);
-        expect(socketFailure).toBeUndefined();
+        await server.stop();
+        expect(server.connections()).toBe(3);
+        expect(server.requests()).toBe(1);
+        expect(server.failure()).toBeUndefined();
         expect(opens).toHaveLength(3);
         expect(occurrenceCount(trace, "event=stale_connection_retry")).toBe(1);
         // The silent resend is the gateway's second try within the first
@@ -11638,10 +11771,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(trace).toContain("recovery=retry_request");
         expect(trace).toContain("event=stream_complete");
       } finally {
-        for (const socket of sockets) socket.destroy();
-        if (server.listening) {
-          await new Promise<void>((resolve) => server.close(() => resolve()));
-        }
+        await server.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
     }
@@ -11948,75 +12078,33 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const tracePath = join(root.root, "trace.log");
     const expectedOutput = "Recovered after mixed provider and network failures.";
     const responseBody = await fakeGatewayFinalText(expectedOutput).text();
-    const sockets = new Set<Socket>();
-    let connections = 0;
-    let requests = 0;
-    let socketFailure: Error | undefined;
-    const server = createServer((socket) => {
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-      socket.on("error", (error) => {
-        socketFailure ??= error;
-      });
-      connections += 1;
-      if (connections === 6) {
-        socket.resetAndDestroy();
-        return;
-      }
-
-      let request = Buffer.alloc(0);
-      let requestHandled = false;
-      socket.on("data", (chunk) => {
-        if (requestHandled) return;
-        if (request.length + chunk.length > 1024 * 1024) {
-          socketFailure ??= new Error("mixed retry fixture request exceeded 1 MiB");
-          socket.destroy();
-          return;
-        }
-        request = Buffer.concat([request, chunk]);
-        const headerEnd = request.indexOf("\r\n\r\n");
-        if (headerEnd < 0) return;
-        const headers = request.subarray(0, headerEnd).toString("utf8");
-        const lengthMatch = /\r\ncontent-length:\s*(\d+)/i.exec(`\r\n${headers}`);
-        const contentLength = lengthMatch ? Number.parseInt(lengthMatch[1]!, 10) : 0;
-        if (request.length < headerEnd + 4 + contentLength) return;
-
-        requestHandled = true;
-        requests += 1;
-        if (connections < 6) {
-          const body = JSON.stringify({
-            error: { message: "provider temporarily unavailable" },
-          });
-          socket.end(
-            "HTTP/1.1 503 Service Unavailable\r\n" +
-              "Content-Type: application/json\r\n" +
-              "Retry-After: 1\r\n" +
-              `Content-Length: ${Buffer.byteLength(body)}\r\n` +
-              "Connection: close\r\n\r\n" +
-              body,
-          );
-          return;
-        }
-
-        socket.end(
-          "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: text/event-stream\r\n" +
-            `Content-Length: ${Buffer.byteLength(responseBody)}\r\n` +
-            "Connection: close\r\n\r\n" +
-            responseBody,
-        );
-      });
+    const retryBody = JSON.stringify({
+      error: { message: "provider temporarily unavailable" },
     });
+    const retryResponse =
+      "HTTP/1.1 503 Service Unavailable\r\n" +
+      "Content-Type: application/json\r\n" +
+      "Retry-After: 1\r\n" +
+      `Content-Length: ${Buffer.byteLength(retryBody)}\r\n` +
+      "Connection: close\r\n\r\n" +
+      retryBody;
+    const okResponse =
+      "HTTP/1.1 200 OK\r\n" +
+      "Content-Type: text/event-stream\r\n" +
+      `Content-Length: ${Buffer.byteLength(responseBody)}\r\n` +
+      "Connection: close\r\n\r\n" +
+      responseBody;
+    const server = await startPeerResetServer([
+      { kind: "response", raw: retryResponse },
+      { kind: "response", raw: retryResponse },
+      { kind: "response", raw: retryResponse },
+      { kind: "response", raw: retryResponse },
+      { kind: "response", raw: retryResponse },
+      { kind: "reset_on_data" },
+      { kind: "response", raw: okResponse },
+    ]);
 
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", resolve);
-      });
-      const address = server.address();
-      if (address === null || typeof address === "string") {
-        throw new Error("missing mixed retry fixture address");
-      }
       const result = await runFx(
         ["ask", "--auto", "--no-save", "Recover after mixed provider and network failures."],
         {
@@ -12026,7 +12114,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             AI_GATEWAY_API_KEY: "fake-gateway-lifecycle-key",
             VERCEL_OIDC_TOKEN: undefined,
             FX_TEST_GATEWAY_CHAT_URL:
-              `http://127.0.0.1:${address.port}/v1/ai/chat/completions`,
+              `http://127.0.0.1:${server.port}/v1/ai/chat/completions`,
             FX_MODEL: MODEL,
             FX_TRACE_LOG: tracePath,
             FX_TRACE_SCOPES: "agent,core,gateway,stream",
@@ -12043,20 +12131,18 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       // backoff, so the reset that follows starts again at one second.
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 6\)$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying in 1s \(try 7\)$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying \(try 7\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Connection reset · retrying in 1s \(try 7\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Connection reset · retrying \(try 7\)$/m);
       expect(result.stderr).not.toMatch(/retrying in (?:[2-9]|\d\d)s/);
-      expect(connections).toBe(7);
-      expect(requests).toBe(6);
-      expect(socketFailure).toBeUndefined();
-      expect(trace).toContain("event=receive_head_error");
+      await server.stop();
+      expect(server.connections()).toBe(7);
+      expect(server.requests()).toBe(6);
+      expect(server.failure()).toBeUndefined();
+      expect(trace).toMatch(/event=(?:request_send_error|receive_head_error)[^\n]*socket_err=ConnectionResetByPeer/);
       expect(trace).toContain(" attempt=6 saw_content=");
       expect(trace).toContain("recovery=retry_request");
     } finally {
-      for (const socket of sockets) socket.destroy();
-      if (server.listening) {
-        await new Promise<void>((resolve) => server.close(() => resolve()));
-      }
+      await server.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 20_000);
@@ -12132,22 +12218,24 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.code).toBe(1);
       expect(output.exit_code).toBe(1);
       // A 413 refuses the request as too large, so the summary is asked for
-      // again smaller three times, each time from the conversation's model
-      // and then the fallback. Every one is rejected, so the turn fails
-      // without running the completed tool again.
+      // again smaller three times from the conversation's model; only the
+      // last, smallest request also goes to the fallback model. Every one is
+      // rejected, so the turn fails without running the completed tool again.
       expect(serializedError).toContain("ModelFailed");
       expect(output.tool_calls).toHaveLength(1);
       expect(output.tool_calls[0]?.name).toBe("shell");
       expect(output.tool_calls[0]?.status).toBe("success");
       expect(readFileSync(sideEffectPath, "utf8")).toBe("once\n");
-      expect(gateway.requestCount()).toBe(10);
-      for (let index = 2; index < 10; index += 1) {
+      expect(gateway.requestCount()).toBe(7);
+      for (let index = 2; index < 7; index += 1) {
         const summaryRequest = JSON.parse(gateway.requests[index]!.body);
         expect(summaryRequest.tools).toEqual([]);
         expect(summaryRequest.toolChoice).toEqual({ type: "none" });
         const fallback = gateway.requests[index]!.headers.get("ai-language-model-id") === "anthropic/claude-sonnet-5";
-        expect(fallback).toBe(index % 2 === 1);
+        expect(fallback).toBe(index === 6);
       }
+      // The fallback model gets the same smallest request.
+      expect(JSON.parse(gateway.requests[6]!.body).prompt).toEqual(JSON.parse(gateway.requests[5]!.body).prompt);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -13255,6 +13343,68 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(withoutCallDetails(json.tool_calls)).toEqual(withEffect
         ? [{ name: "subagent", status: "success" }, { name: "subagent", status: "success" }]
         : [{ name: "subagent", status: "success" }]);
+      expect(run.stderr).not.toMatch(/panic:|error:|unreachable/);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("a subagent the provider refuses reports the provider's words to its parent", async () => {
+    const root = createFixtureRoot("subagent-refusal");
+    const task = "SUBAGENT_REFUSAL: review the prepared code once.";
+    let failed: string | undefined;
+    let failedCause = "";
+    let childRequests = 0;
+    // The child answers only once the parent has saved the turn that sent its
+    // message, so its report starts the next turn instead of joining that one.
+    const hold = holdChildAnswerInOrder(root.home);
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (hasCurrentToolResult(body, "refusal_delegate")) {
+        await hold.childAsked();
+        return fakeGatewayFinalText("SUBAGENT_REFUSAL_SENT");
+      }
+      if (latestUserIsReport(body)) {
+        failed = latestUserText(body);
+        failedCause = JSON.stringify(childLines(root.home, rootSessionIds(root.home)[0]!).at(-1).data);
+        return fakeGatewayFinalText("SUBAGENT_REFUSAL_OBSERVED");
+      }
+      if (body.includes('"name":"subagent"')) {
+        hold.message();
+        return fakeGatewayToolCall("refusal_delegate", "subagent", {
+          request: { action: "message", agent: "reviewer", message: task },
+        });
+      }
+      if (body.includes(task)) {
+        childRequests++;
+        const refused = await hold.answer();
+        if (refused) return refused;
+        // The provider refuses inside a stream that started with status 200.
+        return sse(
+          `data: ${JSON.stringify({ type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } })}\n\n` +
+            'data: {"type":"finish","finishReason":{"unified":"error"}}\n\n' +
+            "data: [DONE]\n\n",
+        );
+      }
+      return fakeGatewayFinalText("UNEXPECTED_CHILD_REQUEST");
+    }, { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const run = await runFx(["ask", "--json", "--auto", "Observe the delegated review's outcome."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, ""), FX_TRACE_LOG: undefined, FX_TRACE: undefined, FX_TRACE_SCOPES: undefined },
+        timeoutMs: 15_000,
+      });
+      hold.check(1);
+      expect(run.code).toBe(0);
+      expect(run.timedOut).toBe(false);
+      // The refused child sends one request, and its report names the refusal.
+      expect(childRequests).toBe(1);
+      expect(failed).toContain("failed");
+      expect(failed).toContain("cyber_policy: This content was flagged for possible cybersecurity risk.");
+      expect(failed).not.toContain("agent_turn_failed");
+      expect(failed).toContain("Earlier tool calls may have completed");
+      expect(failedCause).toContain("cyber_policy");
+      expect(parseAskJson(run.stdout).output).toContain("SUBAGENT_REFUSAL_OBSERVED");
       expect(run.stderr).not.toMatch(/panic:|error:|unreachable/);
     } finally {
       gateway.stop();
@@ -16046,8 +16196,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(gateway.requestCount()).toBe(3);
       // Each timeout is one counted send; nothing probes the connection.
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "dropped" });
-      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying in 1s \(try 2\)$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying in 2s \(try 3\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway stream timed out · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway stream timed out · retrying in 2s \(try 3\)$/m);
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("retry=true");
       expect(trace).toContain("detail=gateway_stream_timeout: stream exceeded maximum duration");
@@ -16083,7 +16233,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.output).toBe("Recovered after the finish-only timeout.");
       expect(gateway.requestCount()).toBe(3);
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "dropped" });
-      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway stream timed out · retrying in 1s \(try 2\)$/m);
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("http_status=200");
       expect(trace).toContain("retry=true");
@@ -16092,7 +16242,6 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 20_000);
-
 
   test("fx ask --json hints the shell tool when a model calls bash", async () => {
     const root = createFixtureRoot("bash-tool-hint");
@@ -17763,9 +17912,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(retryBody).not.toContain("previous response was interrupted");
         expect(trace).toContain("event=prompt_finish");
         expect(trace).toContain("outcome_kind=assistant");
-        // A stream that ends without its finish is a dropped connection.
-        expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying in 1s \(try 2\)$/m);
-        expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying \(try 2\)$/m);
+        // A stream that ends without its finish shares dropped recovery and says it ended early.
+        expect(result.stderr).toMatch(/^\[notice\] Response ended early · retrying in 1s \(try 2\)$/m);
+        expect(result.stderr).toMatch(/^\[notice\] Response ended early · retrying \(try 2\)$/m);
         expect(result.stderr).not.toContain("/10");
 
         const json = parseAskJson(result.stdout);
@@ -20420,6 +20569,120 @@ describe("confirmed Gateway charges", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 40_000);
+
+  async function runCompactionLateStop(label: string, experiment: boolean) {
+    const root = createFixtureRoot(label);
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify(experiment ? { experimental: { provider_usage: true } } : {}));
+    const tracePath = join(root.root, "trace.log");
+    const stopTracePath = join(root.root, "stop-trace.log");
+    let closeBody = () => {};
+    let compactionStarted = false;
+    const compactModel = "fixture/compaction";
+    const turn1Reply = Array.from({ length: 400 }, (_, n) => `Turn 1 reference line ${n}: older work kept only by the compaction summary.\n`).join("");
+    const turn2Reply = Array.from({ length: 1_000 }, (_, n) => `Turn 2 reference line ${n}: newer work pushing the next turn past the window.\n`).join("");
+    let phase: "seed1_tool" | "seed1_text" | "seed2_tool" | "seed2_text" | "compact" = "seed1_tool";
+    const gateway = startDynamicFakeGateway((body: string) => {
+      const request = JSON.parse(body);
+      const isCompaction = request.tools?.length === 0 && request.toolChoice?.type === "none";
+      if (isCompaction) {
+        compactionStarted = true;
+        const frames = [
+          { type: "text-delta", id: "c", delta: "Turn 1\nIn between: ran check." },
+          finish("stop", generation(31), receipt),
+        ];
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("")));
+            closeBody = () => { try { controller.close(); } catch { /* already closed */ } };
+          },
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (phase === "seed1_tool") {
+        phase = "seed1_text";
+        return fakeGatewaySse([
+          shellCall("compact_seed_1"),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      if (phase === "seed1_text") {
+        phase = "seed2_tool";
+        return fakeGatewaySse([
+          { type: "text-delta", id: "s1", delta: turn1Reply },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      }
+      if (phase === "seed2_tool") {
+        phase = "seed2_text";
+        return fakeGatewaySse([
+          shellCall("compact_seed_2"),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      phase = "compact";
+      return fakeGatewaySse([
+        { type: "text-delta", id: "s2", delta: turn2Reply },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: { inputTokens: { total: 29_000 }, outputTokens: { total: 7 } },
+          providerMetadata: { gateway: { generationId: generation(30), cost: "0.004", gatewayCost: "0.004" } },
+        },
+      ]);
+    }, { models: [{ id: compactModel, type: "language", tags: ["tool-use"], context_window: 32_000, max_tokens: 4_096 }] });
+    const baseEnv = {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_MODEL: compactModel,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    const stopEnv = {
+      ...fixtureEnv(root, gateway, stopTracePath),
+      FX_MODEL: compactModel,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    let stopped: ReturnType<typeof bunSpawnFx> | null = null;
+    try {
+      const seed1 = await runFx(["ask", "--yolo", "--json", "--", "Acknowledge."], { cwd: root.workspace, env: baseEnv, timeoutMs: 30_000 });
+      expect(seed1.code).toBe(0);
+      const id = parseAskJson(seed1.stdout).session_id;
+      const seed2 = await runFx(["ask", "--yolo", "--json", "--resume", id, "--", "Run the seed check."], { cwd: root.workspace, env: baseEnv, timeoutMs: 30_000 });
+      expect(seed2.code).toBe(0);
+      expect(compactionStarted).toBe(false);
+      stopped = bunSpawnFx(["ask", "--yolo", "--json", "--resume", id, "--", "Continue with the task."], {
+        cwd: root.workspace,
+        env: stopEnv,
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      await waitForFileState(stopTracePath, (trace) => {
+        if (!compactionStarted || !trace) return false;
+        return trace.indexOf("termination cause=valid_finish") >= 0;
+      }, { timeoutMs: 15_000, describe: "the compaction request's finish" });
+      stopped.kill("SIGINT");
+      await stopped.exited;
+      return savedRecord(root.home, id);
+    } finally {
+      if (stopped && stopped.exitCode === null) stopped.kill("SIGKILL");
+      if (stopped) await stopped.exited;
+      closeBody();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test("[dev-experiment:provider_usage] a stop while fx drains a finished compaction reply's open body keeps the confirmed price", async () => {
+    const saved = await runCompactionLateStop("charges-compact-late-stop", true);
+    expect(prices(saved)).toEqual({
+      [generation(30)]: "reported 0.004",
+      [generation(31)]: "reported 0.012",
+    });
+  }, 60_000);
+
+  test("a stop while fx drains a finished compaction reply's open body leaves session totals unchanged when provider_usage is off", async () => {
+    const saved = await runCompactionLateStop("charges-compact-late-stop-off", false);
+    expect(saved?.providers).toBeUndefined();
+    expect(saved?.input_tokens).toBe(29_000);
+  }, 60_000);
 });
 
 async function runHeldThreeToolParity(options: {

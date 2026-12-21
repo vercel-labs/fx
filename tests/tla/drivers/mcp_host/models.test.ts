@@ -60,7 +60,9 @@ test("TLC: every model's smoke and stress pass, every planted bug is caught, sta
   expect(count("finding", "FINDING")).toBe(expected(20, SIGNIN.findings));
   // ConfigEdit's is the running terminal app's reload of a changed config (ConfigEdit.reload.cfg).
   expect(count("repair", "PASS")).toBe(expected(4, SIGNIN.repairs));
-}, 1_800_000);
+  // Above one stress config's 30 minute limit in model.ts, and below the
+  // 40 minute limit of its CI job, so a slow run fails here with a message.
+}, 39 * 60_000);
 
 const controls: { name: string; module: string; constants: Record<string, never> | Record<string, unknown>; good: TraceRecord[]; bad: TraceRecord[]; badAt: number }[] = [
   {

@@ -14,7 +14,7 @@ const token_pass_team = @import("token_pass_team.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const ResolveChatUrlFn = *const fn (?*anyopaque, []const u8) []const u8;
+const ResolveChatUrlFn = *const fn (?*anyopaque, []const u8) []const u8;
 
 pub const ChatUrlProvider = struct {
     /// When set, context must remain valid until every in-flight `resolve` returns.
@@ -49,7 +49,7 @@ pub const CliModelCatalogResult = union(enum) {
     failure: model_catalog.FailedOutcome,
 };
 
-pub const FetchCliModelCatalogFn = *const fn (
+const FetchCliModelCatalogFn = *const fn (
     ?*anyopaque,
     Allocator,
     CliModelCatalogInput,
@@ -77,7 +77,7 @@ pub const CreditsLookupInput = struct {
     cancel_flag: ?*std.atomic.Value(bool) = null,
 };
 
-pub const FetchCreditsFn = *const fn (
+const FetchCreditsFn = *const fn (
     ?*anyopaque,
     Allocator,
     CreditsLookupInput,

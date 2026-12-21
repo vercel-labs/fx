@@ -1,5 +1,5 @@
 // Walks the built fx along tests/tla/intercom/IntercomSwitch.tla, the
-// experimental.intercom switch (FXC-4543), spec to code: TLC dumps the state
+// experimental.intercom switch, spec to code: TLC dumps the state
 // graph of a walk-*.cfg, and each step the model allows is done on the real
 // fx, in a profile and workspace of its own:
 //

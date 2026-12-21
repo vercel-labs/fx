@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway, startFakeGateway } from "./tmux-helpers";
 import { manyMcpServerName, startManyMcpHttpServers } from "./fixtures/mcp-many";
@@ -53,7 +53,7 @@ afterEach(() => {
 
 function createRoot(): Root {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", "fx-toolbox-")));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -1986,7 +1986,7 @@ describe("MCP tool names", () => {
   // An older fx cut a long name at 64 bytes and gave a clashing one `_2`. A deny or
   // ask written with such a name must still stop its tool after the hashed names came,
   // so an upgrade never makes a policy more permissive; such a name never allows.
-  test("a deny or ask written with an older fx's cut or numbered name still stops the tool beside mcp_*: allow, and never allows it (#106)", async () => {
+  test("a deny or ask written with an older fx's cut or numbered name still stops the tool beside mcp_*: allow, and never allows it", async () => {
     const long = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
     const cut = `mcp_${long}_send_message`.slice(0, 64);
     const cases = [
@@ -2010,7 +2010,7 @@ describe("MCP tool names", () => {
   // A hashed alias whose hex has no letter ends like `_` and a number, the
   // ending an older fx gave a tool whose name another tool had. It is still
   // fx's own name for one tool, so a deny of it must not stop a sibling.
-  test("a deny of a hashed alias whose hex is all digits stops only its tool, and a deny of mcp_ and digits stops none (#106)", async () => {
+  test("a deny of a hashed alias whose hex is all digits stops only its tool, and a deny of mcp_ and digits stops none", async () => {
     const long = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
     // Found by a search: the hex of tool_1054 on this server is all digits and starts with 1 to 9.
     const decimal = hashedAlias(long, "tool_1054");
@@ -2038,7 +2038,7 @@ describe("MCP tool names", () => {
   // alone; a 64-byte one could be any tool whose name starts with what it
   // kept. fx permissions says "each tool an older fx could have given that
   // name", true in both cases.
-  test("a deny of an older fx's _2 name holds only the tools an older fx could have given it, and fx permissions claims no more (#106)", async () => {
+  test("a deny of an older fx's _2 name holds only the tools an older fx could have given it, and fx permissions claims no more", async () => {
     const long = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
     const numbered64 = `${`mcp_${long}_send_message`.slice(0, 62)}_2`;
     const cases = [

@@ -36,13 +36,13 @@ const PolicyEvaluatedFileTargets = file_mutation_contract.PolicyEvaluatedFileTar
 const max_content_bytes: usize = 16 * 1024 * 1024;
 const max_total_content_bytes: usize = 32 * 1024 * 1024;
 
-pub const ParentCleanupResidueReason = enum {
+const ParentCleanupResidueReason = enum {
     not_empty,
     identity_changed,
     remove_failed,
 };
 
-pub const CreatedParentResidue = struct {
+const CreatedParentResidue = struct {
     component_index: usize,
     path_end: usize,
     permission_target_index: usize,
@@ -50,7 +50,7 @@ pub const CreatedParentResidue = struct {
     reason: ParentCleanupResidueReason,
 };
 
-pub const ApplyRejectionReason = enum {
+const ApplyRejectionReason = enum {
     binding_mismatch,
     stale_preimage,
     cancelled,
@@ -64,14 +64,14 @@ pub const ApplyRejection = struct {
     created_parent_residue: []const CreatedParentResidue,
 };
 
-pub const ChangeTrackerHandoff = struct {
+const ChangeTrackerHandoff = struct {
     kind: file_mutation_contract.Kind,
     raw_path: []const u8,
     previous_content: ?[]const u8,
     committed_at_ms: i64,
 };
 
-pub const FullViewSnapshot = struct {
+const FullViewSnapshot = struct {
     after_content: []const u8,
     lifecycle_id: types.ToolLifecycleId,
 };
@@ -2442,7 +2442,7 @@ test "prepare retains full review separately from the bounded approval preview" 
     try std.testing.expectEqualStrings("line 30", viewport.lines[5].text);
 }
 
-test "FXC-2444: prepare reads a preimage that grows during the read without panicking" {
+test "prepare reads a preimage that grows during the read without panicking" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const initial: [100]u8 = @splat('a');
@@ -2484,7 +2484,7 @@ test "FXC-2444: prepare reads a preimage that grows during the read without pani
     try std.testing.expectEqualSlices(u8, &initial, present.content[0..initial.len]);
 }
 
-test "FXC-2597: apply hashes the preimage and the staged source at each chunk edge" {
+test "apply hashes the preimage and the staged source at each chunk edge" {
     const sizes = [_]usize{ 0, 8191, 8192, 8193 };
     for (sizes) |size| {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -3099,19 +3099,19 @@ test "prepare rejects an intermediate-directory retarget" {
     );
 }
 
-test "FXC-2288_U1: preimage read of a target swapped for a FIFO after the stat fails as changed without hanging" {
+test "preimage read of a target swapped for a FIFO after the stat fails as changed without hanging" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const fifo_c = struct {
         extern "c" fn mkfifoat(dirfd: c_int, path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
     const SwapForFifo = struct {
         fn run(dir: std.Io.Dir, name: []const u8) void {
-            dir.deleteFile(std.testing.io, name) catch @panic("FXC-2288_U1: deleting the target failed");
+            dir.deleteFile(std.testing.io, name) catch @panic("deleting the target failed");
             var name_z: [256:0]u8 = undefined;
             @memcpy(name_z[0..name.len], name);
             name_z[name.len] = 0;
             if (fifo_c.mkfifoat(dir.handle, &name_z, 0o600) != 0) {
-                @panic("FXC-2288_U1: creating the FIFO failed");
+                @panic("creating the FIFO failed");
             }
         }
     };
@@ -3135,7 +3135,7 @@ test "FXC-2288_U1: preimage read of a target swapped for a FIFO after the stat f
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const call: types.ToolCall = .{
-        .id = "fxc2288-u1",
+        .id = "tst2288-u1",
         .name = "write_file",
         .arguments_json = try writeArgumentsJson(arena, "target.txt", "same\n"),
     };
@@ -3198,7 +3198,7 @@ fn replaceWithFifo(alloc: Allocator, tmp: *std.testing.TmpDir, name: []const u8)
     return path_z;
 }
 
-test "FXC-2428: validateTargetEntry refuses a target swapped for a FIFO without hanging" {
+test "validateTargetEntry refuses a target swapped for a FIFO without hanging" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3219,7 +3219,7 @@ test "FXC-2428: validateTargetEntry refuses a target swapped for a FIFO without 
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
 }
 
-test "FXC-2428: observedFileIdentity reads a target swapped for a FIFO as absent without hanging" {
+test "observedFileIdentity reads a target swapped for a FIFO as absent without hanging" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

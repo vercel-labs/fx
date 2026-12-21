@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, plainEnv, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   type FakeGatewayOptions,
@@ -65,8 +65,8 @@ const fileModesIgnored = ignoresFileModes();
 
 type Fixture = { root: string; home: string; workspace: string };
 
-function createFixture(prefix: string): Fixture {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function createFixture(_prefix: string): Fixture {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
@@ -4372,7 +4372,7 @@ for (const [label, key] of [["n", "n"], ["Esc", "Escape"]] as const) {
 
 // `/fork`'s question is a decision. A paste that starts over it and stalls
 // stays open until its end marker, and an Esc byte it sends may be its own, so
-// that Esc only closes the question and never forks (vercel-labs/fx/181).
+// that Esc only closes the question and never forks.
 test.skipIf(!tmuxAvailable())("an Esc while a paste over /fork's question is open closes the question and makes no fork", async () => {
   const { fixture, gateway, app, source } = await startChatWithSubagents("fx-v2-app-fork-paste-esc-");
   let open: { session: TmuxSession; stderrPath: string } | undefined = app;
@@ -5692,8 +5692,8 @@ test("holdChildAnswerInOrder holds each answer for main's save, and names a miss
   }
 });
 
-// FXC-4299: a failed wait answered 500, which fx sends again, so a run whose
-// hold failed waited out runFx's whole bound before the test could name the
+// A failed wait answers 500, which fx sends again, so a run whose hold
+// failed would wait out runFx's whole bound before the test could name the
 // failed wait.
 test("a failed holdChildAnswerInOrder wait ends the fx ask run at once, with one request of the child's", async () => {
   const fixture = createFixture("fx-v2-hold-failed-");
@@ -5848,13 +5848,17 @@ test("fx ask: main's deny refuses a subagent's approval request with its reason"
   // The child's first step waits until main has saved the turn that sent
   // its message, so its approval request starts main's next turn.
   const hold = holdChildAnswerInOrder(fixture.home);
+  let childAfter: string | null = null;
   const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body) && !body.includes("call_child_shell")) {
       const refused = await hold.answer();
       if (refused) return refused;
       return fakeGatewayToolCall("call_child_shell", "shell", { request: { action: "run", command: "touch approved.txt" } });
     }
-    if (isChildRequest(body)) return fakeGatewayFinalText(body.includes("not in this workspace") ? "CHILD_SAW_DENY" : "CHILD_NO_REASON");
+    if (isChildRequest(body)) {
+      childAfter = body;
+      return fakeGatewayFinalText(body.includes("not in this workspace") ? "CHILD_SAW_DENY" : "CHILD_NO_REASON");
+    }
     if (body.includes("I wait for your approval to run") && !body.includes("call_main_deny")) {
       return fakeGatewayToolCall("call_main_deny", "subagent", { action: "deny", agent: "asker", message: "not in this workspace" });
     }
@@ -5879,6 +5883,57 @@ test("fx ask: main's deny refuses a subagent's approval request with its reason"
     const lines = childLines(fixture.home, output.session_id);
     const childLog = logLines(fixture.home, lines[0].child) as any[];
     expect(JSON.stringify(childLog)).toContain("CHILD_SAW_DENY");
+    expect(childAfter).not.toBeNull();
+    expect(childAfter!).toContain("Permission denied by parent agent");
+    expect(childAfter!).toContain("parent_denied");
+    expect(childAfter!).not.toContain("Permission denied by user");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("fx ask: subagent wait returns right away when the only working child waits on main's approval", async () => {
+  const fixture = createFixture("fx-v2-subagent-approval-wait-");
+  const profileDir = join(fixture.home, ".fx", "agents", "asker");
+  mkdirSync(profileDir, { recursive: true });
+  writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"], permission_mode: "ask" }));
+  const hold = holdChildAnswerInOrder(fixture.home);
+  let waitResult = "";
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isChildRequest(body) && !body.includes("call_child_shell")) {
+      const refused = await hold.answer();
+      if (refused) return refused;
+      return fakeGatewayToolCall("call_child_shell", "shell", { request: { action: "run", command: "touch waited.txt" } });
+    }
+    if (isChildRequest(body)) return fakeGatewayFinalText("CHILD_RAN");
+    if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE");
+    if (body.includes("I wait for your approval to run")) {
+      if (!body.includes("call_main_wait")) {
+        return fakeGatewayToolCall("call_main_wait", "subagent", { request: { action: "wait" } });
+      }
+      if (!body.includes("call_main_approve")) {
+        waitResult = body.slice(body.lastIndexOf("call_main_wait"));
+        return fakeGatewayToolCall("call_main_approve", "subagent", { action: "approve", agent: "asker" });
+      }
+      return fakeGatewayFinalText("MAIN_APPROVED");
+    }
+    if (body.includes("delegate-asker")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
+    return fakeGatewayToolCall("delegate-asker", "subagent", { request: { action: "message", agent: "asker", profile: "asker", message: "Touch waited.txt." } });
+  }, { classifierDecision: "clear" });
+  try {
+    const result = await ask(fixture, gateway, ["Delegate the command."]);
+    hold.check(1);
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("panic");
+    expect(waitResult).toContain("Every working subagent is waiting for your approval");
+    expect(existsSync(join(fixture.workspace, "waited.txt"))).toBe(true);
+    const output = JSON.parse(result.stdout);
+    expect(output.output).toContain("PARENT_DONE");
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
@@ -6037,6 +6092,9 @@ test("fx ask: a subagent's approval request that main leaves unanswered is refus
     expect(existsSync(join(fixture.workspace, "approved.txt"))).toBe(false);
     expect(childAfter).not.toBeNull();
     expect(childAfter!).toContain("ended its turn without answering");
+    expect(childAfter!).toContain("Permission denied because the parent agent did not answer");
+    expect(childAfter!).toContain("parent_unanswered");
+    expect(childAfter!).not.toContain("Permission denied by user");
     const lines = childLines(fixture.home, output.session_id);
     const childLog = logLines(fixture.home, lines[0].child) as any[];
     expect(JSON.stringify(childLog)).toContain("CHILD_SAW_FALLBACK");

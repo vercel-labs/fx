@@ -416,7 +416,7 @@ fn setChildDefaults(io: std.Io) void {
 }
 
 /// Why a child that `spawnOutliving` starts must outlive fx.
-pub const Outlives = enum {
+const Outlives = enum {
     /// The shared MCP owner serves every fx on the profile; it stops the
     /// servers only a session held when that session's connection ends.
     mcp_owner,

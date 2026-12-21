@@ -26,7 +26,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { FX_BIN, fxChildEnv, HAS_API_KEY, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, HAS_API_KEY, makeSkillFixtureRoot, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
 import { waitForPath } from "./fixtures/shared-helpers";
 import {
   AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
@@ -51,6 +51,7 @@ import {
   canonicalSubagentIdForStore,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText as finalText,
+  fakeGatewayRoutedFinalText,
   heldFakeGatewayFinalText,
   hasEmptyComposer,
   fakeGatewayPermissionDecision,
@@ -67,6 +68,8 @@ import {
   tmuxAvailable,
   localCreditsEnv,
   tokenPassCatalog,
+  tokenPassServedRouting,
+  tokenPassUsedUpRouting,
   turnSettled,
 } from "./tmux-helpers";
 import {
@@ -2083,7 +2086,7 @@ describe("ACP session pair rule, row by row against fx ask", () => {
   // `fx ask` refuses `--ultrafast` for any other, and `fx acp` refuses it at
   // initialize for the launch workspace's model, as it refuses `--fast`. A
   // new session in another workspace is not checked again, so there a model
-  // without the tier fails at its first prompt (U, as before #5445).
+  // without the tier fails at its first prompt.
   // FX_ULTRAFAST counts as a setting, not a flag: a Token Pass start model
   // turns it off.
   test("a speed flag sets a new session's speed as it does for fx ask, with or without Token Pass, on a start model or a chosen one", async () => {
@@ -2506,8 +2509,8 @@ test("ACP shell completed and replayed updates show the command output", async (
 }, 45000);
 
 test("ACP replays an agent message and a failed command's update without the escapes they held, as they streamed live", async () => {
-  // FXC-4417: the live agent_message_chunk lost its escapes, but session/load
-  // replayed them; a failed command's update had no live test.
+  // The live agent_message_chunk and session/load's replay both lose their
+  // escapes, and so does a failed command's update.
   const command = "printf '\\033[31mfailed\\033[0m \\033]8;;https://a.example\\033\\\\docs\\033]8;;\\033\\\\\\n'; exit 1";
   const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
     ? configuredCompletion(body.model, "\u001b[31mred\u001b[0m reply \u001b]8;;https://b.example\u001b\\link\u001b]8;;\u001b\\")
@@ -2556,7 +2559,7 @@ test("ACP replays an agent message and a failed command's update without the esc
 }, 45000);
 
 test("ACP shell's completed and replayed updates hold no escape byte and no link whose address could hide part of it", async () => {
-  // FXC-4351: the completed update carries the command's whole output, and a
+  // The completed update carries the command's whole output, and a
   // client often shows it in place of what streamed. The command prints a
   // color, a link whose address holds a control byte, and one whose address
   // turns text around; each keeps only its text.
@@ -2610,12 +2613,11 @@ test("ACP shell's completed and replayed updates hold no escape byte and no link
 }, 45000);
 
 test("ACP shell previews cut at an escape or a link keep the cut marker whole and outside any link, and stay within 200 bytes with no empty link, live and after session/load", async () => {
-  // FXC-4416: the 200-byte preview was cut on the raw output and lost its
-  // escapes only after the cut marker followed it, so an escape or a link at
-  // the cut read the marker as part of itself. FXC-4474: a link that opened
-  // at the cut showed as an empty `[](address)`, and a link's address made
-  // the preview longer than 200 bytes; a link whose Markdown does not fit now
-  // shows its text.
+  // The 200-byte preview loses its escapes before the cut marker follows it,
+  // so an escape or a link at the cut never reads the marker as part of
+  // itself. A link that opens at the cut never shows as an empty
+  // `[](address)`, and a link's address never makes the preview longer than
+  // 200 bytes; a link whose Markdown does not fit shows its text.
   const zeros = (count: number) => `head -c ${count} /dev/zero | tr '\\0' 0`;
   const link = (text: string, address = "https://example.com") => `printf '\\033]8;;${address}\\033\\\\${text}\\033]8;;\\033\\\\'`;
   const marker = "\n... output truncated ...";
@@ -2679,9 +2681,9 @@ test("ACP shell previews cut at an escape or a link keep the cut marker whole an
 }, 60000);
 
 test("ACP previews of other tools lose their escapes before the 200-byte cut, so a link that opens at the cut is never empty, live and after session/load", async () => {
-  // FXC-4619: a read_file preview was cut on the raw output before its escapes
-  // came out, so a link opener that ended at byte 200 showed as an empty
-  // `[](address)` and passed the 200 bytes. The file's text starts at byte 35
+  // A read_file preview loses its escapes before the cut, so a link opener
+  // that ends at byte 200 never shows as an empty `[](address)` or passes the
+  // 200 bytes. The file's text starts at byte 35
   // of the result, so its link opener ends at byte 200.
   const header = "<path>notes.txt</path>\n<content>\n1\t";
   const zeros = "0".repeat(140);
@@ -2730,10 +2732,10 @@ test("ACP previews of other tools lose their escapes before the 200-byte cut, so
 }, 45000);
 
 test("ACP reply chunks keep only the text of a link whose address could hide part of it, and keep a valid link, live and after session/load", async () => {
-  // FXC-4387: a model reply's links reach the client as Markdown. An address
+  // A model reply's links reach the client as Markdown. An address
   // with an escape byte, a control byte, or a character that turns text
-  // around keeps only its text (#6131); a valid one stays a link. A reloaded
-  // chat replays the reply the same way (#6218).
+  // around keeps only its text; a valid one stays a link. A reloaded
+  // chat replays the reply the same way.
   const reply = [
     "A \x1b]8;;a\x1bb\x07ESC_TEXT\x1b]8;;\x07",
     " B \x1b]8;;https://a.example/\x01x\x1b\\CTRL_TEXT\x1b]8;;\x1b\\",
@@ -3057,8 +3059,7 @@ test("ACP session/cancel stops a direct MCP call while its check that the tool e
   }
 }, 45000);
 
-// From the review of #5644: a cancel while the prompt loads its always-loaded MCP tools ended it with a JSON-RPC
-// internal error.
+// A cancel while the prompt loads its always-loaded MCP tools must not end it with a JSON-RPC internal error.
 test("ACP session/cancel ends a prompt as cancelled while it waits on an always-loaded server's tools/list that never answers", async () => {
   const root = createIsolatedRoot("fx-acp-always-loaded-stall-");
   const wire = join(root.root, "wire.jsonl");
@@ -3087,7 +3088,7 @@ test("ACP session/cancel ends a prompt as cancelled while it waits on an always-
     expect(responses.get(4)?.error).toBeUndefined();
     expect(responses.get(4)?.result?.stopReason).toBe("cancelled");
     expect(gateway.requests).toHaveLength(0);
-    // From the review of #6294: the fake gateway counts a title request apart from the turn's own. A title task
+    // The fake gateway counts a title request apart from the turn's own. A title task
     // that a cancel stops before it sends still writes that it started, and the prompt joins it before it answers.
     expect(gateway.titleRequests).toHaveLength(0);
     expect(existsSync(traceLog) ? readFileSync(traceLog, "utf8") : "").not.toContain("event=title_generation_started");
@@ -3099,8 +3100,8 @@ test("ACP session/cancel ends a prompt as cancelled while it waits on an always-
   }
 }, 45000);
 
-// From the review of #5644: a cancel that came before the prompt's MCP tools loaded ended it with a JSON-RPC internal
-// error even with no always-loaded server. The cancel goes out right after the prompt, so it can come before the
+// A cancel that comes before the prompt's MCP tools load must not end it with a JSON-RPC internal error, even with
+// no always-loaded server. The cancel goes out right after the prompt, so it can come before the
 // prompt reaches its tools or after; the prompt ends cancelled either way.
 test("ACP session/cancel sent right after a prompt ends it as cancelled, starts no server, and the next prompt is answered", async () => {
   const root = createIsolatedRoot("fx-acp-cancel-at-start-");
@@ -3224,9 +3225,9 @@ const ASK_NO_ANSWER_ROUTE = "ask_user_question is not available in this run: no 
 const ASK_TIMED_OUT = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
 const ASK_TOO_LONG = "Your questions are too long to show the user in full, so fx did not ask them. Ask again with fewer or shorter questions: each question and option label at most 1024 bytes, and all questions with their option descriptions at most 4096 bytes.";
 
-function createIsolatedRoot(prefix: string) {
+function createIsolatedRoot(_prefix: string) {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", prefix)));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   try {
     const home = join(root, "home");
     const workspace = join(root, "workspace");
@@ -3711,6 +3712,34 @@ describe("acp: model-independent", () => {
   });
 
   test(
+    "an ACP prompt ends at AI Gateway's Token Pass 5-hour limit after one request and says when it resets",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-token-pass-window-");
+      // A rate limit's type, and a retry-after hours away that no resend can beat.
+      const windowMessage =
+        "Your Vercel Token Pass 5-hour limit is used up. It resets in 3h 13m (2026-12-18T23:12:30Z). " +
+        "Upgrade to Token Pass Plus to remove the 5-hour limit: https://vercel.com/acme/~/ai-gateway/token-pass.";
+      const gateway = startDynamicFakeGateway(() =>
+        Response.json(
+          { error: { message: windowMessage, type: "rate_limit_exceeded" } },
+          { status: 429, headers: { "retry-after": "11580" } },
+        )
+      );
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        const result = await runPrompt(client, "Say hi", TIMEOUT);
+        expect(JSON.stringify(result)).toContain("Token Pass 5-hour limit is used up. It resets in 3h 13m");
+        expect(gateway.requests).toHaveLength(1);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "each ACP tool call has its own toolCallId when the model reuses, repeats, or leaves out ids",
     async () => {
       const root = createIsolatedRoot("fx-acp-call-ids-");
@@ -3984,6 +4013,64 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  // ACP has no /usage, so the notice names the fx usage command.
+  for (const notices of [true, false]) {
+    test(
+      `ACP ${notices ? "with" : "without"} client notices says once per session that AI Gateway credit paid for a Token Pass reply because the pass is used up`,
+      async () => {
+        const notice = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in fx usage.";
+        const root = createIsolatedRoot("fx-acp-token-pass-used-up-");
+        const gateway = startFakeGateway([
+          fakeGatewayRoutedFinalText("ACP_PASS_PAID", tokenPassServedRouting),
+          fakeGatewayRoutedFinalText("ACP_CREDIT_PAID", tokenPassUsedUpRouting),
+          fakeGatewayRoutedFinalText("ACP_CREDIT_PAID_AGAIN", tokenPassUsedUpRouting),
+        ], {
+          models: tokenPassCatalog(true),
+          usage: tokenPassCreditsReply(true),
+          titleResponses: [finalText("ACP Token Pass Used Up Title")],
+        });
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: "deepseek/deepseek-v4.1-flash" },
+          });
+          await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+          const turns = [];
+          for (const text of ["First.", "Second.", "Third."]) {
+            const { promptResult, messages } = await runPrompt(client, text, TIMEOUT);
+            expect(promptResult.result.stopReason).toBe("end_turn");
+            turns.push({ updates: messages.map((message) => message.params?.update).filter(Boolean), ...noticeUpdates(messages) });
+          }
+          const shown = (turn: (typeof turns)[number]) =>
+            [...turn.notices.map((entry) => entry.title), ...turn.messages.map((message) => message.text)]
+              .filter((text) => text.includes("Token Pass is used up"))
+              .map((text) => text.trim());
+          expect(turns[0]!.messages.map((message) => message.text).join("")).toContain("ACP_PASS_PAID");
+          expect(shown(turns[0]!)).toEqual([]);
+          expect(shown(turns[1]!)).toEqual([notice]);
+          expect(shown(turns[2]!)).toEqual([]);
+          if (notices) expect(turns[1]!.notices).toEqual([{ severity: "info", title: notice }]);
+          else expect(turns[1]!.notices).toEqual([]);
+          // The notice is about the reply, so it follows the reply's text.
+          const updates = turns[1]!.updates;
+          const replyAt = updates.findLastIndex((update: any) =>
+            update.sessionUpdate === "agent_message_chunk" && String(update.content?.text).includes("ACP_CREDIT_PAID"));
+          const noticeAt = updates.findIndex((update: any) => JSON.stringify(update).includes("Token Pass is used up"));
+          expect(replyAt).toBeGreaterThanOrEqual(0);
+          expect(noticeAt).toBeGreaterThan(replyAt);
+          expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id")))
+            .toEqual(Array(3).fill("deepseek/deepseek-v4.1-flash"));
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
 
   test(
     "ACP takes Token Pass from the model list's marks when the credits check fails",
@@ -6478,7 +6565,7 @@ describe("acp: model-independent", () => {
         // The module's status shape, then a `recovered` that carries the
         // attempt that succeeded and the last failure.
         expect(allUpdates).toMatch(
-          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Connection lost · retrying in 1s \(try 2\)"\}/,
+          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Response ended early · retrying in 1s \(try 2\)"\}/,
         );
         expect(allUpdates).toContain(
           '"modelResponseRecovery":{"state":"recovered","attempt":4,"cause":"server"}',
@@ -21909,8 +21996,8 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  test(
-    "ACP keeps valid skills when a malformed neighbor is diagnosed",
+  for (const notices of [false, true]) test(
+    `ACP keeps skill discovery warnings out of chat ${notices ? "with" : "without"} client notices`,
     async () => {
       const root = createIsolatedRoot("fx-acp-skill-diagnostics-");
       const tracePath = join(root.root, "trace.log");
@@ -21933,6 +22020,10 @@ describe("acp: model-independent", () => {
         join(malformedDirectory, "SKILL.md"),
         `---\nname: acp-malformed-neighbor\nname: duplicate-acp-name\n---\n\n${malformedBody}\n`,
       );
+      const managedSkills = join(root.home, ".fx", "skills");
+      mkdirSync(managedSkills, { recursive: true });
+      const linkedDirectory = join(managedSkills, "linked-skill");
+      symlinkSync(validDirectory, linkedDirectory, "dir");
       const gateway = startFakeGateway([
         finalText("ACP skill diagnostic probe complete"),
       ]);
@@ -21945,15 +22036,9 @@ describe("acp: model-independent", () => {
             FX_TRACE_SCOPES: "skill,skills,acp,config",
           },
         });
-        await startAutoSession(client);
-        const result = await runPrompt(
-          client,
-          "Run the ACP skill discovery diagnostic probe.",
-          TIMEOUT,
-        );
-
-        expect(result.promptResult.error).toBeUndefined();
-        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
+        const turn = await noticeTurn(client, "Run the ACP skill discovery diagnostic probe.");
+        expect(turn.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(1);
         const request = acpGatewayRequest(gateway.requests[0]!.body);
         const available = acpTaggedBlock(
@@ -21964,7 +22049,7 @@ describe("acp: model-independent", () => {
           .map((message) => acpContentText(message.content))
           .join("\n");
         expect(promptText).toContain(
-          '<skill_discovery_warning skipped_candidate_count="1" incomplete_root_count="0" missing_from_incomplete_roots="0" />',
+          '<skill_discovery_warning skipped_candidate_count="2" incomplete_root_count="0" missing_from_incomplete_roots="0" />',
         );
         expect(acpSkillOpenKeys(gateway.requests[0]!.body, "acp-valid-skill")).toEqual(["acp-valid-skill"]);
         expect(available).not.toContain("acp-malformed-neighbor");
@@ -21976,23 +22061,12 @@ describe("acp: model-independent", () => {
         expect(toolboxSchema?.inputSchema.properties.open.type).toBe("string");
         expect(toolboxSchema?.inputSchema.properties.resource.type).toBe("string");
 
-        const diagnosticNotices = result.messages.filter((message: any) =>
-          message.method === "session/update" &&
-          message.params?.update?.sessionUpdate === "agent_message_chunk" &&
-          message.params.update.content?.text?.includes("skill discovery warning:")
-        );
-        expect(diagnosticNotices).toHaveLength(1);
-        expect(diagnosticNotices[0].params.update.content.text).toContain(
-          malformedDirectory,
-        );
-        expect(diagnosticNotices[0].params.update.content.text).toContain(
-          "metadata is invalid (duplicate_recognized_key)",
-        );
-        expect(diagnosticNotices[0].params.update.content.text).not.toContain(
-          malformedBody,
-        );
+        expect(turn.messages.map((message) => message.text).join("")).toBe("ACP skill diagnostic probe complete");
+        expect(turn.notices).toEqual([]);
 
         const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain(linkedDirectory);
+        expect(trace).toContain("cause=link_not_followed");
         expect(trace).toContain(malformedDirectory);
         expect(trace).toContain("cause=duplicate_recognized_key");
         expect(trace).not.toContain(malformedBody);
@@ -29638,9 +29712,9 @@ function printfFormat(text: string): string {
   return [...text].map(char => /[A-Za-z0-9 ]/.test(char) ? char : `\\${char.charCodeAt(0).toString(8).padStart(3, "0")}`).join("");
 }
 
-// From FXC-4433: each chunk of command output lost its escapes alone, so an
-// escape that a chunk cut off showed its end, such as "31m", and a link cut
-// off showed the rest of its opener or lost its address.
+// Command output loses its escapes across chunks, not in each chunk alone,
+// so an escape that a chunk cuts off never shows its end, such as "31m", and
+// a link cut off never shows the rest of its opener or loses its address.
 test("ACP shell progress holds an escape split across chunks and keeps a split link a link", async () => {
   // Each first write fills the runner's 4096-byte chunk and ends inside an
   // escape or a link's text; the command holds until the test has seen its
@@ -30224,16 +30298,16 @@ test("ACP ends a kept failed turn, a failed request after a tool step, with end_
 }, 45000);
 
 test(
-  "FXC-2245: ACP live tool_call_update and session/load replay show plain failure text while model and tool_result stay unchanged",
+  "ACP live tool_call_update and session/load replay show plain failure text while model and tool_result stay unchanged",
   async () => {
-    const root = createIsolatedRoot("fx-acp-fxc2245-");
+    const root = createIsolatedRoot("fx-acp-tst2245-");
     let step = 0;
     const gateway = startDynamicFakeGateway(() => {
       step += 1;
       if (step === 1) {
         return fakeGatewayToolCall("call_glob_quote", "glob_files", { pattern: "*", path: 'nowhere"dir' });
       }
-      return finalText("FXC2245_ACP_DONE");
+      return finalText("TST2245_ACP_DONE");
     });
 
     let client: AcpClient | undefined;
@@ -30317,9 +30391,9 @@ test(
 );
 
 test(
-  "FXC-2576: ACP live tool_call_update and session/load replay show web_fetch invalid field text plain, alone and in a parallel batch",
+  "ACP live tool_call_update and session/load replay show web_fetch invalid field text plain, alone and in a parallel batch",
   async () => {
-    const root = createIsolatedRoot("fx-acp-fxc2576-");
+    const root = createIsolatedRoot("fx-acp-tst2576-");
     writeFileSync(join(root.workspace, "a.txt"), "hello\n");
     const badFetch = { url: "https://example.com", 'bad"field': 1 };
     let step = 0;
@@ -30333,7 +30407,7 @@ test(
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]);
       }
-      return finalText(`FXC2576_ACP_DONE_${step}`);
+      return finalText(`TST2576_ACP_DONE_${step}`);
     });
     const plain = 'web_fetch field \\"bad\\"field\\" is not allowed';
     const updatesFor = (messages: any[], id: string) =>
@@ -30404,9 +30478,9 @@ test(
 );
 
 test(
-  "FXC-2938: ACP live tool_call and session/load replay show each web_fetch URL as the one URL reader shows it, with no secret in any update",
+  "ACP live tool_call and session/load replay show each web_fetch URL as the one URL reader shows it, with no secret in any update",
   async () => {
-    const root = createIsolatedRoot("fx-acp-fxc2938-");
+    const root = createIsolatedRoot("fx-acp-tst2938-");
     // A denied domain never reaches the network, and the tool call still shows its URL.
     writeFileSync(
       join(root.home, ".fx", "settings.json"),
@@ -30423,7 +30497,7 @@ test(
       { id: "call_user", url: "user:SECRET://ss@example.com/v1", shown: unreadable },
       { id: "call_path", url: "https://example.com/@user/post", shown: "https://example.com/@user/post" },
       { id: "call_pass", url: "https://user:pass?token=x@host/", shown: unreadable },
-      // The #4187 review forms: an '@' before a port that is not a number.
+      // An '@' before a port that is not a number.
       { id: "call_b1", url: "https://alice@corp.invalid:tok_test_B1?token=x@host/", shown: unreadable },
       { id: "call_b2", url: "alice@corp.invalid:tok_test_B2?x=@host", shown: unreadable },
       { id: "call_b3", url: "https://user:p@ss:tok_test_B3?x=@host/", shown: unreadable },
@@ -30440,9 +30514,9 @@ test(
       // A path segment of a known token shape, such as a webhook's key.
       { id: "call_path_token", url: `https://example.com/v1/ghp_tok_test_${"A".repeat(27)}/x`, shown: "https://example.com/v1/[redacted]/x" },
       { id: "call_path_key", url: `https://example.com/hooks/sk-tok_test_${"b".repeat(24)}?q=zig`, shown: "https://example.com/hooks/[redacted]?q=zig" },
-      // The whole tail after a credential value still shows (FXC-2944).
+      // The whole tail after a credential value still shows.
       { id: "call_tail", url: "https://example.com/p?a&token=tok_test_U5&b=1#x&y", shown: "https://example.com/p?a&token=[redacted]&b=1#x&y" },
-      // A URL inside a query or fragment value shows by the same rule (FXC-3349).
+      // A URL inside a query or fragment value shows by the same rule.
       { id: "call_nest_https", url: "https://example.com/p?next=https://user:tok_test_N1@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
       { id: "call_nest_frag", url: "https://example.com/p#https://user:tok_test_N2@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
       { id: "call_nest_http", url: "https://example.com/p?cb=http://user:tok_test_N3@other.com/x", shown: "https://example.com/p?cb=http://[redacted]@other.com/x" },
@@ -30450,11 +30524,11 @@ test(
       { id: "call_nest_token", url: "https://example.com/p?next=https://other.com/cb?token=tok_test_N5", shown: "https://example.com/p?next=https://other.com/cb?token=[redacted]" },
       { id: "call_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_N6@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
       { id: "call_nest_plain", url: "https://example.com/p?next=https://other.com/docs?q=zig", shown: "https://example.com/p?next=https://other.com/docs?q=zig" },
-      // A url that is not a string shows none of it (FXC-3432).
+      // A url that is not a string shows none of it.
       { id: "call_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: unreadable },
       { id: "call_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: unreadable },
       // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds
-      // a `&` never show their secret (FXC-3429).
+      // a `&` never show their secret.
       { id: "call_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
       { id: "call_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/x;token=[redacted]" },
       { id: "call_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/p?a=[redacted]" },
@@ -30465,7 +30539,7 @@ test(
       { id: "call_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
       { id: "call_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: unreadable },
       // A host that holds a byte no host name holds, and a path that starts with `//` after an empty port, never show
-      // their secret (FXC-3553).
+      // their secret.
       { id: "call_byp_brace", url: "https://a.com}https://user:tok_test_ACP1@b.com/y", shown: unreadable },
       { id: "call_byp_scheme", url: "http://https://user:tok_test_ACP2@b.com/y", shown: "http://https:/[redacted]" },
       { id: "call_byp_dash", url: "https://example.com/p?a=https://a.com-https://user:tok_test_ACP3@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
@@ -30487,7 +30561,7 @@ test(
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]);
       }
-      return finalText("FXC2938_ACP_DONE");
+      return finalText("TST2938_ACP_DONE");
     });
     const toolCalls = (messages: any[]) =>
       messages.filter((n: any) => n.params?.update?.sessionUpdate === "tool_call").map((n: any) => n.params.update);
@@ -30552,9 +30626,9 @@ test(
 );
 
 test(
-  "FXC-4706: ACP live tool_call and session/load replay hide the credentials of a toolbox run of web_fetch, carried or refused",
+  "ACP live tool_call and session/load replay hide the credentials of a toolbox run of web_fetch, carried or refused",
   async () => {
-    const root = createIsolatedRoot("fx-acp-fxc4706-");
+    const root = createIsolatedRoot("fx-acp-tst4706-");
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { web_fetch: { "domain:example.com": "deny" } } }));
     const httpUrl = "http://alice:hunter2@example.com/a";
     // A field toolbox does not take, a URL outside `arguments`, spaces around the run's name, which toolbox keeps,
@@ -30575,7 +30649,7 @@ test(
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]);
       }
-      return finalText("FXC4706_ACP_DONE");
+      return finalText("TST4706_ACP_DONE");
     });
     const expectHidden = (messages: any[]) => {
       const updates = messages
@@ -30587,7 +30661,7 @@ test(
         const starts = updates.filter((update: any) => update.sessionUpdate === "tool_call" && update.toolCallId === call.id);
         expect(JSON.stringify(starts.map((update: any) => update.rawInput)), call.id).toContain("http://[redacted]@example.com/a");
       }
-      // The carried run keeps the spaces around its name, and is a fetch all the same (FXC-4944).
+      // The carried run keeps the spaces around its name, and is a fetch all the same.
       const padded = updates.filter((update: any) => update.sessionUpdate === "tool_call" && update.toolCallId === "run_padded");
       expect(padded.length).toBeGreaterThan(0);
       for (const update of padded) expect(update.kind).toBe("fetch");
@@ -30632,9 +30706,9 @@ test(
 );
 
 test(
-  "FXC-2598: ACP live tool_call_update of a parallel batch's truncated invalid field shows the prepared text, not the plain cut",
+  "ACP live tool_call_update of a parallel batch's truncated invalid field shows the prepared text, not the plain cut",
   async () => {
-    const root = createIsolatedRoot("fx-acp-fxc2598-");
+    const root = createIsolatedRoot("fx-acp-tst2598-");
     writeFileSync(join(root.workspace, "a.txt"), "hello\n");
     // The smallest profile cap, so the failure text is cut as the prepared path cuts it.
     writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 1024 }));
@@ -30649,7 +30723,7 @@ test(
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]);
       }
-      return finalText(`FXC2598_ACP_DONE_${step}`);
+      return finalText(`TST2598_ACP_DONE_${step}`);
     });
     const updatesFor = (messages: any[], id: string) =>
       messages

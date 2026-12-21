@@ -706,6 +706,7 @@ pub fn composeFooterFrame(
     const base_row = rows.input_base;
     var cursor_row: u16 = base_row;
     var cursor_col: u16 = 1;
+    var prepared_model_menu: ?model_menu_presentation.PreparedModelMenu = null;
 
     if (input.input_visible) {
         const standalone_selection: ?visual_layout.RawRange = if (ctx.input.edit_state.selectionRange()) |selection| .{
@@ -726,7 +727,7 @@ pub fn composeFooterFrame(
         cursor_col = cursor.col;
     }
 
-    if (approval_active or question_active or wait_card_active or compact_command_active or input.show_picker) {
+    if (input.picker_rows > 0 and (approval_active or question_active or wait_card_active or compact_command_active or input.show_picker)) {
         if (input.input_visible) {
             var picker_divider = try row_text.composeDividerRow(alloc, shell.layout.cols);
             try pushFooterBandRow(alloc, &frame, plan, rows.picker_divider, &picker_divider);
@@ -765,14 +766,17 @@ pub fn composeFooterFrame(
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .settings and ctx.settings_menu.active) {
+            const prepared = settings_menu_presentation.prepareSettingsMenu(
+                ctx.settings_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
                 var menu_row = try settings_menu_presentation.composeSettingsMenuRow(
                     alloc,
-                    ctx.settings_menu,
+                    &prepared,
                     menu_row_index,
-                    shell.layout.cols,
-                    input.picker_rows,
                 );
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
@@ -856,14 +860,18 @@ pub fn composeFooterFrame(
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .models and ctx.model_menu.active) {
+            prepared_model_menu = model_menu_presentation.prepareModelMenu(
+                ctx.model_menu,
+                shell.layout.cols,
+                input.picker_rows,
+            );
+            const prepared = &prepared_model_menu.?;
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
                 var menu_row = try model_menu_presentation.composeModelMenuRow(
                     alloc,
-                    ctx.model_menu,
+                    prepared,
                     menu_row_index,
-                    shell.layout.cols,
-                    input.picker_rows,
                 );
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
@@ -917,8 +925,10 @@ pub fn composeFooterFrame(
                 try pushFooterBandRow(alloc, &frame, plan, rows.picker_start + auth_row_index, &auth_row);
             }
             if (picker_presentation.authPickerQueryCursorColumn(ctx.auth_picker, shell.layout.cols)) |column| {
-                cursor_row = rows.picker_start;
-                cursor_col = column;
+                if (plan.footer_band.containsRow(rows.picker_start)) {
+                    cursor_row = rows.picker_start;
+                    cursor_col = column;
+                }
             }
         } else if (input.picker_kind == .slash) {
             const slash_prefix = input_presentation.slashInputPrefix(ctx.slash_registry, ctx.input.edit_state.input.items);
@@ -1072,8 +1082,14 @@ pub fn composeFooterFrame(
         try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, agents_menu_presentation.hintVariants(ctx.agents_menu))
     else if (input.show_picker and input.picker_kind == .models)
         try input_presentation.composeModelsMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, .{
-            .has_items = ctx.model_menu.load_state == .ready and ctx.model_menu.filteredItemCount() > 0,
-            .can_tab = model_menu_presentation.hasOtherProvider(ctx.model_menu),
+            .has_items = if (prepared_model_menu) |*prepared|
+                prepared.hasItems()
+            else
+                ctx.model_menu.load_state == .ready and ctx.model_menu.filteredItemCount() > 0,
+            .can_tab = if (prepared_model_menu) |*prepared|
+                prepared.canTab()
+            else
+                model_menu_presentation.hasOtherProvider(ctx.model_menu),
         })
     else if (input.show_picker and input.picker_kind == .effort)
         try input_presentation.composeEffortMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
@@ -2654,4 +2670,89 @@ test "footer paint plan suppresses transient activity when footer clamps into it
     try std.testing.expect(frame_plan.paint.activity_band.isEmpty());
     try std.testing.expectEqual(BottomReservationReason.transient_midline, frame_plan.bottom_reservation_reason);
     try std.testing.expectEqual(@as(u16, 1), frame_plan.paint.bottom_reserved_rows);
+}
+
+test "footer paint plan composes a 2000-model menu search under budget" {
+    const alloc = std.testing.allocator;
+    const io_mod = @import("../../core/shared/io.zig");
+    const ModelMenuItem = std.meta.Child(@FieldType(render_input.ModelMenuProjection, "items"));
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+
+    const model_count = 2000;
+    const words = [_][]const u8{ "alpha", "bravo", "delta", "echo" };
+    var items: std.ArrayList(ModelMenuItem) = .empty;
+    defer {
+        for (items.items) |item| alloc.free(item.id);
+        items.deinit(alloc);
+    }
+    try items.ensureTotalCapacity(alloc, model_count + 1);
+    items.appendAssumeCapacity(.{
+        .id = try alloc.dupe(u8, "openai/gpt-5.5"),
+        .provider = "openai",
+        .capabilities = .{ .context_window = 1_000_000 },
+    });
+    for (0..model_count) |i| {
+        const id = try alloc.print("provider{d:0>2}/model-{d:0>4}-{s}", .{ i % 40, i, words[i % words.len] });
+        items.appendAssumeCapacity(.{
+            .id = id,
+            .provider = id[0..10],
+            .capabilities = .{ .context_window = 200_000 },
+        });
+    }
+
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 40,
+            .cols = 120,
+            .content_bottom = 36,
+            .divider_top_row = 37,
+            .input_row = 38,
+            .divider_bottom_row = 39,
+            .hint_row = 40,
+        },
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 36,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
+
+    var ctx = testContext(&input);
+    ctx.model_menu = .{
+        .active = true,
+        .load_state = .ready,
+        .items = items.items,
+        .query = "077",
+    };
+    const picker_rows = model_menu_presentation.menuRowCount(ctx.model_menu, shell.layout.cols, model_menu_presentation.max_inline_rows);
+    const planner_input: FooterPlannerInput = .{
+        .active_label = null,
+        .ctx = ctx,
+        .place_mid_line_active = false,
+        .input_extra = 0,
+        .input_visible = true,
+        .picker_rows = picker_rows,
+        .footer_extra_rows = picker_rows + 1,
+        .banner_active = false,
+        .show_picker = true,
+        .picker_kind = .models,
+        .picker_items = &.{},
+        .picker_loading = false,
+        .picker_failed = false,
+    };
+    const frame_plan = planFooterPaint(&shell, planner_input);
+    try frame_plan.paint.validate();
+
+    const start_ns = io_mod.nanoTimestamp();
+    var frame = try composeFooterFrame(alloc, &shell, planner_input, frame_plan.paint);
+    defer frame.deinit(alloc);
+    const elapsed_ms = @divFloor(io_mod.nanoTimestamp() - start_ns, std.time.ns_per_ms);
+
+    // A single 2000-model search frame must stay well under a 16 ms frame
+    // budget in release builds; allow 100 ms in debug builds to avoid CI noise.
+    if (elapsed_ms >= 100) {
+        std.debug.print("composeFooterFrame took {d} ms for 2000 models\n", .{elapsed_ms});
+        return error.TestExpectedLessThanBudget;
+    }
 }

@@ -13,10 +13,10 @@ const std = @import("std");
 
 /// How long a command may print nothing before its result asks the model to
 /// check it.
-pub const default_limit_ms: u64 = 2 * std.time.ms_per_min;
+const default_limit_ms: u64 = 2 * std.time.ms_per_min;
 
 /// The shortest limit `FX_TEST_SHELL_QUIET_NOTICE_MS` may set.
-pub const min_test_limit_ms: u64 = 100;
+const min_test_limit_ms: u64 = 100;
 
 /// One wait on a running command, such as an `interact` call.
 pub const Wait = struct {

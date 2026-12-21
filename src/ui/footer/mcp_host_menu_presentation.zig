@@ -1753,9 +1753,6 @@ test "an approval target line never ends in the spaces of its wrap point" {
     }
 }
 
-// From #5544's deep review (FXC-3890): a mark that a break left alone, such
-// as one between two spaces, took a row of its own in a wrapped target or
-// address, which drew blank.
 test "a wrapped approval target leaves no blank row for a mark that a break leaves alone" {
     const Case = struct { text: []const u8, rows: []const []const u8 };
     const cases = [_]Case{
@@ -1774,9 +1771,9 @@ test "a wrapped approval target leaves no blank row for a mark that a break leav
 }
 
 test "an approval wraps a target as it draws it, so control bytes or bidi overrides hide no part of it" {
-    // From #4502's deep review: drawn terminal safe, each \x01 takes 4
-    // columns and each U+202E 8, so a target that fits a line by bytes did
-    // not fit its row, which cut the command after them with "…".
+    // Drawn terminal safe, each \x01 takes 4 columns and each U+202E 8, so a
+    // target that fits a line by bytes may not fit its row, and the cut must
+    // not hide the command after them behind "…".
     const Case = struct { name: []const u8, target: []const u8, payload: []const u8, escape: []const u8, escapes: usize };
     const cases = [_]Case{
         .{ .name = "proj", .target = "sh -c '#" ++ text_utils.repeat("\x01", 20) ++ "\ntouch /tmp/fx-4502-pwn'", .payload = "touch /tmp/fx-4502-pwn", .escape = "\\x01", .escapes = 20 },
@@ -1811,10 +1808,10 @@ test "an approval wraps a target as it draws it, so control bytes or bidi overri
 }
 
 test "an approval draws every target line whole, however many bytes its zero-width characters take" {
-    // From #4542's deep review: 30 combining marks on each of 68 letters fit
-    // a 120-column row in 68 columns but take more than 4096 bytes, and the
-    // row drew its line again as untrusted text, which cut it at 4096 bytes
-    // behind "..." and hid the command after the marks; Enter ran it. Tag
+    // 30 combining marks on each of 68 letters fit a 120-column row in 68
+    // columns but take more than 4096 bytes. The row must not draw its line
+    // again as untrusted text, which cuts it at 4096 bytes behind "..." and
+    // hides the command after the marks that Enter would run. Tag
     // characters draw nothing either, so they show as escapes.
     // The line break before it draws as a space, where a line can wrap.
     const payload = "/tmp/fx-4542-pwn'";
@@ -2646,10 +2643,10 @@ test "a waiting address past the size limit shows its start, ending in ..., in a
 }
 
 test "a waiting address row draws its piece whole, however many bytes its zero-width marks take" {
-    // From #4637's deep review: an address the screen can't link, with 30
+    // An address the screen can't link, with 30
     // combining marks on each of 68 letters, fits one 120-column row in 92
-    // columns but takes more than 4096 bytes, and the row drew its piece
-    // again as untrusted text, which cut it at 4096 bytes behind "...".
+    // columns but takes more than 4096 bytes, so the row must not draw its
+    // piece again as untrusted text, which cuts it at 4096 bytes behind "...".
     var proj = testStatus("proj", .idle);
     proj.needs_login = true;
     proj.source = .workspace;
@@ -2693,9 +2690,8 @@ test "an approval below 20 columns cuts each line to its row" {
 }
 
 test "a waiting address below 20 columns cuts each row to the panel" {
-    // From #4653's deep review: below 20 columns each address row kept its
-    // 16-column piece after a 4-column indent, so it was wider than the
-    // panel, and the frame cut it at the edge with no marker. Now a row cuts
+    // Below 20 columns an address row's 16-column piece after a 4-column
+    // indent is wider than the panel, so a row cuts
     // its piece to the width after the indent, as an approval's lines are
     // cut; `renderIn` checks that no row is wider than the panel.
     var proj = testStatus("proj", .idle);
@@ -2725,8 +2721,6 @@ test "a waiting address below 20 columns cuts each row to the panel" {
 }
 
 test "a waiting address row keeps only its indent at 1 to 4 columns, and a bare … at 5" {
-    // From #4680's deep review: the indent's clamp, the row with no room
-    // after its indent, and the row with room only for "…" had no test.
     var proj = testStatus("proj", .idle);
     proj.needs_login = true;
     proj.source = .workspace;
@@ -2766,8 +2760,8 @@ test "a waiting address row keeps only its indent at 1 to 4 columns, and a bare 
 }
 
 test "an in-place confirmation cut at the row's edge closes its style" {
-    // From #4720's review: a cut inside an answer left its style open at the
-    // row's end, at 6, 7, and 11 columns.
+    // A cut inside an answer closes its style at the row's end, at 6, 7, and
+    // 11 columns.
     var gh = testStatus("github", .ready);
     gh.signed_in = true;
     const rows = [_]menu.Row{.{ .status = gh, .target = "https://api.github.com/mcp" }};
@@ -2797,10 +2791,9 @@ test "an in-place confirmation cut at the row's edge closes its style" {
 }
 
 test "every row of the list and of a server's screen fits a narrow panel, its text cut with …" {
-    // From FXC-3391: below 8 columns a server screen's choice rows kept their
-    // indent and label, below 16 a list row kept its name column, and below
-    // 24 a tool row kept its name column, so each was wider than the panel
-    // and the frame cut it at the edge with no "…". `renderIn` checks that no
+    // Below 8 columns a server screen's choice rows, below 16 a list row's
+    // name column, and below 24 a tool row's name column are wider than the
+    // panel, so each row cuts its text with "…". `renderIn` checks that no
     // row is wider than the panel.
     var gh = testStatus("github", .ready);
     gh.signed_in = true;

@@ -295,10 +295,12 @@ describe("gateway endpoint setting", () => {
     const { fixture, gateway } = await setUp();
     useBearerFile(fixture, gateway.baseUrl);
     const report = "GET /v1/report";
-    gateway.plan(report);
+    gateway.plan(CREDITS, report);
     gateway.rotateKeyAtNextGet(join(fixture.home, ".fx", KEY_FILE), ROTATED_KEY, report);
     const result = await fx(fixture, ["usage", "--json"]);
-    expect(gateway.routes.slice(0, 2)).toEqual([report, report]);
+    // The refused report sends the fetch again with the rotated key, its
+    // Token Pass request first.
+    expect(gateway.routes.slice(0, 4)).toEqual([CREDITS, report, CREDITS, report]);
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout + result.stderr).not.toContain(KEY);
     expectOnlyTheEndpoint(fixture);
@@ -536,7 +538,7 @@ describe("gateway endpoint setting", () => {
     const before = readFileSync(settingsPath(fixture.home), "utf8");
     // Only the names the test sets reach fx, so a name on
     // DEFAULT_UNSET_ENV_KEYS in this shell, such as FX_AUTH_MODE, cannot
-    // change the sign-in (FXC-4179).
+    // change the sign-in.
     const env = plainEnv(fxChildEnv({ ...fxEnv(fixture), AI_GATEWAY_API_KEY: undefined }));
     const login = Bun.spawnSync(["python3", "-c", PASTE_DRIVER, "vck_saved_for_later", FX_BIN, "login", "vercel", "--api-key"], { env, cwd: fixture.home });
     const out = login.stdout.toString();

@@ -12,7 +12,7 @@ pub const Action = enum {
     ask,
 };
 
-pub const PermissionDecisionError = error{
+const PermissionDecisionError = error{
     OutOfMemory,
     Canceled,
     Unexpected,

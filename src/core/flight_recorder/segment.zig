@@ -32,7 +32,7 @@ const fstore_t = extern struct {
     fst_bytesalloc: std.c.off_t,
 };
 
-pub const ParsedName = struct {
+const ParsedName = struct {
     instance: u64,
     index: u64,
 };
@@ -45,7 +45,7 @@ pub fn sealedFileName(buf: *[name_buf_bytes]u8, instance: u64, index: u64) []con
     return std.mem.print(buf, "{x:0>16}-{d:0>8}.seg", .{ instance, index }) catch unreachable;
 }
 
-pub const SegmentName = struct {
+const SegmentName = struct {
     instance: u64,
     index: u64,
     sealed: bool,
@@ -202,10 +202,10 @@ pub const CreateError = std.Io.File.OpenError || std.Io.File.SetLengthError || s
     FileTooBig,
 };
 
-pub const SyncError = std.posix.MSyncError || std.Io.File.SyncError;
+const SyncError = std.posix.MSyncError || std.Io.File.SyncError;
 /// The rename that seals a segment. `SealTargetExists` means an entry, a FIFO or a link included, is already at the
 /// sealed name. `NoReplaceUnsupported` means the kernel or the filesystem cannot rename without replacing.
-pub const NoReplaceError = error{
+const NoReplaceError = error{
     SealTargetExists,
     NoReplaceUnsupported,
     FileNotFound,
@@ -223,7 +223,7 @@ pub const NoReplaceError = error{
 };
 
 /// `seal` returns `SealFolderSyncFailed` after its rename, when the folder sync fails. The segment is freed by then.
-pub const SealError = SyncError || NoReplaceError || error{SealFolderSyncFailed};
+const SealError = SyncError || NoReplaceError || error{SealFolderSyncFailed};
 
 /// Renames `old` to `new` in `dir` without replacing an entry at `new`. A FIFO, a link, or a directory already there
 /// stays as it is, and the rename fails with `error.SealTargetExists`. There is no fallback to a replacing rename: a

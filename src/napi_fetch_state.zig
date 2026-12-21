@@ -45,7 +45,7 @@ pub const Action = enum {
     shutting_down,
 };
 
-pub const StaleReason = enum {
+const StaleReason = enum {
     no_active_fetch,
     handle_mismatch,
     phase_mismatch,
@@ -187,7 +187,7 @@ pub fn is_active(phase: Phase, handle: Handle) bool {
 }
 
 /// What the core's wait for a response's status gets.
-pub const StatusStep = enum {
+const StatusStep = enum {
     /// The host gave the status.
     status,
     /// The host has not answered yet.
@@ -213,7 +213,7 @@ pub fn statusStep(phase: Phase, handle: Handle) StatusStep {
 }
 
 /// What the core's read of a response gets.
-pub const ReadStep = enum {
+const ReadStep = enum {
     /// Copy unread bytes the host pushed.
     bytes,
     /// The response ended in success and every byte was read.

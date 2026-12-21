@@ -99,7 +99,7 @@ const usage_option_docs = [_]command_specs.OptionDoc{
 /// Options for `fx doctor`. Its parser in `src/core/cli/cli_surface.zig`
 /// reads this list, so help and parsing can't disagree.
 const doctor_option_docs = [_]command_specs.OptionDoc{
-    .{ .flag = "--all", .description = "Check every area" },
+    .{ .flag = "--all", .description = std.fmt.comptimePrint("Check every area, including network and MCP servers (up to {d} s)", .{doctor_areas.default_deadline_s}) },
     json_option,
     .{ .flag = "--fix", .description = "Check sessions, and remove old terminal and side folders whose session is gone" },
     .{ .flag = "--deep", .description = "Check sessions, reading every saved file of each one, with no time limit; slower" },
@@ -109,7 +109,11 @@ const doctor_option_docs = [_]command_specs.OptionDoc{
 const doctor_area_docs = blk: {
     const areas = std.enums.values(doctor_areas.Area);
     var docs: [areas.len]command_specs.SubcommandDoc = undefined;
-    for (areas, &docs) |area, *doc| doc.* = .{ .usage = @tagName(area), .description = capitalized(area.summary()), .options = &doctor_option_docs };
+    for (areas, &docs) |area, *doc| doc.* = .{
+        .usage = @tagName(area),
+        .description = capitalized(area.summary()) ++ " (" ++ area.reach().label() ++ ")",
+        .options = &doctor_option_docs,
+    };
     const final = docs;
     break :blk final;
 };
@@ -554,7 +558,7 @@ const top_level_specs_src = [_]TopLevelSpec{
         .options = &doctor_option_docs,
         .details = &.{
             "Doctor checks only the areas you name, so it waits only on what you asked about:",
-            "fx doctor mcp sessions. auth and git ask a server, and mcp starts each approved server.",
+            std.fmt.comptimePrint("fx doctor mcp sessions. auth and git ask a server, and mcp starts each approved server. Checks share a {d} s time limit (except --deep).", .{doctor_areas.default_deadline_s}),
         },
     },
     .{
@@ -995,11 +999,9 @@ pub const upgrade_options = top_level_registry.optionRange(top_level_packed.extr
 pub const workspace_options = top_level_registry.optionRange(top_level_packed.extra.workspace);
 pub const config_parse_options = top_level_registry.optionRange(top_level_packed.extra.config_parse);
 pub const session_options = top_level_registry.optionRange(top_level_packed.extra.session);
-pub const session_fork_options = top_level_registry.optionRange(top_level_packed.extra.session_fork);
 pub const acp_options = top_level_registry.optionRange(top_level_packed.extra.acp);
 pub const pr_options = top_level_registry.optionRange(top_level_packed.extra.pr);
 pub const replay_options = top_level_registry.optionRange(top_level_packed.extra.replay);
-pub const hook_options = top_level_registry.optionRange(top_level_packed.extra.hook);
 pub const hook_parse_options = top_level_registry.optionRange(top_level_packed.extra.hook_parse);
 pub const mcp_scope_options = top_level_registry.optionRange(top_level_packed.extra.mcp_scope);
 pub const mcp_add_options = top_level_registry.optionRange(top_level_packed.extra.mcp_add);
@@ -1011,7 +1013,7 @@ pub const mcp_approve_options = top_level_registry.optionRange(top_level_packed.
 pub const mod_add_options = top_level_registry.optionRange(top_level_packed.extra.mod_add);
 pub const mod_list_options = top_level_registry.optionRange(top_level_packed.extra.mod_list);
 pub const mod_show_options = top_level_registry.optionRange(top_level_packed.extra.mod_show);
-pub const mod_options = top_level_registry.optionRange(top_level_packed.extra.mod);
+const mod_options = top_level_registry.optionRange(top_level_packed.extra.mod);
 pub const ask_options = top_level_registry.optionRange(top_level_packed.extra.ask);
 pub const launch_wide_options = top_level_registry.optionRange(top_level_packed.extra.launch_wide);
 pub const launch_options = top_level_registry.optionRange(top_level_packed.extra.launch);
@@ -1134,7 +1136,7 @@ pub fn matchesSlashExact(cmd: []const u8, kind: SlashKind) bool {
     return command_specs.matchesSlashExact(slash_registry, cmd, kind);
 }
 
-pub fn isExactSlashCommand(cmd: []const u8) bool {
+fn isExactSlashCommand(cmd: []const u8) bool {
     return slash_registry.matchExact(cmd) != null;
 }
 

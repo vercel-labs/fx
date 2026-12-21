@@ -20,9 +20,9 @@ const stream_provider = @import("../agent/stream_provider.zig");
 const types = @import("../shared/types.zig");
 
 /// How long one review tries again after its first failure.
-pub const default_budget_ms: u64 = 2 * 60 * 1_000;
+const default_budget_ms: u64 = 2 * 60 * 1_000;
 /// The shortest budget `FX_TEST_REVIEW_RETRY_BUDGET_MS` may set.
-pub const min_test_budget_ms: u64 = 100;
+const min_test_budget_ms: u64 = 100;
 
 /// Returns `default_budget_ms`, or `value` when it is a whole number of
 /// milliseconds from `min_test_budget_ms` to the default.
@@ -34,7 +34,7 @@ pub fn budgetFromValue(value: ?[]const u8) u64 {
 }
 
 /// Bytes kept of AI Gateway's reason for a refused send.
-pub const max_gateway_reason_bytes: usize = 160;
+const max_gateway_reason_bytes: usize = 160;
 
 /// AI Gateway's reason for a refused send, as chat errors word it, such as
 /// `User budget exceeded. (HTTP 402 · quota_for_entity_exceeded)`. The
@@ -89,6 +89,11 @@ pub const Failure = struct {
     resend_waits_ms: ?[]const u32 = null,
     /// AI Gateway's reason for a refused send, such as a spent budget.
     gateway_reason: GatewayReason = .{},
+    /// True when the server rejected the session's own credential as
+    /// unauthorized (HTTP 401 or provider `.unauthorized` without a status),
+    /// rather than 403 forbidden, quota/account-change refusal, or a separate
+    /// direct API key such as `TYPESAFE_API_KEY`.
+    authentication_rejected: bool = false,
 
     pub const Kind = enum {
         /// No path to the server; nothing was sent.
@@ -125,7 +130,12 @@ pub const Failure = struct {
             .server
         else
             .rejected;
-        return .{ .kind = kind, .http_status = code, .retry_after_ms = retryAfterMs(kind, retry_after_seconds) };
+        return .{
+            .kind = kind,
+            .http_status = code,
+            .retry_after_ms = retryAfterMs(kind, retry_after_seconds),
+            .authentication_rejected = code == 401,
+        };
     }
 
     /// The failure for a provider's failed answer. Its HTTP status decides
@@ -137,12 +147,14 @@ pub const Failure = struct {
         else switch (failed.kind) {
             .rate_limited => .{ .kind = .rate_limited, .retry_after_ms = retryAfterMs(.rate_limited, failed.retry_after_seconds) },
             .server_error, .bad_gateway, .unavailable, .gateway_timeout => .{ .kind = .server, .retry_after_ms = retryAfterMs(.server, failed.retry_after_seconds) },
-            .unauthorized, .forbidden => .{ .kind = .sign_in },
+            .unauthorized => .{ .kind = .sign_in, .authentication_rejected = true },
+            .forbidden => .{ .kind = .sign_in },
             .invalid_request, .request_too_large, .quota_exhausted, .provider_error => .{ .kind = .rejected },
         };
         if (failed.kind == .quota_exhausted or failed.daily_limit or failed.needs_account_change) {
             failure.kind = .rejected;
             failure.retry_after_ms = null;
+            failure.authentication_rejected = false;
         }
         if (failure.temporary()) failure.resend_waits_ms = failed.resend_waits_ms;
         failure.error_name = @tagName(failed.kind);
@@ -161,7 +173,7 @@ pub const Failure = struct {
     }
 
     /// The failure for a send that ended on `err`. `network` is how fx's
-    /// network code classes it (`gateway_client.networkFailureCause`), or
+    /// network code classes it (`gateway_client.networkFailureEvidence`), or
     /// null when it is no network failure, such as a refused certificate.
     pub fn ofError(err: anyerror, network: ?stream_provider.NetworkFailureCause) Failure {
         const kind: Kind = if (err == error.Timeout)
@@ -486,4 +498,22 @@ test "a review that stops plans no status line" {
     var long: Retry = .{};
     try testing.expectEqual(Retry.Next.stop, long.failed(Failure.ofHttpStatus(429, 600), 0));
     try testing.expectEqual(@as(?Retry.Planned, null), long.takeStatus());
+}
+
+test "authentication_rejected distinguishes 401 unauthorized from 403, 400, and account-change refusals" {
+    try testing.expect(Failure.ofHttpStatus(401, null).authentication_rejected);
+    try testing.expect(!Failure.ofHttpStatus(403, null).authentication_rejected);
+    try testing.expect(!Failure.ofHttpStatus(400, null).authentication_rejected);
+    try testing.expect(!Failure.ofHttpStatus(402, null).authentication_rejected);
+    try testing.expect(Failure.ofProvider(.{ .kind = .unauthorized }).authentication_rejected);
+    try testing.expect(!Failure.ofProvider(.{ .kind = .forbidden }).authentication_rejected);
+    try testing.expect(!Failure.ofProvider(.{
+        .kind = .unauthorized,
+        .http_status = .unauthorized,
+        .needs_account_change = true,
+    }).authentication_rejected);
+    try testing.expect(!Failure.ofProvider(.{
+        .kind = .quota_exhausted,
+        .http_status = .unauthorized,
+    }).authentication_rejected);
 }

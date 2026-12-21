@@ -1,6 +1,6 @@
 -------------------------- MODULE IntercomDiscovery --------------------------
 (***************************************************************************)
-(* Intercom discovery (FXC-4547): an fx with experimental.intercom on      *)
+(* Intercom discovery: an fx with experimental.intercom on                 *)
 (* finds the other fresh chats of the same profile on this computer before *)
 (* either agent gets a prompt, and follows each by its session id.         *)
 (*                                                                         *)

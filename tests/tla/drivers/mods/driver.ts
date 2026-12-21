@@ -1374,7 +1374,7 @@ function buildServeLab(
   const prefix = join(out, `${name}-out`);
   const build = Bun.spawnSync(
     [
-      "zig", "build", "mods-serve-lab", "-Doptimize=ReleaseSafe",
+      "zig", "build", "mods-serve-lab", "-Doptimize=ReleaseSafe", "-Dupdate-channel=dev",
       `-Dmods-serve-lab-root=${join(stageSrc, "lab_serve_root.zig")}`,
       "--prefix", prefix,
     ],

@@ -1,4 +1,4 @@
-"""Runs build.zig's refusals of -Dfuzz-extra-input (FXC-4297).
+"""Runs build.zig's refusals of -Dfuzz-extra-input.
 
 scripts/tests/test_fuzz_nightly.py runs scripts/fuzz_nightly.py against a
 fake `zig build`, so these tests run the real one. `zig build -l` runs

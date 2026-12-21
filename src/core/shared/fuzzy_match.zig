@@ -60,6 +60,12 @@ pub const Match = struct {
 
 const whitespace = " \t\r\n";
 
+/// Whether `query` has no non-whitespace bytes, so every item matches as
+/// `exact` on field 0 in base order (R2).
+pub fn isEmptyQuery(query: []const u8) bool {
+    return std.mem.trim(u8, query, whitespace).len == 0;
+}
+
 /// Matches `query` against one item's `fields`. Returns null when it does
 /// not match. An empty query matches every item as `exact` on field 0 (R2),
 /// and a query of only punctuation matches only where a field holds it as
@@ -432,6 +438,90 @@ pub fn Ranking(comptime Context: type) type {
             return rank;
         }
 
+        /// Counts all matches into bucket counts and captures the first
+        /// `max_top` ranked base positions in one pass over `0..self.len`,
+        /// without allocating.
+        pub fn scanTop(self: Self, comptime max_top: usize) TopScan(max_top) {
+            var scan: TopScan(max_top) = .{};
+            for (0..self.len) |position| {
+                const found = self.context.matchAt(position) orelse continue;
+                const bucket = rankBucket(found);
+                scan.counts[bucket] += 1;
+                scan.total += 1;
+                if (max_top == 0) continue;
+                if (scan.len == max_top and bucket <= scan.buckets[max_top - 1]) continue;
+                var ins: usize = if (scan.len < max_top) scan.len else max_top - 1;
+                while (ins > 0 and scan.buckets[ins - 1] < bucket) : (ins -= 1) {
+                    scan.buckets[ins] = scan.buckets[ins - 1];
+                    scan.positions[ins] = scan.positions[ins - 1];
+                }
+                scan.buckets[ins] = @intCast(bucket);
+                scan.positions[ins] = position;
+                if (scan.len < max_top) scan.len += 1;
+            }
+            return scan;
+        }
+
+        /// Writes up to `out.len` ranked base positions starting at `start`
+        /// using `counts` from `scanTop`, in at most one pass over
+        /// `0..self.len`, stopping as soon as every slot is filled.
+        pub fn collectRange(
+            self: Self,
+            counts: *const [rank_bucket_count]usize,
+            start: usize,
+            out: []usize,
+        ) usize {
+            if (out.len == 0) return 0;
+
+            var bucket_skip: [rank_bucket_count]usize = @splat(0);
+            var bucket_take: [rank_bucket_count]usize = @splat(0);
+            var bucket_write: [rank_bucket_count]usize = @splat(0);
+            var rank_cursor: usize = 0;
+            var written: usize = 0;
+            var hi: usize = 0;
+            var lo: usize = rank_bucket_count;
+
+            var bucket: usize = rank_bucket_count;
+            while (bucket > 0) {
+                bucket -= 1;
+                const bucket_count = counts[bucket];
+                if (bucket_count == 0) continue;
+                const bucket_end = rank_cursor + bucket_count;
+                if (bucket_end > start) {
+                    const skip = start -| rank_cursor;
+                    const take = @min(bucket_count - skip, out.len - written);
+                    if (take > 0) {
+                        bucket_skip[bucket] = skip;
+                        bucket_take[bucket] = take;
+                        bucket_write[bucket] = written;
+                        if (written == 0) hi = bucket;
+                        lo = bucket;
+                        written += take;
+                        if (written == out.len) break;
+                    }
+                }
+                rank_cursor = bucket_end;
+            }
+            if (written == 0) return 0;
+
+            var remaining = written;
+            for (0..self.len) |position| {
+                const found = self.context.matchAt(position) orelse continue;
+                const b = rankBucket(found);
+                if (b < lo or b > hi or bucket_take[b] == 0) continue;
+                if (bucket_skip[b] > 0) {
+                    bucket_skip[b] -= 1;
+                    continue;
+                }
+                out[bucket_write[b]] = position;
+                bucket_write[b] += 1;
+                bucket_take[b] -= 1;
+                remaining -= 1;
+                if (remaining == 0) break;
+            }
+            return written;
+        }
+
         /// Walks the listing in rank order, one pass per tier and field
         /// present, plus one to find which are.
         pub fn iterator(self: Self) Iterator {
@@ -525,7 +615,17 @@ pub const LabelMatches = struct {
 /// must be below it, which `rankBucket` asserts. A caller that builds its
 /// fields in a fixed buffer sizes the buffer with this.
 pub const ranked_field_limit = 8;
-const rank_bucket_count = @typeInfo(Tier).@"enum".field_names.len * ranked_field_limit;
+pub const rank_bucket_count = @typeInfo(Tier).@"enum".field_names.len * ranked_field_limit;
+
+fn TopScan(comptime max_top: usize) type {
+    return struct {
+        counts: [rank_bucket_count]usize = @splat(0),
+        total: usize = 0,
+        positions: [max_top]usize = undefined,
+        buckets: [max_top]u8 = undefined,
+        len: usize = 0,
+    };
+}
 
 comptime {
     std.debug.assert(rank_bucket_count <= 64);
@@ -859,4 +959,61 @@ test "fuzzy match keeps the model's laws on arbitrary bytes" {
 
 test "every saved input of the fuzzy_match fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").fuzzy_match, fuzzy_match_buffer_bytes);
+}
+
+test "Ranking scanTop and collectRange match at in one pass per scan" {
+    const CountingMatches = struct {
+        matches: []const ?Match,
+        calls: *usize,
+
+        pub fn matchAt(self: @This(), position: usize) ?Match {
+            self.calls.* += 1;
+            return self.matches[position];
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const n = 200;
+    const items = try alloc.alloc(?Match, n);
+    defer alloc.free(items);
+    for (items, 0..) |*slot, i| {
+        slot.* = switch (i % 7) {
+            0 => null,
+            1 => .{ .tier = .fuzzy, .field = i % 3 },
+            2 => .{ .tier = .words, .field = i % 2 },
+            3 => .{ .tier = .substring, .field = i % 3 },
+            4 => .{ .tier = .prefix, .field = i % 2 },
+            5 => .{ .tier = .exact, .field = i % 2 },
+            else => .{ .tier = .substring, .field = 1 },
+        };
+    }
+
+    var calls: usize = 0;
+    const ranking: Ranking(CountingMatches) = .{
+        .context = .{ .matches = items, .calls = &calls },
+        .len = n,
+    };
+
+    const scan = ranking.scanTop(20);
+    try std.testing.expectEqual(@as(usize, n), calls);
+    try std.testing.expectEqual(ranking.count(), scan.total);
+    try std.testing.expectEqual(@as(usize, 20), scan.len);
+    for (scan.positions[0..scan.len], 0..) |pos, rank| {
+        try std.testing.expectEqual(ranking.at(rank), pos);
+    }
+
+    // Check every sliding window across bucket boundaries, verifying exact
+    // rank equivalence and that collectRange never exceeds one pass.
+    var out: [20]usize = undefined;
+    var start: usize = 0;
+    while (start <= scan.total + 2) : (start += 7) {
+        calls = 0;
+        const got = ranking.collectRange(&scan.counts, start, &out);
+        try std.testing.expect(calls <= n);
+        const expected = @min(out.len, scan.total -| start);
+        try std.testing.expectEqual(expected, got);
+        for (out[0..got], 0..) |pos, offset| {
+            try std.testing.expectEqual(ranking.at(start + offset), pos);
+        }
+    }
 }

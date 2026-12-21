@@ -10,7 +10,7 @@ const std = @import("std");
 
 pub const max_init_bytes: usize = 1024 * 1024;
 pub const require_line = "require(\"fx\") -- fx resume rule; turn it off with the rex_resume_rule setting";
-pub const fx_lua_first_line = "-- Written by fx. fx owns this file and its Rex resume rule.";
+const fx_lua_first_line = "-- Written by fx. fx owns this file and its Rex resume rule.";
 
 pub const InitState = enum { missing, plain, not_plain, read_only, too_big, not_text };
 pub const FxLuaState = enum { missing, ours, foreign, not_plain };

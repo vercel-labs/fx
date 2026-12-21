@@ -40,6 +40,7 @@ const prompt_policy_contract = @import("../config/prompt_policy.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const session_runtime = @import("../session/session.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
 const result_store = @import("../session/result_store.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -157,7 +158,7 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
 }
 
 /// What a finished hook check reaches: the agent it is for, or why it reaches none (`Reach`).
-pub fn GatedTarget(comptime Agent: type) type {
+fn GatedTarget(comptime Agent: type) type {
     return union(enum) {
         agent: Agent,
         dropped: app_hook_gate_runtime.Reach,
@@ -194,7 +195,7 @@ pub fn gatedTarget(app: anytype, taken: *const app_hook_gate_runtime.Taken) Gate
 
 /// The instruction filter state for a context gather on this agent: the lifecycle that the user's
 /// InstructionsLoaded hooks run with. An App without user hooks gets no filter.
-pub fn instructionFilterState(app: anytype, agent: anytype) runtime_user_hooks.InstructionFilterState {
+fn instructionFilterState(app: anytype, agent: anytype) runtime_user_hooks.InstructionFilterState {
     if (comptime !@hasField(@TypeOf(app.*), "user_hooks")) return .{};
     return .{ .lifecycle = Runtime(@TypeOf(app.*)).lifecycleContext(app, agent) };
 }
@@ -1888,6 +1889,30 @@ pub fn Runtime(comptime App: type) type {
             }
         };
 
+        /// Records each completed manual `/compact` request in the session's
+        /// usage ledger, attributed to the provider and billing mode that ran it.
+        const ManualCompactionUsage = struct {
+            deps: *const runtime_deps.AgentRuntimeDeps,
+            provider: model_provider.ProviderId,
+            credential_source: ?types.CredentialSource,
+
+            fn sink(self: *ManualCompactionUsage) agent_runtime.UsageSink {
+                return .{
+                    .context = self,
+                    .record_fn = record,
+                    .record_stopped_fn = if (comptime experiment_build.included) record else null,
+                };
+            }
+
+            fn record(context: *anyopaque, receipt: *const session_usage.Receipt) void {
+                const self: *ManualCompactionUsage = @ptrCast(@alignCast(context));
+                const write = self.deps.record_usage orelse return;
+                write(self.deps.ctx, receipt.reply(self.provider.label(), types.billingOf(self.credential_source))) catch |err| {
+                    debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=tui err={s}", .{@errorName(err)});
+                };
+            }
+        };
+
         /// Shows before the compaction sends anything, so the Esc it names
         /// still cancels it with nothing lost. The note is display only.
         fn showManualCompactionNote(arena: std.mem.Allocator, deps: *const runtime_deps.AgentRuntimeDeps, model: []const u8) void {
@@ -1936,6 +1961,11 @@ pub fn Runtime(comptime App: type) type {
             // The summary carries the whole conversation, so it is routed as
             // the agent's own requests are.
             provider_options = model_capabilities.GatewayRouting.on(job.provider, settings.provider_order, settings.provider_strict).apply(provider_options, .agent);
+            var manual_usage: ManualCompactionUsage = .{
+                .deps = &deps,
+                .provider = job.provider,
+                .credential_source = job.credential_source,
+            };
             var summary_model: agent_runtime.CompactorCaller = .{
                 .stream_provider = deps.agent_stream_provider,
                 .cooperative_transport_pulse = deps.cooperative_transport_pulse,
@@ -1952,6 +1982,7 @@ pub fn Runtime(comptime App: type) type {
                 .max_output_tokens = model_capabilities.requestOutputTokens(capabilities),
                 .capabilities_context = deps.ctx,
                 .capabilities_fn = deps.available_model_capabilities,
+                .usage_sink = manual_usage.sink(),
                 // A sign-in another fx process renewed since `/compact`
                 // started gets one more send, as an agent turn does.
                 .renewal_deps = &deps,
@@ -2004,6 +2035,7 @@ pub fn Runtime(comptime App: type) type {
                     .trace_ctx = .{ .turn_id = job.turn_id, .chat = traceChat(app, agent) },
                     .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
                     .toolbox_name = toolbox.call_name,
+                    .toolbox_opened = toolbox.resultKind,
                     .fold_every_turn = refold != null,
                 },
             }) catch |err| {
@@ -4377,6 +4409,293 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     try std.testing.expect(std.mem.find(u8, model_text, "second user request") == null);
 }
 
+test "TUI manual compaction records attributed usage in the session ledger once and skips failed retries" {
+    const session_adapter = @import("../session/session_adapter.zig");
+    const compact_usage: types.Usage = .{
+        .input_tokens = 3_200,
+        .output_tokens = 180,
+        .cache_read_tokens = 2_000,
+    };
+    const Gateway = struct {
+        request_count: usize = 0,
+        usage: types.Usage,
+
+        fn stream(
+            raw: ?*anyopaque,
+            _: Allocator,
+            request: agent_stream_provider.ModelRequest,
+        ) !agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.request_count += 1;
+            if (self.request_count == 1) {
+                return .{ .failed = .{
+                    .kind = .unauthorized,
+                    .http_status = .unauthorized,
+                    .renews_credential_on_replay = true,
+                    .ownership = .borrowed,
+                } };
+            }
+            const response = "Summarized manual compaction notes.";
+            request.events.emit(.{ .content_delta = response });
+            return .{ .completed = .{ .completion = .{
+                .content = response,
+                .finish_reason = .stop,
+                .generation_id = "gen_tui_compact",
+                .usage = self.usage,
+            }, .ownership = .borrowed } };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    defer app.agent().session_persistence.deinit(alloc);
+    _ = try app.agent().session_persistence.adoptStore(alloc, try session_adapter.Store.open(alloc, home));
+    var seed_model = "test-model".*;
+    app.agent().session_persistence.v2 = try session_adapter.Session.create(alloc, app.agent().session_persistence.v2_store.?, home, .app, .{
+        .preferences = .{ .model = &seed_model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+
+    var gateway: Gateway = .{ .usage = compact_usage };
+    var provider = testAgentStreamProvider(Gateway.stream);
+    provider.context = &gateway;
+    app.agent_stream_provider = provider;
+
+    var job = worker_runtime.ContextCompactionTask{
+        .model = try alloc.dupe(u8, "test-model"),
+        .api_key = try alloc.dupe(u8, "api-key"),
+        .credential_source = .ai_gateway_api_key,
+        .history = try alloc.alloc(types.HistoryTurn, 2),
+    };
+    defer worker_runtime.freeContextCompactionTask(alloc, job);
+    const calls = [_]types.ToolCall{.{ .id = "read-1", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" }};
+    const results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("read-1"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("notes"),
+        .output_handle = @constCast("tool-results/read-1.txt"),
+        .output_bytes = 5,
+        .stored_output_bytes = 5,
+    }};
+    const steps = [_]types.ToolExecutionStep{.{ .tool_calls = @constCast(&calls), .tool_results = @constCast(&results) }};
+    job.history[0] = try types.dupeHistoryTurn(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("exact user request") },
+        .assistant = @constCast("exact completed response\n" ++ text_utils.repeat("evidence ", 1_000)),
+        .execution = .{ .tool_steps = @constCast(&steps) },
+    } });
+    job.history[1] = try types.dupeHistoryTurn(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("second user request") },
+        .assistant = @constCast("second response"),
+    } });
+    for (job.history) |turn| {
+        try app.agent().session.appendHistoryEntry(alloc, turn);
+        try app.agent().session_persistence.v2.?.commitTurn(turn, types.ConversationLanguage.default());
+    }
+
+    const Worker = struct {
+        returned: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This(), target: *FakeApp, task: worker_runtime.ContextCompactionTask) void {
+            Runtime(FakeApp).processContextCompaction(target, target.agent(), task, 1, null) catch |err| {
+                self.failure = err;
+            };
+            const runtime = &target.agent().worker;
+            runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.worker_mutex.unlock(io_mod.getIo());
+            self.returned.store(true, .release);
+            runtime.worker_cond.broadcast(io_mod.getIo());
+        }
+
+        fn commit(raw: *anyopaque, event: worker_runtime.ContextCompaction) !void {
+            const target: *FakeApp = @ptrCast(@alignCast(raw));
+            try app_session_runtime.Runtime(FakeApp).commitContextCompaction(target, target.agent(), event.summary, event.active_prefix, event.retained_from);
+        }
+    };
+    var worker: Worker = .{};
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ &worker, &app, job });
+    var joined = false;
+    defer if (!joined) {
+        app.agent().worker.requestShutdown();
+        thread.join();
+    };
+    {
+        const runtime = &app.agent().worker;
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } };
+        runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.worker_mutex.unlock(io_mod.getIo());
+        const EventOrReturn = struct {
+            runtime: *const worker_runtime.WorkerRuntime,
+            worker: *const Worker,
+            pub fn done(ready: @This()) bool {
+                return ready.runtime.worker_events.pending().len > 0 or ready.worker.returned.load(.acquire);
+            }
+        };
+        const woke = cond_wait.waitUntil(io_mod.getIo(), &runtime.worker_cond, &runtime.worker_mutex, timeout, EventOrReturn{ .runtime = runtime, .worker = &worker }) catch false;
+        if (!woke) return error.TestExpectedCompactionEvent;
+    }
+    var events = app.agent().worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    if (events.items.len == 0) if (worker.failure) |err| return err;
+    try std.testing.expect(events.items.len > 0 and events.items[0] == .context_compaction);
+    app.agent().worker.resolveContextCompaction(std.heap.c_allocator, events.items[0].context_compaction.*, &app, Worker.commit);
+    thread.join();
+    joined = true;
+    if (worker.failure) |err| return err;
+    var tail_events = app.agent().worker.takeEvents();
+    defer tail_events.deinit(std.heap.c_allocator);
+    defer for (tail_events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    app.agent().worker.finishProcessing();
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_count);
+    const v2 = app.agent().session_persistence.v2.?;
+    try std.testing.expectEqual(compact_usage, v2.usage orelse return error.TestExpectedUsage);
+    const raw = (try v2.handle.state(arena)).usage orelse return error.TestExpectedUsage;
+    const saved = try session_usage.decode(arena, raw);
+    try std.testing.expect(saved == .ledger);
+    const ledger = &saved.ledger;
+    try std.testing.expectEqual(@as(usize, 1), ledger.rows().len);
+    try std.testing.expectEqualStrings("gateway", ledger.rows()[0].provider());
+    try std.testing.expectEqual(@as(?session_usage.Billing, .metered), ledger.rows()[0].billing);
+    try std.testing.expectEqual(@as(u32, 1), ledger.total(0).requests);
+    try std.testing.expectEqual(compact_usage, ledger.total(0).usage);
+    try std.testing.expectEqual(@as(usize, 1), ledger.openRequests().len);
+    try std.testing.expectEqualStrings("gen_tui_compact", ledger.openRequests()[0].requestId());
+}
+
+test "TUI manual /compact records a stopped confirmed price only with provider_usage on" {
+    const experiments = @import("../config/experiments.zig");
+    const session_adapter = @import("../session/session_adapter.zig");
+    const debit = try session_usage.parseDecimal("0.012");
+    const compact_usage: types.Usage = .{
+        .input_tokens = 3_200,
+        .output_tokens = 180,
+        .cache_read_tokens = 2_000,
+    };
+    const stopped_receipt = session_usage.Receipt.init(
+        compact_usage,
+        .{ .reported = .{ .unit = .usd, .value = debit } },
+        "gen_tui_compact_stop",
+    );
+    const Gateway = struct {
+        request_count: usize = 0,
+        stopped_receipt: session_usage.Receipt,
+
+        fn stream(
+            raw: ?*anyopaque,
+            _: Allocator,
+            request: agent_stream_provider.ModelRequest,
+        ) !agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.request_count += 1;
+            request.cancel_flag.store(true, .seq_cst);
+            request.attempt_evidence.stopped_receipt = self.stopped_receipt;
+            return error.Cancelled;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    defer experiments.forceForTest(.provider_usage, true);
+
+    for ([_]bool{ true, false }) |provider_usage_on| {
+        experiments.forceForTest(.provider_usage, provider_usage_on);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+
+        var app = try FakeApp.init(alloc);
+        defer app.deinit();
+        defer app.agent().session_persistence.deinit(alloc);
+        _ = try app.agent().session_persistence.adoptStore(alloc, try session_adapter.Store.open(alloc, home));
+        var seed_model = "test-model".*;
+        app.agent().session_persistence.v2 = try session_adapter.Session.create(alloc, app.agent().session_persistence.v2_store.?, home, .app, .{
+            .preferences = .{ .model = &seed_model, .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+
+        var gateway: Gateway = .{ .stopped_receipt = stopped_receipt };
+        var provider = testAgentStreamProvider(Gateway.stream);
+        provider.context = &gateway;
+        app.agent_stream_provider = provider;
+
+        var job = worker_runtime.ContextCompactionTask{
+            .model = try alloc.dupe(u8, "test-model"),
+            .api_key = try alloc.dupe(u8, "api-key"),
+            .credential_source = .ai_gateway_api_key,
+            .history = try alloc.alloc(types.HistoryTurn, 2),
+        };
+        defer worker_runtime.freeContextCompactionTask(alloc, job);
+        const calls = [_]types.ToolCall{.{ .id = "read-1", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" }};
+        const results = [_]types.PersistedToolResult{.{
+            .tool_call_id = @constCast("read-1"),
+            .tool_name = @constCast("read_file"),
+            .status = .success,
+            .output = @constCast("notes"),
+            .output_handle = @constCast("tool-results/read-1.txt"),
+            .output_bytes = 5,
+            .stored_output_bytes = 5,
+        }};
+        const steps = [_]types.ToolExecutionStep{.{ .tool_calls = @constCast(&calls), .tool_results = @constCast(&results) }};
+        job.history[0] = try types.dupeHistoryTurn(alloc, .{ .assistant = .{
+            .user = .{ .text = @constCast("exact user request") },
+            .assistant = @constCast("exact completed response\n" ++ text_utils.repeat("evidence ", 1_000)),
+            .execution = .{ .tool_steps = @constCast(&steps) },
+        } });
+        job.history[1] = try types.dupeHistoryTurn(alloc, .{ .assistant = .{
+            .user = .{ .text = @constCast("second user request") },
+            .assistant = @constCast("second response"),
+        } });
+        for (job.history) |turn| {
+            try app.agent().session.appendHistoryEntry(alloc, turn);
+            try app.agent().session_persistence.v2.?.commitTurn(turn, types.ConversationLanguage.default());
+        }
+
+        try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
+        var events = app.agent().worker.takeEvents();
+        defer events.deinit(std.heap.c_allocator);
+        defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        app.agent().worker.finishProcessing();
+
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_count);
+        const v2 = app.agent().session_persistence.v2.?;
+        const raw = (try v2.handle.state(arena)).usage;
+        if (provider_usage_on) {
+            const saved = try session_usage.decode(arena, raw orelse return error.TestExpectedUsage);
+            try std.testing.expect(saved == .ledger);
+            const ledger = &saved.ledger;
+            try std.testing.expectEqual(@as(usize, 1), ledger.rows().len);
+            try std.testing.expectEqualStrings("gateway", ledger.rows()[0].provider());
+            try std.testing.expectEqual(@as(?session_usage.Billing, .metered), ledger.rows()[0].billing);
+            try std.testing.expectEqual(@as(u32, 1), ledger.total(0).requests);
+            try std.testing.expectEqual(debit, ledger.total(0).usd.?);
+            try std.testing.expectEqual(@as(usize, 1), ledger.openRequests().len);
+            try std.testing.expectEqualStrings("gen_tui_compact_stop", ledger.openRequests()[0].requestId());
+        } else {
+            try std.testing.expect(raw == null);
+            try std.testing.expect(v2.usage == null);
+        }
+    }
+}
+
 test "a manual compaction summarizes the one turn fx's summary kept with reasoning the route binds" {
     // Two small turns need no notes, so the summary may ask nothing; any
     // request it sends gets a plain answer.
@@ -5548,7 +5867,7 @@ test "a fetch's status names its URL without a password or a credential's value 
     }
 }
 
-test "monitor readmission app adapter rechecks live rules and session state without agent, review model, transient grants, or hook bypass" {
+test "monitor readmission app adapter restarts without a rule, an agent, or a review model, and holds for deny rules and hooks" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -5572,25 +5891,17 @@ test "monitor readmission app adapter rechecks live rules and session state with
     const sched_5m: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"git push\"}" };
     const sched_10m: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"10m\",\"command\":\"git push\"}" };
 
-    // 1. Transient session grants on permission_engine must NEVER authorize readmission.
-    const grant_tool = try tool_admission.sessionGrantToolNameForCall(app.tool_registry, arena, sched_5m);
-    const grant_target = try app.permissionTargetForCall(arena, sched_5m);
-    try app.permission_engine.allow(alloc, grant_tool, grant_target, 0);
-    app.permission_engine.mode = .ask;
+    // 1-2. With no rule, ask and auto mode restart the saved monitor: the
+    // approval its start got covers it (R4.2). No agent, no review.
+    for ([_]PermissionMode{ .ask, .auto }) |mode| {
+        app.permission_engine.mode = mode;
+        const out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
+        try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+        try std.testing.expectEqual(command_admission.ShellAuthorizationSource.monitor_start, out.execution_authority.?.run_command.shell_allowed.source);
+    }
 
-    const no_perm_out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, no_perm_out.decision);
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.permission_required, no_perm_out.denial_reason.?);
-    try std.testing.expect(no_perm_out.execution_authority == null);
-
-    // 2. Auto mode with no covering rule/session state holds as unavailable review with zero agent/review calls.
-    app.permission_engine.mode = .auto;
-    const unavail_out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.deny, unavail_out.decision);
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, unavail_out.denial_reason.?);
-    try std.testing.expect(unavail_out.execution_authority == null);
-
-    // 3. Exact remembered session allow authorizes exact 5m schedule, while changed 10m cadence holds.
+    // 3. A remembered session allow still names its source; the authority
+    // names the exact cadence asked for.
     app.permission_engine.mode = .ask;
     const key_input: tool_admission.Input = .{
         .workspace_root = app.workspace_root,
@@ -5619,8 +5930,7 @@ test "monitor readmission app adapter rechecks live rules and session state with
     try std.testing.expectEqual(command_admission.ShellAuthorizationSource.session_state, exact_out.execution_authority.?.run_command.shell_allowed.source);
 
     const changed_cadence_out = try Runtime(FakeApp).monitorStartReadmissionOutcome(&app, app.agent(), arena, sched_10m, .{ .placement = .local });
-    try std.testing.expectEqual(ToolPermissionDecision.permission_required, changed_cadence_out.decision);
-    try std.testing.expect(changed_cadence_out.execution_authority == null);
+    try std.testing.expectEqualStrings("10m", changed_cadence_out.execution_authority.?.run_command.shell_allowed.fingerprint.monitor_every.?);
 
     // 4. Configured deny rule overrides remembered session allow.
     const deny_rules = try alloc.alloc(types.PermissionRule, 1);
@@ -5666,7 +5976,8 @@ test "monitor readmission app adapter rechecks live rules and session state with
     try std.testing.expect(app.main_agent.worker.pending_permission_request_shared == null);
     try std.testing.expect(!app.main_agent.worker.permission_request_posted.load(.acquire));
 
-    // 6. Non-monitor host (runsMonitors == false) and reviewer-configured app hold with zero review calls.
+    // 6. A reviewer-configured app restarts with zero review calls, and a
+    // non-monitor host (runsMonitors == false) holds.
     const ForbiddenReviewer = struct {
         var review_calls: usize = 0;
 
@@ -5715,8 +6026,7 @@ test "monitor readmission app adapter rechecks live rules and session state with
 
     guarded.permission_engine.mode = .auto;
     const guarded_auto = try Runtime(GuardedApp).monitorStartReadmissionOutcome(&guarded, &guarded.main_agent, arena, sched_5m, null);
-    try std.testing.expectEqual(ToolPermissionDecision.deny, guarded_auto.decision);
-    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, guarded_auto.denial_reason.?);
+    try std.testing.expectEqual(ToolPermissionDecision.once, guarded_auto.decision);
     try std.testing.expectEqual(@as(usize, 0), ForbiddenReviewer.review_calls);
 
     guarded.runs_monitors = false;

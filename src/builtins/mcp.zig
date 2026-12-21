@@ -147,7 +147,7 @@ pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeCo
 /// reads as a change at the next check (`configStamp`). A load that fails stamps what it read, and the inputs it did
 /// not get to as they are then, so the next check loads again only after a change, and the failure is said once. A
 /// load that a cancel ends stamps nothing and reads nothing more: its caller keeps no stamp of a cancelled reload.
-pub fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, stamp: ?*?u64) !NativeConfigs {
+fn loadNativeConfigsStamped(alloc: Allocator, workspace_root: []const u8, stamp: ?*?u64) !NativeConfigs {
     var parts: config_stamp.Parts = .{};
     const home = io_mod.homeDir();
     return loadStampedParts(alloc, workspace_root, home, stamp, &parts) catch |err| {
@@ -271,7 +271,7 @@ fn modsOnDisk(alloc: Allocator, home: []const u8) ?u64 {
 }
 
 /// Merges the profile's servers and the project's into `loaded`.
-pub fn mergeNativeConfigs(
+fn mergeNativeConfigs(
     alloc: Allocator,
     loaded: *NativeConfigs,
     profile: *std.ArrayList(McpServerConfig),

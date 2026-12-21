@@ -116,6 +116,16 @@ const zsh_system_files_src = [_][]const u8{
 const bash_user_files_src = [_][]const u8{ ".bash_profile", ".bash_login", ".profile", ".bashrc" };
 const bash_system_files_src = [_][]const u8{ "/etc/profile", "/etc/bash.bashrc", "/etc/bashrc" };
 
+/// Whether `name`, one path component, names a startup file that bash or zsh reads from a user's home folder or
+/// ZDOTDIR. Names compare without case, because on macOS a name that differs only in case is the same file. File
+/// tools use it to keep changes to these files on the automatic review path (`tool_admission.zig`).
+pub fn isUserStartupFileName(name: []const u8) bool {
+    for (zsh_user_files_src ++ bash_user_files_src) |file| {
+        if (std.ascii.eqlIgnoreCase(name, file)) return true;
+    }
+    return false;
+}
+
 const zsh_user_files = packed_words.pack(zsh_user_files_src);
 const zsh_system_files = packed_words.pack(zsh_system_files_src);
 const bash_user_files = packed_words.pack(bash_user_files_src);
@@ -217,7 +227,7 @@ const traced_command_names_src = [_][]const u8{
 };
 const traced_command_names = packed_words.pack(traced_command_names_src);
 
-pub const max_alias_target_len: usize = 64;
+const max_alias_target_len: usize = 64;
 
 /// A common command the startup files redefine.
 pub const RedefinedCommand = struct {

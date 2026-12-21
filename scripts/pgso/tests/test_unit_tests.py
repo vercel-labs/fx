@@ -221,8 +221,7 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertIn("reached unreachable code", first["stderr"])
 
     def test_the_retry_warning_shows_a_test_name_escaped_on_one_line(self) -> None:
-        # The deep review of #4639: the names come from the run's stderr and
-        # went into the annotation raw.
+        # The names come from the run's stderr, so the annotation escapes them.
         marker = self.root / "first-run-done"
         binary = self.write_executable(
             "fx-test",
@@ -243,9 +242,8 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertNotIn("\u202e", stdout)
 
     def test_the_retry_warning_shows_the_first_error_escaped_when_no_test_name_was_read(self) -> None:
-        # The deep review of #4661: with no failed test names, the warning
-        # shows the first run's error, which names outside text, such as a
-        # path, and this branch had no test.
+        # With no failed test names, the warning shows the first run's error,
+        # which names outside text, such as a path.
         from unittest import mock
 
         runs = [PgsoError("fx-test\x1b[2J ended\nearly \u202epath ##[add-mask]x"), {"passed": 2, "skipped": 0, "failed": 0}]
@@ -268,7 +266,7 @@ class TransformedUnitTestsTests(unittest.TestCase):
             self.assertNotIn(raw, stdout.getvalue())
 
     def test_a_test_run_that_fails_twice_keeps_both_runs_notes(self) -> None:
-        # FXC-3525: the error made from both runs' text dropped their notes.
+        # The error made from both runs' text keeps their notes.
         from unittest import mock
 
         runs = []
@@ -288,8 +286,8 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(["first note", "retry note"], raised.exception.__notes__)
 
     def test_a_run_that_passes_on_retry_keeps_the_first_errors_notes(self) -> None:
-        # The deep review of #5012: the summary and the warning kept only
-        # str(error), so the first run's notes were dropped.
+        # The summary and the warning keep the first run's notes, not only
+        # str(error).
         from unittest import mock
 
         first = PgsoError("first run ended")
@@ -310,8 +308,8 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(["::warning title=Unit tests passed only on retry::first run ended\\x0athe first run's log /tmp/u.json could not be removed"], warnings)
 
     def test_a_retry_warning_with_test_names_keeps_the_first_errors_notes(self) -> None:
-        # The ship gate of #5022: when the first run named its failed tests,
-        # the warning showed only the names and lost the first error's notes.
+        # When the first run names its failed tests, the warning shows the
+        # names and the first error's notes.
         from unittest import mock
 
         first = PgsoError("first run ended")
@@ -630,6 +628,51 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertEqual({"alpha.a.", "beta.b."}, set(first) | set(second))
         self.assertEqual(set(), set(first) & set(second))
 
+    def test_shard_filters_weight_shards_from_unit_test_weights_and_cover_five_shards(self) -> None:
+        from scripts import unit_test_shards
+
+        repo = self.root / "weighted-repo"
+        counts = {"heavy/a": 1, "heavy/b": 1, "light/c": 20, "light/d": 20, "light/e": 20, "light/f": 20}
+        for namespace, count in counts.items():
+            path = repo / "src" / f"{namespace}.zig"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(f'test "case {i}" {{}}\n' for i in range(count)))
+        files = unit_test_shards.test_files(repo / "src")
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text(files))
+        (repo / "scripts").mkdir()
+        weights_file = repo / "scripts" / unit_test_shards.WEIGHTS.name
+        weights_file.write_text(json.dumps({"run_seconds": {"heavy/a": 200.0, "heavy/b": 150.0}}))
+
+        shards = [unit_tests.shard_filters(repo, (index, 5)) for index in range(1, 6)]
+        self.assertTrue(all(shards), shards)
+        combined = [item for shard in shards for item in shard]
+        self.assertEqual(6, len(combined))
+        self.assertEqual({"heavy.a.", "heavy.b.", "light.c.", "light.d.", "light.e.", "light.f."}, set(combined))
+        heavy_a_shard = next(shard for shard in shards if "heavy.a." in shard)
+        self.assertNotIn("heavy.b.", heavy_a_shard)
+
+        weights_file.write_text(json.dumps({"run_seconds": {"heavy/a": 200.0, "gone/mod": 10.0}}))
+        with self.assertRaisesRegex(PgsoError, "unit test sharding check failed"):
+            unit_tests.shard_filters(repo, (1, 5))
+
+    def test_real_repo_five_shards_use_weights_without_omitted_or_empty_shards(self) -> None:
+        from scripts import unit_test_shards
+
+        repo_root = pathlib.Path(__file__).resolve().parents[3]
+        names = unit_test_shards.test_names(repo_root / "src")
+        files = {namespace: len(found) for namespace, found in names.items()}
+        run_seconds = unit_test_shards.read_weights(repo_root / "scripts" / unit_test_shards.WEIGHTS.name)
+        self.assertEqual([], unit_test_shards.weights_problems(files, run_seconds))
+        self.assertEqual([], unit_test_shards.problems(files, 5, names, run_seconds))
+
+        # Only run shard_filters on the real tree when src/unit_test_files.zig is current
+        # (CI writes `imports` right before unit-tests; local checkouts match when clean).
+        if not unit_test_shards.imports_problems(repo_root / "src", files):
+            shards = [unit_tests.shard_filters(repo_root, (index, 5)) for index in range(1, 6)]
+            self.assertTrue(all(shards))
+            expected = [tuple(unit_test_shards.filters(files, index - 1, 5, run_seconds)) for index in range(1, 6)]
+            self.assertEqual(expected, shards)
+
     def test_zig_build_argv_forwards_test_filters_to_install_test_and_pgso_ir(self) -> None:
         spec = ArtifactSpec(
             repo_root=self.root,
@@ -710,6 +753,8 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
             )
 
         self.assertEqual("1/3", summary["shard"])
+        summary_file = self.root / "sharded-out" / "unit-summary.json"
+        self.assertEqual(summary, json.loads(summary_file.read_text()))
         self.assertEqual(2, len(seen_build_argvs))
         for argv in seen_build_argvs:
             for item in expected_filters:

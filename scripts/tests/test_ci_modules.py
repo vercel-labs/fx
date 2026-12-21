@@ -171,8 +171,8 @@ class CiModulesTests(unittest.TestCase):
                 self.assertFalse(ci_runs_the_list(text))
 
     def test_a_comment_that_names_the_step_is_not_the_step(self) -> None:
-        # The deep review of #6030: the step's text matched with its name line
-        # at the end of a longer line, here a comment in a renamed step.
+        # The step's name line does not match at the end of a longer line,
+        # here a comment in a renamed step.
         ci = CI.read_text(encoding="utf-8")
         renamed = ci.replace(STEP_NAME, f"      - name: Test scripts\n        #{STEP_NAME}", 1)
         self.assertIn(STEP, renamed)

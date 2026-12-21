@@ -160,13 +160,13 @@ const ViewportCursorResult = struct {
     last_row_ended: bool = false,
     /// The last row is ended, but the cursor stays at the end of its text,
     /// because the row is the area's last: the line end is still owed, so an
-    /// append from the cursor writes it first (FXC-4077).
+    /// append from the cursor writes it first.
     line_end_owed: bool = false,
 };
 
 const TranscriptPreparationSource = source_preparation.TranscriptPreparationSource;
 
-pub const MeasuredHistoryEndpoint = struct {
+const MeasuredHistoryEndpoint = struct {
     span_start_flow_offset: usize,
     flow_offset: usize,
     hard_row_cols: u16,
@@ -183,7 +183,7 @@ pub const MeasuredHistoryOriginProjection = struct {
     current_cols: u16,
 };
 
-pub const MeasuredResizeTargetProvenance = enum {
+const MeasuredResizeTargetProvenance = enum {
     none,
     stable,
     recovering,
@@ -1134,6 +1134,7 @@ pub const PreparedTranscriptSurfacePaint = struct {
     source_line_visual_rows: []const u16 = &.{},
     source_line_provenance: []const transcript_blocks.LineProvenance = &.{},
     source_visual_row_offsets: []const u32 = &.{},
+    flow_prefix: source_preparation.FlowPrefixIdentity = .{},
     selected_visible_lines: std.ArrayList(VisibleTranscriptLine) = .empty,
     selected_line_visual_rows: std.ArrayList(u16) = .empty,
     selected_line_provenance: std.ArrayList(transcript_blocks.LineProvenance) = .empty,
@@ -1256,13 +1257,6 @@ pub const PreparedTranscriptSurfacePaint = struct {
             self.source_line_provenance
         else
             self.line_provenance.items;
-    }
-
-    pub fn rowProvenance(self: *const PreparedTranscriptSurfacePaint, row: u16) ?transcript_blocks.LineProvenance {
-        for (self.row_provenance.items) |item| {
-            if (item.row == row) return item.source;
-        }
-        return null;
     }
 
     pub fn projectionArea(self: *const PreparedTranscriptSurfacePaint) render_engine.frame_layout.FrameRect {
@@ -1734,13 +1728,27 @@ fn resolveResizeHistoryTarget(
     return target;
 }
 
-fn visualRowsBeforeFlowOffset(
+pub fn visualRowsBeforeFlowOffset(
     prepared: *const PreparedTranscriptSurfacePaint,
     flow_offset: usize,
 ) u32 {
     if (flow_offset == 0) return 0;
     if (flow_offset >= prepared.bytes.len) return prepared.sourceTotalVisualRows();
     const lines = prepared.sourceVisibleLines();
+    const offsets = prepared.source_visual_row_offsets;
+    if (offsets.len == lines.len + 1) {
+        var lo: usize = 0;
+        var hi: usize = lines.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (lines[mid]) {
+                .transcript => |t| {
+                    if (t.ref.ref.start < flow_offset) lo = mid + 1 else hi = mid;
+                },
+                .folded_line => break,
+            }
+        } else return offsets[lo];
+    }
     const visual_rows = prepared.sourceVisualRows();
     var rows: u32 = 0;
     for (lines, 0..) |line, index| {
@@ -1833,6 +1841,7 @@ fn prepareTranscriptSurfacePaintInternal(
     var prepared = PreparedTranscriptSurfacePaint{
         .bytes = @constCast(transcript_bytes),
         .owns_bytes = false,
+        .flow_prefix = source.flow_prefix,
         .selection = empty_selection,
         .bottom_reserved_rows = reserved_bottom_rows,
         .tracked_entry_id = tracked_entry_id,
@@ -2471,7 +2480,7 @@ pub fn reprojectPreparedTranscriptForVisualOffset(
     }
 }
 
-pub const PreparedTranscriptProjection = struct {
+const PreparedTranscriptProjection = struct {
     flow_end: ?usize,
 };
 
@@ -2606,7 +2615,7 @@ const PreparedProjectionBoundary = struct {
     line_terminated: bool,
 };
 
-pub const PreparedControlBoundary = struct {
+const PreparedControlBoundary = struct {
     resume_bytes: []u8 = &.{},
     steady_bytes: []u8 = &.{},
     cursor_col: u16 = 1,
@@ -3108,7 +3117,7 @@ pub fn seedPreparedPresentationBoundary(
 
 /// Returns allocator-owned terminal-wire bytes when boundary state or LF is
 /// present. An empty slice means the raw source slice is LF-free and wire-safe.
-pub fn prepareTranscriptDocumentAppendBytes(
+fn prepareTranscriptDocumentAppendBytes(
     alloc: Allocator,
     bytes: []const u8,
     cols: u16,
@@ -3176,7 +3185,7 @@ pub const FrameProofCell = struct {
 /// `first_row` at `cols` columns, at most `max_rows` (`run`), with the
 /// presentation state at `first_row` (`state`), as the runtime measured them
 /// for one frame. Owns the state's resume bytes.
-pub const MeasuredScreenProof = struct {
+const MeasuredScreenProof = struct {
     flow: []const u8,
     first_row: u32,
     area_top: u16,
@@ -3206,7 +3215,7 @@ pub const MeasuredScreenProof = struct {
 /// `raw_start` it resumes the emulator there and feeds only the bytes after
 /// it, instead of the whole flow before the append. The caller guarantees
 /// `bytes[0..known.offset]` are the bytes `known` was computed from.
-pub fn prepareTranscriptDocumentAppendFrom(
+fn prepareTranscriptDocumentAppendFrom(
     alloc: Allocator,
     bytes: []const u8,
     cols: u16,
@@ -3448,7 +3457,7 @@ pub fn prepareResumeDocumentAppend(
     return result;
 }
 
-pub fn prepareResetReplayDocument(
+fn prepareResetReplayDocument(
     self: anytype,
     alloc: Allocator,
     transcript_bytes: []const u8,
@@ -3463,7 +3472,7 @@ pub fn prepareResetReplayDocument(
 
 /// A reset replay document and its `DocumentSkip`. `bytes` owns the
 /// document, `bytes[0..document_len]`, followed by the skip's resume bytes.
-pub const ResetReplayDocument = struct {
+const ResetReplayDocument = struct {
     bytes: []u8 = &.{},
     document_len: usize = 0,
     skip: ?render_engine.frame_scroll_plan.DocumentSkip = null,
@@ -3484,7 +3493,7 @@ pub const ResetReplayDocument = struct {
 /// exactly that many rows after its last row, so the rows it scrolls are
 /// the rows the frame counts above the screen. A line feed that ends the
 /// last line is one of them, also when the cursor stays on that row because
-/// it is the transcript area's last (FXC-3766). `last_row_ended` is the
+/// it is the transcript area's last. `last_row_ended` is the
 /// frame's cursor result's (`ViewportCursorResult.last_row_ended`).
 pub fn prepareResetReplayDocumentWithSkip(
     self: anytype,
@@ -3961,7 +3970,7 @@ pub fn paintPreparedTranscriptIntoSurface(
     return result;
 }
 
-pub fn paintTranscriptIntoSurface(
+fn paintTranscriptIntoSurface(
     self: anytype,
     alloc: Allocator,
     surface: *frame_surface.FrameSurface,
@@ -4980,9 +4989,8 @@ test "transcript paint row traces stay metadata only" {
 }
 
 test "the transcript's grids read past a link or a mark flood longer than the engine reads" {
-    // From #4644's deep review: a resize or a scroll reads the transcript's
-    // bytes again in these grids, which failed on such a link or flood and
-    // ended fx.
+    // A resize or a scroll reads the transcript's bytes again in these grids,
+    // so such a link or flood must never fail them and end fx.
     const alloc = std.testing.allocator;
     const long_link = "\x1b]8;;https://example.com/" ++ text_utils.repeat("x", vt_emulator.max_string_bytes) ++ "\x1b\\";
     const bytes = "a" ++ long_link ++ "b\x1b]8;;\x1b\\e" ++ text_utils.repeat("\u{0301}", 40) ++ "f";
@@ -5002,7 +5010,7 @@ test "the transcript's grids read past a link or a mark flood longer than the en
 }
 
 test "the transcript's append and reset grids read past a link longer than the engine reads" {
-    // From #4695's review: the control cursor, the resume append, and the
+    // The control cursor, the resume append, and the
     // reset replay each read the transcript's bytes in a grid of their own.
     const alloc = std.testing.allocator;
     const long_link = "\x1b]8;;https://example.com/" ++ text_utils.repeat("x", vt_emulator.max_string_bytes) ++ "\x1b\\";
@@ -5064,8 +5072,7 @@ test "a reset replay whose last row lands on the transcript area's last row scro
     // 30 lines on a 12-row screen whose transcript area ends at row 10, the
     // flow ending with a line feed: the cursor stays on row 10, the area's
     // last, but the replay's last line still ends with a line feed. The
-    // replay must leave line 30 on row 10, so exactly 20 rows scroll
-    // (FXC-3766).
+    // replay must leave line 30 on row 10, so exactly 20 rows scroll.
     const alloc = std.testing.allocator;
     const text = try numberedLinesForTest(alloc, 30);
     defer alloc.free(text);
@@ -5088,7 +5095,7 @@ test "a reset replay whose last row lands on the transcript area's last row scro
 }
 
 test "a reset replay moves down as many rows as before except where its last row is the area's last and ends with a line feed" {
-    // Before FXC-3766 the replay moved down `rows - cursor row` after its
+    // The older replay moved down `rows - cursor row` after its
     // last line, and the cursor rule (`calculateViewportCursor`) keeps the
     // cursor on the last row when that row is the area's last. Every other
     // geometry must give the same line feeds as then, so the replays of a
@@ -5136,7 +5143,7 @@ test "a reset replay moves down as many rows as before except where its last row
 test "the cursor owes the last row's line end only when that ended row is the area's last" {
     // An append from the cursor writes the owed line end first, so it writes
     // one more line feed than before exactly in these cases, and the same
-    // bytes everywhere else (FXC-4077). The cursor itself does not move.
+    // bytes everywhere else. The cursor itself does not move.
     var owed_cases: usize = 0;
     var rows: u16 = 2;
     while (rows <= 14) : (rows += 1) {

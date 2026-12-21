@@ -802,7 +802,7 @@ fn fetchAccountId(
     access_token: []const u8,
     outlives_cancel: bool,
 ) ![]u8 {
-    // userinfo has no personal identity for a Team token (#461).
+    // userinfo has no personal identity for a Team token.
     if (try teamPrincipalId(alloc, access_token)) |team_id| return team_id;
 
     const endpoint_url = try configuredEndpoint(alloc, e2e_userinfo_url_env, userinfo_url);
@@ -1085,7 +1085,7 @@ fn testAccessToken(alloc: Allocator, payload: []const u8) ![]u8 {
 }
 
 /// A userinfo endpoint that counts its requests. With `refuse_all` it answers
-/// 403, as the reporters of #461 say xAI's does for a Team token.
+/// 403, as xAI's does for a Team token.
 const TestUserInfo = struct {
     refuse_all: bool,
     requests: usize = 0,

@@ -506,7 +506,7 @@ test "every saved input of the model_reasoning_binding fuzz target starts with t
 }
 
 /// Whether `model` takes OpenAI's `promptCacheOptions`: GPT-5.6 and later.
-pub fn takesPromptCacheOptions(model: []const u8) bool {
+fn takesPromptCacheOptions(model: []const u8) bool {
     const prefix = "openai/gpt-";
     if (!std.mem.startsWith(u8, model, prefix)) return false;
     const version = model[prefix.len..];
@@ -575,7 +575,7 @@ fn isAnthropicMillionContext(model: []const u8) bool {
     return false;
 }
 
-pub fn contextWindowSize(model: []const u8) ?u32 {
+fn contextWindowSize(model: []const u8) ?u32 {
     if (std.mem.startsWith(u8, model, "anthropic/")) {
         return if (isAnthropicMillionContext(model))
             anthropic_million_context_tokens

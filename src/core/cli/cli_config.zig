@@ -31,7 +31,7 @@ const Allocator = std.mem.Allocator;
 fn profileDisplay() []const u8 {
     return profile_paths.displayText("~/.fx/settings.json");
 }
-pub const project_display = ".fx.json";
+const project_display = ".fx.json";
 
 pub const Action = enum { list, get, set, unset, schema };
 
@@ -735,7 +735,7 @@ pub fn load(
 }
 
 /// A key's value in a run, as `fx config` reports it.
-pub const Effective = union(enum) {
+const Effective = union(enum) {
     /// fx resolves the key where `fx config` doesn't look, so it reports the
     /// value the files set.
     unresolved,
@@ -757,7 +757,7 @@ fn includedKeys(comptime keys: []const []const u8) []const []const u8 {
 
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
-pub const resolved_keys = includedKeys(&.{
+const resolved_keys = includedKeys(&.{
     "auto_compact_percent",             "auto_upgrade",                   "cache_warming",
     "collapse_tool_calls",              "context",                        "effort",
     "experimental.hooks",               "experimental.intercom",          "experimental.monitor",
@@ -789,7 +789,7 @@ const files_only_keys = includedKeys(&.{
 /// The value a run uses for `key`, read from a state that
 /// `startup_state.resolveSettings` filled; `provider` is the provider the run
 /// selects. Strings borrow from `state`, and `arena` holds anything built here.
-pub fn effectiveValue(
+fn effectiveValue(
     arena: Allocator,
     state: *const startup_state.StartupState,
     provider: model_provider.ProviderId,

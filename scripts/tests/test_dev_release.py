@@ -224,9 +224,9 @@ class WorkflowJobsTests(unittest.TestCase):
         )
 
     def test_jobs_refuses_a_line_that_is_no_job_header(self) -> None:
-        # The deep review of #6384: `  publish:#note`, which YAML does not
-        # read as job publish, folded into the job above, so a check of that
-        # job read publish's lines as its own.
+        # YAML does not read `  publish:#note` as job publish, so it would
+        # fold into the job above, and a check of that job would read
+        # publish's lines as its own.
         with self.assertRaisesRegex(AssertionError, "no job header"):
             workflow_jobs("jobs:\n  a:\n    runs-on: x\n  publish:#note\n    runs-on: y\n")
         with self.assertRaisesRegex(AssertionError, "no job at two-space indent"):
@@ -443,9 +443,8 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertLess(channel, decide)
 
     def test_a_deeper_copy_of_the_decide_step_name_does_not_move_the_decision(self) -> None:
-        # A gate after the deep review of #6054 found the same raw-name lookup
-        # here: a deeper copy of a step's name, as in a block scalar, stood for
-        # the step.
+        # A deeper copy of a step's name, as in a block scalar, does not stand
+        # for the step.
         publish = self.jobs["publish"]
         channel_line = f"      - name: {CHANNEL_STEP}\n"
         decoy = publish.replace(channel_line, f"{DOC_STEP}          - name: {DECIDE_STEP}\n{channel_line}", 1)
@@ -469,8 +468,8 @@ class DevReleaseScheduleTests(unittest.TestCase):
                 self.assertNotIn(scope.split(":")[0], job_permissions(broken))
 
     def test_the_permissions_reader_refuses_what_yaml_refuses(self) -> None:
-        # The deep review of #6524: job_key read the permissions as text, so a
-        # scope under a one-line value or a scope given twice counted.
+        # Reading the permissions as text would count a scope under a
+        # one-line value or a scope given twice.
         self.assertEqual({"actions": "read"}, job_permissions("    permissions: # least\n      actions: read # why\n    steps:\n"))
         self.assertEqual({}, job_permissions("    runs-on: x\n"))
         for job, message in (
@@ -552,9 +551,9 @@ class CiDevGateTests(unittest.TestCase):
         self.assertTrue(has_dev_gate_input(self.workflow))
 
     def test_the_dev_gate_reader_reads_only_the_whole_trigger_header(self) -> None:
-        # The deep review of #6384: the workflow_call block was read from
-        # `  workflow_call:\n` anywhere in on:, so a comment after the header
-        # failed a workflow GitHub reads well. A `#` glued to the colon is no
+        # The workflow_call block is not read from `  workflow_call:\n`
+        # anywhere in on:, so a comment after the header passes, as GitHub
+        # reads it. A `#` glued to the colon is no
         # trigger, as YAML reads it.
         self.assertIn("\n  workflow_call:\n", self.workflow)
         self.assertTrue(has_dev_gate_input(self.workflow.replace("\n  workflow_call:\n", "\n  workflow_call: # Dev Release\n", 1)))
@@ -577,8 +576,6 @@ class CiDevGateTests(unittest.TestCase):
             self.assertIn(required, names)
 
     def test_the_name_reader_reads_the_name_without_its_comment(self) -> None:
-        # The deep review of #6760: a comment after a job's `name:` read as
-        # part of the check name.
         self.assertEqual("Build & Test", job_name("    name: Build & Test # required\n    runs-on: x\n"))
         self.assertEqual("", job_name("    name: # none\n    runs-on: x\n"))
         self.assertEqual("", job_name("    runs-on: x\n    steps:\n      - name: deeper\n"))
@@ -590,9 +587,8 @@ class CiDevGateTests(unittest.TestCase):
         self.assertTrue(separates_dev_gate_runs(self.workflow))
 
     def test_the_concurrency_reader_reads_no_comment_as_part_of_a_value(self) -> None:
-        # The deep review of #6760: `group: (.*)` read a comment as part of
-        # the group, so a group that names the dev gate only in a comment
-        # passed.
+        # `group: (.*)` would read a comment as part of the group, so a group
+        # that names the dev gate only in a comment would pass.
         group = re.search(r"(?m)^  group: .*$", self.workflow)
         self.assertIsNotNone(group)
         dev_gate = "inputs.dev_gate && format('ci-dev-gate-{0}', github.run_id)"

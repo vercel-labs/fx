@@ -86,6 +86,15 @@ class Scenario:
     # The exit code a direct command must return, such as 1 for a doctor
     # run in a training home that has no credential.
     expected_exit: int = 0
+    workload_file: str | None = None
+
+    @property
+    def kind(self) -> str:
+        if self.test_file is not None:
+            return "e2e"
+        if self.workload_file is not None:
+            return "workload"
+        return "direct"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,6 +112,14 @@ class Corpus:
             scenario.test_file
             for scenario in self.scenarios
             if scenario.test_file is not None
+        )
+
+    @property
+    def training_workload_files(self) -> tuple[str, ...]:
+        return tuple(
+            scenario.workload_file
+            for scenario in self.scenarios
+            if scenario.workload_file is not None
         )
 
     @property
@@ -225,6 +242,7 @@ def _parse_scenario(
     *,
     defaults: Mapping[str, object],
     repo_root: pathlib.Path,
+    phase: str = "training",
 ) -> Scenario:
     values = dict(defaults)
     values.update(_mapping(raw, "scenario"))
@@ -301,6 +319,11 @@ def _parse_scenario(
         )
 
     test_file = values.get("test_file")
+    workload_file = values.get("workload_file")
+    if test_file is not None and workload_file is not None:
+        raise PgsoError(
+            f"scenario {name} cannot set both test_file and workload_file"
+        )
     if test_file is not None:
         if not isinstance(test_file, str) or pathlib.Path(test_file).name != test_file:
             raise PgsoError(f"invalid corpus test file: {test_file!r}")
@@ -322,18 +345,63 @@ def _parse_scenario(
             raise PgsoError(f"could not read E2E test file: {path_error(expected_test, error)}") from error
         if not found:
             raise PgsoError(f"test file does not exist: {test_file}")
-    if profile_runs != 1 and (
-        argv[0] != "{binary}"
-        or test_file is not None
-        or requires_tmux
-        or allow_keychain
-    ):
+    if workload_file is not None:
+        if phase != "training":
+            raise PgsoError(
+                f"workload scenario {name} is only supported in training scenarios"
+            )
+        if (
+            not isinstance(workload_file, str)
+            or pathlib.Path(workload_file).name != workload_file
+            or not workload_file.endswith(".ts")
+            or workload_file.endswith(".test.ts")
+        ):
+            raise PgsoError(f"invalid corpus workload file: {workload_file!r}")
+        if cwd != "scripts/pgso/workloads":
+            raise PgsoError(
+                f"workload scenario {name} cwd must be scripts/pgso/workloads"
+            )
+        expected_argv = (
+            "bun",
+            "run",
+            f"./{workload_file}",
+            "{binary}",
+        )
+        if argv != expected_argv:
+            raise PgsoError(f"scenario {name} workload command mismatch")
+        if allow_keychain:
+            raise PgsoError(
+                f"workload scenario {name} cannot request Keychain access"
+            )
+        expected_workload = repo_root / "scripts" / "pgso" / "workloads" / workload_file
+        try:
+            found = checked_is_file(expected_workload)
+        except OSError as error:
+            raise PgsoError(f"could not read workload file: {path_error(expected_workload, error)}") from error
+        if not found:
+            raise PgsoError(f"workload file does not exist: {workload_file}")
+
+    direct_profile_runs_ok = (
+        argv[0] == "{binary}"
+        and test_file is None
+        and workload_file is None
+        and not requires_tmux
+        and not allow_keychain
+    )
+    workload_profile_runs_ok = (
+        workload_file is not None
+        and not allow_keychain
+    )
+    if profile_runs != 1 and not (direct_profile_runs_ok or workload_profile_runs_ok):
         raise PgsoError(
             f"scenario {name} profile_runs is only supported for "
-            "noninteractive direct training commands without Keychain access"
+            "noninteractive direct training commands and training workloads "
+            "without Keychain access"
         )
 
-    if expected_exit != 0 and (argv[0] != "{binary}" or test_file is not None):
+    if expected_exit != 0 and (
+        argv[0] != "{binary}" or test_file is not None or workload_file is not None
+    ):
         raise PgsoError(
             f"scenario {name} expected_exit is only supported for direct "
             "training commands"
@@ -354,6 +422,7 @@ def _parse_scenario(
         test_file=test_file,
         profile_runs=profile_runs,
         expected_exit=expected_exit,
+        workload_file=workload_file,
     )
 
 
@@ -361,6 +430,11 @@ def _e2e_test_files(folder: pathlib.Path) -> set[str]:
     """The names of the `*.test.ts` entries in `folder` (`matching_names`):
     a locked tests/e2e is an error, not one with no test files."""
     return matching_names(folder, "*.test.ts")
+
+
+def _workload_files(folder: pathlib.Path) -> set[str]:
+    """The names of the root `*.ts` entries in `folder` (`matching_names`)."""
+    return matching_names(folder, "*.ts")
 
 
 def load_corpus(
@@ -395,14 +469,14 @@ def load_corpus(
     if not isinstance(raw_scenarios, list) or not raw_scenarios:
         raise PgsoError("corpus scenarios must be a nonempty list")
     scenarios = tuple(
-        _parse_scenario(raw, defaults=defaults, repo_root=root)
+        _parse_scenario(raw, defaults=defaults, repo_root=root, phase="training")
         for raw in raw_scenarios
     )
     raw_verification_scenarios = document.get("verification_scenarios", [])
     if not isinstance(raw_verification_scenarios, list):
         raise PgsoError("verification_scenarios must be a list")
     verification_scenarios = tuple(
-        _parse_scenario(raw, defaults=defaults, repo_root=root)
+        _parse_scenario(raw, defaults=defaults, repo_root=root, phase="verification")
         for raw in raw_verification_scenarios
     )
     candidate_scenarios = (*scenarios, *verification_scenarios)
@@ -417,6 +491,26 @@ def load_corpus(
     ]
     if len(set(test_files)) != len(test_files):
         raise PgsoError("duplicate corpus test file")
+    workload_files = [
+        scenario.workload_file
+        for scenario in scenarios
+        if scenario.workload_file is not None
+    ]
+    if len(set(workload_files)) != len(workload_files):
+        raise PgsoError("duplicate corpus workload file")
+    workloads_dir = root / "scripts" / "pgso" / "workloads"
+    try:
+        discovered_workload_files = _workload_files(workloads_dir)
+    except OSError as error:
+        raise PgsoError(
+            f"could not read workload folder: {path_error(workloads_dir, error)}"
+        ) from error
+    unclassified_workloads = sorted(discovered_workload_files - set(workload_files))
+    if unclassified_workloads:
+        label = "file" if len(unclassified_workloads) == 1 else "files"
+        raise PgsoError(
+            f"unclassified PGSO workload {label}: " + ", ".join(unclassified_workloads)
+        )
     duplicated_exclusions = set(test_files) & set(exclusions)
     if duplicated_exclusions:
         raise PgsoError(
@@ -448,7 +542,9 @@ def load_corpus(
     direct_commands = {
         scenario.argv[1:]
         for scenario in scenarios
-        if scenario.argv[0] == "{binary}" and scenario.test_file is None
+        if scenario.argv[0] == "{binary}"
+        and scenario.test_file is None
+        and scenario.workload_file is None
     }
     for required in REQUIRED_DIRECT_COMMANDS:
         if required not in direct_commands:
@@ -863,18 +959,24 @@ def _execute_scenario(
     run_count: int = 1,
     attempt_index: int = 0,
 ) -> CommandResult:
-    scenario_home = runtime_home / scenario.name
+    scenario_home_name = (
+        f"{scenario.name}-run-{run_index + 1:03d}"
+        if scenario.workload_file is not None and run_count > 1
+        else scenario.name
+    )
+    scenario_home = runtime_home / scenario_home_name
     _prepare_runtime_home(scenario_home, allow_keychain=scenario.allow_keychain)
-    environment.update(_scenario_environment(scenario_home))
+    run_environment = dict(environment)
+    run_environment.update(_scenario_environment(scenario_home))
     for key in scenario.env_unset:
-        environment.pop(key, None)
-    environment.update(dict(scenario.env_set))
-    environment["HOME"] = str(scenario_home)
-    environment["FX_E2E_DISABLE_DOTENV"] = "1"
+        run_environment.pop(key, None)
+    run_environment.update(dict(scenario.env_set))
+    run_environment["HOME"] = str(scenario_home)
+    run_environment["FX_E2E_DISABLE_DOTENV"] = "1"
     tmux_dir: pathlib.Path | None = None
     if scenario.requires_tmux:
         tmux_dir = _new_tmux_dir()
-        environment["TMUX_TMPDIR"] = str(tmux_dir)
+        run_environment["TMUX_TMPDIR"] = str(tmux_dir)
 
     primary_error: BaseException | None = None
     try:
@@ -888,7 +990,7 @@ def _execute_scenario(
         return command_runner(
             _scenario_argv(scenario, canonical, bun),
             cwd=_resolve_cwd(corpus.repo_root, scenario.cwd),
-            env=environment,
+            env=run_environment,
             timeout_s=scenario.timeout_seconds,
             log_path=log_dir / f"{log_name}.json",
             allowed_returncodes=(scenario.expected_exit,),
@@ -899,7 +1001,7 @@ def _execute_scenario(
     finally:
         if tmux_dir is not None:
             try:
-                _cleanup_tmux(environment, tmux_dir)
+                _cleanup_tmux(run_environment, tmux_dir)
             except Exception as cleanup_error:
                 if primary_error is None:
                     raise
@@ -1347,6 +1449,14 @@ def _list_line(*fields: str) -> str:
     return line
 
 
+def _scenario_owner(scenario: Scenario) -> str:
+    if scenario.test_file is not None:
+        return scenario.test_file
+    if scenario.workload_file is not None:
+        return f"workload:{scenario.workload_file}"
+    return "direct"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Inspect the fx PGSO corpus")
     parser.add_argument(
@@ -1360,10 +1470,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("only --list is supported by this module")
     try:
         # A manifest that is missing or wrong is an error that names
-        # outside text, such as its path, not a traceback (the gate of #4639).
+        # outside text, such as its path, not a traceback.
         corpus = load_corpus(arguments.manifest)
-        lines = [_list_line("training", scenario.name, scenario.test_file or "direct") for scenario in corpus.scenarios]
-        lines += [_list_line("verification", scenario.name, scenario.test_file or "direct") for scenario in corpus.verification_scenarios]
+        lines = [_list_line("training", scenario.name, _scenario_owner(scenario)) for scenario in corpus.scenarios]
+        lines += [_list_line("verification", scenario.name, _scenario_owner(scenario)) for scenario in corpus.verification_scenarios]
         lines.append("intentional exclusions:")
         lines += [_list_line(test_file, reason) for test_file, reason in corpus.intentional_exclusions]
         show_result("".join(f"{line}\n" for line in lines))

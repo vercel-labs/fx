@@ -28,7 +28,7 @@ const Allocator = std.mem.Allocator;
 pub const max_key_bytes = 8 * 1024;
 pub const public_origin = "https://ai-gateway.vercel.sh";
 pub const max_base_url_bytes = public_origin.len + 1;
-pub const max_loopback_bytes = "http://127.0.0.1:65535/".len;
+const max_loopback_bytes = "http://127.0.0.1:65535/".len;
 pub const max_key_file_name_bytes = 64;
 
 /// The path every Gateway chat request takes under the base URL.
@@ -195,7 +195,7 @@ pub fn validateKey(bytes: []const u8) LoadError![]const u8 {
 /// environment's base URL override, or null when it is not there. A file
 /// that is not a JSON object has no setting: fx ignores such a profile and
 /// says so. The addresses are allocated from `alloc`.
-pub fn fromSettings(alloc: Allocator, bytes: []const u8, base_url_override: ?[]const u8) Allocator.Error!Setting {
+fn fromSettings(alloc: Allocator, bytes: []const u8, base_url_override: ?[]const u8) Allocator.Error!Setting {
     return fromProfile(alloc, bytes, base_url_override, null);
 }
 

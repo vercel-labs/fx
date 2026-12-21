@@ -48,7 +48,7 @@ pub const Geometry = struct {
     }
 };
 
-pub const InputPointerPosition = struct {
+const InputPointerPosition = struct {
     row_index: usize,
     content_column: usize,
 };
@@ -58,7 +58,7 @@ pub const Cursor = struct {
     col: u16,
 };
 
-pub const ComposedFooterRow = struct {
+const ComposedFooterRow = struct {
     row: u16,
     text: std.ArrayList(u8) = .empty,
 
@@ -113,7 +113,7 @@ pub const FooterViewport = struct {
     rows: std.ArrayList(ComposedFooterRow) = .empty,
     cursor: Cursor = .{ .row = 1, .col = 1 },
     cursor_visible: bool = true,
-    /// True after `beginFrame` establishes valid footer geometry. Erasing
+    /// True after `installComposedFrame` establishes valid footer geometry. Erasing
     /// earlier would start at row 1 and wipe pre-fx shell scrollback.
     has_frame: bool = false,
     /// Set when transcript/body rendering emits a clear that can touch
@@ -134,14 +134,6 @@ pub const FooterViewport = struct {
     fn clearRows(self: *FooterViewport, alloc: Allocator) void {
         for (self.rows.items) |*row| row.deinit(alloc);
         self.rows.clearRetainingCapacity();
-    }
-
-    pub fn beginFrame(self: *FooterViewport, alloc: Allocator, geometry: Geometry) void {
-        self.clearRows(alloc);
-        self.geometry = geometry;
-        self.cursor = .{ .row = geometry.input_base, .col = 1 };
-        self.cursor_visible = true;
-        self.has_frame = true;
     }
 
     pub fn installComposedFrame(
@@ -173,10 +165,6 @@ pub const FooterViewport = struct {
     pub fn setCursor(self: *FooterViewport, row: u16, col: u16) void {
         self.cursor = .{ .row = row, .col = col };
         self.cursor_visible = true;
-    }
-
-    pub fn hideCursor(self: *FooterViewport) void {
-        self.cursor_visible = false;
     }
 
     pub fn eraseCurrentFrame(self: *FooterViewport, shell: anytype, metrics: *Metrics) !void {

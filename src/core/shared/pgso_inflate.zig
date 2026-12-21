@@ -2,7 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const flate = std.compress.flate;
 
-pub const PostInflateFn = *const fn (
+const PostInflateFn = *const fn (
     dst_ptr: [*]u8,
     dst_len: usize,
     ctx: ?*const anyopaque,

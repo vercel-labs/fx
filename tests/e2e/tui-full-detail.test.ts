@@ -14,7 +14,7 @@ const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewaySse, startFakeGa
   hasEmptyComposer,
 } = await import("./tmux-helpers");
 
-const { FX_BIN } = await import("../evals/eval-helpers");
+const { FX_BIN, makeSkillFixtureRoot } = await import("../evals/eval-helpers");
 const TIMEOUT = 30_000;
 // The hint row Ctrl+O shows at the bottom; it also says Ctrl+O is open.
 const HINT = "esc close · pgup/pgdn scroll";
@@ -141,7 +141,7 @@ function setup(
   responses: (Response | ((body: string) => Response | Promise<Response>))[],
   options: Parameters<typeof startFakeGateway>[1] = {},
 ) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-full-detail-")));
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
@@ -369,7 +369,7 @@ describe("Ctrl+O full detail", () => {
         ["┃ Try the blocked route"],
         ["Blocked by the content filter · retrying (try 2)"],
         [`    gateway · ${MODEL} · content filter`],
-        ["Connection lost · retrying (try 3)"],
+        ["Response ended early · retrying (try 3)"],
         [`    gateway · ${MODEL} · interrupted`],
         ["Recovered answer."],
         [MODEL, "in 90", "out 4", "recovered on try 3", genId(9)],
@@ -1021,7 +1021,7 @@ describe("Ctrl+O full detail", () => {
   test.skipIf(!tmuxAvailable())("a toolbox run of web_fetch shows no credential of its URL in Ctrl+O, carried or refused, live and after a resume", async () => {
     // A field toolbox does not take, a URL outside `arguments`, spaces around
     // the run's name, which toolbox keeps, and a run of toolbox that carries
-    // the fetch (FXC-4706). None of them runs, so nothing reaches the network.
+    // the fetch. None of them runs, so nothing reaches the network.
     const httpUrl = "http://alice:hunter2@example.com/a";
     const httpsUrl = "https://alice:hunter2@example.com/p?token=tok_secret_99";
     const runs = [

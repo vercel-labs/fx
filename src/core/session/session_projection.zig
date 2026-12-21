@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const manifest_max_bytes: usize = 64 * 1024;
-pub const checkpoint_max_bytes: usize = 32 * 1024 * 1024;
+const checkpoint_max_bytes: usize = 32 * 1024 * 1024;
 pub const Digest = [Sha256.digest_length]u8;
 
 pub const Manifest = struct {
@@ -287,7 +287,7 @@ fn decodeCheckpointImpl(alloc: Allocator, bytes: []const u8) !Checkpoint {
     return checkpoint;
 }
 
-pub fn validateCheckpointReference(
+fn validateCheckpointReference(
     manifest: Manifest,
     checkpoint_bytes: []const u8,
     checkpoint: Checkpoint,

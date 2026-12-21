@@ -47,7 +47,7 @@ pub const LifecycleContext = struct {
     }
 };
 
-pub const StopCheckpoint = struct {
+const StopCheckpoint = struct {
     turn_id: u64,
     step_index: usize,
     assistant_text: []const u8,
@@ -55,14 +55,14 @@ pub const StopCheckpoint = struct {
     can_continue: bool,
 };
 
-pub const PostTurnEndCheckpoint = struct {
+const PostTurnEndCheckpoint = struct {
     turn_id: u64,
     outcome: types.TurnPresentationOutcome,
     provider_disposition: ?types.ProviderCompletionDisposition,
     monitor_events_only: bool = false,
 };
 
-pub const AttentionRequiredCheckpoint = struct {
+const AttentionRequiredCheckpoint = struct {
     turn_id: u64,
     kind: hooks.AttentionKind,
 };
@@ -98,17 +98,6 @@ pub const PreparedToolCall = union(enum) {
         };
     }
 
-    pub fn takeBlockedOutput(self: *PreparedToolCall) ?[]u8 {
-        return switch (self.*) {
-            .blocked => |*blocked| blk: {
-                const output = blocked.model_output;
-                blocked.model_output = null;
-                break :blk output;
-            },
-            else => null,
-        };
-    }
-
     pub fn deinit(self: *PreparedToolCall, alloc: Allocator) void {
         switch (self.*) {
             .provider_executed => |tool_call| types.freeToolCall(alloc, tool_call),
@@ -119,16 +108,6 @@ pub const PreparedToolCall = union(enum) {
             },
         }
         self.* = undefined;
-    }
-
-    pub fn deinitOutput(self: *PreparedToolCall, alloc: Allocator) void {
-        switch (self.*) {
-            .blocked => |*blocked| {
-                if (blocked.model_output) |output| alloc.free(output);
-                blocked.model_output = null;
-            },
-            else => {},
-        }
     }
 };
 

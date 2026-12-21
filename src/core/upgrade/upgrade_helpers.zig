@@ -484,7 +484,7 @@ fn fetchTextWithin(
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
-pub const DownloadProgress = struct {
+const DownloadProgress = struct {
     ctx: *anyopaque,
     start: *const fn (*anyopaque, ?u64) void,
     update: *const fn (*anyopaque, u64, ?u64) void,
@@ -1961,7 +1961,7 @@ test "a trimmed latest.txt version keeps untrimmed text and copies trimmed text"
     try std.testing.expectEqualStrings("0.4.10", padded);
 }
 
-test "FXC-2597: upgrade text, download, and checksum reads stop at each chunk edge" {
+test "upgrade text, download, and checksum reads stop at each chunk edge" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const payload = try alloc.alloc(u8, 65537);

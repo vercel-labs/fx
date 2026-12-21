@@ -47,7 +47,7 @@ pub const CommandStatus = union(enum) {
     indeterminate,
 };
 
-pub const CommandResultSnapshot = struct {
+const CommandResultSnapshot = struct {
     command: []const u8,
     cwd: []const u8,
     status: CommandStatus,

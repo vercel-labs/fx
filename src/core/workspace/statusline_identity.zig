@@ -350,7 +350,7 @@ test "workspace statusline identity rejects malformed detached HEAD" {
     try std.testing.expect(snapshot.git_branch == null);
 }
 
-test "FXC-2533: reading a FIFO as HEAD refuses at once instead of waiting for a writer" {
+test "reading a FIFO as HEAD refuses at once instead of waiting for a writer" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

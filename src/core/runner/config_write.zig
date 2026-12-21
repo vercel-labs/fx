@@ -20,7 +20,7 @@ pub const lock_wait_ms: u64 = 60 * 1000;
 
 /// A `.config.json.tmp.*` file this old, or older, is left by a write that did
 /// not finish. The next write deletes it (spec U9).
-pub const stale_temp_age_s: i64 = 60 * 60;
+const stale_temp_age_s: i64 = 60 * 60;
 
 const sandbox_name = "sandbox";
 const config_name = "config.json";

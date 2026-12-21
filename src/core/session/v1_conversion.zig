@@ -477,7 +477,7 @@ fn writableEntry(dir: std.Io.Dir, comptime prefix: []const u8, buffer: *Writable
 }
 
 /// Which member of a family a refused folder is, for its reason.
-pub const MemberRole = enum { root, subagent };
+const MemberRole = enum { root, subagent };
 
 /// Records in `problem` that others can write `id`'s v1 folder or what is
 /// in it, and the command that makes it private (D61). The command names
@@ -1598,7 +1598,7 @@ test "a v1 child's parent is read only from a JSON string" {
     }
 }
 
-test "FXC-2254: kindOf, parentOf, and isConversationMetadata return OutOfMemory on parse OOM" {
+test "kindOf, parentOf, and isConversationMetadata return OutOfMemory on parse OOM" {
     const alloc = testing_allocator.no_resize;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -1670,7 +1670,7 @@ test "FXC-2254: kindOf, parentOf, and isConversationMetadata return OutOfMemory 
     try std.testing.expect(meta_failing.has_induced_failure);
 }
 
-test "FXC-2450: readMember returns OutOfMemory when validating session.json runs out of memory" {
+test "readMember returns OutOfMemory when validating session.json runs out of memory" {
     const alloc = testing_allocator.no_resize;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -1715,7 +1715,7 @@ test "FXC-2450: readMember returns OutOfMemory when validating session.json runs
     try std.testing.expect(saw_non_oom);
 }
 
-test "FXC-2589: kindProblem never blames invalid JSON when its JSON check runs out of memory" {
+test "kindProblem never blames invalid JSON when its JSON check runs out of memory" {
     const alloc = testing_allocator.no_resize;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -1765,7 +1765,7 @@ test "FXC-2589: kindProblem never blames invalid JSON when its JSON check runs o
     try std.testing.expect(saw_non_oom);
 }
 
-test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs out of memory" {
+test "FrameReader.frame returns OutOfMemory when event validation runs out of memory" {
     const alloc = testing_allocator.no_resize;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1802,7 +1802,7 @@ test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs
     try std.testing.expect(saw_non_oom);
 }
 
-test "FXC-2450: FrameReader.frame names valid JSON that is not an event, and runs out of memory cleanly" {
+test "FrameReader.frame names valid JSON that is not an event, and runs out of memory cleanly" {
     const alloc = testing_allocator.no_resize;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1844,7 +1844,7 @@ test "FXC-2450: FrameReader.frame names valid JSON that is not an event, and run
     try std.testing.expect(saw_non_oom);
 }
 
-test "FXC-2575: describe returns OutOfMemory when the JSON check runs out of memory" {
+test "describe returns OutOfMemory when the JSON check runs out of memory" {
     const alloc = testing_allocator.no_resize;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1910,7 +1910,7 @@ const SingleFailAt = struct {
     }
 };
 
-test "FXC-2254: strayChildren returns OutOfMemory when child kindOf fails with OOM" {
+test "strayChildren returns OutOfMemory when child kindOf fails with OOM" {
     const alloc = testing_allocator.no_resize;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -1952,7 +1952,7 @@ test "FXC-2254: strayChildren returns OutOfMemory when child kindOf fails with O
     try std.testing.expect(saw_oom);
 }
 
-test "FXC-2254: strayChildren returns OutOfMemory when parent kindOf fails with OOM" {
+test "strayChildren returns OutOfMemory when parent kindOf fails with OOM" {
     const alloc = testing_allocator.no_resize;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});

@@ -45,32 +45,30 @@ EXTENDS Naturals, Sequences
 CONSTANTS
     Variant,      \* "design", or one planted bug:
                   \*   "write_in_hold": a switch during a hold writes the notifications
-                  \*     and the scheme request (#5329's first blocking item)
+                  \*     and the scheme request
                   \*   "clear_dirty_before_wait": a switch while a read waits clears the
-                  \*     mark of a newer report (second blocking item)
+                  \*     mark of a newer report
                   \*   "keep_dirty_after_same": a reply that a report of its own mode
-                  \*     came before leaves the mark set (third blocking item)
+                  \*     came before leaves the mark set
                   \*   "drop_held_writes": a switch during a hold never sends what it held
                   \*   "held_after_read": the loop sends what a switch held only once the
                   \*     read is done, and a guess never waits for it, so the read's guess
                   \*     settles before the report
                   \*   "paint_before_read": a frame gives the terminal fx's background
                   \*     while a read waits to write its query, as during a hold, so the
-                  \*     read asks nothing and settles on the guess (#5367's gate, F1)
+                  \*     read asks nothing and settles on the guess
                   \*   "paint_over_owed_read": a frame gives the terminal fx's background
                   \*     while a query is out and a read is owed again since it went out,
                   \*     so fx drops the reply and the read after it asks nothing
-                  \*     (#5441's deep review)
                   \*   "bg_in_hold": a frame sets or gives back the background during a
                   \*     hold once no read keeps it, as after a read's deadline in the
-                  \*     native clear probe (#5441's gate, F1)
+                  \*     native clear probe
                   \*   "clear_dirty_with_no_guess": a read's deadline during a hold clears
                   \*     the mark of the read a switch left to the loop when no guess
-                  \*     waits (#5367's deep review, follow-up 2)
+                  \*     waits
                   \*   "guess_over_held_read": a read's deadline settles a switch's guess
                   \*     while the read that switch's hold left to the loop is still
                   \*     owed, as after the loop sent the held scheme request
-                  \*     (#5740's deep review, B1)
     MaxSwitches, MaxFlips, MaxHolds,
     MaxBgs        \* how many times fx gives the terminal its background or gives it back
 

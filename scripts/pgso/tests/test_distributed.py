@@ -355,8 +355,8 @@ class WorkflowContractTests(unittest.TestCase):
             with self.subTest(problem=problem):
                 self.assertNotEqual(workflow, text)
                 self.assertEqual([problem], crash_report_problems(text))
-        # The deep review of #6054: a missing or renamed upload step also
-        # reported a collection after the upload.
+        # A missing or renamed upload step also reports a collection after
+        # the upload.
         for job, output, upload_line in CRASH_REPORT_JOBS:
             folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
             upload = upload_line + workflow_step(workflow, upload_line)
@@ -370,8 +370,8 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertEqual([f"{job}: the upload leaves out {folder}"], crash_report_problems(text))
 
     def test_a_comment_that_names_the_collect_step_is_not_the_step(self) -> None:
-        # The deep review of #6030: the step's text matched with its name line
-        # at the end of a longer line, here a comment in a renamed step.
+        # The step's name line must not match at the end of a longer line,
+        # here a comment in a renamed step.
         workflow = (self.workflows / "pgso-macos-arm64.yml").read_text()
         renamed = workflow.replace(COLLECT_STEP, f"      - name: Collect reports\n        #{COLLECT_STEP}", 1)
         self.assertEqual(
@@ -421,9 +421,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(expected, (workflows / "pgso-linux-x86_64.yml").read_text())
 
     def test_a_comment_at_the_job_indent_does_not_end_the_job(self) -> None:
-        # The deep review of #6122: _job ended a job at any line at two
-        # spaces, a comment too, so a check that a job does not name
-        # something missed it below such a comment.
+        # _job must not end a job at a comment at two spaces, or a check that
+        # a job does not name something misses it below such a comment.
         workflow = (
             "on: push\n"
             "jobs:\n"
@@ -458,15 +457,15 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertTrue(first_upload_step(real).startswith("        uses: actions/upload-artifact@v4\n"))
 
     def test_an_upload_on_the_last_line_without_a_newline_is_read(self) -> None:
-        # The deep review of #6161: a job whose last line was the `uses:` line
-        # raised `substring not found`.
+        # A job whose last line is the `uses:` line must not raise
+        # `substring not found`.
         job = "    steps:\n      - uses: actions/upload-artifact@v4"
         self.assertEqual("      - uses: actions/upload-artifact@v4", first_upload_step(job))
         self.assertEqual(["upload 1: the name does not end in the run attempt", "upload 1: no overwrite: true"], upload_attempt_problems(job))
 
     def test_every_upload_step_scopes_overwrite_to_the_run_attempt(self) -> None:
-        # The deep review of #6161: only the first upload step was checked, so
-        # measure's second one could overwrite another attempt's artifact.
+        # Every upload step is checked, not only the first: measure's second
+        # one could overwrite another attempt's artifact.
         workflow = (pathlib.Path(__file__).resolve().parents[3] / ".github/workflows/pgso-macos-arm64.yml").read_text()
         measure = _job(workflow, "measure")
         self.assertEqual(2, len(upload_steps(measure)))
@@ -1085,8 +1084,8 @@ class ShardTimeLimitTests(unittest.TestCase):
                 intentional_exclusions=(),
             )
             started = time.monotonic()
-            # Under `trap '' TERM` the candidate ignored the stop's SIGTERM
-            # and ran on until the SIGKILL after the grace (FXC-4268).
+            # Under `trap '' TERM` the candidate ignores the stop's SIGTERM
+            # and runs on until the SIGKILL after the grace.
             with unittest.mock.patch.object(distributed, "SCENARIO_TIME_LIMIT_FLOOR_SECONDS", 1), \
                     unittest.mock.patch.object(distributed, "SCENARIO_TIME_LIMIT_FACTOR", 1), \
                     default_sigterm(), \
@@ -1363,6 +1362,48 @@ class ShardAggregationTests(unittest.TestCase):
             },
         }
 
+    def test_empty_measurements_cannot_qualify(self) -> None:
+        self.assertFalse(distributed.measurements_eligible([]))
+
+    def test_one_imported_measurement_makes_the_entire_aggregate_diagnostic(self) -> None:
+        from scripts.pgso.__main__ import load_read_only_manifest
+
+        for imported in (None, "startup", "heavy"):
+            with self.subTest(imported=imported), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                fx = root / "fx"
+                fx.write_bytes(b"candidate")
+                fx.chmod(0o755)
+                output = root / "out"
+                args = distributed._parser().parse_args([
+                    "aggregate", "--output-dir", str(output), "--candidate-dir", str(root),
+                    "--behavior-dir", str(root / "behavior"), "--startup-dir", str(root / "startup"),
+                    "--heavy-dir", str(root / "heavy"),
+                ])
+                evidence = {
+                    "profile": {"sha256": "a" * 64, "supplements": {p.selector: {} for p in distributed.BENCHMARK_PLANS}},
+                    "training": {}, "artifacts": {}, "runtime": {},
+                }
+                candidate = (unittest.mock.Mock(candidate_binary=fx), evidence, self.identity, hashlib.sha256(b"candidate").hexdigest())
+                for phase in ("behavior", "startup", "heavy"):
+                    (root / phase).mkdir()
+                    row = {"diagnostic_run_id": "example-1"} if phase == imported else {}
+                    (root / phase / "manifest.json").write_text(json.dumps(row))
+                    if phase == imported:
+                        (root / phase / "native").mkdir()
+                        (root / phase / "native/manifest.json").write_text("{}")
+                with (unittest.mock.patch.object(distributed, "_load_candidate", return_value=candidate),
+                      unittest.mock.patch.object(distributed, "aggregate_scenario_shards", return_value={}),
+                      unittest.mock.patch.object(distributed, "aggregate_measurement_shards", return_value=[]) as check):
+                    manifest = json.loads(distributed.run_aggregate(args).read_bytes())
+                self.assertEqual(2, check.call_count)
+                self.assertIs(manifest["eligible"], imported is None)
+                if imported:
+                    with self.assertRaisesRegex(PgsoError, "not eligible"):
+                        load_read_only_manifest(output)
+                else:
+                    self.assertEqual(manifest, load_read_only_manifest(output))
+
     def test_measurement_aggregate_requires_all_passing_gates(self) -> None:
         measurements = aggregate_measurement_shards(
             (self.measurement("startup-help"), self.measurement("startup-sessions")),
@@ -1562,7 +1603,6 @@ class StartupProfileShardTests(unittest.TestCase):
 
 class ReadJsonTests(unittest.TestCase):
     def test_a_file_that_is_not_utf_8_is_a_pgso_error(self) -> None:
-        # The deep review of #4639: UnicodeDecodeError was not caught.
         from scripts.pgso import distributed as distributed_module
 
         with tempfile.TemporaryDirectory() as tmp:

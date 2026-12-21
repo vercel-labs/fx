@@ -23,7 +23,7 @@ pub const FrameBody = union(enum) {
     none,
 };
 
-pub const SurfacePainter = struct {
+const SurfacePainter = struct {
     ctx: *anyopaque,
     paint: *const fn (ctx: *anyopaque, surface: *frame_surface.FrameSurface) anyerror!void,
 };
@@ -47,7 +47,7 @@ pub const ScreenTheme = struct {
     colors: terminal_diff.ScreenColors,
 };
 
-pub const BuildFrameOptions = struct {
+const BuildFrameOptions = struct {
     plan: paint_plan.PaintPlan,
     committed_layout: ?frame_layout.CommittedLayoutSnapshot = null,
     body: FrameBody = .transcript,
@@ -75,7 +75,7 @@ pub const BuildFrameOptions = struct {
     checkpoint: ?*build_checkpoint.BuildCheckpoint = null,
 };
 
-pub const FrameObservation = struct {
+const FrameObservation = struct {
     observer: *ui_observer.UiObserver,
     row_provenance: []const transcript_blocks.RowProvenance,
     activity: activity_runtime.ActivityProjection,

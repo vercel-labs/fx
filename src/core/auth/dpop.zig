@@ -21,7 +21,7 @@ pub const jti_entropy_bytes = 24;
 
 pub const Error = error{ InvalidDpopKey, InvalidDpopUrl, OutOfMemory };
 
-pub const Claims = struct {
+const Claims = struct {
     htu: []const u8,
     iat_s: i64,
     jti: []const u8,

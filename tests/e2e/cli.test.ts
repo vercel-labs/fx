@@ -29,6 +29,7 @@ import {
   fxChildEnv,
   plainEnv,
   HAS_API_KEY,
+  makeSkillFixtureRoot,
   REPO_ROOT,
   runFx,
   runTeardown,
@@ -40,6 +41,7 @@ import {
   expectedBuild,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayRoutedFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
   fakeShellRun,
@@ -50,6 +52,8 @@ import {
   TmuxSession,
   tmuxAvailable,
   tokenPassCatalog,
+  tokenPassServedRouting,
+  tokenPassUsedUpRouting,
 } from "./tmux-helpers";
 import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
 import { PtySession } from "./pty-session";
@@ -65,6 +69,8 @@ import {
   grokBillingBody,
   grokSettingsBody,
   type ReportRow,
+  tokenPassBase,
+  tokenPassCreditsBody,
   USAGE_NOW_MS,
   usageEnv,
   usageFake,
@@ -1043,7 +1049,7 @@ describe("cli: closed terminal", () => {
   // How long the helper waits for fx to exit once it closed fx's terminal,
   // before it kills fx. fx exits within milliseconds of a hang-up, so only fx
   // that never ends reaches this, not a runner that stalls fx for a few
-  // seconds, as the old 2 s could (FXC-3792). It is what is left of the test's
+  // seconds, as a 2 s bound could. It is what is left of the test's
   // 15 s TIMEOUT after NEEDLE_BOUND_S, less 2 s to start and clean up, so a
   // real hang fails here with fx killed and its wait printed.
   const CHILD_EXIT_BOUND_S = 5;
@@ -1605,7 +1611,7 @@ describe("cli: closed terminal", () => {
             argv,
             cwd: home,
             needle: "input hidden",
-            // macOS gives the pty a controlling terminal, as a real window does, so the Keychain prompt stays on it; FXC-451 tracks the hang-up without SIGHUP.
+            // macOS gives the pty a controlling terminal, as a real window does, so the Keychain prompt stays on it; a hang-up without SIGHUP is a known gap.
             controllingTerminal: process.platform === "darwin",
             env: {
               HOME: home,
@@ -1705,7 +1711,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "FXC-2465: fx login codex with the terminal closed while it waits for browser authorization exits 129 with empty stderr",
+    "fx login codex with the terminal closed while it waits for browser authorization exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
       const issuer = Bun.serve({
@@ -2135,10 +2141,62 @@ describe("cli: closed terminal", () => {
         const first = await Promise.race([reportAsked.promise.then(() => "report"), run.then(() => "exit")]);
         expect(first).toBe("report");
         expect(await run).toEqual({ status: 129, stderr: "" });
-        // The fetch stopped at its first request, and nothing was cached.
-        expect(paths).toEqual(["/v1/report"]);
+        // The Token Pass request, then the fetch stopped at its first report
+        // request, and nothing was cached.
+        expect(paths).toEqual(["/coding-agent/v1/credits", "/v1/report"]);
         const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
+      } finally {
+        held.settle();
+        vercel.stop(true);
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!Bun.which("python3"))(
+    "fx usage whose terminal closes while the Token Pass request hangs exits 129 and asks nothing more",
+    async () => {
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-usage-pty-token-pass-hangup-")));
+      const held = settleable();
+      const creditsAsked = settleable();
+      const paths: string[] = [];
+      const vercel = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          const path = new URL(request.url).pathname;
+          paths.push(path);
+          if (path === "/coding-agent/v1/credits") {
+            // The fetch's first request waits while the terminal closes.
+            creditsAsked.settle();
+            await held.promise;
+            return Response.json({ token_pass: null });
+          }
+          if (path === "/v1/report") return Response.json(usageRows);
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const base = `http://127.0.0.1:${vercel.port}`;
+      try {
+        writeSeededKeyedFxAuth(home, "team_old", base);
+        const before = profileFilesWithoutLocks(home);
+        const run = runInPty({
+          mode: "wait_needle",
+          argv: ["usage"],
+          cwd: home,
+          needle: "NEVER-PRINTED",
+          stdinDevNull: true,
+          closeWhen: creditsAsked.promise,
+          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+        });
+        const first = await Promise.race([creditsAsked.promise.then(() => "credits"), run.then(() => "exit")]);
+        expect(first).toBe("credits");
+        expect(await run).toEqual({ status: 129, stderr: "" });
+        // The cancel stopped the whole fetch: no report request, nothing cached.
+        expect(paths).toEqual(["/coding-agent/v1/credits"]);
+        expect(profileFilesWithoutLocks(home)).toEqual(before);
       } finally {
         held.settle();
         vercel.stop(true);
@@ -2187,7 +2245,10 @@ describe("cli: closed terminal", () => {
         });
         const first = await Promise.race([modelsAsked.promise.then(() => "provider check"), run.then(() => "exit")]);
         expect(first).toBe("provider check");
-        expect(await run).toEqual({ status: 129, stderr: "" });
+        const outcome = await run;
+        expect(outcome.status).toBe(129);
+        // Plain progress may be written before stdout closes; never an error or report after.
+        expect(["", "checking AI Gateway (up to 60 s)...\n"]).toContain(outcome.stderr);
         expect(paths).toEqual(["/models"]);
         const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
@@ -2241,8 +2302,8 @@ describe("cli: closed terminal", () => {
         const first = await Promise.race([budgetAsked.promise.then(() => "budget"), run.then(() => "exit")]);
         expect(first).toBe("budget");
         expect(await run).toEqual({ status: 129, stderr: "" });
-        // Today, the finished week and month, then the cancelled budget.
-        expect(paths).toEqual(["/v1/report", "/v1/report", "/v1/report", "/ai-gateway/usage-report"]);
+        // The Token Pass, today, the finished week and month, then the cancelled budget.
+        expect(paths).toEqual(["/coding-agent/v1/credits", "/v1/report", "/v1/report", "/v1/report", "/ai-gateway/usage-report"]);
         expect(existsSync(join(home, ".fx", "usage-cache"))).toBe(false);
         const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
@@ -2910,9 +2971,9 @@ describe("cli: closed terminal", () => {
   test.skipIf(!Bun.which("python3"))(
     "fx provider codex whose terminal closes just before its model list returns exits 129 quietly",
     async () => {
-      // The gate of #4566: the watch polls stdout every 50 ms, so a list that
-      // returned in that window after the hang-up printed an activation error
-      // and exited 1. The list here returns the moment the terminal is closed.
+      // The watch polls stdout every 50 ms, so a list that returns in that
+      // window after the hang-up must not print an activation error and exit
+      // 1. The list here returns the moment the terminal is closed.
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-provider-pty-list-race-")));
       const asked = settleable();
       const held = settleable();
@@ -4283,7 +4344,10 @@ describe("cli: closed terminal", () => {
         });
         const first = await Promise.race([childStarted.then(() => "server"), run.then(() => "exit")]);
         expect(first).toBe("server");
-        expect(await run).toEqual({ status: 129, stderr: "" });
+        const outcome = await run;
+        expect(outcome.status).toBe(129);
+        // Plain progress may be written before stdout closes; never an error or report after.
+        expect(["", "checking 6 MCP servers (up to 60 s)...\n"]).toContain(outcome.stderr);
         const started = readdirSync(pids).filter((name) => name.endsWith(".pid"));
         expect(started.length).toBeGreaterThan(0);
         // Doctor stopped and reaped every server it started before it exited.
@@ -4301,7 +4365,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "FXC-2532: fx login vercel with the terminal closed while it waits for authentication exits 129 with empty stderr",
+    "fx login vercel with the terminal closed while it waits for authentication exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
       const issuer = startFakeIssuer({ pendingDeviceSignIn: true });
@@ -4443,7 +4507,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "FXC-2532: fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
+    "fx login google with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
       const google = Bun.serve({
@@ -4484,7 +4548,7 @@ describe("cli: closed terminal", () => {
   );
 
   test.skipIf(!Bun.which("python3"))(
-    "FXC-2532: fx login grok with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
+    "fx login grok with stdin at end of file and the terminal closed while it waits exits 129 with empty stderr",
     async () => {
       const home = createIsolatedTestHome();
       const grokIssuer = Bun.serve({
@@ -4676,7 +4740,7 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
-  // FXC-4585: a terminal whose paste mode is on sends a pasted code between
+  // A terminal whose paste mode is on sends a pasted code between
   // its markers; fx reads the code without them.
   test(
     "fx login grok signs in with a pasted code that came between paste markers",
@@ -6199,7 +6263,7 @@ describe("cli: status", () => {
   test("FX_HOME under a symlinked folder reads its own skills folder", async () => {
     // fx resolves a symlinked folder above FX_HOME, such as macOS's $TMPDIR,
     // and reads the profile's skills folder at its real path.
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-link-")));
+    const root = makeSkillFixtureRoot();
     try {
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -7813,6 +7877,236 @@ describe("cli: usage", () => {
         const text = await runFx(["usage"], { env });
         expect(text.stdout).toContain("Refresh failed: usage reports aren't available for this team.");
         expect(text.stdout).not.toContain("refused this sign-in");
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage shows the Token Pass 5-hour limit and monthly credit, asking for them first",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-token-pass-", { tokenPass: tokenPassCreditsBody() });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key", TZ: "UTC" };
+      try {
+        const text = await runFx(["usage"], { env });
+        expect(text.code).toBe(0);
+        expect(text.stderr).toBe("");
+        const lines = text.stdout.split("\n");
+        expect(lines.slice(1, 3)).toEqual([
+          "Token Pass 5-hour limit: 25% used, resets 17:40 UTC",
+          "Token Pass credit:       $3.75 left of $5, resets Nov 1, 2026 00:00 UTC",
+        ]);
+        expect(text.stdout).toContain("Requests      7");
+        // The credits come first, so a refused report cannot stop them; an
+        // API key names its own team, so the request names none.
+        expect(fixture.fake.requests[0]?.path).toBe("/coding-agent/v1/credits");
+        const credits = fixture.fake.requests.filter((request) => request.path === "/coding-agent/v1/credits");
+        expect(credits).toHaveLength(1);
+        expect(credits[0]!.authorization).toBe("Bearer e2e-usage-key");
+        expect(credits[0]!.query.get("teamId")).toBeNull();
+
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(0);
+        const report = JSON.parse(json.stdout);
+        expect(report).toMatchObject({ schema_version: 2, status: "ready", totals: { request_count: 7 } });
+        expect(report.token_pass).toEqual({
+          granted: "5",
+          remaining: "3.75",
+          resets_at: "2026-11-01T00:00:00.000Z",
+          window: {
+            limit: "1",
+            used: "0.25",
+            used_percent: 25,
+            started_at: "2026-10-12T12:40:00.000Z",
+            resets_at: "2026-10-12T17:40:00.000Z",
+          },
+        });
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage with fx login asks for the team's Token Pass by teamId, before its first request in the window",
+    async () => {
+      const idle = tokenPassBase({ limit: "1", used: "0", started_at: null, resets_at: null });
+      const fixture = usageFixture("fx-e2e-usage-token-pass-member-", { tokenPass: tokenPassCreditsBody(idle) });
+      writeSeededFxAuth(fixture.home, "team_e2e", fixture.gateway.baseUrl);
+      const env = { ...fixture.env, FX_TEST_OAUTH_ISSUER_URL: fixture.gateway.baseUrl, TZ: "UTC" };
+      try {
+        const text = await runFx(["usage"], { env });
+        expect(text.code).toBe(0);
+        expect(text.stdout).toContain("Token Pass 5-hour limit: 0% used, starts with your next request\n");
+        const credits = fixture.fake.requests.find((request) => request.path === "/coding-agent/v1/credits");
+        expect(credits?.query.get("teamId")).toBe("team_e2e");
+        expect(credits?.authorization).toBe(`Bearer ${SEEDED_GATEWAY_TOKEN}`);
+        expect(text.stdout).not.toContain(SEEDED_GATEWAY_TOKEN);
+
+        const json = JSON.parse((await runFx(["usage", "--json"], { env })).stdout);
+        expect(json.token_pass.window).toEqual({ limit: "1", used: "0", used_percent: 0, started_at: null, resets_at: null });
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage shows only the Token Pass lines each plan and answer allows",
+    async () => {
+      let answer: object | Response = tokenPassCreditsBody();
+      const fixture = usageFixture("fx-e2e-usage-token-pass-cases-", { tokenPass: () => answer });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key", TZ: "UTC" };
+      const monthly = "resets Nov 1, 2026 00:00 UTC";
+      const cases: Array<{ name: string; body: object; lines: string[]; json: unknown }> = [
+        {
+          name: "window used up, and past its limit",
+          body: tokenPassCreditsBody(tokenPassBase({ limit: "1", used: "1.2", started_at: "2026-10-12T11:17:00.000Z", resets_at: "2026-10-12T16:17:00.000Z" })),
+          lines: ["Token Pass 5-hour limit: 100% used, resets 16:17 UTC", `Token Pass credit:       $3.75 left of $5, ${monthly}`],
+          json: { window: { used_percent: 100 } },
+        },
+        {
+          name: "Token Pass Plus, with no window",
+          body: tokenPassCreditsBody({ granted: "20", remaining: "18", resets_at: "2026-11-01T00:00:00.000Z", window: null }),
+          lines: [`Token Pass credit:       $18.00 left of $20, ${monthly}`],
+          json: { granted: "20", window: null },
+        },
+        {
+          name: "monthly credit used up, which hides the window",
+          body: tokenPassCreditsBody({ ...tokenPassBase(), remaining: "0" }),
+          lines: [`Token Pass credit:       used up, ${monthly}`],
+          json: { remaining: "0" },
+        },
+        {
+          name: "an older AI Gateway, with no grant or window",
+          body: tokenPassCreditsBody({ remaining: "3.75", resets_at: "2026-11-01T00:00:00.000Z" }),
+          lines: [`Token Pass credit:       $3.75 left, ${monthly}`],
+          json: { granted: null, window: null },
+        },
+        // AI Gateway's window while the limit is enforced: it could not read
+        // the window, or the pass balance; and a cap of 20% of a $4.99 grant.
+        {
+          name: "window read failed",
+          body: tokenPassCreditsBody(tokenPassBase({ limit: "1", resets_at: null, started_at: null, used: null })),
+          lines: ["Token Pass 5-hour limit: - used, reset time unknown", `Token Pass credit:       $3.75 left of $5, ${monthly}`],
+          json: { window: { limit: "1", used: null, used_percent: null } },
+        },
+        {
+          name: "balance read failed",
+          body: tokenPassCreditsBody(tokenPassBase({ limit: "1", resets_at: "2026-10-12T17:40:00.000Z", started_at: "2026-10-12T12:40:00.000Z", used: null })),
+          lines: ["Token Pass 5-hour limit: - used, resets 17:40 UTC", `Token Pass credit:       $3.75 left of $5, ${monthly}`],
+          json: { window: { used_percent: null } },
+        },
+        {
+          name: "cap of a $4.99 grant, just short of it",
+          body: tokenPassCreditsBody(tokenPassBase({ limit: "0.998", resets_at: "2026-10-12T17:40:00.000Z", started_at: "2026-10-12T12:40:00.000Z", used: "0.9979999999" })),
+          lines: ["Token Pass 5-hour limit: 99% used, resets 17:40 UTC", `Token Pass credit:       $3.75 left of $5, ${monthly}`],
+          json: { window: { used_percent: 99 } },
+        },
+        {
+          name: "unknown and unsafe values",
+          body: tokenPassCreditsBody({
+            granted: null,
+            remaining: "\u001b]52;c;aGk=\u0007",
+            resets_at: "soon\u001b[2K",
+            window: { limit: "0", used: "0.5", started_at: null, resets_at: null },
+          }),
+          lines: ["Token Pass 5-hour limit: - used, reset time unknown", "Token Pass credit:       - left, reset time unknown"],
+          json: { granted: null, remaining: null, resets_at: null, window: { limit: "0", used_percent: null } },
+        },
+      ];
+      try {
+        for (const item of cases) {
+          answer = item.body;
+          const text = await runFx(["usage"], { env });
+          expect({ name: item.name, code: text.code }).toEqual({ name: item.name, code: 0 });
+          const shown = text.stdout.split("\n").filter((line) => line.startsWith("Token Pass"));
+          expect({ name: item.name, shown }).toEqual({ name: item.name, shown: item.lines });
+          expect(text.stdout).not.toContain("\u001b");
+          const json = JSON.parse((await runFx(["usage", "--json"], { env })).stdout);
+          expect({ name: item.name, token_pass: json.token_pass }).toMatchObject({ name: item.name, token_pass: item.json });
+        }
+
+        // A team without Token Pass gets no Token Pass lines and a null field.
+        answer = tokenPassCreditsBody(null);
+        const none = await runFx(["usage"], { env });
+        expect(none.stdout).not.toContain("Token Pass");
+        expect(JSON.parse((await runFx(["usage", "--json"], { env })).stdout).token_pass).toBeNull();
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage shows the Token Pass of a team that cannot read usage reports",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-token-pass-hobby-", {
+        report: () => Response.json({ error: { message: "Custom reporting requires a paid plan" } }, { status: 403 }),
+        tokenPass: tokenPassCreditsBody(),
+      });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key", TZ: "UTC" };
+      try {
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(1);
+        const report = JSON.parse(json.stdout);
+        expect(report).toMatchObject({ status: "failed", reason: "not_available", token_pass: { remaining: "3.75" } });
+        const text = await runFx(["usage"], { env });
+        const credit = text.stdout.indexOf("Token Pass credit:       $3.75 left of $5");
+        const refused = text.stdout.indexOf("Refresh failed: usage reports aren't available for this team.");
+        expect(credit).toBeGreaterThan(0);
+        expect(refused).toBeGreaterThan(credit);
+        expect(text.stdout).toContain("Token Pass 5-hour limit: 25% used, resets 17:40 UTC");
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage still shows the spend when AI Gateway does not answer for Token Pass",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-token-pass-down-", {
+        tokenPass: new Response("unavailable", { status: 503 }),
+      });
+      const env = { ...fixture.env, AI_GATEWAY_API_KEY: "e2e-usage-key" };
+      try {
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(0);
+        const report = JSON.parse(json.stdout);
+        expect(report).toMatchObject({ status: "ready", reason: null, token_pass: null, totals: { request_count: 7 } });
+        expect(fixture.fake.reportRanges()).toHaveLength(3);
+        const text = await runFx(["usage"], { env });
+        expect(text.code).toBe(0);
+        expect(text.stdout).not.toContain("Token Pass");
+        expect(text.stdout).not.toContain("Refresh failed");
+      } finally {
+        fixture.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx usage asks AI Gateway for Token Pass only for an AI Gateway sign-in",
+    async () => {
+      const fixture = usageFixture("fx-e2e-usage-token-pass-codex-", {
+        codex: { usage: codexUsageBody(), profile: codexProfileBody(), breakdown: codexBreakdownBody() },
+        tokenPass: tokenPassCreditsBody(),
+      });
+      writeChatGptLogin(fixture.home, "acct_e2e");
+      const env = { ...fixture.env, FX_PROVIDER: "codex", FX_MODEL: "codex-e2e-model" };
+      try {
+        const json = await runFx(["usage", "--json"], { env });
+        expect(json.code).toBe(0);
+        expect(JSON.parse(json.stdout)).toMatchObject({ source: "chatgpt", token_pass: null });
+        expect(fixture.fake.requests.map((request) => request.path)).not.toContain("/coding-agent/v1/credits");
       } finally {
         fixture.stop();
       }
@@ -11041,6 +11335,58 @@ describe("cli: credits", () => {
   );
 
   test(
+    "fx ask points a team whose Token Pass credit is used up at the Token Pass tab when AI Gateway's balance 402 arrives",
+    async () => {
+      const home = createIsolatedTestHome();
+      let hasPass = true;
+      // AI Gateway checks the balance before it routes, and passes a request
+      // on pass credit while any is left; with the pass spent and no AI
+      // Gateway credit, every credential gets this 402.
+      const balanceRefusal = () => Response.json({
+        error: {
+          message: "AI Gateway requires a positive credit balance for all requests (including BYOK requests). Buy AI Gateway Credit at https://vercel.com/acme/~/ai-gateway?modal=top-up.",
+          type: "insufficient_funds",
+        },
+      }, { status: 402 });
+      const gateway = startFakeGateway([balanceRefusal, balanceRefusal], {
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({ balance: "0", token_pass: hasPass ? { remaining: "0", resets_at: "2027-01-14T08:00:00.000Z" } : null })
+          : null,
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-spent-pass-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        const hint = "See when Token Pass credit resets in the Token Pass tab at https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Ftoken-pass.";
+        const spent = await runFx(["ask", "--no-save", "Reply with OK."], { env });
+        expect(spent.code).toBe(1);
+        expect(spent.stderr).toContain("AI Gateway requires a positive credit balance");
+        expect(spent.stderr).toContain(hint);
+
+        // The same 402 to a team without Token Pass says nothing of it.
+        hasPass = false;
+        const plain = await runFx(["ask", "--no-save", "Reply with OK."], { env });
+        expect(plain.code).toBe(1);
+        expect(plain.stderr).toContain("AI Gateway requires a positive credit balance");
+        expect(plain.stderr).not.toContain("Token Pass");
+        expect(gateway.requests).toHaveLength(2);
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    60_000,
+  );
+
+  test(
     "fx ask starts a team with Token Pass on the Token Pass default, keeps a chosen model, and saves the answer",
     async () => {
       const home = createIsolatedTestHome();
@@ -11133,6 +11479,76 @@ describe("cli: credits", () => {
       } finally {
         stopLookupWait.abort();
         releaseHeld();
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask says once per run that AI Gateway credit paid for a Token Pass reply because the pass is used up, in text and JSON",
+    async () => {
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "work");
+      mkdirSync(workspace);
+      writeFileSync(join(workspace, "notes.md"), "Token Pass notes\n");
+      const notice = "Token Pass is used up for now, so AI Gateway credit paid for this reply. See when it resets in fx usage.";
+      const gateway = startFakeGateway([
+        // The text run takes two requests, and AI Gateway credit pays for both.
+        fakeGatewaySse([
+          { type: "tool-call", toolCallId: "notes_1", toolName: "read_file", input: { path: "notes.md" } },
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "tool-calls" },
+            providerMetadata: { gateway: { routing: tokenPassUsedUpRouting } },
+          },
+        ]),
+        fakeGatewayRoutedFinalText("CREDIT_PAID_TEXT_ASK", tokenPassUsedUpRouting),
+        fakeGatewayRoutedFinalText("CREDIT_PAID_JSON_ASK", tokenPassUsedUpRouting),
+        fakeGatewayRoutedFinalText("PASS_PAID_ASK", tokenPassServedRouting),
+      ], {
+        models: tokenPassCatalog(true),
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({ balance: "5.00", token_pass: { remaining: "0" } })
+          : null,
+      });
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-token-pass-used-up-ask-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        const count = (text: string) => text.split(notice).length - 1;
+
+        const text = await runFx(["ask", "Read notes.md, then answer."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(text.code, text.stderr).toBe(0);
+        expect(text.stdout).toContain("CREDIT_PAID_TEXT_ASK");
+        expect(count(text.stdout)).toBe(0);
+        expect(count(text.stderr)).toBe(1);
+        expect(text.stderr).toContain(`[notice] ${notice}\n`);
+
+        const json = await runFx(["ask", "--json", "Answer."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(json.code, json.stderr).toBe(0);
+        const result = JSON.parse(json.stdout);
+        expect(result.output).toContain("CREDIT_PAID_JSON_ASK");
+        expect(result.notices.filter((entry: { text: string }) => entry.text === notice))
+          .toEqual([{ topic: "system", tone: "neutral", text: notice }]);
+
+        // A reply the pass paid for says nothing about AI Gateway credit.
+        const paid = await runFx(["ask", "--json", "Answer again."], { cwd: workspace, env, timeoutMs: TIMEOUT });
+        expect(paid.code, paid.stderr).toBe(0);
+        expect(JSON.parse(paid.stdout).output).toContain("PASS_PAID_ASK");
+        expect(count(paid.stdout + paid.stderr)).toBe(0);
+        expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id")))
+          .toEqual(Array(4).fill("deepseek/deepseek-v4.1-flash"));
+      } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
       }
@@ -11612,6 +12028,48 @@ describe("cli: credits", () => {
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "fx ask stops at AI Gateway's Token Pass 5-hour limit after one request and shows when it resets",
+    async () => {
+      const home = createIsolatedTestHome();
+      // AI Gateway's refusal: the type of every rate limit, the reset in the
+      // message, and a retry-after that a resend cannot beat.
+      const windowMessage =
+        "Your Vercel Token Pass 5-hour limit is used up. It resets in 1m (2026-12-18T23:12:30Z). " +
+        "Upgrade to Token Pass Plus to remove the 5-hour limit: https://vercel.com/acme/~/ai-gateway/token-pass.";
+      const gateway = startDynamicFakeGateway(() =>
+        Response.json(
+          { error: { message: windowMessage, type: "rate_limit_exceeded", param: { name: "RateLimitExceededError", statusCode: 429 } } },
+          { status: 429, headers: { "retry-after": "20" } },
+        )
+      );
+      try {
+        const result = await runFx(["ask", "--no-save", "--model", FAKE_GATEWAY_MODEL, "Say hi"], {
+          env: {
+            AI_GATEWAY_API_KEY: "fake-token-pass-window-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+            // Inside this budget a rate limit would wait 20 s and send again.
+            FX_TEST_RECOVERY_RETRY_BUDGET_MS: "60000",
+          },
+          timeoutMs: 2 * TIMEOUT,
+        });
+        expect(result.code).toBe(1);
+        expect(result.stderr).toContain("Token Pass 5-hour limit is used up. It resets in 1m");
+        expect(gateway.requests).toHaveLength(1);
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    2 * TIMEOUT,
   );
 
   test(
@@ -13196,7 +13654,7 @@ describe("cli: ask success", () => {
   test(
     "fx ask binds an explicitly invoked skill into the prompt",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-explicit-skill-"));
+      const root = makeSkillFixtureRoot();
       const home = join(root, "home");
       const workspace = join(root, "workspace");
       const skillDirectory = join(home, ".fx", "skills", "cli-explicit");
@@ -13880,7 +14338,7 @@ describe("cli: ask success", () => {
             FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           },
         });
-        // The notice restarts fx ask's area at the screen's top (FXC-3850),
+        // The notice restarts fx ask's area at the screen's top,
         // which moves the notice into the scrollback.
         await session.waitForScrollbackText("(available: low, medium, high)", 30_000);
         const lines = (await session.captureFullScrollback()).split("\n").map((line) => line.trimEnd());
@@ -16168,6 +16626,129 @@ describe("fx login Token Pass status", () => {
       expect(r.code).toBe(0);
       expect(r.stdout).toContain("Signed in to Vercel.\nVercel Token Pass is active ($120.50 remaining).\n");
       expect(r.stdout).not.toContain("may still require billing");
+      expect(r.stdout).not.toContain("Get Vercel Token Pass");
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  // AI Gateway lists first a model that Token Pass does not pay for.
+  const OTHER_FIRST = { id: "anthropic/claude-fable-5.2", type: "language", tags: ["tool-use"] };
+  const TOKEN_PASS_DEFAULT = "deepseek/deepseek-v4.1-flash";
+  const ACTIVE_PASS_CREDITS = { balance: "0", token_pass: { remaining: "120.5", resets_at: "2026-12-05T08:00:00.000Z" } };
+
+  /// `fx login` against an AI Gateway whose catalog lists `models` and whose
+  /// credits reply is `credits`, after `settings` is saved, then one
+  /// `fx ask --json` with the same profile. Returns the settings the login
+  /// saved and the model of each request the ask sent.
+  async function loginThenAsk(options: {
+    models: Array<{ id: string; type: string; tags: string[]; token_pass?: boolean }>;
+    credits: Record<string, unknown>;
+    settings?: Record<string, unknown>;
+  }) {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-start-model-")));
+    if (options.settings) {
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(options.settings));
+    }
+    const issuer = startCliLoginIssuer({ id: "team_tp", slug: "tp-team", name: "Token Pass Team" });
+    const gateway = startFakeGateway([fakeGatewayFinalText("LOGIN_THEN_ASK_REPLY")], {
+      models: () => options.models,
+      usage: (url) => url.pathname === "/coding-agent/v1/credits" ? Response.json(options.credits) : null,
+    });
+    const env = {
+      ...NO_GATEWAY_AUTH,
+      HOME: home,
+      FX_MODEL: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_NO_OPEN_BROWSER: "1",
+      FX_OAUTH_CLIENT_ID: "test-client",
+      FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    };
+    try {
+      const login = await runFx(["login"], { env });
+      expect(login.code, login.stderr).toBe(0);
+      const settings = JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8"));
+      const ask = await runFx(["ask", "--json", "hi"], { env, timeoutMs: TIMEOUT });
+      expect(ask.code, ask.stderr).toBe(0);
+      expect(ask.stdout).toContain("LOGIN_THEN_ASK_REPLY");
+      return { settings, sent: gateway.requests.map((request) => request.headers.get("ai-language-model-id")) };
+    } finally {
+      gateway.stop();
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  test("a first fx login on a Token Pass team saves no AI Gateway model, so the first fx ask starts on the Token Pass default", async () => {
+    const { settings, sent } = await loginThenAsk({
+      models: [OTHER_FIRST, { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }, { id: TOKEN_PASS_DEFAULT, type: "language", tags: ["tool-use"], token_pass: true }],
+      credits: ACTIVE_PASS_CREDITS,
+    });
+    expect(settings.provider).toBe("gateway");
+    expect(settings.models?.gateway).toBeUndefined();
+    expect(sent).toEqual([TOKEN_PASS_DEFAULT]);
+  }, TIMEOUT);
+
+  test("fx login on a team without Token Pass still saves the catalog's first model", async () => {
+    const { settings, sent } = await loginThenAsk({
+      models: [OTHER_FIRST, { id: TOKEN_PASS_DEFAULT, type: "language", tags: ["tool-use"] }],
+      credits: { balance: "12.50", token_pass: null },
+    });
+    expect(settings.models?.gateway).toBe(OTHER_FIRST.id);
+    expect(sent).toEqual([OTHER_FIRST.id]);
+  }, TIMEOUT);
+
+  test("fx login on a Token Pass team keeps a saved AI Gateway model", async () => {
+    const { settings, sent } = await loginThenAsk({
+      models: [OTHER_FIRST, { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }, { id: TOKEN_PASS_DEFAULT, type: "language", tags: ["tool-use"], token_pass: true }],
+      credits: ACTIVE_PASS_CREDITS,
+      settings: { models: { gateway: FAKE_GATEWAY_MODEL } },
+    });
+    expect(settings.models?.gateway).toBe(FAKE_GATEWAY_MODEL);
+    expect(sent).toEqual([FAKE_GATEWAY_MODEL]);
+  }, TIMEOUT);
+
+  test("fx login says the Token Pass credit is used up until it resets instead of active with $0.00", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-login-tp-used-up-")));
+    const issuer = startCliLoginIssuer({ id: "team_tp", slug: "tp-team", name: "Token Pass Team" });
+    const gateway = startFakeGateway([], {
+      models: () => [
+        { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+        { id: "deepseek/deepseek-v4.1-flash", type: "language", tags: ["tool-use"], token_pass: true },
+      ],
+      usage: (url) => {
+        if (url.pathname !== "/coding-agent/v1/credits") return null;
+        return Response.json({
+          balance: "0",
+          token_pass: { granted: "18.87", remaining: "0", resets_at: "2027-01-14T08:00:00.000Z", window: null },
+        });
+      },
+    });
+    try {
+      const r = await runFx(["login"], {
+        env: {
+          ...NO_GATEWAY_AUTH,
+          HOME: home,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        },
+      });
+      expect(r.code).toBe(0);
+      // Requests need AI Gateway credit until the pass resets, so the billing
+      // line stays.
+      expect(r.stdout).toContain(
+        "Signed in to Vercel.\nAI Gateway access may still require billing or API setup for the selected account.\n" +
+          "Vercel Token Pass credit is used up until 2027-01-14.\n",
+      );
+      expect(r.stdout).not.toContain("Vercel Token Pass is active");
       expect(r.stdout).not.toContain("Get $150 of tokens");
     } finally {
       gateway.stop();
@@ -16200,7 +16781,7 @@ describe("fx login Token Pass status", () => {
       });
       expect(r.code).toBe(0);
       expect(r.stdout).toContain("Signed in to Vercel.\n");
-      expect(r.stdout).toContain("Get $150 of tokens for $30 with Vercel Token Pass (https://vercel.com/get/token-pass).\n");
+      expect(r.stdout).toContain("Get Vercel Token Pass for $5 a month, or Token Pass Plus for $20 a month (https://vercel.com/get/token-pass).\n");
       expect(r.stdout).not.toContain("Vercel Token Pass is active");
     } finally {
       gateway.stop();
@@ -16233,7 +16814,7 @@ describe("fx login Token Pass status", () => {
       });
       expect(r.code).toBe(0);
       expect(r.stdout).toContain("Signed in to Vercel.\nAI Gateway access may still require billing or API setup for the selected account.\n");
-      expect(r.stdout).not.toContain("Get $150 of tokens");
+      expect(r.stdout).not.toContain("Get Vercel Token Pass");
       expect(r.stdout).not.toContain("Vercel Token Pass is active");
     } finally {
       gateway.stop();
@@ -16838,7 +17419,7 @@ describe("fx login Token Pass status", () => {
       const teams = await runFx(["teams"], { env });
       expect(teams.code).toBe(0);
       expect(teams.stdout).toContain("Vercel Token Pass is active ($79.93 remaining).\n");
-      expect(teams.stdout).not.toContain("Get $150 of tokens");
+      expect(teams.stdout).not.toContain("Get Vercel Token Pass");
     } finally {
       gateway.stop();
       issuer.stop();
@@ -17742,17 +18323,17 @@ describe("cli: ask stream events", () => {
       // A key that mixes a literal %4a and a JSON \u escape (/178).
       const mixedKey = (value: string) => `{"%4a\\u0070i_key": "${value}"}`;
       const mixedCommand = `printf '%s\\n' '${mixedKey(opaque[32])}'`;
-      // A cookie header whose display mask would erase the word api_key, and a key whose literal backslashes sit beside a real escape (deep review of #6269, B1 and B2).
+      // A cookie header whose display mask would erase the word api_key, and a key whose literal backslashes sit beside a real escape.
       writeFileSync(join(workspace, "hostile.txt"), `head: ok\nCookie: "sid=1; api_key: "${opaque[36]}"\n{"\\\\u004api\\u005fkey": "${opaque[37]}"}\n`, "utf8");
       writeFileSync(join(workspace, "secret.toml"), `client_secret = """part-one"\\n${opaque[17]}"""\nowner = "demo"\n`, "utf8");
-      // A JSON escape and a URL escape in either order, an escape with a non-hex digit in it, and JSON inside a JSON string whose outer writer spells a byte with an escape of its own (deep review of #6302).
+      // A JSON escape and a URL escape in either order, an escape with a non-hex digit in it, and JSON inside a JSON string whose outer writer spells a byte with an escape of its own.
       const reverseKey = (value: string) => `x: \\\\u004a%70i_key: ${value}`;
       const bothKey = (value: string) => `\\u0061pi%5Fkey=${value}`;
       const plusKey = (value: string) => `{"\\u+04a\\u0070i_key": "${value}"}`;
       const underKey = (value: string) => `{"\\u0_4a\\u0070i_key": "${value}"}`;
       const outerKey = (value: string) => `{"output_delta":"{\\"\\\\\\\\u004a\\\\u0070\\u0069_key\\": \\"${value}\\"}"}`;
       writeFileSync(join(workspace, "outer.json"), `head: ok\n${outerKey(opaque[43])}\n`, "utf8");
-      // An escape that the decode before it writes, as a real JSON or URL decoder reads it; JSON nested three levels deep that a command prints, in its shell call's result; and a value before a doubled backslash on a nested key's line (deep review of #6470).
+      // An escape that the decode before it writes, as a real JSON or URL decoder reads it; JSON nested three levels deep that a command prints, in its shell call's result; and a value before a doubled backslash on a nested key's line.
       const synUKey = (value: string) => String.raw`{"o":"{\"\\\u00750061pi_key\":\"${value}\"}"}`;
       const synBsKey = (value: string) => String.raw`{"o":"{\"\u005cu0061pi_key\":\"${value}\"}"}`;
       const synHexKey = (value: string) => String.raw`{"o":"{\"\\u00\u00361pi_key\":\"${value}\"}"}`;
@@ -19438,7 +20019,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
   const COPY_QUESTION = "Copy this repository";
 
   // CSI, OSC, then every other ECMA-35 escape, such as ESC 7 or ESC ( B,
-  // so no byte of one is left as text (FXC-4133).
+  // so no byte of one is left as text.
   function plainText(text: string): string {
     return text
       .replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "")

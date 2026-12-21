@@ -24,7 +24,7 @@ export async function writtenBytes(tapePath: string, timeoutMs: number): Promise
 
 /// `writtenBytes`, read again until `holds` takes them, within `timeoutMs`.
 /// fx records a write after the terminal takes it, so the screen can show a
-/// state before the tape holds the write that drew it (#5947). A test that
+/// state before the tape holds the write that drew it. A test that
 /// reads the tape after it saw that state waits here for the bytes it needs,
 /// and checks the rest of what it reads, such as a sequence that must not be
 /// there, only once they are in. Throws, naming `what`, when the time runs
@@ -66,7 +66,7 @@ export function writtenBytesAfterExit(tapePath: string): Buffer {
 /// Whether the tape of a session that has ended holds `text`: in fx's stdout
 /// writes joined, so a text that two writes split is found, or anywhere in the
 /// file, so a frame of another kind, such as recorded input, counts too. The
-/// file alone has a frame header between two writes (FXC-4196).
+/// file alone has a frame header between two writes.
 export function tapeHoldsText(tapePath: string, text: string): boolean {
   const bytes = Buffer.from(text, "utf8");
   return writtenBytesAfterExit(tapePath).includes(bytes) || readFileSync(tapePath).includes(bytes);

@@ -2,7 +2,7 @@
 
 This directory owns the non-publishing Stage 1 build for a smaller macOS arm64 `fx` candidate. It preserves Zig ReleaseSafe semantics and the complete product feature set, then uses native LLVM profiles to keep measured hot code speed-oriented and compile profile-proven cold functions for size.
 
-The candidate is accepted only when it is no larger than its platform's ceiling, **8.750 MiB** for macOS arm64, **9.000 MiB** for Linux arm64, and **11.500 MiB** for Linux x86_64, has the preferred **0.250 MiB** of size headroom under that ceiling, passes the deterministic product corpus, and stays within a **10%** p50 and p95 performance regression limit (15% for the `file-index-100k` heavy workload until FXC-3171 is fixed). The ordinary ReleaseSafe binary remains the control and recovery path.
+The candidate is accepted only when it is no larger than its platform's ceiling, **8.750 MiB** for macOS arm64, **9.000 MiB** for Linux arm64, and **11.500 MiB** for Linux x86_64, has the preferred **0.250 MiB** of size headroom under that ceiling, passes the deterministic product corpus, and stays within a **10%** p50 and p95 performance regression limit (15% for the `file-index-100k` heavy workload until the cause of its slowdown is fixed). The ordinary ReleaseSafe binary remains the control and recovery path.
 
 ## Toolchain and target
 
@@ -23,9 +23,9 @@ The target-specific steps live in a platform module, which [`platforms.py`](plat
 
 The Linux platforms, `aarch64-linux` and `x86_64-linux`, run on a Linux host of the same architecture and need `ld.lld`, `llvm-readelf`, the profile runtime for that architecture (`aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`), and `lib/libLLVM.so` from the same LLVM root. Zig links the static musl control with its own `ld.lld`, so the control build records that exact link (`--verbose-link`), and the instrumented and candidate links rerun it with only the Zig object replaced. The candidate must match the control's ELF class, type, machine, OS ABI, segment types, first load address, stack segment, and whether it has interpreter, dynamic, TLS, and note segments. It must contain no profile sections.
 
-Profile use compiles the functions it judges cold for size, which slows Linux's short commands such as `fx help`. So training keeps a profile for each of the startup scenarios `direct-help`, `direct-version`, `direct-status`, and `direct-sessions`. `direct-doctor` (`fx doctor --all --json`) still trains, but it is not a startup scenario: it waits on doctor's network checks. Before profile use, a first pass applies the production profile to find the startup functions marked `minsize`, and their records are removed from the production profile. Startup functions that stay hot, those the build inlines away, and those any heavy benchmark runs keep their records: the benchmarks build from the production profile, so removing a record they rely on would slow them. Every startup function is also marked `nooutline`, so neither outliner moves its code into shared helpers far from the rest of the startup code. The candidate link places the startup functions first, in the order they first run. lld orders by symbol, and Zig emits every function private, which leaves it no symbol in the object, so before code generation `ir_size.py name-functions` gives the fx candidate's private functions internal linkage: the same code, plus a local symbol that the final link strips. The link fails if any fx function section still has no symbol. In a distributed build, the training shard that runs a startup scenario keeps that scenario's profile and records its hash, and the candidate job collects every startup profile from the shards before it applies the exemption. The candidate job also replays the seed control's recorded link, which names the C runtime, libc, and compiler runtime in the seed's Zig cache by absolute path, so the seed artifact carries those files and the candidate job downloads it to the path the seed job built it in. The link checks each file's hash. `.github/workflows/pgso-linux-arm64.yml` runs the distributed DAG described below for `aarch64-linux` on GitHub-hosted arm64 runners, and runs the driver tests and the unit tests on transformed code in a separate job that the aggregate job waits for. The stable release calls it and ships the aggregate's candidate as the Linux arm64 binary once the binary's SHA-256 matches the qualified candidate in the manifest. `.github/workflows/pgso-linux-x86_64.yml` does the same for `x86_64-linux` on GitHub-hosted x86_64 runners, and differs from the arm64 workflow only in those architecture values. The stable release ships its candidate as the Linux x86_64 binary the same way. The release runs every PGSO workflow in one run, so each Linux artifact name starts with `pgso-linux-arm64-` or `pgso-linux-x86_64-`.
+Profile use compiles the functions it judges cold for size, which slows Linux's short commands such as `fx help`. So training keeps a profile for each of the startup scenarios `direct-help`, `direct-version`, `direct-status`, and `direct-sessions`. `direct-doctor` (`fx doctor --all --json`) still trains, but it is not a startup scenario: it waits on doctor's network checks. Before profile use, a first pass applies the production profile to find the startup functions marked `minsize`, and their records are removed from the production profile. Startup functions that stay hot, those the build inlines away, and those any heavy benchmark runs keep their records: the benchmarks build from the production profile, so removing a record they rely on would slow them. Every startup function is also marked `nooutline`, so neither outliner moves its code into shared helpers far from the rest of the startup code. The candidate link places the startup functions first, in the order they first run. lld orders by symbol, and Zig emits every function private, which leaves it no symbol in the object, so before code generation `ir_size.py name-functions` gives the fx candidate's private functions internal linkage: the same code, plus a local symbol that the final link strips. The link fails if any fx function section still has no symbol. In a distributed build, the training shard that runs a startup scenario keeps that scenario's profile and records its hash, and the candidate job collects every startup profile from the shards before it applies the exemption. The candidate job also replays the seed control's recorded link, which names the C runtime, libc, and compiler runtime in the seed's Zig cache by absolute path, so the seed artifact carries those files and the candidate job downloads it to the path the seed job built it in. The link checks each file's hash. `.github/workflows/pgso-linux-arm64.yml` runs the distributed DAG described below for `aarch64-linux` on GitHub-hosted arm64 runners, and runs the driver tests and the unit tests on transformed code in a separate job that the aggregate job waits for. The stable release calls it and ships the aggregate's candidate as the Linux arm64 binary once the binary's SHA-256 matches the qualified candidate in the manifest. `.github/workflows/pgso-linux-x86_64.yml` does the same for `x86_64-linux` on GitHub-hosted x86_64 runners, and differs from the arm64 workflow only in those architecture values. The stable release ships its candidate as the Linux x86_64 binary the same way. By default the release runs every PGSO workflow in one run. With [external release builds](../../CONTRIBUTING.md#releases), the Linux x86_64 and macOS arm64 jobs receive verified candidates instead. In both cases each Linux artifact name starts with `pgso-linux-arm64-` or `pgso-linux-x86_64-`.
 
-Without another check, the behavior corpus is the only test of code after the IR passes and outliners, so a miscompile in code it doesn't reach goes unnoticed. On Linux, `python3 -m scripts.pgso unit-tests --llvm-bin <path> --output-dir <path> --target <target> [--shard <index>/<count>]` runs fx's Zig unit tests on code built through the candidate's transforms. The Linux PGSO workflows split this job across a three-way shard matrix (`--shard 1/3`, `2/3`, `3/3`) using `scripts/unit_test_shards.py` so each shard stays well under a 16 GB runner's memory limit, and `aggregate` requires all three shards to pass. Before running `--shard` manually, regenerate the unit test import index with `python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig`. It builds the unit test executable with `zig build install-test`, records that link, and emits the executable's bitcode with `outline-helpers` applied (serializing the `fx` binary build ahead of the unit test bitcode compile). It then marks every function `minsize` and runs the candidate's profile-use passes without a profile, so the size-only paths, the AArch64 homogeneous prologue and epilogue, and both outliners reach as much code as they can. One outliner run over the whole module needs more memory than a Linux runner has, so it splits the module into four parts with `llvm-split` and applies the candidate's outlining chain to each part on its own, including the outliner guards and retry rounds described below. `llvm-link` then joins the parts, and the step applies the candidate's cleanup and size passes and compiles with the candidate's code generation flags. Finally it relinks the result with the recorded link and `--icf=safe` and runs it from the repository root with an open stdin, as `zig build test` does. When a test fails or the run aborts, the step runs the executable once more, as CI retries a failed E2E file once, and passes only if that run passes. The logs directory keeps both runs' complete output in `unit-tests.json` and `unit-tests-retry.json`. A pass on the retry prints a warning and keeps the first run's failed tests in the step's summary, so a test that passes only on retry stays visible. A failed build or link is never retried. The step also fails when `zero-fill-globals`, `compact-error-names`, or `cold-memops` skips the module, so none of those passes drops out of the check unnoticed. A test there defines the wasm host's `extern "fx"` functions itself, and Zig rejects such an extern in a static executable that is not position independent. So the test executable is a static PIE and its object adds `-relocation-model=pic`. Both Linux PGSO workflows run this step after the driver tests and upload its `logs` as their own artifact, so the evidence artifact keeps `candidate/fx` and `manifest.json` at its root, where the release reads them.
+Without another check, the behavior corpus is the only test of code after the IR passes and outliners, so a miscompile in code it doesn't reach goes unnoticed. On Linux, `python3 -m scripts.pgso unit-tests --llvm-bin <path> --output-dir <path> --target <target> [--shard <index>/<count>]` runs fx's Zig unit tests on code built through the candidate's transforms. The Linux PGSO workflows on GitHub use three transformed unit test shards. The first shard also runs the driver tests. The parallel runner on a dedicated Linux host runs the driver separately and uses five transformed unit test shards (`--shard 1/5` through `5/5`). `scripts/unit_test_shards.py` balances the assignments with `scripts/unit_test_weights.json`. The aggregate job requires the driver tests and every shard to pass. Before running `--shard` manually, regenerate the unit test import index with `python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig`. It builds the unit test executable with `zig build install-test`, records that link, and emits the executable's bitcode with `outline-helpers` applied (serializing the `fx` binary build ahead of the unit test bitcode compile). It then marks every function `minsize` and runs the candidate's profile-use passes without a profile, so the size-only paths, the AArch64 homogeneous prologue and epilogue, and both outliners reach as much code as they can. One outliner run over the whole module needs more memory than a Linux runner has, so it splits the module into four parts with `llvm-split` and applies the candidate's outlining chain to each part on its own, including the outliner guards and retry rounds described below. `llvm-link` then joins the parts, and the step applies the candidate's cleanup and size passes and compiles with the candidate's code generation flags. Finally it relinks the result with the recorded link and `--icf=safe` and runs it from the repository root with an open stdin, as `zig build test` does. When a test fails or the run aborts, the step runs the executable once more, as CI retries a failed E2E file once, and passes only if that run passes. The logs directory keeps both runs' complete output in `unit-tests.json` and `unit-tests-retry.json`. A pass on the retry prints a warning and keeps the first run's failed tests in the step's summary, so a test that passes only on retry stays visible. A failed build or link is never retried. The step also fails when `zero-fill-globals`, `compact-error-names`, or `cold-memops` skips the module, so none of those passes drops out of the check unnoticed. A test there defines the wasm host's `extern "fx"` functions itself, and Zig rejects such an extern in a static executable that is not position independent. So the test executable is a static PIE and its object adds `-relocation-model=pic`. Both Linux PGSO workflows run this step after the driver tests and upload its `logs` as their own artifact, so the evidence artifact keeps `candidate/fx` and `manifest.json` at its root, where the release reads them.
 
 Training records execution counts and first-use function timestamps in the same
 continuous profiles. Counter supplements preserve the temporal traces. The
@@ -65,7 +65,7 @@ python3 -m scripts.pgso all \
 
 `build` verifies the control, bitcode, instrumented link, profile-section alignment, signature, and one profile-producing smoke. `train` additionally runs the versioned corpus and creates a checked candidate. Both are useful diagnostics but finish with `eligible: false` because they do not run the complete release-safety gate.
 
-`all` runs the complete fresh-build path: training, profile use, candidate verification, the candidate behavior corpus, four startup comparisons, and six heavy-workload comparisons. It is the canonical CI entry point. `report --output-dir <path>` is the only command that may reuse an existing directory, and it only reads a complete eligible manifest.
+`all` runs the complete fresh-build path: training, profile use, candidate verification, the candidate behavior corpus, four startup comparisons, and six heavy-workload comparisons. It is the canonical CI entry point. `report --output-dir <path>` reads a complete eligible manifest without changing it.
 
 The production workflow runs the same gate as a distributed DAG. One seed job
 builds the control, bitcode, and instrumented binary. Training jobs execute
@@ -79,6 +79,81 @@ another, each with its own fresh binary copies, runner probe, and evidence
 document, as a job that measured only that one would, and it measures every
 assigned comparison before it fails for any. Each comparison measures its
 immutable control and candidate on the same machine.
+
+`PGSO_BUILD_WORKERS` limits concurrent build commands. The default is 1.
+With 2, the seed can build the control and bitcode together. The candidate
+can prepare benchmark pairs together, but it still merges profile supplements
+in plan order. This setting does not change the number of corpus shards.
+
+### Qualify on a dedicated host
+
+Use a clean, full-history checkout and the pinned toolchain on a native host.
+For example, on Linux x86_64:
+
+```sh
+python3 -m scripts.pgso.parallel --target x86_64-linux \
+  --llvm-bin /opt/llvm/bin --output-dir /tmp/pgso-run --workers 7
+```
+
+The other supported target is `aarch64-macos`. `--workers` accepts 1 to 32.
+This limits simultaneous test processes, not the number of build commands.
+The local driver tests start with the seed build in a separate checkout.
+Both must pass before training. When `--native-tests-dir` supplies independent
+native results, the runner validates them instead of starting another driver.
+The runner uses two build workers unless `PGSO_BUILD_WORKERS` sets another limit.
+
+On Linux, each transformed unit-test shard has 120 minutes to compile and
+run, as in CI. Only that child process uses a file creation mask of 022 in
+its private workspace. This preserves the file modes the tests request.
+The driver and import generator keep the parent mask and their one-hour limit.
+
+The runner splits long verification files that already use `e2e-part.ts`.
+It takes the part counts from `tests/e2e/ci-shard-weights.json`. Each part
+gets a separate checkout, home and temporary directory. A part cannot stand
+in for a whole scenario. The runner requires every part exactly once for the
+same commit and candidate before it writes a checkpoint. Training profiles
+and the stable test filter do not change.
+
+On one host, the runner times comparisons one at a time. Do not run other
+workloads there during measurements. On GitHub each measurement group gets
+its own runner. In a diagnostic run, use `--measurements-dir DIR` with
+`--measurement-run-id ID` to import results from separate, quiet hosts.
+Use the `measure` rows in `plans.json` and the same verified candidate on
+each host. Run `scripts.pgso.distributed measure` once per row, with the
+control and candidate together and `--samples 50`. Each `DIR/<row-id>/`
+contains the original `startup` or `heavy` results and `host.json` with
+`host_id`, `run_id`, `shard_id`, `source_sha`, `target`, `control_sha256`
+and `candidate_sha256`. Each host ID must be distinct. The aggregate checks
+all sample counts and profile hashes as in a local run. Host IDs are not
+signatures. Imported results set `eligible: false` in `aggregate/manifest.json`,
+so neither `scripts.pgso report` nor the release dry run accepts the binary.
+Production builds reject the import before the build starts.
+
+On a dedicated macOS test account, use Bash as the login shell. Setting
+`SHELL` alone does not change the account shell. Set `PGSO_TEST_KEYCHAIN=1`
+to create a disposable Keychain for each E2E worker after dependency setup.
+The runner uses a private home, never links the account's login Keychain,
+and removes the disposable home when the worker exits. Without this option,
+the worker starts with an empty Keychains folder.
+
+On macOS, set `PGSO_WORKER_TMP` to a short, private directory such as
+`/opt/fxt`. Use an absolute path of at most eight bytes with no symlinks.
+The account that runs the tests must own it and set its mode to 0700.
+Each worker creates its own directory there. Longer paths can wrap the
+text that terminal tests read. The E2E process uses a file creation mask
+of 027 inside its private workspace. This lets it preserve group read
+access on project files without changing the parent process's mask.
+
+Read `parallel-summary.json` for the observed worker count. The candidate
+binary and manifest are under `aggregate/`. Keep `native-tests/manifest.json`
+with them. For a diagnostic build, repeat the command with `--retry` after
+a failure. Use the same commit, options, inputs and output directory. The
+runner checks the saved plan and locks the directory for one writer. It
+reads each transformed test result from `unit-summary.json`, separately
+from the progress log. Production builds require fresh inputs and cannot
+resume from diagnostic checkpoints.
+
+### GitHub shard counts
 
 `SHARD_COUNTS` in `distributed.py` sets the job count of each phase for each
 build target, and `plan --target` reads it. macOS runners are few and each
@@ -287,8 +362,8 @@ GitHub Actions matrices. The remaining distributed subcommands are workflow
 phase interfaces: `train-shard`, `candidate`, `behavior-shard`, `measure`, and
 `aggregate`. They reject a source, corpus, toolchain, bitcode, instrumented
 binary, candidate, assignment, or shard identity mismatch. The aggregate
-command requires every training and behavior scenario in the corpus and all 12
-performance gates exactly once before it emits `eligible: true`.
+command requires every training and behavior scenario in the corpus and all
+four startup and six heavy-workload comparisons exactly once before it emits `eligible: true`.
 
 Workflow artifact names include the producing run attempt, so earlier attempts
 remain available. Seed and candidate consumers use the artifact IDs returned
@@ -299,19 +374,19 @@ release. Overwrite applies only to an identical attempt-qualified name.
 
 ## Corpus
 
-[`corpus.json`](corpus.json) references existing test owners instead of copying their behavior. Training contains six direct CLI commands and thirty deterministic E2E files covering CLI, configuration, tools, Gateway lifecycle, fake web and vision routes, ACP, modern and legacy MCP, sessions, terminal hosting, TUI startup, resizing, rendering, permissions, interruption, subagents, and recovery. A bounded `profile_runs` count can weight a direct training command without duplicating manifest entries or final behavior checks. Seventeen additional deterministic E2E files verify the final candidate without influencing LLVM's hot and cold classification.
+[`corpus.json`](corpus.json) defines three scenario kinds: direct CLI commands, repeatable training workloads under [`workloads/`](workloads/), and deterministic E2E suites under `tests/e2e/`. Training runs five direct CLI commands (`direct-help`, `direct-version`, `direct-status`, `direct-doctor`, `direct-sessions`) plus eight repeatable workloads covering streaming and tool turns, file search and edits, markdown and long transcripts, session save/resume and compaction, stdio and HTTP MCP dispatch, ACP sessions, TUI rendering and resize, and permission prompts. Each workload runs the real instrumented `fx` binary against local scripted fixtures with isolated homes, isolated tmux sockets where needed, no live credentials, no network, no sound, and no Keychain access, and verifies its own completion before profile merge. A bounded `profile_runs` count (1 to 100, default 1) can weight a direct training command or a training workload without duplicating manifest entries or final behavior checks; repeated workload runs each receive a fresh scenario home. The remaining deterministic E2E files verify the final candidate without influencing LLVM's hot and cold classification.
 
-Every root `tests/e2e/*.test.ts` file must be classified as training, verification-only, or intentionally excluded. The corpus loader fails on missing, duplicate, stale, or unclassified files, so a new E2E owner cannot silently bypass release qualification. New tests added to an already classified file inherit that file's classification.
+Every root `tests/e2e/*.test.ts` file must be classified as training, verification-only, or intentionally excluded, and every root `scripts/pgso/workloads/*.ts` file must be registered as a training workload. The corpus loader fails on missing, duplicate, stale, or unclassified files, so a new E2E owner or workload cannot silently bypass release qualification. New tests added to an already classified E2E file inherit that file's classification.
 
-Sound-bearing `notifications.test.ts` and `tui-command-permissions.test.ts` are explicitly excluded. The credential-dependent `tui-agent.test.ts` suite is replaced by deterministic fake-Gateway permission-error coverage. Live-model and live-network files are forbidden. Corpus processes receive per-scenario homes and isolated tmux sockets and cannot inherit model credentials, the caller's tmux session, an external LLVM profile destination, or caller-selected fx tracing. The CLI and MCP authentication suites explicitly link the host Keychains directory into only their scenario homes so their uniquely named fake macOS Keychain assertions can run; no other scenario receives that access.
+Sound-bearing `notifications.test.ts` and `tui-command-permissions.test.ts` are explicitly excluded. The credential-dependent `tui-agent.test.ts` suite is replaced by deterministic fake-Gateway permission-error coverage. Live-model and live-network files are forbidden. Corpus processes receive per-scenario homes and isolated tmux sockets and cannot inherit model credentials, the caller's tmux session, an external LLVM profile destination, or caller-selected fx tracing. The CLI, MCP authentication, and OAuth Keychain migration verification suites explicitly link the host Keychains directory into only their scenario homes so their uniquely named fake macOS Keychain assertions can run; no other scenario (and no training workload) receives that access.
 
 Each training scenario must create a new nonempty raw profile. The driver merges that batch into the accumulator atomically, deletes only the successfully merged raw files, and stops before profile use on any missing scenario, timeout, warning, merge failure, or cleanup failure.
 
 Tmux-backed E2E scenarios receive one bounded file-level retry, matching Full
 CI. Before that retry, the driver removes the failed scenario HOME, isolated
 tmux directory, debug trace, and every raw profile created by the failed
-attempt. A second failure remains terminal. Direct commands and non-tmux E2E
-scenarios are never retried.
+attempt. A second failure remains terminal. Direct commands, training
+workloads, and non-tmux E2E scenarios are never retried.
 
 Candidate behavior qualification records each scenario's debug trace under `candidate-behavior/traces/` without restricting its trace scopes. A failed tmux case therefore preserves its internal startup subtype and cleanup evidence instead of retaining only the public protocol error, while tests that select their own trace path or scopes keep their intended behavior.
 
@@ -334,7 +409,7 @@ runs the control.
 
 Startup compares `help`, `--version`, `status --json`, and `sessions --json`. `doctor --all --json` is not timed, because it waits on network checks and exits 1 when a check fails. It first copies each verified immutable artifact into the measurement directory and checks that the copy's SHA-256 matches, so both binaries start from the same page-cache state: on Linux a binary whose pages were read back from disk can start 10 to 15 percent slower than one written moments ago. It then executes each copy once to require successful output and empty stderr. Timing then uses pinned Hyperfine with no intermediate shell, ten warmups per artifact in each of at least 100 alternating rounds, and at least 1,000 measured samples per artifact. No contiguous block exceeds ten measured runs, so short machine-noise bursts are distributed between control and candidate while p95 retains 50 tail observations. Startup measurement sets `FX_DISABLE_KEYCHAIN=1` so the compiler comparison cannot be dominated by host-global macOS Keychain subprocess latency; the deterministic behavior corpus remains responsible for exercising Keychain integration. No per-sample Python process management or evidence-file write is included in the timed boundary, and measurement never replaces `zig-out/bin/fx`. Heavy qualification compares file indexing at 100,000 paths, UI activity, and approval transcript, diff, combined, and large-payload workloads.
 
-Heavy comparisons use at least 50 measured samples for each artifact and alternate pair order AB then BA. Command failures and timeouts fail qualification and are never replaced. A candidate fails when either p50 or p95 is more than 10% slower than its matching control. The one exception is `file-index-100k`, which may be 15% slower: the v0.0.19 release measured it 11% slower on Linux x86_64 while other builds passed 10%, and FXC-3171 tracks the cause. Each plan in `BENCHMARK_PLANS` sets its own `maximum_regression`. UI activity, whose run takes about 50 milliseconds, measures at least 1,000 samples for each artifact in the balanced rounds that startup uses, so its p95 rests on 50 tail observations. With 50 single-run rounds, three slow moments of a macOS runner set its p95, and about one first measurement in five failed while the median stayed within a few percent. When only that speed comparison fails, the startup command or heavy workload is measured once more, into a `retry` subdirectory of its logs, and the second measurement decides. Shared CI runners have brief slow periods that can push one measurement's p95 over the limit while its median is faster; a real regression fails both measurements. The first measurement's failed comparison stays in the evidence as `first_attempt`. A command failure or timeout is never measured again. The existing Linux startup workflow remains the authority for the repository's absolute 2 ms command budget.
+Heavy comparisons use at least 50 measured samples for each artifact and alternate pair order AB then BA. Command failures and timeouts fail qualification and are never replaced. A candidate fails when either p50 or p95 is more than 10% slower than its matching control. The one exception is `file-index-100k`, which may be 15% slower: the v0.0.19 release measured it 11% slower on Linux x86_64 while other builds passed 10%, and the cause is not yet known. Each plan in `BENCHMARK_PLANS` sets its own `maximum_regression`. UI activity, whose run takes about 50 milliseconds, measures at least 1,000 samples for each artifact in the balanced rounds that startup uses, so its p95 rests on 50 tail observations. With 50 single-run rounds, three slow moments of a macOS runner set its p95, and about one first measurement in five failed while the median stayed within a few percent. When only that speed comparison fails, the startup command or heavy workload is measured once more, into a `retry` subdirectory of its logs, and the second measurement decides. Shared CI runners have brief slow periods that can push one measurement's p95 over the limit while its median is faster; a real regression fails both measurements. The first measurement's failed comparison stays in the evidence as `first_attempt`. A command failure or timeout is never measured again. The existing Linux startup workflow remains the authority for the repository's absolute 2 ms command budget.
 
 The heavy benchmarks are trained once by the candidate coordinator, not rebuilt
 by measurement jobs. For each benchmark, the coordinator selects only functions

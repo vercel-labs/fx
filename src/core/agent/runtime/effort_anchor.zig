@@ -85,7 +85,7 @@ fn lastUpdate(history: []const types.HistoryTurn, listed: []const types.Reasonin
 /// What `history` saved for its requests to send: the anchor, when it names
 /// an effort, and the number of saved updates after the checkpoint where the
 /// context starts.
-pub const SavedState = struct {
+const SavedState = struct {
     anchor: ?types.ReasoningEffort,
     updates: usize,
 };

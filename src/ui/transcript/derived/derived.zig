@@ -102,7 +102,7 @@ pub fn noteEntryId(notebook: anytype, entry_id: u32) void {
 
 /// Notes the entry with `entry_id` as `noteRowsAt` does, when `notebook`
 /// holds it.
-pub fn noteRowsEntryId(notebook: anytype, entry_id: u32) void {
+fn noteRowsEntryId(notebook: anytype, entry_id: u32) void {
     _ = noteEntryIdAs(notebook, entry_id, .rows);
 }
 

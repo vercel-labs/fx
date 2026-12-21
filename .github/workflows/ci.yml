@@ -293,6 +293,9 @@ jobs:
       - name: Test the unused import check
         run: python3 -m unittest scripts.tests.test_check_unused_imports
 
+      - name: Check declaration use
+        run: ./scripts/check-declaration-use.sh
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -1626,13 +1629,16 @@ jobs:
   # LoginPerTeam config, in three parts side by side (main-1, main-2, main-3).
   # A pull request runs it only when scripts/detect-ci-need.sh finds a change
   # to its code; otherwise its steps skip and the job passes. The other auth
-  # configs stay local.
+  # configs stay local. The main parts took from 15 to 43 minutes on
+  # different runners (main-2 took 43.2 before design-b-legacy-account moved
+  # to main-1, and main-1 took 40.6 after), so the limit leaves room above
+  # the slowest run seen.
   tla-login-per-team:
     name: TLA+ login per team model (${{ matrix.part }})
     if: ${{ !inputs.dev_gate }}
     needs: ci-need
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -2119,6 +2125,7 @@ jobs:
             scripts/check-child-env-boundary.sh
             scripts/check-compactor-boundary.sh
             scripts/check-continuation-boundary.sh
+            scripts/check-declaration-use.sh
             scripts/check-gateway-routing-boundary.sh
             scripts/check-hooks-boundary.sh
             scripts/check-image-fit-boundary.sh

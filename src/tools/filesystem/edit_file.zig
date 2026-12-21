@@ -165,7 +165,7 @@ test "edit_file decodes invalid argument shapes as failures" {
     }
 }
 
-test "FXC-4152: edit_file names every wrong field in one failure" {
+test "edit_file names every wrong field in one failure" {
     const fields_note = "; its fields are path, old_string, edit_range, new_string";
     const cases = [_]struct { json: []const u8, reason: []const u8 }{
         .{

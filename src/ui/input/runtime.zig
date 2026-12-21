@@ -36,12 +36,12 @@ const InputRuntime = core_input_runtime.Runtime;
 const Allocator = std.mem.Allocator;
 const InsertResult = composer_insertion.InsertResult;
 
-pub const DeferredTerminalInputSource = enum {
+const DeferredTerminalInputSource = enum {
     theme_monitor,
     cursor_probe,
 };
 
-pub const TerminalInputOwner = enum {
+const TerminalInputOwner = enum {
     theme_monitor,
     paste,
     fx_input,
@@ -589,12 +589,12 @@ test "text edits undo and redo without snapshotting structured state" {
     try std.testing.expectEqualStrings("ab", runtime.edit_state.input.items);
 }
 
-pub const DeferredSessionInput = union(enum) {
+const DeferredSessionInput = union(enum) {
     byte: u8,
     delivery_epoch,
 };
 
-pub const PendingClipboardTextTarget = struct {
+const PendingClipboardTextTarget = struct {
     owner: paste_framing.Owner,
     buffer_limit: usize,
     max_input_len: usize,
@@ -761,6 +761,27 @@ pub const Runtime = struct {
         paste_active: bool,
     ) input_action.TerminalInputIngress {
         return self.terminal_action_decoder.flush(now_ms, timeout_ms, paste_active);
+    }
+
+    /// Whether fx has an outstanding terminal query whose reply arrives as a
+    /// control string (an active OSC 11 background query or OSC 5522 clipboard
+    /// read). When false, unclosed control strings settle at read end with no
+    /// hold so Alt+introducer typing has zero added latency.
+    pub fn expectsControlStringReply(self: *const Runtime) bool {
+        return self.terminal_theme_monitor.expectsControlStringReply() or
+            self.terminal_clipboard_reader.pending();
+    }
+
+    pub fn flushPendingControlString(
+        self: *Runtime,
+        question_freeform_selected: bool,
+    ) input_action.TerminalInputIngress {
+        return withTerminalInputEnrichment(self.terminal_action_decoder.flushPendingControlString(), .{
+            .now_ms = 0,
+            .paste_active = false,
+            .cancel_pending = false,
+            .question_freeform_selected = question_freeform_selected,
+        });
     }
 
     pub fn takeDeferredTerminalInputByte(self: *Runtime) ?u8 {
@@ -2413,6 +2434,83 @@ test "input escape parser keeps keypad Enter, navigation, and Delete contracts" 
     try expectEscapeAction("[57416u", .ignore);
     try expectEscapeAction("[57425u", .ignore);
     try expectEscapeAction("[57427u", .ignore);
+}
+
+test "input escape parser ignores Caps Lock and Num Lock bits on tilde and navigation keys" {
+    // Delete (ESC[3;...~) with Caps Lock (64 -> 65), Num Lock (128 -> 129), and both (192 -> 193).
+    try expectEscapeAction("[3;65~", .delete_next);
+    try expectEscapeAction("[3;129~", .delete_next);
+    try expectEscapeAction("[3;193~", .delete_next);
+    try expectEscapeAction("[3;129:1~", .delete_next);
+    try expectEscapeAction("[3;129:2~", .delete_next);
+    try expectEscapeAction("[3;129:3~", .ignore);
+    try expectEscapeAction("[3;131~", .delete_word_right);
+    try expectEscapeAction("[3;133~", .delete_word_right);
+    try expectEscapeAction("[3;137~", .delete_to_line_end);
+    try expectEscapeAction("[3;2~", .ignore);
+    try expectEscapeAction("[3;130~", .ignore);
+
+    // PgUp / PgDn with lock bits and event types.
+    try expectEscapeAction("[5;65~", .page_up);
+    try expectEscapeAction("[5;129~", .page_up);
+    try expectEscapeAction("[5;193~", .page_up);
+    try expectEscapeAction("[5;129:1~", .page_up);
+    try expectEscapeAction("[5;129:3~", .ignore);
+    try expectEscapeAction("[57421;129u", .page_up);
+    try expectEscapeAction("[6;65~", .page_down);
+    try expectEscapeAction("[6;129~", .page_down);
+    try expectEscapeAction("[6;193~", .page_down);
+    try expectEscapeAction("[6;129:1~", .page_down);
+    try expectEscapeAction("[6;129:3~", .ignore);
+    try expectEscapeAction("[57422;129u", .page_down);
+    // Real modifiers still produce composer selection/movement shortcuts.
+    try expectEscapeAction("[5;2~", moveEscape(.page_up, true));
+    try expectEscapeAction("[5;130~", moveEscape(.page_up, true));
+    try expectEscapeAction("[6;2~", moveEscape(.page_down, true));
+
+    // Home / End across CSI, SS3, tilde, Kitty lock-bit, keypad, and event-type encodings.
+    const home_seqs = [_][]const u8{
+        "[H",        "OH",        "[1~",        "[7~",
+        "[1;1H",     "[1;65H",    "[1;129H",    "[1;193H",
+        "[1;1~",     "[1;65~",    "[1;129~",    "[1;193~",
+        "[7;1~",     "[7;65~",    "[7;129~",    "[7;193~",
+        "[1;129:1H", "[1;129:1~", "[57423;65u", "[57423;129u",
+    };
+    for (home_seqs) |seq| try expectEscapeAction(seq, .home);
+    try expectEscapeAction("[1;129:3H", .ignore);
+    try expectEscapeAction("[1;129:3~", .ignore);
+    try expectEscapeAction("[1;5~", moveEscape(.draft_start, false));
+
+    const end_seqs = [_][]const u8{
+        "[F",        "OF",        "[4~",        "[8~",
+        "[1;1F",     "[1;65F",    "[1;129F",    "[1;193F",
+        "[4;1~",     "[4;65~",    "[4;129~",    "[4;193~",
+        "[8;1~",     "[8;65~",    "[8;129~",    "[8;193~",
+        "[1;129:1F", "[4;129:1~", "[57424;65u", "[57424;129u",
+    };
+    for (end_seqs) |seq| try expectEscapeAction(seq, .end);
+    try expectEscapeAction("[1;129:3F", .ignore);
+    try expectEscapeAction("[4;129:3~", .ignore);
+    try expectEscapeAction("[4;5~", moveEscape(.draft_end, false));
+
+    // Up / Down with lock bits and event types.
+    try expectEscapeAction("[1;65A", .cursor_up);
+    try expectEscapeAction("[1;129A", .cursor_up);
+    try expectEscapeAction("[1;193A", .cursor_up);
+    try expectEscapeAction("[1;129:1A", .cursor_up);
+    try expectEscapeAction("[1;129:3A", .ignore);
+    try expectEscapeAction("[1;65B", .cursor_down);
+    try expectEscapeAction("[1;129B", .cursor_down);
+    try expectEscapeAction("[1;193B", .cursor_down);
+    try expectEscapeAction("[1;129:1B", .cursor_down);
+    try expectEscapeAction("[1;129:3B", .ignore);
+
+    // Ctrl+O with lock bits.
+    try expectEscapeAction("[111;69u", .toggle_full_transcript);
+    try expectEscapeAction("[111;133u", .toggle_full_transcript);
+    try expectEscapeAction("[111;197u", .toggle_full_transcript);
+    try expectEscapeAction("[27;69;111~", .toggle_full_transcript);
+    try expectEscapeAction("[27;133;111~", .toggle_full_transcript);
 }
 
 test "input escape parser resolves keypad keys reported with an event type" {

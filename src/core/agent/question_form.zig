@@ -17,7 +17,7 @@ const Allocator = std.mem.Allocator;
 
 /// The key the form has in the `{key: request}` text a host's input
 /// responder reads, and in its reply.
-pub const request_key = "\"questions\"";
+const request_key = "\"questions\"";
 
 /// How long a host that shows the form waits for the user's reply.
 pub const answer_limit_ms: i64 = 15 * 60 * 1000;

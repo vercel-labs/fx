@@ -1,7 +1,7 @@
 #!/bin/sh
 # Model-check how fx shows a streamed markdown reply while it arrives
 # (StreamTail.tla), and the live reply's restore after a live /theme
-# (RestoreReplay.tla, FXC-3667), and require each config's expected verdict.
+# (RestoreReplay.tla), and require each config's expected verdict.
 #
 # design-a and design-next-frame must pass every invariant and property.
 # current-lag, current-word-paced, current-repair, design-b, and each mutant
@@ -10,7 +10,7 @@
 #
 # restore-design must pass RestoreMatchesRetint and FloorIsDirect. The
 # restore mutants for the pacer must break RestoreMatchesRetint, and the two for
-# the retint's span stack (#5311's review) must break FloorIsDirect.
+# the retint's span stack must break FloorIsDirect.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu

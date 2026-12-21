@@ -49,7 +49,7 @@
 (* place, its staged key field or its sign-in code entry ("staged"). Hide  *)
 (* is a turn that does not wait for the sign-in picker starting or ending: *)
 (* while it runs the entry waits unseen ("hidden"), and the composer takes *)
-(* the person's keys and pastes (#5646), so a paste key starts a read and  *)
+(* the person's keys and pastes, so a paste key starts a read and          *)
 (* its result lands there. While an entry holds the composer (inline, or   *)
 (* staged and shown) nothing else writes it, so a read that would attach   *)
 (* an image or paste text ends then is dropped with a notice, never held:  *)

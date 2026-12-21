@@ -4,7 +4,7 @@ const stream_provider = @import("../stream_provider.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 
 /// How the person cancels a manual compaction where the note shows.
-pub const CancelHint = enum {
+const CancelHint = enum {
     /// The terminal, where Esc cancels it.
     escape_key,
     /// An editor over ACP, whose stop control sends `session/cancel`.

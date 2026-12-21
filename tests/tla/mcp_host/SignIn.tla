@@ -32,7 +32,7 @@
 \*     but it still holds the 401 (`Engine.loginRejected`): whichever of these the host
 \*     sees first, `checkFailed` takes it as a refusal too (refuse_unrenewed). A `.credential`
 \*     meanwhile is held. PickUp is pickUpLogin in another fx process.
-\*   - src/core/mcp_host/runtime.zig, the read again for an unreadable store (PR #1793):
+\*   - src/core/mcp_host/runtime.zig, the read again for an unreadable store:
 \*     the server's `Flags.unread` (restoreCredentials, adoptSaved) is StoreUnreadable;
 \*     pickUpLogin (takeSaved clears it on a read of that server's login that works) is
 \*     Reread, and skips a server with a login under way; the `.auth_required` handler
@@ -102,7 +102,7 @@ Logins == 1..MaxLogins
 \* The order of two branches of the host's `.auth_required` handler. fx has the
 \* sign-in's own answer first: a 401 to the request that checks a new login ends
 \* that sign-in (concludeSignIn). With UnreadFirst, the branch added for an
-\* unreadable store (PR #1793: read the store again, else say it can't be read)
+\* unreadable store (read the store again, else say it can't be read)
 \* would take that 401 and swallow it. A findings config sets it to TRUE.
 UnreadFirst == FALSE
 UnreadFirstYes == TRUE
@@ -390,7 +390,7 @@ Reread ==
     /\ swapped' = (swapped \/ SigningIn(cur))
     /\ UNCHANGED <<cur, alive, retired, leases, phase, hostOf, got, live, flow, shownUrl, indicator, saved, ck, next, badRedeem, foreignTaken, gone, events>>
 
-\* `/mcp logout NAME` (PR #1794 says how the revocation went; this is about the login): the
+\* `/mcp logout NAME` (this is about the login, not how the revocation went): the
 \* engine's tokens are signed out and revoked, and a login that waits for its check request goes
 \* with them: runtime.zig `.logout` ends it (endLogin) with a `.sign_in_failed` notice, so the
 \* check's answer has nothing to save and no \"Signed in\" follows. A login still waiting for its
@@ -576,7 +576,7 @@ NeverTakeRefused == \A k \in Logins : ck[k].taken => ck[k].srv \notin Refusals
 AnsweredKeptAndReported == \A k \in Logins : (ck[k].asked /\ ck[k].srv \notin Refusals) => k \in saved /\ ck[k].notified
 
 \* The login a sign-in holds is never replaced by one read from the store, so the
-\* check request is answered for the token the person just got (PR #1793's re-read
+\* check request is answered for the token the person just got (the re-read
 \* skips a server with a login under way).
 HeldNeverReplaced == ~swapped
 

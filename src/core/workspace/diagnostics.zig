@@ -13,6 +13,7 @@ const auto_review_metrics = @import("auto_review_metrics.zig");
 const compactor = @import("../compactor/compactor.zig");
 const model_catalog_metrics = @import("model_catalog_metrics.zig");
 const output_limit_metrics = @import("output_limit_metrics.zig");
+const stop_key_metrics = @import("stop_key_metrics.zig");
 const inflight_metrics = @import("inflight_metrics.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -39,7 +40,7 @@ pub const RenderEvent = render_metrics.Event;
 pub const RenderEventKind = render_metrics.Kind;
 pub const render_ring_capacity = render_metrics.ring_capacity;
 pub const SubagentTurn = subagent_turn_metrics.Turn;
-pub const SubagentTurnStart = subagent_turn_metrics.Start;
+const SubagentTurnStart = subagent_turn_metrics.Start;
 pub const subagent_turn_capacity = subagent_turn_metrics.ring_capacity;
 pub const CompactionEvent = compactor.TraceEvent;
 pub const compaction_ring_capacity = compactor.trace_ring_capacity;
@@ -49,19 +50,22 @@ pub const sign_in_ring_capacity = sign_in_trace.ring_capacity;
 pub const failed_sign_in_event_capacity = sign_in_trace.failure_ring_capacity;
 pub const model_catalog_ring_capacity = model_catalog_metrics.ring_capacity;
 pub const AutoReview = auto_review_metrics.Review;
-pub const AutoReviewRecord = auto_review_metrics.Record;
+const AutoReviewRecord = auto_review_metrics.Record;
 pub const AutoReviewCounts = auto_review_metrics.Counts;
 pub const AutoReviewOutcome = auto_review_metrics.Outcome;
 pub const AutoReviewRisk = auto_review_metrics.Risk;
 pub const AutoReviewOrigin = auto_review_metrics.Origin;
 pub const AutoReviewAttempt = auto_review_metrics.Attempt;
-pub const AutoReviewAttemptResult = auto_review_metrics.AttemptResult;
 pub const auto_review_recent_capacity = auto_review_metrics.recent_capacity;
 pub const auto_review_held_capacity = auto_review_metrics.held_capacity;
 pub const OutputLimitStop = output_limit_metrics.Stop;
-pub const OutputLimitRecord = output_limit_metrics.Record;
+const OutputLimitRecord = output_limit_metrics.Record;
 pub const OutputLimitAction = output_limit_metrics.Action;
 pub const output_limit_stop_capacity = output_limit_metrics.ring_capacity;
+pub const KeyStop = stop_key_metrics.Stop;
+pub const StopKeyPress = stop_key_metrics.Press;
+pub const KeyStopped = stop_key_metrics.Stopped;
+pub const key_stop_capacity = stop_key_metrics.ring_capacity;
 pub const InFlightCall = inflight_metrics.Call;
 pub const InFlightTicket = inflight_metrics.Ticket;
 pub const in_flight_capacity = inflight_metrics.capacity;
@@ -101,6 +105,17 @@ pub fn recordOutputLimitStop(stop: OutputLimitRecord) void {
 /// Copies the newest kept output-limit stops, oldest first.
 pub fn snapshotOutputLimitStops(out: []OutputLimitStop) usize {
     return output_limit_metrics.snapshot(out);
+}
+
+/// Records a stop key the person pressed in the composer and what it
+/// stopped, so `/trace` can name the key that stopped a turn.
+pub fn recordKeyStop(stop: KeyStop) void {
+    stop_key_metrics.record(stop);
+}
+
+/// Copies the newest kept stop keys, oldest first.
+pub fn snapshotKeyStops(out: []KeyStop) usize {
+    return stop_key_metrics.snapshot(out);
 }
 
 pub fn snapshotCompactionEvents(out: []CompactionEvent) usize {
@@ -356,6 +371,7 @@ pub fn resetSession() void {
     auto_review_metrics.reset();
     os_errors.reset(io_mod.getIo());
     output_limit_metrics.reset();
+    stop_key_metrics.reset();
     inflight_metrics.reset();
 }
 
