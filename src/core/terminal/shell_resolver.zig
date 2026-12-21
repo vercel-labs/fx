@@ -461,7 +461,7 @@ fn removeInteractiveFlag(invocation: *Invocation) void {
 /// Exact `PATH` values assigned by Debian and Alpine `/etc/profile`, replacing
 /// any inherited `PATH` when a login shell starts.
 pub const system_root_default_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-pub const system_user_default_path = "/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games";
+const system_user_default_path = "/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games";
 /// Cap restored `PATH` below Linux's 128 KiB `MAX_ARG_STRLEN` on 4 KiB pages
 /// so merging cannot push `execve` past `E2BIG` (R3.7).
 const max_restored_path_bytes: usize = 64 * 1024;
@@ -578,7 +578,7 @@ fn trimTrailingPosixSlash(entry: []const u8) []const u8 {
     return entry[0..end];
 }
 
-pub fn buildBootstrap(
+fn buildBootstrap(
     alloc: Allocator,
     kind: ShellKind,
     executable: []const u8,
