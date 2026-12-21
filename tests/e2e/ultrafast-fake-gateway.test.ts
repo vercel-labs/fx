@@ -1364,7 +1364,10 @@ describe("ultrafast fake Gateway", () => {
             await session.waitForPane(() => session?.paneStatus().dead === true, TIMEOUT);
             expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
             const text = await session.captureFullScrollback();
-            expect(width === 100 ? text : text.replace(/\s+/g, " ")).toContain(`openai/${full}`);
+            if (width === 100) expect(text).toContain(`openai/${full}`);
+            // The narrow header wraps where the build label's length puts it,
+            // even inside a word, so it is compared without its line breaks.
+            else expect(text.replace(/\s+/g, "")).toContain(`openai/${full}`.replace(/\s+/g, ""));
             expect(text).toContain("Speed check complete.");
             expect(boltStyle.test(await session.captureFullScrollbackEscapes())).toBe(!noColor);
             expect(readFileSync(stderrPath, "utf8")).toBe("");
