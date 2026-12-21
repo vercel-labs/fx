@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   mkdirSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   readFileSync,
   rmSync,
@@ -344,6 +345,65 @@ tmuxTest("a process terminated by SIGTERM or SIGINT stops its idle kept-alive tm
     } catch {}
   }
 }, 30_000);
+
+// On tmux >= 3.7 (tmux/tmux#5473), once a kept-alive server's own cwd is
+// unlinked, every later pane ignores `-c` and starts in the dead directory,
+// printing the 115-char `/bin/sh` `shell-init: ... getcwd` error into the pane.
+// Running the tmux CLI from `REPO_ROOT` and passing `-c <cwd>` to `new-session`
+// keeps the server's cwd on a directory that outlives every test.
+tmuxTest("shared tmux server keeps REPO_ROOT as its cwd after a session's temp workspace is deleted", async () => {
+  const readProcessCwd = (pid: string): string => {
+    if (process.platform === "linux") return readlinkSync(`/proc/${pid}/cwd`);
+    const out = execFileSync("lsof", ["-a", "-p", pid, "-d", "cwd", "-Fn"], { encoding: "utf8", timeout: 10_000 });
+    const line = out.split("\n").find((entry) => entry.startsWith("n"));
+    if (!line) throw new Error(`could not read cwd for pid ${pid}: ${out}`);
+    return line.slice(1);
+  };
+
+  const repoReal = realpathSync(REPO_ROOT);
+  for (const minimumHistoryLines of [undefined, 5000]) {
+    const socketName = `fx-cwd-${minimumHistoryLines ?? "std"}-${process.pid}-${Date.now().toString(36)}`;
+    const firstDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-cwd-first-")));
+    const secondDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-cwd-second-")));
+    let first: TmuxSession | undefined;
+    let second: TmuxSession | undefined;
+    try {
+      first = await TmuxSession.create({
+        cmd: "sleep 30",
+        cwd: firstDir,
+        startupWaitMs: 0,
+        socketName,
+        minimumHistoryLines,
+      });
+      const serverPid = tmux(["display-message", "-p", "#{pid}"], {
+        encoding: "utf8",
+        stdio: "pipe",
+        server: socketName,
+      }).trim();
+      await first.kill();
+      rmSync(firstDir, { recursive: true, force: true });
+
+      const serverCwd = readProcessCwd(serverPid);
+      expect(serverCwd).toBe(repoReal);
+      expect(serverCwd).not.toContain("deleted");
+
+      second = await TmuxSession.create({
+        cmd: `/bin/sh -c 'printf "PANE_CWD=%s SECOND_CWD_OK\\n" "$(pwd)"; exec sleep 30'`,
+        cwd: secondDir,
+        startupWaitMs: 0,
+        socketName,
+      });
+      const pane = await second.waitForText("SECOND_CWD_OK", 5_000);
+      expect(pane).toContain(`PANE_CWD=${secondDir} SECOND_CWD_OK`);
+      expect(pane).not.toContain("shell-init");
+      expect(pane).not.toContain("getcwd");
+    } finally {
+      await stopSessionsAndServer(socketName, second, first);
+      rmSync(firstDir, { recursive: true, force: true });
+      rmSync(secondDir, { recursive: true, force: true });
+    }
+  }
+}, 20_000);
 
 // A process.once SIGTERM handler registered before the first shared
 // TmuxSession.create must keep the process alive when it handles the signal
