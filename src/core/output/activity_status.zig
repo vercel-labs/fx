@@ -76,6 +76,12 @@ fn compactionFailureMessage(feedback: compaction_activity.Feedback, comptime ret
             else
                 "Compaction was not started. Check authentication.",
             error.ContextCapacityExceeded => return "Context is too large to compact. Choose a model with a larger context window.",
+            // The summary request never reached the provider, so no other
+            // model was asked either (`compactor/model.zig` summarizeWith).
+            error.SummaryUnreachable => return if (retry_hint)
+                "Compaction failed: fx couldn't reach the provider. Check your connection and try /compact again."
+            else
+                "Compaction failed: fx couldn't reach the provider. Check your connection.",
             else => {},
         }
     }
@@ -161,6 +167,15 @@ test "compaction feedback distinguishes authentication and capacity from other s
         "Compaction was not started. Try /compact again.",
         compactionFeedbackLabel(compaction_activity.failure(error.OutOfMemory, .preparation, false)),
     );
+    try std.testing.expectEqualStrings(
+        "Compaction failed: fx couldn't reach the provider. Check your connection and try /compact again.",
+        compactionFeedbackLabel(compaction_activity.failure(error.SummaryUnreachable, .summary, false)),
+    );
+    try std.testing.expectEqualStrings(
+        "Compaction failed: fx couldn't reach the provider. Check your connection.",
+        compactionFailureText(compaction_activity.failure(error.SummaryUnreachable, .summary, false)),
+    );
+    try std.testing.expectEqualStrings("Compaction failed. Try /compact again.", compactionFeedbackLabel(compaction_activity.failure(error.ModelFailed, .summary, false)));
     // The compactor refuses a credential its provider does not take, which
     // another try cannot change (`compactor.compact`).
     try std.testing.expectEqualStrings(

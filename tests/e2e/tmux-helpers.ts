@@ -1466,7 +1466,7 @@ export class TmuxSession {
           setupSessionName,
           "sleep 60",
         ],
-        { env: processEnv, stdio: "pipe" },
+        { cwd: REPO_ROOT, env: processEnv, stdio: "pipe" },
       );
       try {
         const value = execFileSync(
@@ -1524,6 +1524,11 @@ export class TmuxSession {
     ];
     writeFileSync(launchScriptPath, launchScript, { mode: 0o600 });
     try {
+      // Run the tmux client from REPO_ROOT and pass the pane's workspace via
+      // `-c`: on tmux >= 3.7 (tmux/tmux#5473), starting the server or calling
+      // `new-session` from a temp workspace that is later deleted leaves the
+      // kept-alive server on a dead cwd and poisons every subsequent pane with
+      // `/bin/sh`'s `shell-init: ... getcwd` error.
       execFileSync(
         "tmux",
         [
@@ -1532,6 +1537,8 @@ export class TmuxSession {
           "-d",
           "-s",
           name,
+          "-c",
+          resolve(cwd),
           "-x",
           String(width),
           "-y",
@@ -1540,7 +1547,7 @@ export class TmuxSession {
           tmuxCommand,
           ...launchSuffix,
         ],
-        { cwd, stdio: "pipe", env: processEnv },
+        { cwd: REPO_ROOT, stdio: "pipe", env: processEnv },
       );
     } catch (err) {
       if (minimumHistoryLines !== undefined) {

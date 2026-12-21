@@ -265,7 +265,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
             (req.toolChoice?.type === "none" && (!req.tools || req.tools.length === 0)) ||
             text.includes("Write the compaction notes") ||
             text.includes("Your notes on the turns above left some out") ||
-            text.includes("Write only that now, under this heading:") ||
+            text.includes("Write it now, under this heading:") ||
             text.includes("Write only these notes.")
           ) {
             return fakeGatewayFinalText("Earlier:\nSummary of steps.\nFacts:\nF1: kept steps.\nDecisions:\nNone.\nFiles:\nNone.\nNext:\nContinue.");

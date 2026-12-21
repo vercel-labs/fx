@@ -8095,6 +8095,10 @@ pub fn keptReasoningToRefold(arena: Allocator, provider: agent_stream_provider.P
     return model;
 }
 
+/// The turn's failure text when automatic compactions in it made no progress
+/// too often (`compactor.Headway`). ACP sends it as an agent message.
+const no_progress_stop_notice = "Compaction could not make room: compactions in this turn left the context nearly as large as before, so fx stopped the turn. Start a new session or choose a model with a larger context window.";
+
 /// Says why a turn ends before its first request: a PreCompact hook stopped
 /// the summary that the session's kept turns need before `model` can
 /// continue. Without it the request sends kept reasoning the model refuses
@@ -12479,6 +12483,41 @@ test "compaction activity automatic error provenance excludes secondary finaliza
     }
 }
 
+test "an automatic compaction that cannot reach the provider stops without asking another model" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var host = support.FakeAgentRuntimeDeps.init(alloc);
+    defer host.deinit();
+    const model = "provider/compaction-offline";
+    host.available_capability_overrides = &.{.{ .model = model, .capabilities = .{ .context_window = 45_000 } }};
+    // Every request fails before anything reaches the provider, as offline.
+    const offline: support.FakeCompletion = .{ .pre_send_error = error.UnknownHostName };
+    var gateway = support.FakeGateway.init(alloc, &.{ offline, offline, offline, offline });
+    defer gateway.deinit();
+    var fixture: support.PromptFixture = .{};
+    var job = fixture.job();
+    job.turn_id = 32;
+    job.model = @constCast(model);
+    var steps = [_]types.ToolExecutionStep{.{ .assistant = @constCast(text_utils.repeat("history ", 19_000)) }};
+    var history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("earlier request") },
+        .assistant = @constCast("earlier answer"),
+        .execution = .{ .tool_steps = &steps },
+    } }};
+    job.history = &history;
+    var deps = host.deps();
+    deps.agent_stream_provider = gateway.provider();
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    try agent.restoreHistory(alloc, job.history);
+    const result = processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job);
+    for (gateway.request_models.items) |sent| {
+        if (!std.mem.eql(u8, sent, model)) std.debug.print("a summary request went to model={s}\n", .{sent});
+        try std.testing.expectEqualStrings(model, sent);
+    }
+    try std.testing.expectError(error.SummaryUnreachable, result);
+}
+
 test "automatic compaction interruption persists transport cancellation and preserves publication authority" {
     const support = @import("tests/support.zig");
     const Host = struct {
@@ -13174,6 +13213,10 @@ fn processQueuedPromptLoop(
     // the route binds compacts them all before its first request
     // (`tests/tla/compaction/ProviderCompaction.tla` Refold).
     var refold_kept = try keptReasoningToRefold(arena, deps.agent_stream_provider, compaction_history);
+    // What this turn's automatic compactions achieved, which holds or stops
+    // the next one after compactions that made no progress
+    // (`tests/tla/compaction/CompactionHold.tla`).
+    var compaction_headway: compactor.Headway = .{};
     var compacted_suffix_len: usize = 0;
     // Where the named skills' note sits in `within_turn_suffix` (D95).
     var explicit_note_index = skills.explicit_note_index;
@@ -14305,10 +14348,36 @@ fn processQueuedPromptLoop(
                 var size = compactionSize(agent, request_capabilities, job.agent_settings.auto_compact_percent, job.provider, gateway_model);
                 size.request_tokens = request_cost.estimated_input_tokens;
                 size.overflow = overflow_pending;
-                if (just_rebuilt_request) compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
+                if (just_rebuilt_request) {
+                    compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
+                    // The request before an automatic compaction was measured
+                    // the same way, before calibration.
+                    const measured_before = compaction_headway.before_tokens;
+                    compaction_headway = compaction_headway.measured(measured_request_cost.estimated_input_tokens, size);
+                    if (measured_before) |before| compactor.traceLog(false, "automatic compaction progress before_tokens={d} after_tokens={d} no_progress={d} hold_until_tokens={any}", .{ before, measured_request_cost.estimated_input_tokens, compaction_headway.no_progress, compaction_headway.hold_until_tokens });
+                }
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
-                const wants_compaction = has_new_compactable_context and (overflow_pending or size.due() or agent.requested_compaction != null or refold_kept != null);
+                const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or agent.requested_compaction != null or refold_kept != null);
+                if (has_new_compactable_context) switch (next_compaction) {
+                    .send => {},
+                    .hold => compactor.traceLog(false, "automatic compaction held: the last one made no progress estimated_tokens={d} hold_until_tokens={any} no_progress={d}", .{ measured_request_cost.estimated_input_tokens, compaction_headway.hold_until_tokens, compaction_headway.no_progress }),
+                    .compact => if (compaction_headway.hold_until_tokens) |until| {
+                        if (overflow_pending or agent.requested_compaction != null or refold_kept != null)
+                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} manual={} refold={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, agent.requested_compaction != null, refold_kept != null, measured_request_cost.estimated_input_tokens, until })
+                        else
+                            compactor.traceLog(false, "automatic compaction hold released estimated_tokens={d} hold_until_tokens={d}", .{ measured_request_cost.estimated_input_tokens, until });
+                    },
+                    .stop => {
+                        compactor.traceLog(true, "turn stopped: automatic compactions made no progress no_progress={d} estimated_tokens={d} usable_tokens={any}", .{ compaction_headway.no_progress, measured_request_cost.estimated_input_tokens, usable_tokens });
+                        deps.pushTurnFailureWarning(no_progress_stop_notice) catch |err| {
+                            debug_trace.logf("context_compaction", "no-progress stop notice dropped: {s}", .{@errorName(err)});
+                        };
+                        return error.ContextCapacityExceeded;
+                    },
+                };
+                const wants_compaction = has_new_compactable_context and next_compaction == .compact;
+                if (!wants_compaction) compaction_headway = compaction_headway.sent(measured_request_cost.estimated_input_tokens);
                 compactor.traceEventIf(
                     wants_compaction,
                     step_ctx,
@@ -14341,6 +14410,8 @@ fn processQueuedPromptLoop(
                 } else {
                     const requested_compaction = agent.requested_compaction;
                     agent.requested_compaction = null;
+                    // Only this one counts toward the hold and the stop.
+                    const automatic_compaction = !overflow_pending and requested_compaction == null and refold_kept == null;
                     // The pending user is source too, even before the first tool.
                     const active_prefix: types.AssistantHistoryTurn = .{
                         .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
@@ -14575,6 +14646,7 @@ fn processQueuedPromptLoop(
                             "request_bytes_before={d} estimated_tokens_before={d} summary_bytes={d} tools={d}",
                             .{ request_cost.serialized_bytes, request_cost.estimated_input_tokens, outcome.model_text.len, outcome.tool_count },
                         );
+                        if (automatic_compaction) compaction_headway = compaction_headway.compacted(measured_request_cost.estimated_input_tokens);
                         agent.request_token_calibration = null;
                         skip_next_preflight_refresh = true;
                         // A message queued while the compaction ran must ride the

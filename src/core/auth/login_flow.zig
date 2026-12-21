@@ -2483,6 +2483,17 @@ pub const LocalLogout = struct {
 /// Deletes the saved fx login session without contacting the issuer. Revoke
 /// the returned session with `revokeLoggedOutSession`, then release it.
 pub fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
+    return logoutLocallyImpl(alloc, true);
+}
+
+/// Like `logoutLocally`, leaving the Token Pass answer cleanup to the caller
+/// so the interactive TUI can route the forget through its ordered Token Pass
+/// background queue after any queued or in-flight save.
+pub fn logoutLocallyDeferringTokenPassForget(alloc: Allocator) LogoutError!LocalLogout {
+    return logoutLocallyImpl(alloc, false);
+}
+
+fn logoutLocallyImpl(alloc: Allocator, forget_token_pass: bool) LogoutError!LocalLogout {
     var session: ?oauth_session.Session = null;
     var session_load_failed = false;
     var kept: ?pending_revocation.Lease = null;
@@ -2514,7 +2525,7 @@ pub fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
     };
     // The Token Pass answer is saved under the login's account and its
     // gateway team, the team id or else the slug.
-    if (delete_result.session_deleted) if (session) |gone| if (io_mod.homeDir()) |home| {
+    if (forget_token_pass and delete_result.session_deleted) if (session) |gone| if (io_mod.homeDir()) |home| {
         token_pass_check.forgetSignedOut(alloc, home, .fx_login, null, gone.account_id, gone.team_id orelse gone.team_slug);
     };
     if (kept != null and !delete_result.session_deleted) {
