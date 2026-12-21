@@ -8,9 +8,13 @@
 //! records here, so one mutex guards the ring.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
+
+/// `/trace` reports and subagent turn rings are unused in the libfx ACP kernel.
+const enabled = !build_options.libfx_kernel;
 
 pub const ring_capacity: usize = 128;
 const max_session_id_len: usize = 64;
@@ -110,6 +114,7 @@ fn keptPrompt(prompt: []const u8) []const u8 {
 /// Records a subagent turn as it starts. A turn with no number is not a
 /// subagent turn and is not recorded.
 pub fn recordStart(start: Start) void {
+    if (comptime !enabled) return;
     if (start.subagent_id == 0) return;
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -134,6 +139,7 @@ pub fn recordStart(start: Start) void {
 /// Records how turn `subagent_id` ended. A turn the ring no longer holds, or
 /// one that already ended, is left as it is.
 pub fn recordEnd(subagent_id: u64, outcome: []const u8, ended_at_ms: i64) void {
+    if (comptime !enabled) return;
     if (subagent_id == 0) return;
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -152,6 +158,7 @@ pub fn recordEnd(subagent_id: u64, outcome: []const u8, ended_at_ms: i64) void {
 
 /// Copies the kept turns into `out`, oldest first.
 pub fn snapshot(out: []Turn) usize {
+    if (comptime !enabled) return 0;
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
@@ -165,6 +172,7 @@ pub fn snapshot(out: []Turn) usize {
 
 /// Subagent turns started this session, kept or not.
 pub fn totalTurns() u64 {
+    if (comptime !enabled) return 0;
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
@@ -173,6 +181,7 @@ pub fn totalTurns() u64 {
 
 /// Starts counting the subagent turns of `chat` from zero.
 pub fn openChat(chat: u64) void {
+    if (comptime !enabled) return;
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
@@ -181,6 +190,7 @@ pub fn openChat(chat: u64) void {
 
 /// Stops counting the subagent turns of `chat`.
 pub fn closeChat(chat: u64) void {
+    if (comptime !enabled) return;
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
@@ -190,6 +200,7 @@ pub fn closeChat(chat: u64) void {
 /// Subagent turns `chat` started since it opened, kept or not, or null when
 /// it keeps no count (`chat_totals.capacity`).
 pub fn chatTotalTurns(chat: u64) ?u64 {
+    if (comptime !enabled) return 0;
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
@@ -198,6 +209,7 @@ pub fn chatTotalTurns(chat: u64) ?u64 {
 }
 
 pub fn reset() void {
+    if (comptime !enabled) return;
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);

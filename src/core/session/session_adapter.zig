@@ -772,10 +772,14 @@ pub fn readChild(store: *Store, alloc: Allocator, id: []const u8) !Resumed {
 fn detailOf(store: *Store, alloc: Allocator, id: []const u8, peeked: sm.Peeked) !Resumed {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    var restored = try settingsFrom(alloc, scratch.allocator(), peeked.state);
+    const sa = scratch.allocator();
+    var restored = try settingsFrom(alloc, sa, peeked.state);
     defer restored.deinit(alloc);
+    if (readCredentialIdentitySidecar(sa, store.home, id)) |identity| {
+        restored.credential_identity = identity;
+    }
     restored.history = try detailHistory(.{ .store = store, .id = id }, alloc);
-    const workspace = try resolveSessionWorkspace(scratch.allocator(), peeked.workspace, peeked.state.workspace);
+    const workspace = try resolveSessionWorkspace(sa, peeked.workspace, peeked.state.workspace);
     return resumedOf(alloc, &restored, id, peeked.workspace, workspace);
 }
 
@@ -1894,7 +1898,8 @@ pub const Seed = struct {
     /// A child's instructions, kept in its own `prefs` (D34); roots leave
     /// it empty.
     instructions: []const u8 = "",
-    /// Optional v2 credential authority digest persisted in `prefs` when present.
+    /// Optional v2 credential authority digest persisted in the session's
+    /// `credential-identity` sidecar file once the session is on disk.
     credential_identity: ?credential_authority.Identity = null,
 };
 
@@ -2543,8 +2548,15 @@ pub const Session = struct {
     /// A child's instructions as its `prefs` hold them (D34), owned; null
     /// for a root and for a child without any.
     instructions: ?[]u8 = null,
-    /// The session's persisted v2 credential authority digest, guarded by `mutex`.
+    /// Guards `credential_identity` and `credential_identity_dirty`. Leaf lock:
+    /// never acquire `mutex`, `host.write_lock`, or `saved()` while holding it.
+    credential_identity_lock: std.Io.Mutex = .init,
+    /// The session's persisted v2 credential authority digest, guarded by
+    /// `credential_identity_lock`.
     credential_identity: ?credential_authority.Identity = null,
+    /// True when `credential_identity` has not yet been flushed to the
+    /// `credential-identity` sidecar file, guarded by `credential_identity_lock`.
+    credential_identity_dirty: bool = false,
     /// A conversion's import: the original time of the batches it writes
     /// next (D59). Null for every other session.
     import_ts: ?u64 = null,
@@ -2602,12 +2614,13 @@ pub const Session = struct {
         defer arena.deinit();
         const a = arena.allocator();
         _ = try self.write(&.{
-            .{ .set = .{ .key = .prefs, .value = try encodePreferences(a, seed.preferences, self.instructions, seed.credential_identity) } },
+            .{ .set = .{ .key = .prefs, .value = try encodePreferences(a, seed.preferences, self.instructions) } },
             .{ .set = .{ .key = .permissions, .value = try session_codec.encodePermissionState(a, seed.permission_state) } },
             .{ .set = .{ .key = .language, .value = try jsonString(a, seed.language.view()) } },
         });
         self.language = try self.alloc.dupe(u8, seed.language.view());
         self.credential_identity = seed.credential_identity;
+        self.credential_identity_dirty = seed.credential_identity != null;
     }
 
     /// Opens a child of `parent_id` for one work item (D22, D34): its log
@@ -2629,7 +2642,7 @@ pub const Session = struct {
             // Every child starts with its preferences (`appendSeed`).
             const raw = state.prefs orelse return error.InvalidSessionFormat;
             self.instructions = try decodeInstructions(alloc, raw);
-            self.credential_identity = try decodeCredentialIdentity(alloc, raw);
+            self.credential_identity = readCredentialIdentitySidecar(scratch.allocator(), store.home, self.id()) orelse try decodeCredentialIdentity(alloc, raw);
             if (seed.instructions.len > 0 and !std.mem.eql(u8, seed.instructions, self.childInstructions())) {
                 var preferences = try decodePreferences(alloc, raw);
                 defer preferences.deinit(alloc);
@@ -2668,7 +2681,7 @@ pub const Session = struct {
         errdefer self.alloc.free(owned);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
-        _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, owned, self.credential_identity) } }});
+        _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, owned) } }});
         if (self.instructions) |old| self.alloc.free(old);
         self.instructions = owned;
     }
@@ -2764,11 +2777,14 @@ pub const Session = struct {
         self.last_turn = state.last_turn;
         self.opened_last_seq = state.last_seq;
         self.last_seq = state.last_seq;
-        if (state.prefs) |raw| {
-            self.credential_identity = decodeCredentialIdentity(alloc, raw) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => null,
-            };
+        self.credential_identity = readCredentialIdentitySidecar(alloc, store.home, self.id());
+        if (self.credential_identity == null) {
+            if (state.prefs) |raw| {
+                self.credential_identity = decodeCredentialIdentity(alloc, raw) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+            }
         }
         if (clean) cleanLeftovers(store, alloc, self.id(), &state);
         traceWiring("Open", self.id(), "", self.store.pid);
@@ -2879,7 +2895,10 @@ pub const Session = struct {
         const batch = try listPending(a, with_records, pending);
         write_test_controls.recordWriteBatch(batch.events);
         const seq = if (self.import_ts) |ts| try self.handle.appendAt(batch.events, ts) else try self.handle.append(batch.events);
-        if (self.saved()) self.last_seq = @max(self.last_seq, seq);
+        if (self.saved()) {
+            self.last_seq = @max(self.last_seq, seq);
+            self.flushCredentialIdentity(false) catch {};
+        }
         if (batch.listed) self.host.listed(pending);
         if (due) |records| self.host.recordsWritten(records);
         if (self.root) for (events) |event| switch (event) {
@@ -2986,6 +3005,7 @@ pub const Session = struct {
         if (self.turn_open and close_latch.marksBegan() and !close_latch.runsClose()) close_latch.holdWhileClosing("session_close");
         CloseTrace.begin("blob_detach");
         self.host.detach();
+        if (was_saved) self.flushCredentialIdentity(false) catch {};
         self.handle.close() catch |err| debug_trace.logf("session", "event=sessions_v2_close_failed session={s} err={s}", .{ self.id(), @errorName(err) });
         CloseTrace.begin("session_cleanup");
         if (self.root) traceWiring("Close", self.id(), "", self.store.pid);
@@ -5455,31 +5475,53 @@ pub const Session = struct {
         defer self.mutex.unlock(io_mod.getIo());
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
-        _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, self.instructions, self.credential_identity) } }});
+        _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, self.instructions) } }});
     }
 
-    /// Persists `identity` in the session's `prefs` setting (canonical 64-char
-    /// lowercase hex when present; omitted when null). No-op when unchanged.
+    /// Persists `identity` in the session's `credential-identity` sidecar file
+    /// (canonical 64-char lowercase hex plus newline; removed when null).
+    /// Deferred until the session is on disk. No-op when unchanged.
     pub fn setCredentialIdentity(self: *Session, identity: ?credential_authority.Identity) !void {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        if (self.credential_identity == null and identity == null) return;
-        if (self.credential_identity) |current| {
-            if (identity) |next| if (current.eql(next)) return;
+        {
+            self.credential_identity_lock.lockUncancelable(io_mod.getIo());
+            defer self.credential_identity_lock.unlock(io_mod.getIo());
+            if (optionalIdentityEql(self.credential_identity, identity)) return;
+            self.credential_identity = identity;
+            self.credential_identity_dirty = true;
         }
-        var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const preferences = try self.currentPreferences(a);
-        _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(a, preferences, self.instructions, identity) } }});
-        self.credential_identity = identity;
+        if (self.saved()) try self.flushCredentialIdentity(true);
+    }
+
+    fn flushCredentialIdentity(self: *Session, propagate_error: bool) !void {
+        if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding) return;
+        while (true) {
+            const pending: ?credential_authority.Identity = blk: {
+                self.credential_identity_lock.lockUncancelable(io_mod.getIo());
+                defer self.credential_identity_lock.unlock(io_mod.getIo());
+                if (!self.credential_identity_dirty) return;
+                break :blk self.credential_identity;
+            };
+            if (!self.saved()) return;
+            writeCredentialIdentitySidecar(self.alloc, self.store.home, self.id(), pending) catch |err| {
+                if (propagate_error) return err;
+                debug_trace.logf("session", "failed to flush credential identity sidecar err={s}", .{@errorName(err)});
+                return;
+            };
+            self.credential_identity_lock.lockUncancelable(io_mod.getIo());
+            defer self.credential_identity_lock.unlock(io_mod.getIo());
+            if (optionalIdentityEql(self.credential_identity, pending)) {
+                self.credential_identity_dirty = false;
+                return;
+            }
+            self.credential_identity_dirty = true;
+        }
     }
 
     /// The session's persisted v2 credential authority digest, or null.
     pub fn savedCredentialIdentity(self: *const Session) ?credential_authority.Identity {
         const mutable: *Session = @constCast(self);
-        mutable.mutex.lockUncancelable(io_mod.getIo());
-        defer mutable.mutex.unlock(io_mod.getIo());
+        mutable.credential_identity_lock.lockUncancelable(io_mod.getIo());
+        defer mutable.credential_identity_lock.unlock(io_mod.getIo());
         return mutable.credential_identity;
     }
 
@@ -5749,7 +5791,15 @@ pub const Session = struct {
             if (self.language) |old| self.alloc.free(old);
             self.language = owned;
         }
-        self.credential_identity = restored.credential_identity;
+        {
+            self.credential_identity_lock.lockUncancelable(io_mod.getIo());
+            defer self.credential_identity_lock.unlock(io_mod.getIo());
+            if (!self.credential_identity_dirty) {
+                self.credential_identity = restored.credential_identity;
+            } else {
+                restored.credential_identity = self.credential_identity;
+            }
+        }
         return restored;
     }
 
@@ -6317,6 +6367,11 @@ pub const Session = struct {
         copy.last_turn = state.last_turn;
         copy.opened_last_seq = state.last_seq;
         copy.last_seq = state.last_seq;
+        copy.credential_identity = self.savedCredentialIdentity();
+        if (copy.credential_identity != null) {
+            copy.credential_identity_dirty = true;
+            if (copy.saved()) copy.flushCredentialIdentity(false) catch {};
+        }
         if (options.title) |title| try copy.rename(try forkTitle(arena.allocator(), title));
         traceWiring("Fork", copy.id(), "", copy.store.pid);
         return copy;
@@ -7810,7 +7865,7 @@ const Conversion = struct {
 
         var settings: std.ArrayList(sm.Event) = .empty;
         const instructions = if (role == .child) role.child.instructions else null;
-        try settings.append(a, .{ .set = .{ .key = .prefs, .value = try encodePreferences(a, member.preferences, instructions, null) } });
+        try settings.append(a, .{ .set = .{ .key = .prefs, .value = try encodePreferences(a, member.preferences, instructions) } });
         try settings.append(a, .{ .set = .{ .key = .permissions, .value = try session_codec.encodePermissionState(a, member.permissions) } });
         try settings.append(a, .{ .set = .{ .key = .language, .value = try jsonString(a, member.language.view()) } });
         if (member.title) |title| try settings.append(a, .{ .set = .{ .key = .title, .value = try jsonString(a, title) } });
@@ -8332,6 +8387,9 @@ const TurnNumbers = struct {
 fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, numbers: ?TurnNumbers) !Restored {
     var restored = try settingsFrom(alloc, sa, state);
     errdefer restored.deinit(alloc);
+    if (readCredentialIdentitySidecar(sa, src.store.home, src.id)) |identity| {
+        restored.credential_identity = identity;
+    }
 
     var history: std.ArrayList(types.HistoryTurn) = .empty;
     errdefer {
@@ -11749,13 +11807,9 @@ fn jsonString(alloc: Allocator, value: []const u8) ![]u8 {
 /// A child's `prefs` also hold its instructions under this key (D34).
 const instructions_key = "instructions";
 const credential_identity_key = "credential_identity";
+const credential_identity_file_name = "credential-identity";
 
-fn encodePreferences(
-    alloc: Allocator,
-    preferences: session_codec.DurableSessionPreferences,
-    instructions: ?[]const u8,
-    credential_identity: ?credential_authority.Identity,
-) ![]u8 {
+fn encodePreferences(alloc: Allocator, preferences: session_codec.DurableSessionPreferences, instructions: ?[]const u8) ![]u8 {
     const Saved = struct {
         provider: model_provider.ProviderId,
         model: []const u8,
@@ -11763,9 +11817,7 @@ fn encodePreferences(
         fast_mode: bool,
         ultrafast_mode: ?bool,
         instructions: ?[]const u8,
-        credential_identity: ?[]const u8,
     };
-    const hex_buf: ?[64]u8 = if (credential_identity) |identity| identity.toHex() else null;
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try std.json.Stringify.value(Saved{
@@ -11775,7 +11827,6 @@ fn encodePreferences(
         .fast_mode = preferences.fast_mode,
         .ultrafast_mode = if (preferences.ultrafast_mode) true else null,
         .instructions = instructions,
-        .credential_identity = if (hex_buf) |*hex| hex else null,
     }, .{ .emit_null_optional_fields = false }, &out.writer);
     return out.toOwnedSlice();
 }
@@ -11783,7 +11834,7 @@ fn encodePreferences(
 fn decodePreferences(alloc: Allocator, raw: []const u8) !session_codec.DurableSessionPreferences {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
-    // v1's codec knows every field but a child's instructions and v2's credential identity.
+    // v1's codec knows every field but a child's instructions and legacy inline credential identity.
     if (parsed.value == .object) {
         _ = parsed.value.object.swapRemove(instructions_key);
         _ = parsed.value.object.swapRemove(credential_identity_key);
@@ -11791,8 +11842,8 @@ fn decodePreferences(alloc: Allocator, raw: []const u8) !session_codec.DurableSe
     return session_codec.parse_preferences(alloc, parsed.value);
 }
 
-/// The session's persisted credential authority digest from its `prefs`, or
-/// null when absent or explicitly null (older sessions, R3.5).
+/// The session's persisted credential authority digest from a legacy inline
+/// `prefs` entry, or null when absent or explicitly null (older sessions, R3.5).
 fn decodeCredentialIdentity(alloc: Allocator, raw: []const u8) !?credential_authority.Identity {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
@@ -11803,6 +11854,70 @@ fn decodeCredentialIdentity(alloc: Allocator, raw: []const u8) !?credential_auth
         .string => |hex| credential_authority.Identity.fromHex(hex) orelse error.InvalidDurableField,
         else => error.InvalidDurableField,
     };
+}
+
+fn optionalIdentityEql(left: ?credential_authority.Identity, right: ?credential_authority.Identity) bool {
+    const a = left orelse return right == null;
+    const b = right orelse return false;
+    return a.eql(b);
+}
+
+/// Writes or deletes the session's `credential-identity` sidecar file inside its
+/// existing v2 session folder. Never creates the folder itself so an unsaved
+/// session (`openNew`) does not touch disk before its first turn.
+fn writeCredentialIdentitySidecar(
+    alloc: Allocator,
+    home: []const u8,
+    id: []const u8,
+    identity: ?credential_authority.Identity,
+) !void {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding) return;
+    if (!sm.validId(id)) return;
+    const folder = try profile_paths.rootPath(alloc, home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir, id });
+    defer alloc.free(folder);
+    const io = io_mod.getIo();
+    var verified: io_mod.VerifiedDir = .{
+        .dir = try std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true, .follow_symlinks = false }),
+    };
+    defer verified.close();
+    const stat = try verified.dir.stat(io);
+    if (stat.kind != .directory) return error.NotDir;
+    if (identity) |value| {
+        const hex = value.toHex();
+        var line: [65]u8 = undefined;
+        @memcpy(line[0..64], &hex);
+        line[64] = '\n';
+        try io_mod.durableReplaceVerified(alloc, &verified, credential_identity_file_name, &line);
+    } else {
+        verified.dir.deleteFile(io, credential_identity_file_name) catch |err| if (err != error.FileNotFound) return err;
+    }
+}
+
+/// Reads the session's `credential-identity` sidecar file, returning null when
+/// absent, unreadable, oversized, or not canonical lowercase 64-char hex.
+fn readCredentialIdentitySidecar(alloc: Allocator, home: []const u8, id: []const u8) ?credential_authority.Identity {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding) return null;
+    if (!sm.validId(id)) return null;
+    const folder = profile_paths.rootPath(alloc, home, &.{ profile_paths.sessions_dir_name, session_layout.sessions_v2_dir, id }) catch return null;
+    defer alloc.free(folder);
+    const io = io_mod.getIo();
+    var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .follow_symlinks = false }) catch return null;
+    defer dir.close(io);
+    var file = dir.openFile(io, credential_identity_file_name, .{ .follow_symlinks = false }) catch return null;
+    defer file.close(io);
+    const stat = file.stat(io) catch return null;
+    if (stat.kind != .file or stat.size > 128) return null;
+    var reader_buf: [128]u8 = undefined;
+    var reader = file.reader(io, &reader_buf);
+    var raw: [129]u8 = undefined;
+    const n = reader.interface.readSliceShort(&raw) catch return null;
+    if (n == raw.len) return null;
+    const trimmed = std.mem.trim(u8, raw[0..n], " \t\r\n");
+    if (trimmed.len != 64) return null;
+    const identity = credential_authority.Identity.fromHex(trimmed) orelse return null;
+    const canonical = identity.toHex();
+    if (!std.mem.eql(u8, &canonical, trimmed)) return null;
+    return identity;
 }
 
 /// A child's instructions from its `prefs`, or null. Caller owns.
@@ -11857,7 +11972,7 @@ test "preferences round trip through v1's decoder" {
     var model = "vendor/model-1".*;
     const efforts = [_]types.ReasoningEffort{ .auto, types.ReasoningEffort.parse("high").? };
     for (efforts) |effort| {
-        const raw = try encodePreferences(arena.allocator(), .{ .model = &model, .effort = effort, .fast_mode = true, .ultrafast_mode = true }, null, null);
+        const raw = try encodePreferences(arena.allocator(), .{ .model = &model, .effort = effort, .fast_mode = true, .ultrafast_mode = true }, null);
         try testing.expect((try decodeInstructions(testing.allocator, raw)) == null);
         var decoded = try decodePreferences(testing.allocator, raw);
         defer decoded.deinit(testing.allocator);
@@ -11868,7 +11983,7 @@ test "preferences round trip through v1's decoder" {
         try testing.expectEqual(model_provider.ProviderId.gateway, decoded.provider);
     }
 
-    const off = try encodePreferences(arena.allocator(), .{ .model = &model, .effort = .auto, .fast_mode = false }, null, null);
+    const off = try encodePreferences(arena.allocator(), .{ .model = &model, .effort = .auto, .fast_mode = false }, null);
     try testing.expectEqualStrings("{\"provider\":\"gateway\",\"model\":\"vendor/model-1\",\"effort\":\"auto\",\"fast_mode\":false}", off);
     var decoded_off = try decodePreferences(testing.allocator, off);
     defer decoded_off.deinit(testing.allocator);
@@ -11880,7 +11995,7 @@ test "a session with no model saves its provider and the no-model id in the line
     defer arena.deinit();
     // The exact `prefs` line: a model id that fx v0.0.18 accepts, so it
     // opens the session in fx ask, `fx session <id>` and the terminal.
-    const raw = try encodePreferences(arena.allocator(), .{ .provider = .codex, .model = @constCast(session_codec.no_model), .effort = .auto, .fast_mode = false }, null, null);
+    const raw = try encodePreferences(arena.allocator(), .{ .provider = .codex, .model = @constCast(session_codec.no_model), .effort = .auto, .fast_mode = false }, null);
     try testing.expectEqualStrings("{\"provider\":\"codex\",\"model\":\"(no model selected)\",\"effort\":\"auto\",\"fast_mode\":false}", raw);
     var decoded = try decodePreferences(testing.allocator, raw);
     defer decoded.deinit(testing.allocator);
@@ -12214,7 +12329,7 @@ test "a child's prefs keep its instructions, and v1's decoder still reads the re
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var model = "vendor/model-1".*;
-    const raw = try encodePreferences(arena.allocator(), .{ .model = &model, .effort = .auto, .fast_mode = false }, "Answer in one line.", null);
+    const raw = try encodePreferences(arena.allocator(), .{ .model = &model, .effort = .auto, .fast_mode = false }, "Answer in one line.");
     const instructions = (try decodeInstructions(testing.allocator, raw)).?;
     defer testing.allocator.free(instructions);
     try testing.expectEqualStrings("Answer in one line.", instructions);
@@ -12225,6 +12340,7 @@ test "a child's prefs keep its instructions, and v1's decoder still reads the re
 
 test "v2 session prefs persist and restore credential_identity across resume while omitting null" {
     const alloc = testing.allocator;
+    const io = io_mod.getIo();
     const first = credential_authority.deriveFor(.{
         .source = .fx_login,
         .account_id = "acct_1",
@@ -12237,22 +12353,23 @@ test "v2 session prefs persist and restore credential_identity across resume whi
         .grant_id = null,
         .team_id = "team_2",
     }).?;
+    const first_hex = first.toHex();
+    const second_hex = second.toHex();
 
     var model = "vendor/model-1".*;
     {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const omitted = try encodePreferences(a, .{ .model = &model, .effort = .auto, .fast_mode = false }, null, null);
-        try testing.expect(std.mem.find(u8, omitted, "\"credential_identity\"") == null);
-        try testing.expect((try decodeCredentialIdentity(alloc, omitted)) == null);
+        const encoded = try encodePreferences(a, .{ .model = &model, .effort = .auto, .fast_mode = false }, null);
+        try testing.expect(std.mem.find(u8, encoded, "\"credential_identity\"") == null);
+        try testing.expect((try decodeCredentialIdentity(alloc, encoded)) == null);
 
-        const with_id = try encodePreferences(a, .{ .model = &model, .effort = .auto, .fast_mode = false }, null, first);
-        const hex = first.toHex();
-        const needle = try a.print("\"credential_identity\":\"{s}\"", .{&hex});
-        try testing.expect(std.mem.find(u8, with_id, needle) != null);
-        try testing.expect((try decodeCredentialIdentity(alloc, with_id)).?.eql(first));
-        var prefs = try decodePreferences(alloc, with_id);
+        // Legacy inline `credential_identity` in `prefs` still decodes as a fallback
+        // and is stripped before calling v1's preference parser.
+        const legacy_with_id = try a.print("{{\"provider\":\"gateway\",\"model\":\"vendor/model-1\",\"effort\":\"auto\",\"fast_mode\":false,\"credential_identity\":\"{s}\"}}", .{&first_hex});
+        try testing.expect((try decodeCredentialIdentity(alloc, legacy_with_id)).?.eql(first));
+        var prefs = try decodePreferences(alloc, legacy_with_id);
         defer prefs.deinit(alloc);
         try testing.expectEqualStrings("vendor/model-1", prefs.model);
 
@@ -12273,15 +12390,43 @@ test "v2 session prefs persist and restore credential_identity across resume whi
     const session_id = blk: {
         const s = try Session.create(alloc, &t.store, "/w", .ask, seed);
         defer s.close();
+        const initial_sidecar = try alloc.print(".fx/sessions/v2/{s}/{s}", .{ s.id(), credential_identity_file_name });
+        defer alloc.free(initial_sidecar);
+        try testing.expect(!s.saved());
+        try testing.expectError(error.FileNotFound, t.tmp.dir.statFile(io, initial_sidecar, .{}));
         try testing.expect(s.savedCredentialIdentity().?.eql(first));
-        // Updating preferences preserves the saved credential identity.
+        // Updating preferences preserves the saved credential identity without touching disk.
         var next_model = "vendor/model-2".*;
         try s.setPreferences(.{ .model = &next_model, .effort = .auto, .fast_mode = true });
+        try testing.expect(!s.saved());
+        try testing.expectError(error.FileNotFound, t.tmp.dir.statFile(io, initial_sidecar, .{}));
         try testing.expect(s.savedCredentialIdentity().?.eql(first));
         try s.commitTurn(assistantTurn("hi", "hello"), types.ConversationLanguage.default());
+        try testing.expect(s.saved());
         break :blk try alloc.dupe(u8, s.id());
     };
     defer alloc.free(session_id);
+
+    const sidecar_path = try alloc.print(".fx/sessions/v2/{s}/{s}", .{ session_id, credential_identity_file_name });
+    defer alloc.free(sidecar_path);
+    const log_path = try alloc.print(".fx/sessions/v2/{s}/log.jsonl", .{session_id});
+    defer alloc.free(log_path);
+
+    {
+        const sidecar = try t.tmp.dir.readFileAlloc(io, sidecar_path, alloc, .limited(256));
+        defer alloc.free(sidecar);
+        const expected = try alloc.print("{s}\n", .{&first_hex});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, sidecar);
+
+        const log_bytes = try t.tmp.dir.readFileAlloc(io, log_path, alloc, .limited(1 << 20));
+        defer alloc.free(log_bytes);
+        try testing.expect(std.mem.find(u8, log_bytes, "\"credential_identity\"") == null);
+
+        var detail = try readSession(&t.store, alloc, session_id);
+        defer detail.deinit(alloc);
+        try testing.expect(detail.state.credential_identity.?.eql(first));
+    }
 
     {
         const resumed_session = try Session.resumeSession(alloc, &t.store, .{ .id = session_id }, "/w", .ask);
@@ -12291,9 +12436,20 @@ test "v2 session prefs persist and restore credential_identity across resume whi
         defer resumed.deinit(alloc);
         try testing.expect(resumed.state.credential_identity.?.eql(first));
 
-        // Rotating identity persists across reopen.
+        // Rotating identity updates only the sidecar and appends no `set prefs` log line.
+        const log_before = try t.tmp.dir.readFileAlloc(io, log_path, alloc, .limited(1 << 20));
+        defer alloc.free(log_before);
         try resumed_session.setCredentialIdentity(second);
         try testing.expect(resumed_session.savedCredentialIdentity().?.eql(second));
+        const log_after = try t.tmp.dir.readFileAlloc(io, log_path, alloc, .limited(1 << 20));
+        defer alloc.free(log_after);
+        try testing.expectEqualStrings(log_before, log_after);
+
+        const sidecar = try t.tmp.dir.readFileAlloc(io, sidecar_path, alloc, .limited(256));
+        defer alloc.free(sidecar);
+        const expected = try alloc.print("{s}\n", .{&second_hex});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, sidecar);
     }
 
     {
@@ -12303,15 +12459,25 @@ test "v2 session prefs persist and restore credential_identity across resume whi
         var resumed = try reopened.durableState(alloc, "/w");
         defer resumed.deinit(alloc);
         try testing.expect(resumed.state.credential_identity.?.eql(second));
+        var detail = try readSession(&t.store, alloc, session_id);
+        defer detail.deinit(alloc);
+        try testing.expect(detail.state.credential_identity.?.eql(second));
 
         try reopened.setCredentialIdentity(null);
         try testing.expect(reopened.savedCredentialIdentity() == null);
+        try testing.expectError(error.FileNotFound, t.tmp.dir.statFile(io, sidecar_path, .{}));
     }
 
     {
         const cleared = try Session.resumeSession(alloc, &t.store, .{ .id = session_id }, "/w", .ask);
         defer cleared.close();
         try testing.expect(cleared.savedCredentialIdentity() == null);
+        var restored = try cleared.restore(alloc);
+        defer restored.deinit(alloc);
+        try testing.expect(restored.credential_identity == null);
+        var detail = try readSession(&t.store, alloc, session_id);
+        defer detail.deinit(alloc);
+        try testing.expect(detail.state.credential_identity == null);
     }
 }
 
@@ -13360,7 +13526,7 @@ test "the settings the session_settings fuzz target keeps are the ones fx writes
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings(fuzz_saved_settings.prefs, try encodePreferences(a, .{ .model = try a.dupe(u8, "openai/gpt-5"), .effort = .auto, .fast_mode = false }, null, null));
+    try testing.expectEqualStrings(fuzz_saved_settings.prefs, try encodePreferences(a, .{ .model = try a.dupe(u8, "openai/gpt-5"), .effort = .auto, .fast_mode = false }, null));
     try testing.expectEqualStrings(fuzz_saved_settings.permissions, try session_codec.encodePermissionState(a, .{}));
     var restored = try settingsFrom(testing.allocator, a, try fuzzSavedState(a));
     defer restored.deinit(testing.allocator);

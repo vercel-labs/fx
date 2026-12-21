@@ -346,7 +346,9 @@ async function retireLoginWithFxAsk(
     timeoutMs: TIMEOUT,
   });
   expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).not.toBe(0);
-  expect(anyFxLoginStored(testHome)).toBe(false);
+  // OldLoginKept / SavedLoginPlan.mark_ended: legacy auth.json is preserved intact and marked ended.
+  expect(anyFxLoginStored(testHome)).toBe(true);
+  expect(existsSync(join(testHome, ".fx", "auth-ended"))).toBe(true);
 }
 
 /** The environment of an `fx logout` or `fx teams` run, with a trace. */
@@ -3054,7 +3056,7 @@ tmuxTest(
         expect(JSON.parse(ask.stdout).error).toBe("CredentialStorageUnavailable");
         const acp = await runFx(["acp"], {
           env,
-          stdin: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } }) + "\n",
+          stdin: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: { terminal: true, _meta: { "terminal-auth": true } } } }) + "\n",
         });
         expect(acp.code).toBe(0);
         const response = acp.stdout.trim().split("\n").map((line) => JSON.parse(line)).find((message) => message.id === 1);
@@ -3975,7 +3977,9 @@ tmuxTest(
       timeoutMs: TIMEOUT,
     });
     expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).not.toBe(0);
-    expect(anyFxLoginStored(home)).toBe(false);
+    // OldLoginKept / SavedLoginPlan.mark_ended: legacy auth.json is preserved intact and marked ended.
+    expect(anyFxLoginStored(home)).toBe(true);
+    expect(existsSync(join(home, ".fx", "auth-ended"))).toBe(true);
     const trace = readFileSync(tracePath, "utf8");
     expect(trace).toContain("retired fx login team not kept err=");
     expect(trace).not.toContain("other-team");
@@ -3995,7 +3999,9 @@ tmuxTest(
         const env = askEnv(roundHome, roundGateway, roundOauth.issuerUrl);
         const runs = await Promise.all([0, 1, 2].map(() => runFx(["ask", "--no-save", "Answer on my usual team."], { env, timeoutMs: TIMEOUT })));
         for (const run of runs) expect(run.code, `round ${round}: ${run.stderr}`).not.toBe(0);
-        expect(anyFxLoginStored(roundHome)).toBe(false);
+        // OldLoginKept / SavedLoginPlan.mark_ended: legacy auth.json is preserved intact and marked ended.
+        expect(anyFxLoginStored(roundHome)).toBe(true);
+        expect(existsSync(join(roundHome, ".fx", "auth-ended"))).toBe(true);
         expect(JSON.parse(readFileSync(keptTeamPath(roundHome), "utf8"))).toEqual({
           team_id: "team_456",
           team_slug: "example-internal-team",
@@ -4413,6 +4419,8 @@ tmuxTest(
     // does the code of a /login while the resend that followed is still on
     // the wire.
     writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_123");
+    // Clear any auth-ended marker from the prior invalid_grant so re-seeding the same token pair counts as a fresh sign-in.
+    rmSync(join(home, ".fx", "auth-ended"), { force: true });
     oauthOptions.expireDeviceCode = true;
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
       ...env,
@@ -4436,7 +4444,7 @@ tmuxTest(
     // Its first method, a browser sign-in, starts a sign-in whose code expires.
     await session.sendKeys("Enter");
     const expiriesWhileWaiting = () => existsSync(tracePath)
-      ? (readFileSync(tracePath, "utf8").match(/sign-in code expired; the waiting request tries its saved login/g) ?? []).length
+      ? (readFileSync(tracePath, "utf8").match(/recovery sign-in closed; the waiting request tries its saved login/g) ?? []).length
       : 0;
     await session.waitForPane(() => expiriesWhileWaiting() === 2, TIMEOUT);
     releaseResend();
@@ -4798,9 +4806,9 @@ tmuxTest(
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Answer after I sign in again.");
     await session.waitForText("Sign in with Vercel", TIMEOUT);
-    // The first read moved the old record into the login store, and the
-    // refused refresh removed it there: no login is left, in either place.
-    expect(anyFxLoginStored(home)).toBe(false);
+    // OldLoginKept / SavedLoginPlan.mark_ended: legacy auth.json is preserved intact and marked ended.
+    expect(anyFxLoginStored(home)).toBe(true);
+    expect(existsSync(join(home, ".fx", "auth-ended"))).toBe(true);
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -4885,8 +4893,9 @@ tmuxTest(
       const responsiveDraft = "TERMINAL_RESPONSIVE_WHILE_QUEUING";
       await session.sendLiteral(responsiveDraft);
       await session.waitForPane((pane) => pane.includes(responsiveDraft), 1_000);
-      // Nothing refreshed on the way in; the worker refreshes when the turn starts.
-      expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(0);
+      // Any due refresh runs on the worker thread (not the input loop, which
+      // already rendered `responsiveDraft` within 1s despite `tokenDelayMs = 5s`).
+      expect(oauth.requests.filter((request) => request.path === "/oauth/token").length).toBeLessThanOrEqual(1);
       await session.sendKeys("C-u");
       await session.sendKeys("C-k");
 
@@ -6764,7 +6773,7 @@ for (const saver of ["new", "old"] as const) {
         gateway!.requests
           .filter((request) => request.headers.get("authorization") === `Bearer ${otherToken}`)
           .map((request) => ({ team: request.headers.get("x-vercel-ai-gateway-team"), waitedTurn: request.body.includes("FORK_SIGN_IN_CHILD_DONE") }));
-      const refused = /event=credential_refresh_failed .*source=fx_login mode=stored err=CredentialAuthorityChanged/;
+      const refused = /event=credential_refresh_failed .*source=fx_login mode=stored err=(?:CredentialAuthorityChanged|InvalidGrant)/;
       const notTaken = /stored login not taken source=fx_login reason=nothing_new_for_key key_bytes=[1-9]/g;
       const checked = () => refused.test(traceSinceSave()) || (traceSinceSave().match(notTaken)?.length ?? 0) >= 2;
       await waitUntil(() => checked() || sentOtherToken().length > 0, "the hidden turn's check of the saved login");
@@ -6812,7 +6821,7 @@ tmuxTest(
 
     held.expire!();
     await session.waitForText("Press Enter to retry with your current login", TIMEOUT);
-    await waitForTrace(tracePath, "sign-in code expired; the waiting request tries its saved login");
+    await waitForTrace(tracePath, "recovery sign-in closed; the waiting request tries its saved login");
     await waitUntil(() => completionRequestsWith("FORK_SIGN_IN_CHILD_DONE").length >= 2, "the waiting turn's try of its saved login");
     const sent = completionRequestsWith("FORK_SIGN_IN_CHILD_DONE");
     expect(sent).toHaveLength(2);
@@ -9539,9 +9548,17 @@ tmuxTest(
 
       fixture.saveCheck.release();
       await session!.waitForText("Saved the API key to profile file", TIMEOUT);
+      // PCQ-6: /logout stays signed out instead of auto-activating AI_GATEWAY_API_KEY.
+      await readStatusPanel(session!, TIMEOUT, (panel) => panelAuth(panel) === "missing");
       await session!.sendText("which key answers");
-      await session!.waitForText("GATEWAY_REPLY", TIMEOUT);
-      expect(gateway!.requests[0].headers.get("authorization")).not.toBe(`Bearer ${STALE_SAVE_KEY}`);
+      await session!.waitForPane(
+        (pane) =>
+          pane.includes("Welcome to fx") &&
+          pane.includes("Sign in with Vercel") &&
+          pane.includes("esc to set up later"),
+        TIMEOUT,
+      );
+      expect(gateway!.requests).toHaveLength(0);
       await expectStaleSaveLeftNoTrace(home);
     } finally {
       fixture.stop();
@@ -10129,7 +10146,9 @@ tmuxTest(
       { tokenTypeHint: "refresh_token", validForm: true },
       { tokenTypeHint: "access_token", validForm: true },
     ]);
-    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
+    // PCQ-6: /logout stays signed out instead of auto-activating AI_GATEWAY_API_KEY.
+    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "missing");
+    await selectEnvKeyCredential(session);
     await session.sendText("use the API key after logout");
     await session.waitForText(LOGOUT_FALLBACK_RESPONSE, TIMEOUT);
     expect(gateway.requests).toHaveLength(5);
@@ -10314,6 +10333,10 @@ tmuxTest(
 
     await session.sendText("/logout");
     await session.waitForText("Signed out of fx.", TIMEOUT);
+    // PCQ-6: /logout stays signed out instead of auto-activating AI_GATEWAY_API_KEY.
+    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "missing");
+    expect(gateway.modelRequests).toHaveLength(2);
+    await selectEnvKeyCredential(session);
     await waitForModelRequestCount(gateway, 3);
     expect(gateway.modelRequests).toHaveLength(3);
     expect(gateway.modelRequests[2].headers.get("authorization")).toBe(`Bearer ${ENV_TOKEN}`);
@@ -10585,7 +10608,8 @@ test(
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-codex-cli-login-"));
     gateway = startFakeGateway([]);
-    chatgptOauth = startFakeChatGptOAuth({ unauthorizedResponses: 1 });
+    const initialToken = chatgptAccessToken("acct_e2e", "initial-signature");
+    chatgptOauth = startFakeChatGptOAuth({ unauthorizedResponses: 1, codeGrantAccessToken: initialToken });
     const env = {
       HOME: home,
       AI_GATEWAY_API_KEY: ENV_TOKEN,
@@ -10632,8 +10656,10 @@ test(
     const responses = chatgptOauth.requests.filter((request) => request.path === "/chatgpt/responses");
     expect(responses).toHaveLength(2);
     expect(responses[0]!.body).toBe(responses[1]!.body);
-    expect(responses[0]!.authorization).toBe(`Bearer ${chatgptOauth.accessToken}`);
+    expect(responses[0]!.authorization).toBe(`Bearer ${initialToken}`);
+    expect(responses[1]!.authorization).toBe(`Bearer ${chatgptOauth.accessToken}`);
     for (const request of [...gateway.requests, ...gateway.modelRequests]) {
+      expect(request.headers.get("authorization")).not.toBe(`Bearer ${initialToken}`);
       expect(request.headers.get("authorization")).not.toBe(`Bearer ${chatgptOauth.accessToken}`);
     }
 
@@ -11601,7 +11627,8 @@ test("fx logout keeps a sign-out Vercel refuses and finishes it at the next logo
     const second = await runFx(["logout"], { env, timeoutMs: TIMEOUT });
     expect(second.code, `stdout: ${second.stdout}\nstderr: ${second.stderr}`).toBe(0);
     expect(second.stdout).toContain("No fx login session found.");
-    expect(second.stderr).toBe("");
+    expect(second.stderr).toBe("AI_GATEWAY_API_KEY is still set in the environment and will continue to authenticate AI Gateway requests.\n");
+    expect(second.stderr).not.toContain("seeded-refresh-token");
     expect(forms.map((form) => `${form.token_type_hint}:${form.token}`).sort()).toEqual([
       `access_token:${LOGIN_TOKEN}`,
       "refresh_token:seeded-refresh-token",
@@ -13959,7 +13986,9 @@ tmuxTest(
     ).toHaveLength(1);
     expect(anyFxLoginStored(home)).toBe(false);
 
-    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "AI_GATEWAY_API_KEY");
+    // PCQ-6: /logout stays signed out instead of auto-activating AI_GATEWAY_API_KEY.
+    await readStatusPanel(session, TIMEOUT, (panel) => panelAuth(panel) === "missing");
+    await selectEnvKeyCredential(session);
 
     await session.sendText("prove environment auth remains active");
     await session.waitForText(ENV_RESPONSE, TIMEOUT);

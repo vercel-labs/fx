@@ -1705,16 +1705,7 @@ pub const TurnAccountProof = enum {
 /// old-login account to compare yet (`OldLoginCheck.learn`), the turn's
 /// account becomes it, so later reads of the old record check against it
 /// (`checkOldLoginAccount`).
-pub fn sameFxLoginAccount(
-    alloc: std.mem.Allocator,
-    transport: oauth_transport.Provider,
-    turn_token: []const u8,
-    new_token: []const u8,
-) !TurnAccountProof {
-    return sameFxLoginAccountWith(alloc, transport, turn_token, new_token, null);
-}
-
-fn sameFxLoginAccountWith(
+pub fn sameFxLoginAccountWith(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
     turn_token: []const u8,
@@ -4407,7 +4398,7 @@ const AccountLoginHome = struct {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
         try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
-        var fx_dir = try tmp.dir.openDir(io_mod.getIo(), ".fx", .{});
+        var fx_dir = try tmp.dir.openDir(io_mod.getIo(), ".fx", .{ .iterate = true });
         defer fx_dir.close(io_mod.getIo());
         try fx_dir.setPermissions(io_mod.getIo(), .fromMode(0o700));
         const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");

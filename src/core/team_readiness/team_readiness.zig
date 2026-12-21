@@ -159,16 +159,13 @@ pub fn loginRefusedEverywhere(rows: anytype) bool {
 /// whose items have a `state: State` field.
 pub fn defaultIndex(rows: anytype, saved: ?usize) usize {
     if (saved) |index| {
-        if (index < rows.len and rows[index].state.probedOfferable()) return index;
+        if (index < rows.len and (rows[index].state.probedOfferable() or rows[index].state == .unchecked)) return index;
     }
     for (rows, 0..) |row, index| {
         if (row.state == .usable) return index;
     }
     for (rows, 0..) |row, index| {
         if (row.state == .busy) return index;
-    }
-    if (saved) |index| {
-        if (index < rows.len and rows[index].state == .unchecked) return index;
     }
     if (saved) |index| {
         if (index < rows.len and rows[index].state == .needs_team_sign_in) return index;
@@ -492,10 +489,11 @@ test "defaultIndex never promotes unchecked rows past max_checked_teams over pro
     try std.testing.expectEqual(@as(usize, 5), defaultIndex(&with_sso, null));
     try std.testing.expectEqual(@as(usize, 9), defaultIndex(&with_sso, 9));
 
-    // Probed usable beats probed busy (when neither is saved) and beats saved unchecked.
+    // Probed usable beats probed busy (when neither is saved), while a saved
+    // unchecked row past `max_checked_teams` keeps its selection.
     var with_usable = all_refused_then_unchecked;
     with_usable[4] = .{ .state = busy };
     with_usable[7] = .{ .state = .usable };
     try std.testing.expectEqual(@as(usize, 7), defaultIndex(&with_usable, null));
-    try std.testing.expectEqual(@as(usize, 7), defaultIndex(&with_usable, 18));
+    try std.testing.expectEqual(@as(usize, 18), defaultIndex(&with_usable, 18));
 }

@@ -1856,16 +1856,16 @@ pub fn Runtime(comptime App: type) type {
                 });
                 return;
             }
-            const was_root = if (comptime @hasDecl(@TypeOf(app.auth), "pickerView"))
-                app.auth.pickerView().stage == .root
-            else
-                true;
+            const cancels_on_close = if (comptime @hasDecl(@TypeOf(app.auth), "pickerView")) blk: {
+                const stage = app.auth.pickerView().stage;
+                break :blk stage == .root or stage == .api_key;
+            } else true;
             const popped = app.auth.popPickerStage(app.alloc);
             const still_open = if (comptime @hasDecl(@TypeOf(app.auth), "pickerView"))
                 app.auth.pickerView().active
             else
                 false;
-            if (popped and was_root and !still_open) cancelPromptRetryAfterAuth(app, agent);
+            if (popped and cancels_on_close and !still_open) cancelPromptRetryAfterAuth(app, agent);
         }
 
         pub fn collectSignInFacts(app: *App, agent: *AppAgent) !void {
@@ -4384,6 +4384,11 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(Auth, "selected_credential")) return false;
             const credential = app.auth.selected_credential orelse return false;
             if (credential.source != .fx_login) return false;
+            // Let an expired/refresh-due fx login run its refresh and repair
+            // path before asking the user to pick a Vercel team.
+            if (comptime @hasDecl(@TypeOf(credential), "needsRefreshAt")) {
+                if (credential.needsRefreshAt(io_mod.milliTimestamp())) return false;
+            }
             const team = credential.gatewayTeam() orelse return true;
             return !types.validGatewayTeam(team);
         }
@@ -4439,9 +4444,6 @@ pub fn Runtime(comptime App: type) type {
                 resetPromptRefreshThrottle(app);
                 return .rejected;
             };
-            if (selectedFxLoginMissingTeam(app)) {
-                return rejectTeamlessFxLogin(app, agent);
-            }
             if (!credentials.sourceRefreshable(source)) {
                 resetPromptRefreshThrottle(app);
                 return if (app.auth.gatewayCredential() != null) .current else .rejected;
@@ -4470,6 +4472,7 @@ pub fn Runtime(comptime App: type) type {
                         .pending => return .{ .pending = .refreshing_sign_in },
                         .not_needed => {
                             prompt_refresh_throttles.reset(throttle_key);
+                            if (selectedFxLoginMissingTeam(app)) return rejectTeamlessFxLogin(app, agent);
                             return if (app.auth.gatewayCredential() != null) .current else .rejected;
                         },
                         .failed => {
@@ -4487,7 +4490,8 @@ pub fn Runtime(comptime App: type) type {
                 .ready => |*refreshed| {
                     var owned = try refreshed.clone(app.alloc);
                     defer owned.deinit(app.alloc);
-                    const refreshed_teamless = owned.source == .fx_login and
+                    const refreshed_current = !owned.needsRefreshAt(now_ms);
+                    const refreshed_teamless = refreshed_current and owned.source == .fx_login and
                         (owned.gatewayTeam() == null or !types.validGatewayTeam(owned.gatewayTeam().?));
                     const change = app.auth.adoptPreparedCredential(app.alloc, &owned);
                     applyCredentialRefreshChange(app, change);
@@ -4519,9 +4523,6 @@ pub fn Runtime(comptime App: type) type {
                 return if (try admitPromptCredential(app, agent)) .current else .rejected;
             }
             if (!try ensurePromptCredential(app, agent)) return .rejected;
-            if (selectedFxLoginMissingTeam(app)) {
-                return rejectTeamlessFxLogin(app, agent);
-            }
             if (comptime @hasDecl(@TypeOf(app.auth), "credentialFailure")) {
                 if (app.auth.credentialFailure()) |failure| {
                     // Neither case reaches the network: a sign-in failure opens
@@ -4538,7 +4539,12 @@ pub fn Runtime(comptime App: type) type {
             app.auth.cancelPromptCredentialRefresh();
             return switch (app.auth.beginPromptCredentialRefresh()) {
                 .started, .pending => .{ .pending = .refreshing_sign_in },
-                .not_needed => if (app.auth.gatewayCredential() != null) .current else .rejected,
+                .not_needed => if (selectedFxLoginMissingTeam(app))
+                    rejectTeamlessFxLogin(app, agent)
+                else if (app.auth.gatewayCredential() != null)
+                    .current
+                else
+                    .rejected,
                 .failed => refreshTaskUnavailable(app, agent),
             };
         }
@@ -5087,6 +5093,9 @@ pub fn Runtime(comptime App: type) type {
 
         fn agentActiveOnGateway(app: *App, candidate: *AppAgent) bool {
             if (!candidate.stream.active) return false;
+            // A hidden turn parked waiting for a sign-in is not actively
+            // sending a Gateway request and must not block `/logout`.
+            if (requestWaitsForSignIn(app, candidate)) return false;
             if (comptime !provider_runtime.supported(App)) return true;
             return provider_runtime.providerOf(app, candidate).eql(.gateway);
         }
@@ -10575,7 +10584,9 @@ test "teamless fx_login rejects immediately and prompt refresh backoff caps at m
     const R = Runtime(PromptRefreshApp);
     const pending_refresh: PendingPromptCredentialReadiness = .{ .pending = .refreshing_sign_in };
 
-    // 1. Teamless fx_login rejects immediately without starting a refresh.
+    // 1. Teamless fx_login checks disk/refresh once (so an expired-on-disk
+    // login still enters repair), then rejects a current teamless credential
+    // immediately without spinning; `.not_needed` also rejects immediately.
     {
         var app: PromptRefreshApp = .{};
         defer app.transcript.deinit(alloc);
@@ -10583,8 +10594,18 @@ test "teamless fx_login rejects immediately and prompt refresh backoff caps at m
         defer if (app.auth.selected_credential) |*c| c.deinit(alloc);
         app.auth.selected_credential = .{ .token = try alloc.dupe(u8, "tok"), .source = .fx_login };
 
+        app.auth.begin_result = .not_needed;
         try std.testing.expectEqual(PendingPromptCredentialReadiness.rejected, try R.collectPendingPromptCredentialAt(&app, &app.main_agent, 1_000));
-        try std.testing.expectEqual(@as(usize, 0), app.auth.begin_starts);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, "Select a Vercel team") != null);
+
+        app.transcript.clearRetainingCapacity();
+        app.auth.begin_starts = 0;
+        app.auth.begin_result = .started;
+        try std.testing.expectEqual(pending_refresh, try R.collectPendingPromptCredentialAt(&app, &app.main_agent, 1_000));
+        try std.testing.expectEqual(@as(usize, 1), app.auth.begin_starts);
+        app.auth.next_poll = .{ .ready = .{ .token = try alloc.dupe(u8, "tok-still-teamless"), .source = .fx_login } };
+        try std.testing.expectEqual(PendingPromptCredentialReadiness.rejected, try R.collectPendingPromptCredentialAt(&app, &app.main_agent, 1_050));
+        try std.testing.expectEqual(@as(usize, 1), app.auth.begin_starts);
         try std.testing.expect(std.mem.find(u8, app.transcript.items, "Select a Vercel team") != null);
     }
 

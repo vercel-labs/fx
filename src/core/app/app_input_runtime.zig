@@ -3481,12 +3481,14 @@ pub fn Runtime(comptime App: type) type {
             const picker = app.auth.pickerView();
             if (!picker.active) return false;
             const closing_root = picker.stage == .root;
+            const cancels_on_close = closing_root or picker.stage == .api_key;
             if (closing_root and picker.include_skip) app.auth.skipOnboarding();
             const popped = app.auth.popPickerStage(app.alloc);
-            // Keep pending and held prompts intact when Esc steps back out of a
-            // nested stage (including `.sign_in` launched from `/login` and
-            // `.change_team`); cancel auth retry only when closing `.root` (R3.8).
-            if (popped and closing_root and !app.auth.pickerView().active) {
+            // Keep pending and held prompts intact when stepping back inside a
+            // staged picker or pressing a single Esc on `.sign_in` launched from
+            // `/login`; cancel auth retry when closing `.root` or a standalone
+            // `.api_key` field completely (R3.8).
+            if (popped and cancels_on_close and !app.auth.pickerView().active) {
                 cancelPromptRetryAfterAuth(app, agent);
             }
             return popped;
@@ -7203,7 +7205,7 @@ test "Ctrl+C and Ctrl+D on whatever the footer's menu block shows over a running
                         const back = routingPickerStageBack(stage);
                         try std.testing.expectEqual(back != null, app.auth.pickerView().active);
                         if (back) |back_stage| try std.testing.expectEqual(back_stage, app.auth.pickerView().stage);
-                        try std.testing.expectEqual(stage != .root, app.prompt_retry_after_auth);
+                        try std.testing.expectEqual(back != null or (stage != .root and stage != .api_key), app.prompt_retry_after_auth);
                     },
                     else => try std.testing.expect(!routingSurfaceOpen(&app, surface)),
                 }

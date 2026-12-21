@@ -212,6 +212,14 @@ CONSTANTS
     KeepWhenProcessDiffers, \* B: a turn's pick keeps the turn's token when the process's account is another
     MarkRecordFromTurn  \* B: a turn's pick saves the turn token's account as the record's fx_account
 
+\* B: split `Take` into PeekEntry -> AcquireCredLock -> VerifyPinned (and allow
+\* isolated per-team SSO grants from `OwnFree` in `SignInCreds`). Defined FALSE
+\* here so existing PR configs keep atomic `Take` and finish within the CI
+\* budget; `LoginPerTeam-design-b-stale-pin.cfg` and
+\* `LoginPerTeam-mutant-b-stale-pin.cfg` override it via `<- SplitTakeOn`.
+SplitTake == FALSE
+SplitTakeOn == TRUE
+
 \* B: planted bug: skip re-verifying entry[op.k].cred = op.c after acquiring
 \* cred.lock (KeyMutation.beginWithBudgetOptions). Defined FALSE here so
 \* existing LoginPerTeam-*.cfg files remain valid without declaring it;
@@ -490,7 +498,7 @@ SignInCreds(k) ==
     ELSE IF SignInWritesOther /\ Accounts \ {AcctOf[k]} # {}
       THEN {CHOOSE a \in Accounts \ {AcctOf[k]} : TRUE}
     ELSE IF AcctOf[k] # None
-      THEN {AcctOf[k]} \cup (IF OwnFree # {} THEN {CHOOSE o \in OwnFree : TRUE} ELSE {})
+      THEN {AcctOf[k]} \cup (IF SplitTake /\ OwnFree # {} THEN {CHOOSE o \in OwnFree : TRUE} ELSE {})
     ELSE OwnFree
 
 \* A person's sign-in answers a chat waiting on its key while the store does
@@ -507,6 +515,7 @@ Answers(k) ==
 \* follow PeekEntry -> AcquireCredLock -> VerifyPinned (oauth_session.zig
 \* KeyMutation.beginWithBudgetOptions) so lock order stays cred/auth.lock -> logins.lock.
 UsesPin(op) ==
+    /\ SplitTake
     /\ Design = "B"
     /\ op.kind \in {"renew", "fail", "logout"}
     /\ op.k \in Keys

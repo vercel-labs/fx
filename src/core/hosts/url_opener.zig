@@ -163,6 +163,8 @@ test "url opener validates scheme, loopback host, control bytes, whitespace, and
         "https://[::1]:443/cb",
         "http://127.0.0.1:8080/cb",
         "http://[::1]:8080/cb",
+        "http://localhost:3000",
+        "http://localhost:8080/authorize",
     }) |allowed| {
         var mock = MockLauncher{};
         defer mock.deinit(alloc);
@@ -178,7 +180,11 @@ test "url opener validates scheme, loopback host, control bytes, whitespace, and
         "-n",
         "--foo",
         "http://example.com",
-        "http://localhost:3000",
+        "http://localhost/",
+        "http://localhost:0/cb",
+        "http://LOCALHOST:3000/cb",
+        "http://localhost:80@evil.com/cb",
+        "http://localhost.evil.com:3000/cb",
         "http://127.0.0.1/",
         "http://127.0.0.1:0/cb",
         "http://127.0.0.1:65536/cb",

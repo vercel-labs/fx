@@ -4229,31 +4229,47 @@ describe("mod connections in fx models and fx provider", () => {
   }
 
   for (const name of ["ai-gateway", "vercel"]) {
-    test.skipIf(!tmuxAvailable())(`/provider switches to a settings connection named ${name}, saves it, and sends the next prompt there`, async () => {
+    test.skipIf(!tmuxAvailable())(`/provider rejects reserved settings connection named ${name}`, async () => {
       const f = connectionsFixture((body) => completion(body.model, "CONNECTION_REPLY"));
       let session: TmuxSession | null = null;
       try {
         delete (f.settings.providers as Record<string, unknown>).remote;
         delete (f.settings.models as Record<string, unknown>).remote;
         addSettingsConnection(f, name);
+        const beforeProvider = f.settings.provider;
 
         session = await openTui(f);
         await session.waitForComposer(TIMEOUT_MS);
-        await session.sendLiteral("/provider ");
-        await waitForPane(session, (text) => text.includes(name) && text.includes("settings"), 10_000);
+        await session.waitForPane(
+          (text) => text.includes("configuration issue") && text.includes("ctrl+o to view"),
+          10_000,
+        );
 
-        for (let i = 0; i < 5; i += 1) await session.sendKeys("Down");
-        await session.sendKeys("Enter");
-        await session.waitForText(`Switched to ${name} with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
+        await session.sendLiteral("/provider ");
+        const picker = await session.waitForPane(
+          (text) => text.includes("vercel") && text.includes("codex") && text.includes("local"),
+          10_000,
+        );
+        expect(
+          picker.split("\n").some((line) => !line.includes("settings.json") && line.includes(name) && /\bsettings\b/.test(line)),
+        ).toBe(false);
+
+        await session.sendKeys("Escape");
+        await session.waitForPane((text) => !text.includes("codex"), 10_000);
+        await session.sendKeys("C-u");
+        await session.waitForPane((text) => !text.includes("/provider"), 10_000);
+
+        await session.sendKeys("C-o");
+        await session.waitForPane(
+          (text) => {
+            const flat = text.replace(/\s+/g, " ");
+            return flat.includes(`providers.${name}`) && flat.includes("is now fx's own provider");
+          },
+          10_000,
+        );
 
         const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
-        expect(saved.provider).toBe(name);
-
-        await session.waitForComposer(TIMEOUT_MS);
-        await session.sendText("hello connection");
-        await session.waitForReplyAndTurnEnd("CONNECTION_REPLY", TIMEOUT_MS);
-        expect(f.requests.at(-1)?.path).toBe("/v1/chat/completions");
-        expect(f.requests.at(-1)?.body.model).toBe(CONNECTION_MODEL);
+        expect(saved.provider).toBe(beforeProvider);
       } finally {
         if (session) await session.kill();
         f.close();
@@ -4261,74 +4277,73 @@ describe("mod connections in fx models and fx provider", () => {
     }, 60000);
   }
 
-  test.skipIf(!tmuxAvailable())("/provider vercel then Down picks the vercel connection, not the built-in Vercel methods", async () => {
+  test.skipIf(!tmuxAvailable())("/provider verc then Down picks the vercel-custom connection, not the built-in Vercel methods", async () => {
     const f = connectionsFixture((body) => completion(body.model, "CONNECTION_REPLY"));
     let session: TmuxSession | null = null;
     try {
       delete (f.settings.providers as Record<string, unknown>).remote;
       delete (f.settings.models as Record<string, unknown>).remote;
-      addSettingsConnection(f, "vercel");
-
-      session = await openTui(f);
-      await session.waitForComposer(TIMEOUT_MS);
-      await session.sendLiteral("/provider vercel");
-      await waitForPane(session, (text) => text.includes("settings"), 10_000);
-      await session.sendKeys("Down");
-      await session.sendKeys("Enter");
-      await session.waitForText(`Switched to vercel with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
-
-      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
-      expect(saved.provider).toBe("vercel");
-    } finally {
-      if (session) await session.kill();
-      f.close();
-    }
-  }, 60000);
-
-  test.skipIf(!tmuxAvailable())("/provider verc, Down, Tab keeps the vercel connection highlighted, so Enter switches to it", async () => {
-    const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
-    let session: TmuxSession | null = null;
-    try {
-      delete (f.settings.providers as Record<string, unknown>).remote;
-      delete (f.settings.models as Record<string, unknown>).remote;
-      addSettingsConnection(f, "vercel");
+      addSettingsConnection(f, "vercel-custom");
 
       session = await openTui(f);
       await session.waitForComposer(TIMEOUT_MS);
       await session.sendLiteral("/provider verc");
-      await waitForPane(session, (text) => text.includes("settings"), 10_000);
+      await session.waitForPane((text) => text.includes("vercel-custom") && text.includes("settings"), 10_000);
       await session.sendKeys("Down");
-      await session.sendKeys("Tab");
       await session.sendKeys("Enter");
-      await session.waitForText(`Switched to vercel with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
+      await session.waitForText(`Switched to vercel-custom with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
 
       const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
-      expect(saved.provider).toBe("vercel");
+      expect(saved.provider).toBe("vercel-custom");
     } finally {
       if (session) await session.kill();
       f.close();
     }
   }, 60000);
 
-  test.skipIf(!tmuxAvailable())("/provider vercel, Down, Space, Enter switches to the vercel connection and does not open the Vercel methods", async () => {
+  test.skipIf(!tmuxAvailable())("/provider verc, Down, Tab keeps the vercel-custom connection highlighted, so Enter switches to it", async () => {
     const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
     let session: TmuxSession | null = null;
     try {
       delete (f.settings.providers as Record<string, unknown>).remote;
       delete (f.settings.models as Record<string, unknown>).remote;
-      addSettingsConnection(f, "vercel");
+      addSettingsConnection(f, "vercel-custom");
 
       session = await openTui(f);
       await session.waitForComposer(TIMEOUT_MS);
-      await session.sendLiteral("/provider vercel");
-      await waitForPane(session, (text) => text.includes("settings"), 10_000);
+      await session.sendLiteral("/provider verc");
+      await session.waitForPane((text) => text.includes("vercel-custom") && text.includes("settings"), 10_000);
       await session.sendKeys("Down");
-      await session.sendKeys("Space");
+      await session.sendKeys("Tab");
       await session.sendKeys("Enter");
-      await session.waitForText(`Switched to vercel with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
+      await session.waitForText(`Switched to vercel-custom with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
 
       const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
-      expect(saved.provider).toBe("vercel");
+      expect(saved.provider).toBe("vercel-custom");
+    } finally {
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 60000);
+
+  test.skipIf(!tmuxAvailable())("/provider vercel-custom, Space, Enter switches to the vercel-custom connection and does not open the Vercel methods", async () => {
+    const f = fixture((body) => completion(body.model, "CONNECTION_REPLY"));
+    let session: TmuxSession | null = null;
+    try {
+      delete (f.settings.providers as Record<string, unknown>).remote;
+      delete (f.settings.models as Record<string, unknown>).remote;
+      addSettingsConnection(f, "vercel-custom");
+
+      session = await openTui(f);
+      await session.waitForComposer(TIMEOUT_MS);
+      await session.sendLiteral("/provider vercel-custom");
+      await session.waitForPane((text) => text.includes("vercel-custom") && text.includes("settings"), 10_000);
+      await session.sendKeys("Space");
+      await session.sendKeys("Enter");
+      await session.waitForText(`Switched to vercel-custom with ${CONNECTION_MODEL}.`, TIMEOUT_MS);
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("vercel-custom");
     } finally {
       if (session) await session.kill();
       f.close();

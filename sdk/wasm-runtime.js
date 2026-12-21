@@ -1,5 +1,4 @@
-// The WebAssembly host: WASI, fx's host imports, and starting an fx
-// WebAssembly module. Only the WebAssembly backends load it.
+// WebAssembly host: WASI, fx imports, and module startup.
 import { CoreOutput, maxCoreMessageBytes } from "./core-output.js";
 import { retryAfterSeconds } from "./fetch-cleanup.js";
 import {
@@ -20,13 +19,13 @@ import { loadModule } from "./wasm-module.js";
 const workspaceInfoLimit = 4 * 1024;
 const workspaceCommandLimit = 64 * 1024;
 const workspaceOutputLimit = 64 * 1024;
-// Matches max_instruction_file_bytes and max_instruction_path_bytes in js_host_workspace.zig.
+// Matches js_host_workspace.zig.
 const workspaceInstructionFileLimit = 1024 * 1024;
 const workspaceInstructionPathLimit = 4 * 1024;
 const workspaceReadTimeoutMs = 10_000;
 const streamReadsPerTaskYield = 32;
 const maxOutboundAttachments = 4;
-// Matches `http_flag_outlives_cancel` and `hard_max_response_bytes` in js_host_auth.zig.
+// Matches js_host_auth.zig.
 const httpFlagOutlivesCancel = 1 << 0;
 const maxHttpResponseBytes = 8 * 1024 * 1024;
 
@@ -49,7 +48,6 @@ function workspacePathInside(root, path) {
   return root === "/" ? path.startsWith("/") : path === root || path.startsWith(`${root}/`);
 }
 
-// fx only reads AGENTS.md files below the workspace root or the host home.
 function workspaceInstructionPathAllowed(info, path) {
   return validWorkspacePath(path) && path.endsWith("/AGENTS.md") &&
     (workspacePathInside(info.root, path) || workspacePathInside(info.home, path));
@@ -161,21 +159,18 @@ function yieldToHostTask() {
 }
 
 function createRuntime(options) {
-  // Creating this inside a Wasm call would retain that instance through the error stack.
+  // Allocate outside Wasm calls so error stacks do not retain the instance.
   const abortReason = new DOMException("This operation was aborted", "AbortError");
   const stdin = new ByteQueue();
   const streams = new Map();
   const httpRequests = new Set();
   const steering = [];
-  // A journal takes an input id once per turn (journal.zig input_accepted).
+  // One input id per turn (journal.zig).
   const steeringIds = new Set();
   let steeringBytes = 0;
   let steeringOpen = false;
-  // A steer that cannot join the running turn waits to run next.
   let steeringHandoff = false;
   let yieldRequested = false;
-  // Raw payloads beside ACP frames: the core copies inbound bytes into its
-  // own memory and publishes outbound bytes for the agent to take.
   const inboundAttachments = new Map();
   const outboundAttachments = new Map();
   let nextOutboundAttachment = 1;
@@ -187,23 +182,17 @@ function createRuntime(options) {
   let nextHandle = 1;
   let exitedResolve;
   let exitCode = null;
-  // Once `abort()` settled `exited`, the host may start another fx on the same
-  // stores while this module still runs, so no new request, workspace call,
-  // session, sign-in, configuration, or prompt history write, host tool call,
-  // journal flush, URL open, or clipboard copy starts; each gets the status of
-  // a refusal (`sdk/tests/test-wasm-abort-effects.mjs`).
+  // Refuse new host effects after abort() (test-wasm-abort-effects.mjs).
   let aborted = false;
   let coreOutput;
   let outputError;
   const exited = new Promise((resolve) => { exitedResolve = resolve; });
-  // A character cut between two stderr chunks waits for the next chunk; the end of the stream flushes the rest.
   const stderrDecoder = new TextDecoder();
   const warnStderr = (text) => { if (text) console.warn(text); };
   const markExited = (code) => {
     if (exitCode !== null) return;
     exitCode = code;
     closeSteering();
-    // A host's console.warn may throw here; that must not keep `exited` from settling with `code`.
     try { warnStderr(stderrDecoder.decode()); } catch {}
     exitedResolve(code);
   };
@@ -333,17 +322,11 @@ function createRuntime(options) {
     return headers;
   }
 
-  // fx's model, usage and sign-in requests carry a credential or a sign-in
-  // secret, and a 307 or 308 would send their body on, so neither host call
-  // follows a redirect. fx refuses a 3xx, and shows its body as the refusal,
-  // as the native host does. A redirect the host's fetch hid, an opaque one
-  // or one it followed (`redirectStatus` 0), reaches fx as status 0 with no
-  // body, a failed request: fx never reads the redirect target's answer.
+  // Never follow redirects; hidden redirects (redirectStatus 0) report status 0.
   function streamOpen(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen) {
     const controller = new AbortController();
     const handle = nextHandle++;
     if (aborted) {
-      // Never sent: its status reads as the cancel an abort gives a stream.
       controller.abort(abortReason);
       streams.set(handle, { controller, responseError: abortReason, responseSettled: Promise.resolve(), leftover: new Uint8Array() });
       return handle;
@@ -418,9 +401,7 @@ function createRuntime(options) {
       state.leftover = chunk.subarray(written.length);
       return written.length;
     };
-    // A cancel drops what the core did not read and any failure the host
-    // recorded, as the native host does (`src/napi_fetch_state.zig` `decide`),
-    // so the turn ends cancelled (`sdk/tests/test-wasm-stream-cancel.mjs`).
+    // Cancel drops unread bytes and errors (test-wasm-stream-cancel.mjs).
     const consume = () => {
       if (state.controller.signal.aborted) {
         state.leftover = new Uint8Array();
@@ -466,55 +447,43 @@ function createRuntime(options) {
 
   async function readBoundedBody(response, limit, signal) {
     if (!response.headers?.get?.("content-encoding")) {
-      const contentLength = response.headers?.get?.("content-length");
-      if (contentLength !== null && contentLength !== undefined) {
-        const parsed = Number(contentLength);
+      const len = response.headers?.get?.("content-length");
+      if (len != null) {
+        const parsed = Number(len);
         if (Number.isFinite(parsed) && parsed > limit) {
           void cancelResponseBody(response);
-          return { tooLarge: true, bytes: null };
+          return null;
         }
       }
     }
-    if (!response.body || typeof response.body.getReader !== "function") {
+    if (typeof response.body?.getReader !== "function") {
       const buf = new Uint8Array(await response.arrayBuffer());
-      if (buf.length > limit) return { tooLarge: true, bytes: null };
-      return { tooLarge: false, bytes: buf };
+      return buf.length > limit ? null : buf;
     }
     const reader = response.body.getReader();
     const chunks = [];
     let total = 0;
     try {
       for (;;) {
-        if (signal.aborted) {
-          void cancelReader(reader);
-          return { tooLarge: false, bytes: null };
-        }
+        if (signal.aborted) { void cancelReader(reader); return new Uint8Array(0); }
         const { done, value } = await reader.read();
         if (done) break;
-        if (!value || value.byteLength === 0) continue;
+        if (!value?.byteLength) continue;
         const chunk = value instanceof Uint8Array
           ? value
           : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-        total += chunk.byteLength;
-        if (total > limit) {
-          void cancelReader(reader);
-          return { tooLarge: true, bytes: null };
-        }
+        if ((total += chunk.byteLength) > limit) { void cancelReader(reader); return null; }
         chunks.push(chunk);
       }
     } catch (error) {
       void cancelReader(reader);
       throw error;
     }
-    if (chunks.length === 0) return { tooLarge: false, bytes: new Uint8Array(0) };
-    if (chunks.length === 1) return { tooLarge: false, bytes: chunks[0] };
+    if (chunks.length === 1) return chunks[0];
     const out = new Uint8Array(total);
     let offset = 0;
-    for (const chunk of chunks) {
-      out.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return { tooLarge: false, bytes: out };
+    for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; }
+    return out;
   }
 
   function httpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, statusOut, responsePtr, responseCap) {
@@ -567,9 +536,9 @@ function createRuntime(options) {
       const read = await readBoundedBody(response, responseCap, controller.signal);
       if (aborted || controller.signal.aborted) return timedOut ? -3 : -1;
       new DataView(memory().buffer).setUint16(statusOut, response.status, true);
-      if (read.tooLarge || read.bytes.length > responseCap) return -2;
-      if (read.bytes.length > 0) bytes(responsePtr, read.bytes.length).set(read.bytes);
-      return read.bytes.length;
+      if (!read || read.length > responseCap) return -2;
+      if (read.length) bytes(responsePtr, read.length).set(read);
+      return read.length;
     })().catch((error) => (timedOut || error?.name === "TimeoutError" ? -3 : -1));
     return Promise.race([request, cancelled]).finally(() => {
       if (timer !== undefined) clearTimeout(timer);
@@ -587,10 +556,7 @@ function createRuntime(options) {
     yieldRequested = false;
   }
 
-  // The running turn takes no more steering: a later steer is refused, a queued
-  // one waits for the engine to hand it back, and the core's next pulse reads
-  // steering as closed and cancels the turn
-  // (`sdk/tests/test-wasm-abort-effects.mjs`, `sdk/tests/test-core-steering-close.mjs`).
+  // Reject further steers; core cancels on next poll.
   function closeSteering() {
     steeringOpen = false;
   }
@@ -613,7 +579,6 @@ function createRuntime(options) {
     steeringBytes += value.length;
   }
 
-  // The core takes queued steering at a boundary; until then it can be withdrawn.
   function withdrawSteering(id) {
     const index = steering.findIndex((entry) => entry.id === id);
     if (index < 0) return false;
@@ -622,7 +587,6 @@ function createRuntime(options) {
     return true;
   }
 
-  // Each message is its input id, a newline, then the text.
   function steeringTake(outputPtr, outputCap) {
     if (!steeringOpen) return 0;
     const entry = steering[0];
@@ -652,7 +616,7 @@ function createRuntime(options) {
     const key = id >>> 0;
     const value = inboundAttachments.get(key);
     if (!value) return -1;
-    // An empty payload needs no output buffer, whose pointer may be arbitrary.
+    // Empty payload needs no output buffer.
     if (value.length > 0) {
       const output = checkedBytes(outputPtr, outputCap);
       if (!output || value.length > output.length) return -1;
@@ -671,7 +635,6 @@ function createRuntime(options) {
     return id;
   }
 
-  // Resolves once the agent's journal holds every event the core sent.
   function journalFlush() {
     if (aborted || typeof options.journalFlush !== "function") return -1;
     return Promise.resolve().then(() => options.journalFlush()).then(() => 0, () => -1);
@@ -740,19 +703,16 @@ function createRuntime(options) {
   }
 
   function decodeOptionalRevision(ptr, len) {
-    if (len === -1) return { ok: true, value: undefined };
-    if (len === 0) return { ok: true, value: "" };
-    if (!Number.isInteger(len) || len < 0) return { ok: false, value: undefined };
+    if (len === -1) return undefined;
+    if (len === 0) return "";
     const slice = checkedBytes(ptr, len);
-    if (!slice) return { ok: false, value: undefined };
-    return { ok: true, value: decoder.decode(slice) };
+    return slice ? decoder.decode(slice) : null;
   }
 
   function oauthSessionCommit(valuePtr, valueLen, expectedPtr, expectedLen, revisionPtr, revisionCap, revisionLenOut) {
     if (aborted || !options.oauthSessionStore?.commit) return -1;
-    const expected = decodeOptionalRevision(expectedPtr, expectedLen);
-    if (!expected.ok) return -1;
-    const expectedRevision = expected.value;
+    const expectedRevision = decodeOptionalRevision(expectedPtr, expectedLen);
+    if (expectedRevision === null) return -1;
     const value = bytes(valuePtr, valueLen).slice();
     return Promise.resolve().then(() => options.oauthSessionStore.commit(value, expectedRevision)).then((result) => {
       if (typeof result?.revision !== "string") return -1;
@@ -766,9 +726,8 @@ function createRuntime(options) {
 
   function oauthSessionRemove(expectedPtr, expectedLen) {
     if (aborted || !options.oauthSessionStore?.remove) return -1;
-    const expected = decodeOptionalRevision(expectedPtr, expectedLen);
-    if (!expected.ok) return -1;
-    const expectedRevision = expected.value;
+    const expectedRevision = decodeOptionalRevision(expectedPtr, expectedLen);
+    if (expectedRevision === null) return -1;
     return Promise.resolve().then(() => options.oauthSessionStore.remove(expectedRevision)).then((result) =>
       result === false || result === "missing" ? 1 : 0
     ).catch((error) => error?.code === "FX_OAUTH_SESSION_REVISION_CONFLICT" ? -2 : -1);
@@ -792,8 +751,7 @@ function createRuntime(options) {
   }
 
   function configSet(idPtr, idLen, valuePtr, valueLen) {
-    // A host without a store keeps nothing, which is no failure; a write
-    // after `abort()` is refused as a failed one.
+    // Missing store succeeds; post-abort write fails.
     if (aborted) return -1;
     if (!options.configStore?.set) return 0;
     const configId = text(idPtr, idLen);
@@ -1006,7 +964,7 @@ function createRuntime(options) {
       }
       if (content.length > 0xffffffff) return -1;
       const copied = Math.min(content.length, outCap);
-      // Reacquire views: memory may have grown while the host read was pending.
+      // Reacquire views after await.
       bytes(outPtr, copied).set(content.subarray(0, copied));
       const view = new DataView(memory().buffer, resultPtr, 8);
       view.setUint32(0, content.length, true);
@@ -1015,8 +973,6 @@ function createRuntime(options) {
     });
   }
 
-  // Runs one host workspace effect under a deadline and the shared Ctrl+C
-  // abort path. `finish` maps the host value to an ABI status.
   function runWorkspaceOperation(timeoutMs, label, start, finish) {
     const controller = new AbortController();
     let resolveAbort;
@@ -1130,10 +1086,8 @@ function createRuntime(options) {
     fx_host_tool_result_release() { pendingHostToolResult = null; },
     fx_steering_take: steeringTake,
     fx_steering_close: closeSteering,
-    // -1 once the turn takes no more steering, else twice how many steers
-    // wait, plus one when a handoff does.
+    // -1 closed; else count * 2 + handoff.
     fx_steering_state() { return steeringOpen ? steering.length * 2 + (steeringHandoff ? 1 : 0) : -1; },
-    // 1 once the host asked the running turn to stop at its next safe point.
     fx_steering_yield() { return steeringOpen && yieldRequested ? 1 : 0; },
     fx_attachment_size: attachmentSize,
     fx_attachment_take: attachmentTake,
@@ -1180,13 +1134,11 @@ function createRuntime(options) {
     },
     steer: queueSteering,
     withdrawSteering,
-    // Ends the running turn at its next safe point; false when none runs.
     handOffSteering() {
       if (!steeringOpen) return false;
       steeringHandoff = true;
       return true;
     },
-    // Stops the running turn at its next safe point; false when none runs.
     requestYield() {
       if (!steeringOpen) return false;
       yieldRequested = true;
@@ -1198,8 +1150,7 @@ function createRuntime(options) {
       aborted = true;
       if (outputError === undefined) outputError = error;
       coreOutput?.close();
-      // An abort listener in a host effect then finds no turn to steer, hand
-      // off, or yield (`sdk/tests/test-wasm-abort-effects.mjs`).
+      // Close steering before firing abort listeners.
       closeSteering();
       stdin.close();
       abortHostEffects(true);
@@ -1245,8 +1196,7 @@ export async function instantiate(options) {
   return runtime;
 }
 
-// The runtime factory for an engine on WebAssembly. `wasm` is the fx-core
-// module; without it, each engine's own `wasm` option names it.
+// Factory binding an optional default wasm module.
 export function wasmRuntimeFactory(wasm) {
   return (runtimeOptions) => instantiate(wasm === undefined ? runtimeOptions : { ...runtimeOptions, wasm });
 }

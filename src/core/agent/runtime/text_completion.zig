@@ -781,11 +781,14 @@ pub const CompactorCaller = struct {
         // send must use bytes of its own.
         if (renewal.forced != null) if (renewal.stored) |stored| credential_renewal.free(alloc, stored);
         const newest = renewal.newest() orelse return false;
-        if (!optionalBytesEqual(self.gateway_team, newest.gateway_team)) {
+        // Per `deps.zig` `RefreshedGatewayCredential.gateway_team`, `null`
+        // preserves the request's team (hosts that refuse team changes during
+        // a request return `null`). Reject any non-null mismatch.
+        if (newest.gateway_team) |team| if (!optionalBytesEqual(self.gateway_team, team)) {
             debug_trace.eventf("compaction", "credential_renewal_rejected", trace_ctx, "reason=team_mismatch", .{});
             credential_renewal.free(alloc, newest);
             return false;
-        }
+        };
         self.renewed = .{ .credential = newest, .mode = if (renewal.forced != null) .force else .reload };
         self.api_key = newest.token;
         if (newest.gateway_team) |team| self.gateway_team = team;
@@ -2216,7 +2219,8 @@ test "CompactorCaller refuses 401 renewal when team mismatches and retries once 
         want_adopted: bool,
     }{
         .{ .initial_team = "team_a", .reloaded_team = "team_b", .reloaded_token = "fresh-b", .want_sends = 1, .want_adopted = false },
-        .{ .initial_team = "team_a", .reloaded_team = null, .reloaded_token = "fresh-none", .want_sends = 1, .want_adopted = false },
+        // `null` keeps the request's team per `deps.zig` `RefreshedGatewayCredential.gateway_team`.
+        .{ .initial_team = "team_a", .reloaded_team = null, .reloaded_token = "fresh-none", .want_sends = 2, .want_adopted = true },
         .{ .initial_team = null, .reloaded_team = "team_b", .reloaded_token = "fresh-b", .want_sends = 1, .want_adopted = false },
         .{ .initial_team = "team_a", .reloaded_team = "team_a", .reloaded_token = "launch-key", .want_sends = 1, .want_adopted = true },
         .{ .initial_team = "team_a", .reloaded_team = "team_a", .reloaded_token = "fresh-a", .want_sends = 2, .want_adopted = true },

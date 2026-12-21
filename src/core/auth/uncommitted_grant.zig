@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
@@ -183,7 +184,7 @@ pub const UncommittedGrant = struct {
     }
 
     fn enqueueVercelRefresh(self: *const Self) void {
-        if (comptime host_target.is_wasm) return;
+        if (comptime host_target.is_wasm or build_options.libfx_kernel) return;
         const refresh = self.token.refresh_token orelse {
             debug_trace.logf("auth", "uncommitted grant not queued provider={s} reason=no_refresh_token", .{self.provider_label});
             return;

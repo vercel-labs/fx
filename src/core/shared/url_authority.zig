@@ -45,12 +45,13 @@ pub fn authorityPortIsBad(url: []const u8) bool {
 }
 
 /// Only lowercase `https://` URLs with a non-empty host (and no userinfo or
-/// backslash in the authority) and loopback `http://127.0.0.1:<port>` or
-/// `http://[::1]:<port>` URLs with a non-zero port are handed to an OS or JS
-/// host URL opener, with no ASCII control bytes, DEL, or whitespace (`RULES.md`
-/// R4.4). Because every accepted URL begins with `https://` or `http://`, it
-/// cannot start with `-`, so `--` is never passed to `open` or `xdg-open`
-/// (`xdg-open` treats `--` as a target). Pure; nothing allocates.
+/// backslash in the authority) and loopback `http://127.0.0.1:<port>`,
+/// `http://[::1]:<port>`, or lowercase `http://localhost:<port>` URLs with a
+/// non-zero port are handed to an OS or JS host URL opener, with no ASCII
+/// control bytes, DEL, or whitespace (`RULES.md` R4.4). Because every accepted
+/// URL begins with `https://` or `http://`, it cannot start with `-`, so `--`
+/// is never passed to `open` or `xdg-open` (`xdg-open` treats `--` as a
+/// target). Pure; nothing allocates.
 pub fn isAllowedOpenUrl(url: []const u8) bool {
     if (url.len == 0 or hasSpaceOrControl(url)) return false;
     if (bracketedAuthorityIsBad(url) or authorityPortIsBad(url)) return false;
@@ -76,6 +77,8 @@ pub fn isAllowedOpenUrl(url: []const u8) bool {
             authority["127.0.0.1:".len..]
         else if (std.mem.startsWith(u8, authority, "[::1]:"))
             authority["[::1]:".len..]
+        else if (std.mem.startsWith(u8, authority, "localhost:"))
+            authority["localhost:".len..]
         else
             return false;
         if (port_str.len == 0 or port_str.len > 5) return false;
@@ -191,6 +194,7 @@ test "isAllowedOpenUrl permits only https and loopback http with non-zero ports"
         "https://[::1]:443/cb",
         "http://127.0.0.1:8080/cb",
         "http://[::1]:8080/cb",
+        "http://localhost:8080/authorize",
     }) |allowed| {
         try std.testing.expect(isAllowedOpenUrl(allowed));
     }
@@ -202,6 +206,12 @@ test "isAllowedOpenUrl permits only https and loopback http with non-zero ports"
         "http://example.com",
         "http://127.0.0.1:0/cb",
         "http://127.0.0.1:000080/cb",
+        "http://localhost/authorize",
+        "http://localhost:0/authorize",
+        "http://localhost:000080/authorize",
+        "http://LOCALHOST:8080/authorize",
+        "http://localhost:80@evil.com/authorize",
+        "http://localhost.evil.com:8080/authorize",
         "https://user:pass@example.com",
         "https://example.com\\@evil.com",
         "https://example.com:0",

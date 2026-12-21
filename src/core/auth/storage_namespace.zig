@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 
@@ -43,8 +44,10 @@ fn isCustomFxHome(alloc: Allocator) bool {
 }
 
 /// Stack-backed wrapper around `isCustomFxHome` with an inline fast path when
-/// `FX_HOME` is not active.
+/// `FX_HOME` is not active. Only macOS Keychain isolation consults it, so WASM
+/// and non-macOS `libfx` builds short-circuit without pulling in path resolution.
 pub fn isCustomFxHomeStack() bool {
+    if (comptime builtin.target.cpu.arch.isWasm() or build_options.libfx_kernel) return false;
     if (!profile_paths.fxHomeActive()) return false;
     var buf: [fx_home_stack_scratch_bytes]u8 = undefined;
     var fba: std.heap.BufferFirstAllocator = .init(&buf, std.heap.page_allocator);
@@ -66,6 +69,7 @@ pub fn secretBackendFor(
 
 /// Active secret backend for this process.
 pub fn secretBackend() SecretBackend {
+    if (comptime builtin.target.os.tag != .macos) return .profile_file;
     return secretBackendFor(
         builtin.target.os.tag,
         io_mod.getenv("FX_DISABLE_KEYCHAIN"),

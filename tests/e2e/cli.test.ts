@@ -6069,18 +6069,23 @@ describe("cli: status", () => {
         const file = "~/.fx/settings.json";
         type Origin = "default" | "global" | "workspace";
         const rows: Array<{ settings: object; key: string; value: string | number; origin: Origin }> = [
-          // A top level refused for its permission_mode gives nothing, in every spelling...
-          { settings: { effort: null, permission_mode: "bogus" }, key: "effort", value: "auto", origin: "default" },
-          { settings: { first_call_tool_choice: " Auto ", permission_mode: "bogus" }, key: "first_call_tool_choice", value: "auto", origin: "default" },
-          { settings: { update_channel: "STABLE", permission_mode: "bogus" }, key: "update_channel", value: "stable", origin: "default" },
-          // ...but its provider, which the loader salvages, and its own workspace entry, which the loader merges.
+          // Per-field recovery skips only the invalid permission_mode; valid sibling fields still merge, in every spelling...
+          { settings: { effort: null, permission_mode: "bogus" }, key: "effort", value: "auto", origin: "global" },
+          { settings: { first_call_tool_choice: " Auto ", permission_mode: "bogus" }, key: "first_call_tool_choice", value: "auto", origin: "global" },
+          { settings: { update_channel: "STABLE", permission_mode: "bogus" }, key: "update_channel", value: "stable", origin: "global" },
+          // ...while the invalid key itself is not attributed to the file.
+          { settings: { effort: null, permission_mode: "bogus" }, key: "permission_mode", value: "auto", origin: "default" },
+          // Provider and workspace entries also merge alongside an invalid sibling.
           { settings: { provider: "GATEWAY", permission_mode: "bogus" }, key: "provider", value: "gateway", origin: "global" },
           { settings: { provider: "gateway", permission_mode: "bogus" }, key: "provider", value: "gateway", origin: "global" },
           { settings: { permission_mode: "bogus", workspaces: { [cwd]: { effort: "high" } } }, key: "effort", value: "high", origin: "workspace" },
           { settings: { permission_mode: "bogus", workspaces: { [cwd]: { max_agent_steps: 7 } } }, key: "max_agent_steps", value: 7, origin: "workspace" },
-          // A refused workspace entry gives only its salvaged provider; the merged top level keeps its values.
+          // Inside a workspace entry, valid fields still merge while an invalid sibling stays at its default.
           { settings: { workspaces: { [cwd]: { provider: "GATEWAY", permission_mode: "bogus" } } }, key: "provider", value: "gateway", origin: "workspace" },
-          { settings: { max_agent_steps: 7, workspaces: { [cwd]: { max_agent_steps: 9, permission_mode: "bogus" } } }, key: "max_agent_steps", value: 7, origin: "global" },
+          { settings: { max_agent_steps: 7, workspaces: { [cwd]: { max_agent_steps: 9, permission_mode: "bogus" } } }, key: "max_agent_steps", value: 9, origin: "workspace" },
+          { settings: { max_agent_steps: 7, workspaces: { [cwd]: { max_agent_steps: 9, permission_mode: "bogus" } } }, key: "permission_mode", value: "auto", origin: "default" },
+          // A refused non-object workspace entry still leaves the top level in place.
+          { settings: { max_agent_steps: 7, workspaces: { [cwd]: "bogus" } }, key: "max_agent_steps", value: 7, origin: "global" },
           // A workspace entry never sets update_channel.
           { settings: { workspaces: { [cwd]: { update_channel: "STABLE" } } }, key: "update_channel", value: "stable", origin: "default" },
           { settings: { workspaces: { [cwd]: { update_channel: "stable" } } }, key: "update_channel", value: "stable", origin: "default" },
@@ -9058,7 +9063,7 @@ describe("cli: stored key file backend", () => {
         const refused = await runFx(["status", "--json"], { env });
         expect(refused.code).toBe(0);
         const refusedJson = JSON.parse(refused.stdout);
-        expect(refusedJson.auth).toBe("missing");
+        expect(refusedJson.auth).toBe("unavailable");
         // Refusal must not read as absence.
         expect(refusedJson.auth_help).toContain("could not read the stored API key");
         expect(refusedJson.auth_help).not.toBe(MISSING_AUTH_MESSAGE);
@@ -9101,7 +9106,7 @@ describe("cli: stored key file backend", () => {
         const status = await runFx(["status", "--json"], { env });
         expect(status.code, status.stderr).toBe(0);
         const statusJson = JSON.parse(status.stdout);
-        expect(statusJson.auth).toBe("missing");
+        expect(statusJson.auth).toBe("unavailable");
         expect(statusJson.auth_help).toContain("~/.fx/api-key has another hard link, so fx does not read it. Remove the other link, then try again.");
         expect(statusJson.auth_help).not.toContain("chmod");
 

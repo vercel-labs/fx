@@ -491,6 +491,10 @@ pub const Store = struct {
     }
 
     fn openFromHome(alloc: Allocator, home_path: []const u8, mode: OpenMode, tighten: bool) !Store {
+        if (comptime host_target.is_wasm) {
+            if (mode == .read_only) return initReadOnlyAbsent(alloc, home_path);
+            return error.SettingsStoreUnavailable;
+        }
         const zio = io_mod.getIo();
         var home = std.Io.Dir.openDirAbsolute(zio, profile_paths.rootParent(home_path), .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => {
@@ -561,6 +565,7 @@ pub const Store = struct {
     }
 
     pub fn loadPrimary(self: *Store, alloc: Allocator) !PrimaryLoad {
+        if (comptime host_target.is_wasm) return .absent;
         var raw = try self.loadRawPrimary(alloc);
         switch (raw) {
             .absent => return .absent,
@@ -641,6 +646,7 @@ pub const Store = struct {
         operation: []const u8,
         mutation_mode: []const u8,
     ) !CommitOutcome {
+        if (comptime host_target.is_wasm) return error.SettingsStoreUnavailable;
         if (self.mode != .writable or self.durable_home == null) return error.SettingsStoreUnavailable;
         try validateMutation(mutation);
         if (mutation.isEmpty()) {
@@ -840,6 +846,7 @@ pub const Store = struct {
     }
 
     pub fn newestValidBackupPath(self: *Store, alloc: Allocator) !?[]u8 {
+        if (comptime host_target.is_wasm) return null;
         if (self.durable_home == null) return null;
         var backups = self.durable_home.?.dir.openDir(io_mod.getIo(), profile_paths.backups_dir_name, .{
             .iterate = true,

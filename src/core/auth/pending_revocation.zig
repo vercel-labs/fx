@@ -40,8 +40,14 @@
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host_target = @import("../hosts/target.zig");
+
+/// WebAssembly and the libfx ACP kernel have no local kept-sign-out file store;
+/// gating public entry points at comptime lets LLVM dead-code-eliminate the
+/// file/lock/Keychain machinery from SDK artifacts.
+const without_kept_store = host_target.is_wasm or build_options.libfx_kernel;
 const native_keychain = @import("../hosts/native_keychain.zig");
 const io_mod = @import("../shared/io.zig");
 const leased_lock = @import("../shared/leased_lock.zig");
@@ -892,6 +898,7 @@ pub fn mcpPlace(home: []const u8, keychain: bool) Place {
 /// Whether MCP logins may have sign-outs kept under `home`, in the Keychain
 /// or a file, checked by the file or marker alone, without the lock.
 pub fn mcpMayHaveKept(home: []const u8) bool {
+    if (comptime without_kept_store) return false;
     for ([_]bool{ false, true }) |keychain| {
         const exists = mcpPlace(home, keychain).recordExists() catch |err| blk: {
             debug_trace.logf("auth", "kept sign-outs not looked for source=mcp err={s}", .{@errorName(err)});
@@ -915,6 +922,7 @@ pub fn keep(alloc: Allocator, source: Source, tokens: Tokens) ?Lease {
 /// sends them. Returns whether they were kept; when they were not, the debug
 /// trace says why. Not for `.mcp`.
 pub fn keepUnleased(alloc: Allocator, source: Source, tokens: Tokens) bool {
+    if (comptime without_kept_store) return false;
     const place: Place = .of(source);
     keepAt(alloc, place, tokens, io_mod.milliTimestamp(), null) catch |err| {
         debug_trace.logf("auth", "sign-out not kept source={t} err={s}", .{ place.source, @errorName(err) });
@@ -925,6 +933,7 @@ pub fn keepUnleased(alloc: Allocator, source: Source, tokens: Tokens) bool {
 
 /// `keep`, at `place`.
 pub fn keepIn(alloc: Allocator, place: Place, tokens: Tokens) ?Lease {
+    if (comptime without_kept_store) return null;
     const now_ms = io_mod.milliTimestamp();
     const lease: Lease = .mine(place.source, now_ms);
     keepAt(alloc, place, tokens, now_ms, lease) catch |err| {
@@ -945,6 +954,7 @@ pub fn release(alloc: Allocator, source: Source, refresh_token: []const u8, leas
 
 /// `release`, at `place`.
 pub fn releaseIn(alloc: Allocator, place: Place, refresh_token: []const u8, lease: Lease) void {
+    if (comptime without_kept_store) return;
     releaseLease(alloc, place, lease, refresh_token);
 }
 
@@ -969,6 +979,7 @@ pub fn forget(alloc: Allocator, source: Source, refresh_token: []const u8) void 
 
 /// `forget`, at `place`.
 pub fn forgetIn(alloc: Allocator, place: Place, refresh_token: []const u8) void {
+    if (comptime without_kept_store) return;
     forgetAt(alloc, place, refresh_token) catch |err| {
         debug_trace.logf("auth", "kept sign-out not forgotten source={t} err={s}", .{ place.source, @errorName(err) });
     };
@@ -989,6 +1000,7 @@ pub fn endDropped(alloc: Allocator, source: Source, outcome: RetryOutcome, end: 
 
 /// `endDropped`, at `place`.
 pub fn endDroppedIn(alloc: Allocator, place: Place, outcome: RetryOutcome, end: DroppedEnd) void {
+    if (comptime without_kept_store) return;
     const lease = outcome.dropped_lease orelse return;
     endDroppedAt(alloc, place, lease, end) catch |err| {
         // The hold stays until this fx exits or its lease ends; then the
@@ -1089,6 +1101,7 @@ pub fn retry(alloc: Allocator, source: Source, revoker: Revoker, before: ?oauth.
 
 /// `retry`, at `place`.
 pub fn retryIn(alloc: Allocator, place: Place, revoker: Revoker, before: ?oauth.BeforeRevocation) RetryOutcome {
+    if (comptime without_kept_store) return .{};
     return retryWithClock(alloc, place, io_mod.milliTimestamp(), true, revoker, before) catch |err| {
         debug_trace.logf("auth", "kept sign-outs not retried source={t} err={s}", .{ place.source, @errorName(err) });
         return .{ .failed = true };

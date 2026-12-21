@@ -1252,10 +1252,10 @@ test "configured provider denies fx's own credential env vars while allowing FX_
 
     var allowed = try Registry.parse_json(
         alloc,
-        "{\"custom\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FX_TEST_CUSTOM_KEY\"}}}",
+        "{\"custom\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"EXAMPLE_CUSTOM_KEY\"}}}",
     );
     defer allowed.deinit(alloc);
-    try std.testing.expectEqualStrings("FX_TEST_CUSTOM_KEY", allowed.get("custom").?.auth.bearer);
+    try std.testing.expectEqualStrings("EXAMPLE_CUSTOM_KEY", allowed.get("custom").?.auth.bearer);
 }
 
 test "configured provider auth admits only explicit none, a portable environment variable, or a bounded command" {

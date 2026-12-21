@@ -724,7 +724,7 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
         .{ .usage = "session recover <id>", .summary = "Copy a recoverable corrupt session" },
     } },
     .{ .entries = &.{
-        .{ .kind = .login, .usage = "login [provider] [--api-key] [--api-key-stdin] [--skip-verify]", .summary = "Sign in to a model provider" },
+        .{ .kind = .login, .usage = "login [provider] [--api-key]", .summary = "Sign in to a model provider" },
         .{ .kind = .logout, .usage = "logout [provider] [--disconnect]", .summary = "Sign out of a model provider" },
         .{ .kind = .provider, .usage = "provider <name>", .summary = "Choose the active model provider" },
         .{ .kind = .models, .usage = "models" },

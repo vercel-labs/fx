@@ -2626,7 +2626,41 @@ const KeyMutation = struct {
     }
 };
 
-pub const Mutation = if (host_target.is_wasm) HostMutation else StoreMutation;
+pub const Mutation = if (host_target.is_wasm) HostMutation else if (without_login_store) DisabledMutation else StoreMutation;
+
+const DisabledMutation = struct {
+    pub fn deinit(_: *DisabledMutation) void {}
+    pub fn requireWritable(_: *DisabledMutation) error{CredentialStorageUnavailable}!void {
+        return error.CredentialStorageUnavailable;
+    }
+    pub fn restamp(_: *DisabledMutation) void {}
+    pub fn load(_: *DisabledMutation, _: Allocator) !?Session {
+        return null;
+    }
+    pub fn save(_: *DisabledMutation, _: Allocator, _: Session) !void {
+        return error.CredentialStorageUnavailable;
+    }
+    pub fn oldLoginCheck(_: *DisabledMutation, _: Session) OldLoginCheck {
+        return .{};
+    }
+    pub fn saveOldAccount(_: *DisabledMutation, _: Allocator, _: *Session, _: []const u8) !void {}
+    pub fn noteTurnAccount(_: *DisabledMutation, _: OldLoginCheck, _: []const u8) void {}
+    pub fn holdsOldRecord(_: *const DisabledMutation) bool {
+        return false;
+    }
+    pub fn isOldRecord(_: *const DisabledMutation) bool {
+        return false;
+    }
+    pub fn markEnded(_: *DisabledMutation, _: Allocator) !void {}
+    pub fn useOldLogin(_: *DisabledMutation, _: Allocator, _: *Session, _: OldLoginCheck) Allocator.Error!void {}
+    pub fn delete(_: *DisabledMutation, _: Allocator) !DeleteResult {
+        return .{};
+    }
+    pub fn keepTeam(_: *DisabledMutation, _: Allocator, _: ?[]const u8, _: ?[]const u8) !void {}
+    pub fn forgetTeam(_: *DisabledMutation) !bool {
+        return false;
+    }
+};
 
 /// Saves `session` for a process whose login is the old record, under its
 /// lock. A renewal saves it in place. A team pick keeps the record's team,
@@ -3584,11 +3618,12 @@ pub fn beginSessionMutationWith(alloc: Allocator, session: Session, binding: ?*R
 
 /// The lock of `wanted`'s login, or of `binding`'s key when `wanted` is null.
 fn beginKeyMutation(alloc: Allocator, wanted: ?[]const u8, trace_path: *TracePath, binding: ?*RouteBinding, retry_on_swing: bool) !?StoreMutation {
+    const is_logout = !retry_on_swing;
     const budget = LockBudget.start(mutation_lock_wait_ms, null);
     const opened_store = LoginStore.open(false) catch |err| {
         if (err != error.OutOfMemory and oldRecordPresent()) {
             trace_path.set(auth_file_name);
-            return beginOldRecordMutationWith(alloc, budget, binding);
+            return beginOldRecordMutationWith(alloc, budget, binding, is_logout, is_logout);
         }
         return err;
     };
@@ -3604,7 +3639,7 @@ fn beginKeyMutation(alloc: Allocator, wanted: ?[]const u8, trace_path: *TracePat
         }) orelse {
             store.close();
             trace_path.set(auth_file_name);
-            return beginOldRecordMutationWith(alloc, budget, binding);
+            return beginOldRecordMutationWith(alloc, budget, binding, is_logout, false);
         };
         var swung = false;
         if (try KeyMutation.beginWithBudgetOptions(alloc, store, key, budget, trace_path, retry_on_swing, &swung)) |started| {
@@ -3615,7 +3650,7 @@ fn beginKeyMutation(alloc: Allocator, wanted: ?[]const u8, trace_path: *TracePat
         if (swung) return null;
     }
     trace_path.set(auth_file_name);
-    return beginOldRecordMutationWith(alloc, budget, binding);
+    return beginOldRecordMutationWith(alloc, budget, binding, is_logout, is_logout and opened_store == null);
 }
 
 /// The old record's own lock, `auth.lock`, which old fx takes too, when the
@@ -3623,12 +3658,19 @@ fn beginKeyMutation(alloc: Allocator, wanted: ?[]const u8, trace_path: *TracePat
 /// and signed out in place there, and a profile with no login at all still has the team fx kept for the
 /// next sign-in, which a sign-out forgets. Null when the profile is missing,
 /// or when `binding` is bound to a key and the old record is unreadable (`F-033`).
-fn beginOldRecordMutationWith(alloc: Allocator, budget: LockBudget, binding: ?*RouteBinding) !?StoreMutation {
+fn beginOldRecordMutationWith(
+    alloc: Allocator,
+    budget: LockBudget,
+    binding: ?*RouteBinding,
+    allow_ended: bool,
+    allow_unreadable_when_bound: bool,
+) !?StoreMutation {
     var legacy = (try lockOldRecordWith(budget)) orelse return null;
     errdefer legacy.deinit();
     // Another key's old record is never renewed, picked, or signed out for
     // `binding`'s chats; an unreadable old record is only touched when
-    // `binding` is unbound (`F-033`).
+    // `binding` is unbound (`F-033`), or during an explicit logout when no
+    // keyed login store exists.
     var unreadable = false;
     const loaded = legacy.load(alloc) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -3637,7 +3679,7 @@ fn beginOldRecordMutationWith(alloc: Allocator, budget: LockBudget, binding: ?*R
             break :blk null;
         },
     };
-    if (unreadable) {
+    if (unreadable and !allow_unreadable_when_bound) {
         var bound: login_store.KeyBuffer = .{};
         if (binding) |b| if (b.readKey(&bound)) {
             debug_trace.logf("auth", "unreadable old login withheld reason=bound_key", .{});
@@ -3648,6 +3690,11 @@ fn beginOldRecordMutationWith(alloc: Allocator, budget: LockBudget, binding: ?*R
     if (loaded) |found| {
         var session = found;
         defer session.deinit(alloc);
+        if (!allow_ended and isOldRecordEnded(session)) {
+            debug_trace.logf("auth", "old login withheld reason=ended", .{});
+            legacy.deinit();
+            return null;
+        }
         if (!oldRecordMayServeProcess(session, binding)) {
             debug_trace.logf("auth", "old login withheld reason=another_key", .{});
             legacy.deinit();
@@ -6816,7 +6863,7 @@ test "read-only open, presence, and load never chmod an existing 0755 directory 
 
     const dirs = [_][]const u8{ ".fx", ".fx/" ++ logins_dir_name, ".fx/" ++ credentials_dir_name };
     for (dirs) |sub| {
-        var d = try home.tmp.dir.openDir(std.testing.io, sub, .{});
+        var d = try home.tmp.dir.openDir(std.testing.io, sub, .{ .iterate = true });
         defer d.close(std.testing.io);
         try d.setPermissions(std.testing.io, .fromMode(0o755));
     }
@@ -7080,8 +7127,10 @@ test "StoreMutation drops replaced orphan credential after deinit, F-033 blocks 
     try std.testing.expect(!home.exists(".fx/" ++ logins_dir_name ++ "/team_legacy.json"));
     try std.testing.expect(home.exists(".fx/" ++ auth_file_name));
 
-    // Direct .old_record mutation also reports isOldRecord() == true and preserves auth.json.
+    // Direct .old_record mutation is withheld while the ended marker matches, then opens once cleared.
     try binding.bind("team-id");
+    try std.testing.expect((try beginExistingMutationWith(alloc, &binding)) == null);
+    try fx_dir.deleteFile(std.testing.io, old_record_ended_file_name);
     {
         var mutation = (try beginExistingMutationWith(alloc, &binding)).?;
         defer mutation.deinit();

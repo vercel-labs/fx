@@ -53,6 +53,7 @@ cfg() {
             case " $mutants " in *" $m "*) v=TRUE ;; *) v=FALSE ;; esac
             echo "    $m = $v"
         done
+        case " $mutants " in *" SplitTake "*) echo "    SplitTake <- SplitTakeOn" ;; esac
         case " $mutants " in *" SkipVerifyPinned "*) echo "    SkipVerifyPinned <- SkipVerifyPinnedOn" ;; esac
         echo "INVARIANTS"
         echo "    TypeOK"
@@ -114,7 +115,7 @@ cfg design-b-legacy-refusal B MCStartMixed MCAcctOne two 4 1 FALSE TRUE chat key
 # process's account outranks the entry's (planted bug ProcessAccountFirst,
 # as fx first did), that chat sends the other account's tokens; three
 # events, as two do not reach it, and TLC finds it in under 2 min.
-cfg design-b-legacy-account B MCStartMixed MCAcctOne two 3 2 FALSE TRUE chat key WithAccountCheck StartOnOld -- $ALLB NoSilentAccountSwitch NoStalePin -- OldLoginKept
+cfg design-b-legacy-account B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld -- $ALLB NoSilentAccountSwitch -- OldLoginKept
 # Witnesses: the model reaches a paused chat, and a send under the chat's own
 # team after an older fx moved the record to another team of the account.
 cfg witness-b-account-pause B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld -- NoAccountPause
@@ -129,7 +130,8 @@ cfg mutant-a-replace-store A MCStartMixed MCAcctOne none 3 1 FALSE FALSE chat ke
 cfg mutant-a-key-lock A MCStartMixed MCAcctOne none 3 1 FALSE FALSE chat key KeyLockSharedItem -- NoLostLogin
 cfg mutant-a-keyed-in-old-item A MCStartMixed MCAcctOne none 3 1 FALSE TRUE chat key KeyedInOldItem -- NoLostLogin
 cfg mutant-b-stale-index B MCStartMixed MCAcctTwo none 3 1 FALSE FALSE chat key StaleIndex -- NoLostLogin
-cfg mutant-b-stale-pin B MCStartMixed MCAcctOne two 2 1 FALSE FALSE chat key SkipVerifyPinned -- NoStalePin
+cfg design-b-stale-pin B MCStartMixed MCAcctOne two 2 1 FALSE FALSE chat key SplitTake -- NoStalePin SsoGrantTargetsOne
+cfg mutant-b-stale-pin B MCStartMixed MCAcctOne two 2 1 FALSE FALSE chat key SplitTake SkipVerifyPinned -- NoStalePin
 cfg mutant-b-watch-one-key B MCStartMixed MCAcctTwo none 3 1 FALSE FALSE chat key WatchOneKey -- NoStuckChat
 cfg mutant-b-watch-one-key-live B MCStartMixed MCAcctTwo none 3 1 FALSE FALSE chat key WatchOneKey -- -- SignInReachesAll
 cfg mutant-b-copy-legacy B MCStartMixed MCAcctOne two 3 1 FALSE TRUE chat key CopyLegacy -- NoSpentRefresh

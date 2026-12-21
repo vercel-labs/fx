@@ -3502,10 +3502,12 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           await session.sendText("/trace");
           const report = await waitForNewTraceReport(traceDir, before);
           const details = report.all("sign_in_event").map((record) => `${String(record.event)} ${String(record.detail ?? "")}`);
-          expect(details.some((d) => d.startsWith("issuer ") && d.includes("err=InvalidGrant") && d.includes("login_deleted=true"))).toBe(true);
+          // OldLoginKept / SavedLoginPlan.mark_ended: legacy auth.json is preserved intact and marked ended.
+          expect(details.some((d) => d.startsWith("issuer ") && d.includes("err=InvalidGrant") && d.includes("login_deleted=false"))).toBe(true);
           expect(details.some((d) => d.startsWith("refresh ") && d.includes("outcome=failed") && d.includes("err=InvalidGrant"))).toBe(true);
           expect(details.some((d) => d.startsWith("prompt ") && d.includes("reason=invalid_credential") && d.includes("retryable=false"))).toBe(true);
-          expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+          expect(existsSync(join(home, ".fx", "auth.json"))).toBe(true);
+          expect(existsSync(join(home, ".fx", "auth-ended"))).toBe(true);
           expect(report.text).not.toContain("seeded-refresh-token");
         }, (home) => writeFxLogin(home, issuer.issuerUrl, "seeded-token"), false, {
           FX_DISABLE_KEYCHAIN: "1",

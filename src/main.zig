@@ -24339,7 +24339,14 @@ test "Ctrl+C and Ctrl+D on a subagent's team list over main's running turn step 
                 .team_list => {
                     try std.testing.expect(app.auth.pickerView().active);
                     try std.testing.expectEqual(auth_runtime.PickerStage.root, app.auth.pickerView().stage);
+                    // Stepping back inside the picker keeps the waiting prompt's retry flag;
+                    // closing the picker from `.root` cancels it (matching `app_input_runtime`).
+                    try std.testing.expect(signer.agent.submission.retry_after_auth);
+                    try sendTerminalBytes(&app, key);
+                    try std.testing.expect(!app.auth.pickerView().active);
                     try std.testing.expect(!signer.agent.submission.retry_after_auth);
+                    try std.testing.expect(app.main_agent.stream.active);
+                    try std.testing.expect(!app.main_agent.worker.worker_cancel_requested.load(.seq_cst));
                 },
                 // Ctrl+C goes back to the agent the list opened on. The list
                 // keeps Ctrl+D, as every key it does not name.

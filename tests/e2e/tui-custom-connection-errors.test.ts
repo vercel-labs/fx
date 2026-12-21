@@ -111,11 +111,25 @@ describe("TUI custom connection errors", () => {
       const models = f.settings.providers.local.model_metadata as Record<string, any>;
       models["local-model"].request = { messages: [] };
       f.save();
-      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 160, height: 20, remainOnExit: true });
-      const message = "fx: ~/.fx/settings.json: providers.local.model_metadata.local-model.request.messages: fx writes this field itself; remove it";
-      expect(await waitForExit(tui, message)).toContain(message);
-      expect(tui.recordedExitStatus()).toBe(1);
-      expect(f.requests).toHaveLength(0);
+      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 160, height: 30, remainOnExit: true });
+      await tui.waitForComposer(15000);
+      await tui.waitForPane(
+        (pane) => pane.includes("configuration issue") && pane.includes("ctrl+o to view"),
+        15000,
+      );
+      await tui.sendKeys("C-o");
+      await tui.waitForPane(
+        (pane) => {
+          const flat = pane.replace(/\s+/g, " ");
+          return flat.includes("providers is ignored") &&
+            flat.includes("other settings still load");
+        },
+        15000,
+      );
+      expect(tui.isAlive()).toBe(true);
+      // Gateway fallback on startup may send a model catalog warmup to FX_GATEWAY_BASE_URL (which points at the fixture server);
+      // ensure the refused custom connection was never sent a chat request.
+      expect(f.requests.filter((request) => request.path === "/v1/chat/completions" || request.path === "/unexpected-gateway")).toHaveLength(0);
     } finally {
       await tui?.kill();
       f.close();

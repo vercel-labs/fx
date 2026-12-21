@@ -250,7 +250,7 @@ $LPT-mutant-b-trust-process-check $LPT-mutant-b-mark-record-from-turn
 $LPT-mutant-b-keep-unbound-turn-token $LPT-mutant-b-keep-when-process-differs"
 if [ "${1:-}" = "--ci" ]; then
     case "${2:-}" in
-    pr) configs="$LPT-design-b-legacy $LPT-design-b-legacy-account $LPT-design-b-limit $LPT-current-stuck $LPT-current-lost
+    pr) configs="$LPT-design-b-legacy $LPT-design-b-legacy-account $LPT-design-b-limit $LPT-design-b-stale-pin $LPT-current-stuck $LPT-current-lost
 $LPT-current-move $LPT-current-lines $LPT_STORE_MUTANTS" ;;
     main-1) configs="$LPT-design-b-legacy $LPT-current-stuck $LPT-current-lost $LPT-current-move
 $LPT-current-lines $LPT-current-hold $LPT-simulate-ideal $LPT-simulate-nonideal $LPT-design-a-limit
@@ -333,6 +333,7 @@ LoginPerTeamMC LoginPerTeam-design-b-limit -
 LoginPerTeamMC LoginPerTeam-design-b-legacy -
 LoginPerTeamMC LoginPerTeam-design-b-legacy-refusal -
 LoginPerTeamMC LoginPerTeam-design-b-legacy-account -
+LoginPerTeamMC LoginPerTeam-design-b-stale-pin -
 LoginPerTeamMC LoginPerTeam-witness-b-account-pause NoAccountPause
 LoginPerTeamMC LoginPerTeam-witness-b-kept-team NoKeptTeamSend
 LoginPerTeamMC LoginPerTeam-witness-b-kept-turn-token NoKeptTurnToken
