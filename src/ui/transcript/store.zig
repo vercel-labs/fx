@@ -3378,6 +3378,22 @@ fn shownTailReplyIndex(self: anytype) ?usize {
 /// keyed by entry id cannot hold a tail block as a committed one.
 pub const tail_entry_id: u32 = std.math.maxInt(u32);
 
+fn noteAssistantTailChanged(self: anytype) void {
+    if (comptime @hasField(@TypeOf(self.*), "assistant_tail_revision")) {
+        self.assistant_tail_revision +%= 1;
+    }
+}
+
+noinline fn requestAssistantTailPaint(self: anytype) void {
+    const Runtime = @TypeOf(self.*);
+    if (comptime @hasDecl(Runtime, "markTranscriptTailDirty")) {
+        self.markTranscriptTailDirty();
+    } else {
+        noteAssistantTailChanged(self);
+        requestTranscriptPaint(self);
+    }
+}
+
 /// Replaces the assistant tail with `entries`. Takes ownership of `entries`.
 pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEntry) void {
     const was_shown = self.assistant_tail.items.len > 0;
@@ -3387,7 +3403,7 @@ pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEn
         self.tail_block_previews.syncWithTail(alloc, self.assistant_tail.items);
     }
     noteTailShownChange(self, was_shown);
-    requestTranscriptPaint(self);
+    requestAssistantTailPaint(self);
 }
 
 /// Drops the assistant tail at a handoff or turn boundary.
@@ -3398,7 +3414,7 @@ pub fn clearAssistantTail(self: anytype, alloc: Allocator) void {
     if (!had_tail) return;
     freeAssistantTailEntries(self, alloc);
     noteTailShownChange(self, true);
-    requestTranscriptPaint(self);
+    requestAssistantTailPaint(self);
 }
 
 /// A shown tail closes the tool group the entries end with, which then reads
@@ -3436,6 +3452,7 @@ pub fn freeAssistantTail(self: anytype, alloc: Allocator) void {
 }
 
 fn freeAssistantTailEntries(self: anytype, alloc: Allocator) void {
+    if (self.assistant_tail.items.len > 0) noteAssistantTailChanged(self);
     for (self.assistant_tail.items) |*entry| entry.deinit(alloc);
     self.assistant_tail.deinit(alloc);
     self.assistant_tail = .empty;
@@ -3515,7 +3532,7 @@ fn replaceOpenAssistantTailEntriesWithPrev(
     alloc.free(open_entries);
     self.tail_block_previews.syncWithTail(alloc, self.assistant_tail.items);
     noteTailShownChange(self, was_shown);
-    requestTranscriptPaint(self);
+    requestAssistantTailPaint(self);
 }
 
 fn appendStagedTailPrefix(
@@ -3537,6 +3554,7 @@ fn appendStagedTailPrefix(
         self.staged_tail_prefix.active = true;
     }
     capStagedTailPrefix(self, alloc);
+    noteAssistantTailChanged(self);
 }
 
 /// Bounds the retained staged prefix to `notebook.max_transcript_bytes`
@@ -3589,6 +3607,7 @@ pub fn safePrefixTrimStart(items: []const u8, cap: usize) usize {
 fn clearTailBlockPreviews(self: anytype, alloc: Allocator) void {
     if (comptime @hasField(@TypeOf(self.*), "tail_block_previews")) {
         self.tail_block_previews.clear(alloc);
+        noteAssistantTailChanged(self);
     }
 }
 
