@@ -726,7 +726,7 @@ pub fn composeFooterFrame(
         cursor_col = cursor.col;
     }
 
-    if (approval_active or question_active or wait_card_active or compact_command_active or input.show_picker) {
+    if (input.picker_rows > 0 and (approval_active or question_active or wait_card_active or compact_command_active or input.show_picker)) {
         if (input.input_visible) {
             var picker_divider = try row_text.composeDividerRow(alloc, shell.layout.cols);
             try pushFooterBandRow(alloc, &frame, plan, rows.picker_divider, &picker_divider);

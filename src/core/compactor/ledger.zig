@@ -38,6 +38,9 @@ pub const Heading = struct {
     /// line naming each tool call, like `T12 shell: zig build test`.
     begins: []const u8 = "",
     tools: []const []const u8 = &.{},
+    /// Another agent's report or message opened the turn: its notes say
+    /// what it reported, since the compacted text keeps only its start.
+    from_agent: bool = false,
 };
 
 /// What one request asks notes for.
@@ -175,6 +178,7 @@ fn writeHeadingRest(alloc: Allocator, text: *std.ArrayList(u8), turn: Heading) A
         try text.print(alloc, " (T{d}\u{2013}T{d})", .{ turn.first_tool, turn.last_tool });
     }
     if (turn.begins.len > 0) try text.print(alloc, ", which begins \u{201c}{s}\u{201d}", .{turn.begins});
+    if (turn.from_agent) try text.appendSlice(alloc, "; another agent's report or message opened it: its In between says what that reported");
     try text.append(alloc, '\n');
     for (turn.tools) |line| try text.print(alloc, "  {s}\n", .{line});
 }
