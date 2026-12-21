@@ -345,6 +345,94 @@ tmuxTest("a process terminated by SIGTERM or SIGINT stops its idle kept-alive tm
   }
 }, 30_000);
 
+// A process.once SIGTERM handler registered before the first shared
+// TmuxSession.create must keep the process alive when it handles the signal
+// without exiting, run once, and still stop the idle kept-alive server (R3.9).
+tmuxTest("a process.once SIGTERM handler registered before TmuxSession.create stays alive and stops the idle server", async () => {
+  const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
+  const socketName = `fx-sig-once-before-${process.pid}-${Date.now().toString(36)}`;
+  const script = [
+    `import { TmuxSession } from ${JSON.stringify(helperUrl)};`,
+    "let handled = 0;",
+    'process.once("SIGTERM", () => {',
+    "  handled += 1;",
+    '  process.stdout.write(`HANDLED:${handled}\\n`);',
+    "});",
+    `const session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: ${JSON.stringify(socketName)} });`,
+    "await session.kill();",
+    'process.stdin.setEncoding("utf8");',
+    'let input = "";',
+    'process.stdin.on("data", (chunk) => {',
+    "  input += chunk;",
+    '  if (input.includes("PING\\n")) {',
+    '    process.stdout.write(`ALIVE:${handled}\\n`);',
+    "    process.exit(0);",
+    "  }",
+    "});",
+    'process.stdout.write("READY\\n");',
+    "process.stdin.resume();",
+  ].join("\n");
+  const child = Bun.spawn([process.execPath, "-e", script], {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  try {
+    const reader = child.stdout.getReader();
+    const decoder = new TextDecoder();
+    let stdout = "";
+    const readUntil = async (marker: string) => {
+      while (!stdout.includes(marker)) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+      }
+    };
+    await readUntil("READY\n");
+    expect(stdout).toContain("READY\n");
+    expect(tmuxStatus(["list-sessions"], { stdio: "pipe", server: socketName })).toBe(0);
+
+    child.kill("SIGTERM");
+    await readUntil("HANDLED:1\n");
+    expect(stdout).toContain("HANDLED:1\n");
+    expect(
+      await waitForCondition(
+        () => tmuxStatus(["list-sessions"], { stdio: "pipe", server: socketName }) !== 0,
+        5_000,
+      ),
+    ).toBe(true);
+
+    try {
+      child.stdin.write("PING\n");
+      await child.stdin.end();
+    } catch {
+      // Child may already have exited if SIGTERM terminated it.
+    }
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      stdout += decoder.decode(value, { stream: true });
+    }
+    const exitCode = await child.exited;
+    const stderr = await new Response(child.stderr).text();
+    expect(child.signalCode, stderr).toBeNull();
+    expect(exitCode, stderr).toBe(0);
+    expect(stdout).toContain("ALIVE:1\n");
+    expect(stdout).not.toContain("HANDLED:2");
+  } finally {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Child already exited.
+    }
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {
+      // Idle server already stopped.
+    }
+  }
+}, 30_000);
+
 // A kill that throws skips no later kill, the server still goes,
 // and the caller gets the first kill's own error.
 tmuxTest("stopSessionsAndServer tries every kill, stops the server, and throws the first kill's error", async () => {

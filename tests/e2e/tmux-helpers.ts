@@ -1189,7 +1189,9 @@ function trackKeepAliveServer(server: string): void {
   if (!keepAliveSignalHooksRegistered) {
     keepAliveSignalHooksRegistered = true;
     for (const signal of TERMINATION_SIGNALS) {
-      process.on(signal, onTerminationSignal);
+      // Prepend so onTerminationSignal runs while any caller process.once
+      // listener is still registered and listenerCount(signal) sees it.
+      process.prependListener(signal, onTerminationSignal);
     }
   }
 }
