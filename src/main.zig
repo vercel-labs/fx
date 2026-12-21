@@ -3482,6 +3482,11 @@ const App = struct {
                 self.skills.diagnostics,
             );
             InputAppRuntime.skillCatalogChanged(self);
+            if (!self.skills.hasPendingRefreshAction() and
+                skill_runtime.hasUnreadableDiagnostic(self.skills.diagnostics))
+            {
+                try app_bootstrap_runtime.Runtime(App).writeSkillDiagnosticsNotice(self, self.screenAgent());
+            }
         }
         return completion;
     }
