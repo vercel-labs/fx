@@ -1043,3 +1043,177 @@ test("a request refused as too long while automatic compaction is held still com
     else console.error(`hold-overflow evidence retained: ${root}`);
   }
 }, 300_000);
+
+for (const namespace of ["google", "vertex", "googleVertex"] as const) {
+  test(`continued reply calibrates from providerMetadata.${namespace}.initialPromptTokenCount across steps and resume while keeping billed usage`, async () => {
+    const root = mkdtempSync(join(tmpdir(), `fx-initial-prompt-${namespace}-`));
+    const home = join(root, "home");
+    const cwd = join(root, "workspace");
+    const trace = join(root, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    mkdirSync(cwd, { mode: 0o700 });
+    writeFileSync(join(cwd, "note.txt"), "hello\n", { mode: 0o600 });
+    const model = "google/gemini-4-neon";
+    let calls = 0;
+    let sawCompaction = false;
+    const gateway = startDynamicFakeGateway((raw: string) => {
+      if (raw.includes("Write the compaction notes") || raw.includes("Your notes") || raw.includes("Summarize the conversation")) {
+        sawCompaction = true;
+        return fakeGatewayFinalText("COMPACTED_SUMMARY");
+      }
+      calls += 1;
+      if (calls === 1) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "read_1", toolName: "read_file", input: { path: "note.txt" } },
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "STOP" },
+            usage: { inputTokens: { total: 91_394, cacheRead: 70_000 }, outputTokens: { total: 67_110 } },
+            providerMetadata: { [namespace]: { initialPromptTokenCount: 13_600 } },
+          },
+        ]);
+      }
+      if (calls === 2) {
+        return fakeGatewaySse([
+          { type: "text-delta", id: "ans_2", delta: "DONE_2" },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: "STOP" },
+            usage: { inputTokens: { total: 92_000, cacheRead: 70_000 }, outputTokens: { total: 67_200 } },
+            providerMetadata: { [namespace]: { initialPromptTokenCount: 13_700 } },
+          },
+        ]);
+      }
+      return fakeGatewaySse([
+        { type: "text-delta", id: `ans_${calls}`, delta: `DONE_${calls}` },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: "STOP" },
+          usage: { inputTokens: { total: 13_800 }, outputTokens: { total: 10 } },
+        },
+      ]);
+    }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 100_000, max_tokens: 10_000 }] });
+    // Usable input is 90,000; 50% auto-compact threshold is 45,000.
+    // 91,394 summed input tokens would trigger compaction, while 13,600 does not.
+    const env = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: home,
+      TMPDIR: root,
+      AI_GATEWAY_API_KEY: "synthetic-initial-prompt",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_E2E_DISABLE_DOTENV: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_MODEL: model,
+      FX_AUTO_COMPACT_PERCENT: "50",
+      FX_TRACE_LOG: trace,
+      FX_TRACE_SCOPES: "context_compaction",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    const runAsk = async (args: string[], label: string) => {
+      const stdout = join(root, `${label}.stdout`);
+      const stderr = join(root, `${label}.stderr`);
+      const child = bunSpawnFx(args, { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+      const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+      try {
+        const code = await child.exited;
+        return { code, stdout: readFileSync(stdout, "utf8"), stderr: readFileSync(stderr, "utf8") };
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    try {
+      const first = await runAsk(["ask", "--auto", "--json", "Read note.txt."], "first");
+      expect(first.code).toBe(0);
+      const firstJson = JSON.parse(first.stdout.trim().split("\n").at(-1)!);
+      expect(firstJson.final_output).toBe("DONE_2");
+      // Billed usage still sums the reported multi-hop inputTokens (91,394 + 92,000).
+      expect(firstJson.usage.input_tokens).toBe(183_394);
+      expect(sawCompaction).toBe(false);
+      const traced = readFileSync(trace, "utf8");
+      expect(traced).toContain("prior_input_tokens=13600");
+      expect(traced).not.toContain("prior_input_tokens=91394");
+      expect(traced).not.toContain("decision=compact");
+
+      const second = await runAsk(["ask", "--auto", "--json", "--resume", "last", "Reply ok."], "second");
+      expect(second.code).toBe(0);
+      const tracedAfter = readFileSync(trace, "utf8");
+      expect(tracedAfter).toContain("prior_input_tokens=13700");
+      expect(tracedAfter).not.toContain("prior_input_tokens=92000");
+      expect(tracedAfter).not.toContain("decision=compact");
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+}
+
+for (const bad of [
+  { label: "absent", metadata: undefined },
+  { label: "oversized", metadata: { google: { initialPromptTokenCount: 200_000 } } },
+  { label: "zero", metadata: { google: { initialPromptTokenCount: 0 } } },
+] as const) {
+  test(`missing or invalid initialPromptTokenCount (${bad.label}) falls back to summed inputTokens`, async () => {
+    const root = mkdtempSync(join(tmpdir(), `fx-initial-prompt-bad-${bad.label}-`));
+    const home = join(root, "home");
+    const cwd = join(root, "workspace");
+    const trace = join(root, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    mkdirSync(cwd, { mode: 0o700 });
+    writeFileSync(join(cwd, "note.txt"), "hello\n", { mode: 0o600 });
+    const model = "google/gemini-4-neon";
+    let calls = 0;
+    const gateway = startDynamicFakeGateway((raw: string) => {
+      if (raw.includes("Write the compaction notes") || raw.includes("Your notes") || raw.includes("Summarize the conversation")) {
+        return fakeGatewayFinalText("COMPACTED_SUMMARY");
+      }
+      calls += 1;
+      if (calls === 1) {
+        return fakeGatewaySse([
+          { type: "tool-call", toolCallId: "read_1", toolName: "read_file", input: { path: "note.txt" } },
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "STOP" },
+            usage: { inputTokens: { total: 91_394 }, outputTokens: { total: 100 } },
+            ...(bad.metadata ? { providerMetadata: bad.metadata } : {}),
+          },
+        ]);
+      }
+      return finalTextWithoutUsage("DONE");
+    }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 100_000, max_tokens: 10_000 }] });
+    const env = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: home,
+      TMPDIR: root,
+      AI_GATEWAY_API_KEY: "synthetic-initial-prompt-bad",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_E2E_DISABLE_DOTENV: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_MODEL: model,
+      FX_AUTO_COMPACT_PERCENT: "50",
+      FX_TRACE_LOG: trace,
+      FX_TRACE_SCOPES: "context_compaction",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    };
+    const stdout = join(root, "out.stdout");
+    const stderr = join(root, "out.stderr");
+    try {
+      const child = bunSpawnFx(["ask", "--auto", "--no-save", "--json", "Read note.txt."], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+      const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+      try { await child.exited; } finally { clearTimeout(timer); }
+      const traced = readFileSync(trace, "utf8");
+      expect(traced).toContain("prior_input_tokens=91394");
+      expect(traced).toContain("decision=compact");
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+}

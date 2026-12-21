@@ -2242,6 +2242,11 @@ pub const ModelCallRecord = struct {
     /// measure the single request fx sent. Null in records an older fx saved;
     /// a resume then inspects the tool step at `after_tool_step_count`.
     provider_executed_tools: ?bool = null,
+    /// First-request prompt token count when a reply spanned automatic
+    /// continuation hops (such as Gemini 4 long decode), where `input_tokens`
+    /// sums across hops for billing. Used for context-window calibration instead
+    /// of `input_tokens`. Null when absent and in records an older fx saved.
+    initial_input_tokens: ?u64 = null,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     after_tool_step_count: usize = 0,
@@ -2253,6 +2258,10 @@ pub const ModelCallRecord = struct {
     /// usage so a resumed process calibrates its first request the way the
     /// process that made the call did. Absent in records an older fx wrote.
     request_estimate: ?RequestEstimate = null,
+
+    pub fn calibrationInputTokens(self: ModelCallRecord) ?u64 {
+        return calibrationPromptTokens(self.initial_input_tokens, self.input_tokens);
+    }
 };
 
 pub const model_call_text_max_bytes = 256;
@@ -3453,9 +3462,31 @@ pub const ModelCompletion = struct {
     /// The provider's own reason for `finish_reason`, for notices and traces.
     finish_reason_raw: ProviderFinishRaw = .{},
     usage: Usage = .{},
+    /// Prompt token count of the first request when the provider automatically
+    /// continued one reply across multiple hops (for example Gemini 4 long
+    /// decode via `initialPromptTokenCount`). Kept separate from
+    /// `usage.input_tokens`, which stays the summed billed total.
+    initial_input_tokens: ?u64 = null,
     /// What the reply says the request cost. Only AI Gateway's stream
     /// decoder sets it (`src/gateway/gateway_charge.zig`).
     price: session_usage.Price = .unavailable,
+
+    /// Prompt token count for context-window sizing and calibration: prefers
+    /// `initial_input_tokens` when positive and no larger than
+    /// `usage.input_tokens` (when reported), else falls back to
+    /// `usage.input_tokens`.
+    pub fn calibrationInputTokens(self: *const ModelCompletion) ?u64 {
+        return calibrationPromptTokens(self.initial_input_tokens, self.usage.input_tokens);
+    }
+
+    /// Usage projected for the context meter (`deps.report_usage`): replaces
+    /// the summed billed `input_tokens` with `calibrationInputTokens()` so a
+    /// continued reply does not inflate displayed context occupancy.
+    pub fn contextUsage(self: *const ModelCompletion) Usage {
+        var projected = self.usage;
+        projected.input_tokens = self.calibrationInputTokens();
+        return projected;
+    }
 
     /// The request as fx records it. A reply whose generation metadata
     /// conflicts is recorded without an id: its first frame can name an
@@ -3467,6 +3498,13 @@ pub const ModelCompletion = struct {
     }
 };
 
+fn calibrationPromptTokens(initial: ?u64, total: ?u64) ?u64 {
+    if (initial) |first| {
+        if (first > 0 and (total == null or first <= total.?)) return first;
+    }
+    return total;
+}
+
 test "a reply with conflicting generation metadata is recorded without its id" {
     var completion: ModelCompletion = .{ .generation_id = "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV", .usage = .{ .input_tokens = 3 } };
     const trusted = completion.receipt().reply("gateway", .metered);
@@ -3476,6 +3514,28 @@ test "a reply with conflicting generation metadata is recorded without its id" {
     const conflicting = completion.receipt().reply("gateway", .metered);
     try std.testing.expect(conflicting.source.?.request_id == null);
     try std.testing.expectEqual(@as(?u64, 3), conflicting.usage.input_tokens);
+}
+
+test "continued completion calibrates and projects context usage from initial_input_tokens while keeping receipt billed total" {
+    const completion: ModelCompletion = .{
+        .generation_id = "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        .usage = .{ .input_tokens = 91_394, .output_tokens = 67_110, .cache_read_tokens = 70_000, .reasoning_tokens = 66_991 },
+        .initial_input_tokens = 13_600,
+    };
+    try std.testing.expectEqual(@as(?u64, 13_600), completion.calibrationInputTokens());
+    const context = completion.contextUsage();
+    try std.testing.expectEqual(@as(?u64, 13_600), context.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 67_110), context.output_tokens);
+    try std.testing.expectEqual(@as(?u64, 70_000), context.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, 66_991), context.reasoning_tokens);
+    // Billed receipt preserves the summed input_tokens.
+    try std.testing.expectEqual(@as(?u64, 91_394), completion.receipt().reply("gateway", .metered).usage.input_tokens);
+
+    // Invalid initial counts (0 or exceeding summed total) fall back to summed total.
+    try std.testing.expectEqual(@as(?u64, 91_394), (ModelCompletion{ .usage = .{ .input_tokens = 91_394 }, .initial_input_tokens = 0 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, 91_394), (ModelCompletion{ .usage = .{ .input_tokens = 91_394 }, .initial_input_tokens = 91_395 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, 13_600), (ModelCompletion{ .usage = .{}, .initial_input_tokens = 13_600 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, null), (ModelCompletion{ .usage = .{}, .initial_input_tokens = 0 }).calibrationInputTokens());
 }
 
 pub fn validGatewayGenerationId(id: []const u8) bool {

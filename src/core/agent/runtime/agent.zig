@@ -559,7 +559,7 @@ pub const Agent = struct {
                 continue;
             }
             if (!liveStoresCalibration(call, execution.tool_steps, route)) continue;
-            const exact_input_tokens = call.input_tokens orelse continue;
+            const exact_input_tokens = call.calibrationInputTokens() orelse continue;
             const estimate = call.request_estimate orelse continue;
             if (!measuredAfterNewestCompaction(estimate, place)) continue;
             const request = runtime_prompt_context.costOfEstimate(estimate) orelse continue;
@@ -586,7 +586,7 @@ pub const Agent = struct {
         if (call.purpose != .turn or call.outcome != .completed) return false;
         if (callRanProviderTools(call, tool_steps)) return false;
         if (!model_provider.routeKeyMatches(route, call.provider, call.model)) return false;
-        if (call.input_tokens == null or call.request_estimate == null) return false;
+        if (call.calibrationInputTokens() == null or call.request_estimate == null) return false;
         const reason = std.meta.stringToEnum(types.ProviderFinishReason, call.finish orelse return false) orelse return false;
         return switch (reason) {
             .stop, .tool_calls, .other, .length => true,
@@ -1231,6 +1231,52 @@ test "a resumed Agent trusts saved provider_executed_tools over step lookup" {
     defer interrupted_agent.deinit(alloc);
     interrupted_agent.restoreRequestTokenCalibration(&interrupted_history, fixture_route);
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), interrupted_agent.request_token_calibration);
+}
+
+test "a resumed Agent calibrates from initial_input_tokens on continued replies" {
+    const alloc = std.testing.allocator;
+    const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    const Case = struct {
+        initial: ?u64,
+        total: ?u64,
+        expected: ?usize,
+    };
+    const cases = [_]Case{
+        .{ .initial = 13_600, .total = 91_394, .expected = 13_600 },
+        .{ .initial = 13_600, .total = 13_600, .expected = 13_600 },
+        // Corrupt initial count above summed total falls back to total.
+        .{ .initial = 200_000, .total = 91_394, .expected = 91_394 },
+        // Zero initial count falls back to total.
+        .{ .initial = 0, .total = 91_394, .expected = 91_394 },
+        // Initial count without total still calibrates as on the live path.
+        .{ .initial = 13_600, .total = null, .expected = 13_600 },
+        .{ .initial = null, .total = 91_394, .expected = 91_394 },
+        .{ .initial = null, .total = null, .expected = null },
+    };
+    for (cases) |case| {
+        var calls = [_]types.ModelCallRecord{.{
+            .at_ms = 1,
+            .provider = "gateway",
+            .model = "fixture/model",
+            .finish = "stop",
+            .initial_input_tokens = case.initial,
+            .input_tokens = case.total,
+            .request_estimate = estimate,
+        }};
+        var history = [_]types.HistoryTurn{.{ .assistant = .{
+            .user = .{ .text = @constCast("question") },
+            .assistant = @constCast("answer"),
+            .execution = .{ .model_calls = &calls },
+        } }};
+        var agent: Agent = .{};
+        defer agent.deinit(alloc);
+        agent.restoreRequestTokenCalibration(&history, fixture_route);
+        if (case.expected) |want| {
+            try std.testing.expectEqual(want, agent.request_token_calibration.?.cost.exact_input_tokens);
+        } else {
+            try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
+        }
+    }
 }
 
 test "Agent keeps its toolbox menu when compaction drops the history and loses it when the history is cleared" {

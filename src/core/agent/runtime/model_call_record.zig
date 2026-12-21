@@ -77,6 +77,7 @@ pub fn ofResult(
             record.served_model = servedAnswer(model, completion.served_model);
             record.routed_model = checked(completion.routed_model);
             if (completion.finish_reason) |reason| record.finish = @tagName(reason);
+            record.initial_input_tokens = completion.initial_input_tokens;
             record.input_tokens = completion.usage.input_tokens;
             record.output_tokens = completion.usage.output_tokens;
             if (stop_requested) record.outcome = .cancelled;

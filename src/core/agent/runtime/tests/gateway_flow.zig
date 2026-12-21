@@ -5464,6 +5464,52 @@ test "filtered duplicate provider-executed call after recovery does not poison c
     try std.testing.expectEqual(@as(usize, 120), resumed.request_token_calibration.?.cost.exact_input_tokens);
 }
 
+test "continued reply calibrates and reports context usage from initial_input_tokens while keeping billed usage" {
+    const alloc = std.testing.allocator;
+    const model = "google/gemini-4-neon";
+    const route = "gateway\x00" ++ model;
+    const completions = [_]FakeCompletion{.{
+        .content = "long decode reply",
+        .finish_reason = .stop,
+        .usage = .{ .input_tokens = 91_394, .output_tokens = 67_110, .cache_read_tokens = 70_000 },
+        .initial_input_tokens = 13_600,
+    }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_usages = true;
+    var fixture = PromptFixture{};
+    const config = fixture.config();
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    var job = fixture.job();
+    job.model = @constCast(model);
+
+    try test_support.runFakePromptOnAgent(&agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqualStrings("long decode reply", hooks.finish_assistant_text.?);
+    // Live calibration uses initial_input_tokens, not the summed multi-hop total.
+    try std.testing.expectEqual(@as(usize, 13_600), agent.request_token_calibration.?.cost.exact_input_tokens);
+    // Context meter receives initial_input_tokens while keeping output/cache fields.
+    try std.testing.expectEqual(@as(usize, 1), hooks.reported_usages.items.len);
+    try std.testing.expectEqual(@as(?u64, 13_600), hooks.reported_usages.items[0].input_tokens);
+    try std.testing.expectEqual(@as(?u64, 67_110), hooks.reported_usages.items[0].output_tokens);
+    // Billing paths and saved call record input_tokens keep the summed total.
+    try std.testing.expectEqual(@as(?u64, 91_394), agent.turn_usage.input_tokens);
+    try std.testing.expectEqual(@as(usize, 1), hooks.recorded_usages.items.len);
+    try std.testing.expectEqual(@as(?u64, 91_394), hooks.recorded_usages.items[0].input_tokens);
+    const saved_calls = hooks.history_turns.items[0].assistant.execution.model_calls;
+    try std.testing.expectEqual(@as(?u64, 13_600), saved_calls[0].initial_input_tokens);
+    try std.testing.expectEqual(@as(?u64, 91_394), saved_calls[0].input_tokens);
+
+    // Resumed agent recovers calibration from initial_input_tokens.
+    var resumed: runtime_agent.Agent = .{};
+    defer resumed.deinit(alloc);
+    resumed.restoreRequestTokenCalibration(hooks.history_turns.items, route);
+    try std.testing.expectEqual(@as(usize, 13_600), resumed.request_token_calibration.?.cost.exact_input_tokens);
+}
+
 test "provider-executed tool steps skip context meter report_usage while keeping billing" {
     const alloc = std.testing.allocator;
     const model = "fixture/provider-tool-context-meter";

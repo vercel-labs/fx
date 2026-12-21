@@ -5978,6 +5978,7 @@ const SseFinishEvent = struct {
     finish_reason: types.ProviderFinishReason,
     raw: types.ProviderFinishRaw = .{},
     usage: types.Usage = .{},
+    initial_input_tokens: ?u64 = null,
 };
 
 const SseFinishParseError = error{
@@ -5998,7 +5999,27 @@ fn parseSseFinishEvent(
         .finish_reason = finish_reason,
         .raw = parseSseFinishRaw(root),
         .usage = parseSseUsage(root),
+        .initial_input_tokens = parseSseInitialInputTokens(root),
     };
+}
+
+/// Extracts the first-request prompt token count from a continued Gemini 4
+/// finish frame (`initialPromptTokenCount`). Checks `google`, `googleVertex`,
+/// and `vertex` under `providerMetadata`, matching AI Gateway and
+/// `@ai-sdk/google` / `@ai-sdk/google-vertex`. Absent, non-positive, or
+/// malformed values return null so callers fall back to `usage.input_tokens`.
+fn parseSseInitialInputTokens(root: std.json.Value) ?u64 {
+    if (root != .object) return null;
+    const provider_metadata = root.object.get("providerMetadata") orelse return null;
+    if (provider_metadata != .object) return null;
+    for ([_][]const u8{ "google", "googleVertex", "vertex" }) |namespace| {
+        const section = provider_metadata.object.get(namespace) orelse continue;
+        if (section != .object) continue;
+        const count = section.object.get("initialPromptTokenCount") orelse continue;
+        if (count != .integer or count.integer <= 0) continue;
+        return @intCast(count.integer);
+    }
+    return null;
 }
 
 /// The provider's own reason beside the unified one: the AI SDK folds Gemini
@@ -6361,6 +6382,7 @@ fn consumeSseStreamTracedWithEarly(
     var finish_reason_holder: ?types.ProviderFinishReason = null;
     var finish_raw: types.ProviderFinishRaw = .{};
     var finish_usage: types.Usage = .{};
+    var finish_initial_input_tokens: ?u64 = null;
     var finish_service_tier: ?types.ProviderServiceTier = null;
     var finish_token_pass_used_up = false;
     var finish_debit: gateway_charge.Debit = .absent;
@@ -6839,6 +6861,7 @@ fn consumeSseStreamTracedWithEarly(
             finish_reason_holder = finish_event.finish_reason;
             finish_raw = finish_event.raw;
             finish_usage = finish_event.usage;
+            finish_initial_input_tokens = finish_event.initial_input_tokens;
             scope.finish_resolved_provider = parseSseResolvedProvider(alloc, root);
             scope.finish_routed_model = try parseSseRoutedModel(alloc, root, requested_model);
             finish_service_tier = parseSseServiceTier(root);
@@ -6904,6 +6927,7 @@ fn consumeSseStreamTracedWithEarly(
     completion.finish_reason = finish_reason_holder;
     completion.finish_reason_raw = finish_raw;
     completion.usage = finish_usage;
+    completion.initial_input_tokens = finish_initial_input_tokens;
     if (comptime experiment_build.included) {
         completion.price = gateway_charge.price(finish_debit, completion.generation_id != null, generation_metadata_invalid);
     }
@@ -7762,6 +7786,54 @@ test "consumeSseStream ignores malformed finish usage totals" {
     try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
     try std.testing.expect(completion.usage.input_tokens == null);
     try std.testing.expect(completion.usage.output_tokens == null);
+}
+
+test "consumeSseStream captures initialPromptTokenCount across google and vertex namespaces while keeping billed inputTokens" {
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const Case = struct {
+        metadata: []const u8,
+        expected: ?u64,
+    };
+    const cases = [_]Case{
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":13600}}", .expected = 13_600 },
+        .{ .metadata = "{\"googleVertex\":{\"initialPromptTokenCount\":14200}}", .expected = 14_200 },
+        .{ .metadata = "{\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = 15_100 },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":13600},\"googleVertex\":{\"initialPromptTokenCount\":14200},\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = 13_600 },
+        .{ .metadata = "{\"googleVertex\":{\"initialPromptTokenCount\":14200},\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = 14_200 },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":0},\"vertex\":{\"initialPromptTokenCount\":15100}}", .expected = 15_100 },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":9223372036854775807}}", .expected = std.math.maxInt(i64) },
+        // Absent, zero, negative, non-integer, overflow past i64, wrong namespace, or wrong container shapes.
+        .{ .metadata = "{}", .expected = null },
+        .{ .metadata = "null", .expected = null },
+        .{ .metadata = "[]", .expected = null },
+        .{ .metadata = "\"google\"", .expected = null },
+        .{ .metadata = "{\"google\":null}", .expected = null },
+        .{ .metadata = "{\"google\":\"13600\"}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":0}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":-1}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":\"13600\"}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":13600.5}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":true}}", .expected = null },
+        .{ .metadata = "{\"google\":{\"initialPromptTokenCount\":9223372036854775808}}", .expected = null },
+        .{ .metadata = "{\"openai\":{\"initialPromptTokenCount\":13600}}", .expected = null },
+    };
+    const alloc = std.testing.allocator;
+    for (cases) |case| {
+        const payload = try alloc.print(
+            "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"stop\"}},\"usage\":{{\"inputTokens\":{{\"total\":91394}},\"outputTokens\":{{\"total\":67110}}}},\"providerMetadata\":{s}}}\n\n",
+            .{case.metadata},
+        );
+        defer alloc.free(payload);
+        var reader = std.Io.Reader.fixed(payload);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqual(@as(?u64, 91_394), completion.usage.input_tokens);
+        try std.testing.expectEqual(@as(?u64, 67_110), completion.usage.output_tokens);
+        try std.testing.expectEqual(case.expected, completion.initial_input_tokens);
+    }
 }
 
 test "consumeSseStream preserves provider error detail" {
