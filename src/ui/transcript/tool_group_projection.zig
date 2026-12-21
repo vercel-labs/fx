@@ -21040,8 +21040,8 @@ test "compact tool group spec: streamed close, stop, and wait never draw a trans
     };
     for (cases) |c| {
         const orderings = [_][]const u8{
-            try std.fmt.allocPrint(alloc, "{{\"action\":\"{s}\",\"agent\":\"reviewer\"}}", .{c.action}),
-            try std.fmt.allocPrint(alloc, "{{\"agent\":\"reviewer\",\"action\":\"{s}\"}}", .{c.action}),
+            try alloc.print("{{\"action\":\"{s}\",\"agent\":\"reviewer\"}}", .{c.action}),
+            try alloc.print("{{\"agent\":\"reviewer\",\"action\":\"{s}\"}}", .{c.action}),
         };
         defer for (orderings) |s| alloc.free(s);
 
