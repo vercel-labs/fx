@@ -4107,26 +4107,40 @@ pub const TailBlockPreviewState = struct {
         }
     }
 
+    /// Whether `cand` continues the same streaming table as `cur`.
+    pub fn isTableContinuation(cur: assistant_presentation.TablePayload, cand: assistant_presentation.TablePayload) bool {
+        if (cur.column_count != cand.column_count) return false;
+        if (cur.rows.len == 0 or cand.rows.len < cur.rows.len) return false;
+        const cur_hdr = cur.rows[0].cells;
+        const cand_hdr = cand.rows[0].cells;
+        if (cur_hdr.len != cand_hdr.len) return false;
+        for (cur_hdr, cand_hdr) |a, b| {
+            if (!std.mem.eql(u8, a, b)) return false;
+        }
+        return true;
+    }
+
+    /// Whether `cand` continues the same streaming code block as `cur`.
+    /// A provisional code block flushes an open partial line with a trailing
+    /// `\n` (`src/core/agent/assistant_presentation.zig` `appendCodeLine`), so
+    /// the next chunk on that line extends `cur.code` before its final `\n`.
+    pub fn isCodeBlockContinuation(cur: assistant_presentation.CodeBlockPayload, cand: assistant_presentation.CodeBlockPayload) bool {
+        if (!std.mem.eql(u8, cur.language, cand.language)) return false;
+        const cur_prefix = if (cur.code.len > 0 and cur.code[cur.code.len - 1] == '\n')
+            cur.code[0 .. cur.code.len - 1]
+        else
+            cur.code;
+        return cand.code.len >= cur_prefix.len and std.mem.startsWith(u8, cand.code, cur_prefix);
+    }
+
     fn sameBlockContinuation(saved: TranscriptEntry, incoming: TranscriptEntry) bool {
         return switch (saved) {
             .assistant_table => |cur| switch (incoming) {
-                .assistant_table => |cand| blk: {
-                    if (cur.table.column_count != cand.table.column_count) break :blk false;
-                    if (cur.table.rows.len == 0 or cand.table.rows.len < cur.table.rows.len) break :blk false;
-                    const cur_hdr = cur.table.rows[0].cells;
-                    const cand_hdr = cand.table.rows[0].cells;
-                    if (cur_hdr.len != cand_hdr.len) break :blk false;
-                    for (cur_hdr, cand_hdr) |a, b| {
-                        if (!std.mem.eql(u8, a, b)) break :blk false;
-                    }
-                    break :blk true;
-                },
+                .assistant_table => |cand| isTableContinuation(cur.table, cand.table),
                 else => false,
             },
             .assistant_code_block => |cur| switch (incoming) {
-                .assistant_code_block => |cand| std.mem.eql(u8, cur.block.language, cand.block.language) and
-                    cand.block.code.len >= cur.block.code.len and
-                    std.mem.startsWith(u8, cand.block.code, cur.block.code),
+                .assistant_code_block => |cand| isCodeBlockContinuation(cur.block, cand.block),
                 else => false,
             },
             else => false,
@@ -12925,4 +12939,48 @@ test "a table header line, a tool row's left-out character, and a tool row's dra
         try std.testing.expectEqual(@as(usize, 1), pending.polls);
         try std.testing.expectEqual(@as(usize, 0), out.items.len);
     }
+}
+
+test "tail block preview continuation survives partial open code line" {
+    const alloc = std.testing.allocator;
+    var state = TailBlockPreviewState{};
+    defer state.deinit(alloc);
+
+    const saved_entry = TranscriptEntry{ .assistant_code_block = .{
+        .id = std.math.maxInt(u32),
+        .created_at_ms = 0,
+        .block = .{
+            .language = @constCast("python"),
+            .code = @constCast("L001 code line\nL002 co\n"),
+        },
+    } };
+    const slot = try state.ensureSlot(alloc, 0, .assistant_code_block);
+    try state.replacePreview(alloc, slot, saved_entry);
+    slot.paused = true;
+
+    const continued = [_]TranscriptEntry{.{ .assistant_code_block = .{
+        .id = std.math.maxInt(u32),
+        .created_at_ms = 0,
+        .block = .{
+            .language = @constCast("python"),
+            .code = @constCast("L001 code line\nL002 code line\nL003 code line\n"),
+        },
+    } }};
+    state.syncWithTail(alloc, &continued);
+    const after_continue = state.slotAt(0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(after_continue.paused);
+    try std.testing.expect(after_continue.preview_entry != null);
+
+    const unrelated = [_]TranscriptEntry{.{ .assistant_code_block = .{
+        .id = std.math.maxInt(u32),
+        .created_at_ms = 0,
+        .block = .{
+            .language = @constCast("python"),
+            .code = @constCast("OTHER_BLOCK = 1\n"),
+        },
+    } }};
+    state.syncWithTail(alloc, &unrelated);
+    const after_unrelated = state.slotAt(0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!after_unrelated.paused);
+    try std.testing.expect(after_unrelated.preview_entry == null);
 }

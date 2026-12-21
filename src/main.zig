@@ -1659,9 +1659,9 @@ const App = struct {
         // Cancel a /usage or /credits fetch in flight before shutdown continues.
         self.usage_dashboard.deinit();
         self.credits_lookup.leaveForExit();
-        // The Token Pass check never renews a sign-in, so stopping it
-        // returns at once.
-        self.token_pass_check.deinit();
+        // The Token Pass credits lookup never renews a sign-in, so stopping it
+        // returns at once; queued file saves wait below until the handover.
+        self.token_pass_check.stopCheckForExit();
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
@@ -1697,6 +1697,7 @@ const App = struct {
         // An API key save and the sign-out revocations in flight get until
         // the handover.
         self.auth.waitForExit(self.alloc, handover_ms);
+        self.token_pass_check.waitForExit(handover_ms);
         shutdown_trace.begin("hook_job_join");
         self.hook_gate.deinit();
         if (comptime experiment_build.included and !host_target.is_wasm) {
@@ -1974,7 +1975,7 @@ const App = struct {
     /// A wait of the exit ran out at its handover: the closer cuts the exit
     /// now, as at its deadline, and ends fx (`closer.cutExit`).
     fn cutProcessExit(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace) app_session_runtime.ShutdownOutcome {
-        _ = self;
+        self.token_pass_check.leaveForCutExit();
         shutdown_trace.begin("exit_cut");
         closer.cutExit();
         return .{};
@@ -3902,6 +3903,10 @@ const App = struct {
         try agent.worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{
             .text = @constCast(text),
         } });
+        try self.pumpCooperativePresentation(agent);
+    }
+
+    pub fn pumpCooperativePresentation(self: *App, agent: *agents.Agent) !void {
         if (comptime host_profile.cooperative_agent) {
             try WorkerAppRuntime.tick(self, agent, app_callbacks.Bindings(App).workerEventHandlers(agent));
             try self.flushRequestedFrame();
@@ -4262,6 +4267,7 @@ const App = struct {
             .context = self,
             .full_for_marker = fullDiffForMarker,
             .has_full_for_lifecycle = hasFullDiffForLifecycle,
+            .lifecycle_for_marker = diffLifecycleForMarker,
         };
     }
 
@@ -4272,6 +4278,17 @@ const App = struct {
             SessionAppRuntime.materializeDeferredDiff(self, self.screenAgent(), entry, persistedDiffStyles());
             const full = entry.full orelse return null;
             return full.content;
+        }
+        return null;
+    }
+
+    fn diffLifecycleForMarker(ctx: *anyopaque, id: u32) ?types.ToolLifecycleId {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        for (self.screenAgent().diff_entries.items) |*entry| {
+            if (entry.id != id) continue;
+            if (entry.full) |full| return full.lifecycle_id;
+            if (entry.deferred) |deferred| return deferred.lifecycle_id;
+            return null;
         }
         return null;
     }
@@ -4289,8 +4306,7 @@ const App = struct {
                 SessionAppRuntime.materializeDeferredDiff(self, self.screenAgent(), entry, persistedDiffStyles());
             }
             const full = entry.full orelse continue;
-            if (full.lifecycle_id.turn_id != lifecycle_id.turn_id) continue;
-            if (std.mem.eql(u8, full.lifecycle_id.call_id, lifecycle_id.call_id)) return true;
+            if (full.lifecycle_id.eql(lifecycle_id)) return true;
         }
         return false;
     }
@@ -4843,11 +4859,10 @@ const App = struct {
         // The tasks a closed agent left running, once they ended, and their stores.
         session_persistence.reapHandedOffTasks();
         const page = loop_trace.span(.page);
-        try self.shell.prewarmFullTranscriptPage(
+        const page_loaded = try self.shell.tickFullTranscriptPageLoad(
             self.fullTranscriptSidecarCapability(self.screenAgent()),
             self.fullTranscriptDiffResolver(),
         );
-        const page_loaded = try self.shell.pollFullTranscriptPageLoad();
         page.end();
         if (page_loaded) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);
@@ -12682,6 +12697,158 @@ test "the shown tail stays until the committed text replaces it in the same tick
         "Next line",
         app.shell.assistant_tail.items[0].assistant_turn.segments.text.items,
     );
+}
+
+fn runStreamingProseFlashCheck(use_atomic_text_and_tail: bool) !void {
+    const alloc = std.testing.allocator;
+    const gpa = std.heap.c_allocator;
+    const io = std.testing.io;
+    const assistant_stream = @import("core/agent/runtime/assistant_stream.zig");
+    const vt_emulator = @import("core/terminal/engine.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "stream-tail-flash.out", .{ .read = true });
+    defer written_file.close(io);
+
+    const cols: u16 = 48;
+    const rows: u16 = 16;
+    const content_bottom: u16 = 11;
+    var app = App{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = written_file,
+            .layout = .{
+                .cols = cols,
+                .rows = rows,
+                .content_bottom = content_bottom,
+                .divider_top_row = 12,
+                .input_row = 13,
+                .divider_bottom_row = 14,
+                .hint_row = 15,
+            },
+        },
+    };
+    defer app.deinit();
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    try app.shell.initViewport(&app.metrics, 1);
+    app.shell.render_requests.request(.first_frame);
+    try app.flushRequestedFrame();
+
+    var vt = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer vt.deinit();
+    var read_offset: u64 = 0;
+
+    const feedNewBytes = struct {
+        fn run(a: std.mem.Allocator, file: std.Io.File, offset: *u64, grid: *vt_emulator.Grid) !void {
+            const total = try file.length(io_mod.getIo());
+            if (total <= offset.*) return;
+            const want: usize = @intCast(total - offset.*);
+            const buf = try a.alloc(u8, want);
+            defer a.free(buf);
+            const n = try file.readPositionalAll(io_mod.getIo(), buf, offset.*);
+            try grid.feed(buf[0..n]);
+            offset.* += n;
+        }
+    }.run;
+    try feedNewBytes(alloc, written_file, &read_offset, &vt);
+
+    const deps = app_callbacks.Bindings(App).agentRuntimeDeps(&app, &app.main_agent);
+    var sink = app_callbacks.Bindings(App).semanticPresentationSink(&app.main_agent);
+    if (!use_atomic_text_and_tail) sink.text_and_tail = null;
+    var stream_ctx = assistant_stream.StreamChunkContext{
+        .hooks = &deps,
+        .semantic_presentation = sink,
+        .turn_id = 1,
+        .alloc = alloc,
+    };
+    defer stream_ctx.deinit();
+
+    var prose: std.ArrayList(u8) = .empty;
+    defer prose.deinit(alloc);
+    for (1..36) |i| {
+        const line = try alloc.print(
+            "[S{d:0>3}] Tall scrollback line number {d:0>3} with enough words to fill a typical line.\n",
+            .{ i, i },
+        );
+        defer alloc.free(line);
+        try prose.appendSlice(alloc, line);
+    }
+
+    var prev_transcript_non_blank: [content_bottom]bool = @splat(false);
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(alloc);
+
+    var pos: usize = 0;
+    const chunk_len: usize = 28;
+    while (pos < prose.items.len) {
+        const end = @min(pos + chunk_len, prose.items.len);
+        assistant_stream.onStreamContentChunk(&stream_ctx, prose.items[pos..end]);
+        pos = end;
+
+        // Drain ONE queued worker event per frame to simulate the cross-thread
+        // race or drain-budget split between committed text and its replacement tail.
+        var taken = app.main_agent.worker.takeEventBatch();
+        defer {
+            for (taken.events.items[taken.start..]) |event| worker_runtime.freeWorkerEvent(gpa, event);
+            taken.events.deinit(gpa);
+        }
+        while (taken.start < taken.events.items.len) {
+            const event = taken.events.items[taken.start];
+            taken.start += 1;
+            try app.main_agent.worker.pushOwnedEvent(gpa, event);
+            try App.tickAgentInContext({}, &app, &app.main_agent);
+            try app.flushRequestedFrame();
+            try feedNewBytes(alloc, written_file, &read_offset, &vt);
+
+            var composer_row: u16 = content_bottom + 1;
+            var cr: u16 = 1;
+            while (cr <= rows) : (cr += 1) {
+                row_buf.clearRetainingCapacity();
+                try vt.rowTextTrimmed(cr, &row_buf);
+                if (std.mem.startsWith(u8, row_buf.items, "┃")) {
+                    composer_row = cr;
+                    break;
+                }
+            }
+            const transcript_bottom: u16 = @min(content_bottom, composer_row -| 2);
+
+            var r: u16 = 1;
+            while (r <= content_bottom) : (r += 1) {
+                row_buf.clearRetainingCapacity();
+                try vt.rowTextTrimmed(r, &row_buf);
+                const non_blank = row_buf.items.len > 0;
+                // A previously drawn transcript row must never turn blank while prose streams.
+                if (prev_transcript_non_blank[r - 1] and !non_blank) {
+                    return error.TestStreamTailRowVanished;
+                }
+                prev_transcript_non_blank[r - 1] = r <= transcript_bottom and non_blank;
+            }
+        }
+    }
+
+    try assistant_stream.flushAssistantStream(&stream_ctx);
+    try assistant_stream.finishAssistantTail(&stream_ctx);
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+    try app.flushRequestedFrame();
+    try feedNewBytes(alloc, written_file, &read_offset, &vt);
+
+    var saw_final = false;
+    var r: u16 = 1;
+    while (r <= content_bottom) : (r += 1) {
+        row_buf.clearRetainingCapacity();
+        try vt.rowTextTrimmed(r, &row_buf);
+        if (std.mem.find(u8, row_buf.items, "[S035]") != null) saw_final = true;
+    }
+    try std.testing.expect(saw_final);
+}
+
+test "streaming prose commit never blanks previously drawn tail rows between frames" {
+    try runStreamingProseFlashCheck(true);
+    // Negative control: splitting commit text and replacement tail into two
+    // events blanks previously drawn tail rows when a frame renders in between.
+    try std.testing.expectError(error.TestStreamTailRowVanished, runStreamingProseFlashCheck(false));
 }
 
 test "active approval prompt flushes pending reply text before draining queued tool_lifecycle in one tick" {

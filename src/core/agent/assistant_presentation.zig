@@ -74,6 +74,11 @@ pub const Event = union(enum) {
                 errdefer alloc.destroy(boxed);
                 const events = try cloneEventSlice(alloc, staged.events);
                 errdefer freeEventSlice(alloc, events);
+                const committed_text: []u8 = if (staged.committed_text.len > 0)
+                    try alloc.dupe(u8, staged.committed_text)
+                else
+                    &.{};
+                errdefer if (committed_text.len > 0) alloc.free(committed_text);
                 const delta: []u8 = if (staged.prefix_delta.len > 0)
                     try alloc.dupe(u8, staged.prefix_delta)
                 else
@@ -81,6 +86,7 @@ pub const Event = union(enum) {
                 boxed.* = .{
                     .mode = staged.mode,
                     .queued_ns = staged.queued_ns,
+                    .committed_text = committed_text,
                     .prefix_delta = delta,
                     .events = events,
                 };
@@ -116,7 +122,7 @@ pub const Event = union(enum) {
                 break :blk total;
             },
             .staged_assistant_tail => |staged| blk: {
-                var total: usize = @sizeOf(StagedAssistantTail) + staged.prefix_delta.len;
+                var total: usize = @sizeOf(StagedAssistantTail) + staged.committed_text.len + staged.prefix_delta.len;
                 for (staged.events) |event| total +|= event.retainedByteCount();
                 break :blk total;
             },
@@ -132,6 +138,7 @@ pub const Event = union(enum) {
             .attempt_restart => |text| alloc.free(text),
             .assistant_tail => |tail| freeEventSlice(alloc, tail.events),
             .staged_assistant_tail => |staged| {
+                if (staged.committed_text.len > 0) alloc.free(staged.committed_text);
                 if (staged.prefix_delta.len > 0) alloc.free(staged.prefix_delta);
                 freeEventSlice(alloc, staged.events);
                 alloc.destroy(staged);
@@ -166,6 +173,7 @@ pub const AssistantTailUpdate = struct {
 pub const StagedAssistantTail = struct {
     mode: AssistantTailMode,
     queued_ns: i128,
+    committed_text: []u8 = &.{},
     prefix_delta: []u8 = &.{},
     events: []Event,
 };
@@ -6442,7 +6450,8 @@ const open_cases = [_]OpenCase{
     .{ .input = "Check out [this lin", .visible = "Check out", .source = "an unfinished link waits" },
     .{ .input = "Text [partial", .visible = "Text", .source = "an unfinished link waits" },
     .{ .input = "[link with [brackets] inside](https://example.com)", .visible = "[link with [brackets]", .source = "a bracket that a blank follows is text" },
-    .{ .input = "[link1](url1) and [link2](url2)", .visible = "link1 and", .source = "a complete link shows" },
+    .{ .input = "[link1](https://example.com/1) and [link2](https://example.com/2)", .visible = "link1 and", .source = "a complete link shows" },
+    .{ .input = "[link1](url1) and [link2](url2)", .visible = "[link1](url1) and", .source = "an unresolved file link stays literal" },
     .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar", .visible = "", .source = "the destination stays open until its parenthesis closes" },
     .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar))", .visible = "", .source = "the only word is the last word, which waits" },
     .{ .input = "snake_case_name", .visible = "", .source = "the only word is the last word, which waits" },

@@ -628,8 +628,8 @@ pub const TransportOutcome = union(enum) {
     /// fx's own paths spell a cancel `Cancelled` and the proxy tunnel spells
     /// it `Canceled`; either, or a cancel flag set by then, is a cancel and
     /// never a failure that the person is asked about
-    /// (`tests/tla/auto_classifier/ReviewWait.tla` Esc). `network` is
-    /// `gateway_client.networkFailureCause(err)`.
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` Esc). `network` comes from
+    /// `gateway_client.networkFailureEvidence(err, delivery)`.
     pub fn ofSendError(err: anyerror, cancelled: bool, network: ?stream_provider.NetworkFailureCause) TransportOutcome {
         if (cancelled or err == error.Cancelled or err == error.Canceled) return .cancelled;
         return .{ .failed = TransportFailure.ofError(err, network) };

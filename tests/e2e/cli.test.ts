@@ -29,6 +29,7 @@ import {
   fxChildEnv,
   plainEnv,
   HAS_API_KEY,
+  makeSkillFixtureRoot,
   REPO_ROOT,
   runFx,
   runTeardown,
@@ -6256,7 +6257,7 @@ describe("cli: status", () => {
   test("FX_HOME under a symlinked folder reads its own skills folder", async () => {
     // fx resolves a symlinked folder above FX_HOME, such as macOS's $TMPDIR,
     // and reads the profile's skills folder at its real path.
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-link-")));
+    const root = makeSkillFixtureRoot();
     try {
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -13647,7 +13648,7 @@ describe("cli: ask success", () => {
   test(
     "fx ask binds an explicitly invoked skill into the prompt",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-explicit-skill-"));
+      const root = makeSkillFixtureRoot();
       const home = join(root, "home");
       const workspace = join(root, "workspace");
       const skillDirectory = join(home, ".fx", "skills", "cli-explicit");

@@ -18,6 +18,7 @@ const permissions = @import("../permissions/permissions.zig");
 const tool_names = @import("../mcp/tool_names.zig");
 const control_names = @import("../tooling/control_names.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_json = @import("../session/session_json.zig");
@@ -5308,7 +5309,7 @@ fn writeSessionHistoryTurnText(writer: *std.Io.Writer, alloc: Allocator, turn: t
             try writer.print("[compacted] removed_turns={d} compactions={d}\n", .{ entry.removed_turn_count, entry.compaction_count });
             var arena_state = std.heap.ArenaAllocator.init(alloc);
             defer arena_state.deinit();
-            const rendered = compactor.modelText(arena_state.allocator(), entry.summary) catch null;
+            const rendered = compactor.modelText(arena_state.allocator(), entry.summary, toolbox.call_name) catch null;
             try writeTextBlock(writer, alloc, rendered orelse entry.summary);
         },
         .assistant => |entry| {

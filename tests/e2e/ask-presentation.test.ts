@@ -17,7 +17,7 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { NONBLOCKING_TTY, owesTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
 import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
 import {
@@ -93,7 +93,7 @@ afterEach(async () => {
 
 function createRoot() {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", "fx-e2e-ask-presentation-")));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -1669,8 +1669,11 @@ describe("fx ask presentation", () => {
           .split("\n")
           .map((line) => line.trimEnd())
           .filter((line) => /^[●├└] /.test(line));
-        // Both run the same script, so one row counts them.
-        expect({ width, rows }).toEqual({ width, rows: ["● Running sh send.sh · 2 calls"] });
+        // Distinct commands keep one row per call in call order (UI-4.2, UI-4.7).
+        expect({ width, rows }).toEqual({
+          width,
+          rows: ["● Ran commands ✓", "├ Running sh send.sh", "└ Running sh send.sh"],
+        });
       }
     },
     TIMEOUT * 2,
