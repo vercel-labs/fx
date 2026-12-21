@@ -99,22 +99,23 @@ pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
 pub const too_large_message = "fx needs a smaller terminal: " ++ contracts.grid_limits_text ++ ".\n";
 
 pub fn layoutFromSize(rows: u16, cols: u16, footer_rows: u16) !types.Layout {
-    if (rows <= footer_rows) return error.TerminalTooSmall;
+    if (rows == 0 or cols == 0) return error.UnableToReadTerminalSize;
     // Each grid fx builds has the terminal's size. The frame's layout and its
     // loops also reach one past the last row or column: at 65,535 rows a
-    // launch overflows first in `frame_layout.rectFromTopHeight`. The 5-row
-    // minimum and the cell limit keep the TUI's columns far below the side
-    // limit; `fx ask` has no row minimum, so at 1 to 4 rows only that limit
-    // refuses 65,535 columns.
+    // launch overflows first in `frame_layout.rectFromTopHeight`. Both the TUI
+    // and `fx ask` start at any height down to 1 row, so at 1 to 4 rows the
+    // side limit is what refuses 65,535 columns.
     if (!contracts.gridSizeFits(cols, rows)) return error.TerminalTooLarge;
 
-    const content_bottom = rows - footer_rows;
+    // Below `footer_rows + 1` rows the layout still gives the frame solver a
+    // valid 1-based geometry; the solver draws only what fits (composer first)
+    // and restores the full view when the terminal grows.
+    const content_bottom = if (rows > footer_rows) rows - footer_rows else 1;
     // The footer's rows sit where a 4-row footer has them, but never above
-    // the footer's top row, and with no footer they are the last row. `fx
-    // ask` has no footer and no row minimum, so at 1 or 2 rows a row 3 above
-    // the last would be above row 1. The side limit keeps `rows + 1` in a
-    // `u16`.
-    const footer_top = @min(content_bottom + 1, rows);
+    // the footer's top row, and with no footer they are the last row. At 1 to
+    // 3 rows a row 3 above the last would be above row 1. The side limit keeps
+    // `rows + 1` in a `u16`.
+    const footer_top = if (rows > footer_rows) @min(content_bottom + 1, rows) else 1;
     return .{
         .rows = rows,
         .cols = cols,
@@ -129,7 +130,7 @@ pub fn layoutFromSize(rows: u16, cols: u16, footer_rows: u16) !types.Layout {
 /// A size fx cannot read or draw. A live resize to one keeps the last layout
 /// and holds frames until a size fits (`resize_runtime.handleInvalidResize`).
 pub fn isInvalidLayoutError(err: anyerror) bool {
-    return err == error.UnableToReadTerminalSize or err == error.TerminalTooSmall or err == error.TerminalTooLarge;
+    return err == error.UnableToReadTerminalSize or err == error.TerminalTooLarge;
 }
 
 pub fn moveCursorSequence(buf: []u8, row: u16, col: u16) ![]const u8 {
@@ -157,7 +158,23 @@ test "layoutFromSize derives shared native and WASM terminal geometry" {
     try std.testing.expectEqual(@as(u16, 22), layout.input_row);
     try std.testing.expectEqual(@as(u16, 23), layout.divider_bottom_row);
     try std.testing.expectEqual(@as(u16, 24), layout.hint_row);
-    try std.testing.expectError(error.TerminalTooSmall, layoutFromSize(4, 80, 4));
+}
+
+test "layoutFromSize accepts 1 to 4 row heights for the TUI footer and keeps rows in bounds" {
+    for ([_]u16{ 1, 2, 3, 4 }) |rows| {
+        for ([_]u16{ 1, 2, 80 }) |cols| {
+            const layout = try layoutFromSize(rows, cols, 4);
+            try std.testing.expectEqual(rows, layout.rows);
+            try std.testing.expectEqual(cols, layout.cols);
+            try std.testing.expectEqual(@as(u16, 1), layout.content_bottom);
+            try std.testing.expect(layout.divider_top_row >= 1 and layout.divider_top_row <= rows);
+            try std.testing.expect(layout.input_row >= 1 and layout.input_row <= rows);
+            try std.testing.expect(layout.divider_bottom_row >= 1 and layout.divider_bottom_row <= rows);
+            try std.testing.expectEqual(rows, layout.hint_row);
+        }
+    }
+    try std.testing.expectError(error.UnableToReadTerminalSize, layoutFromSize(0, 80, 4));
+    try std.testing.expectError(error.UnableToReadTerminalSize, layoutFromSize(4, 0, 4));
 }
 
 test "layoutFromSize refuses a size fx's grids cannot hold, and takes the largest that fits" {
