@@ -2938,6 +2938,7 @@ pub const Persistence = struct {
     /// can carry it when no frame painted it yet.
     written_save_failure: ?WrittenSaveFailure = null,
     title_generation: TitleGenerationLoad = .{},
+    title_entered_in_this_process: bool = false,
     degraded_warning_emitted: bool = false,
     pending_cancelled_command: ?PendingCancelledCommand = null,
     /// Where the older compaction cycles Ctrl+O read start in the session log
@@ -2986,7 +2987,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 61) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 62) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -3031,6 +3032,7 @@ pub const Persistence = struct {
         storage.switch_deferred_save_failure = null;
         storage.written_save_failure = null;
         storage.title_generation = .{};
+        storage.title_entered_in_this_process = false;
         storage.degraded_warning_emitted = false;
         storage.pending_cancelled_command = null;
         storage.transcript_archive_boundaries = .{};

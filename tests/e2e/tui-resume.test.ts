@@ -5988,6 +5988,7 @@ test.skipIf(!tmuxAvailable())(
         stderrPath: resumedStderrPath,
         width: 120,
         height: 32,
+        remainOnExit: true,
       });
       await active.waitForComposer(TIMEOUT);
       const resumed = stripAnsi(await waitForScrollback(active, marker));
@@ -5995,7 +5996,11 @@ test.skipIf(!tmuxAvailable())(
       expect(resumedGateway.requests).toHaveLength(0);
       expect(readFileSync(resumedStderrPath, "utf8")).toBe("");
       await active.sendText("/quit");
-      expect(await active.waitForSessionEnd()).toBe(true);
+      await waitForCondition(() => active?.paneStatus().dead === true, "the resumed session to exit");
+      expect(paneExitMatches(active.paneStatus(), 0)).toBe(true);
+      const resumedExit = stripAnsi(await active.captureFullScrollback());
+      expect(resumedExit).toContain(`Resume this session with:\n${command}`);
+      expect(resumedExit).not.toContain(label);
       await active.kill();
       active = null;
       passed = true;
@@ -6056,7 +6061,7 @@ test.skipIf(!tmuxAvailable())(
       const ansiScrollback = await active.captureFullScrollbackEscapes();
       const command = `${RESUME_COMMAND} ${sessionId}`;
       expect(ansiScrollback).toContain(
-        `\x1b[38;5;245mResume "Save this conversation before the theme changes." with:\x1b[39m\n\x1b[38;5;245m${command}\x1b[39m`,
+        `\x1b[38;5;245mResume this session with:\x1b[39m\n\x1b[38;5;245m${command}\x1b[39m`,
       );
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
@@ -6097,7 +6102,9 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Save this narrow conversation.");
-      await active.waitForText(marker, TIMEOUT);
+      await active.waitForReplyAndTurnEnd(marker, TIMEOUT);
+      await active.sendText("/rename This narrow session has a chosen title");
+      await active.waitForText('renamed to "This narrow', TIMEOUT);
       const sessionId = sessionIdFromHome(home);
 
       await active.sendText("/quit");
@@ -6109,7 +6116,7 @@ test.skipIf(!tmuxAvailable())(
       const lines = scrollback.split("\n");
       expect(lines.filter((line) => line.startsWith(RESUME_COMMAND))).toEqual([`${RESUME_COMMAND} ${sessionId}`]);
       const joined = stripAnsi(await active.captureFullScrollback({ joinWrapped: true }));
-      expect(joined).toContain('Resume "Save this narrow conversation." with:');
+      expect(joined).toContain('Resume "This narrow session has a chosen title" with:');
       expect(resumeHandoffIds(joined)).toEqual([sessionId]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       await active.kill();
@@ -12087,8 +12094,13 @@ for (const mode of ["idle", "ctrl+g", "missing executable"] as const) {
         expect(readFileSync(trace, "utf8")).toContain("event=exit_cut reason=deadline");
         if (mode === "missing executable") {
           expect(pane.paneStatus().status).toBe(1);
-          expect(readFileSync(stderr, "utf8")).toContain("relaunch failed");
-          expect(countOccurrences(await pane.captureFullScrollback(), `${RESUME_COMMAND} ${id}`)).toBe(1);
+          const diagnostic = readFileSync(stderr, "utf8");
+          expect(diagnostic).toContain("relaunch failed");
+          expect(diagnostic).not.toContain("BEFORE_RESTART");
+          const scrollback = stripAnsi(await pane.captureFullScrollback({ joinWrapped: true }));
+          expect(countOccurrences(scrollback, `${RESUME_COMMAND} ${id}`)).toBe(1);
+          expect(scrollback).toContain(`Resume this session with:\n${RESUME_COMMAND} ${id}`);
+          expect(scrollback).not.toContain('Resume "BEFORE_RESTART" with:');
           return;
         }
         expect(pane.paneStatus().dead).toBe(false);
@@ -17100,7 +17112,7 @@ test.skipIf(!tmuxAvailable())(
       expect(enabledTtyFlags(readFileSync(run.ttyAfterPath, "utf8"))).toEqual(NORMAL_TTY_FLAGS);
       expect(alternateScreenOn(active)).toBe(false);
       const scrollback = stripAnsi(await active.captureFullScrollback());
-      expect(countOccurrences(scrollback, `Resume "Answer before the exit." with:\n${RESUME_COMMAND} ${sessionId}`)).toBe(1);
+      expect(countOccurrences(scrollback, `Resume this session with:\n${RESUME_COMMAND} ${sessionId}`)).toBe(1);
       expect(readFileSync(run.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
@@ -17170,10 +17182,12 @@ for (const cut of EXIT_CUTS) {
         await active.waitForReplyAndTurnEnd("Answered on the second instance.", TIMEOUT);
         const second = rootSessionIds(fixture.home).find((id) => id !== first);
         expect(second).toBeDefined();
+        await active.sendText("/rename Second instance handoff");
+        await active.waitForText('renamed to "Second instance handoff"', TIMEOUT);
         const scrollback = await cutHeldExit(run, heldPath, releasePath, cut);
         // The exit names the instance the person quit from, as its own close
         // would have.
-        expect(countOccurrences(scrollback, `Resume "Answer on the second instance." with:\n${RESUME_COMMAND} ${second}`)).toBe(1);
+        expect(countOccurrences(scrollback, `Resume "Second instance handoff" with:\n${RESUME_COMMAND} ${second}`)).toBe(1);
         expect(resumeHandoffIds(scrollback)).toHaveLength(1);
         expect(fxStderr(run.stderrPath)).toBe("");
       } finally {

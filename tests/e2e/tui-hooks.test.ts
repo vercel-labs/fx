@@ -1729,7 +1729,7 @@ test("a slow exit never writes a temporary message to the terminal", async () =>
       expect(existsSync(started)).toBe(true);
       // Scrollback alone misses a message erased before the resume command.
       expect(session.output()).not.toContain("Stopping fx");
-      expect(count(session.output(), 'Resume "First turn" with:')).toBe(1);
+      expect(count(session.output(), 'Resume this session with:')).toBe(1);
       expect(session.stderr()).toBe("");
     } finally {
       await session.dispose();
@@ -2110,7 +2110,7 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-const RESUME_LABEL = 'Resume "first turn" with:';
+const RESUME_LABEL = 'Resume this session with:';
 
 type ExitShell = { session: TmuxSession; tracePath: string; stderrPath: string; fxPid: number };
 
@@ -2322,7 +2322,7 @@ test.skipIf(!tmuxAvailable())(
       await expectShellPromptBack(session, "after the third Ctrl+C");
       // The cut ends with the exit's last words, as the exit would have.
       const scrollback = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
-      expect(scrollback).toMatch(/Resume "first turn" with:\s+fx --resume \S+/);
+      expect(scrollback).toMatch(/Resume this session with:\s+fx --resume \S+/);
       await session.sendLiteralText("pr7typed");
       await session.waitForText("pr7typed", 5_000);
       await session.sendKeys("C-u");
