@@ -12422,14 +12422,14 @@ pub const TranscriptRuntime = struct {
                 replay_end,
             ) != null;
         const geometry_history_rows: u32 = if (geometry_rebase and
-            ((source_compatible and source_visual_growth and
-                (!empty_view_replay or self.compatibleCommittedHistoryReplayRange(
-                    prepared,
-                    anchor,
-                    prepared.bytes,
-                    geometry_history_end,
-                ) != null)) or
-                displaced_history_replay != null))
+            ((source_compatible and source_visual_growth) or
+                displaced_history_replay != null) and
+            (!empty_view_replay or self.compatibleCommittedHistoryReplayRange(
+                prepared,
+                anchor,
+                prepared.bytes,
+                geometry_history_end,
+            ) != null))
             geometry_history_end -| anchor.history_visual_offset
         else if (geometry_catchup_replay)
             replay_advance
@@ -12446,12 +12446,22 @@ pub const TranscriptRuntime = struct {
             // Normal-buffer recovery restores rows the takeover already
             // displaced into scrollback; that restore is display repair,
             // not a content release, so the finality clamp does not apply.
-            if (anchor.normal_buffer_recovery_pending)
-                @min(target_offset, owed_slice_end) -| anchor.history_visual_offset
-            else if (anchor.history_catchup_pending)
+            if (anchor.normal_buffer_recovery_pending) blk: {
+                const restore_end = @min(target_offset, owed_slice_end);
+                break :blk if (!empty_view_replay or
+                    self.compatibleCommittedHistoryReplayRange(
+                        prepared,
+                        anchor,
+                        prepared.bytes,
+                        restore_end,
+                    ) != null)
+                    restore_end -| anchor.history_visual_offset
+                else
+                    0;
+            } else if (anchor.history_catchup_pending)
                 // The owed rows sit above the viewport; without a replay
                 // range nothing can write them, so they stay owed.
-                if (!history_behind_viewport or
+                if ((!history_behind_viewport and !empty_view_replay) or
                     self.compatibleCommittedHistoryReplayRange(
                         prepared,
                         anchor,
@@ -12497,7 +12507,7 @@ pub const TranscriptRuntime = struct {
         const finality_hold = releasable_offset < target_offset or
             ((recovery_rebase or empty_view_replay) and
                 width_stable and
-                self.committed_frame_layout.terminal_rows == self.layout.rows and
+                (empty_view_replay or self.committed_frame_layout.terminal_rows == self.layout.rows) and
                 self.resize_history_row_delta == null and
                 releasable_offset > anchor.history_visual_offset +| semantic_rows);
         const resize_reflow_candidate =
@@ -12534,8 +12544,11 @@ pub const TranscriptRuntime = struct {
             !geometry_rebase and
             resize_reflow_rows == 0 and
             semantic_rows > 0;
+        // An empty-view anchor has no rows on screen even when the footer
+        // changes height on the release frame, so its replay still writes
+        // behind the live view (`tests/tla/flow_ledger/FlowLedger.tla`
+        // FramePartial).
         const empty_view_replay_behind_live_view = empty_view_replay and
-            !geometry_rebase and
             resize_reflow_rows == 0 and
             semantic_rows > 0;
         const writes_behind_live_view = replay_behind_live_view or
@@ -15015,7 +15028,11 @@ pub const TranscriptRuntime = struct {
             .document_append = document_append,
             .document_append_bytes = document_append_bytes,
             .history_settle_pending = !self.fullTranscriptActive() and
-                ((scroll_facts.recovery_rebase and
+                (((scroll_facts.recovery_rebase or
+                    (target.history_catchup_pending and
+                        (scroll_facts.geometry_rebase or
+                            (self.committed_frame_layout.terminal_rows != 0 and
+                                self.committed_frame_layout.terminal_rows != self.layout.rows)))) and
                     self.finalityReleasableOffset(
                         prepared,
                         target.history_visual_offset,
