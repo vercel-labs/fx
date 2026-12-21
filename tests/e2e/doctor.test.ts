@@ -613,6 +613,22 @@ describe("fx doctor exit code and output", () => {
     expect(result.code).toBe(0);
   }, TIMEOUT);
 
+  test.skipIf(!tmuxAvailable())("doctor terminal report starts with one build banner above fx doctor", async () => {
+    const r = makeRoot();
+    const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor --all; echo DOCTOR-ENDED`)}`;
+    const session = await TmuxSession.create({ cmd, cwd: r.workspace, env: env(r, acceptingGateway()), remainOnExit: true, width: 100 });
+    try {
+      await session.waitForText("DOCTOR-ENDED", 15_000);
+      const screen = await session.captureFullScrollback();
+      const lines = screen.split("\n").map((line) => line.trimEnd()).filter(Boolean);
+      expect(lines[0]).toMatch(/^𝒇x v\S+(?: \[dev\])?$/);
+      expect(lines.filter((line) => line.startsWith("𝒇x v"))).toEqual([lines[0]]);
+      expect(lines[1]).toBe("fx doctor");
+    } finally {
+      await session.kill();
+    }
+  }, TIMEOUT);
+
   test.skipIf(!tmuxAvailable())("on a narrow terminal, a long line wraps under its own column and the groups stay whole", async () => {
     const r = makeRoot();
     // Another fx on PATH gives a long install warning and fix.

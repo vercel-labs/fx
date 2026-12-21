@@ -8548,24 +8548,61 @@ pub fn writePlainBuildLabel(
     });
 }
 
+/// Styles for the shared build banner (`𝒇x v<version>[-<rev> [dev]][suffix]`).
+pub const BuildBannerStyle = struct {
+    bold: []const u8 = "",
+    reset: []const u8 = "",
+    muted: []const u8 = "",
+    bright: []const u8 = "",
+};
+
 /// Room for `writeOneOffHeader`'s line: the build label, the mark, and its styles.
 pub const one_off_header_bytes: usize = plain_build_label_bytes + 64;
 /// Gray, the shade `fx help` uses for its version.
 const one_off_header_muted_style = "\x1b[38;5;243m";
 
-/// The line a command's terminal output starts with: fx's mark, then its
-/// build in gray, like the interactive header.
-pub fn writeOneOffHeader(writer: *std.Io.Writer, color: bool) !void {
+/// Terminal-default styles for one-shot CLI banners: bold mark and `[dev]` in
+/// the terminal's own foreground, muted gray for the version, so the line stays
+/// readable on both dark and light terminals without probing or imposing a theme.
+pub const cli_build_banner_style: BuildBannerStyle = .{
+    .bold = "\x1b[1m",
+    .reset = "\x1b[0m",
+    .muted = one_off_header_muted_style,
+    .bright = "\x1b[39m",
+};
+
+/// Writes the current build's banner line with `style` and an optional muted `suffix`.
+pub fn writeBuildBanner(writer: *std.Io.Writer, style: BuildBannerStyle, suffix: []const u8) std.Io.Writer.Error!void {
     const channel = update_target.Channel.parse(build_options.update_channel) orelse .stable;
-    var label_buf: [plain_build_label_bytes]u8 = undefined;
-    const build_label = try writePlainBuildLabel(
-        &label_buf,
-        channel,
-        build_options.app_version,
-        build_options.git_commit,
-    );
-    if (!color) return writer.print("𝒇x {s}\n", .{build_label});
-    try writer.print("\x1b[1m𝒇x\x1b[0m " ++ one_off_header_muted_style ++ "{s}\x1b[0m\n", .{build_label});
+    try writeBuildBannerFor(writer, channel, build_options.app_version, build_options.git_commit, style, suffix);
+}
+
+pub fn writeBuildBannerFor(
+    writer: *std.Io.Writer,
+    channel: update_target.Channel,
+    version_text: []const u8,
+    revision: []const u8,
+    style: BuildBannerStyle,
+    suffix: []const u8,
+) std.Io.Writer.Error!void {
+    try writer.print("{s}𝒇x{s}{s} v{s}", .{ style.bold, style.reset, style.muted, version_text });
+    if (channel == .dev) {
+        if (update_target.displayRevision(revision)) |display| {
+            try writer.print("-{s}", .{display});
+        }
+        try writer.print(" {s}[dev]", .{style.bright});
+        if (suffix.len > 0) try writer.print("{s}{s}", .{ style.muted, suffix });
+    } else if (suffix.len > 0) {
+        try writer.writeAll(suffix);
+    }
+    try writer.print("{s}\n", .{style.reset});
+}
+
+/// The line a command's terminal output starts with: fx's mark, then its
+/// build in gray (with `[dev]` in the terminal's own foreground), matching the
+/// interactive header without the help hint.
+pub fn writeOneOffHeader(writer: *std.Io.Writer, color: bool) std.Io.Writer.Error!void {
+    try writeBuildBanner(writer, if (color) cli_build_banner_style else .{}, "");
 }
 
 test "writePlainBuildLabel keeps dev builds free of embedded dim escapes" {
@@ -8575,28 +8612,50 @@ test "writePlainBuildLabel keeps dev builds free of embedded dim escapes" {
     try std.testing.expectEqualStrings("v0.0.5 [dev]", try writePlainBuildLabel(&buf, .dev, "0.0.5", "unknown"));
 }
 
-test "writeOneOffHeader shows a bold mark and a gray build without help hint" {
+test "writeBuildBannerFor styles stable, dev, unknown revision, and suffix" {
+    var buf: [one_off_header_bytes + 64]u8 = undefined;
+    const style: BuildBannerStyle = .{ .bold = "<B>", .reset = "<R>", .muted = "<M>", .bright = "<H>" };
+
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeBuildBannerFor(&w, .stable, "0.0.4", "abcdef123456", style, "");
+    try std.testing.expectEqualStrings("<B>𝒇x<R><M> v0.0.4<R>\n", w.buffered());
+
+    w = .fixed(&buf);
+    try writeBuildBannerFor(&w, .dev, "0.0.5", "abcdef123456", style, "");
+    try std.testing.expectEqualStrings("<B>𝒇x<R><M> v0.0.5-abcdef1 <H>[dev]<R>\n", w.buffered());
+
+    w = .fixed(&buf);
+    try writeBuildBannerFor(&w, .dev, "0.0.5", "abcdef123456", style, " · Run /help for commands");
+    try std.testing.expectEqualStrings("<B>𝒇x<R><M> v0.0.5-abcdef1 <H>[dev]<M> · Run /help for commands<R>\n", w.buffered());
+
+    w = .fixed(&buf);
+    try writeBuildBannerFor(&w, .dev, "0.0.5", "unknown", style, " · hint");
+    try std.testing.expectEqualStrings("<B>𝒇x<R><M> v0.0.5 <H>[dev]<M> · hint<R>\n", w.buffered());
+
+    w = .fixed(&buf);
+    try writeBuildBannerFor(&w, .dev, "0.0.5", "abcdef123456", .{}, "");
+    try std.testing.expectEqualStrings("𝒇x v0.0.5-abcdef1 [dev]\n", w.buffered());
+}
+
+test "writeOneOffHeader uses terminal default foreground for mark and dev tag" {
     const alloc = std.testing.allocator;
     const channel = update_target.Channel.parse(build_options.update_channel) orelse .stable;
-    var label_buf: [plain_build_label_bytes]u8 = undefined;
-    const build_label = try writePlainBuildLabel(
-        &label_buf,
-        channel,
-        build_options.app_version,
-        build_options.git_commit,
-    );
 
     var styled_buf: [one_off_header_bytes]u8 = undefined;
     var styled: std.Io.Writer = .fixed(&styled_buf);
     try writeOneOffHeader(&styled, true);
-    const expected_styled = try alloc.print("\x1b[1m𝒇x\x1b[0m \x1b[38;5;243m{s}\x1b[0m\n", .{build_label});
-    defer alloc.free(expected_styled);
-    try std.testing.expectEqualStrings(expected_styled, styled.buffered());
+    var expected_styled: std.Io.Writer.Allocating = .init(alloc);
+    defer expected_styled.deinit();
+    try writeBuildBannerFor(&expected_styled.writer, channel, build_options.app_version, build_options.git_commit, cli_build_banner_style, "");
+    try std.testing.expectEqualStrings(expected_styled.written(), styled.buffered());
     try std.testing.expect(std.mem.find(u8, styled.buffered(), "Run /help for commands") == null);
+    try std.testing.expect(std.mem.find(u8, styled.buffered(), "38;5;255") == null);
 
     var plain_buf: [one_off_header_bytes]u8 = undefined;
     var plain: std.Io.Writer = .fixed(&plain_buf);
     try writeOneOffHeader(&plain, false);
+    var label_buf: [plain_build_label_bytes]u8 = undefined;
+    const build_label = try writePlainBuildLabel(&label_buf, channel, build_options.app_version, build_options.git_commit);
     const expected_plain = try alloc.print("𝒇x {s}\n", .{build_label});
     defer alloc.free(expected_plain);
     try std.testing.expectEqualStrings(expected_plain, plain.buffered());

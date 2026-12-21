@@ -430,6 +430,8 @@ pub const Hosts = struct {
 };
 
 pub const Context = struct {
+    /// Optional terminal version banner emitted before human CLI text output.
+    banner: []const u8 = "",
     /// Thread-safe.
     gpa: Allocator,
     out: *Writer,
@@ -677,6 +679,16 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
     switch (command) {
         .help, .call => {},
         else => if (!std.Io.Dir.path.isAbsolute(c.home)) return error.HomeNotSet,
+    }
+    const show_banner = switch (command) {
+        .call => false,
+        .list => |l| !l.json,
+        .show => |s| !s.json,
+        else => true,
+    };
+    if (show_banner and c.banner.len > 0) {
+        try c.out.writeAll(c.banner);
+        try c.out.flush();
     }
     return switch (command) {
         .help => |verb| {

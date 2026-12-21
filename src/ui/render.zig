@@ -293,26 +293,6 @@ fn buildInputLineForRow(input: []const u8, cursor: usize, line_index: usize, tot
 }
 
 const build_channel = update_target.Channel.parse(build_options.update_channel) orelse .stable;
-const welcome_build_label_bytes: usize = 96;
-/// Dev builds ship on every merged PR, so the version alone cannot identify the
-/// binary: the header carries the commit and a brighter `[dev]` tag.
-fn writeBuildLabel(
-    out: []u8,
-    channel: update_target.Channel,
-    version_text: []const u8,
-    revision: []const u8,
-) ![]const u8 {
-    if (channel != .dev) return std.mem.print(out, "v{s}", .{version_text});
-    if (update_target.displayRevision(revision)) |display| {
-        return std.mem.print(out, "v{s}-{s} {s}[dev]{s}", .{
-            version_text,
-            display,
-            hint_style,
-            dim_style,
-        });
-    }
-    return std.mem.print(out, "v{s} {s}[dev]{s}", .{ version_text, hint_style, dim_style });
-}
 
 pub const AskHeader = struct {
     model: []const u8 = "",
@@ -354,18 +334,17 @@ pub fn askHeaderMessage(alloc: std.mem.Allocator, header: AskHeader) ![]u8 {
 }
 
 pub fn welcomeMessage(alloc: std.mem.Allocator) ![]u8 {
-    var label_buf: [welcome_build_label_bytes]u8 = undefined;
-    const build_label = try writeBuildLabel(
-        &label_buf,
-        build_channel,
-        build_options.app_version,
-        build_options.git_commit,
-    );
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
     // The mark keeps the terminal's own foreground in every theme.
-    return alloc.print(
-        "{s}𝒇x{s}{s} {s} · Run /help for commands" ++ reset_style ++ "\n\n",
-        .{ bold_style, reset_style, dim_style, build_label },
-    );
+    try output_contracts.writeBuildBanner(&out.writer, .{
+        .bold = bold_style,
+        .reset = reset_style,
+        .muted = dim_style,
+        .bright = hint_style,
+    }, " · Run /help for commands");
+    try out.writer.writeByte('\n');
+    return out.toOwnedSlice();
 }
 
 pub const StatuslineItems = struct {
@@ -1128,60 +1107,23 @@ test "welcomeMessage shows version and help hint" {
 }
 
 test "welcomeMessage keeps only the app name bright" {
+    const alloc = std.testing.allocator;
     initTheme(false, null);
-    const message = try welcomeMessage(std.testing.allocator);
-    defer std.testing.allocator.free(message);
+    const message = try welcomeMessage(alloc);
+    defer alloc.free(message);
 
-    var label_buf: [welcome_build_label_bytes]u8 = undefined;
-    const build_label = try writeBuildLabel(
-        &label_buf,
-        build_channel,
-        build_options.app_version,
-        build_options.git_commit,
-    );
-    const expected = try std.testing.allocator.print(
-        "{s}𝒇x{s}{s} {s} · Run /help for commands" ++ reset_style ++ "\n\n",
-        .{ bold_style, reset_style, dim_style, build_label },
-    );
-    defer std.testing.allocator.free(expected);
+    var expected: std.Io.Writer.Allocating = .init(alloc);
+    defer expected.deinit();
+    try expected.writer.print("{s}𝒇x{s}{s} v{s}", .{ bold_style, reset_style, dim_style, build_options.app_version });
+    if (build_channel == .dev) {
+        if (update_target.displayRevision(build_options.git_commit)) |display| {
+            try expected.writer.print("-{s}", .{display});
+        }
+        try expected.writer.print(" {s}[dev]{s}", .{ hint_style, dim_style });
+    }
+    try expected.writer.writeAll(" · Run /help for commands" ++ reset_style ++ "\n\n");
 
-    try std.testing.expectEqualStrings(expected, message);
-}
-
-test "build label stays bare on the stable channel" {
-    var buf: [welcome_build_label_bytes]u8 = undefined;
-    const label = try writeBuildLabel(&buf, .stable, "0.0.4", "abcdef123456");
-    try std.testing.expectEqualStrings("v0.0.4", label);
-}
-
-test "dev build label carries the commit and restores the dim run after the tag" {
-    initTheme(false, null);
-
-    var buf: [welcome_build_label_bytes]u8 = undefined;
-    const label = try writeBuildLabel(&buf, .dev, "0.0.5", "abcdef123456");
-
-    const expected = try std.testing.allocator.print(
-        "v0.0.5-abcdef1 {s}[dev]{s}",
-        .{ hint_style, dim_style },
-    );
-    defer std.testing.allocator.free(expected);
-
-    try std.testing.expectEqualStrings(expected, label);
-}
-
-test "dev build label drops an unresolved revision" {
-    initTheme(false, null);
-
-    var buf: [welcome_build_label_bytes]u8 = undefined;
-    const label = try writeBuildLabel(&buf, .dev, "0.0.5", "unknown");
-
-    const expected = try std.testing.allocator.print(
-        "v0.0.5 {s}[dev]{s}",
-        .{ hint_style, dim_style },
-    );
-    defer std.testing.allocator.free(expected);
-
-    try std.testing.expectEqualStrings(expected, label);
+    try std.testing.expectEqualStrings(expected.written(), message);
 }
 
 test "askHeaderMessage shows white version and muted model settings" {
