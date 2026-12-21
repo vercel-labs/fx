@@ -147,6 +147,96 @@ pub const Size = struct {
     }
 };
 
+/// An automatic compaction that left the request after it at this share of
+/// the last request sent before it, or more, made no progress.
+const no_progress_percent: usize = 90;
+/// After such a compaction, automatic compaction waits until the request has
+/// grown by this share of the usable input tokens.
+const regrowth_percent: usize = 10;
+/// After this many such compactions in one turn, the turn stops instead of
+/// compacting again.
+const max_no_progress_compactions: usize = 3;
+
+/// What the turn does about compaction at a request
+/// (`tests/tla/compaction/CompactionHold.tla`).
+pub const Next = enum {
+    /// Send the request as it is.
+    send,
+    compact,
+    /// Compaction is due, but the last automatic one made no progress and
+    /// the request has not grown enough since: send it as it is.
+    hold,
+    /// Compaction is due, but automatic compactions in this turn made no
+    /// progress too often: end the turn.
+    stop,
+};
+
+/// What one turn's automatic compactions achieved. The turn keeps it and
+/// feeds it each request's size; every method is pure. Sizes are fx's own
+/// estimate of a request, measured the same way before and after a
+/// compaction, so the two compare in one unit.
+pub const Headway = struct {
+    /// Automatic compactions in this turn that made no progress.
+    no_progress: usize = 0,
+    /// The size of the last request sent before the last automatic
+    /// compaction, until the request after it is measured.
+    before_tokens: ?usize = null,
+    /// While set, automatic compaction waits for a request of this size.
+    hold_until_tokens: ?usize = null,
+    /// The size of the last request the turn sent.
+    sent_tokens: ?usize = null,
+
+    /// After deciding to send a request of `request_tokens` as it is.
+    pub fn sent(self: Headway, request_tokens: usize) Headway {
+        var after = self;
+        after.sent_tokens = request_tokens;
+        return after;
+    }
+
+    /// After an automatic compaction of a request of `request_tokens`. It
+    /// made progress only against the last request the turn sent: a
+    /// compaction that removes no more than the newest step adds would run
+    /// again at the next step. Without one, against `request_tokens`. A
+    /// manual, overflow or refold compaction is not recorded.
+    pub fn compacted(self: Headway, request_tokens: usize) Headway {
+        var after = self;
+        after.before_tokens = self.sent_tokens orelse request_tokens;
+        return after;
+    }
+
+    /// After measuring the first request since the compaction, of
+    /// `after_tokens`. Without a recorded automatic compaction, unchanged.
+    pub fn measured(self: Headway, after_tokens: usize, size: Size) Headway {
+        const before = self.before_tokens orelse return self;
+        var after = self;
+        after.before_tokens = null;
+        if (@as(u128, after_tokens) * 100 < @as(u128, before) * no_progress_percent) {
+            after.hold_until_tokens = null;
+            return after;
+        }
+        after.no_progress += 1;
+        const regrowth = if (size.usable_tokens) |usable| size.estimate(percentOf(usable, regrowth_percent)) else 0;
+        after.hold_until_tokens = after_tokens +| regrowth;
+        return after;
+    }
+
+    /// What to do at a request of `request_tokens`, measured as the
+    /// compaction's own sizes are, with `size` measured for the same request.
+    /// `forced` is a compaction the turn must run whatever came before: an
+    /// overflow recovery, a manual `/compact`, or a refold of kept reasoning.
+    /// A request that cannot be sent is not held, but still stops the turn
+    /// once the compactions made no progress too often.
+    pub fn next(self: Headway, size: Size, request_tokens: usize, forced: bool) Next {
+        if (forced) return .compact;
+        if (!size.due()) return .send;
+        if (self.hold_until_tokens) |until| {
+            if (request_tokens < until and !size.required()) return .hold;
+        }
+        if (self.no_progress >= max_no_progress_compactions) return .stop;
+        return .compact;
+    }
+};
+
 /// Request size, in tokens, at which automatic compaction starts: `percent`
 /// of the model's usable input.
 fn compactAtTokens(capabilities: model_capabilities.Capabilities, percent: u8) ?usize {
@@ -693,4 +783,106 @@ test "a request after the conversation gets what the conversation leaves" {
     try testing.expectEqual(@as(?usize, null), (Size{ .compact_at_tokens = 96_000, .usable_tokens = 120_000 }).roomAfterConversation());
     try testing.expectEqual(@as(?usize, null), (Size{ .compact_at_tokens = 96_000, .usable_tokens = 120_000, .request_tokens = 120_000 }).roomAfterConversation());
     try testing.expectEqual(@as(?usize, null), (Size{ .compact_at_tokens = 96_000, .usable_tokens = 120_000, .request_tokens = 100_000, .overflow = true }).roomAfterConversation());
+}
+
+test "an automatic compaction that left the request at 90% of its size or more holds the next until the request grows by a tenth of the usable input" {
+    // 100,000 usable at 80%: compaction is due from 80,000.
+    const size: Size = .{ .compact_at_tokens = 80_000, .usable_tokens = 100_000 };
+    var due = size;
+    due.request_tokens = 90_000;
+    const fresh: Headway = .{};
+    try testing.expectEqual(Next.compact, fresh.next(due, 90_000, false));
+    var below = size;
+    below.request_tokens = 79_999;
+    try testing.expectEqual(Next.send, fresh.next(below, 79_999, false));
+
+    // 89,999 after 100,000 is progress; 90,000 is not.
+    const shrank = fresh.compacted(100_000).measured(89_999, size);
+    try testing.expectEqual(@as(usize, 0), shrank.no_progress);
+    try testing.expectEqual(@as(?usize, null), shrank.hold_until_tokens);
+    try testing.expectEqual(@as(?usize, null), shrank.before_tokens);
+    const stuck = fresh.compacted(100_000).measured(90_000, size);
+    try testing.expectEqual(@as(usize, 1), stuck.no_progress);
+    try testing.expectEqual(@as(?usize, 100_000), stuck.hold_until_tokens);
+
+    // Held below 100,000, compacted from it.
+    try testing.expectEqual(Next.hold, stuck.next(due, 99_999, false));
+    var grown = size;
+    grown.request_tokens = 100_000;
+    try testing.expectEqual(Next.compact, stuck.next(grown, 100_000, false));
+    // Not due: sent either way.
+    try testing.expectEqual(Next.send, stuck.next(below, 79_999, false));
+    // A shrinking compaction ends the hold.
+    try testing.expectEqual(Next.compact, stuck.compacted(100_000).measured(50_000, size).next(due, 90_000, false));
+    // A request measured with no automatic compaction before it changes nothing.
+    try testing.expectEqual(stuck, stuck.measured(10, size));
+}
+
+test "overflow recovery, a manual compaction and a refold are never held or stopped" {
+    const size: Size = .{ .compact_at_tokens = 80_000, .usable_tokens = 100_000, .request_tokens = 90_000 };
+    const held: Headway = .{ .no_progress = 1, .hold_until_tokens = 100_000 };
+    try testing.expectEqual(Next.hold, held.next(size, 90_000, false));
+    try testing.expectEqual(Next.compact, held.next(size, 90_000, true));
+    const spent: Headway = .{ .no_progress = 3 };
+    try testing.expectEqual(Next.stop, spent.next(size, 90_000, false));
+    try testing.expectEqual(Next.compact, spent.next(size, 90_000, true));
+    // Forced also below the compaction point.
+    try testing.expectEqual(Next.compact, (Headway{}).next(.{ .compact_at_tokens = 80_000, .usable_tokens = 100_000, .request_tokens = 10 }, 10, true));
+}
+
+test "the third automatic compaction without progress in a turn stops the turn at the next one due" {
+    // A tenth of 1,000,000 usable is 100,000; every request here fits.
+    const size: Size = .{ .compact_at_tokens = 50_000, .usable_tokens = 1_000_000 };
+    var headway: Headway = .{};
+    var request: usize = 50_000;
+    for (0..3) |_| {
+        var due = size;
+        due.request_tokens = request;
+        try testing.expectEqual(Next.compact, headway.next(due, request, false));
+        headway = headway.compacted(request).measured(request, size);
+        request += 100_000;
+    }
+    try testing.expectEqual(@as(usize, 3), headway.no_progress);
+    var held = size;
+    held.request_tokens = request - 1;
+    try testing.expectEqual(Next.hold, headway.next(held, request - 1, false));
+    var due = size;
+    due.request_tokens = request;
+    try testing.expectEqual(Next.stop, headway.next(due, request, false));
+    // Two are not enough, and compactions that made progress do not count.
+    const two: Headway = .{ .no_progress = 2 };
+    try testing.expectEqual(Next.compact, two.next(due, request, false));
+}
+
+test "an automatic compaction made progress only against the last request sent" {
+    const size: Size = .{ .compact_at_tokens = 80_000, .usable_tokens = 100_000 };
+    // The turn sent 85,000, then a step added 10,000. A compaction back to
+    // 85,000 left the request where it was: no progress, though it took
+    // 10.5% off the request it compacted.
+    const stuck = (Headway{}).sent(85_000).compacted(95_000).measured(85_000, size);
+    try testing.expectEqual(@as(usize, 1), stuck.no_progress);
+    // Below 90% of the request sent is progress.
+    const shrank = (Headway{}).sent(85_000).compacted(95_000).measured(76_499, size);
+    try testing.expectEqual(@as(usize, 0), shrank.no_progress);
+    // At a turn's first request nothing was sent yet: the request itself counts.
+    try testing.expectEqual(@as(usize, 0), (Headway{}).compacted(95_000).measured(85_000, size).no_progress);
+}
+
+test "a request that cannot be sent is not held" {
+    const held: Headway = .{ .no_progress = 1, .hold_until_tokens = 200_000 };
+    const over: Size = .{ .compact_at_tokens = 80_000, .usable_tokens = 100_000, .request_tokens = 100_001 };
+    try testing.expectEqual(Next.compact, held.next(over, 100_001, false));
+    const at: Size = .{ .compact_at_tokens = 80_000, .usable_tokens = 100_000, .request_tokens = 100_000 };
+    try testing.expectEqual(Next.hold, held.next(at, 100_000, false));
+}
+
+test "the regrowth a hold waits for is in fx's estimate when the provider counts more" {
+    // The provider counts a third more: a tenth of 120,000 usable is 9,000
+    // estimated tokens.
+    const size: Size = .{ .compact_at_tokens = 96_000, .usable_tokens = 120_000, .correction = .{ .estimated = 30_000, .measured = 40_000 } };
+    const stuck = (Headway{}).compacted(80_000).measured(80_000, size);
+    try testing.expectEqual(@as(?usize, 89_000), stuck.hold_until_tokens);
+    // Without a usable size there is no compaction point, so nothing is due.
+    const unknown = (Headway{}).compacted(80_000).measured(80_000, .{ .compact_at_tokens = null, .usable_tokens = null });
+    try testing.expectEqual(@as(?usize, 80_000), unknown.hold_until_tokens);
 }
