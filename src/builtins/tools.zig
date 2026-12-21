@@ -785,9 +785,10 @@ const read_tool_result_properties = [_]model_tool_schema.Property{
     .{
         .name = "search",
         .json_type = .array,
-        .bounds = &.{ .max_items = compactor.max_search_phrases },
+        // No maxItems: a provider that enforces the schema would refuse
+        // more phrases, which fx searches in part rather than refuses.
         .shape = &.{ .array_values = .{ .json_type = .string } },
-        .description = std.fmt.comptimePrint("Without a handle: up to {d} phrases to find in turns and tool calls saved by compaction.", .{compactor.max_search_phrases}),
+        .description = std.fmt.comptimePrint("Without a handle: phrases to find in turns and tool calls saved by compaction. The first {d} are searched; the result names any others, to search in another call.", .{compactor.max_search_phrases}),
     },
 };
 
@@ -1777,11 +1778,11 @@ test "built-in read_tool_result owns product metadata schema and callbacks" {
     for ([_][]const u8{ "handle", "query", "start_byte", "byte_count", "search" }) |name| {
         try std.testing.expect(properties.get(name) != null);
     }
-    // The model reads the limit in the schema and in words, and both match
-    // the limit decode enforces.
-    try std.testing.expectEqual(@as(i64, 6), properties.get("search").?.object.get("maxItems").?.integer);
+    // More phrases than one search takes are not refused, so the schema sets
+    // no maxItems a provider could enforce; the description says what happens.
+    try std.testing.expect(properties.get("search").?.object.get("maxItems") == null);
     try std.testing.expectEqualStrings(
-        "Without a handle: up to 6 phrases to find in turns and tool calls saved by compaction.",
+        "Without a handle: phrases to find in turns and tool calls saved by compaction. The first 6 are searched; the result names any others, to search in another call.",
         properties.get("search").?.object.get("description").?.string,
     );
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.read_tool_result, read_tool_result.executor_kind);

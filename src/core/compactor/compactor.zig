@@ -102,8 +102,8 @@ pub const RecordedToolCall = summarize.RecordedToolCall;
 pub const recordedToolCall = summarize.recordedToolCall;
 
 /// Searches every saved turn, tool call and earlier compaction, and older
-/// conversation archives, for 1 to `max_search_phrases` phrases. Caller owns
-/// the text.
+/// conversation archives, for the first `max_search_phrases` of `phrases`;
+/// the text names any others. Caller owns the text.
 pub fn search(alloc: Allocator, store: Store, phrases: []const []const u8) ![]u8 {
     return records.search(alloc, store, phrases, records.search_result_limit);
 }

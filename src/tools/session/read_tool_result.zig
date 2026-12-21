@@ -120,14 +120,16 @@ fn besideRequestFailure(alloc: Allocator, args: std.json.ObjectMap) Allocator.Er
     );
 }
 
+/// Takes any number of phrases: `compactor.search` looks for the first
+/// `compactor.max_search_phrases` and names the rest in its result.
 fn decodeSearch(alloc: Allocator, value: std.json.Value) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    const invalid = std.fmt.comptimePrint("read_tool_result field \"search\" must be 1 to {d} non-empty strings", .{compactor.max_search_phrases});
+    const invalid = "read_tool_result field \"search\" must be one or more non-empty strings";
     const items: []const std.json.Value = switch (value) {
         .string => (&value)[0..1],
         .array => |array| array.items,
         else => return .{ .failure = try alloc.dupe(u8, invalid) },
     };
-    if (items.len == 0 or items.len > compactor.max_search_phrases) return .{ .failure = try alloc.dupe(u8, invalid) };
+    if (items.len == 0) return .{ .failure = try alloc.dupe(u8, invalid) };
     for (items) |item| {
         if (item != .string or std.mem.trim(u8, item.string, " \t\r\n").len == 0) return .{ .failure = try alloc.dupe(u8, invalid) };
     }
@@ -980,7 +982,6 @@ test "read_tool_result opens and searches turns and tool calls saved by compacti
         }
     }
     for ([_][]const u8{
-        "{\"request\":{\"search\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\"]}}",
         "{\"request\":{\"search\":[]}}",
         "{\"request\":{\"search\":[\" \"]}}",
     }) |args| switch (try decode(ctx, args)) {
@@ -992,7 +993,7 @@ test "read_tool_result opens and searches turns and tool calls saved by compacti
     };
 }
 
-test "read_tool_result search takes six phrases and finds each, and refuses a seventh" {
+test "read_tool_result search takes six phrases and finds each, and past six searches the first six and names the rest" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1042,17 +1043,28 @@ test "read_tool_result search takes six phrases and finds each, and refuses a se
         }
     }
 
-    const seven = "{\"search\":[\"deploy code\",\"Acme Fjord\",\"plan token\",\"release manager\",\"first checksum\",\"staging key\",\"codename\"]}";
-    switch (try decode(ctx, seven)) {
-        .input => |value| {
-            value.deinit(alloc);
-            return error.TestExpectedDecodeFailure;
-        },
+    // Past the limit nothing is refused: the first six are searched and the
+    // result names the rest, so the model can search them in another call.
+    const ten = "{\"search\":[\"deploy code\",\"Acme Fjord\",\"plan token\",\"release manager\",\"first checksum\",\"staging key\",\"codename\",\"database password\",\"image code\",\"vendor folder\"]}";
+    switch (try decode(ctx, ten)) {
+        .input => |value| value.deinit(alloc),
         .failure => |text| {
             defer alloc.free(text);
-            try std.testing.expectEqualStrings("read_tool_result field \"search\" must be 1 to 6 non-empty strings", text);
+            std.debug.print("ten phrases refused: {s}\n", .{text});
+            return error.TestUnexpectedDecodeFailure;
         },
     }
+    const partial = try runForTest(ctx, ten);
+    defer alloc.free(partial.text);
+    const note = "Searched the first 6 of 10 phrases. Not searched: \"codename\", \"database password\", \"image code\", \"vendor folder\". Search them in another read_tool_result call.\n";
+    if (!std.mem.startsWith(u8, partial.text, note)) {
+        std.debug.print("expected the result to start with:\n{s}got:\n{s}\n", .{ note, partial.text });
+        return error.TestExpectedEqual;
+    }
+    // The six it searched are found as before; the four it did not are not
+    // reported as missing.
+    try std.testing.expect(std.mem.find(u8, partial.text, "Every word of \"staging key\" is in 1 turn (M6).") != null);
+    try std.testing.expect(std.mem.find(u8, partial.text, "Every word of \"codename\"") == null);
 }
 
 /// Runs one `read_tool_result` call through decode, validate, and call, and
