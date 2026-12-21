@@ -259,8 +259,10 @@ fn isValidOAuthEndpointUrl(url: []const u8, allow_loopback_http: bool) bool {
     const after = url[separator + 3 ..];
     const authority = after[0 .. std.mem.findAny(u8, after, "/?#") orelse after.len];
     if (authority.len == 0) return false;
+    if (std.mem.findScalar(u8, authority, '\\') != null) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (uri.user != null or uri.password != null) return false;
+    if (uri.port) |port| if (port == 0) return false;
     const host_component = uri.host orelse return false;
     if (host_component.isEmpty()) return false;
     if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return true;
@@ -396,7 +398,7 @@ pub fn refreshToken(
         .outlives_cancel = true,
     });
     defer response.deinit(alloc);
-    if (response.disposition == .accepted) return parseRefreshedTokenSet(alloc, response.body);
+    if (response.disposition == .accepted and (response.status == 0 or response.status == 200)) return parseRefreshedTokenSet(alloc, response.body);
     // Only an HTTP 400 JSON OAuth error may classify a refusal; 401/403/404,
     // redirects, 429, and 5xx can come from a proxy or CDN and must never
     // retire the saved login.

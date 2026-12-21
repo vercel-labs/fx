@@ -5704,7 +5704,7 @@ fn enforceCanonicalFxHome(alloc: std.mem.Allocator) void {
         return;
     }
     const fx_home = profile_paths.fxHomeRaw() orelse return;
-    if (profile_paths.isCanonicalFxHomeHomeOrAncestor(alloc, io_mod.getIo(), fx_home, io_mod.getenv("HOME")) catch false) {
+    if (profile_paths.isCanonicalFxHomeHomeOrAncestor(alloc, io_mod.getIo(), fx_home, io_mod.getenv("HOME")) catch true) {
         writeStderrFast("fx: FX_HOME can't be your home folder; fx keeps its folder private\n") catch {}; // Exiting immediately; stderr may be closed.
         exitFast(1);
     }

@@ -1886,6 +1886,7 @@ fn isDeferredUserField(key: []const u8) bool {
     const older_status_line = comptime settings_keys.olderName("status_line").?;
     const older_sound = comptime settings_keys.olderName("sound").?;
     return std.mem.eql(u8, key, "models") or
+        std.mem.eql(u8, key, "permission_mode") or
         std.mem.eql(u8, key, "status_line") or
         std.mem.eql(u8, key, "sound") or
         std.mem.eql(u8, key, older_status_line) or
@@ -2032,11 +2033,21 @@ fn mergeDetailedUserFieldsFallback(
     var single: std.json.ObjectMap = .empty;
     defer single.deinit(alloc);
     var merged_any = false;
+    var permission_rules_failed = false;
     var it = object.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         if (isSkippedFallbackKey(key) or isDeferredUserField(key)) continue;
+        const diag_before = state.diagnostics.items.len;
         try mergeSingleUserField(alloc, state, &single, key, entry.value_ptr.*, layer, parse_workspace_statusline, source, permission_source, workspace_prefix, &merged_any);
+        if ((std.mem.eql(u8, key, "permission") or std.mem.eql(u8, key, "permissions")) and state.diagnostics.items.len > diag_before) {
+            permission_rules_failed = true;
+        }
+    }
+    if (!permission_rules_failed) {
+        if (object.get("permission_mode")) |mode_value| {
+            try mergeSingleUserField(alloc, state, &single, "permission_mode", mode_value, layer, parse_workspace_statusline, source, permission_source, workspace_prefix, &merged_any);
+        }
     }
     const older_status_line = comptime settings_keys.olderName("status_line").?;
     const older_sound = comptime settings_keys.olderName("sound").?;

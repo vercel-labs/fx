@@ -47,7 +47,7 @@ fn isCustomFxHome(alloc: Allocator) bool {
 /// `FX_HOME` is not active. Only macOS Keychain isolation consults it, so WASM
 /// and non-macOS `libfx` builds short-circuit without pulling in path resolution.
 pub fn isCustomFxHomeStack() bool {
-    if (comptime builtin.target.cpu.arch.isWasm() or build_options.libfx_kernel) return false;
+    if (comptime builtin.target.cpu.arch.isWasm() or build_options.libfx_kernel) return true;
     if (!profile_paths.fxHomeActive()) return false;
     var buf: [fx_home_stack_scratch_bytes]u8 = undefined;
     var fba: std.heap.BufferFirstAllocator = .init(&buf, std.heap.page_allocator);

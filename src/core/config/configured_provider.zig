@@ -670,6 +670,7 @@ fn command_arg(owned: Allocator, value: std.json.Value, is_program: bool, mod_di
 const denied_env_names = [_][]const u8{
     "AI_GATEWAY_API_KEY",
     "VERCEL_OIDC_TOKEN",
+    "GEMINI_API_KEY",
     "FX_AI_GATEWAY_API_KEY",
     "FX_GEMINI_API_KEY",
     "FX_API_KEY",
@@ -685,7 +686,7 @@ fn environment_name(value: std.json.Value) ParseError![]const u8 {
         if (!std.ascii.isAlphanumeric(byte) and byte != '_') return error.InvalidEnvironmentName;
     }
     for (denied_env_names) |denied| {
-        if (std.mem.eql(u8, env, denied)) return error.InvalidEnvironmentName;
+        if (std.ascii.eqlIgnoreCase(env, denied)) return error.InvalidEnvironmentName;
     }
     return env;
 }

@@ -3652,7 +3652,7 @@ pub const Runtime = struct {
     }
 
     pub fn confirmSsoAccountMismatch(self: *Self, alloc: Allocator) !login_flow.TeamSelection {
-        self.sign_in_flow.route_binding = self.routeBinding();
+        self.sign_in_flow.setRouteBinding(self.routeBinding());
         return self.sign_in_flow.confirmSsoAccountMismatch(alloc);
     }
 
@@ -4474,7 +4474,7 @@ pub const Runtime = struct {
         if (self.sign_in_flow.isSaving()) return false;
         // Before the start, so the attempt's late tokens are revoked as it.
         self.sign_in_flow.source = source;
-        self.sign_in_flow.route_binding = self.routeBinding();
+        self.sign_in_flow.setRouteBinding(self.routeBinding());
         const started = switch (source) {
             .fx_login => try self.sign_in_flow.start(alloc, self.oauth_transport),
             .chatgpt_subscription => try chatgpt_oauth.startSignIn(&self.sign_in_flow, alloc, self.oauth_transport),
@@ -4514,7 +4514,7 @@ pub const Runtime = struct {
         self.exitSignInStage(alloc);
         const box = if (check) |value| try boxTeamCheck(alloc, value) else null;
         self.sign_in_flow.source = .fx_login;
-        self.sign_in_flow.route_binding = self.routeBinding();
+        self.sign_in_flow.setRouteBinding(self.routeBinding());
         const started = try self.sign_in_flow.startTeamSignIn(alloc, self.oauth_transport, .{
             .team_id = owned.target.id,
             .expected_account_id = if (self.credentialSource() == .fx_login) self.accountId() else null,

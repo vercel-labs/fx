@@ -97,19 +97,13 @@ pub fn useFxHome(value: []const u8, home: ?[]const u8) FxHomeError!void {
     if (trimmed.len == 0) return error.FxHomeIsRoot;
     const value_parts = LexicalComponents.from(trimmed);
     if (value_parts.depth == 0) return error.FxHomeIsRoot;
+    if (value_parts.depth > max_lexical_components) return error.FxHomeIsHome;
     if (home) |path| {
         const trimmed_home = std.mem.trimEnd(u8, path, "/");
         if (std.mem.eql(u8, trimmed, trimmed_home)) return error.FxHomeIsHome;
         if (trimmed_home.len > 0 and std.Io.Dir.path.isAbsolute(path)) {
             const home_parts = LexicalComponents.from(trimmed_home);
             if (value_parts.isEqualOrAncestorOf(home_parts)) return error.FxHomeIsHome;
-            if (value_parts.depth > max_lexical_components and
-                trimmed_home.len > trimmed.len and
-                std.mem.startsWith(u8, trimmed_home, trimmed) and
-                trimmed_home[trimmed.len] == '/')
-            {
-                return error.FxHomeIsHome;
-            }
         }
     }
     fx_home = trimmed;

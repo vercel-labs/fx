@@ -52,6 +52,9 @@ const teams_response_max_bytes: usize = 8 * 1024 * 1024;
 const teams_page_first_max_bytes: usize = 1024 * 1024;
 /// Pages of `/v2/teams` fx reads, up to `max_team_pages * teams_page_limit` (5,000) teams.
 const max_team_pages: usize = 50;
+/// Hard cap on total unique teams kept across all `/v2/teams` pages even if an
+/// upstream server ignores `limit=100`.
+const max_total_teams: usize = max_team_pages * teams_page_limit;
 /// Maximum byte length accepted for a `pagination.next` cursor.
 const max_team_cursor_bytes: usize = 1024;
 /// Maximum teams probed lazily when loading the team list (`team_readiness.max_checked_teams`).
@@ -1277,6 +1280,12 @@ pub const SignInRuntime = struct {
     /// Returns the pending cross-account SSO sign-in awaiting confirmation, if
     /// any. Borrowed from `self` on the owner thread until confirmed, declined,
     /// cancelled, or superseded by a new sign-in.
+    pub fn setRouteBinding(self: *Self, binding: ?*oauth_session.RouteBinding) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        self.route_binding = binding;
+    }
+
     pub fn pendingAccountMismatch(self: *const Self) ?*const PendingAccountMismatch {
         const mutable = @constCast(self);
         mutable.mutex.lockUncancelable(io_mod.getIo());
@@ -3726,6 +3735,12 @@ fn fetchTeamsWithMeta(
             break;
         };
         pages = page + 1;
+        if (teams.items.len >= max_total_teams) {
+            if (next) |cursor| secret.zeroAndFree(alloc, cursor);
+            debug_trace.logf("auth", "team list cut at {d} teams page={d}", .{ max_total_teams, pages });
+            truncated = true;
+            break;
+        }
         const cursor = next orelse break;
         if (containsCursor(seen_cursors.items, cursor)) {
             secret.zeroAndFree(alloc, cursor);
@@ -3834,6 +3849,7 @@ fn parseTeamsPageWithSeen(
     if (teams_value != .array) return error.InvalidTeamsResponse;
 
     for (teams_value.array.items) |entry| {
+        if (teams.items.len >= max_total_teams) break;
         if (entry != .object) continue;
         const id = entry.object.get("id") orelse continue;
         const slug = entry.object.get("slug") orelse continue;

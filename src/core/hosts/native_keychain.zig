@@ -178,13 +178,20 @@ fn validatePromptValue(value: []const u8) Error!void {
 }
 
 /// Pure check for `FX_TEST_KEYCHAIN_PATH`: trims surrounding ASCII whitespace,
-/// returns `null` when absent or empty, and rejects any ASCII control byte
-/// (`< 0x20` or `0x7f`).
+/// returns `null` when absent or empty, requires an absolute path (so it
+/// cannot begin with `-` and be parsed as a `/usr/bin/security` flag), rejects
+/// `..` traversal segments, and rejects any ASCII control byte (`< 0x20` or
+/// `0x7f`).
 fn parseTestKeychainPath(raw: ?[]const u8) Error!?[]const u8 {
     const value = raw orelse return null;
     const trimmed = std.mem.trim(u8, value, " \t\r\n");
     if (trimmed.len == 0) return null;
+    if (trimmed[0] != '/') return error.KeychainValueUnsupported;
     if (containsControlByte(trimmed)) return error.KeychainValueUnsupported;
+    var it = std.mem.splitScalar(u8, trimmed, '/');
+    while (it.next()) |segment| {
+        if (std.mem.eql(u8, segment, "..")) return error.KeychainValueUnsupported;
+    }
     return trimmed;
 }
 
@@ -205,6 +212,19 @@ fn Argv(comptime cap: usize) type {
             if (extra) |arg| {
                 argv.items[argv.len] = arg;
                 argv.len += 1;
+            }
+            return argv;
+        }
+
+        fn initWithOperand(base: []const []const u8, operand: ?[]const u8) @This() {
+            var argv: @This() = .{};
+            std.debug.assert(base.len + (if (operand != null) @as(usize, 2) else 0) <= cap);
+            @memcpy(argv.items[0..base.len], base);
+            argv.len = base.len;
+            if (operand) |arg| {
+                argv.items[argv.len] = "--";
+                argv.items[argv.len + 1] = arg;
+                argv.len += 2;
             }
             return argv;
         }
@@ -478,8 +498,8 @@ pub fn loadGoogleSession(alloc: std.mem.Allocator) Error!?[]u8 {
     return loadMcpValueMacControlled(alloc, effectiveServiceName(google_session_service_name), null);
 }
 
-fn loadServiceArgv(account: []const u8, service: []const u8, keychain_path: ?[]const u8) Argv(8) {
-    return Argv(8).init(&.{ "/usr/bin/security", "find-generic-password", "-a", account, "-s", service, "-w" }, keychain_path);
+fn loadServiceArgv(account: []const u8, service: []const u8, keychain_path: ?[]const u8) Argv(9) {
+    return Argv(9).initWithOperand(&.{ "/usr/bin/security", "find-generic-password", "-a", account, "-s", service, "-w" }, keychain_path);
 }
 
 fn loadFromService(alloc: std.mem.Allocator, service: []const u8) !?[]u8 {
@@ -1351,8 +1371,8 @@ fn deleteMcpValueMac(
     return error.KeychainDeleteFailed;
 }
 
-fn deleteServiceArgv(account: []const u8, service: []const u8, keychain_path: ?[]const u8) Argv(7) {
-    return Argv(7).init(&.{
+fn deleteServiceArgv(account: []const u8, service: []const u8, keychain_path: ?[]const u8) Argv(8) {
+    return Argv(8).initWithOperand(&.{
         "/usr/bin/security",
         "delete-generic-password",
         "-a",
@@ -1938,6 +1958,11 @@ test "FX_TEST_KEYCHAIN_PATH trims whitespace, ignores empty, rejects control byt
         "/tmp/a\x7fb.keychain-db",
         "/tmp/a\nb.keychain-db",
         "/tmp/a\rb.keychain-db",
+        "relative.keychain-db",
+        "-a",
+        "-sfoo",
+        "/tmp/../etc/passwd",
+        "/tmp/..",
     }) |bad| {
         try std.testing.expectError(error.KeychainValueUnsupported, parseTestKeychainPath(bad));
     }
@@ -1946,14 +1971,16 @@ test "FX_TEST_KEYCHAIN_PATH trims whitespace, ignores empty, rejects control byt
     const load_default = loadServiceArgv("acct", "svc", null);
     try std.testing.expectEqual(@as(usize, 7), load_default.slice().len);
     const load_custom = loadServiceArgv("acct", "svc", custom);
-    try std.testing.expectEqual(@as(usize, 8), load_custom.slice().len);
-    try std.testing.expectEqualStrings(custom, load_custom.slice()[7]);
+    try std.testing.expectEqual(@as(usize, 9), load_custom.slice().len);
+    try std.testing.expectEqualStrings("--", load_custom.slice()[7]);
+    try std.testing.expectEqualStrings(custom, load_custom.slice()[8]);
 
     const del_default = deleteServiceArgv("acct", "svc", null);
     try std.testing.expectEqual(@as(usize, 6), del_default.slice().len);
     const del_custom = deleteServiceArgv("acct", "svc", custom);
-    try std.testing.expectEqual(@as(usize, 7), del_custom.slice().len);
-    try std.testing.expectEqualStrings(custom, del_custom.slice()[6]);
+    try std.testing.expectEqual(@as(usize, 8), del_custom.slice().len);
+    try std.testing.expectEqualStrings("--", del_custom.slice()[6]);
+    try std.testing.expectEqualStrings(custom, del_custom.slice()[7]);
 
     const mcp_default = mcpScriptArgv("load", "acct", "svc", null);
     try std.testing.expectEqual(@as(usize, 8), mcp_default.slice().len);
