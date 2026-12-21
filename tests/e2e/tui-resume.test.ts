@@ -647,6 +647,156 @@ for (const scenario of [
   );
 }
 
+for (const closeKey of ["Escape", "q"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `closing Ctrl+O with ${closeKey} after streaming across Ctrl+Z and fg keeps every line once in order`,
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-ctrlz-stream-ctrlo-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(home, { mode: 0o700 });
+      mkdirSync(workspace, { mode: 0o700 });
+      const stderr = join(root, "stderr.log");
+      const trace = join(root, "trace.log");
+      const totalLines = 40;
+      const encoder = new TextEncoder();
+      let releaseStream!: () => void;
+      const streamReleased = new Promise<void>((resolve) => {
+        releaseStream = resolve;
+      });
+      const gateway = startFakeGateway([
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              async start(controller) {
+                controller.enqueue(
+                  encoder.encode(
+                    `data: ${JSON.stringify({ type: "text-delta", id: "stream_1", delta: "STREAM_CTRLZ_01\n" })}\n\n`,
+                  ),
+                );
+                await streamReleased;
+                const rest = Array.from(
+                  { length: totalLines - 1 },
+                  (_, idx) => `STREAM_CTRLZ_${String(idx + 2).padStart(2, "0")}`,
+                ).join("\n");
+                controller.enqueue(
+                  encoder.encode(
+                    `data: ${JSON.stringify({ type: "text-delta", id: "stream_1", delta: rest })}\n\n`,
+                  ),
+                );
+                controller.enqueue(
+                  encoder.encode(
+                    `data: ${JSON.stringify({
+                      type: "finish",
+                      finishReason: { unified: "stop", raw: "stop" },
+                      usage: {
+                        inputTokens: { total: 4 },
+                        outputTokens: { total: 40 },
+                      },
+                    })}\n\n`,
+                  ),
+                );
+                controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                controller.close();
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          ),
+      ]);
+      const env = {
+        ...gatewayEnv(home, gateway),
+        FX_SOUND: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_E2E_DISABLE_DOTENV: "1",
+        FX_TRACE_LOG: trace,
+      };
+      let tui: TmuxSession | undefined;
+      try {
+        tui = await TmuxSession.create({
+          cmd: "/bin/sh -i",
+          cwd: workspace,
+          isolated: true,
+          remainOnExit: true,
+          width: 80,
+          height: 24,
+          env: { ...env, PS1: "FG_SHELL> " },
+        });
+        const altOn = () =>
+          tui!.run(["display-message", "-t", tui!.name, "-p", "#{alternate_on}"], { encoding: "utf8" }).trim();
+        await tui.waitForText("FG_SHELL>", TIMEOUT);
+        await tui.sendText("echo SHELL_BEFORE_FX_1; echo SHELL_BEFORE_FX_2");
+        await tui.waitForText("SHELL_BEFORE_FX_2", TIMEOUT);
+        await tui.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(stderr)}`);
+        await tui.waitForStableComposer(TIMEOUT);
+
+        await tui.sendText("stream while ctrl-o is suspended");
+        await tui.waitForText("STREAM_CTRLZ_01", TIMEOUT);
+        await tui.sendKeys("C-o");
+        await tui.waitForText("esc close", TIMEOUT);
+        expect(altOn()).toBe("1");
+
+        const traceBefore = existsSync(trace) ? readFileSync(trace, "utf8").length : 0;
+        await tui.sendKeys("C-z");
+        await tui.waitForPane((pane) => pane.trimEnd().endsWith("FG_SHELL>"), TIMEOUT);
+        expect(altOn()).toBe("0");
+
+        await tui.sendText("echo SHELL_DURING_SUSPEND");
+        await tui.waitForText("SHELL_DURING_SUSPEND", TIMEOUT);
+        await tui.sendText("fg");
+        await waitForCondition(
+          () => existsSync(trace) && readFileSync(trace, "utf8").slice(traceBefore).includes("event=job_control_resume_redraw"),
+          "job-control resume redraw",
+          TIMEOUT,
+        );
+        await tui.waitForText("esc close", TIMEOUT);
+        expect(altOn()).toBe("1");
+
+        // Release lines 2..40 while the restored Ctrl+O stays open.
+        releaseStream();
+        await tui.waitForText("STREAM_CTRLZ_40", TIMEOUT);
+
+        if (closeKey === "Escape") {
+          await tui.sendKeys("Escape");
+        } else {
+          await tui.sendLiteral("q");
+        }
+        await tui.waitForStableComposer(TIMEOUT);
+        expect(altOn()).toBe("0");
+
+        // Wait for history catch-up to write every owed line into scrollback.
+        await waitForCondition(
+          async () => {
+            const full = await tui!.captureFullScrollback();
+            const marker = full.lastIndexOf("SHELL_DURING_SUSPEND");
+            return marker !== -1 && full.slice(marker).includes("STREAM_CTRLZ_02");
+          },
+          "history catch-up to fill STREAM_CTRLZ_02..40 after closing restored Ctrl+O",
+          TIMEOUT,
+        );
+
+        const full = await tui.captureFullScrollback();
+        expect(full).toContain("SHELL_BEFORE_FX_1");
+        expect(full).toContain("SHELL_BEFORE_FX_2");
+        expect(full).toContain("SHELL_DURING_SUSPEND");
+        const afterSuspend = full.slice(full.lastIndexOf("SHELL_DURING_SUSPEND"));
+        const matches = [...afterSuspend.matchAll(/STREAM_CTRLZ_(\d{2})/g)].map((m) => Number(m[1]));
+        const expected = Array.from({ length: totalLines }, (_, idx) => idx + 1);
+        expect(matches).toEqual(expected);
+
+        await tui.sendText("/quit");
+        await tui.waitForPane((pane) => pane.trimEnd().endsWith("FG_SHELL>"), TIMEOUT);
+        expect(readFileSync(stderr, "utf8")).toBe("");
+      } finally {
+        releaseStream();
+        await tui?.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+}
+
 test.skipIf(!tmuxAvailable())(
   "resume at the bottom keeps the shell still until first paint and the transcript still on exit",
   async () => {

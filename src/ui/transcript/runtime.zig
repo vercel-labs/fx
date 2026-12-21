@@ -11521,7 +11521,11 @@ pub const TranscriptRuntime = struct {
             self.full_transcript_open_rows = self.layout.rows;
             self.full_transcript_open_content_revision = null;
         }
-        try transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, 0);
+        // Starting a fresh non-reset inline viewport after resume has written
+        // none of the current flow at this anchor, so delegate to the single
+        // viewport-init owner (`flow_unwritten = true`) so every row above the
+        // live viewport is owed and written into scrollback in order (R1.8).
+        try self.initViewportWithReservedRows(metrics, requested_start_row, 0);
     }
 
     /// Marks the reanchored primary viewport band for a full repaint when
