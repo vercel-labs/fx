@@ -8720,7 +8720,9 @@ test "automatic compaction inside a turn keeps the newest step's results the mod
     });
     defer gateway.deinit();
     const model = "provider/compaction-keeps-newest";
-    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 15_000 } }};
+    // About 15,000 tokens of input room: with no output limit, an eighth of
+    // the window stays for the reply.
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 17_143 } }};
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     hooks.available_capability_overrides = &overrides;
