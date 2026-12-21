@@ -4265,6 +4265,59 @@ test "full transcript primary restore repairs resize debt after geometry returns
     try std.testing.expectEqual(FullTranscriptPrimaryRestore.resized, runtime.fullTranscriptPrimaryRestore());
 }
 
+test "fullTranscriptOwesPrimaryRows requires new content or unwritten flow, not resize alone" {
+    var runtime = TranscriptRuntime{ .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    } };
+    runtime.full_transcript_open_content_revision = 7;
+    runtime.notebook.full_transcript_content_revision = 7;
+    runtime.full_transcript_open_cols = 80;
+    runtime.full_transcript_open_rows = 24;
+
+    // Exact match: primary screen already holds every row.
+    try std.testing.expect(!runtime.fullTranscriptOwesPrimaryRows());
+
+    // Resize alone with unchanged content still owes no rows, so Ctrl+D keeps
+    // the primary screen without clearing row 1.
+    runtime.layout.cols = 60;
+    runtime.layout.rows = 16;
+    runtime.terminal_reset_pending = true;
+    try std.testing.expect(!runtime.fullTranscriptOwesPrimaryRows());
+
+    // New content arrived while Ctrl+O was open: owes primary rows.
+    runtime.terminal_reset_pending = false;
+    runtime.notebook.full_transcript_content_revision = 8;
+    try std.testing.expect(runtime.fullTranscriptOwesPrimaryRows());
+
+    // Reanchor after job-control resume alone with unchanged content does not
+    // duplicate already-committed primary rows on exit, while interactive close
+    // still returns .changed; new content or an unwritten open revision owes
+    // rows on exit too.
+    runtime.full_transcript_open_content_revision = 8;
+    runtime.full_transcript_open_cols = 60;
+    runtime.full_transcript_open_rows = 16;
+    runtime.full_transcript_primary_reanchored = true;
+    runtime.flow_unwritten = true;
+    try std.testing.expectEqual(FullTranscriptPrimaryRestore.changed, runtime.fullTranscriptPrimaryRestore());
+    try std.testing.expect(!runtime.fullTranscriptOwesPrimaryRows());
+
+    runtime.notebook.full_transcript_content_revision = 9;
+    try std.testing.expect(runtime.fullTranscriptOwesPrimaryRows());
+
+    runtime.full_transcript_primary_reanchored = false;
+    runtime.full_transcript_open_content_revision = 9;
+    try std.testing.expect(runtime.fullTranscriptOwesPrimaryRows());
+    runtime.flow_unwritten = false;
+    runtime.full_transcript_open_content_revision = null;
+    try std.testing.expect(runtime.fullTranscriptOwesPrimaryRows());
+}
+
 test "full transcript resized close queues primary recovery" {
     var runtime = TranscriptRuntime{ .layout = .{
         .rows = 24,
@@ -7087,6 +7140,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "terminal_dimensions_invalid",
     "full_transcript",
     "full_transcript_open_content_revision",
+    "full_transcript_primary_reanchored",
     "full_transcript_open_cols",
     "full_transcript_open_rows",
     "full_transcript_page_load",
@@ -7332,6 +7386,7 @@ pub const TranscriptRuntime = struct {
     /// The compact transcript keeps its independent viewport selection.
     full_transcript: transcript_presentation.State = .{},
     full_transcript_open_content_revision: ?u64 = null,
+    full_transcript_primary_reanchored: bool = false,
     full_transcript_open_cols: u16 = 0,
     full_transcript_open_rows: u16 = 0,
     full_transcript_page_load: full_transcript_worker.Load = .{},
@@ -11069,7 +11124,11 @@ pub const TranscriptRuntime = struct {
             self.full_transcript_restore_open_pending;
         if (current == .inline_mode and depth != .inline_mode) {
             self.full_transcript_prepared_page_visible = false;
-            self.full_transcript_open_content_revision = self.notebook.full_transcript_content_revision;
+            self.full_transcript_open_content_revision = if (self.flow_unwritten or self.historyCatchupPending())
+                null
+            else
+                self.notebook.full_transcript_content_revision;
+            self.full_transcript_primary_reanchored = false;
             self.full_transcript_open_cols = self.layout.cols;
             self.full_transcript_open_rows = self.layout.rows;
             if (!restored_open) try self.captureFullTranscriptAnchor(alloc);
@@ -11079,6 +11138,7 @@ pub const TranscriptRuntime = struct {
         if (depth == .inline_mode) {
             self.full_transcript_restore_open_pending = false;
             self.full_transcript_open_content_revision = null;
+            self.full_transcript_primary_reanchored = false;
             self.full_transcript_open_cols = 0;
             self.full_transcript_open_rows = 0;
             self.resetFullTranscriptPageNavigation();
@@ -11088,14 +11148,29 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn fullTranscriptPrimaryRestore(self: *const TranscriptRuntime) FullTranscriptPrimaryRestore {
-        const open_revision = self.full_transcript_open_content_revision orelse return .changed;
         const same_geometry = self.full_transcript_open_cols == self.layout.cols and
             self.full_transcript_open_rows == self.layout.rows;
-        const needs_repair = !same_geometry or
+        const needs_repair = (self.full_transcript_open_cols != 0 and !same_geometry) or
             self.terminal_reset_pending or
             self.resize_history_row_delta != null;
         if (needs_repair) return .resized;
+        if (self.full_transcript_primary_reanchored) return .changed;
+        const open_revision = self.full_transcript_open_content_revision orelse return .changed;
         return if (open_revision != self.notebook.full_transcript_content_revision) .changed else .exact;
+    }
+
+    /// Whether leaving the full-transcript alternate screen on exit owes
+    /// transcript rows to the primary screen/scrollback (new content arrived
+    /// while Ctrl+O was open, the primary flow was already unwritten when
+    /// Ctrl+O opened, or history catch-up is pending). A resize or job-control
+    /// reanchor alone with unchanged content returns false so exit keeps the
+    /// primary screen intact without clearing row 1 or duplicating rows that
+    /// were already committed above the shell (UI-7.1, R1.8).
+    pub fn fullTranscriptOwesPrimaryRows(self: *const TranscriptRuntime) bool {
+        if (self.historyCatchupPending()) return true;
+        const open_revision = self.full_transcript_open_content_revision orelse return true;
+        if (open_revision != self.notebook.full_transcript_content_revision) return true;
+        return self.flow_unwritten and !self.full_transcript_primary_reanchored;
     }
 
     pub fn retainRestoredPrimaryTranscript(self: *TranscriptRuntime) void {
@@ -11697,12 +11772,9 @@ pub const TranscriptRuntime = struct {
     const full_transcript_wheel_rows: u32 = 3;
 
     fn fullTranscriptPageRows(self: *const TranscriptRuntime) u32 {
-        const first_row = if (self.owned_top_row == 0) 1 else self.owned_top_row;
-        const bottom = self.fullTranscriptPageBottom();
-        if (bottom >= first_row) {
-            return @max(@as(u32, 1), @as(u32, bottom - first_row + 1));
-        }
-        return 1;
+        // The full transcript renders on the alternate screen, which always
+        // starts at row 1 regardless of the primary screen's inline anchor.
+        return @max(@as(u32, 1), @as(u32, self.fullTranscriptPageBottom()));
     }
 
     /// The last row Ctrl+O's page fills: above its one-row key footer and
@@ -11758,6 +11830,61 @@ pub const TranscriptRuntime = struct {
             .history_catchup_pending = false,
         } };
         self.has_committed_frame = true;
+    }
+
+    /// Reanchors the inline primary viewport below the shell cursor after a
+    /// job-control continue (`fg`), without clearing row 1 or scrollback.
+    pub fn reanchorAfterJobControlResume(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        requested_start_row: u16,
+    ) !void {
+        const before = self.transcriptCommitDiagnostic();
+        diagnostics.recordRenderEvent(
+            .reset,
+            "resume state={s} view={d} history={d} terminal={d}x{d} owned_top={d} start_row={d}",
+            .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, requested_start_row },
+        );
+        self.forgetScreenPaintCut(.terminal_reset);
+        self.terminal_reset_pending = false;
+        self.pending_resize_observation = null;
+        self.render_requests.acknowledgeSettledResizeCommit();
+        self.reflow_clear_guard_rows = 0;
+        self.resize_history_row_delta = null;
+        self.viewport_clear_pending = false;
+        self.render_requests.clearPendingInvalidations();
+        self.footer_viewport.has_frame = false;
+        self.footer_viewport.clearExternalInvalidation();
+        self.committed_frame_layout = .{};
+        self.resetTranscriptAnchor("job_control_resume");
+        if (self.fullTranscriptActive()) {
+            // The shell wrote onto the primary screen while fx was stopped, so
+            // interactive close repaints inline from the reanchored cursor
+            // instead of retaining pre-suspend rows or resetting from row 1,
+            // while preserving `full_transcript_open_content_revision` so exit
+            // knows whether new rows arrived while Ctrl+O was open.
+            self.full_transcript_open_cols = self.layout.cols;
+            self.full_transcript_open_rows = self.layout.rows;
+            self.full_transcript_primary_reanchored = true;
+        }
+        // Starting a fresh non-reset inline viewport after resume has written
+        // none of the current flow at this anchor, so delegate to the single
+        // viewport-init owner (`flow_unwritten = true`) so every row above the
+        // live viewport is owed and written into scrollback in order (R1.8).
+        try self.initViewportWithReservedRows(metrics, requested_start_row, 0);
+    }
+
+    /// Marks the reanchored primary viewport band for a full repaint when
+    /// returning from an alternate screen whose frames consumed the initial
+    /// resume invalidation.
+    pub fn recordPrimaryViewportReanchorInvalidation(self: *TranscriptRuntime) !void {
+        const top = @max(self.owned_top_row, 1);
+        if (self.layout.rows == 0 or top > self.layout.rows) return;
+        try self.recordFrameInvalidation(.{
+            .reason = .viewport_reanchor,
+            .top = top,
+            .bottom = self.layout.rows,
+        });
     }
 
     pub fn requestTerminalReset(self: *TranscriptRuntime, metrics: *Metrics) !void {
