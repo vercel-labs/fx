@@ -565,6 +565,10 @@ pub const ProvisionalRelativeState = struct {
     max_band_rows: u16 = 0,
     /// 0-based row inside our relative band where the physical cursor rests.
     cursor_rel_row: u16 = 0,
+    /// Set after any alternate-screen transition (`screenChanged`) so the next
+    /// primary-screen frame repaints the entire provisional band relative to
+    /// the restored cursor instead of diffing against pre-alt-screen state.
+    force_full_repaint: bool = false,
 };
 
 fn writeVerticalRelative(
@@ -611,14 +615,16 @@ fn flushProvisionalRelativeFrame(
     const new_band_rows: u16 = @min(target.rows, occupied_bottom);
     const old_band_rows = state.band_rows;
     const graduates_full_screen = terminal_scroll_rows > 0 or new_band_rows >= target.rows;
+    const transition_seq = input.terminal_transition.sequence();
+    const force_full_band = transition_seq.len > 0 or state.force_full_repaint;
     const foreground = input.foreground();
     const background = input.background();
     const colors_changed = foreground != input.previous.default_foreground or
         background != input.previous.default_background;
 
     // When the provisional band already painted at the same height and no
-    // rows, cursor state, or theme defaults changed, emit nothing.
-    if (old_band_rows > 0 and !graduates_full_screen and old_band_rows == new_band_rows and
+    // screen transition, rows, cursor state, or theme defaults changed, emit nothing.
+    if (old_band_rows > 0 and !force_full_band and !graduates_full_screen and old_band_rows == new_band_rows and
         !colors_changed and cursorMatches(input.previous.*, target))
     {
         var any_row_changed = false;
@@ -639,7 +645,11 @@ fn flushProvisionalRelativeFrame(
 
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026h");
     try wire_frame.writer.writeAll("\x1b[?25l");
+    // Leave any alternate screen (e.g. file approval) first so the terminal
+    // restores the primary screen and primary cursor at `band_top + state.cursor_rel_row`.
+    if (transition_seq.len > 0) try wire_frame.writer.writeAll(transition_seq);
 
+    const primary_autowrap = if (input.prepared_movement) |m| m.post_movement.autowrap else input.previous.autowrap;
     var current_rel_row: u16 = if (old_band_rows > 0) state.cursor_rel_row else 0;
     if (terminal_scroll_rows > 0) {
         const movement = input.prepared_movement orelse return error.InvalidFrameScrollPlan;
@@ -651,10 +661,10 @@ fn flushProvisionalRelativeFrame(
             }
             try wire_frame.writer.print("\x1b[{d}G\x1b[J", .{start_col});
 
-            const autowrap_was_enabled = input.previous.autowrap;
+            const autowrap_was_enabled = primary_autowrap;
             if (!autowrap_was_enabled) try wire_frame.writer.writeAll("\x1b[?7h");
             if (input.document_append.start_pending_wrap) {
-                try input.previous.writePendingWrapRestore(input.document_append.start_row, &wire_frame.writer);
+                try movement.post_movement.writePendingWrapRestore(input.document_append.start_row, &wire_frame.writer);
             }
             const skip_len = if (input.document_append.skip) |skip| skip.len else 0;
             const doc_start = wire_frame.written().len;
@@ -667,7 +677,7 @@ fn flushProvisionalRelativeFrame(
             // above, which may have reallocated the writer's backing buffer.
             var after_append_row: u16 = target.rows;
             if (movement.scroll_rows.materialized_scroll_rows == 0) {
-                var probe = try cloneAuthoritativeShadow(alloc, input.previous, target.cols, target.rows);
+                var probe = try cloneAuthoritativeShadow(alloc, &movement.post_movement, target.cols, target.rows);
                 defer probe.deinit();
                 probe.cursor_row = input.document_append.start_row;
                 probe.cursor_col = start_col;
@@ -698,14 +708,22 @@ fn flushProvisionalRelativeFrame(
             try wire_frame.writer.print("\x1b[{d};1H", .{row});
             try target.writeRowRelative(row, &wire_frame.writer);
         }
-    } else if (old_band_rows == 0) {
-        try wire_frame.writer.writeByte('\r');
-        var row: u16 = 1;
-        while (row <= new_band_rows) : (row += 1) {
-            try target.writeRowRelative(row, &wire_frame.writer);
-            if (row < new_band_rows) try wire_frame.writer.writeAll("\r\n");
+    } else if (old_band_rows == 0 or force_full_band) {
+        if (old_band_rows > 0) {
+            try writeVerticalRelative(&wire_frame.writer, state.cursor_rel_row, 0);
         }
-        current_rel_row = new_band_rows -| 1;
+        try wire_frame.writer.writeByte('\r');
+        const paint_rows = @max(new_band_rows, old_band_rows);
+        var row: u16 = 1;
+        while (row <= paint_rows) : (row += 1) {
+            if (row <= new_band_rows) {
+                try target.writeRowRelative(row, &wire_frame.writer);
+            } else {
+                try wire_frame.writer.writeAll("\r\x1b[0m\x1b[K");
+            }
+            if (row < paint_rows) try wire_frame.writer.writeAll("\r\n");
+        }
+        current_rel_row = paint_rows -| 1;
     } else {
         // Diff against `input.previous` so typing and shimmer animation ticks
         // only repaint changed rows instead of rewriting the whole band.
@@ -801,7 +819,7 @@ fn flushProvisionalRelativeFrame(
     errdefer next_shadow.deinit();
     next_shadow.default_foreground = foreground;
     next_shadow.default_background = background;
-    next_shadow.autowrap = input.previous.autowrap;
+    next_shadow.autowrap = primary_autowrap;
     input.previous.deinit();
     input.previous.* = next_shadow;
 
@@ -811,6 +829,7 @@ fn flushProvisionalRelativeFrame(
         state.band_rows = new_band_rows;
         state.max_band_rows = @max(state.max_band_rows, new_band_rows);
         state.cursor_rel_row = target_rel_row;
+        state.force_full_repaint = false;
     }
 
     return committed_result(

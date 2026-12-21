@@ -8921,6 +8921,11 @@ pub const TranscriptRuntime = struct {
     /// images apart, so it is owed them again.
     pub fn screenChanged(self: *TranscriptRuntime) void {
         self.forgetScreenPaintCut(.alternate_screen_owner_change);
+        if (comptime @import("builtin").target.os.tag != .wasi) {
+            if (self.provisional_launch) |*state| {
+                state.force_full_repaint = true;
+            }
+        }
         if (comptime experiment_build.included) self.inline_images.screenChanged();
     }
 

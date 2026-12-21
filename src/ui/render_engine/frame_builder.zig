@@ -145,8 +145,7 @@ pub fn buildAndFlushFrame(
         null;
     const active_provisional = if (provisional_slot != null and
         provisional_slot.?.* != null and
-        !plan.reset_terminal and
-        options.terminal_transition == .none)
+        !plan.reset_terminal)
         provisional_slot
     else
         null;
