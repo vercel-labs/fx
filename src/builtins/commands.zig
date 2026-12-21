@@ -101,7 +101,7 @@ const usage_option_docs = [_]command_specs.OptionDoc{
 /// Options for `fx doctor`. Its parser in `src/core/cli/cli_surface.zig`
 /// reads this list, so help and parsing can't disagree.
 const doctor_option_docs = [_]command_specs.OptionDoc{
-    .{ .flag = "--all", .description = "Check every area" },
+    .{ .flag = "--all", .description = std.fmt.comptimePrint("Check every area, including network and MCP servers (up to {d} s)", .{doctor_areas.default_deadline_s}) },
     json_option,
     .{ .flag = "--fix", .description = "Check sessions, and remove old terminal and side folders whose session is gone" },
     .{ .flag = "--deep", .description = "Check sessions, reading every saved file of each one, with no time limit; slower" },
@@ -111,7 +111,11 @@ const doctor_option_docs = [_]command_specs.OptionDoc{
 const doctor_area_docs = blk: {
     const areas = std.enums.values(doctor_areas.Area);
     var docs: [areas.len]command_specs.SubcommandDoc = undefined;
-    for (areas, &docs) |area, *doc| doc.* = .{ .usage = @tagName(area), .description = capitalized(area.summary()), .options = &doctor_option_docs };
+    for (areas, &docs) |area, *doc| doc.* = .{
+        .usage = @tagName(area),
+        .description = capitalized(area.summary()) ++ " (" ++ area.reach().label() ++ ")",
+        .options = &doctor_option_docs,
+    };
     const final = docs;
     break :blk final;
 };
@@ -556,7 +560,7 @@ const top_level_specs_src = [_]TopLevelSpec{
         .options = &doctor_option_docs,
         .details = &.{
             "Doctor checks only the areas you name, so it waits only on what you asked about:",
-            "fx doctor mcp sessions. auth and git ask a server, and mcp starts each approved server.",
+            std.fmt.comptimePrint("fx doctor mcp sessions. auth and git ask a server, and mcp starts each approved server. Checks share a {d} s time limit (except --deep).", .{doctor_areas.default_deadline_s}),
         },
     },
     .{
