@@ -2775,10 +2775,10 @@ test.skipIf(!tmuxAvailable())(
     openFirstReply();
     await session.waitForReplyAndTurnEnd("REPORT_READ_1", TIMEOUT);
     const startRows = started.flat().filter((line) => line.includes("scout"));
-    expect(startRows).toContain("└ Preparing a request for scout");
+    expect(startRows).toContain("● Preparing a request for scout");
     expect(startRows).toContain("└ Started scout");
     for (const row of startRows) {
-      expect(["└ Preparing a request for scout", "└ Starting scout", "└ Started scout"]).toContain(row);
+      expect(["● Preparing a request for scout", "└ Preparing a request for scout", "└ Starting scout", "└ Started scout"]).toContain(row);
     }
     expect(started.at(-1)).toContain("● Started a subagent");
     expect(started.at(-1)).toContain("└ Started scout");
@@ -2888,7 +2888,7 @@ test.skipIf(!tmuxAvailable())(
     await rowFrames(session, (pane) => pane.includes("REOPEN_DONE"), reopenFrames);
     await session.waitForComposer(TIMEOUT);
     const alphaRows = reopenFrames.flat().filter((line) => line.includes("alpha"));
-    expect(alphaRows).toContain("└ Preparing a request for alpha");
+    expect(alphaRows).toContain("● Preparing a request for alpha");
     expect(alphaRows.filter((line) => line.includes("Messaging alpha"))).toEqual([]);
     expect(reopenFrames.at(-1)).toContain("● Started a subagent");
     expect(reopenFrames.at(-1)).toContain("└ Started alpha");

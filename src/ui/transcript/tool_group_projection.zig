@@ -4078,21 +4078,20 @@ fn messageStarts(scratch: std.mem.Allocator, details: []const ToolDetailRecord, 
     return !subagentOpenBefore(scratch, details, record.entry_id, call.agent);
 }
 
-/// Whether a `subagent` call can start a subagent (a `message` call, a call
-/// marked `subagent_started`, or an in-flight named target before whole
-/// arguments arrive). Unlike `messageStarts`, this never flips from true to
-/// false across completion, failure, cancellation, or follow-up calls, while
-/// keeping `close`/`stop`/named-`wait`-only groups single-row.
+/// Whether a `subagent` call is known to be able to start a subagent (marked
+/// `subagent_started`, or `action == "message"` once arguments name the
+/// action). While `action` is still unknown during streaming, returns `false`
+/// so a lone call draws the single-row form and only grows a header when an
+/// action or second call requires one — growth is allowed, shrinking never
+/// (`ToolRows.tla` LinesNeverShrink, UI-3.6).
 fn subagentCallCanStart(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) bool {
     const record = detail orelse return false;
     if (!std.mem.eql(u8, record.tool_name, "subagent") or record.subagent_report) return false;
     if (record.subagent_started) return true;
-    if (record.arguments_json) |json| {
-        const action = storyArgString(scratch, record, "action") orelse
-            tooling_presentation.subagentStreamedAction(json) orelse return false;
-        return std.mem.eql(u8, action, "message");
-    }
-    return record.outcome == null and record.live_target != null;
+    const json = record.arguments_json orelse return false;
+    const action = storyArgString(scratch, record, "action") orelse
+        tooling_presentation.subagentStreamedAction(json) orelse return false;
+    return std.mem.eql(u8, action, "message");
 }
 
 /// Whether the transcript shows a subagent named `agent` open before the
@@ -21021,5 +21020,112 @@ test "compact tool group spec: close, stop, and named-wait subagent groups stay 
             subagentDetailForTest(1, "{\"action\":\"wait\",\"agent\":\"tester\"}", .completed),
         };
         try expectLiveAndResumedRowsForTest(alloc, &entries, &details, "● Waited for tester");
+    }
+}
+
+test "compact tool group spec: streamed close, stop, and wait never draw a transient header or shrink, and streamed start only grows 1->2" {
+    const alloc = std.testing.allocator;
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+
+    const NonStartCase = struct {
+        action: []const u8,
+        running: []const u8,
+        done: []const u8,
+        expected_done: []const u8,
+    };
+    const cases = [_]NonStartCase{
+        .{ .action = "close", .running = "● closing reviewer\n", .done = "● closed reviewer\n", .expected_done = "● Closed reviewer" },
+        .{ .action = "stop", .running = "● stopping reviewer\n", .done = "● stopped reviewer\n", .expected_done = "● Stopped reviewer" },
+        .{ .action = "wait", .running = "● waiting for reviewer\n", .done = "● waited for reviewer\n", .expected_done = "● Waited for reviewer" },
+    };
+    for (cases) |c| {
+        const orderings = [_][]const u8{
+            try std.fmt.allocPrint(alloc, "{{\"action\":\"{s}\",\"agent\":\"reviewer\"}}", .{c.action}),
+            try std.fmt.allocPrint(alloc, "{{\"agent\":\"reviewer\",\"action\":\"{s}\"}}", .{c.action}),
+        };
+        defer for (orderings) |s| alloc.free(s);
+
+        for (orderings) |full_args| {
+            // Frame 1: streaming with live_target before whole arguments arrive (arguments_json == null).
+            const pending_entry = [_]TranscriptEntry{
+                .{ .raw_bytes = .{ .id = 1, .bytes = "● Preparing a request for reviewer\n", .class = .tool_status } },
+            };
+            const pending_detail = [_]ToolDetailRecord{.{
+                .entry_id = 1,
+                .origin = .live,
+                .presentation_group_id = group_id,
+                .tool_name = @constCast("subagent"),
+                .activity_kind = .subagent,
+                .live_target = @constCast("reviewer"),
+                .streaming = true,
+            }};
+            const f1 = try groupTextForTest(alloc, &pending_entry, &pending_detail);
+            defer alloc.free(f1);
+            try std.testing.expectEqualStrings("● Preparing a request for reviewer", std.mem.trim(u8, f1, "\n"));
+
+            // Frame 2: partial JSON chunk still streaming (if arguments_json holds a prefix).
+            for ([_]usize{ 10, 22 }) |cut| {
+                const prefix = full_args[0..@min(cut, full_args.len)];
+                var d2 = pending_detail;
+                d2[0].arguments_json = @constCast(prefix);
+                const f2 = try groupTextForTest(alloc, &pending_entry, &d2);
+                defer alloc.free(f2);
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, std.mem.trim(u8, f2, "\n"), "\n") + 1);
+            }
+
+            // Frame 3: whole arguments arrived, running.
+            const run_entry = [_]TranscriptEntry{
+                .{ .raw_bytes = .{ .id = 1, .bytes = c.running, .class = .tool_status } },
+            };
+            var run_detail = pending_detail;
+            run_detail[0].streaming = false;
+            run_detail[0].arguments_json = @constCast(full_args);
+            const f3 = try groupTextForTest(alloc, &run_entry, &run_detail);
+            defer alloc.free(f3);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, std.mem.trim(u8, f3, "\n"), "\n") + 1);
+
+            // Frame 4: completed -> stays 1 line, live == resumed.
+            const done_entry = [_]TranscriptEntry{
+                .{ .raw_bytes = .{ .id = 1, .bytes = c.done, .class = .tool_status } },
+            };
+            const done_detail = [_]ToolDetailRecord{
+                subagentDetailForTest(1, full_args, .completed),
+            };
+            try expectLiveAndResumedRowsForTest(alloc, &done_entry, &done_detail, c.expected_done);
+        }
+    }
+
+    // Streamed message/start: 1 line while action is unknown, grows to 2 lines
+    // once action == "message" is known, and stays 2 lines through completion (never shrinks).
+    {
+        const pending_entry = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Preparing a request for reviewer\n", .class = .tool_status } },
+        };
+        var d = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .origin = .live,
+            .presentation_group_id = group_id,
+            .tool_name = @constCast("subagent"),
+            .activity_kind = .subagent,
+            .live_target = @constCast("reviewer"),
+            .streaming = true,
+        }};
+        const f1 = try groupTextForTest(alloc, &pending_entry, &d);
+        defer alloc.free(f1);
+        try std.testing.expectEqualStrings("● Preparing a request for reviewer", std.mem.trim(u8, f1, "\n"));
+
+        d[0].arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"go\"}");
+        const f2 = try groupTextForTest(alloc, &pending_entry, &d);
+        defer alloc.free(f2);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, std.mem.trim(u8, f2, "\n"), "\n") + 1);
+
+        d[0].streaming = false;
+        d[0].outcome = .completed;
+        const done_entry = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Messaged reviewer\n", .class = .tool_status } },
+        };
+        const f3 = try groupTextForTest(alloc, &done_entry, &d);
+        defer alloc.free(f3);
+        try std.testing.expectEqualStrings("● Messaged a subagent\n└ Messaged reviewer", std.mem.trim(u8, f3, "\n"));
     }
 }
