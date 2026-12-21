@@ -58,10 +58,12 @@ test "prepared window always covers one complete visible viewport" {
 
 const FullDiffSnapshot = struct {
     marker_id: u32,
-    content: []u8,
+    content: ?[]u8,
+    lifecycle_id: ?types.ToolLifecycleId = null,
 
     fn deinit(self: FullDiffSnapshot, alloc: Allocator) void {
-        alloc.free(self.content);
+        if (self.content) |content| alloc.free(content);
+        if (self.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
     }
 };
 
@@ -102,6 +104,7 @@ pub const Source = struct {
             .context = self,
             .full_for_marker = fullDiffForMarker,
             .has_full_for_lifecycle = hasFullDiffForLifecycle,
+            .lifecycle_for_marker = lifecycleForMarker,
         };
     }
 
@@ -109,13 +112,21 @@ pub const Source = struct {
         self: *Source,
         alloc: Allocator,
         marker_id: u32,
-        content: []const u8,
+        content: ?[]const u8,
+        lifecycle_id: ?types.ToolLifecycleId,
     ) !void {
-        const owned_content = try alloc.dupe(u8, content);
-        errdefer alloc.free(owned_content);
+        const owned_content: ?[]u8 = if (content) |bytes| try alloc.dupe(u8, bytes) else null;
+        errdefer if (owned_content) |bytes| alloc.free(bytes);
+        const owned_lifecycle: ?types.ToolLifecycleId = if (lifecycle_id) |id| .{
+            .turn_id = id.turn_id,
+            .step_id = id.step_id,
+            .call_id = try alloc.dupe(u8, id.call_id),
+        } else null;
+        errdefer if (owned_lifecycle) |id| alloc.free(@constCast(id.call_id));
         try self.full_diffs.append(alloc, .{
             .marker_id = marker_id,
             .content = owned_content,
+            .lifecycle_id = owned_lifecycle,
         });
     }
 
@@ -141,6 +152,14 @@ pub const Source = struct {
         return null;
     }
 
+    fn lifecycleForMarker(raw: *anyopaque, marker_id: u32) ?types.ToolLifecycleId {
+        const self: *Source = @ptrCast(@alignCast(raw));
+        for (self.full_diffs.items) |diff| {
+            if (diff.marker_id == marker_id) return diff.lifecycle_id;
+        }
+        return null;
+    }
+
     fn hasFullDiffForLifecycle(
         raw: *anyopaque,
         lifecycle_id: types.ToolLifecycleId,
@@ -152,6 +171,26 @@ pub const Source = struct {
         return false;
     }
 };
+
+test "worker source full diff resolver preserves marker lifecycles" {
+    const alloc = std.testing.allocator;
+    var source = Source{
+        .request = .{ .content_revision = 1, .cols = 80, .anchor = .tail },
+        .range = .{ .start = 0, .end = 0 },
+        .styles = .{},
+    };
+    defer source.deinit(alloc);
+    const lifecycle: types.ToolLifecycleId = .{ .turn_id = 5, .step_id = 2, .call_id = "edit-1" };
+    try source.appendFullDiff(alloc, 42, "  │ 1 + hi\n", lifecycle);
+    try source.appendFullDiffLifecycle(alloc, lifecycle);
+
+    const resolver = source.fullDiffResolver() orelse return error.TestExpectedResolver;
+    try std.testing.expectEqualStrings("  │ 1 + hi\n", resolver.full_for_marker(resolver.context, 42).?);
+    try std.testing.expect(resolver.has_full_for_lifecycle(resolver.context, lifecycle));
+    const resolved_lifecycle = resolver.lifecycleForMarker(42) orelse return error.TestExpectedLifecycle;
+    try std.testing.expect(resolved_lifecycle.eql(lifecycle));
+    try std.testing.expect(resolver.lifecycleForMarker(99) == null);
+}
 
 pub const InstalledSource = struct {
     request: full_transcript_page.Request,

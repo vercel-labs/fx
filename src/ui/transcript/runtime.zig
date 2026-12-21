@@ -17155,8 +17155,10 @@ pub const TranscriptRuntime = struct {
             const content = resolver.full_for_marker(
                 resolver.context,
                 marker_id,
-            ) orelse continue;
-            try source.appendFullDiff(alloc, marker_id, content);
+            );
+            const lifecycle_id = resolver.lifecycleForMarker(marker_id);
+            if (content == null and lifecycle_id == null) continue;
+            try source.appendFullDiff(alloc, marker_id, content, lifecycle_id);
         }
 
         for (source.details.items) |detail| {
